@@ -1,0 +1,316 @@
+/// Deterministic Pure-Blood SoA Batch Scene Instance, Motion-Prev & SDF Extractor (`pora_scene`).
+/// - Strictly Pure Blood (`caps: []`, WASM32 SIMD128 & Blood VM-fuzz safe, 0 heap allocs).
+/// - Shares exact culling & GPU POD packing math with native multi-threaded
+///   `pora_jobs.parallel_extract_instances_and_sdf` so WASM32 and Native 1..N threads emit
+///   **100% bit-identical `DrawInstance[]`, `NanitePrevInstanceGpu[]`, `SdfOccluderGpu[]`, and FNV-1a checksums**!
+namespace pora_scene
+
+pub const CULL_ACTOR_FLAG_EMIT_SDF: u32 = 1u32
+pub const CULL_ACTOR_FLAG_SKINNED: u32 = 2u32
+pub const CULL_ACTOR_FLAG_ALWAYS_VIS: u32 = 4u32
+
+pub const VIS_FLAG_VISIBLE: u32 = 1u32
+pub const VIS_FLAG_EMIT_SDF: u32 = 2u32
+
+/// 64-byte C-ABI SoA batch scene extraction & frustum-cull input (`Copy <= 64B`, zero padding).
+/// Carries current + previous pose, scale, bound radius, packed PBR/mesh/skin/SDF metadata.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct ActorCullInput {
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub yaw: f32
+    pub prev_x: f32
+    pub prev_y: f32
+    pub prev_z: f32
+    pub prev_yaw: f32
+    pub scale_x: f32
+    pub scale_y: f32
+    pub scale_z: f32
+    pub bound_radius: f32
+    pub albedo_rough_rgba8: u32
+    pub pbr_flash_mesh_u32: u32
+    pub tag12_bone12_sdf8: u32
+    pub flags: u32
+}
+
+/// 48-byte C-ABI camera frustum & distance culling parameters (`Copy <= 64B`, zero padding).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SceneCullParams {
+    pub cam_x: f32
+    pub cam_y: f32
+    pub cam_z: f32
+    pub max_dist: f32
+    pub fwd_x: f32
+    pub fwd_y: f32
+    pub fwd_z: f32
+    pub cos_half_fov: f32
+    pub sdf_max_dist: f32
+    pub max_instances: u32
+    pub max_sdf_occluders: u32
+    pub flags: u32
+}
+
+/// 16-byte C-ABI extraction telemetry summary (`Copy <= 64B`, zero padding).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SceneExtractSummary {
+    pub visible_instances: u32
+    pub culled_instances: u32
+    pub sdf_emitted: u32
+    pub total_evaluated: u32
+}
+
+pub fn SceneExtractSummary.zeroed() -> SceneExtractSummary {
+    SceneExtractSummary {
+        visible_instances: 0u32,
+        culled_instances: 0u32,
+        sdf_emitted: 0u32,
+        total_evaluated: 0u32,
+    }
+}
+
+@inline priv fn quant_u8_01(v: f32) -> u32 {
+    let c = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    std.f32.round(c * 255.0f32).to_u32() & 0xFFu32
+}
+
+/// Packs `(r, g, b, roughness)` in `[0, 1]` into `ActorCullInput.albedo_rough_rgba8`.
+pub fn pack_cull_albedo_rough(r: f32, g: f32, b: f32, rough: f32) -> u32 {
+    quant_u8_01(r)
+        | (quant_u8_01(g) << 8u32)
+        | (quant_u8_01(b) << 16u32)
+        | (quant_u8_01(rough) << 24u32)
+}
+
+/// Packs `(metallic [0..1], emissive [0..8], hit_flash [0..1], mesh_id [0..255])` into `pbr_flash_mesh_u32`.
+pub fn pack_cull_pbr_flash_mesh(metallic: f32, emissive: f32, hit_flash: f32, mesh_id: u32) -> u32 {
+    let m = quant_u8_01(metallic)
+    let e = quant_u8_01(emissive * 0.125f32)
+    let f = quant_u8_01(hit_flash)
+    let mid = mesh_id & 0xFFu32
+    m | (e << 8u32) | (f << 16u32) | (mid << 24u32)
+}
+
+/// Packs `(tag12 [0..4095], optional bone_offset [0..4094], sdf_kind [0..3], sdf_hint [0..0.98])`
+/// into `ActorCullInput.tag12_bone12_sdf8`.
+pub fn pack_cull_tag_bone_sdf(
+    tag12: u32,
+    bone_offset: Option<u32>,
+    sdf_kind: u32,
+    sdf_mat_hint: f32,
+) -> u32 {
+    let t12 = tag12 & 0xFFFu32
+    let bslot = match bone_offset {
+        .None => 0u32
+        .Some(off) => if off >= 4094u32 { 4095u32 } else { off + 1u32 }
+    }
+    let sk = sdf_kind & 3u32
+    let hc = if sdf_mat_hint < 0.0f32 { 0.0f32 } else if sdf_mat_hint > 0.984f32 { 0.984f32 } else { sdf_mat_hint }
+    let h6 = std.f32.round(hc * 64.0f32).to_u32() & 0x3Fu32
+    t12 | (bslot << 12u32) | (sk << 24u32) | (h6 << 26u32)
+}
+
+@inline priv fn unpack_actor_draw_and_prev(
+    inp: ActorCullInput,
+) -> (pora_rhi.DrawInstance, pora_rhi.NanitePrevInstanceGpu) {
+    let inv255: f32 = 1.0f32 / 255.0f32
+    let r = (inp.albedo_rough_rgba8 & 0xFFu32).to_f32() * inv255
+    let g = ((inp.albedo_rough_rgba8 >> 8u32) & 0xFFu32).to_f32() * inv255
+    let b = ((inp.albedo_rough_rgba8 >> 16u32) & 0xFFu32).to_f32() * inv255
+    let rough = ((inp.albedo_rough_rgba8 >> 24u32) & 0xFFu32).to_f32() * inv255
+
+    let metal = (inp.pbr_flash_mesh_u32 & 0xFFu32).to_f32() * inv255
+    let emit = ((inp.pbr_flash_mesh_u32 >> 8u32) & 0xFFu32).to_f32() * (8.0f32 * inv255)
+    let flash = ((inp.pbr_flash_mesh_u32 >> 16u32) & 0xFFu32).to_f32() * inv255
+    let mesh_id = ((inp.pbr_flash_mesh_u32 >> 24u32) & 0xFFu32).to_f32()
+
+    let tag12 = inp.tag12_bone12_sdf8 & 0xFFFu32
+    let bslot = (inp.tag12_bone12_sdf8 >> 12u32) & 0xFFFu32
+    let packed_tag = if (inp.flags & CULL_ACTOR_FLAG_SKINNED) != 0u32 && bslot > 0u32 {
+        ((bslot << 12u32) | tag12).to_f32()
+    } else {
+        tag12.to_f32()
+    }
+    let prev_bone_f = if bslot > 0u32 { (bslot - 1u32).to_f32() } else { 0.0f32 }
+
+    let inst = pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([inp.pos_x, inp.pos_y, inp.pos_z, inp.yaw]),
+        scale_mesh: std.simd.f32x4.from_array([inp.scale_x, inp.scale_y, inp.scale_z, mesh_id]),
+        albedo_rough: std.simd.f32x4.from_array([r, g, b, rough]),
+        metal_emit_flash: std.simd.f32x4.from_array([metal, emit, flash, packed_tag]),
+    }
+    let prev = pora_rhi.NanitePrevInstanceGpu {
+        prev_pos_yaw: std.simd.f32x4.from_array([inp.prev_x, inp.prev_y, inp.prev_z, inp.prev_yaw]),
+        prev_scale_pad: std.simd.f32x4.from_array([inp.scale_x, inp.scale_y, inp.scale_z, prev_bone_f]),
+    }
+    (inst, prev)
+}
+
+@inline priv fn unpack_actor_sdf(inp: ActorCullInput) -> pora_rhi.SdfOccluderGpu {
+    let sdf_kind = (inp.tag12_bone12_sdf8 >> 24u32) & 3u32
+    let h6 = (inp.tag12_bone12_sdf8 >> 26u32) & 0x3Fu32
+    let mat_hint = h6.to_f32() * 0.015625f32
+    let sx = if inp.scale_x * 0.5f32 > 0.05f32 { inp.scale_x * 0.5f32 } else { 0.05f32 }
+    let sy = if inp.scale_y * 0.5f32 > 0.05f32 { inp.scale_y * 0.5f32 } else { 0.05f32 }
+    let sz = if inp.scale_z * 0.5f32 > 0.05f32 { inp.scale_z * 0.5f32 } else { 0.05f32 }
+
+    let hx = sx
+    let hy = sy
+    let hz = sz
+    let bound_r: f32 = 0.0f32
+
+    if sdf_kind == pora_rhi.SDF_KIND_CAPSULE_Y {
+        let r = if sx > sz { sx } else { sz }
+        let hh = if sy > r { sy } else { r }
+        hx = r
+        hy = hh
+        hz = r
+        bound_r = if r > hh { r } else { hh }
+    } else if sdf_kind == pora_rhi.SDF_KIND_CYLINDER_Y {
+        let r = if sx > sz { sx } else { sz }
+        hx = r
+        hy = sy
+        hz = r
+        bound_r = std.f32.sqrt(r * r + sy * sy)
+    } else if sdf_kind == pora_rhi.SDF_KIND_SPHERE {
+        let r = if sx > sy { (if sx > sz { sx } else { sz }) } else { (if sy > sz { sy } else { sz }) }
+        hx = r
+        hy = r
+        hz = r
+        bound_r = r
+    } else {
+        bound_r = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+    }
+
+    let kind_hint = sdf_kind.to_f32() + mat_hint
+    pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.from_array([inp.pos_x, inp.pos_y, inp.pos_z, bound_r]),
+        half_extents_kind: std.simd.f32x4.from_array([hx, hy, hz, kind_hint]),
+    }
+}
+
+/// Single-threaded Pure-Blood (`caps: []`, WASM32 + VM-fuzz safe) frustum/distance culler and
+/// `DrawInstance` / `NanitePrevInstanceGpu` / `SdfOccluderGpu` batch extractor (0 heap allocations).
+/// Matches `pora_jobs.parallel_extract_instances_and_sdf` **100% bit-for-bit** in exact input order!
+pub fn extract_cull_batch_serial(
+    inputs: [ActorCullInput],
+    params: SceneCullParams,
+    mut out_instances: [pora_rhi.DrawInstance],
+    mut out_prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+    mut out_sdf: [pora_rhi.SdfOccluderGpu],
+    mut out_vis_flags: [u32],
+) -> SceneExtractSummary {
+    let n = inputs.len()
+    let inst_lim = std.num.min(
+        params.max_instances.to_u64(),
+        std.num.min(out_instances.len(), out_prev_instances.len()),
+    )
+    let sdf_lim = std.num.min(params.max_sdf_occluders.to_u64(), out_sdf.len())
+    let vis_flags_len = out_vis_flags.len()
+
+    let vis_cursor: u64 = 0u64
+    let sdf_cursor: u64 = 0u64
+    let culled: u32 = 0u32
+
+    for i in 0u64..n {
+        let inp = inputs[i]
+        let dx = inp.pos_x - params.cam_x
+        let dy = inp.pos_y - params.cam_y
+        let dz = inp.pos_z - params.cam_z
+        let d2 = dx * dx + dy * dy + dz * dz
+        let dist = std.f32.sqrt(d2 + 1.0e-6f32)
+
+        let visible = true
+        if (inp.flags & CULL_ACTOR_FLAG_ALWAYS_VIS) == 0u32 {
+            if dist > params.max_dist + inp.bound_radius {
+                visible = false
+            } else if dist > inp.bound_radius * 2.0f32 {
+                let dot = (dx * params.fwd_x + dy * params.fwd_y + dz * params.fwd_z) / dist
+                if dot < params.cos_half_fov {
+                    visible = false
+                }
+            }
+        }
+
+        let emit_sdf = visible
+            && (inp.flags & CULL_ACTOR_FLAG_EMIT_SDF) != 0u32
+            && dist <= params.sdf_max_dist + inp.bound_radius
+
+        if i < vis_flags_len {
+            let vf = (if visible { VIS_FLAG_VISIBLE } else { 0u32 })
+                | (if emit_sdf { VIS_FLAG_EMIT_SDF } else { 0u32 })
+            out_vis_flags[i] = vf
+        }
+
+        if visible {
+            if vis_cursor < inst_lim {
+                let (inst, prev) = unpack_actor_draw_and_prev(inp)
+                out_instances[vis_cursor] = inst
+                out_prev_instances[vis_cursor] = prev
+                vis_cursor += 1u64
+            }
+            if emit_sdf && sdf_cursor < sdf_lim {
+                out_sdf[sdf_cursor] = unpack_actor_sdf(inp)
+                sdf_cursor += 1u64
+            }
+        } else {
+            culled += 1u32
+        }
+    }
+
+    SceneExtractSummary {
+        visible_instances: vis_cursor.to_u32(),
+        culled_instances: culled,
+        sdf_emitted: sdf_cursor.to_u32(),
+        total_evaluated: n.to_u32(),
+    }
+}
+
+/// Exact IEEE-754 bitwise 64-bit FNV-1a checksum over all extracted scene buffers.
+/// Matches `pora_jobs_parallel_extract_instances_and_sdf`'s `out_stats.output_fnv64` bit-for-bit!
+@overflow(wrap)
+pub fn fnv1a_extract_outputs_bits(
+    instances: [pora_rhi.DrawInstance],
+    prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+    vis_count: u32,
+    sdf: [pora_rhi.SdfOccluderGpu],
+    sdf_count: u32,
+    vis_flags: [u32],
+    total_count: u32,
+) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+
+    let vn = std.num.min(vis_count.to_u64(), std.num.min(instances.len(), prev_instances.len()))
+    for i in 0u64..vn {
+        let a0 = std.simd.f32x4.to_array(instances[i].pos_yaw)
+        let a1 = std.simd.f32x4.to_array(instances[i].scale_mesh)
+        let a2 = std.simd.f32x4.to_array(instances[i].albedo_rough)
+        let a3 = std.simd.f32x4.to_array(instances[i].metal_emit_flash)
+        let p0 = std.simd.f32x4.to_array(prev_instances[i].prev_pos_yaw)
+        let p1 = std.simd.f32x4.to_array(prev_instances[i].prev_scale_pad)
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(a0[k]).to_u64()) * prime }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(a1[k]).to_u64()) * prime }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(a2[k]).to_u64()) * prime }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(a3[k]).to_u64()) * prime }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(p0[k]).to_u64()) * prime }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(p1[k]).to_u64()) * prime }
+    }
+
+    let sn = std.num.min(sdf_count.to_u64(), sdf.len())
+    for i in 0u64..sn {
+        let c0 = std.simd.f32x4.to_array(sdf[i].center_radius)
+        let c1 = std.simd.f32x4.to_array(sdf[i].half_extents_kind)
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(c0[k]).to_u64()) * prime }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(c1[k]).to_u64()) * prime }
+    }
+
+    let fn_lim = std.num.min(total_count.to_u64(), vis_flags.len())
+    for i in 0u64..fn_lim {
+        h = (h ^ vis_flags[i].to_u64()) * prime
+    }
+    h
+}

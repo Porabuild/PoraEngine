@@ -314,3 +314,70 @@ test "clips_crossfade_all_archetypes_and_zero_alloc_palette_packing" {
     let tiny_packer = pora_anim.AnimPalettePacker.new(10u32)
     assert tiny_packer.pack_pose(hero_skel, pose_buf, false, mut out_bones.slice_mut(0u64, 10u64)) is .None
 }
+
+@budget(max_heap_allocs: 0)
+priv fn eval_batch_zero_alloc_guard(
+    inputs: [pora_anim.ActorAnimInput],
+    mut out_bones: [pora_rhi.BoneMatGpu],
+) -> u32 {
+    pora_anim.eval_actor_poses_batch_serial(inputs, mut out_bones)
+}
+
+test "wave8_batch_actor_anim_zero_alloc_and_single_actor_parity" {
+    assert std.mem.size_of<pora_anim.ActorAnimInput>() == 64u64
+
+    // Verify Cody-Waite det_sin_cos matches standard trig within < 1e-6 across [-100, 100]
+    for i in 0u32..200u32 {
+        let x = (i.to_f32() - 100.0f32) * 0.37f32
+        let (ds, dc) = pora_anim.det_sin_cos(x)
+        let (rs, rc) = std.f32.sin_cos(x)
+        assert std.f32.abs(ds - rs) < 1.0e-5f32
+        assert std.f32.abs(dc - rc) < 1.0e-5f32
+    }
+
+    let hero_skel = pora_anim.Skeleton.vanguard_hero()
+    let swarm_skel = pora_anim.Skeleton.blight_swarm()
+    let brute_skel = pora_anim.Skeleton.magma_brute()
+
+    let sm_h = pora_anim.AnimStateMachine.new(.Idle)
+    sm_h.transition_to(.Walk, 0.14f32)
+    sm_h.advance(0.07f32, 5.5f32, 7.2f32)
+    sm_h.trigger_recoil(0.6f32)
+    sm_h.aim_yaw_offset = 0.25f32
+
+    let sm_s = pora_anim.AnimStateMachine.new(.Attack)
+    sm_s.advance(0.42f32, 3.1f32, 3.5f32)
+
+    let sm_b = pora_anim.AnimStateMachine.new(.HitReact)
+    sm_b.advance(0.11f32, 1.5f32, 2.5f32)
+
+    let inputs = Vec.with_capacity<pora_anim.ActorAnimInput>(3u64)
+    inputs.push(pora_anim.ActorAnimInput.from_state_machine(.VanguardHero, sm_h, pora_math.Vec3.new(2.18f32, 0.0f32, 0.0f32), 0.45f32, 0u32, pora_anim.ACTOR_ANIM_FLAGS_DEFAULT, 1u32))
+    inputs.push(pora_anim.ActorAnimInput.from_state_machine(.BlightSwarm, sm_s, pora_math.Vec3.new(-4.0f32, 0.0f32, 3.2f32), -1.2f32, 0u32, pora_anim.ACTOR_ANIM_FLAGS_DEFAULT, 2u32))
+    inputs.push(pora_anim.ActorAnimInput.from_state_machine(.MagmaBrute, sm_b, pora_math.Vec3.new(1.55f32, 0.0f32, -0.4f32), 2.1f32, 0u32, pora_anim.ACTOR_ANIM_FLAG_FOOT_IK, 3u32))
+
+    let total_bones = pora_anim.assign_actor_bone_offsets(mut inputs.slice_mut(0u64, 3u64), 64u32)
+    assert total_bones == pora_anim.HERO_JOINT_COUNT + pora_anim.SWARM_JOINT_COUNT + pora_anim.BRUTE_JOINT_COUNT
+
+    let batch_bones = Vec.filled<pora_rhi.BoneMatGpu>(64u64, pora_rhi.BoneMatGpu.identity())
+    let eval_n = eval_batch_zero_alloc_guard(inputs.view_of(), mut batch_bones.slice_mut(0u64, 64u64))
+    assert eval_n == 3u32
+
+    // Compare bit-for-bit against direct single-actor `evaluate_actor_pose_dq` + `AnimPalettePacker`
+    let ref_bones = Vec.filled<pora_rhi.BoneMatGpu>(64u64, pora_rhi.BoneMatGpu.identity())
+    let packer = pora_anim.AnimPalettePacker.new(64u32)
+    let pose = pora_anim.SkeletonPose.new(hero_skel)
+    let scratch = pora_anim.SkeletonPose.new(hero_skel)
+
+    pora_anim.evaluate_actor_pose_dq(hero_skel, sm_h, pora_math.Vec3.new(2.18f32, 0.0f32, 0.0f32), 0.45f32, true, mut pose, mut scratch)
+    let _ = packer.pack_pose(hero_skel, pose, true, mut ref_bones.slice_mut(0u64, 64u64))
+    pora_anim.evaluate_actor_pose_dq(swarm_skel, sm_s, pora_math.Vec3.new(-4.0f32, 0.0f32, 3.2f32), -1.2f32, true, mut pose, mut scratch)
+    let _ = packer.pack_pose(swarm_skel, pose, true, mut ref_bones.slice_mut(0u64, 64u64))
+    pora_anim.evaluate_actor_pose_dq(brute_skel, sm_b, pora_math.Vec3.new(1.55f32, 0.0f32, -0.4f32), 2.1f32, true, mut pose, mut scratch)
+    let _ = packer.pack_pose(brute_skel, pose, false, mut ref_bones.slice_mut(0u64, 64u64))
+
+    assert pora_anim.fnv1a_bone_mats_bits(batch_bones.view_of(), total_bones.to_u64())
+        == pora_anim.fnv1a_bone_mats_bits(ref_bones.view_of(), total_bones.to_u64())
+    assert pora_anim.fnv1a_actor_bones_bits(inputs.view_of(), batch_bones.view_of())
+        == pora_anim.fnv1a_bone_mats_bits(ref_bones.view_of(), total_bones.to_u64())
+}

@@ -4,6 +4,10 @@ Package {
     caps: []
     deps: [
         Dep { name: "pora_math" }
+        Dep { name: "pora_rhi" }
+        Dep { name: "pora_anim" }
+        Dep { name: "pora_physics" }
+        Dep { name: "pora_scene" }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["pora_jobs_*"]

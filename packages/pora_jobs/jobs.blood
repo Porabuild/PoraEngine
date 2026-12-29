@@ -1,5 +1,10 @@
 /// Pora Engine — Deterministic Multi-Threaded Work-Stealing Job System (`pora_jobs`).
 /// Strictly native-only (`allow_ffi: true` for native consumers; NEVER imported by `pora_web`).
+/// Wave 8 Production Batch Workloads:
+///   - `parallel_eval_actor_poses_and_ik`: DualQuat FK + 2-bone foot-locking IK + `BoneMatGpu` packing
+///   - `parallel_extract_instances_and_sdf`: 2-phase chunk prefix-sum `DrawInstance` / `NanitePrevInstanceGpu` / `SdfOccluderGpu`
+///   - `parallel_step_destruction_and_foliage`: Unified fractured masonry debris + wind foliage solver
+///   - `JobRuntime`: Persistent ref-counted session pool with zero per-frame thread creation & live metrics
 namespace pora_jobs
 
 /// 48-byte C-aligned per-entity compute input (matches `PoraJobEntityIn`).
@@ -93,6 +98,33 @@ pub fn JobDispatchStats.zeroed() -> JobDispatchStats {
     }
 }
 
+/// 48-byte C-aligned cumulative session runtime telemetry (matches `PoraJobRuntimeMetrics`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct JobRuntimeMetrics {
+    pub mt_worker_threads: u32
+    pub hw_cores: u32
+    pub active_workers_last: u32
+    pub pad0: u32
+    pub jobs_executed: u64
+    pub dispatches_total: u64
+    pub steals: u64
+    pub parallel_eval_us: u64
+}
+
+pub fn JobRuntimeMetrics.zeroed() -> JobRuntimeMetrics {
+    JobRuntimeMetrics {
+        mt_worker_threads: 0u32,
+        hw_cores: 0u32,
+        active_workers_last: 0u32,
+        pad0: 0u32,
+        jobs_executed: 0u64,
+        dispatches_total: 0u64,
+        steals: 0u64,
+        parallel_eval_us: 0u64,
+    }
+}
+
 @derive(Show, Eq)
 pub struct JobsError {
     pub message: str
@@ -105,6 +137,10 @@ pub extern service NativeJobs {
     fn pool_threads(pool_handle: u64) -> u32 = "pora_jobs_pool_threads"
     fn pool_last_stats(pool_handle: u64, mut out_stats: JobDispatchStats) = "pora_jobs_pool_last_stats"
     fn pool_destroy(pool_handle: u64) = "pora_jobs_pool_destroy"
+    fn runtime_acquire(requested_threads: u32) -> u64 = "pora_jobs_runtime_acquire"
+    fn runtime_release(pool_handle: u64) = "pora_jobs_runtime_release"
+    fn runtime_metrics(pool_handle: u64, mut out_metrics: JobRuntimeMetrics) = "pora_jobs_runtime_metrics"
+    fn report_speedup(actors: u32, threads: u32, t1_us: u64, tn_us: u64, active_workers: u32, fnv64: u64) = "pora_jobs_report_speedup"
     fn parallel_transform_cull_ik(
         pool_handle: u64,
         in_entities: [JobEntityIn],
@@ -122,6 +158,34 @@ pub extern service NativeJobs {
         grain_size: u32,
         mut out_stats: JobDispatchStats,
     ) -> u32 = "pora_jobs_parallel_broadphase_cull"
+    fn parallel_eval_actor_poses_and_ik(
+        pool_handle: u64,
+        inputs: [pora_anim.ActorAnimInput],
+        mut out_bones: [pora_rhi.BoneMatGpu],
+        grain_size: u32,
+        mut out_stats: JobDispatchStats,
+    ) -> u32 = "pora_jobs_parallel_eval_actor_poses_and_ik"
+    fn parallel_extract_instances_and_sdf(
+        pool_handle: u64,
+        inputs: [pora_scene.ActorCullInput],
+        params: pora_scene.SceneCullParams,
+        mut out_instances: [pora_rhi.DrawInstance],
+        mut out_prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+        mut out_sdf: [pora_rhi.SdfOccluderGpu],
+        mut out_vis_flags: [u32],
+        grain_size: u32,
+        mut out_summary: pora_scene.SceneExtractSummary,
+        mut out_stats: JobDispatchStats,
+    ) -> u32 = "pora_jobs_parallel_extract_instances_and_sdf"
+    fn parallel_step_destruction_and_foliage(
+        pool_handle: u64,
+        mut chunks: [pora_physics.DebrisChunkState],
+        debris_params: pora_physics.DebrisStepParams,
+        mut tufts: [pora_physics.FoliageTuftState],
+        foliage_params: pora_physics.FoliageStepParams,
+        grain_size: u32,
+        mut out_stats: JobDispatchStats,
+    ) -> u32 = "pora_jobs_parallel_step_destruction_and_foliage"
 }
 
 pub fn hw_core_count() -> u32 needs { NativeJobs } {
@@ -131,6 +195,11 @@ pub fn hw_core_count() -> u32 needs { NativeJobs } {
 /// Returns `min(hw_cores, 4)` (or `PORA_THREADS` override in `1..16`).
 pub fn default_thread_count() -> u32 needs { NativeJobs } {
     NativeJobs.default_threads()
+}
+
+/// Logs exact multi-core wall-clock `us` and speedup telemetry (captured by `blood test --show-output`).
+pub fn report_speedup(actors: u32, threads: u32, t1_us: u64, tn_us: u64, active_workers: u32, fnv64: u64) needs { NativeJobs } {
+    NativeJobs.report_speedup(actors, threads, t1_us, tn_us, active_workers, fnv64)
 }
 
 /// Pure-Blood helper computing deterministic disjoint index ranges `[start, end)` for `parallel_for`.
@@ -181,7 +250,7 @@ pub fn fnv1a_instance_output_bits(out: [JobInstanceOut]) -> u64 {
     h
 }
 
-/// Linear handle to a cross-OS lock-free work-stealing thread pool (guarantees zero orphan threads).
+/// Linear handle to a dedicated cross-OS lock-free work-stealing thread pool (guarantees zero orphan threads).
 pub linear struct JobPool {
     priv handle: u64
     pub threads: u32
@@ -206,6 +275,12 @@ pub fn JobPool.last_stats(p: JobPool) -> JobDispatchStats needs { NativeJobs } {
     let st = JobDispatchStats.zeroed()
     NativeJobs.pool_last_stats(p.handle, mut st)
     st
+}
+
+pub fn JobPool.metrics(p: JobPool) -> JobRuntimeMetrics needs { NativeJobs } {
+    let m = JobRuntimeMetrics.zeroed()
+    NativeJobs.runtime_metrics(p.handle, mut m)
+    m
 }
 
 /// Dispatches deterministic parallel transform + 2-bone IK + frustum cull across the work-stealing pool.
@@ -235,10 +310,174 @@ pub fn JobPool.parallel_broadphase_cull(
     st
 }
 
+/// Evaluates articulated DualQuat skeletal poses + 2-bone analytical foot-locking IK + `BoneMatGpu`
+/// packing across `N` combat actors in parallel, writing directly to disjoint output bone slices.
+/// Produces **100% bit-identical** output to `pora_anim.eval_actor_poses_batch_serial`!
+pub fn JobPool.parallel_eval_actor_poses_and_ik(
+    p: JobPool,
+    inputs: [pora_anim.ActorAnimInput],
+    mut out_bones: [pora_rhi.BoneMatGpu],
+    grain_size: u32,
+) -> (u32, JobDispatchStats) needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik(p.handle, inputs, mut out_bones, grain_size, mut st)
+    (evaluated, st)
+}
+
+/// Extracts `DrawInstance[]`, `NanitePrevInstanceGpu[]`, and `SdfOccluderGpu[]` + frustum/distance
+/// culling across worker threads in exact deterministic actor order via 2-phase chunk prefix-sum.
+/// Produces **100% bit-identical** output to `pora_scene.extract_cull_batch_serial`!
+pub fn JobPool.parallel_extract_instances_and_sdf(
+    p: JobPool,
+    inputs: [pora_scene.ActorCullInput],
+    params: pora_scene.SceneCullParams,
+    mut out_instances: [pora_rhi.DrawInstance],
+    mut out_prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+    mut out_sdf: [pora_rhi.SdfOccluderGpu],
+    mut out_vis_flags: [u32],
+    grain_size: u32,
+) -> (pora_scene.SceneExtractSummary, JobDispatchStats) needs { NativeJobs } {
+    let summary = pora_scene.SceneExtractSummary.zeroed()
+    let st = JobDispatchStats.zeroed()
+    let _ = NativeJobs.parallel_extract_instances_and_sdf(
+        p.handle,
+        inputs,
+        params,
+        mut out_instances,
+        mut out_prev_instances,
+        mut out_sdf,
+        mut out_vis_flags,
+        grain_size,
+        mut summary,
+        mut st,
+    )
+    (summary, st)
+}
+
+/// Steps fractured masonry debris chunks + wind-animated foliage tufts together in parallel across
+/// worker threads via Chase-Lev work-stealing.
+/// Produces **100% bit-identical** output to `pora_physics.step_destruction_and_foliage_serial`!
+pub fn JobPool.parallel_step_destruction_and_foliage(
+    p: JobPool,
+    mut chunks: [pora_physics.DebrisChunkState],
+    debris_params: pora_physics.DebrisStepParams,
+    mut tufts: [pora_physics.FoliageTuftState],
+    foliage_params: pora_physics.FoliageStepParams,
+    grain_size: u32,
+) -> JobDispatchStats needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    let _ = NativeJobs.parallel_step_destruction_and_foliage(
+        p.handle,
+        mut chunks,
+        debris_params,
+        mut tufts,
+        foliage_params,
+        grain_size,
+        mut st,
+    )
+    st
+}
+
 /// Gracefully wakes and joins every background worker thread (zero orphan threads!).
 pub fn JobPool.destroy(move p: JobPool) needs { NativeJobs } {
     let JobPool { handle, .. } = move p
     if handle != 0u64 {
         NativeJobs.pool_destroy(handle)
+    }
+}
+
+/// Linear handle to the reusable persistent session `PoraJobPool` (`JobRuntime`).
+/// Reuses live OS worker threads across frames (zero per-frame thread creation) and guarantees
+/// deterministic ref-counted join on `shutdown` (zero orphan threads!).
+pub linear struct JobRuntime {
+    priv handle: u64
+    pub threads: u32
+}
+
+/// Acquires (or reuses) the persistent session pool with `min(hw_cores, 4)` (or `PORA_THREADS`) workers.
+pub fn JobRuntime.acquire_default() -> JobRuntime needs { NativeJobs } fails { JobsError } {
+    JobRuntime.acquire(0u32)?
+}
+
+/// Acquires (or reuses) the persistent session pool (`0` = default `min(hw_cores, 4)`).
+pub fn JobRuntime.acquire(requested_threads: u32) -> JobRuntime needs { NativeJobs } fails { JobsError } {
+    let h = NativeJobs.runtime_acquire(requested_threads)
+    if h == 0u64 {
+        fail JobsError { message: "failed to acquire persistent pora_jobs session runtime" }
+    }
+    let nt = NativeJobs.pool_threads(h)
+    JobRuntime { handle: h, threads: nt }
+}
+
+pub fn JobRuntime.metrics(rt: JobRuntime) -> JobRuntimeMetrics needs { NativeJobs } {
+    let m = JobRuntimeMetrics.zeroed()
+    NativeJobs.runtime_metrics(rt.handle, mut m)
+    m
+}
+
+pub fn JobRuntime.parallel_eval_actor_poses_and_ik(
+    rt: JobRuntime,
+    inputs: [pora_anim.ActorAnimInput],
+    mut out_bones: [pora_rhi.BoneMatGpu],
+    grain_size: u32,
+) -> (u32, JobDispatchStats) needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik(rt.handle, inputs, mut out_bones, grain_size, mut st)
+    (evaluated, st)
+}
+
+pub fn JobRuntime.parallel_extract_instances_and_sdf(
+    rt: JobRuntime,
+    inputs: [pora_scene.ActorCullInput],
+    params: pora_scene.SceneCullParams,
+    mut out_instances: [pora_rhi.DrawInstance],
+    mut out_prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+    mut out_sdf: [pora_rhi.SdfOccluderGpu],
+    mut out_vis_flags: [u32],
+    grain_size: u32,
+) -> (pora_scene.SceneExtractSummary, JobDispatchStats) needs { NativeJobs } {
+    let summary = pora_scene.SceneExtractSummary.zeroed()
+    let st = JobDispatchStats.zeroed()
+    let _ = NativeJobs.parallel_extract_instances_and_sdf(
+        rt.handle,
+        inputs,
+        params,
+        mut out_instances,
+        mut out_prev_instances,
+        mut out_sdf,
+        mut out_vis_flags,
+        grain_size,
+        mut summary,
+        mut st,
+    )
+    (summary, st)
+}
+
+pub fn JobRuntime.parallel_step_destruction_and_foliage(
+    rt: JobRuntime,
+    mut chunks: [pora_physics.DebrisChunkState],
+    debris_params: pora_physics.DebrisStepParams,
+    mut tufts: [pora_physics.FoliageTuftState],
+    foliage_params: pora_physics.FoliageStepParams,
+    grain_size: u32,
+) -> JobDispatchStats needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    let _ = NativeJobs.parallel_step_destruction_and_foliage(
+        rt.handle,
+        mut chunks,
+        debris_params,
+        mut tufts,
+        foliage_params,
+        grain_size,
+        mut st,
+    )
+    st
+}
+
+/// Releases this session handle; joins all worker threads cleanly when the last handle shuts down.
+pub fn JobRuntime.shutdown(move rt: JobRuntime) needs { NativeJobs } {
+    let JobRuntime { handle, .. } = move rt
+    if handle != 0u64 {
+        NativeJobs.runtime_release(handle)
     }
 }
