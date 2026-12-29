@@ -155,7 +155,7 @@ pub fn solve_two_bone_ik(
     world_pos: pora_math.Vec3,
     world_yaw: f32,
 ) -> (f32, f32) {
-    let (s, c) = std.f32.sin_cos(world_yaw)
+    let (s, c) = det_sin_cos(world_yaw)
     let wx = local_p.x * c + local_p.z * s + world_pos.x
     let wz = -local_p.x * s + local_p.z * c + world_pos.z
     (wx, wz)
@@ -269,8 +269,8 @@ pub fn apply_foot_locking_ik_dq(
     let l_planted_y = l_ground_local + skel.foot_sole_offset_y
     let r_planted_y = r_ground_local + skel.foot_sole_offset_y
 
-    let l_target_y = std.f32.max(l_planted_y, std.f32.lerp(l_fk_foot.y, l_planted_y, lw))
-    let r_target_y = std.f32.max(r_planted_y, std.f32.lerp(r_fk_foot.y, r_planted_y, rw))
+    let l_target_y = det_max(l_planted_y, det_lerp(l_fk_foot.y, l_planted_y, lw))
+    let r_target_y = det_max(r_planted_y, det_lerp(r_fk_foot.y, r_planted_y, rw))
 
     let l_target = pora_math.Vec3.new(l_fk_foot.x, l_target_y, l_fk_foot.z)
     let r_target = pora_math.Vec3.new(r_fk_foot.x, r_target_y, r_fk_foot.z)

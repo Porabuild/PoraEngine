@@ -140,9 +140,9 @@ pub fn AnimStateMachine.select_combat_clip(
 priv fn set_jrot(mut out: SkeletonPose, joint: u32, px: f32, py: f32, pz: f32) {
     let idx = joint.to_u64()
     if idx >= 12u64 { return }
-    let (sp, cp) = std.f32.sin_cos(px * 0.5f32)
-    let (sy, cy) = std.f32.sin_cos(py * 0.5f32)
-    let (sr, cr) = std.f32.sin_cos(pz * 0.5f32)
+    let (sp, cp) = det_sin_cos(px * 0.5f32)
+    let (sy, cy) = det_sin_cos(py * 0.5f32)
+    let (sr, cr) = det_sin_cos(pz * 0.5f32)
     let qx = pora_math.Quat { x: sp, y: 0.0f32, z: 0.0f32, w: cp }
     let qy = pora_math.Quat { x: 0.0f32, y: sy, z: 0.0f32, w: cy }
     let qz = pora_math.Quat { x: 0.0f32, y: 0.0f32, z: sr, w: cr }
@@ -208,8 +208,8 @@ priv fn sample_vanguard_clip(
 
     match clip {
         .Idle => {
-            let breath = std.f32.sin(t * 2.4f32)
-            let scan = std.f32.sin(t * 0.9f32)
+            let breath = det_sin(t * 2.4f32)
+            let scan = det_sin(t * 0.9f32)
             set_pelvis(mut out, 0.0f32, breath * 0.012f32, 0.0f32, 0.02f32, scan * 0.03f32, 0.0f32)
             set_torso(mut out, -0.03f32 + breath * 0.025f32 - rec * 0.09f32, aim * 0.55f32 - scan * 0.04f32, 0.0f32, -breath * 0.015f32, aim * 0.35f32 + scan * 0.14f32, 0.0f32)
             set_jrot(mut out, JOINT_L_ARM, 0.06f32 + breath * 0.02f32 - rec * 0.12f32, 0.06f32, 0.03f32)
@@ -217,15 +217,15 @@ priv fn sample_vanguard_clip(
             set_weapon(mut out, rec * 0.075f32, rec * 0.14f32, 0.0f32)
         }
         .Walk => {
-            let amp = std.f32.clamp(0.35f32 + spd * 0.65f32, 0.25f32, 1.15f32)
-            let (s, c) = std.f32.sin_cos(t * (6.2f32 + spd * 3.0f32))
+            let amp = det_clamp(0.35f32 + spd * 0.65f32, 0.25f32, 1.15f32)
+            let (s, c) = det_sin_cos(t * (6.2f32 + spd * 3.0f32))
             let bob = std.f32.abs(c) * 0.055f32 * amp
 
             set_pelvis(mut out, s * 0.045f32 * amp, -0.035f32 * amp + bob, 0.0f32, -0.08f32 * amp, s * 0.12f32 * amp, -s * 0.045f32 * amp)
             set_torso(mut out, -0.06f32 * amp - rec * 0.08f32, aim * 0.60f32 - s * 0.17f32 * amp, s * 0.055f32 * amp, 0.08f32 * amp, aim * 0.30f32 + s * 0.05f32 * amp, 0.0f32)
 
-            let l_knee = std.f32.max(0.08f32, (0.35f32 + 0.55f32 * std.f32.max(0.0f32, c) + 0.25f32 * std.f32.max(0.0f32, s)) * amp)
-            let r_knee = std.f32.max(0.08f32, (0.35f32 + 0.55f32 * std.f32.max(0.0f32, -c) + 0.25f32 * std.f32.max(0.0f32, -s)) * amp)
+            let l_knee = det_max(0.08f32, (0.35f32 + 0.55f32 * det_max(0.0f32, c) + 0.25f32 * det_max(0.0f32, s)) * amp)
+            let r_knee = det_max(0.08f32, (0.35f32 + 0.55f32 * det_max(0.0f32, -c) + 0.25f32 * det_max(0.0f32, -s)) * amp)
             set_legs(mut out, s * 0.56f32 * amp, -l_knee, -s * 0.56f32 * amp, -r_knee, 0.02f32)
 
             set_jrot(mut out, JOINT_L_ARM, 0.12f32 - s * 0.09f32 * amp - rec * 0.10f32, 0.10f32, 0.04f32)
@@ -237,7 +237,7 @@ priv fn sample_vanguard_clip(
         }
         .Dash => {
             let u = smoothstep01(t * 5.0f32)
-            let flutter = std.f32.sin(t * 24.0f32) * 0.03f32
+            let flutter = det_sin(t * 24.0f32) * 0.03f32
             set_pelvis(mut out, 0.0f32, -0.15f32 * u, -0.10f32 * u, -0.28f32 * u, 0.16f32 * u, 0.0f32)
             set_torso(mut out, -0.24f32 * u, -0.18f32 * u + aim * 0.35f32, -0.06f32 * u, 0.38f32 * u, aim * 0.25f32, 0.0f32)
             set_legs(mut out, 0.72f32 * u + flutter, -0.92f32 * u, -0.68f32 * u - flutter, -0.42f32 * u, 0.05f32)
@@ -248,7 +248,7 @@ priv fn sample_vanguard_clip(
             r_lock = 0.25f32
         }
         .Attack => {
-            let kick = std.f32.max(rec, std.f32.max(0.0f32, std.f32.sin(t * 12.0f32)) * 0.85f32)
+            let kick = det_max(rec, det_max(0.0f32, det_sin(t * 12.0f32)) * 0.85f32)
             set_pelvis(mut out, 0.0f32, -0.06f32, 0.0f32, -0.08f32, -0.20f32, 0.0f32)
             set_torso(mut out, -0.06f32 + kick * 0.14f32, 0.22f32 + aim * 0.6f32, 0.0f32, 0.08f32 - kick * 0.06f32, aim * 0.3f32, 0.0f32)
             set_legs(mut out, 0.24f32, -0.34f32, -0.22f32, -0.28f32, 0.08f32)
@@ -257,7 +257,7 @@ priv fn sample_vanguard_clip(
             set_weapon(mut out, kick * 0.11f32, kick * 0.20f32, 0.0f32)
         }
         .HitReact => {
-            let env = std.f32.sin(std.f32.min(1.0f32, t * 4.5f32) * std.f32.PI)
+            let env = det_sin(det_min(1.0f32, t * 4.5f32) * DET_PI)
             set_pelvis(mut out, 0.0f32, -0.09f32 * env, 0.08f32 * env, 0.16f32 * env, -0.18f32 * env, 0.08f32 * env)
             set_torso(mut out, 0.32f32 * env, -0.26f32 * env, 0.12f32 * env, 0.28f32 * env, 0.22f32 * env, -0.14f32 * env)
             set_jrot(mut out, JOINT_L_ARM, 0.45f32 * env, 0.25f32 * env, 0.30f32 * env)
@@ -288,20 +288,20 @@ priv fn sample_blight_clip(
 
     match clip {
         .Idle => {
-            let heave = std.f32.sin(t * 4.2f32)
-            let twitch = std.f32.sin(t * 9.5f32) * 0.05f32
+            let heave = det_sin(t * 4.2f32)
+            let twitch = det_sin(t * 9.5f32) * 0.05f32
             set_pelvis(mut out, 0.0f32, heave * 0.025f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-            set_torso(mut out, -0.08f32 + heave * 0.07f32, twitch, 0.0f32, 0.06f32 - heave * 0.05f32, std.f32.sin(t * 2.1f32) * 0.22f32, 0.0f32)
+            set_torso(mut out, -0.08f32 + heave * 0.07f32, twitch, 0.0f32, 0.06f32 - heave * 0.05f32, det_sin(t * 2.1f32) * 0.22f32, 0.0f32)
             set_arms(mut out, 0.12f32 + heave * 0.08f32, 0.12f32 - heave * 0.08f32, 0.0f32, 0.14f32)
             set_distal_pair(mut out, JOINT_SWARM_L_CLAW, JOINT_SWARM_R_CLAW, 0.15f32 + twitch * 2.0f32, 0.15f32 - twitch * 2.0f32, 0.0f32)
         }
         .Walk => {
-            let amp = std.f32.clamp(0.45f32 + spd * 0.65f32, 0.35f32, 1.25f32)
-            let (s, c) = std.f32.sin_cos(t * (9.5f32 + spd * 4.0f32))
+            let amp = det_clamp(0.45f32 + spd * 0.65f32, 0.35f32, 1.25f32)
+            let (s, c) = det_sin_cos(t * (9.5f32 + spd * 4.0f32))
 
             set_pelvis(mut out, s * 0.055f32 * amp, -0.05f32 * amp + std.f32.abs(c) * 0.065f32 * amp, 0.0f32, -0.18f32 * amp, s * 0.18f32 * amp, -s * 0.10f32 * amp)
             set_torso(mut out, -0.22f32 * amp + c * 0.06f32, -s * 0.24f32 * amp, s * 0.12f32 * amp, 0.26f32 * amp, s * 0.12f32 * amp, -s * 0.08f32 * amp)
-            set_legs(mut out, s * 0.68f32 * amp, 0.30f32 * amp + std.f32.max(0.0f32, c) * 0.50f32 * amp, -s * 0.68f32 * amp, 0.30f32 * amp + std.f32.max(0.0f32, -c) * 0.50f32 * amp, 0.06f32)
+            set_legs(mut out, s * 0.68f32 * amp, 0.30f32 * amp + det_max(0.0f32, c) * 0.50f32 * amp, -s * 0.68f32 * amp, 0.30f32 * amp + det_max(0.0f32, -c) * 0.50f32 * amp, 0.06f32)
             set_arms(mut out, -s * 0.55f32 * amp + 0.18f32, s * 0.55f32 * amp + 0.18f32, 0.12f32, 0.16f32)
             set_distal_pair(mut out, JOINT_SWARM_L_CLAW, JOINT_SWARM_R_CLAW, 0.30f32 - s * 0.35f32 * amp, 0.30f32 + s * 0.35f32 * amp, 0.0f32)
 
@@ -309,7 +309,7 @@ priv fn sample_blight_clip(
             r_lock = stride_foot_lock(-s, amp)
         }
         .Dash => {
-            let s = std.f32.sin(t * 14.0f32)
+            let s = det_sin(t * 14.0f32)
             set_pelvis(mut out, 0.0f32, -0.10f32 + std.f32.abs(s) * 0.08f32, 0.0f32, -0.34f32, 0.0f32, 0.0f32)
             set_torso(mut out, -0.32f32, s * 0.14f32, 0.0f32, 0.52f32, 0.0f32, 0.0f32)
             set_arms(mut out, 0.75f32, 0.75f32, 0.18f32, 0.12f32)
@@ -323,12 +323,12 @@ priv fn sample_blight_clip(
             let lunge = if frac < 0.35f32 {
                 -smoothstep01(frac / 0.35f32) * 0.85f32
             } else if frac < 0.72f32 {
-                std.f32.lerp(-0.85f32, 1.15f32, smoothstep01((frac - 0.35f32) / 0.37f32))
+                det_lerp(-0.85f32, 1.15f32, smoothstep01((frac - 0.35f32) / 0.37f32))
             } else {
-                std.f32.lerp(1.15f32, 0.0f32, smoothstep01((frac - 0.72f32) / 0.28f32))
+                det_lerp(1.15f32, 0.0f32, smoothstep01((frac - 0.72f32) / 0.28f32))
             }
             let air = if frac > 0.32f32 && frac < 0.78f32 {
-                std.f32.sin(((frac - 0.32f32) / 0.46f32) * std.f32.PI) * 0.22f32
+                det_sin(((frac - 0.32f32) / 0.46f32) * DET_PI) * 0.22f32
             } else {
                 0.0f32
             }
@@ -340,7 +340,7 @@ priv fn sample_blight_clip(
             r_lock = l_lock
         }
         .HitReact => {
-            let env = std.f32.sin(std.f32.min(1.0f32, t * 5.0f32) * std.f32.PI)
+            let env = det_sin(det_min(1.0f32, t * 5.0f32) * DET_PI)
             set_pelvis(mut out, 0.0f32, 0.0f32, 0.10f32 * env, 0.0f32, 0.0f32, 0.0f32)
             set_torso(mut out, 0.48f32 * env, 0.35f32 * env, -0.22f32 * env, 0.35f32 * env, -0.42f32 * env, 0.0f32)
             set_arms(mut out, 0.65f32 * env, 0.65f32 * env, 0.0f32, 0.55f32 * env)
@@ -369,14 +369,14 @@ priv fn sample_brute_clip(
 
     match clip {
         .Idle => {
-            let breath = std.f32.sin(t * 1.8f32)
+            let breath = det_sin(t * 1.8f32)
             set_pelvis(mut out, 0.0f32, breath * 0.022f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-            set_torso(mut out, -0.06f32 + breath * 0.05f32, 0.0f32, breath * 0.02f32, 0.04f32 - breath * 0.03f32, std.f32.sin(t * 0.7f32) * 0.14f32, 0.0f32)
+            set_torso(mut out, -0.06f32 + breath * 0.05f32, 0.0f32, breath * 0.02f32, 0.04f32 - breath * 0.03f32, det_sin(t * 0.7f32) * 0.14f32, 0.0f32)
             set_arms(mut out, breath * 0.06f32, breath * 0.06f32, 0.0f32, 0.10f32 + breath * 0.04f32)
         }
         .Walk => {
-            let amp = std.f32.clamp(0.40f32 + spd * 0.60f32, 0.30f32, 1.15f32)
-            let (s, c) = std.f32.sin_cos(t * (4.2f32 + spd * 1.8f32))
+            let amp = det_clamp(0.40f32 + spd * 0.60f32, 0.30f32, 1.15f32)
+            let (s, c) = det_sin_cos(t * (4.2f32 + spd * 1.8f32))
             let abs_s = std.f32.abs(s)
             let stomp_drop = abs_s * std.f32.sqrt(abs_s) * 0.075f32 * amp
 
@@ -385,9 +385,9 @@ priv fn sample_brute_clip(
             set_legs(
                 mut out,
                 s * 0.48f32 * amp,
-                -std.f32.max(0.06f32, (0.28f32 + 0.42f32 * std.f32.max(0.0f32, c)) * amp),
+                -det_max(0.06f32, (0.28f32 + 0.42f32 * det_max(0.0f32, c)) * amp),
                 -s * 0.48f32 * amp,
-                -std.f32.max(0.06f32, (0.28f32 + 0.42f32 * std.f32.max(0.0f32, -c)) * amp),
+                -det_max(0.06f32, (0.28f32 + 0.42f32 * det_max(0.0f32, -c)) * amp),
                 0.06f32,
             )
             set_arms(mut out, -s * 0.42f32 * amp, s * 0.42f32 * amp, 0.0f32, 0.14f32)
@@ -397,7 +397,7 @@ priv fn sample_brute_clip(
             r_lock = stride_foot_lock(-s, amp)
         }
         .Dash => {
-            let s = std.f32.sin(t * 7.5f32)
+            let s = det_sin(t * 7.5f32)
             set_pelvis(mut out, 0.0f32, -0.10f32, 0.0f32, -0.24f32, s * 0.12f32, -s * 0.08f32)
             set_torso(mut out, -0.34f32, -s * 0.16f32, s * 0.12f32, -0.18f32, 0.0f32, 0.0f32)
             set_arms(mut out, -0.48f32, -0.48f32, 0.0f32, 0.28f32)
@@ -418,14 +418,14 @@ priv fn sample_brute_clip(
                 pelv_drop = -0.05f32 * k
             } else if frac < 0.68f32 {
                 let k = smoothstep01((frac - 0.48f32) / 0.20f32)
-                arm_pitch = std.f32.lerp(2.15f32, -0.82f32, k)
-                spine_pitch = std.f32.lerp(0.34f32, -0.52f32, k)
-                pelv_drop = std.f32.lerp(-0.05f32, 0.22f32, k)
+                arm_pitch = det_lerp(2.15f32, -0.82f32, k)
+                spine_pitch = det_lerp(0.34f32, -0.52f32, k)
+                pelv_drop = det_lerp(-0.05f32, 0.22f32, k)
             } else {
                 let k = smoothstep01((frac - 0.68f32) / 0.32f32)
-                arm_pitch = std.f32.lerp(-0.82f32, 0.0f32, k)
-                spine_pitch = std.f32.lerp(-0.52f32, 0.0f32, k)
-                pelv_drop = std.f32.lerp(0.22f32, 0.0f32, k)
+                arm_pitch = det_lerp(-0.82f32, 0.0f32, k)
+                spine_pitch = det_lerp(-0.52f32, 0.0f32, k)
+                pelv_drop = det_lerp(0.22f32, 0.0f32, k)
             }
             set_pelvis(mut out, 0.0f32, -pelv_drop, 0.0f32, spine_pitch * 0.35f32, 0.0f32, 0.0f32)
             set_torso(mut out, spine_pitch, 0.0f32, 0.0f32, -spine_pitch * 0.45f32, 0.0f32, 0.0f32)
@@ -434,7 +434,7 @@ priv fn sample_brute_clip(
             set_legs(mut out, 0.18f32 + pelv_drop * 1.1f32, -(0.22f32 + pelv_drop * 1.8f32), -0.14f32 + pelv_drop * 1.1f32, -(0.20f32 + pelv_drop * 1.8f32), 0.10f32)
         }
         .HitReact => {
-            let env = std.f32.sin(std.f32.min(1.0f32, t * 3.8f32) * std.f32.PI)
+            let env = det_sin(det_min(1.0f32, t * 3.8f32) * DET_PI)
             set_pelvis(mut out, 0.0f32, 0.0f32, 0.08f32 * env, 0.0f32, 0.0f32, 0.0f32)
             set_torso(mut out, 0.26f32 * env, -0.22f32 * env, 0.12f32 * env, 0.18f32 * env, 0.24f32 * env, 0.0f32)
             set_jrot(mut out, JOINT_L_ARM, 0.75f32 * env, 0.35f32 * env, 0.22f32 * env)
@@ -498,8 +498,8 @@ pub fn evaluate_actor_pose_dq(
         )
         let w = smoothstep01(sm.blend_alpha)
         blend_local_poses_in_place(scratch_prev, w, mut out_pose)
-        final_l = std.f32.lerp(pl, l_lock, w)
-        final_r = std.f32.lerp(pr, r_lock, w)
+        final_l = det_lerp(pl, l_lock, w)
+        final_r = det_lerp(pr, r_lock, w)
     }
 
     skel.eval_fk_dq(mut out_pose)

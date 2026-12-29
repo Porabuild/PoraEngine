@@ -103,9 +103,9 @@ pub fn quat_rotate_vec3(q: pora_math.Quat, v: pora_math.Vec3) -> pora_math.Vec3 
 
 /// Constructs a unit quaternion from intrinsic Y-X-Z / extrinsic Z-X-Y Euler angles (pitch X, yaw Y, roll Z).
 pub fn quat_from_euler_xyz(pitch_x: f32, yaw_y: f32, roll_z: f32) -> pora_math.Quat {
-    let (sp, cp) = std.f32.sin_cos(pitch_x * 0.5f32)
-    let (sy, cy) = std.f32.sin_cos(yaw_y * 0.5f32)
-    let (sr, cr) = std.f32.sin_cos(roll_z * 0.5f32)
+    let (sp, cp) = det_sin_cos(pitch_x * 0.5f32)
+    let (sy, cy) = det_sin_cos(yaw_y * 0.5f32)
+    let (sr, cr) = det_sin_cos(roll_z * 0.5f32)
     let qx = pora_math.Quat { x: sp, y: 0.0f32, z: 0.0f32, w: cp }
     let qy = pora_math.Quat { x: 0.0f32, y: sy, z: 0.0f32, w: cy }
     let qz = pora_math.Quat { x: 0.0f32, y: 0.0f32, z: sr, w: cr }
@@ -912,12 +912,18 @@ pub fn Skeleton.eval_fk(skel: Skeleton, mut pose: SkeletonPose, mode: SkinMode) 
 
 /// Zero-alloc smooth shortest-arc crossfade between two local joint poses (`alpha in [0, 1]`).
 pub fn blend_local_poses(a: SkeletonPose, b: SkeletonPose, alpha_in: f32, mut out: SkeletonPose) {
-    let alpha = std.f32.clamp(alpha_in, 0.0f32, 1.0f32)
+    let alpha = det_clamp(alpha_in, 0.0f32, 1.0f32)
     let n = std.num.min(a.joint_count, std.num.min(b.joint_count, MAX_RIG_JOINTS)).to_u64()
     out.joint_count = n.to_u32()
     for i in 0..n {
+        let ta = a.local[i].trans
+        let tb = b.local[i].trans
         out.local[i] = JointPose {
-            trans: a.local[i].trans.lerp(b.local[i].trans, alpha),
+            trans: pora_math.Vec3.new(
+                det_lerp(ta.x, tb.x, alpha),
+                det_lerp(ta.y, tb.y, alpha),
+                det_lerp(ta.z, tb.z, alpha),
+            ),
             rot: quat_nlerp(a.local[i].rot, b.local[i].rot, alpha),
         }
     }
@@ -925,12 +931,18 @@ pub fn blend_local_poses(a: SkeletonPose, b: SkeletonPose, alpha_in: f32, mut ou
 
 /// Zero-alloc in-place shortest-arc crossfade (`current = lerp(prev, current, alpha)`).
 pub fn blend_local_poses_in_place(prev: SkeletonPose, alpha_in: f32, mut current: SkeletonPose) {
-    let alpha = std.f32.clamp(alpha_in, 0.0f32, 1.0f32)
+    let alpha = det_clamp(alpha_in, 0.0f32, 1.0f32)
     let n = std.num.min(prev.joint_count, std.num.min(current.joint_count, MAX_RIG_JOINTS)).to_u64()
     current.joint_count = n.to_u32()
     for i in 0..n {
+        let ta = prev.local[i].trans
+        let tb = current.local[i].trans
         current.local[i] = JointPose {
-            trans: prev.local[i].trans.lerp(current.local[i].trans, alpha),
+            trans: pora_math.Vec3.new(
+                det_lerp(ta.x, tb.x, alpha),
+                det_lerp(ta.y, tb.y, alpha),
+                det_lerp(ta.z, tb.z, alpha),
+            ),
             rot: quat_nlerp(prev.local[i].rot, current.local[i].rot, alpha),
         }
     }

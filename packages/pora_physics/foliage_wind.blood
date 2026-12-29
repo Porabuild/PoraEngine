@@ -183,8 +183,8 @@ pub fn FoliageField.step(mut f: FoliageField, dt: f32) {
     for i in 0..n {
         let t = f.tufts[i]
         let travel = (t.base_pos.x * wx_dir + t.base_pos.z * wz_dir) * 0.28f32 - f.time_s * f.wind.gust_freq
-        let wave = 0.5f32 + 0.5f32 * std.f32.sin(travel + t.phase * 0.35f32)
-        let flutter = std.f32.sin(f.time_s * 5.3f32 + t.phase + t.base_pos.x * 0.7f32)
+        let wave = 0.5f32 + 0.5f32 * physics_det_sin(travel + t.phase * 0.35f32)
+        let flutter = physics_det_sin(f.time_s * 5.3f32 + t.phase + t.base_pos.x * 0.7f32)
         let wind_mag = (f.wind.base_speed + f.wind.gust_strength * wave) * 0.65f32
         let fx = wx_dir * wind_mag + perp_x * (f.wind.turbulence * flutter * 2.1f32)
         let fz = wz_dir * wind_mag + perp_z * (f.wind.turbulence * flutter * 2.1f32)

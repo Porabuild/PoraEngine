@@ -702,3 +702,98 @@ test "wave7_eday_bit_identity_and_zero_alloc_instant_respawn_checkpoint_reset" {
         assert c_dir[i] == crypt.props[i]
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn extract_cull_zero_alloc_guard(
+    inputs: [pora_scene.ActorCullInput],
+    params: pora_scene.SceneCullParams,
+    mut out_inst: [pora_rhi.DrawInstance],
+    mut out_prev: [pora_rhi.NanitePrevInstanceGpu],
+    mut out_sdf: [pora_rhi.SdfOccluderGpu],
+    mut out_flags: [u32],
+) -> pora_scene.SceneExtractSummary {
+    pora_scene.extract_cull_batch_serial(inputs, params, mut out_inst, mut out_prev, mut out_sdf, mut out_flags)
+}
+
+test "wave8_batch_extract_cull_and_sdf_zero_alloc" {
+    assert std.mem.size_of<pora_scene.ActorCullInput>() == 64u64
+    assert std.mem.size_of<pora_scene.SceneCullParams>() == 48u64
+    assert std.mem.size_of<pora_scene.SceneExtractSummary>() == 16u64
+
+    let inputs = Vec.with_capacity<pora_scene.ActorCullInput>(4u64)
+    // Actor 0: In front of camera, skinned + SDF capsule
+    inputs.push(pora_scene.ActorCullInput {
+        pos_x: 0.0f32, pos_y: 0.98f32, pos_z: -8.0f32, yaw: 0.5f32,
+        prev_x: 0.1f32, prev_y: 0.98f32, prev_z: -8.2f32, prev_yaw: 0.45f32,
+        scale_x: 1.12f32, scale_y: 1.96f32, scale_z: 1.05f32, bound_radius: 1.2f32,
+        albedo_rough_rgba8: pora_scene.pack_cull_albedo_rough(0.15f32, 0.55f32, 0.95f32, 0.25f32),
+        pbr_flash_mesh_u32: pora_scene.pack_cull_pbr_flash_mesh(0.8f32, 0.4f32, 0.0f32, 10u32),
+        tag12_bone12_sdf8: pora_scene.pack_cull_tag_bone_sdf(100u32, .Some(12u32), pora_rhi.SDF_KIND_CAPSULE_Y, 0.48f32),
+        flags: pora_scene.CULL_ACTOR_FLAG_EMIT_SDF | pora_scene.CULL_ACTOR_FLAG_SKINNED,
+    })
+    // Actor 1: Behind camera -> culled
+    inputs.push(pora_scene.ActorCullInput {
+        pos_x: 0.0f32, pos_y: 0.66f32, pos_z: 35.0f32, yaw: 0.0f32,
+        prev_x: 0.0f32, prev_y: 0.66f32, prev_z: 35.0f32, prev_yaw: 0.0f32,
+        scale_x: 0.88f32, scale_y: 1.32f32, scale_z: 0.88f32, bound_radius: 0.9f32,
+        albedo_rough_rgba8: pora_scene.pack_cull_albedo_rough(0.8f32, 0.1f32, 0.2f32, 0.4f32),
+        pbr_flash_mesh_u32: pora_scene.pack_cull_pbr_flash_mesh(0.2f32, 0.2f32, 0.0f32, 11u32),
+        tag12_bone12_sdf8: pora_scene.pack_cull_tag_bone_sdf(120u32, .None, pora_rhi.SDF_KIND_CAPSULE_Y, 0.40f32),
+        flags: pora_scene.CULL_ACTOR_FLAG_EMIT_SDF,
+    })
+    // Actor 2: Behind camera but ALWAYS_VIS -> kept
+    inputs.push(pora_scene.ActorCullInput {
+        pos_x: 0.0f32, pos_y: 0.98f32, pos_z: 30.0f32, yaw: 1.0f32,
+        prev_x: 0.0f32, prev_y: 0.98f32, prev_z: 30.0f32, prev_yaw: 1.0f32,
+        scale_x: 1.35f32, scale_y: 1.92f32, scale_z: 1.35f32, bound_radius: 1.4f32,
+        albedo_rough_rgba8: pora_scene.pack_cull_albedo_rough(0.9f32, 0.3f32, 0.1f32, 0.3f32),
+        pbr_flash_mesh_u32: pora_scene.pack_cull_pbr_flash_mesh(0.5f32, 2.0f32, 0.5f32, 12u32),
+        tag12_bone12_sdf8: pora_scene.pack_cull_tag_bone_sdf(140u32, .None, pora_rhi.SDF_KIND_BOX, 0.72f32),
+        flags: pora_scene.CULL_ACTOR_FLAG_ALWAYS_VIS,
+    })
+    // Actor 3: Too far (> max_dist) -> culled
+    inputs.push(pora_scene.ActorCullInput {
+        pos_x: 0.0f32, pos_y: 0.5f32, pos_z: -250.0f32, yaw: 0.0f32,
+        prev_x: 0.0f32, prev_y: 0.5f32, prev_z: -250.0f32, prev_yaw: 0.0f32,
+        scale_x: 1.0f32, scale_y: 1.0f32, scale_z: 1.0f32, bound_radius: 1.0f32,
+        albedo_rough_rgba8: pora_scene.pack_cull_albedo_rough(0.5f32, 0.5f32, 0.5f32, 0.5f32),
+        pbr_flash_mesh_u32: pora_scene.pack_cull_pbr_flash_mesh(0.0f32, 0.0f32, 0.0f32, 1u32),
+        tag12_bone12_sdf8: pora_scene.pack_cull_tag_bone_sdf(1u32, .None, pora_rhi.SDF_KIND_SPHERE, 0.2f32),
+        flags: 0u32,
+    })
+
+    let params = pora_scene.SceneCullParams {
+        cam_x: 0.0f32, cam_y: 12.0f32, cam_z: 14.0f32, max_dist: 120.0f32,
+        fwd_x: 0.0f32, fwd_y: -0.45f32, fwd_z: -0.893f32, cos_half_fov: 0.35f32,
+        sdf_max_dist: 40.0f32, max_instances: 16u32, max_sdf_occluders: 16u32, flags: 0u32,
+    }
+
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let out_inst = Vec.filled<pora_rhi.DrawInstance>(16u64, pora_rhi.DrawInstance { pos_yaw: z4, scale_mesh: z4, albedo_rough: z4, metal_emit_flash: z4 })
+    let out_prev = Vec.filled<pora_rhi.NanitePrevInstanceGpu>(16u64, pora_rhi.NanitePrevInstanceGpu { prev_pos_yaw: z4, prev_scale_pad: z4 })
+    let out_sdf = Vec.filled<pora_rhi.SdfOccluderGpu>(16u64, pora_rhi.SdfOccluderGpu { center_radius: z4, half_extents_kind: z4 })
+    let out_flags = Vec.filled<u32>(4u64, 0u32)
+
+    let sum = extract_cull_zero_alloc_guard(
+        inputs.view_of(),
+        params,
+        mut out_inst.slice_mut(0u64, 16u64),
+        mut out_prev.slice_mut(0u64, 16u64),
+        mut out_sdf.slice_mut(0u64, 16u64),
+        mut out_flags.slice_mut(0u64, 4u64),
+    )
+
+    assert sum.total_evaluated == 4u32
+    assert sum.visible_instances == 2u32
+    assert sum.culled_instances == 2u32
+    assert sum.sdf_emitted == 1u32
+    assert out_flags[0] == (pora_scene.VIS_FLAG_VISIBLE | pora_scene.VIS_FLAG_EMIT_SDF)
+    assert out_flags[1] == 0u32
+    assert out_flags[2] == pora_scene.VIS_FLAG_VISIBLE
+    assert out_flags[3] == 0u32
+
+    // Verify packed bone offset on Actor 0
+    let mef0 = std.simd.f32x4.to_array(out_inst[0].metal_emit_flash)
+    assert pora_rhi.unpack_instance_bone_offset(mef0[3]) == .Some(12u32)
+    assert pora_rhi.unpack_instance_tag12(mef0[3]) == 100u32
+}

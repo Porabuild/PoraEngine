@@ -1,0 +1,534 @@
+/// Deterministic Pure-Blood SoA Batch Destruction Debris & Wind Foliage Simulators (`pora_physics`).
+/// - Strictly Pure Blood (`caps: []`, WASM32 SIMD128 & Blood VM-fuzz safe, 0 heap allocs).
+/// - Shares exact IEEE-754 Cody-Waite `physics_det_sin` & physics equations with native multi-threaded
+///   `pora_jobs.parallel_step_destruction_and_foliage` so WASM32 and Native 1..N threads produce
+///   **100% bit-identical `DebrisChunkState[]`, `FoliageTuftState[]`, and FNV-1a checksums**!
+namespace pora_physics
+
+pub const DEBRIS_FLAG_ACTIVE: u32 = 1u32
+pub const DEBRIS_FLAG_SLEEPING: u32 = 2u32
+
+@inline priv fn pdet_min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline priv fn pdet_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline priv fn pdet_clamp(x: f32, lo: f32, hi: f32) -> f32 { pdet_min(pdet_max(x, lo), hi) }
+
+/// Pure IEEE-754 Cody-Waite + degree-9/8 minimax `sin(x)` matching `pora_jobs.c` bit-for-bit
+/// across macOS ARM64, Linux x86_64, Windows x86_64, Browser WASM32, and Blood VM!
+pub fn physics_det_sin(x_in: f32) -> f32 {
+    if !std.f32.is_finite(x_in) || std.f32.abs(x_in) > 1048576.0f32 {
+        return 0.0f32
+    }
+    let q_f = std.f32.floor(x_in * 0.6366197466850281f32 + 0.5f32)
+    let q = q_f.to_i32()
+    let r0 = x_in - q_f * 1.5703125f32
+    let r1 = r0 - q_f * 0.0004837512969970703f32
+    let r = r1 - q_f * 7.549790126404332e-8f32
+    let r2 = r * r
+
+    let s = r * (1.0f32 + r2 * (-0.1666666716337204f32
+        + r2 * (0.008333331018686295f32
+        + r2 * (-0.0001984083282877691f32
+        + r2 * 2.7525562e-6f32))))
+    let c = 1.0f32 + r2 * (-0.5f32
+        + r2 * (0.0416666679084301f32
+        + r2 * (-0.0013888889225199819f32
+        + r2 * 2.4801587e-5f32)))
+
+    let quad = q & 3i32
+    if quad == 0i32 { s }
+    else if quad == 1i32 { c }
+    else if quad == 2i32 { -s }
+    else { -c }
+}
+
+/// 56-byte C-ABI wind-animated foliage tuft state (`Copy <= 64B`, zero padding).
+/// Mirrors `FoliageTuft` 1:1 for zero-alloc serial WASM32 & parallel Native stepping.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct FoliageTuftState {
+    pub base_x: f32
+    pub base_y: f32
+    pub base_z: f32
+    pub height_m: f32
+    pub width_m: f32
+    pub yaw: f32
+    pub stiffness: f32
+    pub damping: f32
+    pub phase: f32
+    pub bend_x: f32
+    pub bend_z: f32
+    pub vel_x: f32
+    pub vel_z: f32
+    pub char_tint: f32
+}
+
+/// 48-byte C-ABI wind + optional actor trample wake parameters (`Copy <= 64B`, zero padding).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct FoliageStepParams {
+    pub wind_dir_x: f32
+    pub wind_dir_z: f32
+    pub wind_base_speed: f32
+    pub wind_gust_strength: f32
+    pub wind_gust_freq: f32
+    pub wind_turbulence: f32
+    pub time_s: f32
+    pub dt: f32
+    pub trample_x: f32
+    pub trample_z: f32
+    pub trample_radius: f32
+    pub trample_strength: f32
+}
+
+/// 64-byte C-ABI fractured masonry debris chunk state (`Copy <= 64B`, zero padding).
+/// Full `f32` position/velocity/quaternion/angular velocity + 1mm half-extents + sleep/active flags.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DebrisChunkState {
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub vel_x: f32
+    pub vel_y: f32
+    pub vel_z: f32
+    pub rot_x: f32
+    pub rot_y: f32
+    pub rot_z: f32
+    pub rot_w: f32
+    pub ang_x: f32
+    pub ang_y: f32
+    pub ang_z: f32
+    pub he_xy_mm: u32
+    pub he_z_mat_packed: u32
+    pub sleep_flags: u32
+}
+
+/// 32-byte C-ABI fractured masonry debris step parameters (`Copy <= 64B`, zero padding).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DebrisStepParams {
+    pub gravity_y: f32
+    pub floor_y: f32
+    pub arena_half: f32
+    pub dt: f32
+    pub substeps: u32
+    pub lin_damp_rate: f32
+    pub ang_damp_rate: f32
+    pub flags: u32
+}
+
+pub fn DebrisStepParams.courtyard_default(dt: f32) -> DebrisStepParams {
+    DebrisStepParams {
+        gravity_y: -9.81f32,
+        floor_y: 0.0f32,
+        arena_half: 19.4f32,
+        dt,
+        substeps: 2u32,
+        lin_damp_rate: 0.35f32,
+        ang_damp_rate: 1.25f32,
+        flags: 0u32,
+    }
+}
+
+@inline priv fn to_mm_u16(meters: f32) -> u32 {
+    let clamped = pdet_clamp(meters, 0.001f32, 65.0f32)
+    std.f32.round(clamped * 1000.0f32).to_u32() & 0xFFFFu32
+}
+
+@inline priv fn to_u8_01(v: f32) -> u32 {
+    std.f32.round(pdet_clamp(v, 0.0f32, 1.0f32) * 255.0f32).to_u32() & 0xFFu32
+}
+
+pub fn DebrisChunkState.inactive() -> DebrisChunkState {
+    DebrisChunkState {
+        pos_x: 0.0f32, pos_y: 0.0f32, pos_z: 0.0f32,
+        vel_x: 0.0f32, vel_y: 0.0f32, vel_z: 0.0f32,
+        rot_x: 0.0f32, rot_y: 0.0f32, rot_z: 0.0f32, rot_w: 1.0f32,
+        ang_x: 0.0f32, ang_y: 0.0f32, ang_z: 0.0f32,
+        he_xy_mm: (150u32) | (150u32 << 16u32),
+        he_z_mat_packed: 150u32 | (71u32 << 16u32) | (166u32 << 24u32),
+        sleep_flags: 0u32,
+    }
+}
+
+pub fn DebrisChunkState.from_chunk(c: DebrisChunk) -> DebrisChunkState {
+    let he_xy_mm = to_mm_u16(c.half_extents.x) | (to_mm_u16(c.half_extents.y) << 16u32)
+    let he_z_mat_packed = to_mm_u16(c.half_extents.z)
+        | (to_u8_01(c.restitution) << 16u32)
+        | (to_u8_01(c.friction) << 24u32)
+    let fl = (if c.active { DEBRIS_FLAG_ACTIVE } else { 0u32 })
+        | (if c.sleeping { DEBRIS_FLAG_SLEEPING } else { 0u32 })
+    let sleep_ms = std.f32.round(pdet_clamp(c.sleep_timer, 0.0f32, 65.0f32) * 1000.0f32).to_u32() & 0xFFFFu32
+    let sleep_flags = fl | (sleep_ms << 8u32) | ((c.prop_id & 0xFFu32) << 24u32)
+    DebrisChunkState {
+        pos_x: c.pos.x, pos_y: c.pos.y, pos_z: c.pos.z,
+        vel_x: c.vel.x, vel_y: c.vel.y, vel_z: c.vel.z,
+        rot_x: c.rot.x, rot_y: c.rot.y, rot_z: c.rot.z, rot_w: c.rot.w,
+        ang_x: c.ang_vel.x, ang_y: c.ang_vel.y, ang_z: c.ang_vel.z,
+        he_xy_mm,
+        he_z_mat_packed,
+        sleep_flags,
+    }
+}
+
+pub fn FoliageTuft.to_state(t: FoliageTuft) -> FoliageTuftState {
+    FoliageTuftState {
+        base_x: t.base_pos.x,
+        base_y: t.base_pos.y,
+        base_z: t.base_pos.z,
+        height_m: t.height_m,
+        width_m: t.width_m,
+        yaw: t.yaw,
+        stiffness: t.stiffness,
+        damping: t.damping,
+        phase: t.phase,
+        bend_x: t.bend_x,
+        bend_z: t.bend_z,
+        vel_x: t.vel_x,
+        vel_z: t.vel_z,
+        char_tint: t.char_tint,
+    }
+}
+
+pub fn FoliageField.pack_tuft_states(f: FoliageField, mut out: [FoliageTuftState]) -> u32 {
+    let n = std.num.min(f.tufts.len(), out.len())
+    for i in 0u64..n {
+        out[i] = f.tufts[i].to_state()
+    }
+    n.to_u32()
+}
+
+pub fn FoliageField.unpack_tuft_states(mut f: FoliageField, states: [FoliageTuftState]) {
+    let n = std.num.min(f.tufts.len(), states.len())
+    for i in 0u64..n {
+        let s = states[i]
+        f.tufts[i].bend_x = s.bend_x
+        f.tufts[i].bend_z = s.bend_z
+        f.tufts[i].vel_x = s.vel_x
+        f.tufts[i].vel_z = s.vel_z
+    }
+}
+
+pub fn DestructionWorld.pack_debris_states(w: DestructionWorld, mut out: [DebrisChunkState]) -> u32 {
+    let n = std.num.min(w.chunks.len(), out.len())
+    for i in 0u64..n {
+        out[i] = DebrisChunkState.from_chunk(w.chunks[i])
+    }
+    n.to_u32()
+}
+
+pub fn DestructionWorld.unpack_debris_states(mut w: DestructionWorld, states: [DebrisChunkState]) {
+    let n = std.num.min(w.chunks.len(), states.len())
+    for i in 0u64..n {
+        let s = states[i]
+        w.chunks[i].pos = pora_math.Vec3.new(s.pos_x, s.pos_y, s.pos_z)
+        w.chunks[i].vel = pora_math.Vec3.new(s.vel_x, s.vel_y, s.vel_z)
+        w.chunks[i].rot = pora_math.Quat { x: s.rot_x, y: s.rot_y, z: s.rot_z, w: s.rot_w }
+        w.chunks[i].ang_vel = pora_math.Vec3.new(s.ang_x, s.ang_y, s.ang_z)
+        w.chunks[i].active = (s.sleep_flags & DEBRIS_FLAG_ACTIVE) != 0u32
+        w.chunks[i].sleeping = (s.sleep_flags & DEBRIS_FLAG_SLEEPING) != 0u32
+        let ms = ((s.sleep_flags >> 8u32) & 0xFFFFu32).to_f32()
+        w.chunks[i].sleep_timer = ms * 0.001f32
+    }
+}
+
+/// Single-threaded Pure-Blood (`caps: []`, WASM32 + VM-fuzz safe) wind-animated foliage batch solver.
+/// Matches `pora_jobs.parallel_step_destruction_and_foliage` **100% bit-for-bit** (0 heap allocs!).
+pub fn step_foliage_batch_serial(
+    mut tufts: [FoliageTuftState],
+    params: FoliageStepParams,
+) -> u32 {
+    if !std.f32.is_finite(params.dt) || params.dt <= 0.0f32 || tufts.len() == 0u64 {
+        return 0u32
+    }
+    let safe_dt = pdet_clamp(params.dt, 0.0005f32, 0.033f32)
+    let w_len = std.f32.sqrt(params.wind_dir_x * params.wind_dir_x + params.wind_dir_z * params.wind_dir_z)
+    let wx_dir = if w_len > 1.0e-4f32 { params.wind_dir_x / w_len } else { 1.0f32 }
+    let wz_dir = if w_len > 1.0e-4f32 { params.wind_dir_z / w_len } else { 0.0f32 }
+    let perp_x = -wz_dir
+    let perp_z = wx_dir
+
+    let do_trample = std.f32.is_finite(params.trample_radius) && params.trample_radius > 0.05f32
+    let r2 = params.trample_radius * params.trample_radius
+    let safe_trample_str = if std.f32.is_finite(params.trample_strength) {
+        pdet_clamp(params.trample_strength, 0.0f32, 24.0f32)
+    } else {
+        0.0f32
+    }
+
+    let n = tufts.len()
+    for i in 0u64..n {
+        let t = tufts[i]
+
+        if do_trample {
+            let dx = t.base_x - params.trample_x
+            let dz = t.base_z - params.trample_z
+            let d2 = dx * dx + dz * dz
+            if d2 < r2 {
+                let dist = std.f32.sqrt(d2)
+                let falloff = 1.0f32 - (dist / params.trample_radius)
+                let dir_x = if dist > 1.0e-3f32 { dx / dist } else { 1.0f32 }
+                let dir_z = if dist > 1.0e-3f32 { dz / dist } else { 0.0f32 }
+                t.vel_x = pdet_clamp(t.vel_x + dir_x * safe_trample_str * falloff, -14.0f32, 14.0f32)
+                t.vel_z = pdet_clamp(t.vel_z + dir_z * safe_trample_str * falloff, -14.0f32, 14.0f32)
+            }
+        }
+
+        let travel = (t.base_x * wx_dir + t.base_z * wz_dir) * 0.28f32 - params.time_s * params.wind_gust_freq
+        let wave = 0.5f32 + 0.5f32 * physics_det_sin(travel + t.phase * 0.35f32)
+        let flutter = physics_det_sin(params.time_s * 5.3f32 + t.phase + t.base_x * 0.7f32)
+        let wind_mag = (params.wind_base_speed + params.wind_gust_strength * wave) * 0.65f32
+        let fx = wx_dir * wind_mag + perp_x * (params.wind_turbulence * flutter * 2.1f32)
+        let fz = wz_dir * wind_mag + perp_z * (params.wind_turbulence * flutter * 2.1f32)
+
+        let ax = fx - t.stiffness * t.bend_x - t.damping * t.vel_x
+        let az = fz - t.stiffness * t.bend_z - t.damping * t.vel_z
+
+        t.vel_x = pdet_clamp(t.vel_x + ax * safe_dt, -16.0f32, 16.0f32)
+        t.vel_z = pdet_clamp(t.vel_z + az * safe_dt, -16.0f32, 16.0f32)
+        t.bend_x = t.bend_x + t.vel_x * safe_dt
+        t.bend_z = t.bend_z + t.vel_z * safe_dt
+
+        let max_b = t.height_m * 0.82f32
+        let b2 = t.bend_x * t.bend_x + t.bend_z * t.bend_z
+        if b2 > max_b * max_b && b2 > 1.0e-8f32 {
+            let s = max_b / std.f32.sqrt(b2)
+            t.bend_x = t.bend_x * s
+            t.bend_z = t.bend_z * s
+            t.vel_x = t.vel_x * 0.65f32
+            t.vel_z = t.vel_z * 0.65f32
+        }
+
+        tufts[i] = t
+    }
+    n.to_u32()
+}
+
+@inline priv fn clamp3_batch(x: f32, y: f32, z: f32, max_len: f32) -> (f32, f32, f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+        return (0.0f32, 0.0f32, 0.0f32)
+    }
+    let l2 = x * x + y * y + z * z
+    let m2 = max_len * max_len
+    if l2 > m2 && l2 > 1.0e-8f32 {
+        let s = max_len / std.f32.sqrt(l2)
+        (x * s, y * s, z * s)
+    } else {
+        (x, y, z)
+    }
+}
+
+/// Single-threaded Pure-Blood (`caps: []`, WASM32 + VM-fuzz safe) fractured masonry debris batch solver.
+/// Matches `pora_jobs.parallel_step_destruction_and_foliage` **100% bit-for-bit** (0 heap allocs!).
+pub fn step_debris_batch_serial(
+    mut chunks: [DebrisChunkState],
+    params: DebrisStepParams,
+) -> u32 {
+    if !std.f32.is_finite(params.dt) || params.dt <= 0.0f32 || chunks.len() == 0u64 {
+        return 0u32
+    }
+    let safe_dt = pdet_clamp(params.dt, 0.0005f32, 0.05f32)
+    let sub = if params.substeps == 0u32 { 1u32 } else if params.substeps > 8u32 { 8u32 } else { params.substeps }
+    let sub_dt = safe_dt / sub.to_f32()
+    let lin_damp = pdet_max(0.0f32, 1.0f32 - params.lin_damp_rate * sub_dt)
+    let ang_damp = pdet_max(0.0f32, 1.0f32 - params.ang_damp_rate * sub_dt)
+    let sub_ms = std.f32.round(sub_dt * 1000.0f32).to_u32()
+
+    let n = chunks.len()
+    for i in 0u64..n {
+        let c = chunks[i]
+        let fl = c.sleep_flags & 0xFFu32
+        if (fl & DEBRIS_FLAG_ACTIVE) == 0u32 || (fl & DEBRIS_FLAG_SLEEPING) != 0u32 {
+            continue
+        }
+
+        let hx = (c.he_xy_mm & 0xFFFFu32).to_f32() * 0.001f32
+        let hy = ((c.he_xy_mm >> 16u32) & 0xFFFFu32).to_f32() * 0.001f32
+        let hz = (c.he_z_mat_packed & 0xFFFFu32).to_f32() * 0.001f32
+        let rest = ((c.he_z_mat_packed >> 16u32) & 0xFFu32).to_f32() * (1.0f32 / 255.0f32)
+        let fric = ((c.he_z_mat_packed >> 24u32) & 0xFFu32).to_f32() * (1.0f32 / 255.0f32)
+        let sleep_ms = (c.sleep_flags >> 8u32) & 0xFFFFu32
+        let prop_hi = c.sleep_flags & 0xFF00_0000u32
+
+        for _ in 0u32..sub {
+            if (fl & DEBRIS_FLAG_SLEEPING) != 0u32 { break }
+
+            let (nvx, nvy, nvz) = clamp3_batch(
+                c.vel_x * lin_damp,
+                (c.vel_y + params.gravity_y * sub_dt) * lin_damp,
+                c.vel_z * lin_damp,
+                38.0f32,
+            )
+            c.vel_x = nvx; c.vel_y = nvy; c.vel_z = nvz
+
+            let (nax, nay, naz) = clamp3_batch(
+                c.ang_x * ang_damp,
+                c.ang_y * ang_damp,
+                c.ang_z * ang_damp,
+                18.0f32,
+            )
+            c.ang_x = nax; c.ang_y = nay; c.ang_z = naz
+
+            c.pos_x = c.pos_x + c.vel_x * sub_dt
+            c.pos_y = c.pos_y + c.vel_y * sub_dt
+            c.pos_z = c.pos_z + c.vel_z * sub_dt
+
+            // Integrate unit quaternion `dq/dt = 0.5 * (wx, wy, wz, 0) * q`
+            let h = 0.5f32 * sub_dt
+            let qx = c.rot_x + ( c.ang_x * c.rot_w + c.ang_y * c.rot_z - c.ang_z * c.rot_y) * h
+            let qy = c.rot_y + (-c.ang_x * c.rot_z + c.ang_y * c.rot_w + c.ang_z * c.rot_x) * h
+            let qz = c.rot_z + ( c.ang_x * c.rot_y - c.ang_y * c.rot_x + c.ang_z * c.rot_w) * h
+            let qw = c.rot_w + (-c.ang_x * c.rot_x - c.ang_y * c.rot_y - c.ang_z * c.rot_z) * h
+            let qn2 = qx * qx + qy * qy + qz * qz + qw * qw
+            if std.f32.is_finite(qn2) && qn2 >= 1.0e-8f32 {
+                let inv_q = 1.0f32 / std.f32.sqrt(qn2)
+                c.rot_x = qx * inv_q; c.rot_y = qy * inv_q; c.rot_z = qz * inv_q; c.rot_w = qw * inv_q
+            } else {
+                c.rot_x = 0.0f32; c.rot_y = 0.0f32; c.rot_z = 0.0f32; c.rot_w = 1.0f32
+            }
+
+            // Exact rotated box vertical half-extent against `floor_y`
+            let r10 = 2.0f32 * (c.rot_x * c.rot_y + c.rot_w * c.rot_z)
+            let r11 = 1.0f32 - 2.0f32 * (c.rot_x * c.rot_x + c.rot_z * c.rot_z)
+            let r12 = 2.0f32 * (c.rot_y * c.rot_z - c.rot_w * c.rot_x)
+            let eff_hy = std.f32.abs(r10) * hx + std.f32.abs(r11) * hy + std.f32.abs(r12) * hz
+
+            let on_floor = false
+            if c.pos_y - eff_hy <= params.floor_y + 0.005f32 {
+                if c.pos_y - eff_hy < params.floor_y {
+                    c.pos_y = params.floor_y + eff_hy
+                }
+                on_floor = true
+                if c.vel_y < 0.0f32 {
+                    let bounce_y = -c.vel_y * rest
+                    c.vel_y = if bounce_y < 0.35f32 { 0.0f32 } else { bounce_y }
+                }
+                let g_fric = pdet_max(0.0f32, 1.0f32 - fric * sub_dt * 11.0f32)
+                c.vel_x = c.vel_x * g_fric
+                c.vel_z = c.vel_z * g_fric
+                let a_fric = pdet_max(0.0f32, 1.0f32 - fric * sub_dt * 14.0f32)
+                c.ang_x = c.ang_x * a_fric
+                c.ang_y = c.ang_y * a_fric
+                c.ang_z = c.ang_z * a_fric
+            }
+
+            if params.arena_half > 0.5f32 {
+                let lim_x = pdet_max(0.5f32, params.arena_half - hx)
+                let lim_z = pdet_max(0.5f32, params.arena_half - hz)
+                if c.pos_x < -lim_x {
+                    c.pos_x = -lim_x
+                    if c.vel_x < 0.0f32 { c.vel_x = -c.vel_x * rest }
+                } else if c.pos_x > lim_x {
+                    c.pos_x = lim_x
+                    if c.vel_x > 0.0f32 { c.vel_x = -c.vel_x * rest }
+                }
+                if c.pos_z < -lim_z {
+                    c.pos_z = -lim_z
+                    if c.vel_z < 0.0f32 { c.vel_z = -c.vel_z * rest }
+                } else if c.pos_z > lim_z {
+                    c.pos_z = lim_z
+                    if c.vel_z > 0.0f32 { c.vel_z = -c.vel_z * rest }
+                }
+            }
+
+            let lin_sq = c.vel_x * c.vel_x + c.vel_y * c.vel_y + c.vel_z * c.vel_z
+            let ang_sq = c.ang_x * c.ang_x + c.ang_y * c.ang_y + c.ang_z * c.ang_z
+            if on_floor && lin_sq < 0.04f32 && ang_sq < 0.12f32 {
+                sleep_ms = if sleep_ms + sub_ms > 65000u32 { 65000u32 } else { sleep_ms + sub_ms }
+                if sleep_ms >= 400u32 {
+                    c.vel_x = 0.0f32; c.vel_y = 0.0f32; c.vel_z = 0.0f32
+                    c.ang_x = 0.0f32; c.ang_y = 0.0f32; c.ang_z = 0.0f32
+                    fl = fl | DEBRIS_FLAG_SLEEPING
+                }
+            } else {
+                sleep_ms = 0u32
+            }
+        }
+
+        c.sleep_flags = fl | ((sleep_ms & 0xFFFFu32) << 8u32) | prop_hi
+        chunks[i] = c
+    }
+    n.to_u32()
+}
+
+/// Combined single-threaded reference matching `pora_jobs.parallel_step_destruction_and_foliage` 1:1.
+pub fn step_destruction_and_foliage_serial(
+    mut chunks: [DebrisChunkState],
+    debris_params: DebrisStepParams,
+    mut tufts: [FoliageTuftState],
+    foliage_params: FoliageStepParams,
+) -> (u32, u32) {
+    let dc = step_debris_batch_serial(mut chunks, debris_params)
+    let fc = step_foliage_batch_serial(mut tufts, foliage_params)
+    (dc, fc)
+}
+
+@overflow(wrap)
+pub fn fnv1a_foliage_states_bits(tufts: [FoliageTuftState]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+    for i in 0u64..tufts.len() {
+        let t = tufts[i]
+        h = (h ^ std.f32.to_bits(t.bend_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(t.bend_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(t.vel_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(t.vel_z).to_u64()) * prime
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_debris_states_bits(chunks: [DebrisChunkState]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+    for i in 0u64..chunks.len() {
+        let c = chunks[i]
+        h = (h ^ std.f32.to_bits(c.pos_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.pos_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.pos_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.vel_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.vel_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.vel_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.rot_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.rot_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.rot_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.rot_w).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.ang_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.ang_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.ang_z).to_u64()) * prime
+        h = (h ^ c.sleep_flags.to_u64()) * prime
+    }
+    h
+}
+
+/// Combined exact IEEE-754 bitwise 64-bit FNV-1a checksum matching `pora_jobs_parallel_step_destruction_and_foliage`.
+@overflow(wrap)
+pub fn fnv1a_physics_batch_bits(chunks: [DebrisChunkState], tufts: [FoliageTuftState]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+    for i in 0u64..chunks.len() {
+        let c = chunks[i]
+        h = (h ^ std.f32.to_bits(c.pos_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.pos_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.pos_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.vel_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.vel_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.vel_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.rot_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.rot_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.rot_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.rot_w).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.ang_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.ang_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(c.ang_z).to_u64()) * prime
+        h = (h ^ c.sleep_flags.to_u64()) * prime
+    }
+    for i in 0u64..tufts.len() {
+        let t = tufts[i]
+        h = (h ^ std.f32.to_bits(t.bend_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(t.bend_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(t.vel_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(t.vel_z).to_u64()) * prime
+    }
+    h
+}

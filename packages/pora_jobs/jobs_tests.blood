@@ -5,6 +5,16 @@ test "jobs_abi_pod_sizes_and_deterministic_chunk_ranges" {
     assert std.mem.size_of<pora_jobs.JobInstanceOut>() == 64u64
     assert std.mem.size_of<pora_jobs.JobFrameParams>() == 48u64
     assert std.mem.size_of<pora_jobs.JobDispatchStats>() == 32u64
+    assert std.mem.size_of<pora_jobs.JobRuntimeMetrics>() == 48u64
+    assert std.mem.size_of<pora_anim.ActorAnimInput>() == 64u64
+    assert std.mem.size_of<pora_rhi.BoneMatGpu>() == 48u64
+    assert std.mem.size_of<pora_scene.ActorCullInput>() == 64u64
+    assert std.mem.size_of<pora_scene.SceneCullParams>() == 48u64
+    assert std.mem.size_of<pora_scene.SceneExtractSummary>() == 16u64
+    assert std.mem.size_of<pora_physics.DebrisChunkState>() == 64u64
+    assert std.mem.size_of<pora_physics.DebrisStepParams>() == 32u64
+    assert std.mem.size_of<pora_physics.FoliageTuftState>() == 56u64
+    assert std.mem.size_of<pora_physics.FoliageStepParams>() == 48u64
 
     let starts = Vec.filled<u32>(64u64, 0u32)
     let ends = Vec.filled<u32>(64u64, 0u32)
@@ -14,6 +24,460 @@ test "jobs_abi_pod_sizes_and_deterministic_chunk_ranges" {
     assert starts[7] == 896u32 && ends[7] == 1000u32
 }
 
+priv fn make_test_actors(count: u64, seed: u64) -> (Vec<pora_anim.ActorAnimInput>, u32) {
+    let rng = pora_math.Rng.new(seed)
+    let actors = Vec.with_capacity<pora_anim.ActorAnimInput>(count)
+    for i in 0u64..count {
+        let arch = (i % 3u64).to_u32()
+        let clip = (i % 5u64).to_u32()
+        let prev_clip = ((i + 2u64) % 5u64).to_u32()
+        let blend = if (i & 3u64) == 0u64 { rng.range_f32(0.05f32, 0.95f32) } else { 1.0f32 }
+        // Place some actors across the central 3-tier obsidian dais & step edges, others across courtyard & outer skirt
+        let wx = if (i & 7u64) == 0u64 {
+            rng.range_f32(-2.4f32, 2.4f32)
+        } else {
+            rng.range_f32(-26.0f32, 26.0f32)
+        }
+        let wz = if (i & 7u64) == 0u64 {
+            rng.range_f32(-2.4f32, 2.4f32)
+        } else {
+            rng.range_f32(-26.0f32, 26.0f32)
+        }
+        let flags = (if (i % 9u64) != 0u64 { pora_anim.ACTOR_ANIM_FLAG_FOOT_IK } else { 0u32 })
+            | (if (i & 1u64) == 0u64 { pora_anim.ACTOR_ANIM_FLAG_NORMALIZED_MESH } else { 0u32 })
+        actors.push(pora_anim.ActorAnimInput {
+            world_x: wx,
+            world_y: 0.0f32,
+            world_z: wz,
+            world_yaw: rng.range_f32(-std.f32.PI, std.f32.PI),
+            current_time: rng.range_f32(0.0f32, 25.0f32),
+            prev_time: rng.range_f32(0.0f32, 25.0f32),
+            blend_alpha: blend,
+            speed_ratio: rng.range_f32(0.0f32, 1.4f32),
+            aim_yaw_offset: rng.range_f32(-0.75f32, 0.75f32),
+            recoil_impulse: rng.range_f32(0.0f32, 1.0f32),
+            archetype: arch,
+            current_clip: clip,
+            prev_clip,
+            bone_offset: 0u32,
+            flags,
+            actor_id: i.to_u32() + 1u32,
+        })
+    }
+    let cap = (count * 12u64).to_u32()
+    let total_bones = pora_anim.assign_actor_bone_offsets(mut actors.slice_mut(0u64, count), cap)
+    (actors, total_bones)
+}
+
+priv fn assert_bone_mats_bit_exact(a: [pora_rhi.BoneMatGpu], b: [pora_rhi.BoneMatGpu], count: u64) {
+    for i in 0u64..count {
+        let a0 = std.simd.f32x4.to_array(a[i].row0)
+        let a1 = std.simd.f32x4.to_array(a[i].row1)
+        let a2 = std.simd.f32x4.to_array(a[i].row2)
+        let b0 = std.simd.f32x4.to_array(b[i].row0)
+        let b1 = std.simd.f32x4.to_array(b[i].row1)
+        let b2 = std.simd.f32x4.to_array(b[i].row2)
+        for k in 0u64..4u64 {
+            assert std.f32.to_bits(a0[k]) == std.f32.to_bits(b0[k])
+            assert std.f32.to_bits(a1[k]) == std.f32.to_bits(b1[k])
+            assert std.f32.to_bits(a2[k]) == std.f32.to_bits(b2[k])
+        }
+    }
+}
+
+test "wave8_parallel_1024_actors_bit_exact_vs_pure_blood_serial" {
+    provide { pora_jobs.NativeJobs } {
+        let n_actors: u64 = 1024u64
+        let (actors, total_bones) = make_test_actors(n_actors, 0x8C_1024_2026u64)
+        let bone_cap = total_bones.to_u64()
+        assert bone_cap > 11000u64
+
+        // 1. Pure-Blood WASM32/VM-safe single-thread reference evaluation
+        let bones_serial = Vec.filled<pora_rhi.BoneMatGpu>(bone_cap, pora_rhi.BoneMatGpu.identity())
+        let eval_serial = pora_anim.eval_actor_poses_batch_serial(
+            actors.view_of(),
+            mut bones_serial.slice_mut(0u64, bone_cap),
+        )
+        assert eval_serial == 1024u32
+        let fnv_serial = pora_anim.fnv1a_actor_bones_bits(actors.view_of(), bones_serial.view_of())
+        assert fnv_serial == pora_anim.fnv1a_bone_mats_bits(bones_serial.view_of(), bone_cap)
+
+        // 2. Native multi-threaded `pora_jobs` (1 thread AND 4 threads)
+        let cores = pora_jobs.hw_core_count()
+        let mt_threads = if cores >= 2u32 { std.num.min(cores, 4u32) } else { 4u32 }
+        let pool1 = pora_jobs.JobPool.create(1u32)?
+        defer pool1.destroy()
+        let pool4 = pora_jobs.JobPool.create(mt_threads)?
+        defer pool4.destroy()
+
+        let bones_mt1 = Vec.filled<pora_rhi.BoneMatGpu>(bone_cap, pora_rhi.BoneMatGpu.identity())
+        let bones_mt4 = Vec.filled<pora_rhi.BoneMatGpu>(bone_cap, pora_rhi.BoneMatGpu.identity())
+        let (eval_mt1, st1) = pool1.parallel_eval_actor_poses_and_ik(actors.view_of(), mut bones_mt1.slice_mut(0u64, bone_cap), 32u32)
+        let (eval_mt4, st4) = pool4.parallel_eval_actor_poses_and_ik(actors.view_of(), mut bones_mt4.slice_mut(0u64, bone_cap), 32u32)
+
+        assert eval_mt1 == 1024u32 && eval_mt4 == 1024u32
+        assert st1.output_fnv64 == fnv_serial
+        assert st4.output_fnv64 == fnv_serial
+        assert st4.active_workers >= 2u32
+
+        // Prove EVERY SINGLE BIT of all 11,000+ BoneMatGpu matrices matches Pure Blood bit-for-bit!
+        assert_bone_mats_bit_exact(bones_serial.view_of(), bones_mt1.view_of(), bone_cap)
+        assert_bone_mats_bit_exact(bones_serial.view_of(), bones_mt4.view_of(), bone_cap)
+    }
+}
+
+test "wave8_parallel_4096_actors_genuine_multicore_speedup" {
+    provide { pora_jobs.NativeJobs } {
+        let cores = pora_jobs.hw_core_count()
+        let mt_threads = if cores >= 2u32 { std.num.min(cores, 4u32) } else { 4u32 }
+        let n_actors: u64 = 4096u64
+        let (actors, total_bones) = make_test_actors(n_actors, 0x8C_4096_2026u64)
+        let bone_cap = total_bones.to_u64()
+
+        let bones1 = Vec.filled<pora_rhi.BoneMatGpu>(bone_cap, pora_rhi.BoneMatGpu.identity())
+        let bones4 = Vec.filled<pora_rhi.BoneMatGpu>(bone_cap, pora_rhi.BoneMatGpu.identity())
+
+        let pool1 = pora_jobs.JobPool.create(1u32)?
+        defer pool1.destroy()
+        let pool4 = pora_jobs.JobPool.create(mt_threads)?
+        defer pool4.destroy()
+
+        // Warmup
+        let _ = pool1.parallel_eval_actor_poses_and_ik(actors.view_of(), mut bones1.slice_mut(0u64, bone_cap), 32u32)
+        let _ = pool4.parallel_eval_actor_poses_and_ik(actors.view_of(), mut bones4.slice_mut(0u64, bone_cap), 32u32)
+
+        // Interleaved best-of-5 timing to eliminate OS scheduler noise
+        let best_t1_us: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        let best_t4_us: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        let fnv1: u64 = 0u64
+        let fnv4: u64 = 0u64
+        let active4: u32 = 0u32
+        for _ in 0u32..5u32 {
+            let (e1, s1) = pool1.parallel_eval_actor_poses_and_ik(actors.view_of(), mut bones1.slice_mut(0u64, bone_cap), 32u32)
+            let (e4, s4) = pool4.parallel_eval_actor_poses_and_ik(actors.view_of(), mut bones4.slice_mut(0u64, bone_cap), 32u32)
+            assert e1 == 4096u32 && e4 == 4096u32
+            if s1.elapsed_us < best_t1_us { best_t1_us = s1.elapsed_us }
+            if s4.elapsed_us < best_t4_us { best_t4_us = s4.elapsed_us }
+            fnv1 = s1.output_fnv64
+            fnv4 = s4.output_fnv64
+            if s4.active_workers > active4 { active4 = s4.active_workers }
+        }
+
+        assert fnv1 == fnv4
+        assert active4 >= 2u32
+        pora_jobs.report_speedup(4096u32, mt_threads, best_t1_us, best_t4_us, active4, fnv4)
+        if cores >= 2u32 {
+            assert best_t4_us < best_t1_us
+        }
+    }
+}
+
+test "wave8_parallel_extract_instances_and_sdf_bit_exact_vs_pure_blood" {
+    provide { pora_jobs.NativeJobs } {
+        let n: u64 = 2048u64
+        let rng = pora_math.Rng.new(0x8C_C011_2026u64)
+        let inputs = Vec.with_capacity<pora_scene.ActorCullInput>(n)
+        for i in 0u64..n {
+            let px = rng.range_f32(-90.0f32, 90.0f32)
+            let py = rng.range_f32(0.4f32, 4.0f32)
+            let pz = rng.range_f32(-140.0f32, 45.0f32)
+            let yaw = rng.range_f32(-std.f32.PI, std.f32.PI)
+            let dx = rng.range_f32(-0.3f32, 0.3f32)
+            let dz = rng.range_f32(-0.3f32, 0.3f32)
+            let sc = rng.range_f32(0.8f32, 1.8f32)
+            let sk = (i & 3u64).to_u32()
+            let bone_opt: Option<u32> = if (i % 4u64) == 0u64 { .Some((i.to_u32() * 11u32) % 4000u32) } else { .None }
+            let flags = (if (i % 3u64) == 0u64 { pora_scene.CULL_ACTOR_FLAG_EMIT_SDF } else { 0u32 })
+                | (if bone_opt is .Some(_) { pora_scene.CULL_ACTOR_FLAG_SKINNED } else { 0u32 })
+                | (if i < 4u64 { pora_scene.CULL_ACTOR_FLAG_ALWAYS_VIS } else { 0u32 })
+            inputs.push(pora_scene.ActorCullInput {
+                pos_x: px, pos_y: py, pos_z: pz, yaw,
+                prev_x: px - dx, prev_y: py, prev_z: pz - dz, prev_yaw: yaw - 0.05f32,
+                scale_x: sc, scale_y: sc * 1.4f32, scale_z: sc, bound_radius: sc * 1.1f32,
+                albedo_rough_rgba8: pora_scene.pack_cull_albedo_rough(rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.range_f32(0.15f32, 0.9f32)),
+                pbr_flash_mesh_u32: pora_scene.pack_cull_pbr_flash_mesh(rng.next_f32(), rng.range_f32(0.0f32, 6.0f32), rng.next_f32(), (i % 19u64).to_u32()),
+                tag12_bone12_sdf8: pora_scene.pack_cull_tag_bone_sdf((i % 4000u64).to_u32(), bone_opt, sk, rng.range_f32(0.1f32, 0.9f32)),
+                flags,
+            })
+        }
+
+        let params = pora_scene.SceneCullParams {
+            cam_x: 0.0f32, cam_y: 13.8f32, cam_z: 16.0f32, max_dist: 110.0f32,
+            fwd_x: 0.0f32, fwd_y: -0.45f32, fwd_z: -0.893f32, cos_half_fov: 0.35f32,
+            sdf_max_dist: 55.0f32, max_instances: 1500u32, max_sdf_occluders: 128u32, flags: 0u32,
+        }
+
+        let z4 = std.simd.f32x4.splat(0.0f32)
+        let inst_s = Vec.filled<pora_rhi.DrawInstance>(1500u64, pora_rhi.DrawInstance { pos_yaw: z4, scale_mesh: z4, albedo_rough: z4, metal_emit_flash: z4 })
+        let prev_s = Vec.filled<pora_rhi.NanitePrevInstanceGpu>(1500u64, pora_rhi.NanitePrevInstanceGpu { prev_pos_yaw: z4, prev_scale_pad: z4 })
+        let sdf_s = Vec.filled<pora_rhi.SdfOccluderGpu>(128u64, pora_rhi.SdfOccluderGpu { center_radius: z4, half_extents_kind: z4 })
+        let vf_s = Vec.filled<u32>(n, 0u32)
+
+        let sum_s = pora_scene.extract_cull_batch_serial(
+            inputs.view_of(), params,
+            mut inst_s.slice_mut(0u64, 1500u64),
+            mut prev_s.slice_mut(0u64, 1500u64),
+            mut sdf_s.slice_mut(0u64, 128u64),
+            mut vf_s.slice_mut(0u64, n),
+        )
+        let fnv_s = pora_scene.fnv1a_extract_outputs_bits(
+            inst_s.view_of(), prev_s.view_of(), sum_s.visible_instances,
+            sdf_s.view_of(), sum_s.sdf_emitted, vf_s.view_of(), sum_s.total_evaluated,
+        )
+
+        let inst_p = Vec.filled<pora_rhi.DrawInstance>(1500u64, pora_rhi.DrawInstance { pos_yaw: z4, scale_mesh: z4, albedo_rough: z4, metal_emit_flash: z4 })
+        let prev_p = Vec.filled<pora_rhi.NanitePrevInstanceGpu>(1500u64, pora_rhi.NanitePrevInstanceGpu { prev_pos_yaw: z4, prev_scale_pad: z4 })
+        let sdf_p = Vec.filled<pora_rhi.SdfOccluderGpu>(128u64, pora_rhi.SdfOccluderGpu { center_radius: z4, half_extents_kind: z4 })
+        let vf_p = Vec.filled<u32>(n, 0u32)
+
+        let cores = pora_jobs.hw_core_count()
+        let mt_threads = if cores >= 2u32 { std.num.min(cores, 4u32) } else { 4u32 }
+        let pool = pora_jobs.JobPool.create(mt_threads)?
+        defer pool.destroy()
+
+        let (sum_p, st_p) = pool.parallel_extract_instances_and_sdf(
+            inputs.view_of(), params,
+            mut inst_p.slice_mut(0u64, 1500u64),
+            mut prev_p.slice_mut(0u64, 1500u64),
+            mut sdf_p.slice_mut(0u64, 128u64),
+            mut vf_p.slice_mut(0u64, n),
+            32u32,
+        )
+
+        assert sum_p == sum_s
+        assert sum_p.visible_instances > 200u32
+        assert sum_p.culled_instances > 200u32
+        assert sum_p.sdf_emitted > 32u32
+        assert st_p.output_fnv64 == fnv_s
+        for i in 0u64..n {
+            assert vf_p[i] == vf_s[i]
+        }
+        for i in 0u64..sum_s.visible_instances.to_u64() {
+            let a0 = std.simd.f32x4.to_array(inst_s[i].pos_yaw)
+            let b0 = std.simd.f32x4.to_array(inst_p[i].pos_yaw)
+            let a3 = std.simd.f32x4.to_array(inst_s[i].metal_emit_flash)
+            let b3 = std.simd.f32x4.to_array(inst_p[i].metal_emit_flash)
+            let p0 = std.simd.f32x4.to_array(prev_s[i].prev_pos_yaw)
+            let q0 = std.simd.f32x4.to_array(prev_p[i].prev_pos_yaw)
+            for k in 0u64..4u64 {
+                assert std.f32.to_bits(a0[k]) == std.f32.to_bits(b0[k])
+                assert std.f32.to_bits(a3[k]) == std.f32.to_bits(b3[k])
+                assert std.f32.to_bits(p0[k]) == std.f32.to_bits(q0[k])
+            }
+        }
+    }
+}
+
+test "wave8_parallel_destruction_and_foliage_bit_exact_vs_pure_blood" {
+    provide { pora_jobs.NativeJobs } {
+        let n_chunks: u64 = 512u64
+        let n_tufts: u64 = 1024u64
+        let rng = pora_math.Rng.new(0x8C_F151_2026u64)
+
+        let chunks_s = Vec.with_capacity<pora_physics.DebrisChunkState>(n_chunks)
+        let chunks_p = Vec.with_capacity<pora_physics.DebrisChunkState>(n_chunks)
+        for i in 0u64..n_chunks {
+            let c = pora_physics.DebrisChunkState {
+                pos_x: rng.range_f32(-18.0f32, 18.0f32),
+                pos_y: rng.range_f32(0.3f32, 6.0f32),
+                pos_z: rng.range_f32(-18.0f32, 18.0f32),
+                vel_x: rng.range_f32(-9.0f32, 9.0f32),
+                vel_y: rng.range_f32(-2.0f32, 8.0f32),
+                vel_z: rng.range_f32(-9.0f32, 9.0f32),
+                rot_x: 0.0f32, rot_y: 0.0f32, rot_z: 0.0f32, rot_w: 1.0f32,
+                ang_x: rng.range_f32(-6.0f32, 6.0f32),
+                ang_y: rng.range_f32(-6.0f32, 6.0f32),
+                ang_z: rng.range_f32(-6.0f32, 6.0f32),
+                he_xy_mm: 180u32 | (140u32 << 16u32),
+                he_z_mat_packed: 160u32 | (68u32 << 16u32) | (172u32 << 24u32),
+                sleep_flags: if (i % 16u64) == 0u64 { 0u32 } else { pora_physics.DEBRIS_FLAG_ACTIVE },
+            }
+            chunks_s.push(c)
+            chunks_p.push(c)
+        }
+
+        let tufts_s = Vec.with_capacity<pora_physics.FoliageTuftState>(n_tufts)
+        let tufts_p = Vec.with_capacity<pora_physics.FoliageTuftState>(n_tufts)
+        for _ in 0u64..n_tufts {
+            let k = rng.range_f32(16.0f32, 34.0f32)
+            let t = pora_physics.FoliageTuftState {
+                base_x: rng.range_f32(-18.0f32, 18.0f32),
+                base_y: 0.0f32,
+                base_z: rng.range_f32(-18.0f32, 18.0f32),
+                height_m: rng.range_f32(0.32f32, 0.88f32),
+                width_m: rng.range_f32(0.06f32, 0.14f32),
+                yaw: rng.range_f32(0.0f32, std.f32.TAU),
+                stiffness: k,
+                damping: std.f32.sqrt(k) * 1.15f32,
+                phase: rng.range_f32(0.0f32, std.f32.TAU),
+                bend_x: 0.0f32, bend_z: 0.0f32,
+                vel_x: 0.0f32, vel_z: 0.0f32,
+                char_tint: rng.range_f32(0.15f32, 0.92f32),
+            }
+            tufts_s.push(t)
+            tufts_p.push(t)
+        }
+
+        let dp = pora_physics.DebrisStepParams.courtyard_default(1.0f32 / 60.0f32)
+        let wind = pora_physics.WindParams.courtyard_ash()
+        let fp = pora_physics.FoliageStepParams {
+            wind_dir_x: wind.dir_x, wind_dir_z: wind.dir_z,
+            wind_base_speed: wind.base_speed, wind_gust_strength: wind.gust_strength,
+            wind_gust_freq: wind.gust_freq, wind_turbulence: wind.turbulence,
+            time_s: 0.0f32, dt: 1.0f32 / 60.0f32,
+            trample_x: 0.0f32, trample_z: 0.0f32, trample_radius: 2.4f32, trample_strength: 8.0f32,
+        }
+
+        let cores = pora_jobs.hw_core_count()
+        let mt_threads = if cores >= 2u32 { std.num.min(cores, 4u32) } else { 4u32 }
+        let pool = pora_jobs.JobPool.create(mt_threads)?
+        defer pool.destroy()
+
+        let last_st = pora_jobs.JobDispatchStats.zeroed()
+        for tick in 0u32..30u32 {
+            fp.time_s = (tick + 1u32).to_f32() * (1.0f32 / 60.0f32)
+            fp.trample_x = -6.0f32 + tick.to_f32() * 0.4f32
+            let _ = pora_physics.step_destruction_and_foliage_serial(
+                mut chunks_s.slice_mut(0u64, n_chunks), dp,
+                mut tufts_s.slice_mut(0u64, n_tufts), fp,
+            )
+            last_st = pool.parallel_step_destruction_and_foliage(
+                mut chunks_p.slice_mut(0u64, n_chunks), dp,
+                mut tufts_p.slice_mut(0u64, n_tufts), fp,
+                32u32,
+            )
+        }
+
+        let fnv_s = pora_physics.fnv1a_physics_batch_bits(chunks_s.view_of(), tufts_s.view_of())
+        let fnv_p = pora_physics.fnv1a_physics_batch_bits(chunks_p.view_of(), tufts_p.view_of())
+        assert fnv_s == fnv_p
+        assert last_st.output_fnv64 == fnv_s
+        assert last_st.items_processed == (n_chunks + n_tufts).to_u32()
+        for i in 0u64..n_chunks {
+            assert chunks_s[i] == chunks_p[i]
+        }
+        for i in 0u64..n_tufts {
+            assert tufts_s[i] == tufts_p[i]
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_state_parallel_frame_dispatch_zero_alloc(
+    rt: pora_jobs.JobRuntime,
+    anim_in: [pora_anim.ActorAnimInput],
+    mut out_bones: [pora_rhi.BoneMatGpu],
+    cull_in: [pora_scene.ActorCullInput],
+    cull_params: pora_scene.SceneCullParams,
+    mut out_inst: [pora_rhi.DrawInstance],
+    mut out_prev: [pora_rhi.NanitePrevInstanceGpu],
+    mut out_sdf: [pora_rhi.SdfOccluderGpu],
+    mut out_vf: [u32],
+    mut chunks: [pora_physics.DebrisChunkState],
+    dp: pora_physics.DebrisStepParams,
+    mut tufts: [pora_physics.FoliageTuftState],
+    fp: pora_physics.FoliageStepParams,
+) -> (u32, u32, u32) needs { pora_jobs.NativeJobs } {
+    let (eval_n, _) = rt.parallel_eval_actor_poses_and_ik(anim_in, mut out_bones, 32u32)
+    let (sum, _) = rt.parallel_extract_instances_and_sdf(
+        cull_in, cull_params,
+        mut out_inst, mut out_prev, mut out_sdf, mut out_vf, 32u32,
+    )
+    let st_phys = rt.parallel_step_destruction_and_foliage(mut chunks, dp, mut tufts, fp, 32u32)
+    (eval_n, sum.visible_instances, st_phys.items_processed)
+}
+
+test "wave8_steady_state_parallel_frame_dispatch_zero_heap_allocs_and_persistent_runtime" {
+    provide { pora_jobs.NativeJobs } {
+        // Acquire persistent session runtime & verify second handle reuses same worker pool (0 extra thread creation)
+        let rt = pora_jobs.JobRuntime.acquire_default()?
+        defer rt.shutdown()
+        let rt_ref2 = pora_jobs.JobRuntime.acquire_default()?
+        assert rt.threads == rt_ref2.threads
+        assert rt.threads == pora_jobs.default_thread_count()
+        rt_ref2.shutdown()
+
+        let (actors, total_bones) = make_test_actors(256u64, 0x8C_0000_A110u64)
+        let bone_cap = total_bones.to_u64()
+        let out_bones = Vec.filled<pora_rhi.BoneMatGpu>(bone_cap, pora_rhi.BoneMatGpu.identity())
+
+        let cull_in = Vec.with_capacity<pora_scene.ActorCullInput>(256u64)
+        for i in 0u64..256u64 {
+            let fx = (i % 16u64).to_f32() - 8.0f32
+            let fz = -((i / 16u64).to_f32() * 1.5f32 + 2.0f32)
+            cull_in.push(pora_scene.ActorCullInput {
+                pos_x: fx, pos_y: 0.9f32, pos_z: fz, yaw: 0.2f32,
+                prev_x: fx, prev_y: 0.9f32, prev_z: fz - 0.1f32, prev_yaw: 0.2f32,
+                scale_x: 1.0f32, scale_y: 1.5f32, scale_z: 1.0f32, bound_radius: 1.1f32,
+                albedo_rough_rgba8: pora_scene.pack_cull_albedo_rough(0.5f32, 0.4f32, 0.3f32, 0.5f32),
+                pbr_flash_mesh_u32: pora_scene.pack_cull_pbr_flash_mesh(0.2f32, 0.0f32, 0.0f32, 10u32),
+                tag12_bone12_sdf8: pora_scene.pack_cull_tag_bone_sdf(100u32, .Some(0u32), pora_rhi.SDF_KIND_CAPSULE_Y, 0.45f32),
+                flags: pora_scene.CULL_ACTOR_FLAG_EMIT_SDF | pora_scene.CULL_ACTOR_FLAG_SKINNED,
+            })
+        }
+        let cull_p = pora_scene.SceneCullParams {
+            cam_x: 0.0f32, cam_y: 12.0f32, cam_z: 14.0f32, max_dist: 120.0f32,
+            fwd_x: 0.0f32, fwd_y: -0.45f32, fwd_z: -0.893f32, cos_half_fov: 0.35f32,
+            sdf_max_dist: 40.0f32, max_instances: 256u32, max_sdf_occluders: 64u32, flags: 0u32,
+        }
+        let z4 = std.simd.f32x4.splat(0.0f32)
+        let out_inst = Vec.filled<pora_rhi.DrawInstance>(256u64, pora_rhi.DrawInstance { pos_yaw: z4, scale_mesh: z4, albedo_rough: z4, metal_emit_flash: z4 })
+        let out_prev = Vec.filled<pora_rhi.NanitePrevInstanceGpu>(256u64, pora_rhi.NanitePrevInstanceGpu { prev_pos_yaw: z4, prev_scale_pad: z4 })
+        let out_sdf = Vec.filled<pora_rhi.SdfOccluderGpu>(64u64, pora_rhi.SdfOccluderGpu { center_radius: z4, half_extents_kind: z4 })
+        let out_vf = Vec.filled<u32>(256u64, 0u32)
+
+        let chunks = Vec.filled<pora_physics.DebrisChunkState>(64u64, pora_physics.DebrisChunkState.inactive())
+        chunks[0].sleep_flags = pora_physics.DEBRIS_FLAG_ACTIVE
+        chunks[0].pos_y = 2.0f32
+        let tufts = Vec.filled<pora_physics.FoliageTuftState>(128u64, pora_physics.FoliageTuftState {
+            base_x: 1.0f32, base_y: 0.0f32, base_z: -3.0f32, height_m: 0.6f32, width_m: 0.1f32,
+            yaw: 0.0f32, stiffness: 20.0f32, damping: 5.0f32, phase: 0.5f32,
+            bend_x: 0.0f32, bend_z: 0.0f32, vel_x: 0.0f32, vel_z: 0.0f32, char_tint: 0.5f32,
+        })
+        let dp = pora_physics.DebrisStepParams.courtyard_default(1.0f32 / 60.0f32)
+        let wind = pora_physics.WindParams.courtyard_ash()
+        let fp = pora_physics.FoliageStepParams {
+            wind_dir_x: wind.dir_x, wind_dir_z: wind.dir_z,
+            wind_base_speed: wind.base_speed, wind_gust_strength: wind.gust_strength,
+            wind_gust_freq: wind.gust_freq, wind_turbulence: wind.turbulence,
+            time_s: 0.5f32, dt: 1.0f32 / 60.0f32,
+            trample_x: 0.0f32, trample_z: 0.0f32, trample_radius: 2.0f32, trample_strength: 6.0f32,
+        }
+
+        // Steady-state parallel engine frame dispatch under strict `@budget(max_heap_allocs: 0)`!
+        for _ in 0u32..4u32 {
+            let (ev, vis, phys) = steady_state_parallel_frame_dispatch_zero_alloc(
+                rt,
+                actors.view_of(),
+                mut out_bones.slice_mut(0u64, bone_cap),
+                cull_in.view_of(),
+                cull_p,
+                mut out_inst.slice_mut(0u64, 256u64),
+                mut out_prev.slice_mut(0u64, 256u64),
+                mut out_sdf.slice_mut(0u64, 64u64),
+                mut out_vf.slice_mut(0u64, 256u64),
+                mut chunks.slice_mut(0u64, 64u64),
+                dp,
+                mut tufts.slice_mut(0u64, 128u64),
+                fp,
+            )
+            assert ev == 256u32
+            assert vis > 100u32
+            assert phys == 192u32
+        }
+
+        let m = rt.metrics()
+        assert m.mt_worker_threads == rt.threads
+        assert m.hw_cores >= 1u32
+        assert m.jobs_executed >= 4u64 * (256u64 + 512u64 + 192u64)
+        assert m.dispatches_total >= 16u64
+
+        // Verify persistent runtime stayed alive after earlier `rt_ref2.shutdown()` (`defer rt.shutdown()` joins cleanly)
+        let m_still_alive = rt.metrics()
+        assert m_still_alive.mt_worker_threads == rt.threads
+    }
+}
+
 test "jobs_parallel_16384_bit_identical_determinism_and_genuine_multicore_speedup" {
     provide { pora_jobs.NativeJobs } {
         let cores = pora_jobs.hw_core_count()
@@ -21,7 +485,6 @@ test "jobs_parallel_16384_bit_identical_determinism_and_genuine_multicore_speedu
         assert cores >= 1u32
         assert def_t >= 1u32 && def_t <= 16u32
 
-        // Prepare 16,384 deterministic entities spanning Near/Mid/Far/Horizon rings
         let n: u64 = 16384u64
         let rng = pora_math.Rng.new(0x7D_16384_2026u64)
         let entities = Vec.with_capacity<pora_jobs.JobEntityIn>(n)
@@ -72,11 +535,9 @@ test "jobs_parallel_16384_bit_identical_determinism_and_genuine_multicore_speedu
         assert pool1.threads == 1u32
         assert pool4.threads == mt_threads
 
-        // Warmup both pools once so thread startup/caches are warm
         let _ = pool1.parallel_transform_cull_ik(entities.view_of(), mut out1.slice_mut(0u64, n), params, 64u32)
         let _ = pool4.parallel_transform_cull_ik(entities.view_of(), mut out4.slice_mut(0u64, n), params, 64u32)
 
-        // Timed interleaved runs (take best of 3 rounds to eliminate OS scheduling jitter)
         let best_t1_us: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
         let best_t4_us: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
         let last_st1 = pora_jobs.JobDispatchStats.zeroed()
@@ -91,7 +552,6 @@ test "jobs_parallel_16384_bit_identical_determinism_and_genuine_multicore_speedu
             last_st4 = st4
         }
 
-        // (a) Prove 100% BIT-IDENTICAL output across all 16,384 elements (`threads=1` == `threads=4`)!
         assert last_st1.items_processed == 16384u32
         assert last_st4.items_processed == 16384u32
         assert last_st1.output_fnv64 == last_st4.output_fnv64
@@ -108,13 +568,11 @@ test "jobs_parallel_16384_bit_identical_determinism_and_genuine_multicore_speedu
             assert out1[i].elem_hash == out4[i].elem_hash
         }
 
-        // (b) Prove genuine wall-clock multi-core speedup (`threads=4` faster than `threads=1`)!
         assert last_st4.active_workers >= 2u32
         if cores >= 2u32 {
             assert best_t4_us < best_t1_us
         }
 
-        // Also verify parallel broadphase culling determinism across threads=1 vs threads=4
         let spheres = Vec.with_capacity<f32>(n * 4u64)
         for i in 0u64..n {
             let e = entities[i]
@@ -140,7 +598,6 @@ test "jobs_parallel_16384_bit_identical_determinism_and_genuine_multicore_speedu
 
 test "jobs_pool_clean_shutdown_lifecycle_no_orphan_threads" {
     provide { pora_jobs.NativeJobs } {
-        // Repeatedly spin up default pools, dispatch work, and cleanly destroy them
         let entities = [
             pora_jobs.JobEntityIn {
                 px: 1.0f32, py: 0.0f32, pz: -10.0f32, yaw: 0.5f32,
