@@ -2627,21 +2627,28 @@ static int32_t vk_render_frame_core(
     }
 
     // PASS 0: World-Space GPU Mega Geometry Cluster Culling (`mega_cull_cs`) + GPU XPBD Cloth (`xpbd_cloth_cs`)
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u);
-    if (mega_cull_pso && cull_c_count > 0) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_cull_pso);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
-        vkCmdDispatch(cmd, (uint32_t)((cull_c_count + 63u) / 64u), 1, 1);
+    uint32_t sampled_pass_mask = 0u;
+    if ((mega_cull_pso && cull_c_count > 0) || xpbd_cloth_pso) {
+        sampled_pass_mask |= (1u << 0);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u);
+        if (mega_cull_pso && cull_c_count > 0) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_cull_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
+            vkCmdDispatch(cmd, (uint32_t)((cull_c_count + 63u) / 64u), 1, 1);
+        }
+        if (xpbd_cloth_pso) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xpbd_cloth_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
+            vkCmdDispatch(cmd, (PORA_VK_GPU_CLOTH_VERTS + 63u) / 64u, 1, 1);
+        }
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1u);
     }
-    if (xpbd_cloth_pso) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xpbd_cloth_pso);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
-        vkCmdDispatch(cmd, (PORA_VK_GPU_CLOTH_VERTS + 63u) / 64u, 1, 1);
-    }
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1u);
 
     // PASS 1: D32F VSM Shadow Atlas Depth Pass (2048^2 UltraAAA, 1024^2 CompetitiveEsports; skip floor mesh m == 5u)
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 2u);
+    if (vsm_pso) {
+        sampled_pass_mask |= (1u << 1);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 2u);
+    }
     vk_transition_image(cmd, vsm_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
     if (vsm_pso) {
         VkRenderingAttachmentInfo vsm_att = {
@@ -2668,10 +2675,13 @@ static int32_t vk_render_frame_core(
         vkCmdEndRendering(cmd);
     }
     vk_transition_image(cmd, vsm_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 3u);
+    if (vsm_pso) {
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 3u);
+    }
 
     if (run_full_wave4) {
         // PASS 2A: 1x D32F Primary Depth Prepass
+        sampled_pass_mask |= (1u << 2);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 4u);
         vk_transition_image(cmd, scene_depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
         {
@@ -2714,6 +2724,7 @@ static int32_t vk_render_frame_core(
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 5u);
 
         // PASS 3: 2-Pass GPU ReSTIR DI MegaLights (3A: 32-Cand RIS + Temporal -> 3B: 3x3 Spatial + Local Shadows)
+        sampled_pass_mask |= (1u << 3);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 6u);
         vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, restir_pso);
@@ -2727,6 +2738,7 @@ static int32_t vk_render_frame_core(
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 7u);
 
         // PASS 4: 4-Cascade Radiance Cascades GI + Screen-Space GTAO (4A Evaluate -> 4B Bilateral Merge)
+        sampled_pass_mask |= (1u << 4);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 8u);
         uint32_t gw = (hw + 7u) / 8u;
         uint32_t gh = (hh + 7u) / 8u;
@@ -2744,9 +2756,12 @@ static int32_t vk_render_frame_core(
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 9u);
 
         // PASS 4B: Hardware VK_KHR_ray_query BLAS+TLAS (`rt_hw_query_cs`, rt_mode=3) OR Software SDF RT (`rt_sdf_trace_cs`, rt_mode=1)
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
+        int ran_rt_pass = 0;
 #if PORA_VK_HAS_RT_HEADERS
         if (want_hw_rt && rt_hw_pso != VK_NULL_HANDLE && rt_tlas != VK_NULL_HANDLE) {
+            ran_rt_pass = 1;
+            sampled_pass_mask |= (1u << 8);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
             // 1) Build per-mesh BLASes
             for (uint32_t m = 0; m < mesh_count; m++) {
                 if (rt_blas[m] == VK_NULL_HANDLE || rt_blas_tri_cnt[m] == 0u) continue;
@@ -2826,25 +2841,22 @@ static int32_t vk_render_frame_core(
         } else
 #endif
         if (rt_mode != PORA_VK_RT_MODE_OFF && rt_sdf_pso != VK_NULL_HANDLE) {
+            ran_rt_pass = 1;
+            sampled_pass_mask |= (1u << 8);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
             vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_sdf_pso);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_playout, 0, 1, &rt_sdf_dset, 0, NULL);
             vkCmdDispatch(cmd, gw, gh, 1);
             vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         }
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 17u);
-    } else {
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 4u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 5u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 6u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 7u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 8u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 9u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 17u);
+        if (ran_rt_pass) {
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 17u);
+        }
     }
 
     // PASS 5: Primary PBR Shading Pass (4x MSAA FP16 HDR when run_full_wave4, 1x direct-to-RGBA8 in CompetitiveEsports)
+    sampled_pass_mask |= (1u << 5);
     vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 10u);
     if (!is_esports) {
         vk_transition_image(cmd, msaa_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
@@ -2893,8 +2905,9 @@ static int32_t vk_render_frame_core(
     vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 11u);
 
     // PASS 5B: GPU Particle Compute Sim + Soft-Depth Additive HDR Billboards
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 12u);
     if (run_full_wave5) {
+        sampled_pass_mask |= (1u << 6);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 12u);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, particle_sim_pso);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, part_cs_playout, 0, 1, &part_cs_dset, 0, NULL);
         vkCmdDispatch(cmd, (active_particles + 63u) / 64u, 1, 1);
@@ -2924,11 +2937,12 @@ static int32_t vk_render_frame_core(
             vkCmdDraw(cmd, active_particles * 6u, 1, 0, 0);
             vkCmdEndRendering(cmd);
         }
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 13u);
     }
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 13u);
 
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 14u);
     if (run_full_wave4) {
+        sampled_pass_mask |= (1u << 7);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 14u);
         vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 
         // PASS 6.0 (Half-Res Hi-Z SSR) + PASS 6A & 6B (5-Mip Dual-Kawase Bloom)
@@ -2974,8 +2988,6 @@ static int32_t vk_render_frame_core(
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 15u);
-    } else {
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 15u);
     }
 
     VkImage present_src = run_full_wave4 ? final_img.img : res_img.img;
@@ -3014,15 +3026,17 @@ static int32_t vk_render_frame_core(
     if (vkQueueWaitIdle(queue) != VK_SUCCESS) { rc = -30; goto cleanup; }
     gpu_us = vk_now_us() - t_gpu0;
 
-    if (qpool != VK_NULL_HANDLE && pd_props.limits.timestampPeriod > 0.0f) {
-        uint64_t ts_vals[18] = {0};
-        if (vkGetQueryPoolResults(dev, qpool, 0, 18u, sizeof(ts_vals), ts_vals, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            double ns_per_tick = (double)pd_props.limits.timestampPeriod;
-            for (int p = 0; p < 9; p++) {
-                uint64_t t0 = ts_vals[p * 2];
-                uint64_t t1 = ts_vals[p * 2 + 1];
-                if (t1 > t0) {
-                    uint64_t us = (uint64_t)llround(((double)(t1 - t0) * ns_per_tick) / 1000.0);
+    if (qpool != VK_NULL_HANDLE && pd_props.limits.timestampPeriod > 0.0f && sampled_pass_mask != 0u) {
+        double ns_per_tick = (double)pd_props.limits.timestampPeriod;
+        for (int p = 0; p < 9; p++) {
+            if ((sampled_pass_mask & (1u << p)) == 0u) continue;
+            uint64_t pair[2] = {0, 0};
+            if (vkGetQueryPoolResults(
+                    dev, qpool, (uint32_t)(p * 2), 2u,
+                    sizeof(pair), pair, sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                if (pair[1] > pair[0]) {
+                    uint64_t us = (uint64_t)llround(((double)(pair[1] - pair[0]) * ns_per_tick) / 1000.0);
                     if (us == 0u) us = 1u;
                     pass_us[p] = (uint32_t)(us > UINT32_MAX ? UINT32_MAX : us);
                 }
@@ -3729,6 +3743,24 @@ static int vk_win_recreate_swapchain(PoraVkWindow *w) {
     if (caps.maxImageCount > 0u && img_cnt > caps.maxImageCount) img_cnt = caps.maxImageCount;
     if (img_cnt > 8u) img_cnt = 8u;
 
+    VkImageUsageFlags sw_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) {
+        sw_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+
+    VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0u) {
+        comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    } else if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0u) {
+        comp_alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+    } else if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0u) {
+        comp_alpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+    } else if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0u) {
+        comp_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    } else {
+        return -5;
+    }
+
     VkSwapchainKHR old_sw = w->swapchain;
     VkSwapchainCreateInfoKHR sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -3738,10 +3770,10 @@ static int vk_win_recreate_swapchain(PoraVkWindow *w) {
         .imageColorSpace = chosen_fmt.colorSpace,
         .imageExtent = { ew, eh },
         .imageArrayLayers = 1u,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageUsage = sw_usage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        .compositeAlpha = comp_alpha,
         .presentMode = chosen_pm,
         .clipped = VK_TRUE,
         .oldSwapchain = old_sw,

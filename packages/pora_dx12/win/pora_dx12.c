@@ -2202,8 +2202,10 @@ static int32_t dx12_render_frame_core(
     }
 
     // PASS 0: World-Space GPU Mega Geometry Cluster Culling (`mega_cull_cs`) + GPU XPBD Cloth (`xpbd_cloth_cs`)
-    dx12_end_ts(cl, ts_heap, 0u);
+    uint32_t sampled_pass_mask = 0u;
     if (run_full_wave4) {
+        sampled_pass_mask |= (1u << 0);
+        dx12_end_ts(cl, ts_heap, 0u);
         ID3D12GraphicsCommandList_CopyBufferRegion(cl, hiz_max_buf, 0, hiz_init_up, 0, PORA_DX_RESTIR_TILES * sizeof(float));
         ID3D12GraphicsCommandList_CopyBufferRegion(cl, counter_buf, 0, zero_up, 0, 64ull);
         ID3D12GraphicsCommandList_CopyBufferRegion(cl, vsm_flags_buf, 0, zero_up, 0, PORA_DX_VSM_PAGES * sizeof(uint32_t));
@@ -2240,11 +2242,14 @@ static int32_t dx12_render_frame_core(
         dx12_barrier(cl, counter_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList_CopyBufferRegion(cl, counter_rb, 0, counter_buf, 0, 64ull);
         dx12_barrier(cl, counter_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dx12_end_ts(cl, ts_heap, 1u);
     }
-    dx12_end_ts(cl, ts_heap, 1u);
 
     // PASS 1: D32F VSM Shadow Atlas via ExecuteIndirect (2048^2 UltraAAA, 1024^2 CompetitiveEsports; skip floor mesh m == 5u)
-    dx12_end_ts(cl, ts_heap, 2u);
+    if (rt->vsm_pso) {
+        sampled_pass_mask |= (1u << 1);
+        dx12_end_ts(cl, ts_heap, 2u);
+    }
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, rt->gfx_rs);
     ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(cl, 0, cb_va);
     ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 3, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_skin_vs * srv_inc });
@@ -2266,7 +2271,9 @@ static int32_t dx12_render_frame_core(
         }
     }
     dx12_barrier(cl, vsm_rt, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    dx12_end_ts(cl, ts_heap, 3u);
+    if (rt->vsm_pso) {
+        dx12_end_ts(cl, ts_heap, 3u);
+    }
 
     D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f };
     D3D12_RECT sc = { 0, 0, (LONG)width, (LONG)height };
@@ -2275,6 +2282,7 @@ static int32_t dx12_render_frame_core(
         D3D12_GPU_VIRTUAL_ADDRESS cu_va = ID3D12Resource_GetGPUVirtualAddress(cu_buf);
 
         // PASS 2A: 1x D32F Primary Depth Prepass
+        sampled_pass_mask |= (1u << 2);
         dx12_end_ts(cl, ts_heap, 4u);
         ID3D12GraphicsCommandList_RSSetViewports(cl, 1, &vp);
         ID3D12GraphicsCommandList_RSSetScissorRects(cl, 1, &sc);
@@ -2307,6 +2315,7 @@ static int32_t dx12_render_frame_core(
         dx12_end_ts(cl, ts_heap, 5u);
 
         // PASS 3: 2-Pass GPU ReSTIR DI MegaLights (3A RIS+Temporal -> 3B 3x3 Spatial + Local Shadows)
+        sampled_pass_mask |= (1u << 3);
         dx12_end_ts(cl, ts_heap, 6u);
         ID3D12GraphicsCommandList_SetComputeRootSignature(cl, rt->mega_rs);
         ID3D12GraphicsCommandList_SetPipelineState(cl, rt->restir_pso);
@@ -2325,6 +2334,7 @@ static int32_t dx12_render_frame_core(
         dx12_end_ts(cl, ts_heap, 7u);
 
         // PASS 4: 4-Cascade Radiance Cascades GI + Screen-Space GTAO
+        sampled_pass_mask |= (1u << 4);
         dx12_end_ts(cl, ts_heap, 8u);
         UINT gw = (hw + 7u) / 8u, gh = (hh + 7u) / 8u;
         ID3D12GraphicsCommandList_SetComputeRootSignature(cl, rt->rc_rs);
@@ -2343,8 +2353,9 @@ static int32_t dx12_render_frame_core(
         dx12_end_ts(cl, ts_heap, 9u);
 
         // PASS 4B: Hardware DXR 1.2 BLAS+TLAS (`rt_hw_query_cs.dxil`, rt_mode=4) OR Software SDF RT (`rt_sdf_trace_cs.dxil`, rt_mode=1)
-        dx12_end_ts(cl, ts_heap, 16u);
         if (want_hw_rt && cl4 != NULL && rt_tlas_buf != NULL && rt->rt_hw_pso != NULL) {
+            sampled_pass_mask |= (1u << 8);
+            dx12_end_ts(cl, ts_heap, 16u);
             D3D12_GPU_VIRTUAL_ADDRESS vb_va0 = ID3D12Resource_GetGPUVirtualAddress(vbuf);
             D3D12_GPU_VIRTUAL_ADDRESS ib_va0 = ID3D12Resource_GetGPUVirtualAddress(ibuf);
             for (uint32_t m = 0; m < mesh_count; m++) {
@@ -2392,22 +2403,22 @@ static int32_t dx12_render_frame_core(
             ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_rt_hw * srv_inc });
             ID3D12GraphicsCommandList_Dispatch(cl, gw, gh, 1);
             dx12_barrier(cl, rt_shadow_refl_rt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            dx12_end_ts(cl, ts_heap, 17u);
         } else if (rt_mode != PORA_DX_RT_MODE_OFF && rt->rt_sdf_pso != NULL) {
+            sampled_pass_mask |= (1u << 8);
+            dx12_end_ts(cl, ts_heap, 16u);
             ID3D12GraphicsCommandList_SetComputeRootSignature(cl, rt->rt_rs);
             ID3D12GraphicsCommandList_SetPipelineState(cl, rt->rt_sdf_pso);
             ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 0, cb_va);
             ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_rt_sdf * srv_inc });
             ID3D12GraphicsCommandList_Dispatch(cl, gw, gh, 1);
             dx12_barrier(cl, rt_shadow_refl_rt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            dx12_end_ts(cl, ts_heap, 17u);
         }
-        dx12_end_ts(cl, ts_heap, 17u);
-    } else {
-        for (UINT q = 4u; q <= 9u; q++) dx12_end_ts(cl, ts_heap, q);
-        dx12_end_ts(cl, ts_heap, 16u);
-        dx12_end_ts(cl, ts_heap, 17u);
     }
 
     // PASS 5: Primary PBR Shading Pass (4x MSAA FP16 HDR in UltraAAA, 1x direct-to-RGBA8 in CompetitiveEsports)
+    sampled_pass_mask |= (1u << 5);
     dx12_end_ts(cl, ts_heap, 10u);
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, rt->gfx_rs);
     ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(cl, 0, cb_va);
@@ -2438,8 +2449,9 @@ static int32_t dx12_render_frame_core(
     dx12_end_ts(cl, ts_heap, 11u);
 
     // PASS 5B: GPU Particle Compute Sim + Soft-Depth Additive HDR Billboards onto res_rt
-    dx12_end_ts(cl, ts_heap, 12u);
     if (run_full_wave5) {
+        sampled_pass_mask |= (1u << 6);
+        dx12_end_ts(cl, ts_heap, 12u);
         ID3D12GraphicsCommandList_SetComputeRootSignature(cl, rt->part_sim_rs);
         ID3D12GraphicsCommandList_SetPipelineState(cl, rt->particle_sim_pso);
         ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 0, cb_va);
@@ -2464,12 +2476,13 @@ static int32_t dx12_render_frame_core(
         } else {
             dx12_barrier(cl, res_rt, D3D12_RESOURCE_STATE_RESOLVE_DEST, srv_all);
         }
+        dx12_end_ts(cl, ts_heap, 13u);
     }
-    dx12_end_ts(cl, ts_heap, 13u);
 
     ID3D12Resource *copy_src_rt = res_rt;
-    dx12_end_ts(cl, ts_heap, 14u);
     if (run_full_wave4) {
+        sampled_pass_mask |= (1u << 7);
+        dx12_end_ts(cl, ts_heap, 14u);
         if (!run_full_wave5) dx12_barrier(cl, res_rt, D3D12_RESOURCE_STATE_RESOLVE_DEST, srv_all);
 
         // PASS 6.0 (Half-Res Hi-Z SSR) + PASS 6A & 6B (5-Mip Dual-Kawase Bloom)
@@ -2515,12 +2528,17 @@ static int32_t dx12_render_frame_core(
         dx12_barrier(cl, final_rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         copy_src_rt = final_rt;
     } else {
-        dx12_end_ts(cl, ts_heap, 15u);
         dx12_barrier(cl, res_rt, is_esports ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
 
-    if (ts_heap && ts_rb) {
-        ID3D12GraphicsCommandList_ResolveQueryData(cl, ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 18u, ts_rb, 0);
+    if (ts_heap && ts_rb && sampled_pass_mask != 0u) {
+        for (int p = 0; p < 9; p++) {
+            if ((sampled_pass_mask & (1u << p)) == 0u) continue;
+            ID3D12GraphicsCommandList_ResolveQueryData(
+                cl, ts_heap, D3D12_QUERY_TYPE_TIMESTAMP,
+                (UINT)(p * 2), 2u, ts_rb, (UINT64)(p * 2) * sizeof(uint64_t)
+            );
+        }
     }
 
     if (swapchain_bb != NULL) {
@@ -2563,13 +2581,14 @@ static int32_t dx12_render_frame_core(
     WaitForSingleObject(ev, INFINITE);
     gpu_us = dx12_now_us() - t_gpu0;
 
-    if (ts_heap && ts_rb) {
+    if (ts_heap && ts_rb && sampled_pass_mask != 0u) {
         UINT64 ts_freq = 0;
         if (SUCCEEDED(ID3D12CommandQueue_GetTimestampFrequency(queue, &ts_freq)) && ts_freq > 0) {
             void *tptr = NULL;
             if (SUCCEEDED(ID3D12Resource_Map(ts_rb, 0, NULL, &tptr)) && tptr) {
                 const uint64_t *ts_vals = (const uint64_t *)tptr;
                 for (int p = 0; p < 9; p++) {
+                    if ((sampled_pass_mask & (1u << p)) == 0u) continue;
                     uint64_t t0 = ts_vals[p * 2];
                     uint64_t t1 = ts_vals[p * 2 + 1];
                     if (t1 > t0) {
@@ -2847,6 +2866,23 @@ static LRESULT CALLBACK pora_dx12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void dx12_win_flush_queue(PoraDx12Window *w) {
+    if (!w || !w->rt.dev || !w->rt.queue) return;
+    ID3D12Fence *fence = NULL;
+    if (FAILED(ID3D12Device_CreateFence(w->rt.dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence)) || !fence) {
+        return;
+    }
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (ev) {
+        if (SUCCEEDED(ID3D12CommandQueue_Signal(w->rt.queue, fence, 1))
+         && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, ev))) {
+            WaitForSingleObject(ev, INFINITE);
+        }
+        CloseHandle(ev);
+    }
+    ID3D12Fence_Release(fence);
+}
+
 static void dx12_win_release_backbufs(PoraDx12Window *w) {
     for (uint32_t i = 0; i < 3u; i++) {
         if (w->backbufs[i]) {
@@ -3053,6 +3089,7 @@ int32_t pora_dx12_win_present(
         );
     }
     if (w->resize_pending) {
+        dx12_win_flush_queue(w);
         dx12_win_release_backbufs(w);
         UINT sc_flags = w->tearing_enabled ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
         if (FAILED(IDXGISwapChain3_ResizeBuffers(w->swapchain, 3u, w->width, w->height, DXGI_FORMAT_R8G8B8A8_UNORM, sc_flags))
@@ -3082,6 +3119,7 @@ void pora_dx12_win_close(uint64_t win_handle) {
 #else
     if (win_handle == 0u) return;
     PoraDx12Window *w = (PoraDx12Window *)(uintptr_t)win_handle;
+    dx12_win_flush_queue(w);
     dx12_win_release_backbufs(w);
     if (w->swapchain) IDXGISwapChain3_Release(w->swapchain);
     if (w->hwnd) DestroyWindow(w->hwnd);
