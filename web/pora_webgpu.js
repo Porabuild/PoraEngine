@@ -743,6 +743,12 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           hdrSlot = 0;
           hasPrevFrame = false;
           frameSeq = seq >>> 0;
+          if (particlesBuf) {
+            device.queue.writeBuffer(particlesBuf, 0, new Uint8Array(MAX_GPU_PARTICLES * 48));
+          }
+          if (partAliveBuf) {
+            device.queue.writeBuffer(partAliveBuf, 0, zeroPartAlive);
+          }
         },
         resize(w, h) {
           destroySized();
