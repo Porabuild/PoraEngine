@@ -1,15 +1,32 @@
 namespace pora_vulkan
 
-test "vulkan_c_abi_geom_png_and_probe" {
+test "vulkan_c_abi_geom_png_pool_svt_and_probe" {
     assert(std.mem.size_of<VulkanRenderStats>() == 64u64)
     provide { NativeVulkan } {
         assert(verify_c_abi())
         assert(selftest_geometry_and_png(""))
-        let pool = pora_rhi.GpuMeshPool.new(4u64, 4u64, 2u64)
+
+        // Verify non-empty GpuMeshPool upload + reset round-trip
+        let pool = pora_rhi.GpuMeshPool.new(8u64, 8u64, 2u64)
+        let v = pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+        }
+        let cl = pora_rhi.MeshletClusterGpu {
+            bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+            lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+            index_lod_err: std.simd.f32x4.from_array([0.0f32, 3.0f32, 0.0f32, 0.0f32]),
+        }
+        let _ = pool.register_mesh([v, v, v], [0u32, 1u32, 2u32], [cl], 1u32)
         upload_mesh_pool(pool)?
+        let empty = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
+        upload_mesh_pool(empty)?
+
         let px = Vec.filled<u8>(64u64, 255u8)
-        let ind = Vec.filled<u8>(16u64, 0u8)
+        let ind = Vec.filled<u8>(16u64, 255u8)
         upload_svt_atlas(px.view_of(), 4u32, 4u32, ind.view_of(), 2u32, 2u32)?
+
         let info = probe_vulkan()
         let name = gpu_device_name()
         assert(!name.is_empty())

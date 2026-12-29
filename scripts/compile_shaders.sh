@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Compiles single-source Khronos Slang (`shaders/arena_pbr.slang`) to ALL 4 GPU targets:
+# Compiles ALL 6 single-source Khronos Slang Wave 4 GPU Pipeline shader modules (19 entry points)
+# to ALL 4 GPU targets:
 #   1. SPIR-V 1.6 (Linux / Windows Vulkan 1.4)
 #   2. Metal Shading Language + .metallib binary archive (macOS / iOS Metal 4)
 #   3. WebGPU WGSL (Browser WebGPU)
-#   4. HLSL SM 6.6 (Windows DirectX 12)
+#   4. HLSL SM 6.6 + DXIL (Windows DirectX 12)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 SLANGC="${SLANGC:-$ROOT/.tools/slang/bin/slangc}"
+if [ ! -x "$SLANGC" ] && [ -x "$ROOT/.tools/slang/bin/slangc.exe" ]; then
+  SLANGC="$ROOT/.tools/slang/bin/slangc.exe"
+fi
 if [ ! -x "$SLANGC" ]; then
   SLANGC="$(command -v slangc || true)"
 fi
@@ -18,62 +22,95 @@ if [ -z "$SLANGC" ] || [ ! -x "$SLANGC" ]; then
   exit 1
 fi
 
-SRC="shaders/arena_pbr.slang"
 OUT_DIR="out/shaders"
 mkdir -p "$OUT_DIR"
 
-echo "=== Slang $($SLANGC -version 2>&1) single-source 4-target compile ==="
-
-# 1. Vulkan SPIR-V 1.6 (4 entry points)
-"$SLANGC" "$SRC" -target spirv -profile spirv_1_6 -emit-spirv-directly -entry sky_vs -entry sky_fs -entry arena_vs -entry arena_fs -o "$OUT_DIR/arena_pbr.spv"
-
-# 2. Metal Shading Language (+ offline .metallib binary archive when Xcode MetalToolchain is installed)
-"$SLANGC" "$SRC" -target metal -entry sky_vs -entry sky_fs -entry arena_vs -entry arena_fs -o "$OUT_DIR/arena_pbr.slang.metal"
+HAS_METAL_CLI=0
 if [ "$(uname -s)" = "Darwin" ] && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-  xcrun -sdk macosx metal -c "$OUT_DIR/arena_pbr.slang.metal" -o "$OUT_DIR/arena_pbr.air"
-  xcrun -sdk macosx metallib "$OUT_DIR/arena_pbr.air" -o "$OUT_DIR/arena_pbr.metallib"
-  rm -f "$OUT_DIR/arena_pbr.air"
-  echo "  -> offline .metallib built"
-else
-  echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib)"
+  HAS_METAL_CLI=1
+fi
+DXC_BIN="$(command -v dxc || command -v dxc.exe || true)"
+if [ -z "$DXC_BIN" ] && [ -d "/c/Program Files (x86)/Windows Kits/10/bin" ]; then
+  DXC_BIN="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name "dxc.exe" 2>/dev/null | grep x64 | sort | tail -n 1 || true)"
 fi
 
-# 3. Browser WebGPU WGSL
-"$SLANGC" "$SRC" -target wgsl -entry sky_vs -entry sky_fs -entry arena_vs -entry arena_fs -o "$OUT_DIR/arena_pbr.slang.wgsl"
+echo "=== Slang $($SLANGC -version 2>&1) Wave 4 single-source 4-target compile ==="
 
-# 4. DirectX 12 HLSL SM 6.6 (+ offline DXIL bytecode when dxc is installed)
-"$SLANGC" "$SRC" -target hlsl -profile sm_6_6 -entry arena_vs -o "$OUT_DIR/arena_vs.hlsl"
-"$SLANGC" "$SRC" -target hlsl -profile sm_6_6 -entry arena_fs -o "$OUT_DIR/arena_fs.hlsl"
-"$SLANGC" "$SRC" -target hlsl -profile sm_6_6 -entry sky_vs -o "$OUT_DIR/sky_vs.hlsl"
-"$SLANGC" "$SRC" -target hlsl -profile sm_6_6 -entry sky_fs -o "$OUT_DIR/sky_fs.hlsl"
-if command -v dxc >/dev/null 2>&1; then
-  dxc -T vs_6_6 -E sky_vs   "$OUT_DIR/sky_vs.hlsl"   -Fo "$OUT_DIR/sky_vs.dxil"
-  dxc -T ps_6_6 -E sky_fs   "$OUT_DIR/sky_fs.hlsl"   -Fo "$OUT_DIR/sky_fs.dxil"
-  dxc -T vs_6_6 -E arena_vs "$OUT_DIR/arena_vs.hlsl" -Fo "$OUT_DIR/arena_vs.dxil"
-  dxc -T ps_6_6 -E arena_fs "$OUT_DIR/arena_fs.hlsl" -Fo "$OUT_DIR/arena_fs.dxil"
-  echo "  -> offline DXIL SM 6.6 bytecode built"
+compile_slang_module() {
+  local src="$1"
+  local stem="$2"
+  shift 2
+  local entry_args=()
+  for ep in "$@"; do
+    entry_args+=(-entry "$ep")
+  done
+
+  # 1. Vulkan SPIR-V 1.6 (preserve explicit entry-point names even for single-entry modules!)
+  "$SLANGC" "$src" -I shaders -target spirv -profile spirv_1_6 -emit-spirv-directly -fvk-use-entrypoint-name \
+    "${entry_args[@]}" -o "$OUT_DIR/${stem}.spv"
+
+  # 2. Metal MSL (+ offline .metallib when Xcode MetalToolchain is installed)
+  "$SLANGC" "$src" -I shaders -target metal \
+    "${entry_args[@]}" -o "$OUT_DIR/${stem}.slang.metal"
+  if [ "$HAS_METAL_CLI" -eq 1 ]; then
+    xcrun -sdk macosx metal -c "$OUT_DIR/${stem}.slang.metal" -o "$OUT_DIR/${stem}.air"
+    xcrun -sdk macosx metallib "$OUT_DIR/${stem}.air" -o "$OUT_DIR/${stem}.metallib"
+    rm -f "$OUT_DIR/${stem}.air"
+  fi
+
+  # 3. Browser WebGPU WGSL
+  "$SLANGC" "$src" -I shaders -target wgsl \
+    "${entry_args[@]}" -o "$OUT_DIR/${stem}.slang.wgsl"
+
+  # 4. DirectX 12 HLSL SM 6.6 (+ offline DXIL when dxc / Windows SDK is installed)
+  for ep in "$@"; do
+    "$SLANGC" "$src" -I shaders -target hlsl -profile sm_6_6 -entry "$ep" -o "$OUT_DIR/${ep}.hlsl"
+    if [ -n "$DXC_BIN" ]; then
+      local profile="cs_6_6"
+      case "$ep" in
+        *_vs) profile="vs_6_6" ;;
+        *_fs) profile="ps_6_6" ;;
+        *_cs) profile="cs_6_6" ;;
+      esac
+      "$DXC_BIN" -T "$profile" -E "$ep" "$OUT_DIR/${ep}.hlsl" -Fo "$OUT_DIR/${ep}.dxil"
+    fi
+  done
+}
+
+# Pass 1: Mega Geometry Compute Culling, ReSTIR DI MegaLights, XPBD Cloth & VisBuffer
+compile_slang_module "shaders/mega_geometry.slang" "mega_geometry" \
+  mega_cull_cs megalights_restir_cs xpbd_cloth_cs mega_vbuf_vs mega_vbuf_fs
+
+# Pass 2: Cached 2048x2048 Virtual Shadow Maps (VSM) Depth & Page Residency Feedback
+compile_slang_module "shaders/vsm_shadow.slang" "vsm_shadow" \
+  vsm_depth_vs vsm_depth_fs vsm_feedback_cs
+
+# Pass 2B: Coarse Hi-Z Max-Depth & ReSTIR Center-Depth Downsample
+compile_slang_module "shaders/hiz_downsample.slang" "hiz_downsample" \
+  hiz_downsample_cs
+
+# Pass 3: Primary HDR PBR + VSM PCSS + Contact Shadows + ReSTIR + GI + GTAO + SVT
+compile_slang_module "shaders/arena_pbr.slang" "arena_pbr" \
+  sky_vs sky_fs arena_vs arena_fs
+
+# Pass 4: 4-Cascade Radiance Cascades GI + 4-Direction Screen-Space GTAO
+compile_slang_module "shaders/radiance_cascades_gi.slang" "radiance_cascades_gi" \
+  rc_gtao_cs rc_cascade_merge_cs
+
+# Pass 5: Volumetric Height Fog + VSM Sun Shafts + Dual-Kawase Bloom + Troy Sobotka AgX
+compile_slang_module "shaders/post_agx_bloom.slang" "post_agx_bloom" \
+  bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs
+
+if [ "$HAS_METAL_CLI" -eq 1 ]; then
+  echo "  -> offline .metallib binary archives built for all 6 Wave 4 modules"
+else
+  echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib; runtime MTLBinaryArchive cache active)"
+fi
+if [ -n "$DXC_BIN" ]; then
+  echo "  -> offline DXIL SM 6.6 bytecode built for all 19 entry points ($DXC_BIN)"
 else
   echo "  -> HLSL SM 6.6 emitted (install DXC / Windows SDK for offline .dxil)"
 fi
 
-# 5. Mega Geometry Compute & V-Buffer Shaders (`shaders/mega_geometry.slang` -> 4 targets)
-MEGA_SRC="shaders/mega_geometry.slang"
-if [ -f "$MEGA_SRC" ]; then
-  "$SLANGC" "$MEGA_SRC" -target spirv -profile spirv_1_6 -emit-spirv-directly \
-    -entry mega_cull_cs -entry megalights_restir_cs -entry xpbd_cloth_cs \
-    -entry mega_vbuf_vs -entry mega_vbuf_fs -o "$OUT_DIR/mega_geometry.spv"
-  "$SLANGC" "$MEGA_SRC" -target metal \
-    -entry mega_cull_cs -entry megalights_restir_cs -entry xpbd_cloth_cs \
-    -entry mega_vbuf_vs -entry mega_vbuf_fs -o "$OUT_DIR/mega_geometry.slang.metal"
-  "$SLANGC" "$MEGA_SRC" -target wgsl \
-    -entry mega_cull_cs -entry megalights_restir_cs -entry xpbd_cloth_cs \
-    -entry mega_vbuf_vs -entry mega_vbuf_fs -o "$OUT_DIR/mega_geometry.slang.wgsl"
-  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry mega_cull_cs -o "$OUT_DIR/mega_cull_cs.hlsl"
-  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry megalights_restir_cs -o "$OUT_DIR/megalights_restir_cs.hlsl"
-  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry xpbd_cloth_cs -o "$OUT_DIR/xpbd_cloth_cs.hlsl"
-  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry mega_vbuf_vs -o "$OUT_DIR/mega_vbuf_vs.hlsl"
-  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry mega_vbuf_fs -o "$OUT_DIR/mega_vbuf_fs.hlsl"
-fi
-
 ls -lh "$OUT_DIR"
-echo "=== Slang 4-target compilation PASSED ==="
+echo "=== Slang 4-target compilation PASSED (6 modules, 19 entry points) ==="

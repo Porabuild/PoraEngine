@@ -1,8 +1,17 @@
-// Pora Engine — Windows DirectX 12 Native GPU Draw Backend (`packages/pora_dx12/win/pora_dx12.c`)
-// Consumes Blood-generated `pora_abi_gen.h` (192B/64B/32B `_Static_assert`) and Slang-compiled
-// HLSL/DXIL SM 6.6 shaders (`sky_vs`, `sky_fs`, `arena_vs`, `arena_fs`), with 4x MSAA + D32F,
-// DXGI VRR (`ALLOW_TEARING`), and automatic Microsoft WARP headless CI adapter fallback.
+// Pora Engine — Wave 4 Windows DirectX 12 Native GPU-Driven Backend (`packages/pora_dx12/win/pora_dx12.c`)
+// Consumes Blood-generated `pora_abi_gen.h` (320B/64B/32B `_Static_assert`) and Slang-compiled
+// HLSL/DXIL SM 6.6 shaders, supporting unified 64-mesh GpuMeshPool (32B VertexGpu + MeshletClusterGpu),
+// ExecuteIndirect, DXGI VRR (`ALLOW_TEARING`), Microsoft WARP headless CI, and the full 7-pass Wave 4
+// pipeline matching Metal 4 & Vulkan 1.4 1:1 for CI cross-backend parity:
+//   Pass 0: `mega_cull_cs` (monotone DAG + Hi-Z occlusion culling)
+//   Pass 1: 2048x2048 D32F VSM Atlas (`vsm_depth_vs` + `ExecuteIndirect`)
+//   Pass 2: 1x D32F Depth Prepass (`arena_vs`) + `hiz_downsample_cs` + `vsm_feedback_cs`
+//   Pass 3: 2-pass GPU ReSTIR DI MegaLights (`megalights_restir_cs` RIS+Temporal -> 3x3 Spatial)
+//   Pass 4: 4-Cascade Radiance Cascades GI + 4-Dir GTAO (`rc_gtao_cs` -> `rc_cascade_merge_cs`)
+//   Pass 5: 4x MSAA FP16 HDR Primary PBR (`sky_vs/fs` + `arena_vs/fs` via `ExecuteIndirect`)
+//   Pass 6: 5-Mip Dual-Kawase Bloom (Karis filter) + Volumetric Fog/Shafts + Troy Sobotka AgX (`post_agx_vs/fs`)
 #include <limits.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +27,20 @@ _Static_assert(sizeof(VertexGpu) == 32, "DX12 VertexGpu ABI mismatch");
 _Static_assert(sizeof(MeshDescriptorGpu) == 32, "DX12 MeshDescriptorGpu ABI mismatch");
 _Static_assert(sizeof(MeshletClusterGpu) == 64, "DX12 MeshletClusterGpu ABI mismatch");
 _Static_assert(sizeof(SvtFeedbackGpu) == 16, "DX12 SvtFeedbackGpu ABI mismatch");
+
+#define PORA_DX_FLAG_MEGA_GEOM 1u
+#define PORA_DX_FLAG_VSM       2u
+#define PORA_DX_FLAG_RESTIR    4u
+#define PORA_DX_FLAG_RC_GI_AO  8u
+#define PORA_DX_FLAG_HDR_POST  16u
+#define PORA_DX_FLAG_SVT_ATLAS 32u
+#define PORA_DX_VSM_DIM        2048u
+#define PORA_DX_VSM_PAGES      256u
+#define PORA_DX_RESTIR_COLS    120u
+#define PORA_DX_RESTIR_ROWS    68u
+#define PORA_DX_RESTIR_TILES   (PORA_DX_RESTIR_COLS * PORA_DX_RESTIR_ROWS)
+#define PORA_DX_BLOOM_MIPS     5u
+#define PORA_DX_MAX_LIGHTS     1024u
 
 typedef struct {
     uint32_t available;
@@ -46,6 +69,55 @@ typedef struct {
 } PoraDx12RenderStats;
 
 _Static_assert(sizeof(PoraDx12RenderStats) == 64, "DX12 RenderStats v4 ABI mismatch");
+
+typedef struct {
+    float cam_pos_proj_scale[4];
+    float error_thresh_counts[4];
+    float hiz_dims_cloth[4];
+    float world_offset_inst[4];
+} PoraDxMegaCullUniforms;
+
+typedef struct {
+    uint32_t cluster_id;
+    uint32_t instance_id;
+    uint32_t first_index;
+    uint32_t index_count;
+} PoraDxIndirectClusterCmd;
+
+typedef struct {
+    uint32_t light_id;
+    uint32_t sample_count;
+    float weight_sum;
+    float target_pdf;
+    float final_weight;
+    float hit_x;
+    float hit_y;
+    float hit_z;
+} PoraDxLightReservoirGpu;
+
+// Persistent host-staged GpuMeshPool & SVT Atlas uploaded via Blood FFI
+typedef struct {
+    VertexGpu *verts;
+    size_t v_count;
+    uint32_t *indices;
+    size_t i_count;
+    MeshletClusterGpu *clusters;
+    size_t c_count;
+    MeshDescriptorGpu meshes[PORA_MAX_MESH_SLOTS];
+    uint32_t mesh_count;
+} PoraDxHostMeshPool;
+
+typedef struct {
+    uint8_t *atlas_rgba;
+    uint32_t atlas_w, atlas_h;
+    uint8_t *ind_rgba;
+    uint32_t ind_w, ind_h;
+    uint32_t resident_pages;
+    int uploaded;
+} PoraDxHostSvt;
+
+static PoraDxHostMeshPool g_dx_pool = {0};
+static PoraDxHostSvt g_dx_svt = {0};
 
 static uint8_t *dx12_read_file(const char *path, size_t *out_len) {
     if (!path || !out_len) return NULL;
@@ -92,6 +164,38 @@ int32_t pora_dx12_upload_mesh_pool(
         (cluster_count > 0 && !clusters) || (mesh_count > 0 && !meshes)) {
         return -1;
     }
+    free(g_dx_pool.verts); g_dx_pool.verts = NULL; g_dx_pool.v_count = 0;
+    free(g_dx_pool.indices); g_dx_pool.indices = NULL; g_dx_pool.i_count = 0;
+    free(g_dx_pool.clusters); g_dx_pool.clusters = NULL; g_dx_pool.c_count = 0;
+    g_dx_pool.mesh_count = 0;
+
+    if (mesh_count == 0u || vertex_count == 0u || index_count == 0u) return 0;
+
+    size_t cm = mesh_count > PORA_MAX_MESH_SLOTS ? PORA_MAX_MESH_SLOTS : mesh_count;
+    g_dx_pool.verts = (VertexGpu *)malloc(vertex_count * sizeof(VertexGpu));
+    g_dx_pool.indices = (uint32_t *)malloc(index_count * sizeof(uint32_t));
+    if (!g_dx_pool.verts || !g_dx_pool.indices) {
+        free(g_dx_pool.verts); free(g_dx_pool.indices);
+        memset(&g_dx_pool, 0, sizeof(g_dx_pool));
+        return -2;
+    }
+    memcpy(g_dx_pool.verts, vertices, vertex_count * sizeof(VertexGpu));
+    memcpy(g_dx_pool.indices, indices, index_count * sizeof(uint32_t));
+    g_dx_pool.v_count = vertex_count;
+    g_dx_pool.i_count = index_count;
+
+    if (cluster_count > 0u) {
+        g_dx_pool.clusters = (MeshletClusterGpu *)malloc(cluster_count * sizeof(MeshletClusterGpu));
+        if (!g_dx_pool.clusters) {
+            free(g_dx_pool.verts); free(g_dx_pool.indices);
+            memset(&g_dx_pool, 0, sizeof(g_dx_pool));
+            return -2;
+        }
+        memcpy(g_dx_pool.clusters, clusters, cluster_count * sizeof(MeshletClusterGpu));
+        g_dx_pool.c_count = cluster_count;
+    }
+    memcpy(g_dx_pool.meshes, meshes, cm * sizeof(MeshDescriptorGpu));
+    g_dx_pool.mesh_count = (uint32_t)cm;
     return 0;
 }
 
@@ -114,14 +218,41 @@ int32_t pora_dx12_upload_svt_atlas(
     if (!rgba_pixels || rgba_len < need_atlas || !indirection_rgba || indirection_len < need_ind) {
         return -1;
     }
+    uint8_t *a_copy = (uint8_t *)malloc(need_atlas);
+    uint8_t *i_copy = (uint8_t *)malloc(need_ind);
+    if (!a_copy || !i_copy) {
+        free(a_copy); free(i_copy);
+        return -2;
+    }
+    memcpy(a_copy, rgba_pixels, need_atlas);
+    memcpy(i_copy, indirection_rgba, need_ind);
+    uint32_t res_pages = 0u;
+    size_t ipx = (size_t)indirection_width * (size_t)indirection_height;
+    for (size_t k = 0; k < ipx; k++) {
+        if (i_copy[k * 4u + 3u] > 0u) res_pages++;
+    }
+    free(g_dx_svt.atlas_rgba);
+    free(g_dx_svt.ind_rgba);
+    g_dx_svt.atlas_rgba = a_copy;
+    g_dx_svt.atlas_w = atlas_width;
+    g_dx_svt.atlas_h = atlas_height;
+    g_dx_svt.ind_rgba = i_copy;
+    g_dx_svt.ind_w = indirection_width;
+    g_dx_svt.ind_h = indirection_height;
+    g_dx_svt.resident_pages = res_pages;
+    g_dx_svt.uploaded = 1;
     return 0;
 }
 
 int32_t pora_dx12_validate_hlsl_dir(const char *shader_dir) {
     if (!shader_dir) return -1;
-    static const char *kFiles[4] = { "sky_vs.hlsl", "sky_fs.hlsl", "arena_vs.hlsl", "arena_fs.hlsl" };
+    static const char *kFiles[9] = {
+        "sky_vs.hlsl", "sky_fs.hlsl", "arena_vs.hlsl", "arena_fs.hlsl",
+        "vsm_depth_vs.hlsl", "hiz_downsample_cs.hlsl", "mega_cull_cs.hlsl",
+        "rc_gtao_cs.hlsl", "post_agx_fs.hlsl"
+    };
     char p[512];
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 9; i++) {
         snprintf(p, sizeof(p), "%s/%s", shader_dir, kFiles[i]);
         size_t len = 0;
         uint8_t *b = dx12_read_file(p, &len);
@@ -137,7 +268,7 @@ int32_t pora_dx12_validate_hlsl_dir(const char *shader_dir) {
 int32_t pora_dx12_selftest_geom_png(const char *tmp_png_path) {
     PoraGeomData geom;
     pora_geom_build(&geom);
-    int ok = (geom.v_count > 600u && geom.i_count > 2000u && geom.ranges[4].index_count > 30u);
+    int ok = (geom.v_count > 600u && geom.i_count > 2000u && geom.c_count >= 6u && geom.ranges[4].index_count > 30u);
     pora_geom_free(&geom);
     if (!ok) return -1;
     char auto_path[512];
@@ -179,10 +310,11 @@ static uint64_t dx12_now_us(void) {
     return (uint64_t)((ctr.QuadPart * 1000000ll) / (freq.QuadPart > 0 ? freq.QuadPart : 1ll));
 }
 
-static ID3D12Resource *dx12_create_buffer(
+static ID3D12Resource *dx12_create_buffer_ex(
     ID3D12Device *dev,
     D3D12_HEAP_TYPE heap_type,
     uint64_t size,
+    D3D12_RESOURCE_FLAGS flags,
     D3D12_RESOURCE_STATES init_state
 ) {
     D3D12_HEAP_PROPERTIES hp;
@@ -198,8 +330,58 @@ static ID3D12Resource *dx12_create_buffer(
     rd.Format = DXGI_FORMAT_UNKNOWN;
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rd.Flags = flags;
     ID3D12Resource *res = NULL;
     if (FAILED(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, init_state, NULL, &IID_ID3D12Resource, (void **)&res))) {
+        return NULL;
+    }
+    return res;
+}
+
+static ID3D12Resource *dx12_create_buffer(
+    ID3D12Device *dev,
+    D3D12_HEAP_TYPE heap_type,
+    uint64_t size,
+    D3D12_RESOURCE_STATES init_state
+) {
+    return dx12_create_buffer_ex(dev, heap_type, size, D3D12_RESOURCE_FLAG_NONE, init_state);
+}
+
+static int dx12_upload_buf(ID3D12Resource *res, const void *src, size_t bytes) {
+    if (!res) return -1;
+    void *ptr = NULL;
+    if (FAILED(ID3D12Resource_Map(res, 0, NULL, &ptr)) || !ptr) return -2;
+    if (src) memcpy(ptr, src, bytes);
+    else memset(ptr, 0, bytes);
+    ID3D12Resource_Unmap(res, 0, NULL);
+    return 0;
+}
+
+static ID3D12Resource *dx12_create_tex2d(
+    ID3D12Device *dev,
+    uint32_t w,
+    uint32_t h,
+    DXGI_FORMAT fmt,
+    UINT samples,
+    D3D12_RESOURCE_FLAGS flags,
+    D3D12_RESOURCE_STATES init_state,
+    const D3D12_CLEAR_VALUE *cv
+) {
+    D3D12_HEAP_PROPERTIES hp;
+    memset(&hp, 0, sizeof(hp));
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC td;
+    memset(&td, 0, sizeof(td));
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = w;
+    td.Height = h;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = samples;
+    td.Flags = flags;
+    ID3D12Resource *res = NULL;
+    if (FAILED(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &td, init_state, cv, &IID_ID3D12Resource, (void **)&res))) {
         return NULL;
     }
     return res;
@@ -211,6 +393,7 @@ static void dx12_barrier(
     D3D12_RESOURCE_STATES before,
     D3D12_RESOURCE_STATES after
 ) {
+    if (!res || before == after) return;
     D3D12_RESOURCE_BARRIER b;
     memset(&b, 0, sizeof(b));
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -219,6 +402,133 @@ static void dx12_barrier(
     b.Transition.StateBefore = before;
     b.Transition.StateAfter = after;
     ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &b);
+}
+
+static D3D12_STATIC_SAMPLER_DESC dx12_linear_clamp_sampler(UINT reg, D3D12_SHADER_VISIBILITY vis) {
+    D3D12_STATIC_SAMPLER_DESC s;
+    memset(&s, 0, sizeof(s));
+    s.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    s.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    s.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    s.MipLODBias = 0.0f;
+    s.MaxAnisotropy = 1;
+    s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    s.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+    s.MinLOD = 0.0f;
+    s.MaxLOD = D3D12_FLOAT32_MAX;
+    s.ShaderRegister = reg;
+    s.RegisterSpace = 0;
+    s.ShaderVisibility = vis;
+    return s;
+}
+
+static int dx12_create_rootsig(ID3D12Device *dev, const D3D12_ROOT_SIGNATURE_DESC *rsd, ID3D12RootSignature **out_rs) {
+    ID3DBlob *rs_blob = NULL, *rs_err = NULL;
+    HRESULT hr = D3D12SerializeRootSignature(rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err);
+    if (FAILED(hr) || !rs_blob) {
+        if (rs_err) {
+            fprintf(stderr, "pora_dx12: D3D12SerializeRootSignature failed: %.*s\n",
+                    (int)ID3D10Blob_GetBufferSize(rs_err), (const char *)ID3D10Blob_GetBufferPointer(rs_err));
+            ID3D10Blob_Release(rs_err);
+        }
+        if (rs_blob) ID3D10Blob_Release(rs_blob);
+        return -1;
+    }
+    hr = ID3D12Device_CreateRootSignature(
+        dev, 0, ID3D10Blob_GetBufferPointer(rs_blob), ID3D10Blob_GetBufferSize(rs_blob),
+        &IID_ID3D12RootSignature, (void **)out_rs
+    );
+    ID3D10Blob_Release(rs_blob);
+    if (rs_err) ID3D10Blob_Release(rs_err);
+    return (SUCCEEDED(hr) && *out_rs != NULL) ? 0 : -2;
+}
+
+static int dx12_create_compute_pso(
+    ID3D12Device *dev,
+    ID3D12RootSignature *rs,
+    const uint8_t *code,
+    size_t len,
+    ID3D12PipelineState **out_pso
+) {
+    if (!rs || !code || len == 0) return -1;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cpd;
+    memset(&cpd, 0, sizeof(cpd));
+    cpd.pRootSignature = rs;
+    cpd.CS.pShaderBytecode = code;
+    cpd.CS.BytecodeLength = len;
+    HRESULT hr = ID3D12Device_CreateComputePipelineState(dev, &cpd, &IID_ID3D12PipelineState, (void **)out_pso);
+    return (SUCCEEDED(hr) && *out_pso != NULL) ? 0 : -2;
+}
+
+static void dx12_srv_buf(
+    ID3D12Device *dev,
+    ID3D12Resource *res,
+    UINT first_elem,
+    UINT num_elems,
+    UINT stride,
+    D3D12_CPU_DESCRIPTOR_HANDLE h
+) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Buffer.FirstElement = first_elem;
+    sd.Buffer.NumElements = num_elems > 0 ? num_elems : 1u;
+    sd.Buffer.StructureByteStride = stride;
+    ID3D12Device_CreateShaderResourceView(dev, res, &sd, h);
+}
+
+static void dx12_srv_tex2d(
+    ID3D12Device *dev,
+    ID3D12Resource *res,
+    DXGI_FORMAT fmt,
+    D3D12_CPU_DESCRIPTOR_HANDLE h
+) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.Format = fmt;
+    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Texture2D.MipLevels = 1;
+    ID3D12Device_CreateShaderResourceView(dev, res, &sd, h);
+}
+
+static void dx12_uav_buf(
+    ID3D12Device *dev,
+    ID3D12Resource *res,
+    UINT num_elems,
+    UINT stride,
+    D3D12_CPU_DESCRIPTOR_HANDLE h
+) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud;
+    memset(&ud, 0, sizeof(ud));
+    ud.Format = DXGI_FORMAT_UNKNOWN;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    ud.Buffer.FirstElement = 0;
+    ud.Buffer.NumElements = num_elems > 0 ? num_elems : 1u;
+    ud.Buffer.StructureByteStride = stride;
+    ID3D12Device_CreateUnorderedAccessView(dev, res, NULL, &ud, h);
+}
+
+static void dx12_uav_tex2d(
+    ID3D12Device *dev,
+    ID3D12Resource *res,
+    DXGI_FORMAT fmt,
+    D3D12_CPU_DESCRIPTOR_HANDLE h
+) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud;
+    memset(&ud, 0, sizeof(ud));
+    ud.Format = fmt;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    ud.Texture2D.MipSlice = 0;
+    ID3D12Device_CreateUnorderedAccessView(dev, res, NULL, &ud, h);
+}
+
+static uint8_t *dx12_load_dxil(const char *shader_dir, const char *name, size_t *out_len) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s/%s", shader_dir, name);
+    return dx12_read_file(p, out_len);
 }
 #endif
 
@@ -295,32 +605,81 @@ int32_t pora_dx12_render_png(
     return -99;
 #else
     uint64_t t_cpu_start = dx12_now_us();
+    int32_t rc = -1;
+    uint64_t gpu_us = 0;
+    uint32_t cl_drawn = 0u, cl_culled = 0u;
+    uint32_t render_flags = 0u;
+    uint32_t hw = (width + 1u) / 2u; if (hw < 1u) hw = 1u;
+    uint32_t hh = (height + 1u) / 2u; if (hh < 1u) hh = 1u;
+    uint32_t bloom_w[PORA_DX_BLOOM_MIPS] = {0}, bloom_h[PORA_DX_BLOOM_MIPS] = {0};
 
-    // Load precompiled DXIL shaders (compiled offline from Slang SM 6.6 -> 0 runtime compile stutter!)
-    char p_svs[512], p_sfs[512], p_avs[512], p_afs[512];
-    snprintf(p_svs, sizeof(p_svs), "%s/sky_vs.dxil", shader_dir);
-    snprintf(p_sfs, sizeof(p_sfs), "%s/sky_fs.dxil", shader_dir);
-    snprintf(p_avs, sizeof(p_avs), "%s/arena_vs.dxil", shader_dir);
-    snprintf(p_afs, sizeof(p_afs), "%s/arena_fs.dxil", shader_dir);
+    // Bytecode buffers (freed after PSO creation or on cleanup)
+    size_t l_svs = 0, l_sfs = 0, l_avs = 0, l_afs = 0, l_vsm = 0, l_vsm_fb = 0, l_hiz = 0;
+    size_t l_mega = 0, l_restir = 0, l_rc_gtao = 0, l_rc_merge = 0, l_bdown = 0, l_bup = 0, l_pvs = 0, l_pfs = 0;
+    uint8_t *b_svs = NULL, *b_sfs = NULL, *b_avs = NULL, *b_afs = NULL, *b_vsm = NULL, *b_vsm_fb = NULL, *b_hiz = NULL;
+    uint8_t *b_mega = NULL, *b_restir = NULL, *b_rc_gtao = NULL, *b_rc_merge = NULL, *b_bdown = NULL, *b_bup = NULL, *b_pvs = NULL, *b_pfs = NULL;
 
-    size_t l_svs = 0, l_sfs = 0, l_avs = 0, l_afs = 0;
-    uint8_t *b_svs = dx12_read_file(p_svs, &l_svs);
-    uint8_t *b_sfs = dx12_read_file(p_sfs, &l_sfs);
-    uint8_t *b_avs = dx12_read_file(p_avs, &l_avs);
-    uint8_t *b_afs = dx12_read_file(p_afs, &l_afs);
-    if (!b_svs || !b_sfs || !b_avs || !b_afs) {
-        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
-        return -10;
-    }
+    // COM & heap resources initialized upfront for unified `goto cleanup;` teardown
+    ID3D12Device *dev = NULL;
+    ID3D12CommandQueue *queue = NULL;
+    ID3D12CommandSignature *cmd_sig = NULL;
+
+    ID3D12RootSignature *gfx_rs = NULL, *mega_rs = NULL, *hiz_rs = NULL, *vsm_fb_rs = NULL;
+    ID3D12RootSignature *rc_rs = NULL, *bloom_rs = NULL, *post_gfx_rs = NULL;
+
+    ID3D12PipelineState *sky_pso = NULL, *mesh_pso = NULL, *vsm_pso = NULL, *depth_prepass_pso = NULL;
+    ID3D12PipelineState *mega_cull_pso = NULL, *restir_pso = NULL, *hiz_pso = NULL, *vsm_fb_pso = NULL;
+    ID3D12PipelineState *rc_gtao_pso = NULL, *rc_merge_pso = NULL, *bloom_down_pso = NULL, *bloom_up_pso = NULL, *post_agx_pso = NULL;
+
+    int geom_built = 0;
+    PoraGeomData builtin_geom;
+    memset(&builtin_geom, 0, sizeof(builtin_geom));
+
+    ID3D12Resource *vbuf = NULL, *ibuf = NULL, *cbuf = NULL, *cu_buf = NULL, *inst_buf = NULL, *light_buf = NULL;
+    ID3D12Resource *cluster_buf = NULL, *ind_buf = NULL, *restir_prev_buf = NULL;
+    ID3D12Resource *hiz_init_up = NULL, *zero_up = NULL, *fb_up = NULL;
+    ID3D12Resource *hiz_max_buf = NULL, *tile_depth_buf = NULL, *out_cmds_buf = NULL, *counter_buf = NULL, *vsm_flags_buf = NULL;
+    ID3D12Resource *restir_tmp_buf = NULL, *restir_buf = NULL, *counter_rb = NULL, *readback = NULL;
+    ID3D12Resource *svt_atlas_up = NULL, *svt_ind_up = NULL;
+
+    ID3D12Resource *msaa_rt = NULL, *res_rt = NULL, *final_rt = NULL, *fb_tex = NULL;
+    ID3D12Resource *svt_atlas_tex = NULL, *svt_ind_tex = NULL;
+    ID3D12Resource *depth_rt = NULL, *scene_depth_rt = NULL, *vsm_rt = NULL;
+    ID3D12Resource *gi_ao_raw_rt = NULL, *gi_ao_merged_rt = NULL;
+    ID3D12Resource *bloom_down_rt[PORA_DX_BLOOM_MIPS] = {0};
+    ID3D12Resource *bloom_up_rt[PORA_DX_BLOOM_MIPS - 1u] = {0};
+
+    ID3D12DescriptorHeap *rtv_heap = NULL, *dsv_heap = NULL, *srv_heap = NULL;
+    ID3D12CommandAllocator *alloc = NULL;
+    ID3D12GraphicsCommandList *cl = NULL;
+    ID3D12Fence *fence = NULL;
+    HANDLE ev = NULL;
+    uint8_t *tight = NULL;
+
+    // Load core 4 DXIL shaders + optional Wave 4 DXIL shaders
+    b_svs = dx12_load_dxil(shader_dir, "sky_vs.dxil", &l_svs);
+    b_sfs = dx12_load_dxil(shader_dir, "sky_fs.dxil", &l_sfs);
+    b_avs = dx12_load_dxil(shader_dir, "arena_vs.dxil", &l_avs);
+    b_afs = dx12_load_dxil(shader_dir, "arena_fs.dxil", &l_afs);
+    if (!b_svs || !b_sfs || !b_avs || !b_afs) { rc = -10; goto cleanup; }
+
+    b_vsm      = dx12_load_dxil(shader_dir, "vsm_depth_vs.dxil", &l_vsm);
+    b_vsm_fb   = dx12_load_dxil(shader_dir, "vsm_feedback_cs.dxil", &l_vsm_fb);
+    b_hiz      = dx12_load_dxil(shader_dir, "hiz_downsample_cs.dxil", &l_hiz);
+    b_mega     = dx12_load_dxil(shader_dir, "mega_cull_cs.dxil", &l_mega);
+    b_restir   = dx12_load_dxil(shader_dir, "megalights_restir_cs.dxil", &l_restir);
+    b_rc_gtao  = dx12_load_dxil(shader_dir, "rc_gtao_cs.dxil", &l_rc_gtao);
+    b_rc_merge = dx12_load_dxil(shader_dir, "rc_cascade_merge_cs.dxil", &l_rc_merge);
+    b_bdown    = dx12_load_dxil(shader_dir, "bloom_downsample_cs.dxil", &l_bdown);
+    b_bup      = dx12_load_dxil(shader_dir, "bloom_upsample_cs.dxil", &l_bup);
+    b_pvs      = dx12_load_dxil(shader_dir, "post_agx_vs.dxil", &l_pvs);
+    b_pfs      = dx12_load_dxil(shader_dir, "post_agx_fs.dxil", &l_pfs);
+
+    const int full_wave4 = (b_vsm && b_vsm_fb && b_hiz && b_mega && b_restir && b_rc_gtao && b_rc_merge && b_bdown && b_bup && b_pvs && b_pfs);
 
     IDXGIFactory6 *factory = NULL;
-    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory6, (void **)&factory))) {
-        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
-        return -11;
-    }
-
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory6, (void **)&factory)) || !factory) { rc = -11; goto cleanup; }
     IDXGIAdapter1 *adapter = NULL;
-    ID3D12Device *dev = NULL;
     if (SUCCEEDED(IDXGIFactory6_EnumAdapterByGpuPreference(factory, 0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, &IID_IDXGIAdapter1, (void **)&adapter))) {
         D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&dev);
         IDXGIAdapter1_Release(adapter);
@@ -332,319 +691,824 @@ int32_t pora_dx12_render_png(
         }
     }
     IDXGIFactory6_Release(factory);
-    if (!dev) {
-        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
-        return -12;
-    }
+    if (!dev) { rc = -12; goto cleanup; }
 
     D3D12_COMMAND_QUEUE_DESC qd;
     memset(&qd, 0, sizeof(qd));
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ID3D12CommandQueue *queue = NULL;
-    HRESULT hr = ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&queue);
-    if (FAILED(hr) || !queue) {
-        fprintf(stderr, "pora_dx12: CreateCommandQueue failed (hr=0x%08lx)\n", (unsigned long)hr);
-        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
-        ID3D12Device_Release(dev);
-        return -13;
+    if (FAILED(ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&queue)) || !queue) {
+        rc = -13; goto cleanup;
     }
 
-    // Root signature: [0]=CBV b0 (FrameUniforms), [1]=SRV table t1 (DrawInstance[]), [2]=SRV table t2 (PointLightGpu[])
-    D3D12_DESCRIPTOR_RANGE r_inst = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
-    D3D12_DESCRIPTOR_RANGE r_light = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
-    D3D12_ROOT_PARAMETER rparams[3];
-    memset(rparams, 0, sizeof(rparams));
-    rparams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    rparams[0].Descriptor.ShaderRegister = 0;
-    rparams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    rparams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    rparams[1].DescriptorTable.NumDescriptorRanges = 1;
-    rparams[1].DescriptorTable.pDescriptorRanges = &r_inst;
-    rparams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-    rparams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    rparams[2].DescriptorTable.NumDescriptorRanges = 1;
-    rparams[2].DescriptorTable.pDescriptorRanges = &r_light;
-    rparams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    // 1. Primary Graphics Root Signature (`gfx_rs`): b0 CBV, t1 VS SRV, t2..t3 + t5..t8 PS SRV, s4 static linear clamp
+    {
+        D3D12_DESCRIPTOR_RANGE r_inst = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+        D3D12_DESCRIPTOR_RANGE ps_ranges[2] = {
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 2, 0, 0 }, // t2 lights, t3 vsm_atlas
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 5, 0, 2 }, // t5 gi_ao, t6 svt, t7 svt_ind, t8 restir
+        };
+        D3D12_ROOT_PARAMETER rparams[3];
+        memset(rparams, 0, sizeof(rparams));
+        rparams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        rparams[0].Descriptor.ShaderRegister = 0;
+        rparams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rparams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rparams[1].DescriptorTable.NumDescriptorRanges = 1;
+        rparams[1].DescriptorTable.pDescriptorRanges = &r_inst;
+        rparams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        rparams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rparams[2].DescriptorTable.NumDescriptorRanges = 2;
+        rparams[2].DescriptorTable.pDescriptorRanges = ps_ranges;
+        rparams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-    D3D12_ROOT_SIGNATURE_DESC rsd;
-    memset(&rsd, 0, sizeof(rsd));
-    rsd.NumParameters = 3;
-    rsd.pParameters = rparams;
-    rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-    ID3DBlob *rs_blob = NULL, *rs_err = NULL;
-    hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err);
-    if (FAILED(hr) || !rs_blob) {
-        fprintf(stderr, "pora_dx12: D3D12SerializeRootSignature failed (hr=0x%08lx): %s\n",
-                (unsigned long)hr, rs_err ? (const char *)ID3D10Blob_GetBufferPointer(rs_err) : "no details");
-        if (rs_blob) ID3D10Blob_Release(rs_blob);
-        if (rs_err) ID3D10Blob_Release(rs_err);
-        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
-        ID3D12CommandQueue_Release(queue);
-        ID3D12Device_Release(dev);
-        return -14;
-    }
-    ID3D12RootSignature *rootsig = NULL;
-    hr = ID3D12Device_CreateRootSignature(dev, 0, ID3D10Blob_GetBufferPointer(rs_blob), ID3D10Blob_GetBufferSize(rs_blob), &IID_ID3D12RootSignature, (void **)&rootsig);
-    if (rs_blob) ID3D10Blob_Release(rs_blob);
-    if (rs_err) ID3D10Blob_Release(rs_err);
-    if (FAILED(hr) || !rootsig) {
-        fprintf(stderr, "pora_dx12: CreateRootSignature failed (hr=0x%08lx)\n", (unsigned long)hr);
-        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
-        ID3D12CommandQueue_Release(queue);
-        ID3D12Device_Release(dev);
-        return -15;
+        D3D12_STATIC_SAMPLER_DESC s4 = dx12_linear_clamp_sampler(4, D3D12_SHADER_VISIBILITY_PIXEL);
+        D3D12_ROOT_SIGNATURE_DESC rsd;
+        memset(&rsd, 0, sizeof(rsd));
+        rsd.NumParameters = 3; rsd.pParameters = rparams;
+        rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &s4;
+        rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        if (dx12_create_rootsig(dev, &rsd, &gfx_rs) != 0) { rc = -14; goto cleanup; }
     }
 
-    // 4x MSAA Sky PSO + Mesh PSO
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_d;
-    memset(&pso_d, 0, sizeof(pso_d));
-    pso_d.pRootSignature = rootsig;
-    pso_d.VS.pShaderBytecode = b_svs;
-    pso_d.VS.BytecodeLength = l_svs;
-    pso_d.PS.pShaderBytecode = b_sfs;
-    pso_d.PS.BytecodeLength = l_sfs;
-    pso_d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    pso_d.SampleMask = UINT_MAX;
-    pso_d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    pso_d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-    pso_d.RasterizerState.FrontCounterClockwise = TRUE;
-    pso_d.RasterizerState.DepthClipEnable = TRUE;
-    pso_d.DepthStencilState.DepthEnable = FALSE;
-    pso_d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-    pso_d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-    pso_d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    pso_d.NumRenderTargets = 1;
-    pso_d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    pso_d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-    pso_d.SampleDesc.Count = 4;
+    if (full_wave4) {
+        // Mega Geometry & ReSTIR Compute RS: b0, b1, table(t2..t3, t6..t7, u4..u5, u8)
+        D3D12_DESCRIPTOR_RANGE m_ranges[4] = {
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 2, 0, 0 }, // t2 clusters, t3 hiz/tile_depth
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 6, 0, 2 }, // t6 lights, t7 prev_reservoirs
+            { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 4, 0, 4 }, // u4 out_cmds, u5 draw_counter
+            { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 8, 0, 6 }, // u8 curr_reservoirs
+        };
+        D3D12_ROOT_PARAMETER mp[3];
+        memset(mp, 0, sizeof(mp));
+        mp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[0].Descriptor.ShaderRegister = 0; mp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        mp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[1].Descriptor.ShaderRegister = 1; mp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        mp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; mp[2].DescriptorTable.NumDescriptorRanges = 4; mp[2].DescriptorTable.pDescriptorRanges = m_ranges; mp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC mrsd = { 3, mp, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        if (dx12_create_rootsig(dev, &mrsd, &mega_rs) != 0) { rc = -15; goto cleanup; }
 
-    ID3D12PipelineState *sky_pso = NULL;
-    hr = ID3D12Device_CreateGraphicsPipelineState(dev, &pso_d, &IID_ID3D12PipelineState, (void **)&sky_pso);
-    if (FAILED(hr) || !sky_pso) {
-        fprintf(stderr, "pora_dx12: CreateGraphicsPipelineState (sky_pso) failed (hr=0x%08lx)\n", (unsigned long)hr);
-        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
-        ID3D12RootSignature_Release(rootsig);
-        ID3D12CommandQueue_Release(queue);
-        ID3D12Device_Release(dev);
-        return -16;
+        // Hi-Z Downsample Compute RS: b0, table(t1, u2..u3)
+        D3D12_DESCRIPTOR_RANGE h_ranges[2] = {
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0 }, // t1 scene_depth
+            { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 2, 0, 1 }, // u2 hiz_max, u3 tile_center
+        };
+        D3D12_ROOT_PARAMETER hp[2];
+        memset(hp, 0, sizeof(hp));
+        hp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; hp[0].Descriptor.ShaderRegister = 0; hp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        hp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; hp[1].DescriptorTable.NumDescriptorRanges = 2; hp[1].DescriptorTable.pDescriptorRanges = h_ranges; hp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC hrsd = { 2, hp, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        if (dx12_create_rootsig(dev, &hrsd, &hiz_rs) != 0) { rc = -15; goto cleanup; }
+
+        // VSM Feedback Compute RS: b0, table(t3, u4)
+        D3D12_DESCRIPTOR_RANGE vf_ranges[2] = {
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, 0 }, // t3 scene_depth
+            { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 4, 0, 1 }, // u4 vsm_page_flags
+        };
+        D3D12_ROOT_PARAMETER vfp[2];
+        memset(vfp, 0, sizeof(vfp));
+        vfp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; vfp[0].Descriptor.ShaderRegister = 0; vfp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        vfp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; vfp[1].DescriptorTable.NumDescriptorRanges = 2; vfp[1].DescriptorTable.pDescriptorRanges = vf_ranges; vfp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC vfrsd = { 2, vfp, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        if (dx12_create_rootsig(dev, &vfrsd, &vsm_fb_rs) != 0) { rc = -15; goto cleanup; }
+
+        // Radiance Cascades GI + GTAO Compute RS: b0, table(t1..t3, u4)
+        D3D12_DESCRIPTOR_RANGE rc_ranges[2] = {
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 1, 0, 0 }, // t1 scene_depth, t2 prev_hdr/gi_raw, t3 lights
+            { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 4, 0, 3 }, // u4 gi_ao_out
+        };
+        D3D12_ROOT_PARAMETER rcp[2];
+        memset(rcp, 0, sizeof(rcp));
+        rcp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rcp[0].Descriptor.ShaderRegister = 0; rcp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rcp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rcp[1].DescriptorTable.NumDescriptorRanges = 2; rcp[1].DescriptorTable.pDescriptorRanges = rc_ranges; rcp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rcrsd = { 2, rcp, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        if (dx12_create_rootsig(dev, &rcrsd, &rc_rs) != 0) { rc = -15; goto cleanup; }
+
+        // Bloom Compute RS: b0, table(t1, t3, u6), static s4
+        D3D12_DESCRIPTOR_RANGE bl_ranges[3] = {
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0 }, // t1 hdr_scene
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, 1 }, // t3 bloom_tex
+            { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 6, 0, 2 }, // u6 bloom_out
+        };
+        D3D12_ROOT_PARAMETER blp[2];
+        memset(blp, 0, sizeof(blp));
+        blp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; blp[0].Descriptor.ShaderRegister = 0; blp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        blp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; blp[1].DescriptorTable.NumDescriptorRanges = 3; blp[1].DescriptorTable.pDescriptorRanges = bl_ranges; blp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_STATIC_SAMPLER_DESC s4_all = dx12_linear_clamp_sampler(4, D3D12_SHADER_VISIBILITY_ALL);
+        D3D12_ROOT_SIGNATURE_DESC blrsd = { 2, blp, 1, &s4_all, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        if (dx12_create_rootsig(dev, &blrsd, &bloom_rs) != 0) { rc = -15; goto cleanup; }
+
+        // Post AgX Fullscreen Graphics RS: b0, table(t1..t3, t5), static s4
+        D3D12_DESCRIPTOR_RANGE pg_ranges[2] = {
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 1, 0, 0 }, // t1 hdr_scene, t2 scene_depth, t3 bloom_tex
+            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, 3 }, // t5 vsm_atlas
+        };
+        D3D12_ROOT_PARAMETER pgp[2];
+        memset(pgp, 0, sizeof(pgp));
+        pgp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; pgp[0].Descriptor.ShaderRegister = 0; pgp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        pgp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; pgp[1].DescriptorTable.NumDescriptorRanges = 2; pgp[1].DescriptorTable.pDescriptorRanges = pg_ranges; pgp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC s4_ps = dx12_linear_clamp_sampler(4, D3D12_SHADER_VISIBILITY_PIXEL);
+        D3D12_ROOT_SIGNATURE_DESC pgrsd = { 2, pgp, 1, &s4_ps, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        if (dx12_create_rootsig(dev, &pgrsd, &post_gfx_rs) != 0) { rc = -15; goto cleanup; }
     }
 
-    D3D12_INPUT_ELEMENT_DESC ied[2] = {
-        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-        { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-    };
-    pso_d.InputLayout.pInputElementDescs = ied;
-    pso_d.InputLayout.NumElements = 2;
-    pso_d.VS.pShaderBytecode = b_avs;
-    pso_d.VS.BytecodeLength = l_avs;
-    pso_d.PS.pShaderBytecode = b_afs;
-    pso_d.PS.BytecodeLength = l_afs;
-    pso_d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
-    pso_d.DepthStencilState.DepthEnable = TRUE;
-    pso_d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    pso_d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-
-    ID3D12PipelineState *mesh_pso = NULL;
-    hr = ID3D12Device_CreateGraphicsPipelineState(dev, &pso_d, &IID_ID3D12PipelineState, (void **)&mesh_pso);
-    free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
-    if (FAILED(hr) || !mesh_pso) {
-        fprintf(stderr, "pora_dx12: CreateGraphicsPipelineState (mesh_pso) failed (hr=0x%08lx)\n", (unsigned long)hr);
-        ID3D12PipelineState_Release(sky_pso);
-        ID3D12RootSignature_Release(rootsig);
-        ID3D12CommandQueue_Release(queue);
-        ID3D12Device_Release(dev);
-        return -17;
+    // ExecuteIndirect command signature for DrawIndexedInstanced (20B hardware args)
+    {
+        D3D12_INDIRECT_ARGUMENT_DESC ind_arg;
+        memset(&ind_arg, 0, sizeof(ind_arg));
+        ind_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+        D3D12_COMMAND_SIGNATURE_DESC cs_desc;
+        memset(&cs_desc, 0, sizeof(cs_desc));
+        cs_desc.ByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+        cs_desc.NumArgumentDescs = 1;
+        cs_desc.pArgumentDescs = &ind_arg;
+        if (FAILED(ID3D12Device_CreateCommandSignature(dev, &cs_desc, NULL, &IID_ID3D12CommandSignature, (void **)&cmd_sig)) || !cmd_sig) {
+            rc = -16; goto cleanup;
+        }
     }
 
-    // Geometry + bucketed instance buffer + SRV descriptors (FirstElement = offsets[m])
-    PoraGeomData geom;
-    pora_geom_build(&geom);
-    size_t counts[PORA_MESH_COUNT] = {0}, offsets[PORA_MESH_COUNT] = {0};
-    for (size_t i = 0; i < instance_count; i++) {
+    // Graphics & Compute Pipeline State Objects
+    {
+        D3D12_INPUT_ELEMENT_DESC ied[2] = {
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "NORMAL",   0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        };
+        DXGI_FORMAT primary_fmt = full_wave4 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_d;
+        memset(&pso_d, 0, sizeof(pso_d));
+        pso_d.pRootSignature = gfx_rs;
+        pso_d.VS.pShaderBytecode = b_svs; pso_d.VS.BytecodeLength = l_svs;
+        pso_d.PS.pShaderBytecode = b_sfs; pso_d.PS.BytecodeLength = l_sfs;
+        pso_d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pso_d.SampleMask = UINT_MAX;
+        pso_d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pso_d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pso_d.RasterizerState.FrontCounterClockwise = TRUE;
+        pso_d.RasterizerState.DepthClipEnable = TRUE;
+        pso_d.DepthStencilState.DepthEnable = FALSE;
+        pso_d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        pso_d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pso_d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pso_d.NumRenderTargets = 1;
+        pso_d.RTVFormats[0] = primary_fmt;
+        pso_d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        pso_d.SampleDesc.Count = 4;
+        if (FAILED(ID3D12Device_CreateGraphicsPipelineState(dev, &pso_d, &IID_ID3D12PipelineState, (void **)&sky_pso)) || !sky_pso) {
+            rc = -17; goto cleanup;
+        }
+
+        pso_d.InputLayout.pInputElementDescs = ied;
+        pso_d.InputLayout.NumElements = 2;
+        pso_d.VS.pShaderBytecode = b_avs; pso_d.VS.BytecodeLength = l_avs;
+        pso_d.PS.pShaderBytecode = b_afs; pso_d.PS.BytecodeLength = l_afs;
+        pso_d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        pso_d.DepthStencilState.DepthEnable = TRUE;
+        pso_d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pso_d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        if (FAILED(ID3D12Device_CreateGraphicsPipelineState(dev, &pso_d, &IID_ID3D12PipelineState, (void **)&mesh_pso)) || !mesh_pso) {
+            rc = -17; goto cleanup;
+        }
+
+        if (b_vsm) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC vpd = pso_d;
+            vpd.VS.pShaderBytecode = b_vsm; vpd.VS.BytecodeLength = l_vsm;
+            vpd.PS.pShaderBytecode = NULL; vpd.PS.BytecodeLength = 0;
+            vpd.NumRenderTargets = 0;
+            vpd.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+            vpd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            vpd.SampleDesc.Count = 1;
+            vpd.RasterizerState.DepthBias = 2;
+            vpd.RasterizerState.DepthBiasClamp = 0.01f;
+            vpd.RasterizerState.SlopeScaledDepthBias = 1.75f;
+            if (FAILED(ID3D12Device_CreateGraphicsPipelineState(dev, &vpd, &IID_ID3D12PipelineState, (void **)&vsm_pso)) || !vsm_pso) {
+                rc = -18; goto cleanup;
+            }
+        }
+
+        if (full_wave4) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC dpd = pso_d;
+            dpd.VS.pShaderBytecode = b_avs; dpd.VS.BytecodeLength = l_avs;
+            dpd.PS.pShaderBytecode = NULL; dpd.PS.BytecodeLength = 0;
+            dpd.NumRenderTargets = 0;
+            dpd.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+            dpd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            dpd.SampleDesc.Count = 1;
+            if (FAILED(ID3D12Device_CreateGraphicsPipelineState(dev, &dpd, &IID_ID3D12PipelineState, (void **)&depth_prepass_pso)) || !depth_prepass_pso) {
+                rc = -18; goto cleanup;
+            }
+
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pgd;
+            memset(&pgd, 0, sizeof(pgd));
+            pgd.pRootSignature = post_gfx_rs;
+            pgd.VS.pShaderBytecode = b_pvs; pgd.VS.BytecodeLength = l_pvs;
+            pgd.PS.pShaderBytecode = b_pfs; pgd.PS.BytecodeLength = l_pfs;
+            pgd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            pgd.SampleMask = UINT_MAX;
+            pgd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            pgd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pgd.RasterizerState.FrontCounterClockwise = TRUE;
+            pgd.RasterizerState.DepthClipEnable = TRUE;
+            pgd.DepthStencilState.DepthEnable = FALSE;
+            pgd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            pgd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            pgd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pgd.NumRenderTargets = 1;
+            pgd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pgd.SampleDesc.Count = 1;
+            if (FAILED(ID3D12Device_CreateGraphicsPipelineState(dev, &pgd, &IID_ID3D12PipelineState, (void **)&post_agx_pso)) || !post_agx_pso) {
+                rc = -18; goto cleanup;
+            }
+
+            if (dx12_create_compute_pso(dev, mega_rs, b_mega, l_mega, &mega_cull_pso) != 0
+             || dx12_create_compute_pso(dev, mega_rs, b_restir, l_restir, &restir_pso) != 0
+             || dx12_create_compute_pso(dev, hiz_rs, b_hiz, l_hiz, &hiz_pso) != 0
+             || dx12_create_compute_pso(dev, vsm_fb_rs, b_vsm_fb, l_vsm_fb, &vsm_fb_pso) != 0
+             || dx12_create_compute_pso(dev, rc_rs, b_rc_gtao, l_rc_gtao, &rc_gtao_pso) != 0
+             || dx12_create_compute_pso(dev, rc_rs, b_rc_merge, l_rc_merge, &rc_merge_pso) != 0
+             || dx12_create_compute_pso(dev, bloom_rs, b_bdown, l_bdown, &bloom_down_pso) != 0
+             || dx12_create_compute_pso(dev, bloom_rs, b_bup, l_bup, &bloom_up_pso) != 0) {
+                rc = -19; goto cleanup;
+            }
+        }
+    }
+
+    // Active geometry pool (uploaded GpuMeshPool up to 64 meshes, else built-in 6 meshes)
+    pora_geom_build(&builtin_geom);
+    geom_built = 1;
+    const int use_pool = (g_dx_pool.mesh_count > 0u && g_dx_pool.verts && g_dx_pool.indices);
+    const uint32_t mesh_count = use_pool ? g_dx_pool.mesh_count : PORA_MESH_COUNT;
+    const VertexGpu *verts_ptr = use_pool ? g_dx_pool.verts : builtin_geom.verts;
+    const size_t v_count = use_pool ? g_dx_pool.v_count : (size_t)builtin_geom.v_count;
+    const uint32_t *idx_ptr = use_pool ? g_dx_pool.indices : builtin_geom.indices;
+    const size_t i_count = use_pool ? g_dx_pool.i_count : (size_t)builtin_geom.i_count;
+    const MeshletClusterGpu *cl_ptr = (use_pool && g_dx_pool.clusters) ? g_dx_pool.clusters : builtin_geom.clusters;
+    const size_t c_count = (use_pool && g_dx_pool.clusters) ? g_dx_pool.c_count : (size_t)builtin_geom.c_count;
+    const MeshDescriptorGpu *meshes_ptr = use_pool ? g_dx_pool.meshes : builtin_geom.meshes;
+
+    size_t clamped_lights = light_count > PORA_DX_MAX_LIGHTS ? PORA_DX_MAX_LIGHTS : light_count;
+    size_t active_inst_count = instances ? instance_count : 0u;
+    size_t counts[PORA_MAX_MESH_SLOTS] = {0}, offsets[PORA_MAX_MESH_SLOTS] = {0};
+    for (size_t i = 0; i < active_inst_count; i++) {
         int mk = (int)lroundf(instances[i].scale_mesh[3]);
-        if (mk < 0 || mk >= PORA_MESH_COUNT) mk = 0;
+        if (mk < 0 || (uint32_t)mk >= mesh_count) mk = 0;
         counts[mk]++;
     }
     size_t running = 0;
-    for (int m = 0; m < PORA_MESH_COUNT; m++) { offsets[m] = running; running += counts[m]; }
+    for (uint32_t m = 0; m < mesh_count; m++) { offsets[m] = running; running += counts[m]; }
     size_t total_inst = running > 0 ? running : 1u;
 
+    const int has_svt = (g_dx_svt.uploaded && g_dx_svt.atlas_rgba && g_dx_svt.ind_rgba && g_dx_svt.atlas_w > 0u && g_dx_svt.ind_w > 0u);
+    if (full_wave4) {
+        render_flags = PORA_DX_FLAG_MEGA_GEOM | PORA_DX_FLAG_VSM | PORA_DX_FLAG_RESTIR | PORA_DX_FLAG_RC_GI_AO | PORA_DX_FLAG_HDR_POST;
+    } else {
+        if (vsm_pso) render_flags |= PORA_DX_FLAG_VSM;
+    }
+    if (has_svt) render_flags |= PORA_DX_FLAG_SVT_ATLAS;
+
+    FrameUniforms u_gpu = *uniforms;
+    u_gpu.svt_params[3] = (float)render_flags;
+    u_gpu.viewport_counts[0] = (float)width;
+    u_gpu.viewport_counts[1] = (float)height;
+    u_gpu.reserved0[3] = (float)mesh_count;
+    const float diag_mode = u_gpu.ground_color_mode[3];
+
+    // Buffers (all checked!)
     uint64_t cb_aligned = ((uint64_t)sizeof(FrameUniforms) + 255ull) & ~255ull;
-    ID3D12Resource *vbuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, geom.v_count * sizeof(PoraVertex), D3D12_RESOURCE_STATE_GENERIC_READ);
-    ID3D12Resource *ibuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, geom.i_count * sizeof(uint32_t), D3D12_RESOURCE_STATE_GENERIC_READ);
-    ID3D12Resource *cbuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, cb_aligned, D3D12_RESOURCE_STATE_GENERIC_READ);
-    ID3D12Resource *inst_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, total_inst * sizeof(DrawInstance), D3D12_RESOURCE_STATE_GENERIC_READ);
-    ID3D12Resource *light_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (light_count > 0 ? light_count : 1u) * sizeof(PointLightGpu), D3D12_RESOURCE_STATE_GENERIC_READ);
-    if (!vbuf || !ibuf || !cbuf || !inst_buf || !light_buf) {
-        fprintf(stderr, "pora_dx12: failed to allocate upload buffers\n");
-        pora_geom_free(&geom);
-        if (light_buf) ID3D12Resource_Release(light_buf);
-        if (inst_buf) ID3D12Resource_Release(inst_buf);
-        if (cbuf) ID3D12Resource_Release(cbuf);
-        if (ibuf) ID3D12Resource_Release(ibuf);
-        if (vbuf) ID3D12Resource_Release(vbuf);
-        ID3D12PipelineState_Release(mesh_pso);
-        ID3D12PipelineState_Release(sky_pso);
-        ID3D12RootSignature_Release(rootsig);
-        ID3D12CommandQueue_Release(queue);
-        ID3D12Device_Release(dev);
-        return -18;
-    }
+    vbuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, v_count * sizeof(VertexGpu), D3D12_RESOURCE_STATE_GENERIC_READ);
+    ibuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, i_count * sizeof(uint32_t), D3D12_RESOURCE_STATE_GENERIC_READ);
+    cbuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, cb_aligned, D3D12_RESOURCE_STATE_GENERIC_READ);
+    inst_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, total_inst * sizeof(DrawInstance), D3D12_RESOURCE_STATE_GENERIC_READ);
+    light_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (clamped_lights > 0 ? clamped_lights : 1u) * sizeof(PointLightGpu), D3D12_RESOURCE_STATE_GENERIC_READ);
+    ind_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (uint64_t)mesh_count * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), D3D12_RESOURCE_STATE_GENERIC_READ);
+    restir_prev_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, PORA_DX_RESTIR_TILES * sizeof(PoraDxLightReservoirGpu), D3D12_RESOURCE_STATE_GENERIC_READ);
+    fb_up = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, 256ull, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!vbuf || !ibuf || !cbuf || !inst_buf || !light_buf || !ind_buf || !restir_prev_buf || !fb_up) { rc = -20; goto cleanup; }
 
-    void *ptr = NULL;
-    ID3D12Resource_Map(vbuf, 0, NULL, &ptr); memcpy(ptr, geom.verts, geom.v_count * sizeof(PoraVertex)); ID3D12Resource_Unmap(vbuf, 0, NULL);
-    ID3D12Resource_Map(ibuf, 0, NULL, &ptr); memcpy(ptr, geom.indices, geom.i_count * sizeof(uint32_t)); ID3D12Resource_Unmap(ibuf, 0, NULL);
-    ID3D12Resource_Map(cbuf, 0, NULL, &ptr); memcpy(ptr, uniforms, sizeof(FrameUniforms)); ID3D12Resource_Unmap(cbuf, 0, NULL);
-
-    ID3D12Resource_Map(inst_buf, 0, NULL, &ptr);
-    memset(ptr, 0, total_inst * sizeof(DrawInstance));
-    size_t cursor[PORA_MESH_COUNT];
-    memcpy(cursor, offsets, sizeof(offsets));
-    for (size_t i = 0; i < instance_count; i++) {
-        int mk = (int)lroundf(instances[i].scale_mesh[3]);
-        if (mk < 0 || mk >= PORA_MESH_COUNT) mk = 0;
-        ((DrawInstance *)ptr)[cursor[mk]++] = instances[i];
-    }
-    ID3D12Resource_Unmap(inst_buf, 0, NULL);
-
-    ID3D12Resource_Map(light_buf, 0, NULL, &ptr);
-    if (light_count > 0 && lights) memcpy(ptr, lights, light_count * sizeof(PointLightGpu));
-    else memset(ptr, 0, sizeof(PointLightGpu));
-    ID3D12Resource_Unmap(light_buf, 0, NULL);
-
-    // Descriptor heaps: RTV (1), DSV (1), SRV (6 per-mesh instance views + 1 lights view = 7)
-    D3D12_DESCRIPTOR_HEAP_DESC hd;
-    memset(&hd, 0, sizeof(hd));
-    hd.NumDescriptors = 1; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    ID3D12DescriptorHeap *rtv_heap = NULL;
-    ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&rtv_heap);
-
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-    ID3D12DescriptorHeap *dsv_heap = NULL;
-    ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&dsv_heap);
-
-    hd.NumDescriptors = PORA_MESH_COUNT + 1;
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    ID3D12DescriptorHeap *srv_heap = NULL;
-    ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&srv_heap);
-
-    UINT srv_inc = ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu;
-    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(srv_heap, &srv_cpu);
-    for (int m = 0; m < PORA_MESH_COUNT; m++) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC sd;
-        memset(&sd, 0, sizeof(sd));
-        sd.Format = DXGI_FORMAT_UNKNOWN;
-        sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sd.Buffer.FirstElement = counts[m] > 0 ? offsets[m] : 0u;
-        sd.Buffer.NumElements = (UINT)(counts[m] > 0 ? counts[m] : 1u);
-        sd.Buffer.StructureByteStride = sizeof(DrawInstance);
-        D3D12_CPU_DESCRIPTOR_HANDLE h = { srv_cpu.ptr + (SIZE_T)m * srv_inc };
-        ID3D12Device_CreateShaderResourceView(dev, inst_buf, &sd, h);
+    if (dx12_upload_buf(vbuf, verts_ptr, v_count * sizeof(VertexGpu)) != 0
+     || dx12_upload_buf(ibuf, idx_ptr, i_count * sizeof(uint32_t)) != 0
+     || dx12_upload_buf(cbuf, &u_gpu, sizeof(FrameUniforms)) != 0
+     || dx12_upload_buf(light_buf, (clamped_lights > 0 && lights) ? (const void *)lights : NULL, (clamped_lights > 0 ? clamped_lights : 1u) * sizeof(PointLightGpu)) != 0
+     || dx12_upload_buf(restir_prev_buf, NULL, PORA_DX_RESTIR_TILES * sizeof(PoraDxLightReservoirGpu)) != 0
+     || dx12_upload_buf(fb_up, NULL, 256u) != 0) {
+        rc = -21; goto cleanup;
     }
     {
-        D3D12_SHADER_RESOURCE_VIEW_DESC sd;
-        memset(&sd, 0, sizeof(sd));
-        sd.Format = DXGI_FORMAT_UNKNOWN;
-        sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sd.Buffer.FirstElement = 0;
-        sd.Buffer.NumElements = (UINT)(light_count > 0 ? light_count : 1u);
-        sd.Buffer.StructureByteStride = sizeof(PointLightGpu);
-        D3D12_CPU_DESCRIPTOR_HANDLE h = { srv_cpu.ptr + (SIZE_T)PORA_MESH_COUNT * srv_inc };
-        ID3D12Device_CreateShaderResourceView(dev, light_buf, &sd, h);
+        void *ptr = NULL;
+        if (FAILED(ID3D12Resource_Map(inst_buf, 0, NULL, &ptr)) || !ptr) { rc = -21; goto cleanup; }
+        memset(ptr, 0, total_inst * sizeof(DrawInstance));
+        size_t cursor[PORA_MAX_MESH_SLOTS];
+        memcpy(cursor, offsets, sizeof(offsets));
+        for (size_t i = 0; i < active_inst_count; i++) {
+            int mk = (int)lroundf(instances[i].scale_mesh[3]);
+            if (mk < 0 || (uint32_t)mk >= mesh_count) mk = 0;
+            ((DrawInstance *)ptr)[cursor[mk]++] = instances[i];
+        }
+        ID3D12Resource_Unmap(inst_buf, 0, NULL);
+
+        if (FAILED(ID3D12Resource_Map(ind_buf, 0, NULL, &ptr)) || !ptr) { rc = -21; goto cleanup; }
+        D3D12_DRAW_INDEXED_ARGUMENTS *dargs = (D3D12_DRAW_INDEXED_ARGUMENTS *)ptr;
+        for (uint32_t m = 0; m < mesh_count; m++) {
+            dargs[m].IndexCountPerInstance = meshes_ptr[m].index_count;
+            dargs[m].InstanceCount = (UINT)counts[m];
+            dargs[m].StartIndexLocation = meshes_ptr[m].first_index;
+            dargs[m].BaseVertexLocation = 0;
+            dargs[m].StartInstanceLocation = 0;
+        }
+        ID3D12Resource_Unmap(ind_buf, 0, NULL);
     }
 
-    // Textures: 4x MSAA RTV, 1x Resolve color, 4x MSAA D32F DSV
-    D3D12_HEAP_PROPERTIES hp_def;
-    memset(&hp_def, 0, sizeof(hp_def));
-    hp_def.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (full_wave4) {
+        cu_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, 768ull, D3D12_RESOURCE_STATE_GENERIC_READ);
+        cluster_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (c_count > 0 ? c_count : 1u) * sizeof(MeshletClusterGpu), D3D12_RESOURCE_STATE_GENERIC_READ);
+        hiz_init_up = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, PORA_DX_RESTIR_TILES * sizeof(float), D3D12_RESOURCE_STATE_GENERIC_READ);
+        zero_up = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, PORA_DX_VSM_PAGES * sizeof(uint32_t), D3D12_RESOURCE_STATE_GENERIC_READ);
+        hiz_max_buf = dx12_create_buffer_ex(dev, D3D12_HEAP_TYPE_DEFAULT, PORA_DX_RESTIR_TILES * sizeof(float), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        tile_depth_buf = dx12_create_buffer_ex(dev, D3D12_HEAP_TYPE_DEFAULT, PORA_DX_RESTIR_TILES * sizeof(float), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        out_cmds_buf = dx12_create_buffer_ex(dev, D3D12_HEAP_TYPE_DEFAULT, (c_count > 0 ? c_count : 1u) * sizeof(PoraDxIndirectClusterCmd), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        counter_buf = dx12_create_buffer_ex(dev, D3D12_HEAP_TYPE_DEFAULT, 64ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        vsm_flags_buf = dx12_create_buffer_ex(dev, D3D12_HEAP_TYPE_DEFAULT, PORA_DX_VSM_PAGES * sizeof(uint32_t), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        restir_tmp_buf = dx12_create_buffer_ex(dev, D3D12_HEAP_TYPE_DEFAULT, PORA_DX_RESTIR_TILES * sizeof(PoraDxLightReservoirGpu), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        restir_buf = dx12_create_buffer_ex(dev, D3D12_HEAP_TYPE_DEFAULT, PORA_DX_RESTIR_TILES * sizeof(PoraDxLightReservoirGpu), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        counter_rb = dx12_create_buffer(dev, D3D12_HEAP_TYPE_READBACK, 64ull, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!cu_buf || !cluster_buf || !hiz_init_up || !zero_up || !hiz_max_buf || !tile_depth_buf
+         || !out_cmds_buf || !counter_buf || !vsm_flags_buf || !restir_tmp_buf || !restir_buf || !counter_rb) {
+            rc = -20; goto cleanup;
+        }
+        if (dx12_upload_buf(cluster_buf, (c_count > 0 && cl_ptr) ? (const void *)cl_ptr : NULL, (c_count > 0 ? c_count : 1u) * sizeof(MeshletClusterGpu)) != 0
+         || dx12_upload_buf(zero_up, NULL, PORA_DX_VSM_PAGES * sizeof(uint32_t)) != 0) {
+            rc = -21; goto cleanup;
+        }
+        void *ptr = NULL;
+        if (FAILED(ID3D12Resource_Map(cu_buf, 0, NULL, &ptr)) || !ptr) { rc = -21; goto cleanup; }
+        memset(ptr, 0, 768u);
+        PoraDxMegaCullUniforms cu0 = {
+            .cam_pos_proj_scale = { u_gpu.camera_pos_time[0], u_gpu.camera_pos_time[1], u_gpu.camera_pos_time[2], (float)height * 0.85f },
+            .error_thresh_counts = { 1.0f, (float)c_count, (float)(c_count > 0 ? c_count : 1u), 0.0f },
+            .hiz_dims_cloth = { (float)PORA_DX_RESTIR_COLS, (float)PORA_DX_RESTIR_ROWS, 0.0f, 1.0f / 60.0f },
+            .world_offset_inst = { 0.0f, 0.0f, 0.0f, 0.0f },
+        };
+        PoraDxMegaCullUniforms rua = {
+            .cam_pos_proj_scale = { u_gpu.camera_pos_time[0], u_gpu.camera_pos_time[1], u_gpu.camera_pos_time[2], 0.0018f },
+            .error_thresh_counts = { 0.0f, (float)c_count, (float)clamped_lights, 0.0f },
+            .hiz_dims_cloth = { (float)PORA_DX_RESTIR_COLS, (float)PORA_DX_RESTIR_ROWS, 0.0f, 1.0f / 60.0f },
+            .world_offset_inst = { 0.0f, 0.0f, 0.0f, 0.0f },
+        };
+        PoraDxMegaCullUniforms rub = rua;
+        rub.error_thresh_counts[0] = 1.0f;
+        memcpy((uint8_t *)ptr + 0u,   &cu0, sizeof(cu0));
+        memcpy((uint8_t *)ptr + 256u, &rua, sizeof(rua));
+        memcpy((uint8_t *)ptr + 512u, &rub, sizeof(rub));
+        ID3D12Resource_Unmap(cu_buf, 0, NULL);
 
-    D3D12_RESOURCE_DESC td;
-    memset(&td, 0, sizeof(td));
-    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width = width; td.Height = height; td.DepthOrArraySize = 1; td.MipLevels = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 4;
-    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (FAILED(ID3D12Resource_Map(hiz_init_up, 0, NULL, &ptr)) || !ptr) { rc = -21; goto cleanup; }
+        float *hf = (float *)ptr;
+        for (uint32_t i = 0; i < PORA_DX_RESTIR_TILES; i++) hf[i] = 1.0f;
+        ID3D12Resource_Unmap(hiz_init_up, 0, NULL);
+    }
+
+    // Textures (all checked!)
+    DXGI_FORMAT primary_fmt = full_wave4 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
     D3D12_CLEAR_VALUE cv_c;
     memset(&cv_c, 0, sizeof(cv_c));
-    cv_c.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    cv_c.Color[0] = 0.04f; cv_c.Color[1] = 0.05f; cv_c.Color[2] = 0.09f; cv_c.Color[3] = 1.0f;
-    ID3D12Resource *msaa_rt = NULL;
-    ID3D12Device_CreateCommittedResource(dev, &hp_def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv_c, &IID_ID3D12Resource, (void **)&msaa_rt);
-
-    td.SampleDesc.Count = 1;
-    td.Flags = D3D12_RESOURCE_FLAG_NONE;
-    ID3D12Resource *res_rt = NULL;
-    ID3D12Device_CreateCommittedResource(dev, &hp_def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RESOLVE_DEST, NULL, &IID_ID3D12Resource, (void **)&res_rt);
-
-    td.Format = DXGI_FORMAT_D32_FLOAT;
-    td.SampleDesc.Count = 4;
-    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    cv_c.Format = primary_fmt;
+    cv_c.Color[0] = 0.02f; cv_c.Color[1] = 0.03f; cv_c.Color[2] = 0.06f; cv_c.Color[3] = 1.0f;
     D3D12_CLEAR_VALUE cv_d;
     memset(&cv_d, 0, sizeof(cv_d));
     cv_d.Format = DXGI_FORMAT_D32_FLOAT; cv_d.DepthStencil.Depth = 1.0f;
-    ID3D12Resource *depth_rt = NULL;
-    ID3D12Device_CreateCommittedResource(dev, &hp_def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv_d, &IID_ID3D12Resource, (void **)&depth_rt);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE rtv_h, dsv_h;
+    msaa_rt = dx12_create_tex2d(dev, width, height, primary_fmt, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv_c);
+    res_rt = dx12_create_tex2d(dev, width, height, primary_fmt, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_RESOLVE_DEST, NULL);
+    fb_tex = dx12_create_tex2d(dev, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+    depth_rt = dx12_create_tex2d(dev, width, height, DXGI_FORMAT_D32_FLOAT, 4, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv_d);
+    vsm_rt = dx12_create_tex2d(dev, PORA_DX_VSM_DIM, PORA_DX_VSM_DIM, DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv_d);
+    if (!msaa_rt || !res_rt || !fb_tex || !depth_rt || !vsm_rt) { rc = -22; goto cleanup; }
+
+    if (full_wave4) {
+        D3D12_CLEAR_VALUE cv_ldr;
+        memset(&cv_ldr, 0, sizeof(cv_ldr));
+        cv_ldr.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        final_rt = dx12_create_tex2d(dev, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv_ldr);
+        scene_depth_rt = dx12_create_tex2d(dev, width, height, DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv_d);
+        gi_ao_raw_rt = dx12_create_tex2d(dev, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL);
+        gi_ao_merged_rt = dx12_create_tex2d(dev, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL);
+        if (!final_rt || !scene_depth_rt || !gi_ao_raw_rt || !gi_ao_merged_rt) { rc = -22; goto cleanup; }
+
+        D3D12_RESOURCE_STATES srv_all = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        uint32_t mw = hw, mh = hh;
+        for (uint32_t m = 0; m < PORA_DX_BLOOM_MIPS; m++) {
+            bloom_w[m] = mw; bloom_h[m] = mh;
+            bloom_down_rt[m] = dx12_create_tex2d(dev, mw, mh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, srv_all, NULL);
+            if (!bloom_down_rt[m]) { rc = -22; goto cleanup; }
+            if (m < PORA_DX_BLOOM_MIPS - 1u) {
+                bloom_up_rt[m] = dx12_create_tex2d(dev, mw, mh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, srv_all, NULL);
+                if (!bloom_up_rt[m]) { rc = -22; goto cleanup; }
+            }
+            mw = (mw > 1u) ? (mw / 2u) : 1u;
+            mh = (mh > 1u) ? (mh / 2u) : 1u;
+        }
+    }
+
+    UINT svt_a_pitch = 0, svt_i_pitch = 0;
+    if (has_svt) {
+        svt_a_pitch = ((g_dx_svt.atlas_w * 4u) + 255u) & ~255u;
+        svt_i_pitch = ((g_dx_svt.ind_w * 4u) + 255u) & ~255u;
+        svt_atlas_tex = dx12_create_tex2d(dev, g_dx_svt.atlas_w, g_dx_svt.atlas_h, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+        svt_ind_tex = dx12_create_tex2d(dev, g_dx_svt.ind_w, g_dx_svt.ind_h, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+        svt_atlas_up = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (uint64_t)svt_a_pitch * g_dx_svt.atlas_h, D3D12_RESOURCE_STATE_GENERIC_READ);
+        svt_ind_up = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (uint64_t)svt_i_pitch * g_dx_svt.ind_h, D3D12_RESOURCE_STATE_GENERIC_READ);
+        if (!svt_atlas_tex || !svt_ind_tex || !svt_atlas_up || !svt_ind_up) { rc = -22; goto cleanup; }
+        void *ptr = NULL;
+        if (FAILED(ID3D12Resource_Map(svt_atlas_up, 0, NULL, &ptr)) || !ptr) { rc = -21; goto cleanup; }
+        for (uint32_t y = 0; y < g_dx_svt.atlas_h; y++) {
+            memcpy((uint8_t *)ptr + (size_t)y * svt_a_pitch, g_dx_svt.atlas_rgba + (size_t)y * g_dx_svt.atlas_w * 4u, (size_t)g_dx_svt.atlas_w * 4u);
+        }
+        ID3D12Resource_Unmap(svt_atlas_up, 0, NULL);
+        if (FAILED(ID3D12Resource_Map(svt_ind_up, 0, NULL, &ptr)) || !ptr) { rc = -21; goto cleanup; }
+        for (uint32_t y = 0; y < g_dx_svt.ind_h; y++) {
+            memcpy((uint8_t *)ptr + (size_t)y * svt_i_pitch, g_dx_svt.ind_rgba + (size_t)y * g_dx_svt.ind_w * 4u, (size_t)g_dx_svt.ind_w * 4u);
+        }
+        ID3D12Resource_Unmap(svt_ind_up, 0, NULL);
+    }
+
+    // Descriptor Heaps (RTV, DSV, CBV/SRV/UAV)
+    const UINT idx_pbr_ps     = mesh_count;
+    const UINT idx_mega_cull  = idx_pbr_ps + 6u;
+    const UINT idx_restir_a   = idx_mega_cull + 7u;
+    const UINT idx_restir_b   = idx_restir_a + 7u;
+    const UINT idx_hiz        = idx_restir_b + 7u;
+    const UINT idx_vsm_fb     = idx_hiz + 3u;
+    const UINT idx_rc_gtao    = idx_vsm_fb + 2u;
+    const UINT idx_rc_merge   = idx_rc_gtao + 4u;
+    const UINT idx_bloom_down = idx_rc_merge + 4u;
+    const UINT idx_bloom_up   = idx_bloom_down + PORA_DX_BLOOM_MIPS * 3u;
+    const UINT idx_post_gfx   = idx_bloom_up + (PORA_DX_BLOOM_MIPS - 1u) * 3u;
+    const UINT total_srvs     = full_wave4 ? (idx_post_gfx + 4u) : (idx_pbr_ps + 6u);
+
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd;
+        memset(&hd, 0, sizeof(hd));
+        hd.NumDescriptors = full_wave4 ? 2u : 1u; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        if (FAILED(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&rtv_heap)) || !rtv_heap) { rc = -23; goto cleanup; }
+
+        hd.NumDescriptors = full_wave4 ? 3u : 2u; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        if (FAILED(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&dsv_heap)) || !dsv_heap) { rc = -23; goto cleanup; }
+
+        hd.NumDescriptors = total_srvs;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&srv_heap)) || !srv_heap) { rc = -23; goto cleanup; }
+    }
+
+    UINT rtv_inc = ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    UINT dsv_inc = ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+    UINT srv_inc = ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_h, dsv_h, srv_cpu;
     ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtv_heap, &rtv_h);
     ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(dsv_heap, &dsv_h);
+    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(srv_heap, &srv_cpu);
+
     ID3D12Device_CreateRenderTargetView(dev, msaa_rt, NULL, rtv_h);
+    D3D12_CPU_DESCRIPTOR_HANDLE final_rtv_h = { rtv_h.ptr + rtv_inc };
+    if (full_wave4) ID3D12Device_CreateRenderTargetView(dev, final_rt, NULL, final_rtv_h);
+
     ID3D12Device_CreateDepthStencilView(dev, depth_rt, NULL, dsv_h);
+    D3D12_CPU_DESCRIPTOR_HANDLE vsm_dsv_h = { dsv_h.ptr + dsv_inc };
+    D3D12_CPU_DESCRIPTOR_HANDLE scene_dsv_h = { dsv_h.ptr + (SIZE_T)2u * dsv_inc };
+    D3D12_DEPTH_STENCIL_VIEW_DESC vdsd;
+    memset(&vdsd, 0, sizeof(vdsd));
+    vdsd.Format = DXGI_FORMAT_D32_FLOAT; vdsd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    ID3D12Device_CreateDepthStencilView(dev, vsm_rt, &vdsd, vsm_dsv_h);
+    if (full_wave4) ID3D12Device_CreateDepthStencilView(dev, scene_depth_rt, &vdsd, scene_dsv_h);
+
+    // Populate SRV/UAV descriptors
+    for (uint32_t m = 0; m < mesh_count; m++) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = { srv_cpu.ptr + (SIZE_T)m * srv_inc };
+        dx12_srv_buf(dev, inst_buf, (UINT)(counts[m] > 0 ? offsets[m] : 0u), (UINT)(counts[m] > 0 ? counts[m] : 1u), sizeof(DrawInstance), h);
+    }
+    // Primary PS table (idx_pbr_ps + 0..5): t2 lights, t3 vsm, t5 gi_ao, t6 svt, t7 svt_ind, t8 restir
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h0 = { srv_cpu.ptr + (SIZE_T)(idx_pbr_ps + 0u) * srv_inc };
+        D3D12_CPU_DESCRIPTOR_HANDLE h1 = { srv_cpu.ptr + (SIZE_T)(idx_pbr_ps + 1u) * srv_inc };
+        D3D12_CPU_DESCRIPTOR_HANDLE h2 = { srv_cpu.ptr + (SIZE_T)(idx_pbr_ps + 2u) * srv_inc };
+        D3D12_CPU_DESCRIPTOR_HANDLE h3 = { srv_cpu.ptr + (SIZE_T)(idx_pbr_ps + 3u) * srv_inc };
+        D3D12_CPU_DESCRIPTOR_HANDLE h4 = { srv_cpu.ptr + (SIZE_T)(idx_pbr_ps + 4u) * srv_inc };
+        D3D12_CPU_DESCRIPTOR_HANDLE h5 = { srv_cpu.ptr + (SIZE_T)(idx_pbr_ps + 5u) * srv_inc };
+        dx12_srv_buf(dev, light_buf, 0, (UINT)(clamped_lights > 0 ? clamped_lights : 1u), sizeof(PointLightGpu), h0);
+        dx12_srv_tex2d(dev, vsm_rt, DXGI_FORMAT_R32_FLOAT, h1);
+        dx12_srv_tex2d(dev, full_wave4 ? gi_ao_merged_rt : fb_tex, full_wave4 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM, h2);
+        dx12_srv_tex2d(dev, has_svt ? svt_atlas_tex : fb_tex, DXGI_FORMAT_R8G8B8A8_UNORM, h3);
+        dx12_srv_tex2d(dev, has_svt ? svt_ind_tex : fb_tex, DXGI_FORMAT_R8G8B8A8_UNORM, h4);
+        dx12_srv_buf(dev, full_wave4 ? restir_buf : restir_prev_buf, 0, PORA_DX_RESTIR_TILES, sizeof(PoraDxLightReservoirGpu), h5);
+    }
+    if (full_wave4) {
+        UINT c_elems = (UINT)(c_count > 0 ? c_count : 1u);
+        UINT l_elems = (UINT)(clamped_lights > 0 ? clamped_lights : 1u);
+        // idx_mega_cull: t2 clusters, t3 hiz_max, t6 lights, t7 restir_prev, u4 out_cmds, u5 counter, u8 restir_tmp
+        dx12_srv_buf(dev, cluster_buf, 0, c_elems, sizeof(MeshletClusterGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_mega_cull + 0u) * srv_inc });
+        dx12_srv_buf(dev, hiz_max_buf, 0, PORA_DX_RESTIR_TILES, sizeof(float), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_mega_cull + 1u) * srv_inc });
+        dx12_srv_buf(dev, light_buf, 0, l_elems, sizeof(PointLightGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_mega_cull + 2u) * srv_inc });
+        dx12_srv_buf(dev, restir_prev_buf, 0, PORA_DX_RESTIR_TILES, sizeof(PoraDxLightReservoirGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_mega_cull + 3u) * srv_inc });
+        dx12_uav_buf(dev, out_cmds_buf, c_elems, sizeof(PoraDxIndirectClusterCmd), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_mega_cull + 4u) * srv_inc });
+        dx12_uav_buf(dev, counter_buf, 4u, sizeof(uint32_t), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_mega_cull + 5u) * srv_inc });
+        dx12_uav_buf(dev, restir_tmp_buf, PORA_DX_RESTIR_TILES, sizeof(PoraDxLightReservoirGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_mega_cull + 6u) * srv_inc });
+
+        // idx_restir_a: t2 clusters, t3 tile_depth, t6 lights, t7 restir_prev, u4 out_cmds, u5 counter, u8 restir_tmp
+        dx12_srv_buf(dev, cluster_buf, 0, c_elems, sizeof(MeshletClusterGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_a + 0u) * srv_inc });
+        dx12_srv_buf(dev, tile_depth_buf, 0, PORA_DX_RESTIR_TILES, sizeof(float), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_a + 1u) * srv_inc });
+        dx12_srv_buf(dev, light_buf, 0, l_elems, sizeof(PointLightGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_a + 2u) * srv_inc });
+        dx12_srv_buf(dev, restir_prev_buf, 0, PORA_DX_RESTIR_TILES, sizeof(PoraDxLightReservoirGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_a + 3u) * srv_inc });
+        dx12_uav_buf(dev, out_cmds_buf, c_elems, sizeof(PoraDxIndirectClusterCmd), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_a + 4u) * srv_inc });
+        dx12_uav_buf(dev, counter_buf, 4u, sizeof(uint32_t), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_a + 5u) * srv_inc });
+        dx12_uav_buf(dev, restir_tmp_buf, PORA_DX_RESTIR_TILES, sizeof(PoraDxLightReservoirGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_a + 6u) * srv_inc });
+
+        // idx_restir_b: t2 clusters, t3 tile_depth, t6 lights, t7 restir_tmp, u4 out_cmds, u5 counter, u8 restir_buf
+        dx12_srv_buf(dev, cluster_buf, 0, c_elems, sizeof(MeshletClusterGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_b + 0u) * srv_inc });
+        dx12_srv_buf(dev, tile_depth_buf, 0, PORA_DX_RESTIR_TILES, sizeof(float), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_b + 1u) * srv_inc });
+        dx12_srv_buf(dev, light_buf, 0, l_elems, sizeof(PointLightGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_b + 2u) * srv_inc });
+        dx12_srv_buf(dev, restir_tmp_buf, 0, PORA_DX_RESTIR_TILES, sizeof(PoraDxLightReservoirGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_b + 3u) * srv_inc });
+        dx12_uav_buf(dev, out_cmds_buf, c_elems, sizeof(PoraDxIndirectClusterCmd), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_b + 4u) * srv_inc });
+        dx12_uav_buf(dev, counter_buf, 4u, sizeof(uint32_t), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_b + 5u) * srv_inc });
+        dx12_uav_buf(dev, restir_buf, PORA_DX_RESTIR_TILES, sizeof(PoraDxLightReservoirGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_restir_b + 6u) * srv_inc });
+
+        // idx_hiz: t1 scene_depth, u2 hiz_max, u3 tile_depth
+        dx12_srv_tex2d(dev, scene_depth_rt, DXGI_FORMAT_R32_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_hiz + 0u) * srv_inc });
+        dx12_uav_buf(dev, hiz_max_buf, PORA_DX_RESTIR_TILES, sizeof(float), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_hiz + 1u) * srv_inc });
+        dx12_uav_buf(dev, tile_depth_buf, PORA_DX_RESTIR_TILES, sizeof(float), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_hiz + 2u) * srv_inc });
+
+        // idx_vsm_fb: t3 scene_depth, u4 vsm_flags
+        dx12_srv_tex2d(dev, scene_depth_rt, DXGI_FORMAT_R32_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_vsm_fb + 0u) * srv_inc });
+        dx12_uav_buf(dev, vsm_flags_buf, PORA_DX_VSM_PAGES, sizeof(uint32_t), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_vsm_fb + 1u) * srv_inc });
+
+        // idx_rc_gtao: t1 scene_depth, t2 fb_tex, t3 lights, u4 gi_ao_raw
+        dx12_srv_tex2d(dev, scene_depth_rt, DXGI_FORMAT_R32_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_rc_gtao + 0u) * srv_inc });
+        dx12_srv_tex2d(dev, fb_tex, DXGI_FORMAT_R8G8B8A8_UNORM, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_rc_gtao + 1u) * srv_inc });
+        dx12_srv_buf(dev, light_buf, 0, l_elems, sizeof(PointLightGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_rc_gtao + 2u) * srv_inc });
+        dx12_uav_tex2d(dev, gi_ao_raw_rt, DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_rc_gtao + 3u) * srv_inc });
+
+        // idx_rc_merge: t1 scene_depth, t2 gi_ao_raw, t3 lights, u4 gi_ao_merged
+        dx12_srv_tex2d(dev, scene_depth_rt, DXGI_FORMAT_R32_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_rc_merge + 0u) * srv_inc });
+        dx12_srv_tex2d(dev, gi_ao_raw_rt, DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_rc_merge + 1u) * srv_inc });
+        dx12_srv_buf(dev, light_buf, 0, l_elems, sizeof(PointLightGpu), (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_rc_merge + 2u) * srv_inc });
+        dx12_uav_tex2d(dev, gi_ao_merged_rt, DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_rc_merge + 3u) * srv_inc });
+
+        // idx_bloom_down[0..4]: t1 src, t3 fb_tex, u6 bloom_down[m]
+        for (uint32_t m = 0; m < PORA_DX_BLOOM_MIPS; m++) {
+            UINT base = idx_bloom_down + m * 3u;
+            dx12_srv_tex2d(dev, (m == 0u) ? res_rt : bloom_down_rt[m - 1u], DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(base + 0u) * srv_inc });
+            dx12_srv_tex2d(dev, fb_tex, DXGI_FORMAT_R8G8B8A8_UNORM, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(base + 1u) * srv_inc });
+            dx12_uav_tex2d(dev, bloom_down_rt[m], DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(base + 2u) * srv_inc });
+        }
+        // idx_bloom_up[0..3]: t1 bloom_down[m], t3 lower, u6 bloom_up[m]
+        for (uint32_t m = 0; m < PORA_DX_BLOOM_MIPS - 1u; m++) {
+            UINT base = idx_bloom_up + m * 3u;
+            ID3D12Resource *lo = (m == PORA_DX_BLOOM_MIPS - 2u) ? bloom_down_rt[m + 1u] : bloom_up_rt[m + 1u];
+            dx12_srv_tex2d(dev, bloom_down_rt[m], DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(base + 0u) * srv_inc });
+            dx12_srv_tex2d(dev, lo, DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(base + 1u) * srv_inc });
+            dx12_uav_tex2d(dev, bloom_up_rt[m], DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(base + 2u) * srv_inc });
+        }
+        // idx_post_gfx: t1 hdr_res, t2 scene_depth, t3 bloom_up[0] (or fb_tex), t5 vsm
+        dx12_srv_tex2d(dev, res_rt, DXGI_FORMAT_R16G16B16A16_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_post_gfx + 0u) * srv_inc });
+        dx12_srv_tex2d(dev, scene_depth_rt, DXGI_FORMAT_R32_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_post_gfx + 1u) * srv_inc });
+        dx12_srv_tex2d(dev, (diag_mode <= 0.5f) ? bloom_up_rt[0] : fb_tex, (diag_mode <= 0.5f) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_post_gfx + 2u) * srv_inc });
+        dx12_srv_tex2d(dev, vsm_rt, DXGI_FORMAT_R32_FLOAT, (D3D12_CPU_DESCRIPTOR_HANDLE){ srv_cpu.ptr + (SIZE_T)(idx_post_gfx + 3u) * srv_inc });
+    }
 
     UINT row_pitch = ((width * 4u) + 255u) & ~255u;
-    ID3D12Resource *readback = dx12_create_buffer(dev, D3D12_HEAP_TYPE_READBACK, (uint64_t)row_pitch * height, D3D12_RESOURCE_STATE_COPY_DEST);
+    readback = dx12_create_buffer(dev, D3D12_HEAP_TYPE_READBACK, (uint64_t)row_pitch * height, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!readback) { rc = -24; goto cleanup; }
 
-    ID3D12CommandAllocator *alloc = NULL;
-    ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&alloc);
-    ID3D12GraphicsCommandList *cl = NULL;
-    ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, sky_pso, &IID_ID3D12GraphicsCommandList, (void **)&cl);
+    if (FAILED(ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&alloc)) || !alloc) {
+        rc = -25; goto cleanup;
+    }
+    if (FAILED(ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, sky_pso, &IID_ID3D12GraphicsCommandList, (void **)&cl)) || !cl) {
+        rc = -25; goto cleanup;
+    }
+
+    ID3D12GraphicsCommandList_SetDescriptorHeaps(cl, 1, &srv_heap);
+    D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu;
+    ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(srv_heap, &srv_gpu);
+    D3D12_GPU_VIRTUAL_ADDRESS cb_va = ID3D12Resource_GetGPUVirtualAddress(cbuf);
+    D3D12_VERTEX_BUFFER_VIEW vbv = { ID3D12Resource_GetGPUVirtualAddress(vbuf), (UINT)(v_count * sizeof(VertexGpu)), (UINT)sizeof(VertexGpu) };
+    D3D12_INDEX_BUFFER_VIEW ibv = { ID3D12Resource_GetGPUVirtualAddress(ibuf), (UINT)(i_count * sizeof(uint32_t)), DXGI_FORMAT_R32_UINT };
+    D3D12_RESOURCE_STATES srv_all = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    // Upload deterministic zero pixel into 1x1 fallback texture + optional SVT atlas + UAV init copies
+    {
+        D3D12_TEXTURE_COPY_LOCATION sf = {0}, df = {0};
+        sf.pResource = fb_up; sf.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        sf.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sf.PlacedFootprint.Footprint.Width = 1; sf.PlacedFootprint.Footprint.Height = 1;
+        sf.PlacedFootprint.Footprint.Depth = 1; sf.PlacedFootprint.Footprint.RowPitch = 256;
+        df.pResource = fb_tex; df.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        ID3D12GraphicsCommandList_CopyTextureRegion(cl, &df, 0, 0, 0, &sf, NULL);
+        dx12_barrier(cl, fb_tex, D3D12_RESOURCE_STATE_COPY_DEST, srv_all);
+    }
+    if (has_svt) {
+        D3D12_TEXTURE_COPY_LOCATION s_a = {0}, d_a = {0}, s_i = {0}, d_i = {0};
+        s_a.pResource = svt_atlas_up; s_a.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        s_a.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        s_a.PlacedFootprint.Footprint.Width = g_dx_svt.atlas_w; s_a.PlacedFootprint.Footprint.Height = g_dx_svt.atlas_h;
+        s_a.PlacedFootprint.Footprint.Depth = 1; s_a.PlacedFootprint.Footprint.RowPitch = svt_a_pitch;
+        d_a.pResource = svt_atlas_tex; d_a.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        ID3D12GraphicsCommandList_CopyTextureRegion(cl, &d_a, 0, 0, 0, &s_a, NULL);
+        s_i.pResource = svt_ind_up; s_i.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        s_i.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        s_i.PlacedFootprint.Footprint.Width = g_dx_svt.ind_w; s_i.PlacedFootprint.Footprint.Height = g_dx_svt.ind_h;
+        s_i.PlacedFootprint.Footprint.Depth = 1; s_i.PlacedFootprint.Footprint.RowPitch = svt_i_pitch;
+        d_i.pResource = svt_ind_tex; d_i.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        ID3D12GraphicsCommandList_CopyTextureRegion(cl, &d_i, 0, 0, 0, &s_i, NULL);
+        dx12_barrier(cl, svt_atlas_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        dx12_barrier(cl, svt_ind_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+
+    // PASS 0: GPU Mega Geometry Cluster Culling (`mega_cull_cs`)
+    if (full_wave4) {
+        ID3D12GraphicsCommandList_CopyBufferRegion(cl, hiz_max_buf, 0, hiz_init_up, 0, PORA_DX_RESTIR_TILES * sizeof(float));
+        ID3D12GraphicsCommandList_CopyBufferRegion(cl, counter_buf, 0, zero_up, 0, 64ull);
+        ID3D12GraphicsCommandList_CopyBufferRegion(cl, vsm_flags_buf, 0, zero_up, 0, PORA_DX_VSM_PAGES * sizeof(uint32_t));
+        dx12_barrier(cl, hiz_max_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        dx12_barrier(cl, counter_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dx12_barrier(cl, vsm_flags_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dx12_barrier(cl, tile_depth_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dx12_barrier(cl, out_cmds_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dx12_barrier(cl, restir_tmp_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dx12_barrier(cl, restir_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        D3D12_GPU_VIRTUAL_ADDRESS cu_va = ID3D12Resource_GetGPUVirtualAddress(cu_buf);
+        if (c_count > 0) {
+            ID3D12GraphicsCommandList_SetComputeRootSignature(cl, mega_rs);
+            ID3D12GraphicsCommandList_SetPipelineState(cl, mega_cull_pso);
+            ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 0, cb_va);
+            ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 1, cu_va + 0ull);
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 2, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_mega_cull * srv_inc });
+            ID3D12GraphicsCommandList_Dispatch(cl, (UINT)((c_count + 63u) / 64u), 1, 1);
+        }
+        dx12_barrier(cl, hiz_max_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dx12_barrier(cl, counter_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_CopyBufferRegion(cl, counter_rb, 0, counter_buf, 0, 64ull);
+        dx12_barrier(cl, counter_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    // PASS 1: 2048x2048 D32F VSM Shadow Atlas via ExecuteIndirect (skip floor mesh m == 5u matching Metal & Vulkan)
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, gfx_rs);
+    ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(cl, 0, cb_va);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_ClearDepthStencilView(cl, vsm_dsv_h, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
+    if (vsm_pso) {
+        D3D12_VIEWPORT vvp = { 0.0f, 0.0f, (float)PORA_DX_VSM_DIM, (float)PORA_DX_VSM_DIM, 0.0f, 1.0f };
+        D3D12_RECT vsc = { 0, 0, (LONG)PORA_DX_VSM_DIM, (LONG)PORA_DX_VSM_DIM };
+        ID3D12GraphicsCommandList_RSSetViewports(cl, 1, &vvp);
+        ID3D12GraphicsCommandList_RSSetScissorRects(cl, 1, &vsc);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(cl, 0, NULL, FALSE, &vsm_dsv_h);
+        ID3D12GraphicsCommandList_SetPipelineState(cl, vsm_pso);
+        ID3D12GraphicsCommandList_IASetVertexBuffers(cl, 0, 1, &vbv);
+        ID3D12GraphicsCommandList_IASetIndexBuffer(cl, &ibv);
+        for (uint32_t m = 0; m < mesh_count; m++) {
+            if (counts[m] == 0u || m == 5u) continue;
+            ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)m * srv_inc });
+            ID3D12GraphicsCommandList_ExecuteIndirect(cl, cmd_sig, 1, ind_buf, (UINT64)m * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), NULL, 0);
+        }
+    }
+    dx12_barrier(cl, vsm_rt, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f };
     D3D12_RECT sc = { 0, 0, (LONG)width, (LONG)height };
+
+    if (full_wave4) {
+        D3D12_GPU_VIRTUAL_ADDRESS cu_va = ID3D12Resource_GetGPUVirtualAddress(cu_buf);
+
+        // PASS 2A: 1x D32F Primary Depth Prepass
+        ID3D12GraphicsCommandList_RSSetViewports(cl, 1, &vp);
+        ID3D12GraphicsCommandList_RSSetScissorRects(cl, 1, &sc);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(cl, 0, NULL, FALSE, &scene_dsv_h);
+        ID3D12GraphicsCommandList_ClearDepthStencilView(cl, scene_dsv_h, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
+        ID3D12GraphicsCommandList_SetPipelineState(cl, depth_prepass_pso);
+        ID3D12GraphicsCommandList_IASetVertexBuffers(cl, 0, 1, &vbv);
+        ID3D12GraphicsCommandList_IASetIndexBuffer(cl, &ibv);
+        for (uint32_t m = 0; m < mesh_count; m++) {
+            if (counts[m] == 0u) continue;
+            ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)m * srv_inc });
+            ID3D12GraphicsCommandList_ExecuteIndirect(cl, cmd_sig, 1, ind_buf, (UINT64)m * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), NULL, 0);
+        }
+        dx12_barrier(cl, scene_depth_rt, D3D12_RESOURCE_STATE_DEPTH_WRITE, srv_all);
+
+        // PASS 2B: Single-Source Hi-Z Downsample + VSM Page Residency Feedback
+        ID3D12GraphicsCommandList_SetComputeRootSignature(cl, hiz_rs);
+        ID3D12GraphicsCommandList_SetPipelineState(cl, hiz_pso);
+        ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 0, cb_va);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_hiz * srv_inc });
+        ID3D12GraphicsCommandList_Dispatch(cl, (PORA_DX_RESTIR_COLS + 7u) / 8u, (PORA_DX_RESTIR_ROWS + 7u) / 8u, 1);
+
+        ID3D12GraphicsCommandList_SetComputeRootSignature(cl, vsm_fb_rs);
+        ID3D12GraphicsCommandList_SetPipelineState(cl, vsm_fb_pso);
+        ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 0, cb_va);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_vsm_fb * srv_inc });
+        ID3D12GraphicsCommandList_Dispatch(cl, (((width + 3u) / 4u) + 7u) / 8u, (((height + 3u) / 4u) + 7u) / 8u, 1);
+
+        dx12_barrier(cl, tile_depth_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        // PASS 3: 2-Pass GPU ReSTIR DI MegaLights (3A RIS+Temporal -> 3B 3x3 Spatial Reuse)
+        ID3D12GraphicsCommandList_SetComputeRootSignature(cl, mega_rs);
+        ID3D12GraphicsCommandList_SetPipelineState(cl, restir_pso);
+        ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 0, cb_va);
+        ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 1, cu_va + 256ull);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 2, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_restir_a * srv_inc });
+        ID3D12GraphicsCommandList_Dispatch(cl, (PORA_DX_RESTIR_COLS + 7u) / 8u, (PORA_DX_RESTIR_ROWS + 7u) / 8u, 1);
+
+        dx12_barrier(cl, restir_tmp_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 1, cu_va + 512ull);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 2, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_restir_b * srv_inc });
+        ID3D12GraphicsCommandList_Dispatch(cl, (PORA_DX_RESTIR_COLS + 7u) / 8u, (PORA_DX_RESTIR_ROWS + 7u) / 8u, 1);
+
+        dx12_barrier(cl, restir_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+        // PASS 4: 4-Cascade Radiance Cascades GI + 4-Dir Screen-Space GTAO
+        UINT gw = (hw + 7u) / 8u, gh = (hh + 7u) / 8u;
+        ID3D12GraphicsCommandList_SetComputeRootSignature(cl, rc_rs);
+        ID3D12GraphicsCommandList_SetPipelineState(cl, rc_gtao_pso);
+        ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 0, cb_va);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_rc_gtao * srv_inc });
+        ID3D12GraphicsCommandList_Dispatch(cl, gw, gh, 1);
+
+        dx12_barrier(cl, gi_ao_raw_rt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        ID3D12GraphicsCommandList_SetPipelineState(cl, rc_merge_pso);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_rc_merge * srv_inc });
+        ID3D12GraphicsCommandList_Dispatch(cl, gw, gh, 1);
+
+        dx12_barrier(cl, gi_ao_merged_rt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+
+    // PASS 5: Primary 4x MSAA PBR Shading Pass (FP16 HDR when full_wave4, else RGBA8 fallback)
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, gfx_rs);
+    ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(cl, 0, cb_va);
     ID3D12GraphicsCommandList_RSSetViewports(cl, 1, &vp);
     ID3D12GraphicsCommandList_RSSetScissorRects(cl, 1, &sc);
     ID3D12GraphicsCommandList_OMSetRenderTargets(cl, 1, &rtv_h, FALSE, &dsv_h);
     ID3D12GraphicsCommandList_ClearRenderTargetView(cl, rtv_h, cv_c.Color, 0, NULL);
     ID3D12GraphicsCommandList_ClearDepthStencilView(cl, dsv_h, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 2, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_pbr_ps * srv_inc });
 
-    ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, rootsig);
-    ID3D12GraphicsCommandList_SetDescriptorHeaps(cl, 1, &srv_heap);
-    ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(cl, 0, ID3D12Resource_GetGPUVirtualAddress(cbuf));
-    D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu;
-    ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(srv_heap, &srv_gpu);
-    D3D12_GPU_DESCRIPTOR_HANDLE light_gpu = { srv_gpu.ptr + (UINT64)PORA_MESH_COUNT * srv_inc };
-    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 2, light_gpu);
-    ID3D12GraphicsCommandList_IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-    // Pass 1: Sky
+    ID3D12GraphicsCommandList_SetPipelineState(cl, sky_pso);
     ID3D12GraphicsCommandList_DrawInstanced(cl, 3, 1, 0, 0);
 
-    // Pass 2: Instanced PBR Meshes (<= 6 draw calls!)
     ID3D12GraphicsCommandList_SetPipelineState(cl, mesh_pso);
-    D3D12_VERTEX_BUFFER_VIEW vbv = { ID3D12Resource_GetGPUVirtualAddress(vbuf), geom.v_count * (UINT)sizeof(PoraVertex), (UINT)sizeof(PoraVertex) };
-    D3D12_INDEX_BUFFER_VIEW ibv = { ID3D12Resource_GetGPUVirtualAddress(ibuf), geom.i_count * (UINT)sizeof(uint32_t), DXGI_FORMAT_R32_UINT };
     ID3D12GraphicsCommandList_IASetVertexBuffers(cl, 0, 1, &vbv);
     ID3D12GraphicsCommandList_IASetIndexBuffer(cl, &ibv);
-    for (int m = 0; m < PORA_MESH_COUNT; m++) {
-        if (counts[m] == 0) continue;
-        D3D12_GPU_DESCRIPTOR_HANDLE inst_gpu = { srv_gpu.ptr + (UINT64)m * srv_inc };
-        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 1, inst_gpu);
-        ID3D12GraphicsCommandList_DrawIndexedInstanced(cl, geom.ranges[m].index_count, (UINT)counts[m], geom.ranges[m].first_index, 0, 0);
+    for (uint32_t m = 0; m < mesh_count; m++) {
+        if (counts[m] == 0u) continue;
+        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)m * srv_inc });
+        ID3D12GraphicsCommandList_ExecuteIndirect(cl, cmd_sig, 1, ind_buf, (UINT64)m * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), NULL, 0);
     }
 
-    // Resolve 4x MSAA -> 1x RGBA8 -> Readback
     dx12_barrier(cl, msaa_rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
-    ID3D12GraphicsCommandList_ResolveSubresource(cl, res_rt, 0, msaa_rt, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-    dx12_barrier(cl, res_rt, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList_ResolveSubresource(cl, res_rt, 0, msaa_rt, 0, primary_fmt);
+
+    ID3D12Resource *copy_src_rt = res_rt;
+    if (full_wave4) {
+        dx12_barrier(cl, res_rt, D3D12_RESOURCE_STATE_RESOLVE_DEST, srv_all);
+
+        // PASS 6A & 6B: 5-Mip Dual-Kawase Bloom (Karis Firefly Filter on Mip 0)
+        if (diag_mode <= 0.5f) {
+            ID3D12GraphicsCommandList_SetComputeRootSignature(cl, bloom_rs);
+            ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, 0, cb_va);
+            ID3D12GraphicsCommandList_SetPipelineState(cl, bloom_down_pso);
+            for (uint32_t m = 0; m < PORA_DX_BLOOM_MIPS; m++) {
+                dx12_barrier(cl, bloom_down_rt[m], srv_all, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)(idx_bloom_down + m * 3u) * srv_inc });
+                ID3D12GraphicsCommandList_Dispatch(cl, (bloom_w[m] + 7u) / 8u, (bloom_h[m] + 7u) / 8u, 1);
+                dx12_barrier(cl, bloom_down_rt[m], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srv_all);
+            }
+            ID3D12GraphicsCommandList_SetPipelineState(cl, bloom_up_pso);
+            for (int m = (int)PORA_DX_BLOOM_MIPS - 2; m >= 0; m--) {
+                dx12_barrier(cl, bloom_up_rt[m], srv_all, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)(idx_bloom_up + (UINT)m * 3u) * srv_inc });
+                ID3D12GraphicsCommandList_Dispatch(cl, (bloom_w[m] + 7u) / 8u, (bloom_h[m] + 7u) / 8u, 1);
+                dx12_barrier(cl, bloom_up_rt[m], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srv_all);
+            }
+        }
+
+        // PASS 6C: Volumetric Height Fog + VSM Sun Shafts + Bloom + Troy Sobotka AgX -> RGBA8
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, post_gfx_rs);
+        ID3D12GraphicsCommandList_SetPipelineState(cl, post_agx_pso);
+        ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(cl, 0, cb_va);
+        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)idx_post_gfx * srv_inc });
+        ID3D12GraphicsCommandList_RSSetViewports(cl, 1, &vp);
+        ID3D12GraphicsCommandList_RSSetScissorRects(cl, 1, &sc);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(cl, 1, &final_rtv_h, FALSE, NULL);
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D12GraphicsCommandList_DrawInstanced(cl, 3, 1, 0, 0);
+
+        dx12_barrier(cl, final_rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy_src_rt = final_rt;
+    } else {
+        dx12_barrier(cl, res_rt, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
 
     D3D12_TEXTURE_COPY_LOCATION src_loc, dst_loc;
     memset(&src_loc, 0, sizeof(src_loc));
     memset(&dst_loc, 0, sizeof(dst_loc));
-    src_loc.pResource = res_rt; src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src_loc.SubresourceIndex = 0;
+    src_loc.pResource = copy_src_rt; src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src_loc.SubresourceIndex = 0;
     dst_loc.pResource = readback; dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     dst_loc.PlacedFootprint.Footprint.Width = width;
@@ -652,51 +1516,116 @@ int32_t pora_dx12_render_png(
     dst_loc.PlacedFootprint.Footprint.Depth = 1;
     dst_loc.PlacedFootprint.Footprint.RowPitch = row_pitch;
     ID3D12GraphicsCommandList_CopyTextureRegion(cl, &dst_loc, 0, 0, 0, &src_loc, NULL);
-    ID3D12GraphicsCommandList_Close(cl);
+    if (FAILED(ID3D12GraphicsCommandList_Close(cl))) { rc = -26; goto cleanup; }
 
-    ID3D12Fence *fence = NULL;
-    ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence);
-    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (FAILED(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence)) || !fence) {
+        rc = -27; goto cleanup;
+    }
+    ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!ev) { rc = -27; goto cleanup; }
+
     uint64_t t_gpu0 = dx12_now_us();
     ID3D12CommandList *lists[1] = { (ID3D12CommandList *)cl };
     ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-    ID3D12CommandQueue_Signal(queue, fence, 1);
-    ID3D12Fence_SetEventOnCompletion(fence, 1, ev);
-    WaitForSingleObject(ev, INFINITE);
-    uint64_t gpu_us = dx12_now_us() - t_gpu0;
-    CloseHandle(ev);
-
-    // Strip row pitch padding & encode lossless RGBA8 PNG
-    uint8_t *tight = (uint8_t *)malloc((size_t)width * (size_t)height * 4u);
-    ID3D12Resource_Map(readback, 0, NULL, &ptr);
-    for (uint32_t y = 0; y < height; y++) {
-        memcpy(tight + (size_t)y * width * 4u, (const uint8_t *)ptr + (size_t)y * row_pitch, (size_t)width * 4u);
+    if (FAILED(ID3D12CommandQueue_Signal(queue, fence, 1))
+     || FAILED(ID3D12Fence_SetEventOnCompletion(fence, 1, ev))) {
+        rc = -28; goto cleanup;
     }
-    ID3D12Resource_Unmap(readback, 0, NULL);
-    int png_rc = pora_write_rgba_png(tight, width, height, out_path);
-    free(tight);
+    WaitForSingleObject(ev, INFINITE);
+    gpu_us = dx12_now_us() - t_gpu0;
 
-    pora_geom_free(&geom);
-    ID3D12Fence_Release(fence);
-    ID3D12GraphicsCommandList_Release(cl);
-    ID3D12CommandAllocator_Release(alloc);
-    ID3D12Resource_Release(readback);
-    ID3D12Resource_Release(depth_rt);
-    ID3D12Resource_Release(res_rt);
-    ID3D12Resource_Release(msaa_rt);
-    ID3D12DescriptorHeap_Release(srv_heap);
-    ID3D12DescriptorHeap_Release(dsv_heap);
-    ID3D12DescriptorHeap_Release(rtv_heap);
-    ID3D12Resource_Release(light_buf);
-    ID3D12Resource_Release(inst_buf);
-    ID3D12Resource_Release(cbuf);
-    ID3D12Resource_Release(ibuf);
-    ID3D12Resource_Release(vbuf);
-    ID3D12PipelineState_Release(mesh_pso);
-    ID3D12PipelineState_Release(sky_pso);
-    ID3D12RootSignature_Release(rootsig);
-    ID3D12CommandQueue_Release(queue);
-    ID3D12Device_Release(dev);
+    if (counter_rb) {
+        void *cptr = NULL;
+        if (SUCCEEDED(ID3D12Resource_Map(counter_rb, 0, NULL, &cptr)) && cptr) {
+            cl_drawn = ((const uint32_t *)cptr)[0];
+            cl_culled = ((const uint32_t *)cptr)[1];
+            ID3D12Resource_Unmap(counter_rb, 0, NULL);
+        }
+    }
+
+    tight = (uint8_t *)malloc((size_t)width * (size_t)height * 4u);
+    if (!tight) { rc = -29; goto cleanup; }
+    {
+        void *ptr = NULL;
+        if (FAILED(ID3D12Resource_Map(readback, 0, NULL, &ptr)) || !ptr) { rc = -30; goto cleanup; }
+        for (uint32_t y = 0; y < height; y++) {
+            memcpy(tight + (size_t)y * width * 4u, (const uint8_t *)ptr + (size_t)y * row_pitch, (size_t)width * 4u);
+        }
+        ID3D12Resource_Unmap(readback, 0, NULL);
+    }
+    rc = pora_write_rgba_png(tight, width, height, out_path);
+
+cleanup:
+    free(tight);
+    free(b_svs); free(b_sfs); free(b_avs); free(b_afs); free(b_vsm); free(b_vsm_fb); free(b_hiz);
+    free(b_mega); free(b_restir); free(b_rc_gtao); free(b_rc_merge); free(b_bdown); free(b_bup); free(b_pvs); free(b_pfs);
+    if (geom_built) pora_geom_free(&builtin_geom);
+    if (ev) CloseHandle(ev);
+    if (fence) ID3D12Fence_Release(fence);
+    if (cl) ID3D12GraphicsCommandList_Release(cl);
+    if (alloc) ID3D12CommandAllocator_Release(alloc);
+    if (readback) ID3D12Resource_Release(readback);
+    if (counter_rb) ID3D12Resource_Release(counter_rb);
+    for (uint32_t m = 0; m < PORA_DX_BLOOM_MIPS - 1u; m++) if (bloom_up_rt[m]) ID3D12Resource_Release(bloom_up_rt[m]);
+    for (uint32_t m = 0; m < PORA_DX_BLOOM_MIPS; m++) if (bloom_down_rt[m]) ID3D12Resource_Release(bloom_down_rt[m]);
+    if (gi_ao_merged_rt) ID3D12Resource_Release(gi_ao_merged_rt);
+    if (gi_ao_raw_rt) ID3D12Resource_Release(gi_ao_raw_rt);
+    if (scene_depth_rt) ID3D12Resource_Release(scene_depth_rt);
+    if (final_rt) ID3D12Resource_Release(final_rt);
+    if (vsm_rt) ID3D12Resource_Release(vsm_rt);
+    if (depth_rt) ID3D12Resource_Release(depth_rt);
+    if (svt_ind_up) ID3D12Resource_Release(svt_ind_up);
+    if (svt_atlas_up) ID3D12Resource_Release(svt_atlas_up);
+    if (svt_ind_tex) ID3D12Resource_Release(svt_ind_tex);
+    if (svt_atlas_tex) ID3D12Resource_Release(svt_atlas_tex);
+    if (fb_tex) ID3D12Resource_Release(fb_tex);
+    if (res_rt) ID3D12Resource_Release(res_rt);
+    if (msaa_rt) ID3D12Resource_Release(msaa_rt);
+    if (srv_heap) ID3D12DescriptorHeap_Release(srv_heap);
+    if (dsv_heap) ID3D12DescriptorHeap_Release(dsv_heap);
+    if (rtv_heap) ID3D12DescriptorHeap_Release(rtv_heap);
+    if (restir_buf) ID3D12Resource_Release(restir_buf);
+    if (restir_tmp_buf) ID3D12Resource_Release(restir_tmp_buf);
+    if (vsm_flags_buf) ID3D12Resource_Release(vsm_flags_buf);
+    if (counter_buf) ID3D12Resource_Release(counter_buf);
+    if (out_cmds_buf) ID3D12Resource_Release(out_cmds_buf);
+    if (tile_depth_buf) ID3D12Resource_Release(tile_depth_buf);
+    if (hiz_max_buf) ID3D12Resource_Release(hiz_max_buf);
+    if (zero_up) ID3D12Resource_Release(zero_up);
+    if (hiz_init_up) ID3D12Resource_Release(hiz_init_up);
+    if (fb_up) ID3D12Resource_Release(fb_up);
+    if (restir_prev_buf) ID3D12Resource_Release(restir_prev_buf);
+    if (ind_buf) ID3D12Resource_Release(ind_buf);
+    if (cluster_buf) ID3D12Resource_Release(cluster_buf);
+    if (light_buf) ID3D12Resource_Release(light_buf);
+    if (inst_buf) ID3D12Resource_Release(inst_buf);
+    if (cu_buf) ID3D12Resource_Release(cu_buf);
+    if (cbuf) ID3D12Resource_Release(cbuf);
+    if (ibuf) ID3D12Resource_Release(ibuf);
+    if (vbuf) ID3D12Resource_Release(vbuf);
+    if (post_agx_pso) ID3D12PipelineState_Release(post_agx_pso);
+    if (bloom_up_pso) ID3D12PipelineState_Release(bloom_up_pso);
+    if (bloom_down_pso) ID3D12PipelineState_Release(bloom_down_pso);
+    if (rc_merge_pso) ID3D12PipelineState_Release(rc_merge_pso);
+    if (rc_gtao_pso) ID3D12PipelineState_Release(rc_gtao_pso);
+    if (vsm_fb_pso) ID3D12PipelineState_Release(vsm_fb_pso);
+    if (hiz_pso) ID3D12PipelineState_Release(hiz_pso);
+    if (restir_pso) ID3D12PipelineState_Release(restir_pso);
+    if (mega_cull_pso) ID3D12PipelineState_Release(mega_cull_pso);
+    if (depth_prepass_pso) ID3D12PipelineState_Release(depth_prepass_pso);
+    if (vsm_pso) ID3D12PipelineState_Release(vsm_pso);
+    if (mesh_pso) ID3D12PipelineState_Release(mesh_pso);
+    if (sky_pso) ID3D12PipelineState_Release(sky_pso);
+    if (cmd_sig) ID3D12CommandSignature_Release(cmd_sig);
+    if (post_gfx_rs) ID3D12RootSignature_Release(post_gfx_rs);
+    if (bloom_rs) ID3D12RootSignature_Release(bloom_rs);
+    if (rc_rs) ID3D12RootSignature_Release(rc_rs);
+    if (vsm_fb_rs) ID3D12RootSignature_Release(vsm_fb_rs);
+    if (hiz_rs) ID3D12RootSignature_Release(hiz_rs);
+    if (mega_rs) ID3D12RootSignature_Release(mega_rs);
+    if (gfx_rs) ID3D12RootSignature_Release(gfx_rs);
+    if (queue) ID3D12CommandQueue_Release(queue);
+    if (dev) ID3D12Device_Release(dev);
 
     uint64_t cpu_us = dx12_now_us() - t_cpu_start;
     if (out_stats) {
@@ -707,9 +1636,14 @@ int32_t pora_dx12_render_png(
         out_stats->lights_active = (uint32_t)light_count;
         out_stats->width = width;
         out_stats->height = height;
-        out_stats->status = png_rc;
+        out_stats->status = rc;
+        out_stats->clusters_drawn = cl_drawn;
+        out_stats->clusters_culled = cl_culled;
+        out_stats->vram_used_kb = (uint32_t)(((uint64_t)PORA_DX_VSM_DIM * PORA_DX_VSM_DIM * 4ull + (uint64_t)width * height * 24ull + (uint64_t)hw * hh * 40ull) / 1024ull);
+        out_stats->svt_resident_pages = g_dx_svt.resident_pages;
+        out_stats->render_flags = render_flags;
     }
-    return png_rc;
+    return rc;
 #endif
 }
 

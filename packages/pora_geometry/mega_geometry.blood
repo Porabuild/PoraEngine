@@ -57,13 +57,37 @@ pub fn emit_geometry_c_abi() -> str {
     "#ifndef PORA_MEGA_GEOMETRY_ABI_H\n#define PORA_MEGA_GEOMETRY_ABI_H\n#include \"pora_abi_gen.h\"\n$body\n_Static_assert(sizeof(MeshletClusterGpu) == 64, \"MeshletClusterGpu: size from pora_abi_gen.h\");\n#endif\n"
 }
 
-priv fn pack_meshlet_gpu(c: DagCluster) -> pora_rhi.MeshletClusterGpu {
+/// Packs a `DagCluster` into frozen 64-byte `MeshletClusterGpu` with exact quantized `parent_radius`
+/// (`1/256` m precision) encoded alongside `lod_level` in `index_lod_err.z` so GPU `mega_cull_cs`
+/// evaluates a bit-exact monotone Nanite DAG cut with zero cracks and zero duplicate draws.
+pub fn pack_meshlet_gpu(c: DagCluster) -> pora_rhi.MeshletClusterGpu {
+    let q_pr = std.f32.round(std.f32.clamp(c.parent_radius, 0.0f32, 8191.0f32) * 256.0f32)
+    let packed_lod_pr = (c.lod_level & 7u8).to_f32() + q_pr * 8.0f32
     pora_rhi.MeshletClusterGpu {
         bound_sphere: std.simd.f32x4.from_array([c.center.x, c.center.y, c.center.z, c.radius]),
         cone_axis_cutoff: std.simd.f32x4.from_array([c.cone_axis.x, c.cone_axis.y, c.cone_axis.z, c.cone_cutoff]),
         lod_parent_sphere: std.simd.f32x4.from_array([c.parent_center.x, c.parent_center.y, c.parent_center.z, c.parent_error_m]),
-        index_lod_err: std.simd.f32x4.from_array([c.first_index.to_f32(), c.index_count.to_f32(), c.lod_level.to_f32(), c.self_error_m]),
+        index_lod_err: std.simd.f32x4.from_array([c.first_index.to_f32(), c.index_count.to_f32(), packed_lod_pr, c.self_error_m]),
     }
+}
+
+pub fn decode_packed_lod(packed_lod_pr: f32) -> u8 {
+    let v = std.f32.max(0.0f32, std.f32.floor(packed_lod_pr + 0.5f32)).to_u32()
+    (v & 7u32).to_u8()
+}
+
+pub fn decode_packed_parent_radius(packed_lod_pr: f32, fallback_radius: f32) -> f32 {
+    let v = std.f32.max(0.0f32, std.f32.floor(packed_lod_pr + 0.5f32)).to_u32()
+    if v >= 8u32 {
+        (v >> 3u32).to_f32() / 256.0f32
+    } else {
+        fallback_radius
+    }
+}
+
+priv fn quantize_sphere_radius(r: f32) -> f32 {
+    let clamped = std.f32.clamp(std.f32.max(r, 1.0e-4f32), 1.0e-4f32, 8191.0f32)
+    std.f32.ceil(clamped * 256.0f32) / 256.0f32
 }
 
 /// Partitions a `pora_assets.MeshSource` into hardware-optimal Meshlets (`<= max_verts`, `<= max_tris`)
@@ -177,6 +201,7 @@ pub fn build_cluster_dag(mesh: pora_assets.MeshSource, max_verts: u32, max_tris:
                 if d > p_radius { p_radius = d }
                 cone_sum = cone_sum.add(clusters[k].cone_axis)
             }
+            p_radius = quantize_sphere_radius(p_radius)
             // Decimated representative index slice (stride-2 coarse triangle proxy for parent LOD)
             let p_first_idx = out_indices.len().to_u32()
             for k in ci.to_u64()..group_end.to_u64() {
@@ -314,6 +339,7 @@ priv fn finalize_leaf_cluster(
         std.f32.min(0.999f32, sin_a + 0.02f32)
     }
 
+    let q_rad = quantize_sphere_radius(radius)
     DagCluster {
         id: cid,
         lod_level: 0u8,
@@ -324,13 +350,13 @@ priv fn finalize_leaf_cluster(
         leaf_span_start: cid,
         leaf_span_end: cid + 1u32,
         center,
-        radius: std.f32.max(radius, 1.0e-4f32),
+        radius: q_rad,
         cone_axis: axis,
         cone_cutoff,
         self_error_m: 0.0f32,
         parent_error_m: 1.0e9f32,
         parent_center: center,
-        parent_radius: std.f32.max(radius, 1.0e-4f32),
+        parent_radius: q_rad,
     }
 }
 

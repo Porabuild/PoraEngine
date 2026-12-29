@@ -5,14 +5,83 @@ test "Metal v4 RenderStats ABI is 64 bytes" {
 }
 
 @target(os: "macos")
-test "native Apple Silicon Metal initializes, reports GPU device, and accepts v4 pool/SVT uploads" {
+test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atlas, and executes Wave 4 GPU pipeline" {
     provide { pora_metal.NativeMetal } {
         let dev = pora_metal.gpu_device_name()
         assert dev.contains("Apple") || !dev.is_empty()
-        let pool = pora_rhi.GpuMeshPool.new(4u64, 4u64, 2u64)
+
+        // 1. Upload non-empty GpuMeshPool with VertexGpu + MeshletClusterGpu
+        let pool = pora_rhi.GpuMeshPool.new(16u64, 16u64, 4u64)
+        let v0 = pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([-0.5f32, -0.5f32, 0.0f32, 0.0f32]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32]),
+        }
+        let v1 = pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([0.5f32, -0.5f32, 0.0f32, 1.0f32]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32]),
+        }
+        let v2 = pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([0.0f32, 0.5f32, 0.0f32, 0.5f32]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+        }
+        let cl0 = pora_rhi.MeshletClusterGpu {
+            bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.75f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+            lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+            index_lod_err: std.simd.f32x4.from_array([0.0f32, 3.0f32, 0.0f32, 0.0f32]),
+        }
+        let _ = pool.register_mesh([v0, v1, v2], [0u32, 1u32, 2u32], [cl0], 1u32)
         pora_metal.upload_mesh_pool(pool)?
-        let px = Vec.filled<u8>(64u64, 255u8)
+
+        // 2. Upload real SVT physical atlas + indirection table (with 2 resident pages)
+        let px = Vec.filled<u8>(64u64, 210u8)
         let ind = Vec.filled<u8>(16u64, 0u8)
+        ind[3] = 255u8
+        ind[7] = 200u8
         pora_metal.upload_svt_atlas(px.view_of(), 4u32, 4u32, ind.view_of(), 2u32, 2u32)?
+
+        // 3. Render 2 consecutive frames -> verify zero runtime PSO compiles on frame 2 & valid Wave 4 telemetry!
+        let eye = pora_math.Vec3.new(0.0f32, 2.0f32, 5.0f32)
+        let vp = pora_math.Mat4.perspective_rh_zo(0.86f32, 16.0f32 / 9.0f32, 0.2f32, 80.0f32)
+            .mul(pora_math.Mat4.look_at_rh(eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP))
+        let sun_vp = pora_math.Mat4.ortho_rh_zo(-10.0f32, 10.0f32, -10.0f32, 10.0f32, 1.0f32, 40.0f32)
+            .mul(pora_math.Mat4.look_at_rh(pora_math.Vec3.new(5.0f32, 10.0f32, 5.0f32), pora_math.VEC3_ZERO, pora_math.VEC3_UP))
+        let u = pora_rhi.FrameUniforms {
+            vp_col0: vp.c0.to_simd4(), vp_col1: vp.c1.to_simd4(), vp_col2: vp.c2.to_simd4(), vp_col3: vp.c3.to_simd4(),
+            sun_vp_col0: sun_vp.c0.to_simd4(), sun_vp_col1: sun_vp.c1.to_simd4(), sun_vp_col2: sun_vp.c2.to_simd4(), sun_vp_col3: sun_vp.c3.to_simd4(),
+            camera_pos_time: std.simd.f32x4.from_array([0.0f32, 2.0f32, 5.0f32, 1.0f32]),
+            sun_dir_intensity: std.simd.f32x4.from_array([0.4f32, 0.8f32, 0.4f32, 2.0f32]),
+            sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.9f32, 0.7f32, 0.2f32]),
+            sky_zenith_fog: std.simd.f32x4.from_array([0.03f32, 0.05f32, 0.12f32, 0.01f32]),
+            sky_horizon_exp: std.simd.f32x4.from_array([0.14f32, 0.11f32, 0.20f32, 1.0f32]),
+            ground_color_mode: std.simd.f32x4.from_array([0.04f32, 0.045f32, 0.06f32, 0.0f32]),
+            viewport_counts: std.simd.f32x4.from_array([128.0f32, 72.0f32, 1.0f32, 1.0f32]),
+            player_pos_aura: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 2.0f32]),
+            post_params: std.simd.f32x4.from_array([1.05f32, 1.15f32, 0.30f32, 0.14f32]),
+            gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.85f32]),
+            svt_params: std.simd.f32x4.from_array([0.85f32, 4.0f32, 1.0f32, 0.0f32]),
+            reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.016f32, 1.0f32]),
+        }
+        let insts = [pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([2.0f32, 2.0f32, 2.0f32, 0.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.8f32, 0.3f32, 0.2f32, 0.5f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.1f32, 0.0f32, 0.0f32, 1.0f32]),
+        }]
+        let lights = [pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([0.0f32, 1.5f32, 1.5f32, 10.0f32]),
+            color_intensity: std.simd.f32x4.from_array([1.0f32, 0.7f32, 0.4f32, 8.0f32]),
+        }]
+
+        let st1 = pora_metal.render_frame_png(u, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave4_test1.png")?
+        let st2 = pora_metal.render_frame_png(u, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave4_test2.png")?
+        assert st1.status == 0i32 && st2.status == 0i32
+        assert st2.pso_compiles == 0u32
+        assert st2.svt_resident_pages == 2u32
+        assert st2.vram_used_kb > 0u32
+
+        // Reset mesh pool cleanly back to empty (built-in fallback)
+        let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
+        pora_metal.upload_mesh_pool(empty_pool)?
     }
 }
