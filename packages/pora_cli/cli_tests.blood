@@ -107,6 +107,11 @@ test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
     assert(c2.initial_mode == "gi")
     assert(c2.room_code == "ABCD-EF23")
     assert(c2.lobby_url == "ws://127.0.0.1:8787")
+
+    let (h1, p1, path1) = pora_cli.parse_ws_url("ws://127.0.0.1:8787/lobby")
+    assert(h1 == "127.0.0.1" && p1 == 8787u16 && path1 == "/lobby")
+    let (h2, p2, path2) = pora_cli.parse_ws_url("ws://localhost:9001")
+    assert(h2 == "localhost" && p2 == 9001u16 && path2 == "/ws")
 }
 
 test "net_inspect_verifies_zero_desync_checksum_match_under_jitter_and_loss" {

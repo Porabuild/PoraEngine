@@ -138,6 +138,7 @@ pub struct ArenaGame {
 
     // Wave 4: Destructible cover masonry, continuous XPBD cloth mesh, & wind-animated foliage
     pub destruction: pora_physics.DestructionWorld
+    pub ragdolls: pora_physics.RagdollPool
     pub foliage: pora_physics.FoliageField
     pub banners: Vec<pora_physics.XpbdClothBanner>
     pub cloth_royal_mesh_id: u32
@@ -147,6 +148,10 @@ pub struct ArenaGame {
     pub cloth_norm_scratch: Vec<pora_math.Vec3>
     pub foliage_vert_offset: u32
     pub foliage_idx_scratch: Vec<u32>
+
+    // Wave 5: Live Weather/Atmosphere Mutation Config & Zero-Alloc Combat VFX / GPU Particle Emitters
+    pub mutation_cfg: pora_scene.SceneMutationConfig
+    pub combat_vfx: pora_scene.CombatVfxSystem
 
     // Mega Geometry Hierarchical Cluster DAG telemetry (glTF 2.0 `.glb` runic crown)
     pub monument_dag: pora_geometry.ClusterDag
@@ -529,6 +534,9 @@ pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame fail
     }
 
     let banners = create_courtyard_banners(banner_anchors.view_of())
+    let brazier_pos = pora_scene.collect_brazier_positions(props_in.view_of())
+    let combat_vfx = pora_scene.CombatVfxSystem.new_for_courtyard(brazier_pos.view_of())
+    let ragdolls = pora_physics.RagdollPool.new(-9.81f32, 0.0f32, arena_half, 32u64)
     let max_banner_verts: u64 = 40u64
     let cloth_norm_scratch = Vec.filled<pora_math.Vec3>(max_banner_verts, pora_math.VEC3_ZERO)
     let foliage_idx_scratch = Vec.filled<u32>(
@@ -582,6 +590,7 @@ pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame fail
         svt_ktx2_disk_bytes: 0u64,
         svt_ktx2_raw_bytes: 0u64,
         destruction,
+        ragdolls,
         foliage,
         banners,
         cloth_royal_mesh_id: MESH_ID_CLOTH_ROYAL,
@@ -591,6 +600,8 @@ pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame fail
         cloth_norm_scratch,
         foliage_vert_offset: 0u32,
         foliage_idx_scratch,
+        mutation_cfg: pora_scene.SceneMutationConfig.default_eday(),
+        combat_vfx,
         monument_dag,
         monument_hiz: pora_geometry.HiZPyramid.new_clear(8u32, 4u32),
         monument_cmds: Vec.with_capacity<pora_geometry.IndirectClusterCmd>(0u64),
@@ -713,8 +724,46 @@ priv fn emit_audio_cue(mut g: ArenaGame, kind: u32, x: f32, z: f32, pitch: f32) 
     }
 }
 
-/// Triggers a zero-alloc combat shockwave across destructible cover, cloth banners, and foliage,
-/// emitting `AudioEvent { kind: 7 /* MasonryShatter */ }` if any cover wall shatters.
+/// Copies active Wave 5 `ParticleEmitterGpu` emitters (8 `f32` per emitter, <= 16) for WASM32/WebGPU upload.
+pub fn ArenaGame.copy_particle_emitters_f32(g: ArenaGame, mut out: [f32]) -> u32 {
+    let cap = out.len() / 8u64
+    let n = std.num.min(g.combat_vfx.emitters.len(), cap)
+    for i in 0..n {
+        let pr = std.simd.f32x4.to_array(g.combat_vfx.emitters[i].pos_radius)
+        let rv = std.simd.f32x4.to_array(g.combat_vfx.emitters[i].rate_kind_vel)
+        let b = i * 8u64
+        out[b + 0u64] = pr[0]; out[b + 1u64] = pr[1]; out[b + 2u64] = pr[2]; out[b + 3u64] = pr[3]
+        out[b + 4u64] = rv[0]; out[b + 5u64] = rv[1]; out[b + 6u64] = rv[2]; out[b + 7u64] = rv[3]
+    }
+    n.to_u32()
+}
+
+/// Applies a live `SceneMutationConfig` (`WeatherPreset`, sun, exposure, SSR, god-rays, sharpen,
+/// camera orbit/zoom, and optional `blast_cover_mask` masonry detonation) with 0 heap allocations.
+pub fn ArenaGame.set_mutation(mut g: ArenaGame, cfg: pora_scene.SceneMutationConfig) -> u32 {
+    let clamped = cfg.clamped()
+    g.mutation_cfg = clamped
+    let spawned = if clamped.blast_cover_mask != 0u32 {
+        let sp = g.destruction.trigger_cover_mask(clamped.blast_cover_mask, 22.0f32)
+        if sp > 0u32 {
+            let limit = std.num.min(g.destruction.props.len(), 32u64)
+            for i in 0..limit {
+                if (clamped.blast_cover_mask & (1u32 << i.to_u32())) != 0u32 {
+                    g.combat_vfx.spawn_masonry_shatter(g.destruction.props[i].center, 3.6f32)
+                }
+            }
+        }
+        sp
+    } else {
+        0u32
+    }
+    let _ = g.combat_vfx.build_gpu_emitters(g.mutation_cfg.weather)
+    spawned
+}
+
+/// Triggers a zero-alloc Wave 5 coupled combat shockwave across destructible cover, tumbling ragdolls,
+/// nearby enemies, cloth banners, foliage, and CombatVfxSystem — emitting `AudioEvent` kind `9` (`BassImpact`)
+/// and kind `7` (`MasonryShatter`) when masonry cover fractures.
 pub fn ArenaGame.trigger_blast(
     mut g: ArenaGame,
     origin: pora_math.Vec3,
@@ -722,15 +771,37 @@ pub fn ArenaGame.trigger_blast(
     impulse: f32,
     damage: f32,
 ) -> u32 {
-    let chunks_spawned = g.destruction.apply_radial_explosion(origin, radius_m, impulse, damage, 3.4f32)
-    g.foliage.apply_radial_blast(origin, radius_m * 1.35f32, impulse * 0.65f32)
-    for bi in 0..g.banners.len() {
-        g.banners[bi].apply_radial_gust(origin, radius_m * 1.6f32, 0.20f32)
+    let ev = g.destruction.detonate_coupled_shockwave(
+        origin,
+        radius_m,
+        impulse,
+        damage,
+        3.4f32,
+        mut g.banners.slice_mut(0u64, g.banners.len()),
+        mut g.foliage,
+        mut g.ragdolls,
+    )
+    // Apply deterministic radial knockback to nearby living enemies (0 heap allocs)
+    for ei in 0..g.enemies.len() {
+        let ep = pora_math.Vec3.new(g.enemies.x[ei], 0.75f32, g.enemies.z[ei])
+        let mass = if g.enemies.kind[ei] == 1u8 { 2.4f32 } else { 1.1f32 }
+        let kb = pora_physics.compute_radial_knockback(origin, ep, radius_m, impulse * 0.65f32, mass, 2.0f32)
+        if kb.hit {
+            g.enemies.vx[ei] = g.enemies.vx[ei] + kb.vel_delta.x
+            g.enemies.vz[ei] = g.enemies.vz[ei] + kb.vel_delta.z
+            g.enemies.flash[ei] = std.f32.max(g.enemies.flash[ei], 0.55f32)
+        }
     }
-    if chunks_spawned > 0u32 {
+    if ev.chunks_spawned > 0u32 {
+        g.combat_vfx.spawn_masonry_shatter(origin, radius_m)
         emit_audio_cue(mut g, 7u32, origin.x, origin.z, 0.90f32 + ((g.tick % 4u64).to_f32() * 0.05f32))
+    } else {
+        g.combat_vfx.spawn_impact_scorch(origin.x, origin.z, radius_m * 0.42f32, true)
     }
-    chunks_spawned
+    if ev.bass_intensity >= 0.25f32 {
+        emit_audio_cue(mut g, 9u32, origin.x, origin.z, 0.88f32 + ev.bass_intensity * 0.20f32)
+    }
+    ev.chunks_spawned
 }
 
 /// Executes one deterministic fixed simulation tick (0 heap allocations after init!).
@@ -838,6 +909,7 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
                 })
             }
             g.fire_cd = 0.16f32
+            g.combat_vfx.spawn_muzzle_flash(g.hero_x, g.hero_z, bdx, bdz, false)
             emit_audio_cue(mut g, 1u32, g.hero_x, g.hero_z, 0.94f32 + ((g.tick % 5u64).to_f32() * 0.03f32))
         }
     }
@@ -899,6 +971,22 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
         if g.enemies.hp[ei] <= 0.0f32 {
             let gx = g.enemies.x[ei]
             let gz = g.enemies.z[ei]
+            let is_elite = g.enemies.kind[ei] == 1u8
+            let death_kb = pora_physics.compute_radial_knockback(
+                pora_math.Vec3.new(g.hero_x, 0.6f32, g.hero_z),
+                pora_math.Vec3.new(gx, 0.7f32, gz),
+                24.0f32,
+                if is_elite { 14.0f32 } else { 18.0f32 },
+                if is_elite { 2.2f32 } else { 1.1f32 },
+                4.2f32,
+            )
+            let _ = g.ragdolls.spawn_knockback(
+                (g.kills + 1u32),
+                pora_math.Vec3.new(gx, 0.65f32, gz),
+                if is_elite { 0.52f32 } else { 0.36f32 },
+                if is_elite { 2.2f32 } else { 1.1f32 },
+                death_kb,
+            )
             if g.gems.len() < 250u64 {
                 g.gems.push(Gem { x: gx, z: gz, bob: g.elapsed_s, value: 10u32 })
             }
@@ -1007,8 +1095,10 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
     g.cam_y = std.f32.lerp(g.cam_y, 13.8f32, cam_t)
     g.cam_z = std.f32.lerp(g.cam_z, g.hero_z * 0.72f32 + 15.8f32, cam_t)
 
-    // 7. Zero-alloc destruction debris, hero foliage trample, XPBD cloth banners, & GPU SVT paging
+    // 7. Zero-alloc destruction debris, ragdolls, CombatVfx, hero foliage trample, XPBD cloth, & SVT paging
     g.destruction.step(dt)
+    g.ragdolls.step(dt)
+    g.combat_vfx.step(dt)
     g.foliage.apply_actor_trample(
         pora_math.Vec3.new(g.hero_x, 0.0f32, g.hero_z),
         pora_math.Vec3.new(g.hero_vx, 0.0f32, g.hero_vz),
@@ -1035,7 +1125,7 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
     g.lights.clear()
     let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
     let max_lights = pora_rhi.MAX_POINT_LIGHTS.to_u64()
-    let wetness = 0.62f32
+    let wetness = g.mutation_cfg.wetness
 
     // 1. E-Day Ruined Cathedral-Fortress architecture, tactical cover, & 360° perimeter skyline
     for i in 0..g.static_props.len() {
@@ -1137,6 +1227,16 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
             albedo_rough: std.simd.f32x4.from_array([br, bg, bb, bolt_mat.roughness]),
             metal_emit_flash: bolt_mat.pack_metal_emit_tag(0.0f32, 200u32),
         })
+        let trail_style = if alt { pora_scene.PlasmaTrailStyle.VanguardMagenta } else { pora_scene.PlasmaTrailStyle.VanguardCyan }
+        let _ = pora_scene.append_plasma_bolt_trail(
+            mut g.instances,
+            max_inst - 8u64,
+            bx,
+            bz,
+            g.bolts.vx[i],
+            g.bolts.vz[i],
+            trail_style,
+        )
         if g.lights.len() < max_lights {
             g.lights.push(pora_rhi.PointLightGpu {
                 pos_radius: std.simd.f32x4.from_array([bx, 1.0f32, bz, 6.8f32]),
@@ -1158,12 +1258,35 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         })
     }
 
-    // 6. Active shattered masonry debris chunks (`DestructionWorld`, 0 heap allocs)
+    // 6. Active shattered masonry debris chunks, tumbling ragdoll husks, & Combat VFX (muzzle flashes + ground scorches)
     let _ = g.destruction.pack_draw_instances(
         mut g.instances,
-        max_inst - 4u64,
+        max_inst - 10u64,
         pora_assets.MESH_ID_COVER_BLOCK.to_f32(),
     )
+    let rag_mat = pora_scene.OPENPBR_BLIGHT_CHITIN
+    for ri in 0..g.ragdolls.bodies.len() {
+        if g.instances.len() >= max_inst - 8u64 { break }
+        let rb = g.ragdolls.bodies[ri]
+        if !rb.active { continue }
+        let siny = 2.0f32 * (rb.rot.w * rb.rot.y + rb.rot.x * rb.rot.z)
+        let cosy = 1.0f32 - 2.0f32 * (rb.rot.y * rb.rot.y + rb.rot.z * rb.rot.z)
+        let ryaw = std.f32.atan2(siny, cosy)
+        let rsc = rb.radius_m * 1.85f32
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([rb.pos.x, rb.pos.y, rb.pos.z, ryaw]),
+            scale_mesh: std.simd.f32x4.from_array([rsc, rsc * 0.55f32, rsc * 1.15f32, pora_assets.MESH_ID_BLIGHT_SWARM.to_f32()]),
+            albedo_rough: rag_mat.pack_albedo_rough(0.0f32),
+            metal_emit_flash: rag_mat.pack_metal_emit_tag(0.0f32, (220u64 + (ri & 15u64)).to_u32()),
+        })
+    }
+    let _ = g.combat_vfx.extract_draw_instances(
+        mut g.instances,
+        mut g.lights,
+        max_inst - 4u64,
+        max_lights,
+    )
+    let _ = g.combat_vfx.build_gpu_emitters(g.mutation_cfg.weather)
 
     // 7. In-place deformed continuous double-sided XPBD cloth meshes + wind-swept foliage ribbons (0 allocs!)
     for bi in 0..g.banners.len() {
@@ -1217,12 +1340,13 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         })
     }
 
-    // 8. Camera VP, Mega Geometry Cluster DAG telemetry, & ReSTIR MegaLights expansion (up to 1024!)
+    // 8. Camera VP (with live SceneMutationConfig orbit/zoom), Mega Geometry DAG, & ReSTIR MegaLights
     let w = if width == 0u32 { 1920u32 } else { width }
     let h = if height == 0u32 { 1080u32 } else { height }
     let aspect = w.to_f32() / h.to_f32()
-    let eye = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
     let target = pora_math.Vec3.new(g.hero_x * 0.65f32, 1.05f32, g.hero_z * 0.65f32)
+    let base_eye = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
+    let eye = pora_scene.apply_camera_mutation(base_eye, target, g.mutation_cfg)
     let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
     let proj = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 180.0f32)
     let vp = proj.mul(view)
@@ -1257,33 +1381,28 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         })
     }
 
-    let sun_dir = pora_math.Vec3.new(0.58f32, 0.62f32, 0.44f32).normalize_or_zero()
-    let sun_eye = sun_dir.scale(42.0f32)
-    let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
-    let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
-    let sun_vp = sun_proj.mul(sun_view)
-
     let mesh_cnt_f = if g.catalog.pool.mesh_count() > 0u32 { g.catalog.pool.mesh_count().to_f32() } else { 20.0f32 }
     g.uniforms = pora_rhi.FrameUniforms {
         vp_col0: vp.c0.to_simd4(),
         vp_col1: vp.c1.to_simd4(),
         vp_col2: vp.c2.to_simd4(),
         vp_col3: vp.c3.to_simd4(),
-        sun_vp_col0: sun_vp.c0.to_simd4(),
-        sun_vp_col1: sun_vp.c1.to_simd4(),
-        sun_vp_col2: sun_vp.c2.to_simd4(),
-        sun_vp_col3: sun_vp.c3.to_simd4(),
+        sun_vp_col0: std.simd.f32x4.splat(0.0f32),
+        sun_vp_col1: std.simd.f32x4.splat(0.0f32),
+        sun_vp_col2: std.simd.f32x4.splat(0.0f32),
+        sun_vp_col3: std.simd.f32x4.splat(0.0f32),
         camera_pos_time: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, g.elapsed_s]),
-        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.55f32]),
-        sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.74f32, 0.50f32, 0.16f32]),
-        sky_zenith_fog: std.simd.f32x4.from_array([0.012f32, 0.020f32, 0.044f32, 0.013f32]),
-        sky_horizon_exp: std.simd.f32x4.from_array([0.16f32, 0.078f32, 0.062f32, 1.06f32]),
-        ground_color_mode: std.simd.f32x4.from_array([0.028f32, 0.032f32, 0.042f32, diag.to_f32()]),
+        sun_dir_intensity: std.simd.f32x4.splat(0.0f32),
+        sun_color_ambient: std.simd.f32x4.splat(0.0f32),
+        sky_zenith_fog: std.simd.f32x4.splat(0.0f32),
+        sky_horizon_exp: std.simd.f32x4.splat(0.0f32),
+        ground_color_mode: std.simd.f32x4.from_array([0.028f32, 0.032f32, 0.044f32, diag.to_f32()]),
         viewport_counts: std.simd.f32x4.from_array([w.to_f32(), h.to_f32(), g.lights.len().to_f32(), g.instances.len().to_f32()]),
         player_pos_aura: std.simd.f32x4.from_array([g.hero_x, 0.98f32, g.hero_z, 3.6f32]),
-        post_params: std.simd.f32x4.from_array([1.04f32, 1.18f32, 0.28f32, 0.16f32]),
+        post_params: std.simd.f32x4.from_array([1.08f32, 1.16f32, 0.28f32, 0.16f32]),
         gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.90f32]),
         svt_params: std.simd.f32x4.from_array([g.svt_atlas.avg_mip_blend, g.svt_atlas.cfg.tile_px.to_f32(), g.tick.to_f32(), 0.0f32]),
         reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32 / 60.0f32, mesh_cnt_f]),
     }
+    pora_scene.apply_mutation_to_uniforms(mut g.uniforms, g.mutation_cfg, diag)
 }

@@ -127,6 +127,54 @@ pub fn parse_play_args(args: [str]) -> PlaySessionConfig {
     cfg
 }
 
+/// Parses `ws://<host>[:<port>][<path>]` into `(host, port, path)` for `pora_net_native.NativeWsClient`.
+pub fn parse_ws_url(url: str) -> (str, u16, str) {
+    let trimmed = url.trim()
+    let rest = if strip_prefix_ascii(trimmed, "ws://") is .Some(r) {
+        r
+    } else if strip_prefix_ascii(trimmed, "wss://") is .Some(r) {
+        r
+    } else {
+        trimmed
+    }
+    let rb: [u8] = rest
+    let slash_idx = rb.len()
+    for i in 0..rb.len() {
+        if rb[i] == 47u8 { slash_idx = i; break }
+    }
+    let host_port = rb[0u64..slash_idx]
+    let path_str = if slash_idx < rb.len() {
+        let p = (try std.text.from_utf8_slice(rb[slash_idx..rb.len()])).ok() ?? "/ws"
+        if p == "/" || p.is_empty() { "/ws" } else { p }
+    } else {
+        "/ws"
+    }
+    let colon_idx = host_port.len()
+    for i in 0..host_port.len() {
+        if host_port[i] == 58u8 { colon_idx = i; break }
+    }
+    let host_str = (try std.text.from_utf8_slice(host_port[0u64..colon_idx])).ok() ?? "127.0.0.1"
+    let host_clean = if host_str.is_empty() { "127.0.0.1" } else { host_str }
+    let port_u16: u16 = if colon_idx + 1u64 < host_port.len() {
+        let p_s = (try std.text.from_utf8_slice(host_port[(colon_idx + 1u64)..host_port.len()])).ok() ?? "8787"
+        let p_u64 = (try std.num.parse_u64(p_s)).ok() ?? 8787u64
+        if p_u64 == 0u64 || p_u64 > 65535u64 { 8787u16 } else { p_u64.to_u16() }
+    } else {
+        8787u16
+    }
+    (host_clean, port_u16, path_str)
+}
+
+priv fn replace_ws_opt(
+    mut slot: Option<pora_net_native.NativeWsClient>,
+    move next: Option<pora_net_native.NativeWsClient>,
+) needs { pora_net_native.NativeSocket } {
+    let displaced = std.mem.replace(mut slot, move next)
+    if move displaced is .Some(old) {
+        old.close()
+    }
+}
+
 priv fn diag_mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
     pora_rhi.DiagnosticMode.from_u32(m)
 }
@@ -135,7 +183,7 @@ pub fn run_play_json(
     width: u32,
     height: u32,
     max_frames: u64,
-) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
     run_play_json_mode(width, height, max_frames, "beauty")
 }
 
@@ -164,7 +212,7 @@ pub fn run_play_json_mode(
     height: u32,
     max_frames: u64,
     initial_mode_name: str,
-) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
     run_play_with_config(PlaySessionConfig {
         width,
         height,
@@ -177,7 +225,7 @@ pub fn run_play_json_mode(
 
 pub fn run_play_with_config(
     cfg: PlaySessionConfig,
-) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
     let width = cfg.width
     let height = cfg.height
     let max_frames = cfg.max_frames
@@ -210,6 +258,28 @@ pub fn run_play_with_config(
     } else {
         0u32
     }
+
+    // Live RFC-6455 TCP WebSocket connection to `web/lobby_server.mjs` when `--room` is set
+    let ws_opt: Option<pora_net_native.NativeWsClient> = if mp_enabled {
+        let (ws_host, ws_port, ws_path) = parse_ws_url(lobby_s)
+        match try pora_net_native.NativeWsClient.connect(ws_host, ws_port, ws_path, sim_seed ^ 0x504F_5241u64, 350u32) {
+            .Ok(ws) => {
+                let _ = ws.join_room(room_canon, sim_seed.to_u32())
+                .Some(move ws)
+            }
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    defer {
+        if move ws_opt is .Some(ws) { ws.close() }
+    }
+    let net_connected = ws_opt is .Some(_)
+    let net_tx_packets: u64 = 0u64
+    let net_rx_packets: u64 = 0u64
+    let ws_pkt_buf = Vec.filled<u8>(256u64, 0u8)
+    let ws_rx_buf = Vec.filled<u8>(1024u64, 0u8)
 
     let g_res = try pora_game_survivors.ArenaGame.new(sim_seed, 260u32)
     match move g_res {
@@ -289,16 +359,55 @@ pub fn run_play_with_config(
                         let mode = active_mode
 
                         if mp_enabled {
-                            for _ in 0..run_steps.to_u64() {
-                                let btns = if win_inp.dash != 0u32 { 1u8 } else { 0u8 }
-                                let net_inp = pora_net.NetInputFrame.from_analog(
-                                    net_peer.current_tick,
-                                    win_inp.move_x,
-                                    win_inp.move_z,
-                                    btns,
-                                    0.0f32,
-                                )
-                                let _ = net_peer.advance_local_tick(net_inp)
+                            let cur_ws = std.mem.replace(mut ws_opt, .None)
+                            match move cur_ws {
+                                .Some(ws_ref) => {
+                                    for _ in 0..run_steps.to_u64() {
+                                        let btns = if win_inp.dash != 0u32 { 1u8 } else { 0u8 }
+                                        let net_inp = pora_net.NetInputFrame.from_analog(
+                                            net_peer.current_tick,
+                                            win_inp.move_x,
+                                            win_inp.move_z,
+                                            btns,
+                                            0.0f32,
+                                        )
+                                        let pkt = net_peer.advance_local_tick(net_inp)
+                                        let n = pora_net.encode_redundant_packet(
+                                            pkt,
+                                            net_peer.confirmed_tick,
+                                            mut ws_pkt_buf.slice_mut(0u64, 256u64),
+                                        )
+                                        if n > 0u32 && ws_ref.send_binary(ws_pkt_buf.view_of()[0u64..n.to_u64()]) {
+                                            net_tx_packets += 1u64
+                                        }
+                                    }
+                                    for _ in 0..4u32 {
+                                        match ws_ref.poll_frame(0u32, mut ws_rx_buf.slice_mut(0u64, 1024u64)) {
+                                            .Binary { len } => {
+                                                if pora_net.decode_redundant_packet(ws_rx_buf.view_of()[0u64..len.to_u64()]) is .Some((rpkt, rack)) {
+                                                    net_peer.receive_remote_packet_with_ack(rpkt, rack)
+                                                    net_rx_packets += 1u64
+                                                }
+                                            }
+                                            .Text { .. } => { net_rx_packets += 1u64 }
+                                            .None | .Closed => break
+                                        }
+                                    }
+                                    replace_ws_opt(mut ws_opt, move .Some(move ws_ref))
+                                }
+                                .None => {
+                                    for _ in 0..run_steps.to_u64() {
+                                        let btns = if win_inp.dash != 0u32 { 1u8 } else { 0u8 }
+                                        let net_inp = pora_net.NetInputFrame.from_analog(
+                                            net_peer.current_tick,
+                                            win_inp.move_x,
+                                            win_inp.move_z,
+                                            btns,
+                                            0.0f32,
+                                        )
+                                        let _ = net_peer.advance_local_tick(net_inp)
+                                    }
+                                }
                             }
                         }
 
@@ -380,7 +489,7 @@ pub fn run_play_with_config(
                     let dev = pora_metal.gpu_device_name()
                     let net_cs = format_hex_u64(net_peer.confirmed_state().checksum())
                     let transport_s = if mp_enabled { "websocket_relay" } else { "local_offline" }
-                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
+                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
                 }
             }
         }

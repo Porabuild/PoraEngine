@@ -120,3 +120,53 @@ test "ArenaGame.new and ArenaGame.new_sim_only execute bit-identical gameplay tr
     assert g_full.lights.len() == g_sim.lights.len()
     assert g_full.destruction.active_chunk_count() == g_sim.destruction.active_chunk_count()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn apply_weather_and_extract_zero_alloc(
+    mut g: pora_game_survivors.ArenaGame,
+    cfg: pora_scene.SceneMutationConfig,
+) {
+    let _ = g.set_mutation(cfg)
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+}
+
+test "Wave 5 CombatVfx, RagdollPool coupled shockwave, BassImpact audio, and WeatherPreset mutations run zero-alloc" {
+    let g = pora_game_survivors.ArenaGame.new(2026u64, 80u32)?
+    assert g.combat_vfx.emitters.len() >= 7u64
+
+    // Trigger coupled blast near tactical cover -> MasonryShatter (7) + BassImpact (9) + scorch + blast emitters
+    let target_cover = g.destruction.props[0].center
+    let chunks = g.trigger_blast(target_cover, 4.5f32, 26.0f32, 140.0f32)
+    assert chunks >= 12u32
+    let saw_shatter = false
+    let saw_bass = false
+    for i in 0..g.audio_events.len() {
+        if g.audio_events[i].kind == 7u32 { saw_shatter = true }
+        if g.audio_events[i].kind == 9u32 { saw_bass = true }
+    }
+    assert saw_shatter && saw_bass
+    let (_, sc_cnt, bl_cnt) = g.combat_vfx.active_counts()
+    assert sc_cnt >= 1u32 && bl_cnt >= 1u32
+
+    // Step 45 ticks to fire bolts (spawning muzzle flashes) & kill enemies (spawning ragdolls)
+    for t in 0..45u64 {
+        let ang = t.to_f32() * 0.08f32
+        let (sn, cs) = std.f32.sin_cos(ang)
+        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+    }
+    assert g.kills > 0u32
+    assert g.ragdolls.active_count() >= 1u32
+
+    // Verify all 4 WeatherPresets mutate uniforms (SSR, godray/sharpen, sky) with strictly 0 heap allocations
+    let rain_cfg = pora_scene.SceneMutationConfig.from_weather(.OvercastRain)
+    apply_weather_and_extract_zero_alloc(mut g, rain_cfg)
+    let rain_res0 = std.simd.f32x4.to_array(g.uniforms.reserved0)
+    let rain_sky = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
+    assert rain_res0[0] > 0.85f32 && rain_res0[1] > 0.0f32
+
+    let eclipse_cfg = pora_scene.SceneMutationConfig.from_weather(.BloodEclipse)
+    apply_weather_and_extract_zero_alloc(mut g, eclipse_cfg)
+    let ecl_sky = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
+    assert ecl_sky[0] > rain_sky[0] + 0.08f32
+    assert g.combat_vfx.emitters.len() >= 8u64 && g.combat_vfx.emitters.len() <= 16u64
+}

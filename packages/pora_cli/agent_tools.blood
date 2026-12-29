@@ -114,8 +114,9 @@ pub fn parse_diag_mode_any(s: str) -> pora_rhi.DiagnosticMode {
     pora_rhi.DiagnosticMode.from_name(t)
 }
 
-/// Uploads unified `GpuMeshPool` and GPU KTX2 `SvtGpuAtlas` to Metal.
-/// Returns bitmask: bit 0 = mesh pool uploaded, bit 1 = SVT atlas uploaded.
+/// Uploads unified `GpuMeshPool`, paired GPU KTX2 `SvtGpuAtlas` (albedo `t6` + normal/cavity `t9`),
+/// and Wave 5 `CombatVfxSystem` particle emitters to Metal.
+/// Returns bitmask: bit 0 = mesh pool, bit 1 = SVT albedo, bit 2 = SVT normal, bit 3 = particle emitters.
 pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_svt: bool) -> u32 needs { pora_metal.NativeMetal } {
     let mesh_ok: u32 = try {
         pora_metal.upload_mesh_pool(g.catalog.pool)?
@@ -144,7 +145,31 @@ pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_svt: bool)
     } else {
         0u32
     }
-    mesh_ok | svt_ok
+    let norm_ok: u32 = if upload_svt {
+        try {
+            pora_metal.upload_svt_normal_atlas(
+                g.svt_atlas.normal_cavity_rgba.view_of(),
+                g.svt_atlas.cfg.atlas_width,
+                g.svt_atlas.cfg.atlas_height,
+            )?
+            4u32
+        } catch {
+            pora_metal.MetalError.Unavailable
+            | pora_metal.MetalError.InvalidPath
+            | pora_metal.MetalError.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    let part_ok: u32 = try {
+        pora_metal.upload_particle_emitters(g.combat_vfx.emitters.view_of())?
+        8u32
+    } catch {
+        pora_metal.MetalError.Unavailable
+        | pora_metal.MetalError.InvalidPath
+        | pora_metal.MetalError.RenderFailed { .. } => 0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok
 }
 
 priv fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame) -> u32 needs { pora_vulkan.NativeVulkan } {
@@ -171,7 +196,27 @@ priv fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame) -> u32 needs { 
         | pora_vulkan.VulkanError.InvalidPath
         | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
     }
-    mesh_ok | svt_ok
+    let norm_ok: u32 = try {
+        pora_vulkan.upload_svt_normal_atlas(
+            g.svt_atlas.normal_cavity_rgba.view_of(),
+            g.svt_atlas.cfg.atlas_width,
+            g.svt_atlas.cfg.atlas_height,
+        )?
+        4u32
+    } catch {
+        pora_vulkan.VulkanError.Unavailable
+        | pora_vulkan.VulkanError.InvalidPath
+        | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+    }
+    let part_ok: u32 = try {
+        pora_vulkan.upload_particle_emitters(g.combat_vfx.emitters.view_of())?
+        8u32
+    } catch {
+        pora_vulkan.VulkanError.Unavailable
+        | pora_vulkan.VulkanError.InvalidPath
+        | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok
 }
 
 priv fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame) -> u32 needs { pora_dx12.NativeDx12 } {
@@ -198,7 +243,27 @@ priv fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame) -> u32 needs { po
         | pora_dx12.Dx12Error.InvalidPath
         | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
     }
-    mesh_ok | svt_ok
+    let norm_ok: u32 = try {
+        pora_dx12.upload_svt_normal_atlas(
+            g.svt_atlas.normal_cavity_rgba.view_of(),
+            g.svt_atlas.cfg.atlas_width,
+            g.svt_atlas.cfg.atlas_height,
+        )?
+        4u32
+    } catch {
+        pora_dx12.Dx12Error.Unavailable
+        | pora_dx12.Dx12Error.InvalidPath
+        | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+    }
+    let part_ok: u32 = try {
+        pora_dx12.upload_particle_emitters(g.combat_vfx.emitters.view_of())?
+        8u32
+    } catch {
+        pora_dx12.Dx12Error.Unavailable
+        | pora_dx12.Dx12Error.InvalidPath
+        | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok
 }
 
 /// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend).

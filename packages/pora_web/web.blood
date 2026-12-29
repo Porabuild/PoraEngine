@@ -262,68 +262,16 @@ pub fn pora_web_svt_copy_indirection(svt_h: u64, mut out: [u8]) -> u32 {
     }
 }
 
-priv fn svt_luma_u8(rgba: [u8], w: u32, h: u32, x: u32, y: u32) -> f32 {
-    let cx = if x >= w { w - 1u32 } else { x }
-    let cy = if y >= h { h - 1u32 } else { y }
-    let p = (cy * w + cx).to_u64() * 4u64
-    if p + 2u64 >= rgba.len() { return 0.5f32 }
-    (rgba[p].to_f32() * 0.299f32 + rgba[p + 1u64].to_f32() * 0.587f32 + rgba[p + 2u64].to_f32() * 0.114f32) * (1.0f32 / 255.0f32)
-}
-
 /// Wave 5 paired SVT Normal/Cavity/Wear Atlas (`t9`, `RGBA8`: `R=Nx, G=Ny, B=cavity/soot, A=wear/moss`).
-/// Matches `docs/WAVE5_ABI_CONTRACT.md` §2 1:1 (flattens rain-slick puddles for crisp SSR mirrors).
+/// Copies the exact paired `SvtGpuAtlas.normal_cavity_rgba` synthesized in `pora_assets` so
+/// Browser WebGPU matches native Metal / Vulkan / DX12 bit-for-bit!
 @export("pora_web_svt_copy_normal")
 pub fn pora_web_svt_copy_normal(svt_h: u64, mut out: [u8]) -> u32 {
     if svt_h == 0u64 { return 0u32 }
     match std.hot.try_box_take<pora_assets.SvtGpuAtlas>(svt_h) {
         .None => 0u32
         .Some(a) => {
-            let w = a.cfg.atlas_width
-            let h = a.cfg.atlas_height
-            let total = w.to_u64() * h.to_u64() * 4u64
-            let n = std.num.min(total, out.len())
-            let phys = a.physical_rgba.view_of()
-            if n >= total && phys.len() >= total && w >= 2u32 && h >= 2u32 {
-                for y in 0..h {
-                    let ym = if y > 0u32 { y - 1u32 } else { 0u32 }
-                    let yp = if y + 1u32 < h { y + 1u32 } else { h - 1u32 }
-                    for x in 0..w {
-                        let xm = if x > 0u32 { x - 1u32 } else { 0u32 }
-                        let xp = if x + 1u32 < w { x + 1u32 } else { w - 1u32 }
-                        let p = (y * w + x).to_u64() * 4u64
-                        let rough_u8 = phys[p + 3u64]
-                        let c_lum = svt_luma_u8(phys, w, h, x, y)
-                        if rough_u8 < 48u8 {
-                            // Rain-slick puddle basin: mirror-flat tangent normal for clean SSR reflections
-                            out[p] = 128u8
-                            out[p + 1u64] = 128u8
-                            out[p + 2u64] = 240u8
-                            out[p + 3u64] = 220u8
-                        } else {
-                            let dx = svt_luma_u8(phys, w, h, xp, y) - svt_luma_u8(phys, w, h, xm, y)
-                            let dy = svt_luma_u8(phys, w, h, x, yp) - svt_luma_u8(phys, w, h, x, ym)
-                            let nx = std.f32.clamp(128.0f32 - dx * 210.0f32, 12.0f32, 244.0f32).to_u8()
-                            let ny = std.f32.clamp(128.0f32 - dy * 210.0f32, 12.0f32, 244.0f32).to_u8()
-                            let cav = std.f32.clamp(92.0f32 + c_lum * 163.0f32, 36.0f32, 255.0f32).to_u8()
-                            let wear = std.f32.clamp(192.0f32 - rough_u8.to_f32() * 0.5f32, 48.0f32, 224.0f32).to_u8()
-                            out[p] = nx
-                            out[p + 1u64] = ny
-                            out[p + 2u64] = cav
-                            out[p + 3u64] = wear
-                        }
-                    }
-                }
-            } else {
-                // Neutral fallback `RGBA8(128, 128, 255, 128)`
-                let px_cnt = n / 4u64
-                for i in 0..px_cnt {
-                    let p = i * 4u64
-                    out[p] = 128u8
-                    out[p + 1u64] = 128u8
-                    out[p + 2u64] = 255u8
-                    out[p + 3u64] = 128u8
-                }
-            }
+            let n = a.copy_normal_rgba(mut out)
             std.hot.box_put<pora_assets.SvtGpuAtlas>(svt_h, move a)
             n.to_u32()
         }
@@ -352,10 +300,18 @@ priv fn pack_eday_base_emitters(mut out: [f32]) -> u32 {
 }
 
 /// Wave 5 `ParticleEmitterGpu` (32B = 8 floats/emitter, <= 16 emitters) export for WebGPU Pass 5B.
+/// Copies live emitters directly from `ArenaGame.combat_vfx` (matching Metal/Vulkan/DX12 1:1).
 @export("pora_web_copy_particle_emitters")
 pub fn pora_web_copy_particle_emitters(handle: u64, mut out: [f32]) -> u32 {
     if handle == 0u64 { return 0u32 }
-    pack_eday_base_emitters(mut out)
+    match std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle) {
+        .None => 0u32
+        .Some(g) => {
+            let n = g.copy_particle_emitters_f32(mut out)
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            if n > 0u32 { n } else { pack_eday_base_emitters(mut out) }
+        }
+    }
 }
 
 @export("pora_web_svt_destroy")

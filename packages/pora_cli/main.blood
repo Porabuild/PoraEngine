@@ -257,7 +257,7 @@ priv fn split_4_modes(csv: str) -> GridLabels {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost } {
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket } {
         let args = std.os.args()
         if args.len() == 0u64 {
             let _ = write_line("Pora Engine CLI v0.5.0 — commands: lint | playtest [ticks] [enemies] | render [out.png] [w] [h] [mode:0..9|beauty..svt] [ticks] [auto|metal|vulkan|dx12] | capture-grid [out.png] [w] [h] [m0,m1,m2,m3] [ticks] [backend] | perf [frames] [w] [h] [mode] [backend] | shader-check [shader] [targets] | query-spatial [radius|frustum] [radius_m] [filter] | mutate [weather] [out.png] [w] [h] [mode] [backend] | net-inspect [room] [ticks] [rtt_ms] [jitter_ms] [loss_pct] [transport] | compare <ref.png> <after.png> [profile] [out_dir] | sequence [dir] [frames] | play [w] [h] [max_frames] [mode] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787] | emit-abi [dir] | reload [ticks] | mcp")
