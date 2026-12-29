@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Compiles ALL 12 core single-source Khronos Slang shader modules (34 entry points) to ALL 4 GPU targets,
+# Compiles ALL 13 core single-source Khronos Slang shader modules (35 entry points) to ALL 4 GPU targets,
 # PLUS the isolated Hardware RT inline RayQuery shader (`shaders/rt_hw_query.slang`) to Vulkan SPIR-V 1.6
-# (`-capability spvRayQueryKHR`) and DirectX 12 HLSL/DXIL SM 6.6 (keeping ALL 12 core Lavapipe `.spv` modules
-# strictly within `{1, 50, 4427}`!).
+# (`-capability spvRayQueryKHR`) and DirectX 12 HLSL/DXIL SM 6.6 (keeping ALL 13 core Lavapipe `.spv` modules
+# strictly within `{1, 50, 4427}` and `pcg_scatter.spv` strictly `{1}`!).
 # Enforces strict `smoothstep(edge0 < edge1)` discrete-GPU compliance across all shader sources before compiling.
 set -euo pipefail
 
@@ -226,6 +226,10 @@ compile_slang_module "shaders/nanite_shade.slang" "nanite_shade" \
 compile_slang_module "shaders/nanite_tsr.slang" "nanite_tsr" \
   nanite_tsr_resolve_cs
 
+# Wave 10 Pass N-1: Deterministic GPU PCG Procedural Scatter (fixed-slot 24x24, caps=[1], 3/8 storage bufs)
+compile_slang_module "shaders/pcg_scatter.slang" "pcg_scatter" \
+  pcg_scatter_cs
+
 # Pass 4B (Isolated Hardware RT): Vulkan VK_KHR_ray_query + DX12 DXR 1.1+/1.2 inline RayQuery
 # Compiled ONLY to SPIR-V (`-capability spvRayQueryKHR`) and HLSL/DXIL `sm_6_6` — NEVER pollutes core Lavapipe/WebGPU modules!
 "$SLANGC" shaders/rt_hw_query.slang -I shaders \
@@ -267,7 +271,7 @@ verify_spv_caps() {
         return [...caps].sort((a, b) => a - b);
       }
       const allowedCore = new Set([1, 50, 4427]);
-      const coreMods = ["mega_geometry","vsm_shadow","hiz_downsample","arena_pbr","radiance_cascades_gi","rt_sdf_trace","gpu_particles","post_agx_bloom","nanite_cull","nanite_raster","nanite_shade","nanite_tsr"];
+      const coreMods = ["mega_geometry","vsm_shadow","hiz_downsample","arena_pbr","radiance_cascades_gi","rt_sdf_trace","gpu_particles","post_agx_bloom","nanite_cull","nanite_raster","nanite_shade","nanite_tsr","pcg_scatter"];
       for (const m of coreMods) {
         const p = "out/shaders/" + m + ".spv";
         const caps = readCaps(p);
@@ -278,27 +282,32 @@ verify_spv_caps() {
           }
         }
       }
+      const pcgCaps = readCaps("out/shaders/pcg_scatter.spv");
+      if (pcgCaps.length !== 1 || pcgCaps[0] !== 1) {
+        console.error(`FATAL: out/shaders/pcg_scatter.spv must have strictly caps=[1], got [${pcgCaps.join(",")}]`);
+        process.exit(1);
+      }
       const hwCaps = readCaps("out/shaders/rt_hw_query.spv");
       if (!hwCaps.includes(4472)) {
         console.error(`FATAL: out/shaders/rt_hw_query.spv missing OpCapability RayQueryKHR (4472), got [${hwCaps.join(",")}]`);
         process.exit(1);
       }
-      console.log(`  -> SPIR-V capability isolation PASSED (12 core modules <= {1,50,4427}; rt_hw_query.spv caps=[${hwCaps.join(",")}])`);
+      console.log(`  -> SPIR-V capability isolation PASSED (13 core modules <= {1,50,4427}; pcg_scatter.spv caps=[${pcgCaps.join(",")}]; rt_hw_query.spv caps=[${hwCaps.join(",")}])`);
     '
   fi
 }
 verify_spv_caps
 
 if [ "$HAS_METAL_CLI" -eq 1 ]; then
-  echo "  -> offline .metallib binary archives built for all 12 core Wave 8 modules"
+  echo "  -> offline .metallib binary archives built for all 13 core Wave 10 modules"
 else
   echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib; runtime MTLBinaryArchive cache active)"
 fi
 if [ -n "$DXC_BIN" ]; then
-  echo "  -> offline DXIL SM 6.6 bytecode built for all 35 entry points incl. rt_hw_query_cs ($DXC_BIN)"
+  echo "  -> offline DXIL SM 6.6 bytecode built for all 36 entry points incl. pcg_scatter_cs & rt_hw_query_cs ($DXC_BIN)"
 else
-  echo "  -> HLSL SM 6.6 emitted for all 35 entry points incl. rt_hw_query_cs (install DXC / Windows SDK for offline .dxil)"
+  echo "  -> HLSL SM 6.6 emitted for all 36 entry points incl. pcg_scatter_cs & rt_hw_query_cs (install DXC / Windows SDK for offline .dxil)"
 fi
 
 ls -lh "$OUT_DIR"
-echo "=== Slang 4-target + isolated HW RT compilation PASSED (13 modules, 35 entry points) ==="
+echo "=== Slang 4-target + isolated HW RT compilation PASSED (14 modules, 36 entry points) ==="

@@ -946,6 +946,14 @@ test "Wave 8 Metal Nanite GPU Continuous Cut + Hybrid SW/HW VisBuffer + 8:1 NB-S
         assert (st1.render_flags & pora_rhi.PORA_FLAG_NANITE_VISBUF) != 0u32
         assert (st1.render_flags & pora_rhi.PORA_FLAG_NB_SVT) != 0u32
         assert (st1.render_flags & pora_rhi.PORA_FLAG_TSR_MOTION) != 0u32
+        assert (st1.render_flags & pora_rhi.PORA_FLAG_GPU_PCG) != 0u32
+        if !dev.contains("Paravirtual") {
+            assert st1.render_flags == 253855u32
+        } else {
+            assert st1.render_flags == 249759u32
+        }
+        assert st1.pcg_instances_emitted > 0u32
+        assert st1.pcg_pad0 == 0u32
         assert st1.nanite_hw_clusters > 0u32
         assert st1.nanite_sw_clusters > 0u32
         assert st1.nanite_tris_drawn > 0u32
@@ -1014,6 +1022,8 @@ test "Wave 8 Metal Nanite GPU Continuous Cut + Hybrid SW/HW VisBuffer + 8:1 NB-S
         assert st_esp1.status == 0i32 && st_esp2.status == 0i32
         assert st_esp2.pso_compiles == 0u32
         assert (st_esp2.render_flags & pora_rhi.PORA_FLAG_COMPETITIVE_ESPORTS) != 0u32
+        assert (st_esp2.render_flags & pora_rhi.PORA_FLAG_GPU_PCG) == 0u32
+        assert st_esp2.pcg_instances_emitted == 0u32
         if !dev.contains("Paravirtual") {
             assert best_esp_us <= 2000u64
         }

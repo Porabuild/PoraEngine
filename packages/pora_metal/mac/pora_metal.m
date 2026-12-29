@@ -82,6 +82,11 @@
 #define PORA_FLAG_NANITE_VISBUF       16384u
 #define PORA_FLAG_NB_SVT              32768u
 #define PORA_FLAG_TSR_MOTION          65536u
+#define PORA_FLAG_GPU_PCG             131072u
+#define PORA_PCG_GRID_DIM             24u
+#define PORA_PCG_MAX_INSTANCES        (PORA_PCG_GRID_DIM * PORA_PCG_GRID_DIM)
+#define PORA_PCG_COUNTER_SLOT         144u
+#define PORA_NANITE_INST_CAP          (PORA_MAX_INSTANCES + PORA_PCG_MAX_INSTANCES)
 #define PORA_MAX_NB_SVT_MATERIALS     16u
 
 typedef struct {
@@ -145,6 +150,19 @@ typedef struct {
     uint32_t atlas_dims[4];
 } PoraNbSvtWeightsUbo;
 
+typedef struct {
+    pora_f32x4 origin_cell_seed;
+    pora_f32x4 biome_water_density;
+    uint32_t grid_dim;
+    uint32_t base_inst_count;
+    uint32_t world_seed_lo;
+    uint32_t world_seed_hi;
+    uint32_t reeds_mesh_id;
+    uint32_t boulder_mesh_id;
+    uint32_t pillar_mesh_id;
+    uint32_t pcg_flags;
+} PoraPcgScatterParams;
+
 _Static_assert(sizeof(PoraMegaCullUniforms) == 64, "MegaCullUniforms must be 64B");
 _Static_assert(sizeof(PoraParticleSimUniforms) == 32, "ParticleSimUniforms must be 32B");
 _Static_assert(sizeof(PoraClothParticleGpu) == 32, "ClothParticleGpu must be 32B");
@@ -152,6 +170,68 @@ _Static_assert(sizeof(PoraIndirectClusterCmd) == 16, "IndirectClusterCmd must be
 _Static_assert(sizeof(PoraLightReservoirGpu) == 32, "LightReservoirGpu must be 32B");
 _Static_assert(sizeof(PoraNaniteCullParams) == 64, "NaniteCullParams must be 64B");
 _Static_assert(sizeof(PoraNbSvtWeightsUbo) == 1040, "NbSvtWeightsUbo must be 1040B");
+_Static_assert(sizeof(PoraPcgScatterParams) == 64, "PcgScatterParams must be 64B");
+
+static void fill_pcg_scatter_params(
+    PoraPcgScatterParams *out,
+    const PoraFrameUniforms *u,
+    const PoraDrawInstance *instances,
+    size_t inst_count,
+    uint32_t mesh_count,
+    uint32_t mesh2_mat_slot
+) {
+    memset(out, 0, sizeof(*out));
+    float cell_m = 4.5f;
+    float cx = u->player_pos_aura[0];
+    float cz = u->player_pos_aura[2];
+    if (fabsf(cx) + fabsf(cz) < 1e-4f) {
+        cx = u->camera_pos_time[0];
+        cz = u->camera_pos_time[2];
+    }
+    float snap_x = floorf(cx / cell_m) * cell_m;
+    float snap_z = floorf(cz / cell_m) * cell_m;
+
+    uint32_t biome_id = 0u;
+    float water_y = -1.65f;
+    float density = 0.44f;
+    float max_slope_ny = 0.72f;
+    if (mesh_count >= 27u && instances) {
+        bool has_mire = false;
+        bool is_catacombs = (mesh2_mat_slot == 12u);
+        for (size_t i = 0; i < inst_count; i++) {
+            uint32_t mid = (uint32_t)lroundf(fmaxf(instances[i].scale_mesh[3], 0.0f));
+            if (mid == 2u) {
+                has_mire = true;
+                uint32_t tag12 = (instances[i].metal_emit_flash[3] >= 0.0f)
+                    ? (((uint32_t)llroundf(instances[i].metal_emit_flash[3])) & 0xFFFu)
+                    : 0u;
+                if (tag12 == 12u) is_catacombs = true;
+            }
+        }
+        if (has_mire) {
+            if (is_catacombs) {
+                biome_id = 2u; water_y = -0.35f; density = 0.34f; max_slope_ny = 0.78f;
+            } else {
+                biome_id = 1u; water_y = 0.0f; density = 0.46f; max_slope_ny = 0.74f;
+            }
+        }
+    }
+
+    uint32_t reeds_id = (mesh_count >= 27u) ? 20u : (mesh_count > 2u ? 2u : 0u);
+    uint32_t boulder_id = (mesh_count >= 27u) ? 17u : 0u;
+    uint32_t pillar_id = (mesh_count >= 27u) ? 22u : (mesh_count > 1u ? 1u : 0u);
+
+    out->origin_cell_seed = (pora_f32x4){ snap_x, snap_z, cell_m, 2026.0f };
+    out->biome_water_density = (pora_f32x4){ (float)biome_id, water_y, density, max_slope_ny };
+    out->grid_dim = PORA_PCG_GRID_DIM;
+    out->base_inst_count = (uint32_t)inst_count;
+    out->world_seed_lo = 2026u;
+    out->world_seed_hi = 0u;
+    out->reeds_mesh_id = reeds_id;
+    out->boulder_mesh_id = boulder_id;
+    out->pillar_mesh_id = pillar_id;
+    out->pcg_flags = 1u;
+}
 
 static uint32_t pora_detect_mt_workers(void) {
     const char *env_t = getenv("PORA_THREADS");
@@ -473,6 +553,8 @@ typedef struct {
     id<MTLBuffer> tlas_scratch_buf;
     // Wave 8 Nanite GPU Visibility Buffer + 8:1 NB-SVT + Motion/TSR per-frame buffers
     id<MTLBuffer> nanite_cull_ubuf;
+    id<MTLBuffer> nanite_cull_pcg_ubuf;
+    id<MTLBuffer> pcg_scatter_ubuf;
     id<MTLBuffer> nanite_inst_buf;
     id<MTLBuffer> nanite_prev_inst_buf;
     id<MTLBuffer> nanite_vis_tasks_buf;
@@ -487,10 +569,12 @@ typedef struct {
     uint32_t last_nanite_sw_clusters;
     uint32_t last_nanite_hw_clusters;
     uint32_t last_nanite_tris_drawn;
+    uint32_t last_pcg_instances_emitted;
     uint32_t sampled_pass_mask;
     bool rt_pass_sampled;
     bool vsm_was_cached;
     bool nanite_active_this_frame;
+    bool pcg_active_this_frame;
 } PoraFrameRingSlot;
 
 typedef struct {
@@ -567,6 +651,7 @@ typedef struct {
     id<MTLComputePipelineState> hiz_down_pso;
     id<MTLComputePipelineState> build_indirect_pso;
     id<MTLComputePipelineState> nanite_cull_pso;
+    id<MTLComputePipelineState> pcg_scatter_pso;
     id<MTLComputePipelineState> nanite_skin_pso;
     id<MTLComputePipelineState> nanite_sw_clear_pso;
     id<MTLComputePipelineState> nanite_sw_depth_pso;
@@ -654,6 +739,7 @@ typedef struct {
     uint32_t nanite_tri_count;
     id<MTLBuffer> nanite_prev_inst_buf;
     uint32_t nanite_prev_inst_count;
+    uint32_t nanite_mesh2_mat_slot;
     id<MTLBuffer> nb_svt_blocks_buf;
     uint32_t nb_svt_block_count;
     uint32_t nb_svt_blocks_w;
@@ -702,6 +788,7 @@ typedef struct {
     uint32_t last_nanite_sw_clusters;
     uint32_t last_nanite_hw_clusters;
     uint32_t last_nanite_tris_drawn;
+    uint32_t last_pcg_instances_emitted;
     uint32_t vram_used_kb;
     bool ready;
 } PoraMetalCtx;
@@ -985,13 +1072,13 @@ static PoraMetalCtx *get_ctx(void) {
     bool archive_existed = [fm fileExistsAtPath:ctx.archive_path];
     if (archive_existed) {
         NSDate *cache_mtime = [[fm attributesOfItemAtPath:ctx.archive_path error:nil] fileModificationDate];
-        const char *stems[12] = {
+        const char *stems[13] = {
             "mega_geometry", "vsm_shadow", "hiz_downsample",
             "arena_pbr", "radiance_cascades_gi", "rt_sdf_trace", "gpu_particles", "post_agx_bloom",
-            "nanite_cull", "nanite_raster", "nanite_shade", "nanite_tsr"
+            "nanite_cull", "nanite_raster", "nanite_shade", "nanite_tsr", "pcg_scatter"
         };
         bool stale = (cache_mtime == nil);
-        for (int si = 0; si < 12 && !stale; si++) {
+        for (int si = 0; si < 13 && !stale; si++) {
             NSString *mp = [NSString stringWithFormat:@"out/shaders/%s.slang.metal", stems[si]];
             NSDate *sm = [[fm attributesOfItemAtPath:mp error:nil] fileModificationDate];
             if (sm && [sm compare:cache_mtime] == NSOrderedDescending) stale = true;
@@ -1027,6 +1114,7 @@ static PoraMetalCtx *get_ctx(void) {
     id<MTLLibrary> lib_nrast = load_slang_metal_library(ctx.device, "nanite_raster", &lib_compiles);
     id<MTLLibrary> lib_nshd  = load_slang_metal_library(ctx.device, "nanite_shade", &lib_compiles);
     id<MTLLibrary> lib_ntsr  = load_slang_metal_library(ctx.device, "nanite_tsr", &lib_compiles);
+    id<MTLLibrary> lib_pcg   = load_slang_metal_library(ctx.device, "pcg_scatter", &lib_compiles);
 
     NSError *err = nil;
     id<MTLLibrary> lib_util = [ctx.device newLibraryWithSource:[NSString stringWithUTF8String:kPoraMetalUtilShaderCStr]
@@ -1154,8 +1242,9 @@ static PoraMetalCtx *get_ctx(void) {
             && ctx.particle_sim_pso && ctx.ssr_trace_pso
             && ctx.bloom_down_pso && ctx.bloom_up_pso && ctx.hiz_down_pso && ctx.build_indirect_pso);
 
-        if (lib_ncull && lib_nrast && lib_nshd && lib_ntsr) {
+        if (lib_ncull && lib_nrast && lib_nshd && lib_ntsr && lib_pcg) {
             ctx.nanite_cull_pso      = build_compute_pso(&ctx, lib_ncull, @"nanite_cull_cs", &archive_dirty);
+            ctx.pcg_scatter_pso      = build_compute_pso(&ctx, lib_pcg,   @"pcg_scatter_cs", &archive_dirty);
             ctx.nanite_skin_pso      = build_compute_pso(&ctx, lib_ncull, @"nanite_skin_verts_cs", &archive_dirty);
             ctx.nanite_sw_clear_pso  = build_compute_pso(&ctx, lib_nrast, @"nanite_sw_clear_cs", &archive_dirty);
             ctx.nanite_sw_depth_pso  = build_compute_pso(&ctx, lib_nrast, @"nanite_sw_depth_cs", &archive_dirty);
@@ -1173,7 +1262,7 @@ static PoraMetalCtx *get_ctx(void) {
             hwVisDesc.rasterSampleCount = 1;
             ctx.nanite_hw_vis_pso = build_render_pso(&ctx, hwVisDesc, &archive_dirty);
 
-            ctx.nanite_pipeline_ready = (ctx.nanite_cull_pso && ctx.nanite_skin_pso
+            ctx.nanite_pipeline_ready = (ctx.nanite_cull_pso && ctx.pcg_scatter_pso && ctx.nanite_skin_pso
                 && ctx.nanite_hw_vis_pso && ctx.nanite_sw_clear_pso
                 && ctx.nanite_sw_depth_pso && ctx.nanite_sw_vis_pso && ctx.nanite_vis_merge_pso
                 && ctx.nanite_shade_pso && ctx.nanite_tsr_pso);
@@ -1339,8 +1428,10 @@ static PoraMetalCtx *get_ctx(void) {
         r->bone_palettes_buf         = [ctx.device newBufferWithLength:PORA_MAX_SKIN_BONES * sizeof(PoraBoneMatGpu) options:MTLResourceStorageModeShared];
         r->sdf_occluders_buf         = [ctx.device newBufferWithLength:PORA_MAX_SDF_OCCLUDERS * sizeof(PoraSdfOccluderGpu) options:MTLResourceStorageModeShared];
         r->nanite_cull_ubuf          = [ctx.device newBufferWithLength:sizeof(PoraNaniteCullParams) options:MTLResourceStorageModeShared];
-        r->nanite_inst_buf           = [ctx.device newBufferWithLength:PORA_MAX_INSTANCES * sizeof(PoraDrawInstance) options:MTLResourceStorageModeShared];
-        r->nanite_prev_inst_buf      = [ctx.device newBufferWithLength:PORA_MAX_INSTANCES * sizeof(PoraNanitePrevInstanceGpu) options:MTLResourceStorageModeShared];
+        r->nanite_cull_pcg_ubuf      = [ctx.device newBufferWithLength:sizeof(PoraNaniteCullParams) options:MTLResourceStorageModeShared];
+        r->pcg_scatter_ubuf          = [ctx.device newBufferWithLength:sizeof(PoraPcgScatterParams) options:MTLResourceStorageModeShared];
+        r->nanite_inst_buf           = [ctx.device newBufferWithLength:PORA_NANITE_INST_CAP * sizeof(PoraDrawInstance) options:MTLResourceStorageModeShared];
+        r->nanite_prev_inst_buf      = [ctx.device newBufferWithLength:PORA_NANITE_INST_CAP * sizeof(PoraNanitePrevInstanceGpu) options:MTLResourceStorageModeShared];
         r->nanite_vis_tasks_buf      = [ctx.device newBufferWithLength:PORA_MAX_NANITE_VIS_CLUSTERS * sizeof(PoraNaniteDrawTaskGpu) options:MTLResourceStorageModePrivate];
         r->nanite_queues_buf         = [ctx.device newBufferWithLength:(PORA_MAX_NANITE_VIS_CLUSTERS * 2u) * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
         r->nanite_counters_buf       = [ctx.device newBufferWithLength:PORA_NANITE_COUNTERS_UINTS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
@@ -1772,6 +1863,7 @@ static int encode_wave5_frame(
     const bool use_nanite = (ctx->full_pipeline_ready && ctx->nanite_pipeline_ready && !is_esports
         && ctx->nanite_cluster_count > 0u && ctx->nanite_tri_count > 0u
         && ctx->nanite_clusters_buf && ctx->nanite_packed_tris_buf);
+    const bool use_pcg = (use_nanite && !is_esports && ctx->pcg_scatter_pso != nil);
     const bool use_nb_svt = (!is_esports && ctx->nb_svt_block_count > 0u
         && ctx->nb_svt_blocks_w > 0u && ctx->nb_svt_blocks_h > 0u && ctx->nb_svt_blocks_buf);
 
@@ -1797,6 +1889,7 @@ static int encode_wave5_frame(
         active_flags |= PORA_FLAG_NANITE_VISBUF;
         if (!is_esports) active_flags |= PORA_FLAG_TSR_MOTION;
     }
+    if (use_pcg) active_flags |= PORA_FLAG_GPU_PCG;
     if (use_nb_svt) active_flags |= PORA_FLAG_NB_SVT;
 
     u_gpu.svt_params[3] = (float)active_flags;
@@ -1811,6 +1904,7 @@ static int encode_wave5_frame(
     slot->sampled_pass_mask = 0u;
     slot->rt_pass_sampled = false;
     slot->nanite_active_this_frame = use_nanite;
+    slot->pcg_active_this_frame = use_pcg;
     ctx->last_rt_mode = rt_mode;
     ctx->last_rt_blas_count = active_blas_count;
     ctx->last_rt_tlas_instances = active_tlas_instances;
@@ -1981,6 +2075,18 @@ static int encode_wave5_frame(
         ncp.counts_flags[2] = ctx->nanite_cluster_count;
         ncp.counts_flags[3] = enable_hiz ? 1u : 0u;
         memcpy(slot->nanite_cull_ubuf.contents, &ncp, sizeof(ncp));
+        if (use_pcg) {
+            PoraNaniteCullParams ncp_pcg = ncp;
+            ncp_pcg.proj_err_sw_total[3] = (float)(PORA_PCG_MAX_INSTANCES * 80u);
+            ncp_pcg.counts_flags[0] = PORA_PCG_MAX_INSTANCES;
+            ncp_pcg.reserved_pad[0] = (float)clamped_insts;
+            ncp_pcg.reserved_pad[1] = 80.0f;
+            memcpy(slot->nanite_cull_pcg_ubuf.contents, &ncp_pcg, sizeof(ncp_pcg));
+
+            PoraPcgScatterParams pcg_p;
+            fill_pcg_scatter_params(&pcg_p, &u_gpu, instances, clamped_insts, mesh_count, ctx->nanite_mesh2_mat_slot);
+            memcpy(slot->pcg_scatter_ubuf.contents, &pcg_p, sizeof(pcg_p));
+        }
         memset(slot->nanite_counters_buf.contents, 0, PORA_NANITE_COUNTERS_UINTS * sizeof(uint32_t));
 
         PoraNbSvtWeightsUbo nbw = {0};
@@ -2006,10 +2112,18 @@ static int encode_wave5_frame(
         attach_compute_ts(ctx, cpd, slot, 0, 1);
         slot->sampled_pass_mask |= (1u << 0u);
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
-        if (total_pairs > 0u) {
+        if (use_pcg) {
+            [ce setComputePipelineState:ctx->pcg_scatter_pso];
+            [ce setBuffer:slot->pcg_scatter_ubuf offset:0 atIndex:0];
+            [ce setBuffer:slot->nanite_inst_buf offset:0 atIndex:1];
+            [ce setBuffer:slot->nanite_prev_inst_buf offset:0 atIndex:2];
+            [ce setBuffer:slot->nanite_counters_buf offset:0 atIndex:3];
+            [ce dispatchThreadgroups:MTLSizeMake((PORA_PCG_MAX_INSTANCES + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        if (total_pairs > 0u || use_pcg) {
             [ce setComputePipelineState:ctx->nanite_cull_pso];
             [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
-            [ce setBuffer:slot->nanite_cull_ubuf offset:0 atIndex:1];
             [ce setTexture:ts->nanite_merged_depth_tex atIndex:2];
             [ce setBuffer:slot->nanite_inst_buf offset:0 atIndex:3];
             [ce setBuffer:active_mbuf offset:0 atIndex:4];
@@ -2017,11 +2131,20 @@ static int encode_wave5_frame(
             [ce setBuffer:slot->nanite_vis_tasks_buf offset:0 atIndex:6];
             [ce setBuffer:slot->nanite_queues_buf offset:0 atIndex:7];
             [ce setBuffer:slot->nanite_counters_buf offset:0 atIndex:8];
-            [ce dispatchThreadgroups:MTLSizeMake((total_pairs + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (total_pairs > 0u) {
+                [ce setBuffer:slot->nanite_cull_ubuf offset:0 atIndex:1];
+                [ce dispatchThreadgroups:MTLSizeMake((total_pairs + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            if (use_pcg) {
+                if (total_pairs > 0u) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [ce setBuffer:slot->nanite_cull_pcg_ubuf offset:0 atIndex:1];
+                [ce dispatchThreadgroups:MTLSizeMake((PORA_PCG_MAX_INSTANCES * 80u + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
 
-            if (any_skinned) {
+            if (any_skinned && total_pairs > 0u) {
                 [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [ce setComputePipelineState:ctx->nanite_skin_pso];
+                [ce setBuffer:slot->nanite_cull_ubuf offset:0 atIndex:1];
                 [ce setBuffer:skin_w_buf offset:0 atIndex:9];
                 [ce setBuffer:bone_p_buf offset:0 atIndex:10];
                 [ce setBuffer:active_vbuf offset:0 atIndex:11];
@@ -2932,9 +3055,11 @@ static void compute_telemetry_from_slot(PoraMetalCtx *ctx, PoraFrameRingSlot *sl
         ctx->last_nanite_sw_clusters = nc[2];
         ctx->last_clusters_culled = nc[3];
         ctx->last_nanite_tris_drawn = nc[4];
+        ctx->last_pcg_instances_emitted = slot->pcg_active_this_frame ? nc[PORA_PCG_COUNTER_SLOT] : 0u;
         slot->last_nanite_hw_clusters = nc[1];
         slot->last_nanite_sw_clusters = nc[2];
         slot->last_nanite_tris_drawn = nc[4];
+        slot->last_pcg_instances_emitted = slot->pcg_active_this_frame ? nc[PORA_PCG_COUNTER_SLOT] : 0u;
     } else {
         const uint32_t *dc = (const uint32_t *)slot->draw_counter_buf.contents;
         ctx->last_clusters_drawn = dc[0];
@@ -2942,9 +3067,11 @@ static void compute_telemetry_from_slot(PoraMetalCtx *ctx, PoraFrameRingSlot *sl
         ctx->last_nanite_hw_clusters = 0u;
         ctx->last_nanite_sw_clusters = 0u;
         ctx->last_nanite_tris_drawn = 0u;
+        ctx->last_pcg_instances_emitted = 0u;
         slot->last_nanite_hw_clusters = 0u;
         slot->last_nanite_sw_clusters = 0u;
         slot->last_nanite_tris_drawn = 0u;
+        slot->last_pcg_instances_emitted = 0u;
     }
 
     const uint32_t *pf = (const uint32_t *)slot->vsm_page_flags_buf.contents;
@@ -2977,7 +3104,8 @@ static void fill_pass_stats(
     uint32_t hw_clusters,
     uint32_t tris_drawn,
     uint32_t nb_svt_vram_kb,
-    uint32_t mt_workers
+    uint32_t mt_workers,
+    uint32_t pcg_emitted
 ) {
     st->pass_cull_us       = pass_us[0];
     st->pass_vsm_us        = pass_us[1];
@@ -2999,6 +3127,8 @@ static void fill_pass_stats(
     st->nanite_tris_drawn  = tris_drawn;
     st->nb_svt_vram_kb     = nb_svt_vram_kb;
     st->mt_worker_threads  = mt_workers;
+    st->pcg_instances_emitted = pcg_emitted;
+    st->pcg_pad0           = 0u;
 }
 
 // =============================================================================
@@ -3299,6 +3429,7 @@ int32_t pora_metal_upload_nanite_dag(
             ctx->nanite_tri_count = 0u;
             ctx->nanite_prev_inst_buf = nil;
             ctx->nanite_prev_inst_count = 0u;
+            ctx->nanite_mesh2_mat_slot = 0u;
             ctx->has_auto_prev = false;
             ctx->auto_prev_inst_count = 0u;
             ctx->headless_targets.has_nanite_prev_depth = false;
@@ -3317,6 +3448,13 @@ int32_t pora_metal_upload_nanite_dag(
             ctx->nanite_cluster_count = (uint32_t)cluster_count;
             ctx->nanite_packed_tris_buf = tb;
             ctx->nanite_tri_count = (uint32_t)tri_count;
+            ctx->nanite_mesh2_mat_slot = 0u;
+            for (size_t ci = 0; ci < cluster_count; ci++) {
+                if (clusters[ci].mesh_id == 2u) {
+                    ctx->nanite_mesh2_mat_slot = clusters[ci].material_slot_tag & 0xFu;
+                    break;
+                }
+            }
             ctx->has_auto_prev = false;
             ctx->auto_prev_inst_count = 0u;
             ctx->headless_targets.has_nanite_prev_depth = false;
@@ -3528,7 +3666,8 @@ int32_t pora_metal_render_png(
                             ctx->ring[ring_idx].last_nanite_hw_clusters,
                             ctx->ring[ring_idx].last_nanite_tris_drawn,
                             ctx->nb_svt_vram_kb,
-                            pora_detect_mt_workers());
+                            pora_detect_mt_workers(),
+                            ctx->ring[ring_idx].last_pcg_instances_emitted);
             if (getenv("PORA_PERF_TRACE")) {
                 fprintf(stderr,
                     "[PORA_PERF] %ux%u total=%llu us | cull=%u vsm=%u hw=%u sw=%u hiz=%u restir=%u gi=%u rt=%u shade=%u part=%u tsr=%u post=%u | hw_cl=%u sw_cl=%u tris=%u culled=%u flags=0x%x\n",
@@ -3857,7 +3996,8 @@ int32_t pora_metal_win_present(
                             ctx->last_nanite_hw_clusters,
                             ctx->last_nanite_tris_drawn,
                             ctx->nb_svt_vram_kb,
-                            pora_detect_mt_workers());
+                            pora_detect_mt_workers(),
+                            ctx->last_pcg_instances_emitted);
         }
         return 0;
     }

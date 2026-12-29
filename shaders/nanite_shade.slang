@@ -543,7 +543,8 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
             uint tile_w = tex_w >> 2u;
             uint tile_h = tex_h >> 2u;
             float2 p_xz = world_pos.xz;
-            bool is_mire = (mid_u == W9_MESH_ID_TERRAIN_MIRE_CORE);
+            bool is_catacombs = (mid_u == W9_MESH_ID_TERRAIN_MIRE_CORE && mat_slot == NB_MAT_BIOLUM_OBSIDIAN);
+            bool is_mire = (mid_u == W9_MESH_ID_TERRAIN_MIRE_CORE && !is_catacombs);
             terrain_is_mire = is_mire;
             // Two non-harmonic scales: uv_macro (0.045 rotated 37 deg) & uv_detail (0.19)
             float2 uv_macro = float2(p_xz.x * 0.7986355 - p_xz.y * 0.6018150, p_xz.x * 0.6018150 + p_xz.y * 0.7986355) * 0.045;
@@ -551,12 +552,15 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
 
             float n_moss = ns_vnoise(uv_macro * 4.6 + float2(7.3, -3.1));
             float slope = 1.0 - saturate(geom_N.y);
-            float wl = is_mire ? 0.0 : -1.65;
-            float wet_k = (1.0 - smoothstep(wl - 0.15, wl + (is_mire ? 0.85 : 1.30), world_pos.y)) * (is_mire ? 0.90 : 0.72);
+            float wl = is_catacombs ? -0.35 : (is_mire ? 0.0 : -1.65);
+            float wet_k = (1.0 - smoothstep(wl - 0.15, wl + (is_catacombs ? 0.65 : (is_mire ? 0.85 : 1.30)), world_pos.y))
+                        * (is_catacombs ? 0.82 : (is_mire ? 0.90 : 0.72));
 
-            // Winding packed-dirt & cobblestone trail (AshenHighlands) vs dark mossy causeway (SunkenMire)
+            // Winding packed-dirt & cobblestone trail (AshenHighlands) vs mossy causeway (SunkenMire) vs vaulted flagstones (ObsidianCatacombs)
             float trail_k = 0.0;
-            if (is_mire) {
+            if (is_catacombs) {
+                trail_k = 1.0 - smoothstep(0.18, 0.34, slope);
+            } else if (is_mire) {
                 float w1 = 15.0 * sin(p_xz.y * 0.028);
                 float w2 = 16.0 * cos(p_xz.x * 0.025 - 0.6);
                 trail_k = 1.0 - smoothstep(2.2, 6.2, min(abs(p_xz.x - w1), abs(p_xz.y - w2)));
@@ -578,11 +582,41 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
             float sanct_k = 1.0 - smoothstep(14.5, 25.0, dist_sanct + (n_moss - 0.5) * 6.5);
             float cause_k = smoothstep(0.25, 0.58, trail_k);
             float flat_ok = 1.0 - smoothstep(0.18, 0.36, slope);
-            float flag_k = saturate(max(sanct_k, cause_k) * flat_ok);
+            float flag_k = saturate((is_catacombs ? (1.0 - smoothstep(0.14, 0.30, slope)) : max(sanct_k, cause_k)) * flat_ok);
             terrain_flag_k = flag_k;
 
             float stone_micro_mod = 1.0;
-            if (flag_k > 0.92) {
+            if (is_catacombs) {
+                // Wave 10 Biome 2: Obsidian Catacombs — carved dark obsidian flagstones, columnar basalt strata,
+                // and subtle bioluminescent amethyst/amber vein glow tracing recessed floor mortar seams.
+                float3 obs_alb; float obs_ro; float3 obs_n; float obs_c; float obs_w;
+                float wall_k = saturate(smoothstep(0.12, 0.32, slope) + smoothstep(1.8, 5.8, world_pos.y) * 0.78);
+                float2 sample_uv = (wall_k > 0.45) ? (float2((abs(geom_N.x) >= abs(geom_N.z)) ? p_xz.y : p_xz.x, world_pos.y) * 0.24) : uv_detail;
+                sample_nb_svt_tile_1tap(sample_uv, (wall_k > 0.45) ? NB_MAT_VOLCANIC_CRUST : NB_MAT_BIOLUM_OBSIDIAN, bw, tile_w, tile_h, w_cnt, obs_alb, obs_ro, obs_n, obs_c, obs_w);
+                float strata = 1.0 - smoothstep(0.0, 0.14, abs(frac(world_pos.y * 0.72 + n_moss * 0.38) - 0.5));
+                float n_vein = ns_vnoise(p_xz * 0.42 + float2(3.7, -5.1));
+                float3 basalt_col = lerp(float3(0.028, 0.026, 0.036), float3(0.062, 0.056, 0.078), obs_c) * lerp(1.08, 0.56, strata);
+                float3 floor_col = lerp(float3(0.022, 0.020, 0.032), obs_alb * 0.62 + float3(0.018, 0.014, 0.028), 0.55);
+                nb_alb = lerp(floor_col, basalt_col, wall_k);
+                nb_rough = lerp(lerp(0.28, 0.46, obs_ro), clamp(lerp(0.68, 0.88, obs_ro) + strata * 0.08, 0.62, 0.94), wall_k);
+                nb_alb *= lerp(1.0, 0.58, wet_k);
+                if (wet_k > 0.05) {
+                    nb_rough = lerp(nb_rough, 0.08, wet_k * 0.85);
+                }
+                nb_ts_n = obs_n;
+                nb_cav = obs_c;
+                nb_wear = obs_w;
+                nb_mat_diag = (wall_k > 0.45) ? NB_MAT_VOLCANIC_CRUST : NB_MAT_BIOLUM_OBSIDIAN;
+                stone_micro_mod = lerp(0.84, 1.14, obs_c);
+                terrain_micro_grad = float2(0.0, 0.0);
+
+                // Subtle amethyst/amber bioluminescent cracks in recessed mortar & basalt fissures
+                float crack_v = abs(sin((p_xz.x * 0.95 + p_xz.y * 0.72) + n_vein * 3.8));
+                float seam_glow = (1.0 - smoothstep(0.0, 0.065, crack_v)) * (1.0 - wall_k * 0.65);
+                float pulse_cat = 0.78 + 0.22 * sin(u.camera_pos_time.w * 1.9 + p_xz.x * 0.35 - p_xz.y * 0.28);
+                float3 vein_tint = lerp(float3(0.56, 0.16, 0.96), float3(1.0, 0.54, 0.14), smoothstep(0.42, 0.76, n_moss));
+                fissure_emit += vein_tint * (seam_glow * (0.28 + 0.42 * smoothstep(0.35, 0.85, n_vein)) * pulse_cat);
+            } else if (flag_k > 0.92) {
                 float3 st_alb; float st_ro; float3 st_n; float st_c; float st_w;
                 sample_nb_svt_tile_1tap(uv_detail, NB_MAT_MOSSY_RUIN_STONE, bw, tile_w, tile_h, w_cnt, st_alb, st_ro, st_n, st_c, st_w);
                 float st_luma = saturate(dot(st_alb, float3(0.333, 0.333, 0.334)) * 3.0);

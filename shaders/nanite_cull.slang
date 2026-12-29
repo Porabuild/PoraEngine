@@ -42,17 +42,24 @@ void nanite_cull_cs(uint3 tid : SV_DispatchThreadID) {
     uint total_clusters = cull_u.counts_flags.z;
     if (inst_count == 0u || mesh_count == 0u || total_clusters == 0u) return;
 
+    uint inst_offset = (uint)max(cull_u.reserved_pad.x, 0.0);
+    uint cl_stride_ovr = (uint)max(cull_u.reserved_pad.y, 0.0);
     uint total_pairs = (uint)max(cull_u.proj_err_sw_total.w, 0.0);
-    uint cl_stride = (total_pairs >= inst_count) ? (total_pairs / inst_count) : total_clusters;
+    uint cl_stride = (cl_stride_ovr > 0u)
+        ? cl_stride_ovr
+        : ((total_pairs >= inst_count) ? (total_pairs / inst_count) : total_clusters);
     if (cl_stride == 0u) cl_stride = total_clusters;
     uint pair_limit = inst_count * cl_stride;
     if (tid.x >= pair_limit) return;
 
-    uint inst_id = tid.x / cl_stride;
-    uint local_cl = tid.x - inst_id * cl_stride;
-    if (inst_id >= inst_count) return;
+    uint local_inst = tid.x / cl_stride;
+    uint local_cl = tid.x - local_inst * cl_stride;
+    if (local_inst >= inst_count) return;
+    uint inst_id = inst_offset + local_inst;
 
     DrawInstance inst = instances[inst_id];
+    // Skip culled fixed-slot PCG scatter cells (`scale_mesh == 0`) immediately without touching cluster data.
+    if (max(max(abs(inst.scale_mesh.x), abs(inst.scale_mesh.y)), abs(inst.scale_mesh.z)) <= 1e-5) return;
     uint mesh_id = min((uint)round(max(inst.scale_mesh.w, 0.0)), mesh_count - 1u);
     MeshDescriptorGpu md = meshes[mesh_id];
     uint first_cl = md.pad0 & 0xFFFFu;
