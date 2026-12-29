@@ -98,6 +98,8 @@ pub extern service NativeMetal {
         emitters: [pora_rhi.ParticleEmitterGpu],
     ) -> i32 = "pora_metal_upload_particle_emitters"
 
+    fn verify_gpu_cloth(steps: u32) -> i32 = "pora_metal_verify_gpu_cloth"
+
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
         instances: [pora_rhi.DrawInstance],
@@ -174,6 +176,13 @@ pub fn upload_particle_emitters(
     emitters: [pora_rhi.ParticleEmitterGpu],
 ) needs { NativeMetal } fails { MetalError } {
     let rc = NativeMetal.upload_particle_emitters(emitters)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+/// Dispatches `xpbd_cloth_cs` on Metal GPU for `steps` ticks and validates pinned + billowing GPU readback.
+pub fn verify_gpu_cloth(steps: u32) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.verify_gpu_cloth(steps)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }

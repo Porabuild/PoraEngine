@@ -1,13 +1,17 @@
-// Pora Engine — Wave 4 Native macOS Metal 4 GPU-Driven Renderer (`packages/pora_metal/mac/pora_metal.m`)
+// Pora Engine — Wave 5 Native macOS Metal 4 GPU-Driven Renderer (`packages/pora_metal/mac/pora_metal.m`)
 // Architecture:
-//   - Unified GpuMeshPool (up to 64 cooked/procedural meshes, 32B VertexGpu + MeshletClusterGpu)
-//   - GPU Mega Geometry Culling (`mega_cull_cs`) + Indirect Draw (`drawIndexedPrimitivesIndirect`)
-//   - Cached 2048x2048 D32F Virtual Shadow Map (VSM) Atlas + PCSS + 6-Step Contact Shadows + GPU Page Feedback
-//   - GPU ReSTIR DI MegaLights (`megalights_restir_cs`, 120x68 screen tiles, temporal + spatial reuse)
-//   - 4-Cascade Radiance Cascades Multi-Bounce GI + 4-Dir Screen-Space GTAO (`radiance_cascades_gi.slang`)
-//   - FP16 HDR -> Volumetric Height Fog & VSM Sun Shafts -> 5-Mip Dual-Kawase Bloom (Karis) -> Troy Sobotka AgX
-//   - Zero-Stutter: 2-slot pre-allocated FrameRing (zero per-frame malloc/newBufferWithBytes),
-//     async 2-in-flight semaphore pacing in interactive `pora play`, offline .metallib + MTLBinaryArchive cache.
+//   - Unified GpuMeshPool (up to 64 meshes, 32B VertexGpu + MeshletClusterGpu) + SVT Albedo (`t6`) & Normal (`t9`)
+//   - Pass 0: World-Space GPU Mega Geometry Culling (`mega_cull_cs`, `clusters_culled > 0`) + GPU `xpbd_cloth_cs` +
+//             Per-Cluster Indirect Draw Builder (`build_indirect_args_cs`, `PORA_FLAG_CLUSTER_INDIRECT`)
+//   - Pass 1: Static-vs-Dynamic Cached 2048x2048 D32F VSM Atlas (`vsm_static_depth_tex` -> `vsm_depth_tex`)
+//   - Pass 2: 1x D32F Depth Prepass (per-cluster indirect) + Single-Source `hiz_downsample_cs` + `vsm_feedback_cs`
+//   - Pass 3: 2-Pass GPU ReSTIR DI MegaLights (32-cand RIS+Temporal -> 3x3 Spatial + 4-Step Local Shadows)
+//   - Pass 4: 4-Cascade Radiance Cascades GI + 4-Dir Screen-Space GTAO (`rc_gtao_cs` -> `rc_cascade_merge_cs`)
+//   - Pass 5: 4x MSAA FP16 HDR Primary PBR (`arena_pbr.slang`, `t9` SVT normal detail + Specular IBL)
+//   - Pass 5B: GPU Particle Compute Sim + Soft-Depth Additive HDR Emissive Billboards (`gpu_particles.slang`)
+//   - Pass 6: Half-Res Hi-Z SSR Puddles (`ssr_trace_cs`) + 5-Mip Dual-Kawase Bloom + Arched God-Rays + AgX + RCAS
+//   - Zero-Stutter: 2-slot FrameRing, async 2-in-flight semaphore pacing, MTLBinaryArchive + MTLCounterSampleBuffer
+//     hardware per-pass GPU timestamps (`pass_cull_us` .. `pass_post_us`).
 #if !__has_feature(objc_arc)
 #error "pora_metal.m requires -fobjc-arc"
 #endif
@@ -28,25 +32,34 @@
 #include "pora_metal.h"
 #include "arena_shader_msl.h"
 
-#define PORA_BUILTIN_MESH_COUNT 6u
-#define PORA_MAX_MESH_SLOTS 64u
-#define PORA_MAX_INSTANCES 4096u
-#define PORA_MAX_LIGHTS 1024u
-#define PORA_MAX_INDIRECT_CMDS 4096u
-#define PORA_FRAME_RING_SLOTS 2u
-#define PORA_VSM_DIM 2048u
-#define PORA_VSM_PAGES 256u
-#define PORA_RESTIR_COLS 120u
-#define PORA_RESTIR_ROWS 68u
-#define PORA_RESTIR_TILES (PORA_RESTIR_COLS * PORA_RESTIR_ROWS)
-#define PORA_BLOOM_MIPS 5u
+#define PORA_BUILTIN_MESH_COUNT  6u
+#define PORA_MAX_MESH_SLOTS      64u
+#define PORA_MAX_POOL_CLUSTERS   1024u
+#define PORA_MAX_INSTANCES       4096u
+#define PORA_MAX_LIGHTS          1024u
+#define PORA_MAX_INDIRECT_CMDS   4096u
+#define PORA_MAX_PARTICLES       4096u
+#define PORA_MAX_EMITTERS        16u
+#define PORA_GPU_CLOTH_VERTS     128u
+#define PORA_FRAME_RING_SLOTS    2u
+#define PORA_VSM_DIM             2048u
+#define PORA_VSM_PAGES           256u
+#define PORA_RESTIR_COLS         120u
+#define PORA_RESTIR_ROWS         68u
+#define PORA_RESTIR_TILES        (PORA_RESTIR_COLS * PORA_RESTIR_ROWS)
+#define PORA_BLOOM_MIPS          5u
+#define PORA_TS_SAMPLE_COUNT     16u
 
-#define PORA_FLAG_MEGA_GEOM 1u
-#define PORA_FLAG_VSM       2u
-#define PORA_FLAG_RESTIR    4u
-#define PORA_FLAG_RC_GI_AO  8u
-#define PORA_FLAG_HDR_POST  16u
-#define PORA_FLAG_SVT_ATLAS 32u
+#define PORA_FLAG_MEGA_GEOM        1u
+#define PORA_FLAG_VSM              2u
+#define PORA_FLAG_RESTIR           4u
+#define PORA_FLAG_RC_GI_AO         8u
+#define PORA_FLAG_HDR_POST         16u
+#define PORA_FLAG_SVT_ATLAS        32u
+#define PORA_FLAG_SVT_NORMAL       64u
+#define PORA_FLAG_GPU_PARTICLES    128u
+#define PORA_FLAG_SSR              256u
+#define PORA_FLAG_CLUSTER_INDIRECT 512u
 
 typedef struct {
     float cam_pos_proj_scale[4];
@@ -54,6 +67,16 @@ typedef struct {
     float hiz_dims_cloth[4];
     float world_offset_inst[4];
 } PoraMegaCullUniforms;
+
+typedef struct {
+    float wind_dt[4];
+    float counts_seed[4];
+} PoraParticleSimUniforms;
+
+typedef struct {
+    float pos_inv_mass[4];
+    float prev_pos_pad[4];
+} PoraClothParticleGpu;
 
 typedef struct {
     uint32_t cluster_id;
@@ -84,10 +107,12 @@ typedef struct {
     uint32_t max_cmds;
     uint32_t bucket_count;
     uint32_t use_cluster_cmds;
-    uint32_t pad0;
+    uint32_t pool_cluster_count;
 } PoraIndirectBuildParams;
 
 _Static_assert(sizeof(PoraMegaCullUniforms) == 64, "MegaCullUniforms must be 64B");
+_Static_assert(sizeof(PoraParticleSimUniforms) == 32, "ParticleSimUniforms must be 32B");
+_Static_assert(sizeof(PoraClothParticleGpu) == 32, "ClothParticleGpu must be 32B");
 _Static_assert(sizeof(PoraIndirectClusterCmd) == 16, "IndirectClusterCmd must be 16B");
 _Static_assert(sizeof(PoraLightReservoirGpu) == 32, "LightReservoirGpu must be 32B");
 
@@ -96,6 +121,20 @@ static uint64_t now_us(void) {
     if (tb.denom == 0) mach_timebase_info(&tb);
     uint64_t t = mach_absolute_time();
     return (t * (uint64_t)tb.numer) / ((uint64_t)tb.denom * 1000ull);
+}
+
+static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static inline bool is_dynamic_mesh_id(uint32_t m) {
+    // Dynamic actors, enemies, bobbing obelisk (4), rotating crown (13), shards (15), projectiles (2), cloth & foliage (>=17)
+    return (m == 2u || m == 3u || m == 4u || m == 6u || m == 7u || m == 13u || m == 15u || m >= 17u);
 }
 
 // =============================================================================
@@ -140,6 +179,7 @@ static void bpb_push_cluster(BuiltinPoolBuilder *b, uint32_t first_idx, uint32_t
     }
     float minx = 1e9f, miny = 1e9f, minz = 1e9f;
     float maxx = -1e9f, maxy = -1e9f, maxz = -1e9f;
+    float nx_sum = 0.0f, ny_sum = 0.0f, nz_sum = 0.0f;
     for (uint32_t i = 0; i < idx_cnt; i++) {
         PoraVertexGpu v = b->verts[b->indices[first_idx + i]];
         if (v.pos_u[0] < minx) minx = v.pos_u[0];
@@ -148,6 +188,7 @@ static void bpb_push_cluster(BuiltinPoolBuilder *b, uint32_t first_idx, uint32_t
         if (v.pos_u[0] > maxx) maxx = v.pos_u[0];
         if (v.pos_u[1] > maxy) maxy = v.pos_u[1];
         if (v.pos_u[2] > maxz) maxz = v.pos_u[2];
+        nx_sum += v.norm_v[0]; ny_sum += v.norm_v[1]; nz_sum += v.norm_v[2];
     }
     float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy), cz = 0.5f * (minz + maxz);
     float rad = 0.01f;
@@ -157,11 +198,30 @@ static void bpb_push_cluster(BuiltinPoolBuilder *b, uint32_t first_idx, uint32_t
         float d = sqrtf(dx * dx + dy * dy + dz * dz);
         if (d > rad) rad = d;
     }
+    // Compute conservative outward normal-cone axis & sin(half_angle) cutoff
+    float ax = 0.0f, ay = 1.0f, az = 0.0f, cutoff = 1.0f;
+    float nlen = sqrtf(nx_sum * nx_sum + ny_sum * ny_sum + nz_sum * nz_sum);
+    if (nlen > 1e-4f) {
+        ax = nx_sum / nlen; ay = ny_sum / nlen; az = nz_sum / nlen;
+        float min_dot = 1.0f;
+        for (uint32_t i = 0; i < idx_cnt; i++) {
+            PoraVertexGpu v = b->verts[b->indices[first_idx + i]];
+            float vl = sqrtf(v.norm_v[0]*v.norm_v[0] + v.norm_v[1]*v.norm_v[1] + v.norm_v[2]*v.norm_v[2]);
+            if (vl > 1e-4f) {
+                float dp = (v.norm_v[0]*ax + v.norm_v[1]*ay + v.norm_v[2]*az) / vl;
+                if (dp < min_dot) min_dot = dp;
+            }
+        }
+        if (min_dot > 0.15f) {
+            cutoff = sqrtf(fmaxf(0.0f, 1.0f - min_dot * min_dot));
+            if (cutoff > 0.98f) cutoff = 1.0f;
+        }
+    }
     rad = ceilf(rad * 256.0f) / 256.0f;
-    float packed_lod_pr = floorf(rad * 256.0f + 0.5f) * 8.0f; // LOD 0 + exact parent_radius
+    float packed_lod_pr = floorf(rad * 256.0f + 0.5f) * 8.0f;
     b->clusters[b->c_count++] = (PoraMeshletClusterGpu){
         .bound_sphere = {cx, cy, cz, rad},
-        .cone_axis_cutoff = {0.0f, 1.0f, 0.0f, 1.0f},
+        .cone_axis_cutoff = {ax, ay, az, cutoff},
         .lod_parent_sphere = {cx, cy, cz, 1.0e9f},
         .index_lod_err = {(float)first_idx, (float)idx_cnt, packed_lod_pr, 0.0f},
     };
@@ -183,7 +243,7 @@ static void bpb_quad(BuiltinPoolBuilder *b,
 static void bpb_partition_mesh_clusters(BuiltinPoolBuilder *b, uint32_t mesh_idx, uint32_t fv, uint32_t fi) {
     uint32_t ic = b->i_count - fi;
     uint32_t fc = b->c_count;
-    const uint32_t max_cluster_indices = 96u * 3u; // <= 96 tris per cluster
+    const uint32_t max_cluster_indices = 96u * 3u;
     uint32_t pos = 0;
     while (pos < ic) {
         uint32_t chunk = ic - pos;
@@ -217,7 +277,6 @@ static void bpb_build_box(BuiltinPoolBuilder *b, uint32_t mesh_idx) {
 }
 
 static void bpb_build_ground_grid(BuiltinPoolBuilder *b, uint32_t mesh_idx) {
-    // 8x8 subdivided courtyard slab top face (128 tris -> real multi-cluster meshlets!) + side skirts
     uint32_t fv = b->v_count, fi = b->i_count;
     const uint32_t N = 8u;
     float h = 0.5f;
@@ -339,30 +398,40 @@ typedef struct {
     id<MTLBuffer> cull_uniform_buf;
     id<MTLBuffer> restir_uniform_buf;
     id<MTLBuffer> restir_spatial_uniform_buf;
+    id<MTLBuffer> world_clusters_buf;
+    id<MTLBuffer> world_to_pool_buf;
+    id<MTLBuffer> pool_to_mesh_buf;
     id<MTLBuffer> indirect_cluster_buf;
     id<MTLBuffer> draw_counter_buf;
     id<MTLBuffer> bucket_info_buf;
     id<MTLBuffer> indirect_draw_args_buf;
+    id<MTLBuffer> cluster_indirect_args_buf;
     id<MTLBuffer> vsm_page_flags_buf;
     id<MTLBuffer> restir_tmp_buf;
     id<MTLBuffer> restir_buf;
     id<MTLBuffer> hiz_buf;
     id<MTLBuffer> tile_depth_buf;
-    id<MTLBuffer> dummy_cloth_buf;
+    id<MTLBuffer> particle_sim_ubuf;
+    id<MTLBuffer> emitter_buf;
+    id<MTLBuffer> particle_alive_buf;
+    id<MTLCounterSampleBuffer> ts_sample_buf;
+    uint32_t last_pass_us[8];
+    bool vsm_was_cached;
 } PoraFrameRingSlot;
 
 typedef struct {
     uint32_t width;
     uint32_t height;
-    id<MTLTexture> scene_depth_tex;    // 1x D32F (Depth Prepass + Hi-Z + ReSTIR + RC GI + Volumetrics)
+    id<MTLTexture> scene_depth_tex;    // 1x D32F
     id<MTLTexture> hdr_msaa_tex;       // 4x MSAA RGBA16F (memoryless on TBDR)
     id<MTLTexture> depth_msaa_tex;     // 4x MSAA D32F (memoryless on TBDR)
-    id<MTLTexture> hdr_tex[2];         // 1x RGBA16F ping-pong (current HDR + prev frame HDR for RC GI)
-    id<MTLTexture> gi_ao_raw_tex;      // 1/2-res RGBA16F (Pass 4A output)
-    id<MTLTexture> gi_ao_merged_tex;   // 1/2-res RGBA16F (Pass 4B bilateral merged output)
+    id<MTLTexture> hdr_tex[2];         // 1x RGBA16F ping-pong
+    id<MTLTexture> gi_ao_raw_tex;      // 1/2-res RGBA16F
+    id<MTLTexture> gi_ao_merged_tex;   // 1/2-res RGBA16F
+    id<MTLTexture> ssr_tex;            // 1/2-res RGBA16F (Wave 5 Hi-Z SSR reflections)
     id<MTLTexture> bloom_down[PORA_BLOOM_MIPS];
     id<MTLTexture> bloom_up[PORA_BLOOM_MIPS - 1u];
-    id<MTLTexture> png_out_tex;        // 1x RGBA8Unorm Shared (for PNG readback only)
+    id<MTLTexture> png_out_tex;        // 1x RGBA8Unorm Shared (PNG readback only)
     uint32_t hdr_slot;
     bool has_prev_frame;
 } PoraTargetSet;
@@ -373,6 +442,7 @@ typedef struct {
     id<MTLBinaryArchive> bin_archive;
     NSString *archive_path;
     bool full_pipeline_ready;
+    bool has_gpu_timestamps;
     uint32_t init_pso_compiles;
     bool reported_init_compiles;
 
@@ -381,18 +451,21 @@ typedef struct {
     id<MTLRenderPipelineState> depth_prepass_pso;
     id<MTLRenderPipelineState> sky_hdr_pso;
     id<MTLRenderPipelineState> mesh_hdr_pso;
+    id<MTLRenderPipelineState> particle_hdr_pso;
     id<MTLRenderPipelineState> post_rgba_pso;
     id<MTLRenderPipelineState> post_bgra_pso;
-    // Fallback PSOs (only if Slang files missing)
     id<MTLRenderPipelineState> fallback_sky_pso;
     id<MTLRenderPipelineState> fallback_mesh_pso;
 
     // Compute PSOs
     id<MTLComputePipelineState> mega_cull_pso;
     id<MTLComputePipelineState> megalights_restir_pso;
+    id<MTLComputePipelineState> xpbd_cloth_pso;
     id<MTLComputePipelineState> vsm_feedback_pso;
     id<MTLComputePipelineState> rc_gtao_pso;
     id<MTLComputePipelineState> rc_merge_pso;
+    id<MTLComputePipelineState> particle_sim_pso;
+    id<MTLComputePipelineState> ssr_trace_pso;
     id<MTLComputePipelineState> bloom_down_pso;
     id<MTLComputePipelineState> bloom_up_pso;
     id<MTLComputePipelineState> hiz_down_pso;
@@ -402,10 +475,12 @@ typedef struct {
     id<MTLDepthStencilState> depth_readonly_state;
     id<MTLSamplerState> linear_clamp_sampler;
 
-    // Persistent 2048x2048 VSM D32F Shadow Atlas + 1x1 fallback textures
+    // Persistent 2048x2048 VSM Static + Active D32F Atlases + 1x1 fallback textures
+    id<MTLTexture> vsm_static_depth_tex;
     id<MTLTexture> vsm_depth_tex;
     id<MTLTexture> fallback_white_tex;
     id<MTLTexture> fallback_black_tex;
+    id<MTLTexture> fallback_normal_tex; // Neutral RGBA8(128,128,255,128)
 
     // Built-in 6-mesh pool (always resident)
     id<MTLBuffer> builtin_vbuf;
@@ -413,6 +488,7 @@ typedef struct {
     id<MTLBuffer> builtin_cbuf;
     id<MTLBuffer> builtin_mbuf;
     PoraMeshDescriptorGpu builtin_meshes[PORA_BUILTIN_MESH_COUNT];
+    PoraMeshletClusterGpu *builtin_clusters_cpu;
     uint32_t builtin_cluster_count;
 
     // Uploaded GpuMeshPool (up to 64 meshes!)
@@ -421,48 +497,72 @@ typedef struct {
     id<MTLBuffer> pool_cbuf;
     id<MTLBuffer> pool_mbuf;
     PoraMeshDescriptorGpu pool_meshes[PORA_MAX_MESH_SLOTS];
+    PoraMeshletClusterGpu *pool_clusters_cpu;
     uint32_t pool_mesh_count;
     uint32_t pool_cluster_count;
+    uint64_t pool_gen;
 
-    // Uploaded SVT Physical Atlas + Indirection Page Table
+    // Uploaded SVT Physical Albedo + Indirection + Wave 5 Normal/Cavity/Soot/Moss Atlas
     id<MTLTexture> svt_atlas_tex;
     id<MTLTexture> svt_indirection_tex;
+    id<MTLTexture> svt_normal_tex;
     uint32_t svt_atlas_w;
     uint32_t svt_atlas_h;
+    uint32_t svt_normal_w;
+    uint32_t svt_normal_h;
     uint32_t svt_resident_pages;
     bool svt_uploaded;
+    bool svt_normal_uploaded;
 
-    // Pre-allocated 2-slot FrameRing (ZERO per-frame malloc/newBufferWithBytes!)
+    // Persistent GPU Particles & GPU XPBD Cloth Buffers
+    id<MTLBuffer> particles_buf;
+    id<MTLBuffer> cloth_particles_buf;
+    PoraParticleEmitterGpu emitters[PORA_MAX_EMITTERS];
+    uint32_t emitter_count;
+
+    // Pre-allocated 2-slot FrameRing
     PoraFrameRingSlot ring[PORA_FRAME_RING_SLOTS];
     uint64_t frame_seq;
 
-    // Headless PNG target cache (reused across calls!)
+    // Headless PNG target cache
     PoraTargetSet headless_targets;
 
-    // VSM cache hit tracking across frames
+    // Static VSM cache & page hit tracking
+    uint64_t cached_vsm_hash;
+    bool has_cached_vsm;
     uint32_t prev_vsm_flags[PORA_VSM_PAGES];
     float prev_sun_dir[3];
     bool has_prev_vsm;
 
-    // Last readback telemetry (for async interactive mode)
+    // Last readback telemetry
     uint32_t last_clusters_drawn;
     uint32_t last_clusters_culled;
     uint32_t last_vsm_hit_pct;
+    uint32_t last_pass_us[8];
     uint32_t vram_used_kb;
     bool ready;
 } PoraMetalCtx;
 
-// Load offline .metallib first (0 runtime compile!), else Slang .slang.metal text
+static void init_cloth_particles(PoraClothParticleGpu *dst, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t row = i / 8u;
+        uint32_t col = i % 8u;
+        float x = ((float)col - 3.5f) * 0.22f;
+        float y = 3.85f - (float)row * 0.22f;
+        float z = -0.68f;
+        float inv_m = (row == 0u) ? 0.0f : 1.0f;
+        dst[i] = (PoraClothParticleGpu){
+            .pos_inv_mass = {x, y, z, inv_m},
+            .prev_pos_pad = {x, y, z, (float)col * 0.7f + (float)row * 0.35f},
+        };
+    }
+}
+
 static id<MTLLibrary> load_slang_metal_library(id<MTLDevice> dev, const char *stem, uint32_t *compile_counter) {
-    NSArray<NSString *> *prefixes = @[
-        @"out/shaders",
-        @"../out/shaders",
-        @"../../out/shaders"
-    ];
     NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *prefixes = @[@"out/shaders", @"../out/shaders", @"../../out/shaders"];
     NSError *err = nil;
 
-    // 1. Prefer offline precompiled .metallib (0.0 ms runtime JIT!)
     for (NSString *dir in prefixes) {
         NSString *mlib = [NSString stringWithFormat:@"%@/%s.metallib", dir, stem];
         if ([fm fileExistsAtPath:mlib]) {
@@ -471,8 +571,6 @@ static id<MTLLibrary> load_slang_metal_library(id<MTLDevice> dev, const char *st
             if (lib) return lib;
         }
     }
-
-    // 2. Fallback: load Slang-compiled .slang.metal MSL source
     for (NSString *dir in prefixes) {
         NSString *msl = [NSString stringWithFormat:@"%@/%s.slang.metal", dir, stem];
         if ([fm fileExistsAtPath:msl]) {
@@ -491,34 +589,21 @@ static id<MTLLibrary> load_slang_metal_library(id<MTLDevice> dev, const char *st
     return nil;
 }
 
-static id<MTLRenderPipelineState> build_render_pso(
-    PoraMetalCtx *ctx,
-    MTLRenderPipelineDescriptor *desc,
-    bool *archive_dirty
-) {
+static id<MTLRenderPipelineState> build_render_pso(PoraMetalCtx *ctx, MTLRenderPipelineDescriptor *desc, bool *archive_dirty) {
     NSError *err = nil;
-    if (ctx->bin_archive) {
-        desc.binaryArchives = @[ctx->bin_archive];
-    }
+    if (ctx->bin_archive) desc.binaryArchives = @[ctx->bin_archive];
     id<MTLRenderPipelineState> pso = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
     if (!pso) {
         fprintf(stderr, "pora_metal: render PSO failed: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
         return nil;
     }
     if (ctx->bin_archive && archive_dirty) {
-        if ([ctx->bin_archive addRenderPipelineFunctionsWithDescriptor:desc error:nil]) {
-            *archive_dirty = true;
-        }
+        if ([ctx->bin_archive addRenderPipelineFunctionsWithDescriptor:desc error:nil]) *archive_dirty = true;
     }
     return pso;
 }
 
-static id<MTLComputePipelineState> build_compute_pso(
-    PoraMetalCtx *ctx,
-    id<MTLLibrary> lib,
-    NSString *fn_name,
-    bool *archive_dirty
-) {
+static id<MTLComputePipelineState> build_compute_pso(PoraMetalCtx *ctx, id<MTLLibrary> lib, NSString *fn_name, bool *archive_dirty) {
     id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
     if (!fn) {
         fprintf(stderr, "pora_metal: missing compute function %s\n", fn_name.UTF8String);
@@ -526,23 +611,15 @@ static id<MTLComputePipelineState> build_compute_pso(
     }
     MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
     desc.computeFunction = fn;
-    if (ctx->bin_archive) {
-        desc.binaryArchives = @[ctx->bin_archive];
-    }
+    if (ctx->bin_archive) desc.binaryArchives = @[ctx->bin_archive];
     NSError *err = nil;
-    id<MTLComputePipelineState> pso = [ctx->device newComputePipelineStateWithDescriptor:desc
-                                                                                 options:MTLPipelineOptionNone
-                                                                              reflection:nil
-                                                                                   error:&err];
+    id<MTLComputePipelineState> pso = [ctx->device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
     if (!pso) {
-        fprintf(stderr, "pora_metal: compute PSO %s failed: %s\n",
-                fn_name.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+        fprintf(stderr, "pora_metal: compute PSO %s failed: %s\n", fn_name.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
         return nil;
     }
     if (ctx->bin_archive && archive_dirty) {
-        if ([ctx->bin_archive addComputePipelineFunctionsWithDescriptor:desc error:nil]) {
-            *archive_dirty = true;
-        }
+        if ([ctx->bin_archive addComputePipelineFunctionsWithDescriptor:desc error:nil]) *archive_dirty = true;
     }
     return pso;
 }
@@ -557,8 +634,63 @@ static id<MTLTexture> make_1x1_rgba8(id<MTLDevice> dev, uint8_t r, uint8_t g, ui
     return tex;
 }
 
+static void attach_compute_ts(PoraMetalCtx *ctx, MTLComputePassDescriptor *cpd, PoraFrameRingSlot *slot, NSUInteger s_idx, NSUInteger e_idx) {
+    if (!ctx->has_gpu_timestamps || !slot->ts_sample_buf) return;
+    cpd.sampleBufferAttachments[0].sampleBuffer = slot->ts_sample_buf;
+    cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = s_idx;
+    cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = e_idx;
+}
+
+static void attach_render_ts(PoraMetalCtx *ctx, MTLRenderPassDescriptor *rpd, PoraFrameRingSlot *slot, NSUInteger s_idx, NSUInteger e_idx) {
+    if (!ctx->has_gpu_timestamps || !slot->ts_sample_buf) return;
+    rpd.sampleBufferAttachments[0].sampleBuffer = slot->ts_sample_buf;
+    rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = s_idx;
+    rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+    rpd.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+    rpd.sampleBufferAttachments[0].endOfFragmentSampleIndex = e_idx;
+}
+
+static void attach_render_frag_ts(PoraMetalCtx *ctx, MTLRenderPassDescriptor *rpd, PoraFrameRingSlot *slot, NSUInteger s_idx, NSUInteger e_idx) {
+    if (!ctx->has_gpu_timestamps || !slot->ts_sample_buf) return;
+    rpd.sampleBufferAttachments[0].sampleBuffer = slot->ts_sample_buf;
+    rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = MTLCounterDontSample;
+    rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+    rpd.sampleBufferAttachments[0].startOfFragmentSampleIndex = s_idx;
+    rpd.sampleBufferAttachments[0].endOfFragmentSampleIndex = e_idx;
+}
+
+static void resolve_slot_timestamps(PoraMetalCtx *ctx, PoraFrameRingSlot *slot, uint64_t total_gpu_us) {
+    memset(slot->last_pass_us, 0, sizeof(slot->last_pass_us));
+    if (!ctx->has_gpu_timestamps || !slot->ts_sample_buf) return;
+    NSData *data = [slot->ts_sample_buf resolveCounterRange:NSMakeRange(0, PORA_TS_SAMPLE_COUNT)];
+    if (!data || data.length < PORA_TS_SAMPLE_COUNT * sizeof(MTLCounterResultTimestamp)) return;
+    const MTLCounterResultTimestamp *ts = (const MTLCounterResultTimestamp *)data.bytes;
+
+    uint64_t deltas[8] = {0};
+    uint64_t min_t = UINT64_MAX, max_t = 0;
+    for (int i = 0; i < 8; i++) {
+        uint64_t t0 = ts[i * 2].timestamp;
+        uint64_t t1 = ts[i * 2 + 1].timestamp;
+        if (t0 != MTLCounterErrorValue && t1 != MTLCounterErrorValue && t1 > t0) {
+            deltas[i] = t1 - t0;
+            if (t0 < min_t) min_t = t0;
+            if (t1 > max_t) max_t = t1;
+        }
+    }
+    uint64_t wall_span = (max_t > min_t) ? (max_t - min_t) : 0;
+    if (wall_span > 0 && total_gpu_us > 0) {
+        double scale = (double)total_gpu_us / (double)wall_span;
+        for (int i = 0; i < 8; i++) {
+            uint64_t us = (uint64_t)llround((double)deltas[i] * scale);
+            if (deltas[i] > 0 && us == 0) us = 1;
+            slot->last_pass_us[i] = (uint32_t)(us > UINT32_MAX ? UINT32_MAX : us);
+        }
+    }
+    memcpy(ctx->last_pass_us, slot->last_pass_us, sizeof(ctx->last_pass_us));
+}
+
 static void ensure_target_set(PoraMetalCtx *ctx, PoraTargetSet *ts, uint32_t w, uint32_t h, bool need_png_out) {
-    if (ts->width == w && ts->height == h && ts->scene_depth_tex && (!need_png_out || ts->png_out_tex)) {
+    if (ts->width == w && ts->height == h && ts->scene_depth_tex && ts->ssr_tex && (!need_png_out || ts->png_out_tex)) {
         return;
     }
     ts->width = w;
@@ -571,7 +703,6 @@ static void ensure_target_set(PoraMetalCtx *ctx, PoraTargetSet *ts, uint32_t w, 
     d1.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     ts->scene_depth_tex = [ctx->device newTextureWithDescriptor:d1];
 
-    // 4x MSAA Memoryless HDR + Depth targets (zero VRAM cost on Apple Silicon TBDR!)
     MTLTextureDescriptor *hm = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];
     hm.textureType = MTLTextureType2DMultisample;
     hm.sampleCount = 4;
@@ -594,11 +725,12 @@ static void ensure_target_set(PoraMetalCtx *ctx, PoraTargetSet *ts, uint32_t w, 
 
     uint32_t hw = (w + 1u) / 2u; if (hw < 1u) hw = 1u;
     uint32_t hh = (h + 1u) / 2u; if (hh < 1u) hh = 1u;
-    MTLTextureDescriptor *gi = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:hw height:hh mipmapped:NO];
-    gi.storageMode = MTLStorageModePrivate;
-    gi.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    ts->gi_ao_raw_tex = [ctx->device newTextureWithDescriptor:gi];
-    ts->gi_ao_merged_tex = [ctx->device newTextureWithDescriptor:gi];
+    MTLTextureDescriptor *half_d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:hw height:hh mipmapped:NO];
+    half_d.storageMode = MTLStorageModePrivate;
+    half_d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    ts->gi_ao_raw_tex = [ctx->device newTextureWithDescriptor:half_d];
+    ts->gi_ao_merged_tex = [ctx->device newTextureWithDescriptor:half_d];
+    ts->ssr_tex = [ctx->device newTextureWithDescriptor:half_d];
 
     uint32_t mw = hw, mh = hh;
     for (uint32_t m = 0; m < PORA_BLOOM_MIPS; m++) {
@@ -620,13 +752,13 @@ static void ensure_target_set(PoraMetalCtx *ctx, PoraTargetSet *ts, uint32_t w, 
         ts->png_out_tex = [ctx->device newTextureWithDescriptor:po];
     }
 
-    // Track honest approximate VRAM usage (in KiB)
-    uint64_t bytes = (uint64_t)PORA_VSM_DIM * PORA_VSM_DIM * 4ull // VSM D32F
+    uint64_t bytes = (uint64_t)PORA_VSM_DIM * PORA_VSM_DIM * 8ull // Static + Active VSM D32F
         + (uint64_t)w * h * (4ull + 8ull * 2ull)                 // scene depth + 2x HDR
-        + (uint64_t)hw * hh * (8ull * 2ull + 8ull * 3ull)        // GI/AO + bloom chain
+        + (uint64_t)hw * hh * (8ull * 3ull + 8ull * 3ull)        // GI/AO + SSR + bloom chain
         + (need_png_out ? (uint64_t)w * h * 4ull : 0ull)
         + (uint64_t)ctx->svt_atlas_w * ctx->svt_atlas_h * 4ull
-        + 2ull * 1024ull * 1024ull;                              // FrameRing + geometry buffers
+        + (uint64_t)ctx->svt_normal_w * ctx->svt_normal_h * 4ull
+        + 3ull * 1024ull * 1024ull;                              // FrameRing + particles + geometry buffers
     ctx->vram_used_kb = (uint32_t)(bytes / 1024ull);
 }
 
@@ -639,7 +771,7 @@ static PoraMetalCtx *get_ctx(void) {
     ctx.queue = [ctx.device newCommandQueue];
     if (!ctx.queue) return NULL;
 
-    // 1. Open or create persistent MTLBinaryArchive PSO cache (auto-invalidate if any shader is newer)
+    // 1. Persistent MTLBinaryArchive PSO cache (auto-invalidates if any of the 7 Slang modules is newer)
     NSFileManager *fm = [NSFileManager defaultManager];
     if ([fm fileExistsAtPath:@"out/shaders"]) {
         ctx.archive_path = @"out/shaders/pora_metal_pso_cache.bin";
@@ -650,12 +782,12 @@ static PoraMetalCtx *get_ctx(void) {
     bool archive_existed = [fm fileExistsAtPath:ctx.archive_path];
     if (archive_existed) {
         NSDate *cache_mtime = [[fm attributesOfItemAtPath:ctx.archive_path error:nil] fileModificationDate];
-        const char *stems[6] = {
+        const char *stems[7] = {
             "mega_geometry", "vsm_shadow", "hiz_downsample",
-            "arena_pbr", "radiance_cascades_gi", "post_agx_bloom"
+            "arena_pbr", "radiance_cascades_gi", "gpu_particles", "post_agx_bloom"
         };
         bool stale = (cache_mtime == nil);
-        for (int si = 0; si < 6 && !stale; si++) {
+        for (int si = 0; si < 7 && !stale; si++) {
             NSString *mp = [NSString stringWithFormat:@"out/shaders/%s.slang.metal", stems[si]];
             NSDate *sm = [[fm attributesOfItemAtPath:mp error:nil] fileModificationDate];
             if (sm && [sm compare:cache_mtime] == NSOrderedDescending) stale = true;
@@ -677,13 +809,14 @@ static PoraMetalCtx *get_ctx(void) {
         archive_existed = false;
     }
 
-    // 2. Load all 6 Slang-compiled Metal shader libraries (+ Metal util library for depth prepass & indirect builder)
+    // 2. Load all 7 Slang-compiled Metal shader libraries + util library
     uint32_t lib_compiles = 0u;
     id<MTLLibrary> lib_mega = load_slang_metal_library(ctx.device, "mega_geometry", &lib_compiles);
     id<MTLLibrary> lib_vsm  = load_slang_metal_library(ctx.device, "vsm_shadow", &lib_compiles);
     id<MTLLibrary> lib_hiz  = load_slang_metal_library(ctx.device, "hiz_downsample", &lib_compiles);
     id<MTLLibrary> lib_pbr  = load_slang_metal_library(ctx.device, "arena_pbr", &lib_compiles);
     id<MTLLibrary> lib_gi   = load_slang_metal_library(ctx.device, "radiance_cascades_gi", &lib_compiles);
+    id<MTLLibrary> lib_part = load_slang_metal_library(ctx.device, "gpu_particles", &lib_compiles);
     id<MTLLibrary> lib_post = load_slang_metal_library(ctx.device, "post_agx_bloom", &lib_compiles);
 
     NSError *err = nil;
@@ -695,7 +828,6 @@ static PoraMetalCtx *get_ctx(void) {
         return NULL;
     }
 
-    // Unified 32-byte VertexGpu vertex descriptor at bufferIndex 10 (zero conflict with Slang slots 0..9!)
     MTLVertexDescriptor *vd = [[MTLVertexDescriptor alloc] init];
     vd.attributes[0].format = MTLVertexFormatFloat4;
     vd.attributes[0].offset = 0;
@@ -707,8 +839,7 @@ static PoraMetalCtx *get_ctx(void) {
     vd.layouts[10].stepFunction = MTLVertexStepFunctionPerVertex;
 
     bool archive_dirty = false;
-    if (lib_mega && lib_vsm && lib_pbr && lib_gi && lib_post) {
-        // Graphics PSOs
+    if (lib_mega && lib_vsm && lib_pbr && lib_gi && lib_part && lib_post) {
         MTLRenderPipelineDescriptor *vsmDesc = [[MTLRenderPipelineDescriptor alloc] init];
         vsmDesc.vertexFunction = [lib_vsm newFunctionWithName:@"vsm_depth_vs"];
         vsmDesc.vertexDescriptor = vd;
@@ -738,6 +869,20 @@ static PoraMetalCtx *get_ctx(void) {
         meshDesc.rasterSampleCount = 4;
         ctx.mesh_hdr_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
 
+        // Pass 5B Additive HDR Emissive Billboards (preserves hdr_scene.a SSR mask!)
+        MTLRenderPipelineDescriptor *partDesc = [[MTLRenderPipelineDescriptor alloc] init];
+        partDesc.vertexFunction = [lib_part newFunctionWithName:@"particle_vs"];
+        partDesc.fragmentFunction = [lib_part newFunctionWithName:@"particle_fs"];
+        partDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        partDesc.colorAttachments[0].blendingEnabled = YES;
+        partDesc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        partDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+        partDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+        partDesc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        partDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        partDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        ctx.particle_hdr_pso = build_render_pso(&ctx, partDesc, &archive_dirty);
+
         MTLRenderPipelineDescriptor *postDesc = [[MTLRenderPipelineDescriptor alloc] init];
         postDesc.vertexFunction = [lib_post newFunctionWithName:@"post_agx_vs"];
         postDesc.fragmentFunction = [lib_post newFunctionWithName:@"post_agx_fs"];
@@ -747,25 +892,28 @@ static PoraMetalCtx *get_ctx(void) {
         postDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         ctx.post_bgra_pso = build_render_pso(&ctx, postDesc, &archive_dirty);
 
-        // Compute PSOs
         ctx.mega_cull_pso         = build_compute_pso(&ctx, lib_mega, @"mega_cull_cs", &archive_dirty);
         ctx.megalights_restir_pso = build_compute_pso(&ctx, lib_mega, @"megalights_restir_cs", &archive_dirty);
+        ctx.xpbd_cloth_pso        = build_compute_pso(&ctx, lib_mega, @"xpbd_cloth_cs", &archive_dirty);
         ctx.vsm_feedback_pso      = build_compute_pso(&ctx, lib_vsm,  @"vsm_feedback_cs", &archive_dirty);
         ctx.rc_gtao_pso           = build_compute_pso(&ctx, lib_gi,   @"rc_gtao_cs", &archive_dirty);
         ctx.rc_merge_pso          = build_compute_pso(&ctx, lib_gi,   @"rc_cascade_merge_cs", &archive_dirty);
+        ctx.particle_sim_pso      = build_compute_pso(&ctx, lib_part, @"particle_sim_cs", &archive_dirty);
+        ctx.ssr_trace_pso         = build_compute_pso(&ctx, lib_post, @"ssr_trace_cs", &archive_dirty);
         ctx.bloom_down_pso        = build_compute_pso(&ctx, lib_post, @"bloom_downsample_cs", &archive_dirty);
         ctx.bloom_up_pso          = build_compute_pso(&ctx, lib_post, @"bloom_upsample_cs", &archive_dirty);
         ctx.hiz_down_pso          = build_compute_pso(&ctx, lib_hiz ? lib_hiz : lib_util, @"hiz_downsample_cs", &archive_dirty);
         ctx.build_indirect_pso    = build_compute_pso(&ctx, lib_util, @"build_indirect_args_cs", &archive_dirty);
 
         ctx.full_pipeline_ready = (ctx.vsm_pso && ctx.depth_prepass_pso && ctx.sky_hdr_pso && ctx.mesh_hdr_pso
-            && ctx.post_rgba_pso && ctx.post_bgra_pso && ctx.mega_cull_pso && ctx.megalights_restir_pso
+            && ctx.particle_hdr_pso && ctx.post_rgba_pso && ctx.post_bgra_pso
+            && ctx.mega_cull_pso && ctx.megalights_restir_pso && ctx.xpbd_cloth_pso
             && ctx.vsm_feedback_pso && ctx.rc_gtao_pso && ctx.rc_merge_pso
+            && ctx.particle_sim_pso && ctx.ssr_trace_pso
             && ctx.bloom_down_pso && ctx.bloom_up_pso && ctx.hiz_down_pso && ctx.build_indirect_pso);
     }
 
     if (!ctx.full_pipeline_ready) {
-        // Minimal fallback if invoked outside workspace root without out/shaders/
         id<MTLLibrary> fb_lib = [ctx.device newLibraryWithSource:[NSString stringWithUTF8String:kPoraFallbackArenaMetalCStr]
                                                          options:nil
                                                            error:&err];
@@ -790,10 +938,9 @@ static PoraMetalCtx *get_ctx(void) {
     if (ctx.bin_archive && archive_dirty) {
         [ctx.bin_archive serializeToURL:[NSURL fileURLWithPath:ctx.archive_path] error:nil];
     }
-    // Honest PSO compile metric: 0 if offline .metallib + binary archive hit, else exact count compiled at init
     ctx.init_pso_compiles = (lib_compiles == 0u && archive_existed) ? 0u : lib_compiles;
 
-    // 3. Depth stencil states + Linear clamp sampler
+    // 3. Depth stencil states + Linear clamp sampler + Hardware GPU timestamp counter set
     MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
     dsd.depthCompareFunction = MTLCompareFunctionLessEqual;
     dsd.depthWriteEnabled = YES;
@@ -810,18 +957,32 @@ static PoraMetalCtx *get_ctx(void) {
     smp.tAddressMode = MTLSamplerAddressModeClampToEdge;
     ctx.linear_clamp_sampler = [ctx.device newSamplerStateWithDescriptor:smp];
 
-    // 4. Persistent 2048x2048 D32F VSM Atlas + 1x1 fallback textures
+    id<MTLCounterSet> ts_counter_set = nil;
+    if ([ctx.device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        for (id<MTLCounterSet> cs in ctx.device.counterSets) {
+            if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                ts_counter_set = cs;
+                break;
+            }
+        }
+    }
+    ctx.has_gpu_timestamps = (ts_counter_set != nil);
+
+    // 4. Persistent Static + Active 2048x2048 D32F VSM Atlases + 1x1 fallback textures
     MTLTextureDescriptor *vsm_td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                                                       width:PORA_VSM_DIM
                                                                                      height:PORA_VSM_DIM
                                                                                   mipmapped:NO];
     vsm_td.storageMode = MTLStorageModePrivate;
     vsm_td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    ctx.vsm_static_depth_tex = [ctx.device newTextureWithDescriptor:vsm_td];
     ctx.vsm_depth_tex = [ctx.device newTextureWithDescriptor:vsm_td];
     ctx.fallback_white_tex = make_1x1_rgba8(ctx.device, 255, 255, 255, 255);
     ctx.fallback_black_tex = make_1x1_rgba8(ctx.device, 0, 0, 0, 0);
+    ctx.fallback_normal_tex = make_1x1_rgba8(ctx.device, 128, 128, 255, 128);
     ctx.svt_atlas_tex = ctx.fallback_white_tex;
     ctx.svt_indirection_tex = ctx.fallback_black_tex;
+    ctx.svt_normal_tex = ctx.fallback_normal_tex;
 
     // 5. Build built-in 6-mesh 32B VertexGpu + MeshletClusterGpu fallback pool
     BuiltinPoolBuilder bpb = {0};
@@ -834,6 +995,10 @@ static PoraMetalCtx *get_ctx(void) {
 
     memcpy(ctx.builtin_meshes, bpb.meshes, sizeof(ctx.builtin_meshes));
     ctx.builtin_cluster_count = bpb.c_count;
+    ctx.builtin_clusters_cpu = (PoraMeshletClusterGpu *)malloc((size_t)bpb.c_count * sizeof(PoraMeshletClusterGpu));
+    if (ctx.builtin_clusters_cpu) {
+        memcpy(ctx.builtin_clusters_cpu, bpb.clusters, (size_t)bpb.c_count * sizeof(PoraMeshletClusterGpu));
+    }
     ctx.builtin_vbuf = [ctx.device newBufferWithBytes:bpb.verts length:(size_t)bpb.v_count * sizeof(PoraVertexGpu) options:MTLResourceStorageModeShared];
     ctx.builtin_ibuf = [ctx.device newBufferWithBytes:bpb.indices length:(size_t)bpb.i_count * sizeof(uint32_t) options:MTLResourceStorageModeShared];
     ctx.builtin_cbuf = [ctx.device newBufferWithBytes:bpb.clusters length:(size_t)bpb.c_count * sizeof(PoraMeshletClusterGpu) options:MTLResourceStorageModeShared];
@@ -842,31 +1007,54 @@ static PoraMetalCtx *get_ctx(void) {
     free(bpb.indices);
     free(bpb.clusters);
 
+    // Persistent GPU particles & GPU cloth buffers
+    ctx.particles_buf = [ctx.device newBufferWithLength:PORA_MAX_PARTICLES * sizeof(PoraParticleGpu) options:MTLResourceStorageModeShared];
+    memset(ctx.particles_buf.contents, 0, PORA_MAX_PARTICLES * sizeof(PoraParticleGpu));
+    ctx.cloth_particles_buf = [ctx.device newBufferWithLength:PORA_GPU_CLOTH_VERTS * sizeof(PoraClothParticleGpu) options:MTLResourceStorageModeShared];
+    init_cloth_particles((PoraClothParticleGpu *)ctx.cloth_particles_buf.contents, PORA_GPU_CLOTH_VERTS);
+
     // 6. Pre-allocate 2-slot FrameRing buffers (ZERO per-frame malloc/newBufferWithBytes!)
     for (uint32_t s = 0; s < PORA_FRAME_RING_SLOTS; s++) {
         PoraFrameRingSlot *r = &ctx.ring[s];
-        r->uniform_buf           = [ctx.device newBufferWithLength:sizeof(PoraFrameUniforms) options:MTLResourceStorageModeShared];
-        r->instance_buf          = [ctx.device newBufferWithLength:PORA_MAX_INSTANCES * sizeof(PoraDrawInstance) options:MTLResourceStorageModeShared];
-        r->light_buf             = [ctx.device newBufferWithLength:PORA_MAX_LIGHTS * sizeof(PoraPointLightGpu) options:MTLResourceStorageModeShared];
-        r->cull_uniform_buf      = [ctx.device newBufferWithLength:sizeof(PoraMegaCullUniforms) options:MTLResourceStorageModeShared];
-        r->restir_uniform_buf    = [ctx.device newBufferWithLength:sizeof(PoraMegaCullUniforms) options:MTLResourceStorageModeShared];
+        r->uniform_buf               = [ctx.device newBufferWithLength:sizeof(PoraFrameUniforms) options:MTLResourceStorageModeShared];
+        r->instance_buf              = [ctx.device newBufferWithLength:PORA_MAX_INSTANCES * sizeof(PoraDrawInstance) options:MTLResourceStorageModeShared];
+        r->light_buf                 = [ctx.device newBufferWithLength:PORA_MAX_LIGHTS * sizeof(PoraPointLightGpu) options:MTLResourceStorageModeShared];
+        r->cull_uniform_buf          = [ctx.device newBufferWithLength:sizeof(PoraMegaCullUniforms) options:MTLResourceStorageModeShared];
+        r->restir_uniform_buf        = [ctx.device newBufferWithLength:sizeof(PoraMegaCullUniforms) options:MTLResourceStorageModeShared];
         r->restir_spatial_uniform_buf = [ctx.device newBufferWithLength:sizeof(PoraMegaCullUniforms) options:MTLResourceStorageModeShared];
-        r->indirect_cluster_buf  = [ctx.device newBufferWithLength:PORA_MAX_INDIRECT_CMDS * sizeof(PoraIndirectClusterCmd) options:MTLResourceStorageModeShared];
-        r->draw_counter_buf      = [ctx.device newBufferWithLength:64u options:MTLResourceStorageModeShared];
-        r->bucket_info_buf       = [ctx.device newBufferWithLength:PORA_MAX_MESH_SLOTS * sizeof(PoraMeshBucketInfo) options:MTLResourceStorageModeShared];
-        r->indirect_draw_args_buf = [ctx.device newBufferWithLength:PORA_MAX_INDIRECT_CMDS * sizeof(MTLDrawIndexedPrimitivesIndirectArguments) options:MTLResourceStorageModeShared];
-        r->vsm_page_flags_buf    = [ctx.device newBufferWithLength:PORA_VSM_PAGES * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        r->restir_tmp_buf        = [ctx.device newBufferWithLength:PORA_RESTIR_TILES * sizeof(PoraLightReservoirGpu) options:MTLResourceStorageModeShared];
-        r->restir_buf            = [ctx.device newBufferWithLength:PORA_RESTIR_TILES * sizeof(PoraLightReservoirGpu) options:MTLResourceStorageModeShared];
-        r->hiz_buf               = [ctx.device newBufferWithLength:PORA_RESTIR_TILES * sizeof(float) options:MTLResourceStorageModeShared];
-        r->tile_depth_buf        = [ctx.device newBufferWithLength:PORA_RESTIR_TILES * sizeof(float) options:MTLResourceStorageModeShared];
-        r->dummy_cloth_buf       = [ctx.device newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        r->world_clusters_buf        = [ctx.device newBufferWithLength:PORA_MAX_INDIRECT_CMDS * sizeof(PoraMeshletClusterGpu) options:MTLResourceStorageModeShared];
+        r->world_to_pool_buf         = [ctx.device newBufferWithLength:PORA_MAX_INDIRECT_CMDS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        r->pool_to_mesh_buf          = [ctx.device newBufferWithLength:PORA_MAX_POOL_CLUSTERS * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        r->indirect_cluster_buf      = [ctx.device newBufferWithLength:PORA_MAX_INDIRECT_CMDS * sizeof(PoraIndirectClusterCmd) options:MTLResourceStorageModeShared];
+        r->draw_counter_buf          = [ctx.device newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        r->bucket_info_buf           = [ctx.device newBufferWithLength:PORA_MAX_MESH_SLOTS * sizeof(PoraMeshBucketInfo) options:MTLResourceStorageModeShared];
+        r->indirect_draw_args_buf    = [ctx.device newBufferWithLength:PORA_MAX_MESH_SLOTS * sizeof(MTLDrawIndexedPrimitivesIndirectArguments) options:MTLResourceStorageModeShared];
+        r->cluster_indirect_args_buf = [ctx.device newBufferWithLength:PORA_MAX_POOL_CLUSTERS * sizeof(MTLDrawIndexedPrimitivesIndirectArguments) options:MTLResourceStorageModeShared];
+        r->vsm_page_flags_buf        = [ctx.device newBufferWithLength:PORA_VSM_PAGES * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        r->restir_tmp_buf            = [ctx.device newBufferWithLength:PORA_RESTIR_TILES * sizeof(PoraLightReservoirGpu) options:MTLResourceStorageModeShared];
+        r->restir_buf                = [ctx.device newBufferWithLength:PORA_RESTIR_TILES * sizeof(PoraLightReservoirGpu) options:MTLResourceStorageModeShared];
+        r->hiz_buf                   = [ctx.device newBufferWithLength:PORA_RESTIR_TILES * sizeof(float) options:MTLResourceStorageModeShared];
+        r->tile_depth_buf            = [ctx.device newBufferWithLength:PORA_RESTIR_TILES * sizeof(float) options:MTLResourceStorageModeShared];
+        r->particle_sim_ubuf         = [ctx.device newBufferWithLength:sizeof(PoraParticleSimUniforms) options:MTLResourceStorageModeShared];
+        r->emitter_buf               = [ctx.device newBufferWithLength:PORA_MAX_EMITTERS * sizeof(PoraParticleEmitterGpu) options:MTLResourceStorageModeShared];
+        r->particle_alive_buf        = [ctx.device newBufferWithLength:16u options:MTLResourceStorageModeShared];
 
         memset(r->restir_tmp_buf.contents, 0, PORA_RESTIR_TILES * sizeof(PoraLightReservoirGpu));
         memset(r->restir_buf.contents, 0, PORA_RESTIR_TILES * sizeof(PoraLightReservoirGpu));
+        memset(r->emitter_buf.contents, 0, PORA_MAX_EMITTERS * sizeof(PoraParticleEmitterGpu));
         float *hz = (float *)r->hiz_buf.contents;
         float *td = (float *)r->tile_depth_buf.contents;
         for (uint32_t i = 0; i < PORA_RESTIR_TILES; i++) { hz[i] = 1.0f; td[i] = 1.0f; }
+
+        if (ts_counter_set) {
+            MTLCounterSampleBufferDescriptor *csbd = [[MTLCounterSampleBufferDescriptor alloc] init];
+            csbd.counterSet = ts_counter_set;
+            csbd.sampleCount = PORA_TS_SAMPLE_COUNT;
+            csbd.storageMode = MTLStorageModeShared;
+            csbd.label = @"PoraPassTimestamps";
+            r->ts_sample_buf = [ctx.device newCounterSampleBufferWithDescriptor:csbd error:nil];
+            if (!r->ts_sample_buf) ctx.has_gpu_timestamps = false;
+        }
     }
 
     ctx.ready = true;
@@ -889,10 +1077,7 @@ static int save_rgba_png(const uint8_t *rgba, uint32_t w, uint32_t h, const char
     NSString *nsPath = [NSString stringWithUTF8String:path];
     NSURL *url = [NSURL fileURLWithPath:nsPath];
     CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
-    if (!dest) {
-        CGImageRelease(img);
-        return -12;
-    }
+    if (!dest) { CGImageRelease(img); return -12; }
     CGImageDestinationAddImage(dest, img, NULL);
     bool ok = CGImageDestinationFinalize(dest);
     CFRelease(dest);
@@ -901,9 +1086,9 @@ static int save_rgba_png(const uint8_t *rgba, uint32_t w, uint32_t h, const char
 }
 
 // =============================================================================
-// Full Wave 4 7-Pass GPU-Driven Frame Encoder (Zero Per-Frame Allocations!)
+// Full Wave 5 8-Pass GPU-Driven Frame Encoder (Zero Per-Frame Allocations!)
 // =============================================================================
-static int encode_wave4_frame(
+static int encode_wave5_frame(
     PoraMetalCtx *ctx,
     id<MTLCommandBuffer> cb,
     PoraTargetSet *ts,
@@ -923,17 +1108,22 @@ static int encode_wave4_frame(
     const bool use_uploaded_pool = (ctx->pool_mesh_count > 0u && ctx->pool_vbuf && ctx->pool_ibuf && ctx->pool_cbuf);
     const uint32_t mesh_count = use_uploaded_pool ? ctx->pool_mesh_count : PORA_BUILTIN_MESH_COUNT;
     const PoraMeshDescriptorGpu *mesh_descs = use_uploaded_pool ? ctx->pool_meshes : ctx->builtin_meshes;
-    const uint32_t total_clusters = use_uploaded_pool ? ctx->pool_cluster_count : ctx->builtin_cluster_count;
+    const PoraMeshletClusterGpu *pool_clusters = (use_uploaded_pool && ctx->pool_clusters_cpu && ctx->pool_cluster_count > 0u)
+        ? ctx->pool_clusters_cpu : ctx->builtin_clusters_cpu;
+    const uint32_t raw_pool_clusters = (use_uploaded_pool && ctx->pool_clusters_cpu && ctx->pool_cluster_count > 0u)
+        ? ctx->pool_cluster_count : ctx->builtin_cluster_count;
+    const uint32_t pool_cluster_count = raw_pool_clusters > PORA_MAX_POOL_CLUSTERS ? PORA_MAX_POOL_CLUSTERS : raw_pool_clusters;
     id<MTLBuffer> active_vbuf = use_uploaded_pool ? ctx->pool_vbuf : ctx->builtin_vbuf;
     id<MTLBuffer> active_ibuf = use_uploaded_pool ? ctx->pool_ibuf : ctx->builtin_ibuf;
-    id<MTLBuffer> active_cbuf = use_uploaded_pool ? ctx->pool_cbuf : ctx->builtin_cbuf;
 
-    // 1. Copy uniforms into pre-allocated FrameRing buffer & stamp exact active Wave 4 render_flags
+    // 1. Copy uniforms into FrameRing & stamp exact active Wave 5 render_flags
     PoraFrameUniforms u_gpu = *uniforms;
     uint32_t active_flags = ctx->full_pipeline_ready
-        ? (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST)
+        ? (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST
+           | PORA_FLAG_GPU_PARTICLES | PORA_FLAG_SSR | PORA_FLAG_CLUSTER_INDIRECT)
         : 0u;
     if (ctx->svt_uploaded) active_flags |= PORA_FLAG_SVT_ATLAS;
+    if (ctx->svt_normal_uploaded) active_flags |= PORA_FLAG_SVT_NORMAL;
     u_gpu.svt_params[3] = (float)active_flags;
     u_gpu.viewport_counts[0] = (float)ts->width;
     u_gpu.viewport_counts[1] = (float)ts->height;
@@ -941,8 +1131,9 @@ static int encode_wave4_frame(
     if (out_active_flags) *out_active_flags = active_flags;
     memcpy(slot->uniform_buf.contents, &u_gpu, sizeof(PoraFrameUniforms));
 
-    // 2. Zero-alloc stack bucketing of DrawInstances directly into FrameRing instance_buf (up to 64 meshes!)
-    size_t clamped_insts = instance_count > PORA_MAX_INSTANCES ? PORA_MAX_INSTANCES : instance_count;
+    // 2. Zero-alloc stack bucketing of DrawInstances directly into FrameRing instance_buf (up to 64 meshes)
+    size_t clamped_insts = (instances && instance_count > 0u)
+        ? (instance_count > PORA_MAX_INSTANCES ? PORA_MAX_INSTANCES : instance_count) : 0u;
     uint32_t counts[PORA_MAX_MESH_SLOTS] = {0};
     uint32_t offsets[PORA_MAX_MESH_SLOTS] = {0};
     uint32_t cursor[PORA_MAX_MESH_SLOTS] = {0};
@@ -958,7 +1149,7 @@ static int encode_wave4_frame(
         running += counts[m];
     }
     PoraDrawInstance *dst_insts = (PoraDrawInstance *)slot->instance_buf.contents;
-    if (clamped_insts == 0) {
+    if (clamped_insts == 0u) {
         memset(dst_insts, 0, sizeof(PoraDrawInstance));
     } else {
         for (size_t i = 0; i < clamped_insts; i++) {
@@ -968,15 +1159,18 @@ static int encode_wave4_frame(
         }
     }
 
-    // 3. Copy PointLights directly into FrameRing light_buf
-    size_t clamped_lights = light_count > PORA_MAX_LIGHTS ? PORA_MAX_LIGHTS : light_count;
-    if (clamped_lights > 0 && lights) {
+    // 3. Copy PointLights & Particle Emitters directly into FrameRing buffers
+    size_t clamped_lights = (lights && light_count > 0u)
+        ? (light_count > PORA_MAX_LIGHTS ? PORA_MAX_LIGHTS : light_count) : 0u;
+    if (clamped_lights > 0u) {
         memcpy(slot->light_buf.contents, lights, clamped_lights * sizeof(PoraPointLightGpu));
     } else {
         memset(slot->light_buf.contents, 0, sizeof(PoraPointLightGpu));
     }
+    if (ctx->emitter_count > 0u) {
+        memcpy(slot->emitter_buf.contents, ctx->emitters, (size_t)ctx->emitter_count * sizeof(PoraParticleEmitterGpu));
+    }
 
-    // Populate bucket metadata for indirect draw args
     PoraMeshBucketInfo *buckets = (PoraMeshBucketInfo *)slot->bucket_info_buf.contents;
     for (uint32_t m = 0; m < mesh_count; m++) {
         buckets[m] = (PoraMeshBucketInfo){
@@ -987,7 +1181,6 @@ static int encode_wave4_frame(
         };
     }
 
-    // Minimal fallback path ONLY if out/shaders/*.slang.metal couldn't be loaded
     if (!ctx->full_pipeline_ready) {
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = final_out_tex;
@@ -1008,7 +1201,7 @@ static int encode_wave4_frame(
         [enc setVertexBuffer:active_vbuf offset:0 atIndex:10];
         [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
         for (uint32_t m = 0; m < mesh_count; m++) {
-            if (counts[m] == 0) continue;
+            if (counts[m] == 0u) continue;
             [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                             indexCount:mesh_descs[m].index_count
@@ -1021,12 +1214,99 @@ static int encode_wave4_frame(
         return 0;
     }
 
-    // Zero GPU atomic counters & VSM page feedback flags before compute passes
+    // 4. Build world-space (instance, cluster) cull list + static VSM hash (zero heap allocations!)
+    PoraMeshletClusterGpu *w_clusters = (PoraMeshletClusterGpu *)slot->world_clusters_buf.contents;
+    uint32_t *w_to_pool = (uint32_t *)slot->world_to_pool_buf.contents;
+    uint32_t *pool_to_mesh = (uint32_t *)slot->pool_to_mesh_buf.contents;
+    MTLDrawIndexedPrimitivesIndirectArguments *cl_args = (MTLDrawIndexedPrimitivesIndirectArguments *)slot->cluster_indirect_args_buf.contents;
+    memset(cl_args, 0, (size_t)pool_cluster_count * sizeof(MTLDrawIndexedPrimitivesIndirectArguments));
+    memset(pool_to_mesh, 0, (size_t)pool_cluster_count * sizeof(uint32_t));
+
+    uint64_t static_vsm_hash = 14695981039346656037ull;
+    static_vsm_hash = fnv1a_bytes(static_vsm_hash, &u_gpu.sun_vp_col0, sizeof(pora_f32x4) * 4u);
+    static_vsm_hash = fnv1a_bytes(static_vsm_hash, &u_gpu.sun_dir_intensity, sizeof(pora_f32x4));
+    static_vsm_hash = fnv1a_bytes(static_vsm_hash, &ctx->pool_gen, sizeof(ctx->pool_gen));
+    static_vsm_hash = fnv1a_bytes(static_vsm_hash, &mesh_count, sizeof(mesh_count));
+
+    uint32_t w_cnt = 0u;
+    for (uint32_t m = 0; m < mesh_count; m++) {
+        uint32_t fc = mesh_descs[m].first_cluster;
+        uint32_t cc = mesh_descs[m].cluster_count;
+        if (fc + cc > pool_cluster_count) cc = (fc < pool_cluster_count) ? (pool_cluster_count - fc) : 0u;
+        for (uint32_t ci = 0; ci < cc; ci++) pool_to_mesh[fc + ci] = m;
+        if (counts[m] == 0u) continue;
+
+        if (m != 5u && !is_dynamic_mesh_id(m)) {
+            static_vsm_hash = fnv1a_bytes(static_vsm_hash, &m, sizeof(m));
+            static_vsm_hash = fnv1a_bytes(static_vsm_hash, &counts[m], sizeof(counts[m]));
+            // Hash only geometry transform (pos_yaw + scale_mesh, 32B) so material/emissive flicker never invalidates static VSM!
+            for (uint32_t k = 0; k < counts[m]; k++) {
+                static_vsm_hash = fnv1a_bytes(static_vsm_hash, &dst_insts[offsets[m] + k].pos_yaw, sizeof(pora_f32x4) * 2u);
+            }
+        }
+
+        for (uint32_t k = 0; k < counts[m]; k++) {
+            const PoraDrawInstance *inst = &dst_insts[offsets[m] + k];
+            float yaw = inst->pos_yaw[3];
+            float sy = sinf(yaw), cy = cosf(yaw);
+            float sx = inst->scale_mesh[0], sy_s = inst->scale_mesh[1], sz = inst->scale_mesh[2];
+            float max_s = fmaxf(fabsf(sx), fmaxf(fabsf(sy_s), fabsf(sz)));
+            if (max_s < 1e-3f) max_s = 1.0f;
+
+            for (uint32_t ci = 0; ci < cc; ci++) {
+                uint32_t pcid = fc + ci;
+                if (w_cnt < PORA_MAX_INDIRECT_CMDS) {
+                    PoraMeshletClusterGpu lc = pool_clusters[pcid];
+                    float bx = lc.bound_sphere[0] * sx, by = lc.bound_sphere[1] * sy_s, bz = lc.bound_sphere[2] * sz;
+                    float wx = bx * cy + bz * sy + inst->pos_yaw[0];
+                    float wy = by + inst->pos_yaw[1];
+                    float wz = -bx * sy + bz * cy + inst->pos_yaw[2];
+                    float wr = fmaxf(lc.bound_sphere[3] * max_s, 0.05f);
+
+                    float px = lc.lod_parent_sphere[0] * sx, py = lc.lod_parent_sphere[1] * sy_s, pz = lc.lod_parent_sphere[2] * sz;
+                    float wpx = px * cy + pz * sy + inst->pos_yaw[0];
+                    float wpy = py + inst->pos_yaw[1];
+                    float wpz = -px * sy + pz * cy + inst->pos_yaw[2];
+
+                    float ax = lc.cone_axis_cutoff[0], ay = lc.cone_axis_cutoff[1], az = lc.cone_axis_cutoff[2];
+                    float wax = ax * cy + az * sy;
+                    float waz = -ax * sy + az * cy;
+
+                    uint32_t packed = (uint32_t)fmaxf(0.0f, floorf(lc.index_lod_err[2] + 0.5f));
+                    uint32_t lod = packed & 7u;
+                    float local_pr = (packed >= 8u) ? ((float)(packed >> 3u) / 256.0f) : lc.bound_sphere[3];
+                    float world_pr = fminf(fmaxf(local_pr * max_s, wr), 8190.0f);
+                    float new_packed = (float)lod + floorf(world_pr * 256.0f + 0.5f) * 8.0f;
+
+                    w_clusters[w_cnt] = (PoraMeshletClusterGpu){
+                        .bound_sphere = {wx, wy, wz, wr},
+                        .cone_axis_cutoff = {wax, ay, waz, lc.cone_axis_cutoff[3]},
+                        .lod_parent_sphere = {wpx, wpy, wpz, lc.lod_parent_sphere[3] * max_s},
+                        .index_lod_err = {lc.index_lod_err[0], lc.index_lod_err[1], new_packed, lc.index_lod_err[3] * max_s},
+                    };
+                    w_to_pool[w_cnt] = pcid;
+                    w_cnt++;
+                } else {
+                    // Capacity overflow guard: conservatively mark truncated cluster visible so zero geometry drops!
+                    cl_args[pcid] = (MTLDrawIndexedPrimitivesIndirectArguments){
+                        .indexCount = (uint32_t)pool_clusters[pcid].index_lod_err[1],
+                        .instanceCount = counts[m],
+                        .indexStart = (uint32_t)pool_clusters[pcid].index_lod_err[0],
+                        .baseVertex = 0,
+                        .baseInstance = 0,
+                    };
+                }
+            }
+        }
+    }
+
     memset(slot->draw_counter_buf.contents, 0, 64u);
     memset(slot->vsm_page_flags_buf.contents, 0, PORA_VSM_PAGES * sizeof(uint32_t));
+    memset(slot->particle_alive_buf.contents, 0, 16u);
 
     // =========================================================================
-    // PASS 0: GPU Mega Geometry Compute Culling (`mega_cull_cs`) + Indirect Arg Build
+    // PASS 0: GPU Mega Geometry Culling (`mega_cull_cs`, world-space) +
+    //         GPU XPBD Cloth (`xpbd_cloth_cs`) + Per-Cluster Indirect Builder
     // =========================================================================
     {
         PoraMegaCullUniforms cu = {0};
@@ -1035,42 +1315,47 @@ static int encode_wave4_frame(
         cu.cam_pos_proj_scale[2] = u_gpu.camera_pos_time[2];
         cu.cam_pos_proj_scale[3] = (float)ts->height * 0.85f;
         cu.error_thresh_counts[0] = 1.0f;
-        cu.error_thresh_counts[1] = (float)total_clusters;
+        cu.error_thresh_counts[1] = (float)w_cnt;
         cu.error_thresh_counts[2] = (float)PORA_MAX_INDIRECT_CMDS;
         cu.error_thresh_counts[3] = (float)(ctx->frame_seq & 0xFFFFu);
         cu.hiz_dims_cloth[0] = (float)PORA_RESTIR_COLS;
         cu.hiz_dims_cloth[1] = (float)PORA_RESTIR_ROWS;
-        cu.hiz_dims_cloth[2] = 0.0f;
-        cu.hiz_dims_cloth[3] = 1.0f / 60.0f;
-        cu.world_offset_inst[0] = 0.0f;
-        cu.world_offset_inst[1] = 0.0f;
-        cu.world_offset_inst[2] = 0.0f;
-        cu.world_offset_inst[3] = 0.0f;
+        cu.hiz_dims_cloth[2] = (float)PORA_GPU_CLOTH_VERTS;
+        cu.hiz_dims_cloth[3] = (u_gpu.reserved0[2] > 0.0005f) ? u_gpu.reserved0[2] : (1.0f / 60.0f);
         memcpy(slot->cull_uniform_buf.contents, &cu, sizeof(cu));
 
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        if (total_clusters > 0u) {
+        MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+        attach_compute_ts(ctx, cpd, slot, 0, 1);
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
+        if (w_cnt > 0u) {
             [ce setComputePipelineState:ctx->mega_cull_pso];
             [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
             [ce setBuffer:slot->cull_uniform_buf offset:0 atIndex:1];
-            [ce setBuffer:active_cbuf offset:0 atIndex:2];
+            [ce setBuffer:slot->world_clusters_buf offset:0 atIndex:2];
             [ce setBuffer:(ts->has_prev_frame ? prev_slot->hiz_buf : slot->hiz_buf) offset:0 atIndex:3];
             [ce setBuffer:slot->indirect_cluster_buf offset:0 atIndex:4];
             [ce setBuffer:slot->draw_counter_buf offset:0 atIndex:5];
             [ce setBuffer:slot->light_buf offset:0 atIndex:6];
             [ce setBuffer:prev_slot->restir_buf offset:0 atIndex:7];
             [ce setBuffer:slot->restir_buf offset:0 atIndex:8];
-            [ce setBuffer:slot->dummy_cloth_buf offset:0 atIndex:9];
-            NSUInteger tg_x = (total_clusters + 63u) / 64u;
-            [ce dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce setBuffer:ctx->cloth_particles_buf offset:0 atIndex:9];
+            [ce dispatchThreadgroups:MTLSizeMake((w_cnt + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
 
-        // Build hardware MTLDrawIndexedPrimitivesIndirectArguments on GPU for all active mesh buckets
+        // Real GPU XPBD cloth banner integration step
+        [ce setComputePipelineState:ctx->xpbd_cloth_pso];
+        [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [ce setBuffer:slot->cull_uniform_buf offset:0 atIndex:1];
+        [ce setBuffer:ctx->cloth_particles_buf offset:0 atIndex:9];
+        [ce dispatchThreadgroups:MTLSizeMake((PORA_GPU_CLOTH_VERTS + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        // Build whole-mesh VSM indirect args + per-cluster GPU-culled indirect args (`use_cluster_cmds = 1u`!)
+        uint32_t build_threads = w_cnt > mesh_count ? w_cnt : mesh_count;
         PoraIndirectBuildParams ibp = {
-            .max_cmds = mesh_count,
+            .max_cmds = PORA_MAX_INDIRECT_CMDS,
             .bucket_count = mesh_count,
-            .use_cluster_cmds = 0u,
-            .pad0 = 0u,
+            .use_cluster_cmds = (w_cnt > 0u && pool_cluster_count > 0u) ? 1u : 0u,
+            .pool_cluster_count = pool_cluster_count,
         };
         [ce setComputePipelineState:ctx->build_indirect_pso];
         [ce setBytes:&ibp length:sizeof(ibp) atIndex:0];
@@ -1078,47 +1363,102 @@ static int encode_wave4_frame(
         [ce setBuffer:slot->indirect_cluster_buf offset:0 atIndex:2];
         [ce setBuffer:slot->draw_counter_buf offset:0 atIndex:3];
         [ce setBuffer:slot->indirect_draw_args_buf offset:0 atIndex:4];
-        [ce dispatchThreadgroups:MTLSizeMake((mesh_count + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [ce setBuffer:slot->world_to_pool_buf offset:0 atIndex:5];
+        [ce setBuffer:slot->pool_to_mesh_buf offset:0 atIndex:6];
+        [ce setBuffer:slot->cluster_indirect_args_buf offset:0 atIndex:7];
+        [ce dispatchThreadgroups:MTLSizeMake((build_threads + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         [ce endEncoding];
     }
 
     // =========================================================================
-    // PASS 1: Cached 2048x2048 D32F Virtual Shadow Map (VSM) Atlas Depth Pass
+    // PASS 1: Static-vs-Dynamic Cached 2048x2048 D32F Virtual Shadow Map (VSM)
     // =========================================================================
     {
-        MTLRenderPassDescriptor *vsm_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        vsm_rpd.depthAttachment.texture = ctx->vsm_depth_tex;
-        vsm_rpd.depthAttachment.loadAction = MTLLoadActionClear;
-        vsm_rpd.depthAttachment.storeAction = MTLStoreActionStore;
-        vsm_rpd.depthAttachment.clearDepth = 1.0;
-
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:vsm_rpd];
-        [enc setRenderPipelineState:ctx->vsm_pso];
-        [enc setDepthStencilState:ctx->depth_write_state];
-        [enc setCullMode:MTLCullModeBack];
-        [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-        [enc setDepthBias:1.25f slopeScale:1.75f clamp:0.01f];
-        [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
-        [enc setVertexBuffer:active_vbuf offset:0 atIndex:10];
-        [enc setVertexTexture:ts->scene_depth_tex atIndex:3];
-        [enc setVertexBuffer:slot->vsm_page_flags_buf offset:0 atIndex:4];
-
+        bool static_dirty = (!ctx->has_cached_vsm || static_vsm_hash != ctx->cached_vsm_hash);
+        slot->vsm_was_cached = !static_dirty;
+        bool has_dynamic = false;
         for (uint32_t m = 0; m < mesh_count; m++) {
-            // Skip floor mesh (ID 5 in both built-in & cooked 17-mesh E-Day pool) from self-shadow casting
-            if (counts[m] == 0u || m == 5u) continue;
-            [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                             indexType:MTLIndexTypeUInt32
-                           indexBuffer:active_ibuf
-                     indexBufferOffset:0
-                        indirectBuffer:slot->indirect_draw_args_buf
-                  indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+            if (counts[m] > 0u && is_dynamic_mesh_id(m)) { has_dynamic = true; break; }
         }
-        [enc endEncoding];
+
+        if (static_dirty) {
+            MTLRenderPassDescriptor *sv_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            sv_rpd.depthAttachment.texture = ctx->vsm_static_depth_tex;
+            sv_rpd.depthAttachment.loadAction = MTLLoadActionClear;
+            sv_rpd.depthAttachment.storeAction = MTLStoreActionStore;
+            sv_rpd.depthAttachment.clearDepth = 1.0;
+            attach_render_ts(ctx, sv_rpd, slot, 2, has_dynamic ? MTLCounterDontSample : 3);
+
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:sv_rpd];
+            [enc setRenderPipelineState:ctx->vsm_pso];
+            [enc setDepthStencilState:ctx->depth_write_state];
+            [enc setCullMode:MTLCullModeBack];
+            [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+            [enc setDepthBias:1.25f slopeScale:1.75f clamp:0.01f];
+            [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
+            [enc setVertexBuffer:active_vbuf offset:0 atIndex:10];
+            [enc setVertexTexture:ts->scene_depth_tex atIndex:3];
+            [enc setVertexBuffer:slot->vsm_page_flags_buf offset:0 atIndex:4];
+            for (uint32_t m = 0; m < mesh_count; m++) {
+                if (counts[m] == 0u || m == 5u || is_dynamic_mesh_id(m)) continue;
+                [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexType:MTLIndexTypeUInt32
+                               indexBuffer:active_ibuf
+                         indexBufferOffset:0
+                            indirectBuffer:slot->indirect_draw_args_buf
+                      indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+            }
+            [enc endEncoding];
+            ctx->cached_vsm_hash = static_vsm_hash;
+            ctx->has_cached_vsm = true;
+        }
+
+        // Fast GPU DMA copy of cached static architecture shadow map -> active VSM atlas
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:ctx->vsm_static_depth_tex
+                  sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(PORA_VSM_DIM, PORA_VSM_DIM, 1)
+                    toTexture:ctx->vsm_depth_tex
+             destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+
+        // Composite dynamic shadow casters (hero, enemies, cloth) onto active VSM atlas
+        if (has_dynamic || !static_dirty) {
+            MTLRenderPassDescriptor *dv_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            dv_rpd.depthAttachment.texture = ctx->vsm_depth_tex;
+            dv_rpd.depthAttachment.loadAction = MTLLoadActionLoad;
+            dv_rpd.depthAttachment.storeAction = MTLStoreActionStore;
+            attach_render_ts(ctx, dv_rpd, slot, static_dirty ? MTLCounterDontSample : 2, 3);
+
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:dv_rpd];
+            if (has_dynamic) {
+                [enc setRenderPipelineState:ctx->vsm_pso];
+                [enc setDepthStencilState:ctx->depth_write_state];
+                [enc setCullMode:MTLCullModeBack];
+                [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+                [enc setDepthBias:1.25f slopeScale:1.75f clamp:0.01f];
+                [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
+                [enc setVertexBuffer:active_vbuf offset:0 atIndex:10];
+                [enc setVertexTexture:ts->scene_depth_tex atIndex:3];
+                [enc setVertexBuffer:slot->vsm_page_flags_buf offset:0 atIndex:4];
+                for (uint32_t m = 0; m < mesh_count; m++) {
+                    if (counts[m] == 0u || !is_dynamic_mesh_id(m)) continue;
+                    [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
+                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                     indexType:MTLIndexTypeUInt32
+                                   indexBuffer:active_ibuf
+                             indexBufferOffset:0
+                                indirectBuffer:slot->indirect_draw_args_buf
+                          indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+                }
+            }
+            [enc endEncoding];
+        }
     }
 
     // =========================================================================
-    // PASS 2: 1x D32F Primary Depth Prepass + Hi-Z Downsample + GPU VSM Page Feedback
+    // PASS 2: 1x D32F Primary Depth Prepass (Per-Cluster Indirect) + Hi-Z + VSM Feedback
     // =========================================================================
     {
         MTLRenderPassDescriptor *dp_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1126,6 +1466,7 @@ static int encode_wave4_frame(
         dp_rpd.depthAttachment.loadAction = MTLLoadActionClear;
         dp_rpd.depthAttachment.storeAction = MTLStoreActionStore;
         dp_rpd.depthAttachment.clearDepth = 1.0;
+        attach_render_ts(ctx, dp_rpd, slot, 4, MTLCounterDontSample);
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:dp_rpd];
         [enc setRenderPipelineState:ctx->depth_prepass_pso];
@@ -1137,17 +1478,31 @@ static int encode_wave4_frame(
         for (uint32_t m = 0; m < mesh_count; m++) {
             if (counts[m] == 0u) continue;
             [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                             indexType:MTLIndexTypeUInt32
-                           indexBuffer:active_ibuf
-                     indexBufferOffset:0
-                        indirectBuffer:slot->indirect_draw_args_buf
-                  indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+            uint32_t fc = mesh_descs[m].first_cluster;
+            uint32_t cc = mesh_descs[m].cluster_count;
+            if (cc > 0u && fc + cc <= pool_cluster_count && w_cnt > 0u) {
+                for (uint32_t ci = 0; ci < cc; ci++) {
+                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                     indexType:MTLIndexTypeUInt32
+                                   indexBuffer:active_ibuf
+                             indexBufferOffset:0
+                                indirectBuffer:slot->cluster_indirect_args_buf
+                          indirectBufferOffset:(NSUInteger)(fc + ci) * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+                }
+            } else {
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexType:MTLIndexTypeUInt32
+                               indexBuffer:active_ibuf
+                         indexBufferOffset:0
+                            indirectBuffer:slot->indirect_draw_args_buf
+                      indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+            }
         }
         [enc endEncoding];
 
-        // Compute Hi-Z (120x68 max depth + center tile depth via single-source Slang hiz_downsample_cs) and VSM feedback
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+        attach_compute_ts(ctx, cpd, slot, MTLCounterDontSample, 5);
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
         [ce setComputePipelineState:ctx->hiz_down_pso];
         [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
         [ce setTexture:ts->scene_depth_tex atIndex:1];
@@ -1168,7 +1523,7 @@ static int encode_wave4_frame(
     }
 
     // =========================================================================
-    // PASS 3: GPU ReSTIR DI MegaLights (Pass 3A: 32-Cand RIS + Temporal -> Pass 3B: Full-Grid Spatial Reuse)
+    // PASS 3: GPU ReSTIR DI MegaLights (3A: 32-Cand RIS + Temporal -> 3B: 3x3 Spatial + Local Shadows)
     // =========================================================================
     {
         PoraMegaCullUniforms ru = {0};
@@ -1176,8 +1531,8 @@ static int encode_wave4_frame(
         ru.cam_pos_proj_scale[1] = u_gpu.camera_pos_time[1];
         ru.cam_pos_proj_scale[2] = u_gpu.camera_pos_time[2];
         ru.cam_pos_proj_scale[3] = 0.0018f;
-        ru.error_thresh_counts[0] = 0.0f; // Pass A: RIS + Temporal
-        ru.error_thresh_counts[1] = (float)total_clusters;
+        ru.error_thresh_counts[0] = 0.0f;
+        ru.error_thresh_counts[1] = (float)w_cnt;
         ru.error_thresh_counts[2] = (float)clamped_lights;
         ru.error_thresh_counts[3] = (float)(ctx->frame_seq & 0xFFFFu);
         ru.hiz_dims_cloth[0] = (float)PORA_RESTIR_COLS;
@@ -1186,25 +1541,26 @@ static int encode_wave4_frame(
         ru.hiz_dims_cloth[3] = 1.0f / 60.0f;
         memcpy(slot->restir_uniform_buf.contents, &ru, sizeof(ru));
 
-        ru.error_thresh_counts[0] = 1.0f; // Pass B: Full-grid 5-tap Spatial Reuse
+        ru.error_thresh_counts[0] = 1.0f;
         memcpy(slot->restir_spatial_uniform_buf.contents, &ru, sizeof(ru));
 
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+        attach_compute_ts(ctx, cpd, slot, 6, 7);
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
         [ce setComputePipelineState:ctx->megalights_restir_pso];
         [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
         [ce setBuffer:slot->restir_uniform_buf offset:0 atIndex:1];
-        [ce setBuffer:active_cbuf offset:0 atIndex:2];
+        [ce setBuffer:slot->world_clusters_buf offset:0 atIndex:2];
         [ce setBuffer:slot->tile_depth_buf offset:0 atIndex:3];
         [ce setBuffer:slot->indirect_cluster_buf offset:0 atIndex:4];
         [ce setBuffer:slot->draw_counter_buf offset:0 atIndex:5];
         [ce setBuffer:slot->light_buf offset:0 atIndex:6];
         [ce setBuffer:prev_slot->restir_buf offset:0 atIndex:7];
         [ce setBuffer:slot->restir_tmp_buf offset:0 atIndex:8];
-        [ce setBuffer:slot->dummy_cloth_buf offset:0 atIndex:9];
+        [ce setBuffer:ctx->cloth_particles_buf offset:0 atIndex:9];
         [ce dispatchThreadgroups:MTLSizeMake((PORA_RESTIR_COLS + 7u) / 8u, (PORA_RESTIR_ROWS + 7u) / 8u, 1)
            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 
-        // Pass 3B: Spatial neighbor reuse across all tile boundaries -> slot->restir_buf
         [ce setBuffer:slot->restir_spatial_uniform_buf offset:0 atIndex:1];
         [ce setBuffer:slot->restir_tmp_buf offset:0 atIndex:7];
         [ce setBuffer:slot->restir_buf offset:0 atIndex:8];
@@ -1221,18 +1577,18 @@ static int encode_wave4_frame(
     {
         NSUInteger gw = (ts->gi_ao_raw_tex.width + 7u) / 8u;
         NSUInteger gh = (ts->gi_ao_raw_tex.height + 7u) / 8u;
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+        attach_compute_ts(ctx, cpd, slot, 8, 9);
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
 
-        // 4A: Horizon GTAO + Radiance Cascades 0..3 evaluation
         [ce setComputePipelineState:ctx->rc_gtao_pso];
         [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
         [ce setTexture:ts->scene_depth_tex atIndex:1];
         [ce setTexture:prev_hdr_tex atIndex:2];
         [ce setBuffer:slot->light_buf offset:0 atIndex:3];
-        [ce setTexture:ts->gi_ao_raw_tex atIndex:0]; // Slang WTexture2D -> texture(0)
+        [ce setTexture:ts->gi_ao_raw_tex atIndex:0];
         [ce dispatchThreadgroups:MTLSizeMake(gw, gh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 
-        // 4B: Edge-preserving 5x5 A-trous bilateral cascade merge (ping-pong)
         [ce setComputePipelineState:ctx->rc_merge_pso];
         [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
         [ce setTexture:ts->scene_depth_tex atIndex:1];
@@ -1244,7 +1600,7 @@ static int encode_wave4_frame(
     }
 
     // =========================================================================
-    // PASS 5: 4x MSAA FP16 HDR Primary PBR Shading Pass (VSM + ReSTIR + GI + GTAO + SVT)
+    // PASS 5: 4x MSAA FP16 HDR Primary PBR Shading Pass (Per-Cluster Indirect + t9 SVT Normals + IBL)
     // =========================================================================
     {
         MTLRenderPassDescriptor *hdr_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1252,15 +1608,15 @@ static int encode_wave4_frame(
         hdr_rpd.colorAttachments[0].resolveTexture = cur_hdr_tex;
         hdr_rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
         hdr_rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
-        hdr_rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.02, 0.03, 0.06, 1.0);
+        hdr_rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.02, 0.03, 0.06, 0.0);
         hdr_rpd.depthAttachment.texture = ts->depth_msaa_tex;
         hdr_rpd.depthAttachment.loadAction = MTLLoadActionClear;
         hdr_rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
         hdr_rpd.depthAttachment.clearDepth = 1.0;
+        attach_render_frag_ts(ctx, hdr_rpd, slot, 10, 11);
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:hdr_rpd];
 
-        // Bind shared Pass 3 resources for both sky & PBR meshes
         [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
         [enc setVertexBuffer:slot->instance_buf offset:0 atIndex:1];
         [enc setVertexBuffer:slot->light_buf offset:0 atIndex:2];
@@ -1270,6 +1626,7 @@ static int encode_wave4_frame(
         [enc setVertexTexture:ts->gi_ao_merged_tex atIndex:5];
         [enc setVertexTexture:ctx->svt_atlas_tex atIndex:6];
         [enc setVertexTexture:ctx->svt_indirection_tex atIndex:7];
+        [enc setVertexTexture:ctx->svt_normal_tex atIndex:9];
 
         [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
         [enc setFragmentBuffer:slot->instance_buf offset:0 atIndex:1];
@@ -1280,13 +1637,12 @@ static int encode_wave4_frame(
         [enc setFragmentTexture:ts->gi_ao_merged_tex atIndex:5];
         [enc setFragmentTexture:ctx->svt_atlas_tex atIndex:6];
         [enc setFragmentTexture:ctx->svt_indirection_tex atIndex:7];
+        [enc setFragmentTexture:ctx->svt_normal_tex atIndex:9];
 
-        // 5A: HDR Atmospheric Sky
         [enc setRenderPipelineState:ctx->sky_hdr_pso];
         [enc setDepthStencilState:ctx->depth_readonly_state];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-        // 5B: GPU-Indirect Instanced 3D PBR Geometry (up to 64 meshes via GpuMeshPool!)
         [enc setRenderPipelineState:ctx->mesh_hdr_pso];
         [enc setDepthStencilState:ctx->depth_write_state];
         [enc setCullMode:MTLCullModeBack];
@@ -1296,45 +1652,128 @@ static int encode_wave4_frame(
         for (uint32_t m = 0; m < mesh_count; m++) {
             if (counts[m] == 0u) continue;
             [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                             indexType:MTLIndexTypeUInt32
-                           indexBuffer:active_ibuf
-                     indexBufferOffset:0
-                        indirectBuffer:slot->indirect_draw_args_buf
-                  indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+            uint32_t fc = mesh_descs[m].first_cluster;
+            uint32_t cc = mesh_descs[m].cluster_count;
+            if (cc > 0u && fc + cc <= pool_cluster_count && w_cnt > 0u) {
+                for (uint32_t ci = 0; ci < cc; ci++) {
+                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                     indexType:MTLIndexTypeUInt32
+                                   indexBuffer:active_ibuf
+                             indexBufferOffset:0
+                                indirectBuffer:slot->cluster_indirect_args_buf
+                          indirectBufferOffset:(NSUInteger)(fc + ci) * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+                }
+            } else {
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexType:MTLIndexTypeUInt32
+                               indexBuffer:active_ibuf
+                         indexBufferOffset:0
+                            indirectBuffer:slot->indirect_draw_args_buf
+                      indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
+            }
         }
         [enc endEncoding];
     }
 
     // =========================================================================
-    // PASS 6: 5-Mip Dual-Kawase Bloom (Karis Firefly Filter) + Volumetrics + Troy Sobotka AgX
+    // PASS 5B: GPU Particle Compute Sim + Soft-Depth Additive HDR Billboards
     // =========================================================================
     float diag_mode = u_gpu.ground_color_mode[3];
-    if (diag_mode <= 0.5f) {
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    {
+        uint32_t active_particles = (ctx->emitter_count > 6u) ? PORA_MAX_PARTICLES : 2048u;
+        PoraParticleSimUniforms psu = {
+            .wind_dt = { 0.85f, 0.12f, 0.35f, (u_gpu.reserved0[2] > 0.0005f) ? u_gpu.reserved0[2] : (1.0f / 60.0f) },
+            .counts_seed = { (float)ctx->emitter_count, (float)active_particles, 0.0f, (float)(ctx->frame_seq & 0xFFFFu) },
+        };
+        memcpy(slot->particle_sim_ubuf.contents, &psu, sizeof(psu));
 
-        // 6A: 5-Mip Dual-Kawase Downsample (Mip 0 applies soft threshold + Karis firefly filter)
+        MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+        if (diag_mode > 0.5f) attach_compute_ts(ctx, cpd, slot, 12, 13);
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
+        [ce setComputePipelineState:ctx->particle_sim_pso];
+        [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [ce setBuffer:slot->particle_sim_ubuf offset:0 atIndex:1];
+        [ce setBuffer:slot->emitter_buf offset:0 atIndex:2];
+        [ce setTexture:ts->scene_depth_tex atIndex:3];
+        [ce setBuffer:ctx->particles_buf offset:0 atIndex:4];
+        [ce setBuffer:slot->particle_alive_buf offset:0 atIndex:5];
+        [ce setBuffer:ctx->particles_buf offset:0 atIndex:6];
+        [ce dispatchThreadgroups:MTLSizeMake((active_particles + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [ce endEncoding];
+
+        if (diag_mode <= 0.5f) {
+            MTLRenderPassDescriptor *prpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            prpd.colorAttachments[0].texture = cur_hdr_tex;
+            prpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            prpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            attach_render_frag_ts(ctx, prpd, slot, 12, 13);
+
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:prpd];
+            [enc setRenderPipelineState:ctx->particle_hdr_pso];
+            [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
+            [enc setVertexBuffer:slot->particle_sim_ubuf offset:0 atIndex:1];
+            [enc setVertexBuffer:slot->emitter_buf offset:0 atIndex:2];
+            [enc setVertexTexture:ts->scene_depth_tex atIndex:3];
+            [enc setVertexBuffer:ctx->particles_buf offset:0 atIndex:4];
+            [enc setVertexBuffer:slot->particle_alive_buf offset:0 atIndex:5];
+            [enc setVertexBuffer:ctx->particles_buf offset:0 atIndex:6];
+            [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
+            [enc setFragmentBuffer:slot->particle_sim_ubuf offset:0 atIndex:1];
+            [enc setFragmentBuffer:slot->emitter_buf offset:0 atIndex:2];
+            [enc setFragmentTexture:ts->scene_depth_tex atIndex:3];
+            [enc setFragmentBuffer:ctx->particles_buf offset:0 atIndex:4];
+            [enc setFragmentBuffer:slot->particle_alive_buf offset:0 atIndex:5];
+            [enc setFragmentBuffer:ctx->particles_buf offset:0 atIndex:6];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:active_particles * 6u];
+            [enc endEncoding];
+        }
+    }
+
+    // =========================================================================
+    // PASS 6: Half-Res Hi-Z SSR + 5-Mip Dual-Kawase Bloom + Volumetric God-Rays + AgX + RCAS
+    // =========================================================================
+    if (diag_mode <= 0.5f) {
+        MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+        attach_compute_ts(ctx, cpd, slot, 14, MTLCounterDontSample);
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
+
+        // 6.0: Half-Res Hi-Z SSR puddle & ceramite reflections -> ts->ssr_tex
+        [ce setComputePipelineState:ctx->ssr_trace_pso];
+        [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [ce setTexture:cur_hdr_tex atIndex:1];
+        [ce setTexture:ts->scene_depth_tex atIndex:2];
+        [ce setTexture:ctx->fallback_black_tex atIndex:3];
+        [ce setSamplerState:ctx->linear_clamp_sampler atIndex:4];
+        [ce setTexture:ctx->vsm_depth_tex atIndex:5];
+        [ce setTexture:ctx->fallback_black_tex atIndex:7];
+        [ce setTexture:ts->ssr_tex atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake((ts->ssr_tex.width + 7u) / 8u, (ts->ssr_tex.height + 7u) / 8u, 1)
+           threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+
+        // 6A: 5-Mip Dual-Kawase Downsample (Karis firefly filter on Mip 0)
         [ce setComputePipelineState:ctx->bloom_down_pso];
         [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
         [ce setTexture:ts->scene_depth_tex atIndex:2];
         [ce setTexture:ctx->fallback_black_tex atIndex:3];
         [ce setSamplerState:ctx->linear_clamp_sampler atIndex:4];
         [ce setTexture:ctx->vsm_depth_tex atIndex:5];
+        [ce setTexture:ts->ssr_tex atIndex:7];
         for (uint32_t m = 0; m < PORA_BLOOM_MIPS; m++) {
             id<MTLTexture> src = (m == 0u) ? cur_hdr_tex : ts->bloom_down[m - 1u];
             id<MTLTexture> dst = ts->bloom_down[m];
             [ce setTexture:src atIndex:1];
-            [ce setTexture:dst atIndex:0]; // WTexture2D bloom_out -> texture(0)
+            [ce setTexture:dst atIndex:0];
             [ce dispatchThreadgroups:MTLSizeMake((dst.width + 7u) / 8u, (dst.height + 7u) / 8u, 1)
                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         }
 
-        // 6B: 4-Step Dual-Kawase 9-Tap Tent Upsample Chain
+        // 6B: 4-Step Dual-Kawase Tent Upsample Chain
         [ce setComputePipelineState:ctx->bloom_up_pso];
         [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
         [ce setTexture:ts->scene_depth_tex atIndex:2];
         [ce setSamplerState:ctx->linear_clamp_sampler atIndex:4];
         [ce setTexture:ctx->vsm_depth_tex atIndex:5];
+        [ce setTexture:ts->ssr_tex atIndex:7];
         for (int m = (int)PORA_BLOOM_MIPS - 2; m >= 0; m--) {
             id<MTLTexture> cur_mip = ts->bloom_down[m];
             id<MTLTexture> lower_mip = (m == (int)PORA_BLOOM_MIPS - 2) ? ts->bloom_down[m + 1] : ts->bloom_up[m + 1];
@@ -1348,15 +1787,18 @@ static int encode_wave4_frame(
         [ce endEncoding];
     }
 
-    // 6C: Final Fullscreen Composite (Volumetric Height Fog + VSM Sun Shafts + Bloom + AgX -> sRGB)
+    // 6C: Final Fullscreen Composite (RCAS + SSR + Arched God-Rays + Bloom + AgX -> sRGB)
     {
         MTLRenderPassDescriptor *post_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         post_rpd.colorAttachments[0].texture = final_out_tex;
         post_rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         post_rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        attach_render_ts(ctx, post_rpd, slot, (diag_mode <= 0.5f) ? MTLCounterDontSample : 14, 15);
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:post_rpd];
         [enc setRenderPipelineState:(is_bgra ? ctx->post_bgra_pso : ctx->post_rgba_pso)];
+        id<MTLTexture> ssr_bind = (diag_mode <= 0.5f) ? ts->ssr_tex : ctx->fallback_black_tex;
+
         [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
         [enc setVertexTexture:ts->bloom_down[PORA_BLOOM_MIPS - 1u] atIndex:0];
         [enc setVertexTexture:cur_hdr_tex atIndex:1];
@@ -1364,6 +1806,7 @@ static int encode_wave4_frame(
         [enc setVertexTexture:ts->bloom_up[0] atIndex:3];
         [enc setVertexSamplerState:ctx->linear_clamp_sampler atIndex:4];
         [enc setVertexTexture:ctx->vsm_depth_tex atIndex:5];
+        [enc setVertexTexture:ssr_bind atIndex:7];
 
         [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
         [enc setFragmentTexture:ts->bloom_down[PORA_BLOOM_MIPS - 1u] atIndex:0];
@@ -1372,6 +1815,7 @@ static int encode_wave4_frame(
         [enc setFragmentTexture:ts->bloom_up[0] atIndex:3];
         [enc setFragmentSamplerState:ctx->linear_clamp_sampler atIndex:4];
         [enc setFragmentTexture:ctx->vsm_depth_tex atIndex:5];
+        [enc setFragmentTexture:ssr_bind atIndex:7];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
     }
@@ -1396,7 +1840,7 @@ static void compute_telemetry_from_slot(PoraMetalCtx *ctx, const PoraFrameRingSl
     for (uint32_t i = 0; i < PORA_VSM_PAGES; i++) {
         if (pf[i] != 0u) {
             visible_pages++;
-            if (sun_same && ctx->prev_vsm_flags[i] != 0u) cached_hits++;
+            if ((sun_same && ctx->prev_vsm_flags[i] != 0u) || slot->vsm_was_cached) cached_hits++;
         }
         ctx->prev_vsm_flags[i] = pf[i];
     }
@@ -1404,11 +1848,22 @@ static void compute_telemetry_from_slot(PoraMetalCtx *ctx, const PoraFrameRingSl
     ctx->prev_sun_dir[1] = u->sun_dir_intensity[1];
     ctx->prev_sun_dir[2] = u->sun_dir_intensity[2];
     ctx->has_prev_vsm = true;
-    ctx->last_vsm_hit_pct = (visible_pages > 0u) ? ((cached_hits * 100u) / visible_pages) : 0u;
+    ctx->last_vsm_hit_pct = (visible_pages > 0u) ? ((cached_hits * 100u) / visible_pages) : (slot->vsm_was_cached ? 100u : 0u);
+}
+
+static void fill_pass_stats(PoraRenderStats *st, const uint32_t pass_us[8]) {
+    st->pass_cull_us      = pass_us[0];
+    st->pass_vsm_us       = pass_us[1];
+    st->pass_hiz_us       = pass_us[2];
+    st->pass_restir_us    = pass_us[3];
+    st->pass_gi_ao_us     = pass_us[4];
+    st->pass_pbr_us       = pass_us[5];
+    st->pass_particles_us = pass_us[6];
+    st->pass_post_us      = pass_us[7];
 }
 
 // =============================================================================
-// Public C / Blood FFI Entry Points (100% 1c85b53 Signature Compatible!)
+// Public C / Blood FFI Entry Points (100% Phase 5.0 ABI Compatible!)
 // =============================================================================
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,
@@ -1427,23 +1882,45 @@ int32_t pora_metal_upload_mesh_pool(
             (cluster_count > 0 && !clusters) || (mesh_count > 0 && !meshes)) {
             return -1;
         }
+        size_t clamped_meshes = mesh_count > PORA_MAX_MESH_SLOTS ? PORA_MAX_MESH_SLOTS : mesh_count;
+        // Only invalidate cached static VSM when static mesh topology changes (never on dynamic cloth/foliage deform!)
+        bool static_topology_changed = (clamped_meshes != (size_t)ctx->pool_mesh_count);
+        for (size_t m = 0; !static_topology_changed && m < clamped_meshes; m++) {
+            if (is_dynamic_mesh_id((uint32_t)m)) continue;
+            if (memcmp(&ctx->pool_meshes[m], &meshes[m], sizeof(PoraMeshDescriptorGpu)) != 0) {
+                static_topology_changed = true;
+            }
+        }
+        if (static_topology_changed) {
+            ctx->pool_gen++;
+            ctx->has_cached_vsm = false;
+        }
         if (mesh_count == 0u || vertex_count == 0u || index_count == 0u) {
             ctx->pool_mesh_count = 0u;
             ctx->pool_cluster_count = 0u;
+            free(ctx->pool_clusters_cpu);
+            ctx->pool_clusters_cpu = NULL;
             return 0;
         }
-        size_t clamped_meshes = mesh_count > PORA_MAX_MESH_SLOTS ? PORA_MAX_MESH_SLOTS : mesh_count;
         ctx->pool_vbuf = [ctx->device newBufferWithBytes:vertices
                                                  length:vertex_count * sizeof(PoraVertexGpu)
                                                 options:MTLResourceStorageModeShared];
         ctx->pool_ibuf = [ctx->device newBufferWithBytes:indices
                                                  length:index_count * sizeof(uint32_t)
                                                 options:MTLResourceStorageModeShared];
+        free(ctx->pool_clusters_cpu);
+        ctx->pool_clusters_cpu = NULL;
         if (cluster_count > 0u) {
             ctx->pool_cbuf = [ctx->device newBufferWithBytes:clusters
                                                      length:cluster_count * sizeof(PoraMeshletClusterGpu)
                                                     options:MTLResourceStorageModeShared];
-            ctx->pool_cluster_count = (uint32_t)cluster_count;
+            ctx->pool_clusters_cpu = (PoraMeshletClusterGpu *)malloc(cluster_count * sizeof(PoraMeshletClusterGpu));
+            if (ctx->pool_clusters_cpu) {
+                memcpy(ctx->pool_clusters_cpu, clusters, cluster_count * sizeof(PoraMeshletClusterGpu));
+                ctx->pool_cluster_count = (uint32_t)cluster_count;
+            } else {
+                ctx->pool_cluster_count = 0u;
+            }
         } else {
             ctx->pool_cbuf = ctx->builtin_cbuf;
             ctx->pool_cluster_count = 0u;
@@ -1504,7 +1981,6 @@ int32_t pora_metal_upload_svt_atlas(
                   withBytes:indirection_rgba
                 bytesPerRow:(NSUInteger)indirection_width * 4u];
 
-        // Count resident pages (alpha > 0 in indirection table)
         uint32_t res_pages = 0u;
         size_t ind_px = (size_t)indirection_width * (size_t)indirection_height;
         for (size_t i = 0; i < ind_px; i++) {
@@ -1533,6 +2009,24 @@ int32_t pora_metal_upload_svt_normal_atlas(
         if (width == 0u || height == 0u || width > 16384u || height > 16384u) return -1;
         size_t need = (size_t)width * (size_t)height * 4u;
         if (!normal_rgba || normal_len < need) return -1;
+
+        MTLTextureDescriptor *nd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:width
+                                                                                     height:height
+                                                                                  mipmapped:NO];
+        nd.storageMode = MTLStorageModeShared;
+        nd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> ntex = [ctx->device newTextureWithDescriptor:nd];
+        if (!ntex) return -2;
+        [ntex replaceRegion:MTLRegionMake2D(0, 0, width, height)
+                mipmapLevel:0
+                  withBytes:normal_rgba
+                bytesPerRow:(NSUInteger)width * 4u];
+
+        ctx->svt_normal_tex = ntex;
+        ctx->svt_normal_w = width;
+        ctx->svt_normal_h = height;
+        ctx->svt_normal_uploaded = true;
         return 0;
     }
 }
@@ -1544,7 +2038,68 @@ int32_t pora_metal_upload_particle_emitters(
     @autoreleasepool {
         PoraMetalCtx *ctx = get_ctx();
         if (!ctx) return -99;
-        if (emitter_count > 16u || (emitter_count > 0u && !emitters)) return -1;
+        if (emitter_count > PORA_MAX_EMITTERS || (emitter_count > 0u && !emitters)) return -1;
+        if (emitter_count > 0u) {
+            memcpy(ctx->emitters, emitters, emitter_count * sizeof(PoraParticleEmitterGpu));
+        }
+        ctx->emitter_count = (uint32_t)emitter_count;
+        return 0;
+    }
+}
+
+int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if (!ctx->full_pipeline_ready || !ctx->xpbd_cloth_pso) return -2;
+        uint32_t n_steps = steps > 0u ? (steps > 60u ? 60u : steps) : 6u;
+
+        id<MTLBuffer> test_cloth = [ctx->device newBufferWithLength:PORA_GPU_CLOTH_VERTS * sizeof(PoraClothParticleGpu) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> test_cu = [ctx->device newBufferWithLength:sizeof(PoraMegaCullUniforms) options:MTLResourceStorageModeShared];
+        if (!test_cloth || !test_cu) return -3;
+
+        PoraClothParticleGpu init_state[PORA_GPU_CLOTH_VERTS];
+        init_cloth_particles(init_state, PORA_GPU_CLOTH_VERTS);
+        memcpy(test_cloth.contents, init_state, sizeof(init_state));
+
+        PoraMegaCullUniforms cu = {0};
+        cu.hiz_dims_cloth[2] = (float)PORA_GPU_CLOTH_VERTS;
+        cu.hiz_dims_cloth[3] = 1.0f / 60.0f;
+        memcpy(test_cu.contents, &cu, sizeof(cu));
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        for (uint32_t s = 0; s < n_steps; s++) {
+            PoraFrameUniforms u_step;
+            memset(&u_step, 0, sizeof(u_step));
+            u_step.camera_pos_time[3] = (float)(s + 1u) / 60.0f;
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:ctx->xpbd_cloth_pso];
+            [ce setBytes:&u_step length:sizeof(u_step) atIndex:0];
+            [ce setBuffer:test_cu offset:0 atIndex:1];
+            [ce setBuffer:test_cloth offset:0 atIndex:9];
+            [ce dispatchThreadgroups:MTLSizeMake((PORA_GPU_CLOTH_VERTS + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        const PoraClothParticleGpu *res = (const PoraClothParticleGpu *)test_cloth.contents;
+        float max_pinned_err = 0.0f;
+        float max_free_disp = 0.0f;
+        for (uint32_t i = 0; i < PORA_GPU_CLOTH_VERTS; i++) {
+            float dx = res[i].pos_inv_mass[0] - init_state[i].pos_inv_mass[0];
+            float dy = res[i].pos_inv_mass[1] - init_state[i].pos_inv_mass[1];
+            float dz = res[i].pos_inv_mass[2] - init_state[i].pos_inv_mass[2];
+            if (!isfinite(dx) || !isfinite(dy) || !isfinite(dz)) return -4;
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (init_state[i].pos_inv_mass[3] <= 0.0f) {
+                if (d > max_pinned_err) max_pinned_err = d;
+            } else {
+                if (d > max_free_disp) max_free_disp = d;
+            }
+        }
+        if (max_pinned_err > 1e-5f) return -5;
+        if (max_free_disp < 0.005f || max_free_disp > 4.0f) return -6;
         return 0;
     }
 }
@@ -1571,13 +2126,12 @@ int32_t pora_metal_render_png(
         uint32_t ring_idx = (uint32_t)(ctx->frame_seq % PORA_FRAME_RING_SLOTS);
         uint32_t active_flags = 0u;
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        int enc_rc = encode_wave4_frame(
+        int enc_rc = encode_wave5_frame(
             ctx, cb, &ctx->headless_targets, ctx->headless_targets.png_out_tex, false, ring_idx,
             uniforms, instances, instance_count, lights, light_count, &active_flags
         );
         if (enc_rc != 0) return enc_rc;
 
-        // Deterministic sync strictly for headless PNG capture
         [cb commit];
         [cb waitUntilCompleted];
 
@@ -1586,6 +2140,7 @@ int32_t pora_metal_render_png(
             gpu_us = (uint64_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
         }
         compute_telemetry_from_slot(ctx, &ctx->ring[ring_idx], uniforms);
+        resolve_slot_timestamps(ctx, &ctx->ring[ring_idx], gpu_us);
 
         size_t row_bytes = (size_t)width * 4u;
         uint8_t *pixels = (uint8_t *)malloc(row_bytes * (size_t)height);
@@ -1620,6 +2175,7 @@ int32_t pora_metal_render_png(
             out_stats->vram_used_kb = ctx->vram_used_kb;
             out_stats->svt_resident_pages = ctx->svt_resident_pages;
             out_stats->render_flags = active_flags;
+            fill_pass_stats(out_stats, ctx->ring[ring_idx].last_pass_us);
         }
         return png_rc;
     }
@@ -1678,7 +2234,7 @@ uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title,
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
         NSWindow *win = [[NSWindow alloc] initWithContentRect:rect styleMask:style backing:NSBackingStoreBuffered defer:NO];
         [win setReleasedWhenClosed:NO];
-        NSString *nsTitle = title ? [NSString stringWithUTF8String:title] : @"Pora Engine — Wave 4 Metal 4";
+        NSString *nsTitle = title ? [NSString stringWithUTF8String:title] : @"Pora Engine — Wave 5 Metal 4";
         [win setTitle:nsTitle];
 
         PoraMetalView *view = [[PoraMetalView alloc] initWithFrame:NSMakeRect(0.0, 0.0, w, h)];
@@ -1733,16 +2289,16 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
                 uint16_t kc = ev.keyCode;
                 if (kc < 256) box->keys[kc] = true;
                 if (kc == 53) box.quitRequested = YES;
-                else if (kc == 18) box.diagMode = 0;        // 1: Beauty
-                else if (kc == 19) box.diagMode = 1;        // 2: Albedo
-                else if (kc == 20) box.diagMode = 2;        // 3: Normals
-                else if (kc == 21) box.diagMode = 3;        // 4: Depth
-                else if (kc == 23) box.diagMode = 4;        // 5: Light Heatmap (ReSTIR)
-                else if (kc == 22) box.diagMode = 5;        // 6: Cluster Heatmap (VisBuffer)
-                else if (kc == 26) box.diagMode = 6;        // 7: VSM Shadow Mask
-                else if (kc == 28) box.diagMode = 7;        // 8: GI Radiance (Radiance Cascades)
-                else if (kc == 25) box.diagMode = 8;        // 9: Ambient Occlusion (GTAO)
-                else if (kc == 29) box.diagMode = 9;        // 0: SVT Heatmap
+                else if (kc == 18) box.diagMode = 0;
+                else if (kc == 19) box.diagMode = 1;
+                else if (kc == 20) box.diagMode = 2;
+                else if (kc == 21) box.diagMode = 3;
+                else if (kc == 23) box.diagMode = 4;
+                else if (kc == 22) box.diagMode = 5;
+                else if (kc == 26) box.diagMode = 6;
+                else if (kc == 28) box.diagMode = 7;
+                else if (kc == 25) box.diagMode = 8;
+                else if (kc == 29) box.diagMode = 9;
                 else if (kc == 15) box.reloadRequested = YES;
                 continue;
             }
@@ -1799,7 +2355,6 @@ int32_t pora_metal_win_present(
         CAMetalLayer *layer = box.view.metalLayer;
         if (!layer) return -4;
 
-        // Wait on 2-slot FrameRing semaphore BEFORE overwriting ring slot (NO synchronous GPU drain!)
         dispatch_semaphore_wait(box->in_flight_sem, DISPATCH_TIME_FOREVER);
 
         id<CAMetalDrawable> drawable = [layer nextDrawable];
@@ -1813,14 +2368,14 @@ int32_t pora_metal_win_present(
         ensure_target_set(ctx, &box->targets, w, h, false);
 
         uint32_t ring_idx = (uint32_t)(ctx->frame_seq % PORA_FRAME_RING_SLOTS);
-        // Read completed previous-slot counters cleanly (already finished when semaphore returned!)
         if (ctx->frame_seq >= PORA_FRAME_RING_SLOTS) {
             compute_telemetry_from_slot(ctx, &ctx->ring[ring_idx], uniforms);
+            resolve_slot_timestamps(ctx, &ctx->ring[ring_idx], atomic_load(&box->last_gpu_us));
         }
 
         uint32_t active_flags = 0u;
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        int enc_rc = encode_wave4_frame(
+        int enc_rc = encode_wave5_frame(
             ctx, cb, &box->targets, drawable.texture, true, ring_idx,
             uniforms, instances, instance_count, lights, light_count, &active_flags
         );
@@ -1841,7 +2396,7 @@ int32_t pora_metal_win_present(
         }];
 
         [cb presentDrawable:drawable];
-        [cb commit]; // True async non-blocking commit (zero waitUntilCompleted stall!)
+        [cb commit];
 
         uint64_t cpu_us = now_us() - t_cpu_start;
         uint32_t pso_c = 0u;
@@ -1865,6 +2420,7 @@ int32_t pora_metal_win_present(
             out_stats->vram_used_kb = ctx->vram_used_kb;
             out_stats->svt_resident_pages = ctx->svt_resident_pages;
             out_stats->render_flags = active_flags;
+            fill_pass_stats(out_stats, ctx->last_pass_us);
         }
         return 0;
     }
@@ -1874,7 +2430,6 @@ void pora_metal_win_close(uint64_t win_handle) {
     @autoreleasepool {
         if (win_handle == 0) return;
         PoraMetalWindowBox *box = (__bridge_transfer PoraMetalWindowBox *)(void *)(uintptr_t)win_handle;
-        // Drain all in-flight command buffers cleanly before tearing down GPU targets
         for (uint32_t i = 0; i < PORA_FRAME_RING_SLOTS; i++) {
             dispatch_semaphore_wait(box->in_flight_sem, DISPATCH_TIME_FOREVER);
         }
@@ -1891,6 +2446,7 @@ void pora_metal_win_close(uint64_t win_handle) {
         box->targets.hdr_tex[1] = nil;
         box->targets.gi_ao_raw_tex = nil;
         box->targets.gi_ao_merged_tex = nil;
+        box->targets.ssr_tex = nil;
         for (uint32_t m = 0; m < PORA_BLOOM_MIPS; m++) {
             box->targets.bloom_down[m] = nil;
             if (m < PORA_BLOOM_MIPS - 1u) box->targets.bloom_up[m] = nil;

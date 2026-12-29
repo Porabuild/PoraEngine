@@ -1,6 +1,6 @@
-// Pora Engine — Pass 1: Single-Source Khronos Slang Mega Geometry, ReSTIR DI MegaLights & XPBD Cloth
+// Pora Engine — Pass 1: Single-Source Khronos Slang Mega Geometry, ReSTIR DI MegaLights (w/ Local Shadows) & XPBD Cloth
 // Compiles cleanly via `slangc` to SPIR-V 1.6, Metal MSL, WebGPU WGSL, and DX12 HLSL SM 6.6.
-// Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE4_ABI_CONTRACT.md` §4 Pass 1.
+// Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE5_ABI_CONTRACT.md`.
 #include "pora_common.slang"
 
 struct MegaCullUniforms {
@@ -59,7 +59,6 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
     float self_err = c.index_lod_err.w;
 
     // Decode exact quantized parent_radius (1/256m) packed with lod_level in index_lod_err.z
-    // Falls back conservatively to max(radius, length(wp - wc) + radius) if unpacked.
     uint packed_lod_pr = (uint)max(0.0, floor(c.index_lod_err.z + 0.5));
     float parent_radius = (packed_lod_pr >= 8u)
         ? ((float)(packed_lod_pr >> 3u) * (1.0 / 256.0))
@@ -71,6 +70,7 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
     float self_px = projected_err_px(self_err, self_dist, proj_scale);
     float parent_px = projected_err_px(parent_err, parent_dist, proj_scale);
     if (!(self_px <= err_thresh && parent_px > err_thresh)) {
+        draw_counter[1].add(1u); // LOD-culled
         return;
     }
     draw_counter[2].add(1u); // dag_cut_selected
@@ -82,7 +82,7 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
         float d = length(to_c);
         if (d > radius) {
             if (dot(to_c / d, c.cone_axis_cutoff.xyz) >= (cutoff + radius / d)) {
-                draw_counter[1].add(1u); // culled
+                draw_counter[1].add(1u); // cone-culled
                 return;
             }
         }
@@ -90,9 +90,9 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
 
     // 3. Conservative clip-space frustum sphere cull
     float4 clip = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(wc, 1.0));
-    float w_pad = clip.w + radius * 2.5;
+    float w_pad = clip.w + radius * 1.85;
     if (clip.w < -radius || clip.x < -w_pad || clip.x > w_pad || clip.y < -w_pad || clip.y > w_pad || clip.z > w_pad) {
-        draw_counter[1].add(1u); // culled
+        draw_counter[1].add(1u); // frustum-culled
         return;
     }
 
@@ -118,7 +118,6 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
                 uint tx1 = min((uint)(u1 * (float)hiz_cols), hiz_cols - 1u);
                 uint ty0 = min((uint)(v0 * (float)hiz_rows), hiz_rows - 1u);
                 uint ty1 = min((uint)(v1 * (float)hiz_rows), hiz_rows - 1u);
-                // Clamp search box to 4x4 max tiles; conservative fallback if larger
                 if ((tx1 - tx0) <= 3u && (ty1 - ty0) <= 3u) {
                     float max_tile_d = 0.0;
                     for (uint ty = ty0; ty <= ty1; ty++) {
@@ -153,10 +152,10 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
 }
 
 // =============================================================================
-// 2. GPU ReSTIR DI MegaLights (512-1,024+ Dynamic Lights in Constant O(32) Time)
-//    - Reconstructs exact 3D world surface from screen-tile depth (`hiz_depth`)
-//    - 32-candidate RIS + temporal reuse + groupshared 4-neighbor spatial reuse
-//    - Soft distance/horizon visibility weighting -> zero brute-force fragment loop!
+// 2. GPU ReSTIR DI MegaLights (512-1,024+ Lights + 4-Step Screen-Space Local Shadows)
+//    - 32-candidate stratified RIS + temporal reuse (Pass A)
+//    - Seamless full-grid 3x3 spatial reuse (Pass B)
+//    - 4-step screen-space local point-light shadow attenuation against tile depth
 // =============================================================================
 float eval_light_pdf(PointLightGpu l, float3 p, float3 n) {
     float3 toL = l.pos_radius.xyz - p;
@@ -166,14 +165,41 @@ float eval_light_pdf(PointLightGpu l, float3 p, float3 n) {
     if (ratio >= 1.0) return 0.0;
     float dist = sqrt(max(d2, 1e-4));
     float3 L = toL / dist;
-    // Allow soft wrap for vertical geometry tiles (pillars/actors inside 16x16 tile)
     float ndotl = max(dot(n, L) * 0.75 + 0.25, 0.0);
     if (ndotl <= 0.0) return 0.0;
     float win = max(0.0, 1.0 - ratio * ratio);
     float luma = dot(l.color_intensity.rgb, float3(0.2126, 0.7152, 0.0722));
-    // Soft height visibility check: lights below ground don't illuminate tops
     float vis = (l.pos_radius.y > -0.25) ? 1.0 : 0.25;
     return (luma * l.color_intensity.w * win * win * ndotl * vis) / (d2 + 0.55);
+}
+
+// 4-step screen-space local point-light occlusion raymarch against tile depth buffer:
+// lets cathedral columns, obsidian dais, and masonry cover cast real local point-light shadows!
+float eval_local_ss_shadow(float3 p, float3 n, float3 lpos, uint cols, uint rows) {
+    float3 start_p = p + n * 0.18;
+    float3 delta = lpos - start_p;
+    float len_d = length(delta);
+    if (len_d < 1.25) return 1.0;
+
+    float occ = 0.0;
+    for (uint s = 1u; s <= 4u; s++) {
+        float t = ((float)s) * 0.20; // 0.20, 0.40, 0.60, 0.80 toward light
+        float3 sp = start_p + delta * t;
+        float4 sc = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(sp, 1.0));
+        if (sc.w <= 0.15) continue;
+        float3 sndc = sc.xyz / sc.w;
+        float2 suv = float2(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        if (suv.x <= 0.005 || suv.x >= 0.995 || suv.y <= 0.005 || suv.y >= 0.995) continue;
+        uint tx = min((uint)(suv.x * (float)cols), cols - 1u);
+        uint ty = min((uint)(suv.y * (float)rows), rows - 1u);
+        float tile_z = hiz_depth[ty * cols + tx];
+        float diff = sndc.z - tile_z;
+        // Finite depth thickness avoids false hits behind foreground silhouettes
+        if (diff > 0.0022 && diff < 0.028) {
+            occ += 0.32;
+        }
+    }
+    return saturate(1.0 - occ);
 }
 
 [shader("compute")]
@@ -238,13 +264,16 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
     uint m_samples = 0u;
 
     if (!is_spatial_pass) {
-        // Pass A: Stratified 64-candidate RIS (O(64) constant time up to 1,024+ lights!) + Temporal reuse
+        // Pass A: Fast 32-candidate stratified RIS (O(32) constant time up to 1,024+ lights!) + Temporal reuse
         float inv_src_pdf = (float)light_count;
-        uint num_cands = min(max(light_count, 1u), 64u);
+        uint num_cands = min(max(light_count, 1u), 32u);
+        uint stride = max(1u, light_count / num_cands);
         for (uint s = 0u; s < num_cands; s++) {
-            uint cand = (light_count <= 64u) ? s : (pcg_hash(seed + s * 7919u) % light_count);
+            uint cand = (light_count <= 32u)
+                ? s
+                : ((s * stride + (pcg_hash(seed + s * 7919u) % stride)) % light_count);
             float p_hat = eval_light_pdf(mega_lights[cand], shade_pos, shade_n);
-            float w = p_hat * ((light_count <= 64u) ? 1.0 : inv_src_pdf);
+            float w = p_hat * ((light_count <= 32u) ? 1.0 : inv_src_pdf);
             w_sum += w;
             m_samples += 1u;
             if (w_sum > 1e-7 && rand01(seed) * w_sum < w) {
@@ -271,7 +300,7 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
             }
         }
     } else {
-        // Pass B: Seamless Full-Grid 9-Tap (3x3) Spatial Reuse (zero 8x8 seams, rock-solid convergence!)
+        // Pass B: Seamless Full-Grid 9-Tap (3x3) Spatial Reuse + 4-Step Screen-Space Local Shadow Attenuation
         for (int oy = -1; oy <= 1; oy++) {
             for (int ox = -1; ox <= 1; ox++) {
                 int nx = clamp((int)tid.x + ox, 0, (int)cols - 1);
@@ -297,6 +326,11 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
 
     float denom = (float)m_samples * sel_pdf;
     float final_w = (denom > 1e-7 && selected != 0xFFFFFFFFu) ? (w_sum / denom) : 0.0;
+    if (is_spatial_pass && selected != 0xFFFFFFFFu && final_w > 0.0) {
+        float local_vis = eval_local_ss_shadow(shade_pos, shade_n, mega_lights[selected].pos_radius.xyz, cols, rows);
+        final_w *= local_vis;
+    }
+
     LightReservoirGpu out_r;
     out_r.light_id = selected;
     out_r.sample_count = min(m_samples, 512u);
@@ -310,7 +344,7 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
 }
 
 // =============================================================================
-// 3. GPU Compute XPBD Cloth Integration Step
+// 3. GPU Compute XPBD Cloth Integration + Distance Tether Constraint Step
 // =============================================================================
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -329,10 +363,24 @@ void xpbd_cloth_cs(uint3 tid : SV_DispatchThreadID) {
     float3 prev = p.prev_pos_pad.xyz;
     float phase = p.prev_pos_pad.w;
 
-    float3 vel = (pos - prev) * 0.985;
+    float3 vel = (pos - prev) * 0.96;
     float gust = 1.0 + 0.45 * sin(time_s * 3.1 + phase) + 0.25 * cos(time_s * 5.7 + pos.y * 2.0);
     float3 accel = float3(3.4 * gust, -9.81, 1.3 * sin(time_s * 2.4 + phase * 1.7));
     float3 next_pos = pos + vel + accel * (dt * dt);
+
+    // XPBD vertical tether constraint relative to pinned banner header (prevents runaway stretch)
+    uint row = vid / 8u;
+    uint col = vid % 8u;
+    if (row > 0u && col < cloth_verts) {
+        float3 anchor = cloth_particles[col].pos_inv_mass.xyz;
+        float max_dist = (float)row * 0.24;
+        float3 d = next_pos - anchor;
+        float dist = length(d);
+        if (dist > max_dist && dist > 1e-4) {
+            next_pos = anchor + (d / dist) * max_dist;
+        }
+    }
+    next_pos.y = max(next_pos.y, 0.05);
 
     p.prev_pos_pad = float4(pos, phase);
     p.pos_inv_mass = float4(next_pos, inv_m);

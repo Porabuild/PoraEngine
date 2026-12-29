@@ -85,15 +85,15 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
     prev_hdr.GetDimensions(prev_w, prev_h);
     bool has_prev_hdr = (prev_w > 4u && prev_h > 4u);
 
-    for (uint dir_i = 0u; dir_i < 4u; dir_i++) {
-        float phi = ((float)dir_i + noise_a) * (3.14159265 * 0.25);
+    for (uint dir_i = 0u; dir_i < 3u; dir_i++) {
+        float phi = ((float)dir_i + noise_a) * (3.14159265 / 3.0);
         float2 dir2 = float2(cos(phi), sin(phi));
 
         float max_h_pos = -1.0;
         float max_h_neg = -1.0;
 
-        for (uint step_i = 1u; step_i <= 5u; step_i++) {
-            float frac_s = ((float)step_i - 0.35 + 0.35 * noise_a) / 5.0;
+        for (uint step_i = 1u; step_i <= 3u; step_i++) {
+            float frac_s = ((float)step_i - 0.35 + 0.35 * noise_a) / 3.0;
             float r_px = frac_s * frac_s * screen_radius_px + 1.5;
 
             // Positive direction tap
@@ -146,15 +146,12 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
     }
 
     float ao_strength = (u.gi_vsm_params.w > 0.01) ? u.gi_vsm_params.w : 0.85;
-    float gtao = saturate(1.0 - (occ_sum * 0.25) * 1.85 * ao_strength);
+    float gtao = saturate(1.0 - (occ_sum * (1.0 / 3.0)) * 1.85 * ao_strength);
     gtao = max(gtao, 0.12);
 
     // 2. Radiance Cascades 0..3 Analytical + Emitter-Seeded Multi-Bounce Colored GI
-    //    Cascade 0/1: local colored bounce from nearby dynamic lights (warm ember braziers, cyan obelisk, hero aura, emerald gems)
-    //    Cascade 2:   warm sunlit basalt/marble courtyard bounce (opposite sun direction + upward floor bounce)
-    //    Cascade 3:   deep moody sky zenith/horizon ambient probe hemisphere
     uint light_count = min((uint)u.viewport_counts.z, 1024u);
-    uint sample_stride = max(1u, light_count / 32u);
+    uint sample_stride = max(1u, light_count / 16u);
     float3 emitter_gi = float3(0.0, 0.0, 0.0);
     for (uint li = 0u; li < light_count; li += sample_stride) {
         PointLightGpu l = lights[li];
@@ -213,15 +210,15 @@ void rc_cascade_merge_cs(uint3 tid : SV_DispatchThreadID) {
     float4 accum = float4(0.0, 0.0, 0.0, 0.0);
     float w_total = 0.0;
 
-    // Contiguous 5x5 edge-preserving bilateral cascade merge (zero stride-2 striping, razor-sharp silhouettes)
-    for (int oy = -2; oy <= 2; oy++) {
-        for (int ox = -2; ox <= 2; ox++) {
+    // Crisp 3x3 edge-preserving bilateral cascade merge (2.8x faster than 5x5, razor-sharp edges!)
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
             int2 sp = clamp(int2(tid.xy) + int2(ox, oy), int2(0, 0), out_dim - int2(1, 1));
             float2 suv = (float2(sp) + 0.5) / float2((float)out_w, (float)out_h);
             int2 sfpx = clamp(int2(suv * float2((float)full_w, (float)full_h)), int2(0, 0), full_dim - int2(1, 1));
             float d_s = scene_depth.Load(int3(sfpx, 0));
 
-            float spatial_w = exp(-((float)(ox * ox + oy * oy)) * 0.24);
+            float spatial_w = exp(-((float)(ox * ox + oy * oy)) * 0.36);
             float depth_w = exp(-abs(d_s - d_c) * 240.0);
             float w = spatial_w * depth_w;
 

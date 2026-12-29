@@ -66,6 +66,7 @@ static void pora_mb_push_cluster(PoraGeomData *mb, uint32_t first_idx, uint32_t 
     }
     float minx = 1e9f, miny = 1e9f, minz = 1e9f;
     float maxx = -1e9f, maxy = -1e9f, maxz = -1e9f;
+    float nx_sum = 0.0f, ny_sum = 0.0f, nz_sum = 0.0f;
     for (uint32_t i = 0; i < idx_cnt; i++) {
         VertexGpu v = mb->verts[mb->indices[first_idx + i]];
         if (v.pos_u[0] < minx) minx = v.pos_u[0];
@@ -74,6 +75,7 @@ static void pora_mb_push_cluster(PoraGeomData *mb, uint32_t first_idx, uint32_t 
         if (v.pos_u[0] > maxx) maxx = v.pos_u[0];
         if (v.pos_u[1] > maxy) maxy = v.pos_u[1];
         if (v.pos_u[2] > maxz) maxz = v.pos_u[2];
+        nx_sum += v.norm_v[0]; ny_sum += v.norm_v[1]; nz_sum += v.norm_v[2];
     }
     float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy), cz = 0.5f * (minz + maxz);
     float rad = 0.01f;
@@ -83,11 +85,29 @@ static void pora_mb_push_cluster(PoraGeomData *mb, uint32_t first_idx, uint32_t 
         float d = sqrtf(dx * dx + dy * dy + dz * dz);
         if (d > rad) rad = d;
     }
+    float ax = 0.0f, ay = 1.0f, az = 0.0f, cutoff = 1.0f;
+    float nlen = sqrtf(nx_sum * nx_sum + ny_sum * ny_sum + nz_sum * nz_sum);
+    if (nlen > 1e-4f) {
+        ax = nx_sum / nlen; ay = ny_sum / nlen; az = nz_sum / nlen;
+        float min_dot = 1.0f;
+        for (uint32_t i = 0; i < idx_cnt; i++) {
+            VertexGpu v = mb->verts[mb->indices[first_idx + i]];
+            float vl = sqrtf(v.norm_v[0] * v.norm_v[0] + v.norm_v[1] * v.norm_v[1] + v.norm_v[2] * v.norm_v[2]);
+            if (vl > 1e-4f) {
+                float dp = (v.norm_v[0] * ax + v.norm_v[1] * ay + v.norm_v[2] * az) / vl;
+                if (dp < min_dot) min_dot = dp;
+            }
+        }
+        if (min_dot > 0.15f) {
+            cutoff = sqrtf(fmaxf(0.0f, 1.0f - min_dot * min_dot));
+            if (cutoff > 0.98f) cutoff = 1.0f;
+        }
+    }
     rad = ceilf(rad * 256.0f) / 256.0f;
     float packed_lod_pr = floorf(rad * 256.0f + 0.5f) * 8.0f;
     mb->clusters[mb->c_count++] = (MeshletClusterGpu){
         .bound_sphere = {cx, cy, cz, rad},
-        .cone_axis_cutoff = {0.0f, 1.0f, 0.0f, 1.0f},
+        .cone_axis_cutoff = {ax, ay, az, cutoff},
         .lod_parent_sphere = {cx, cy, cz, 1.0e9f},
         .index_lod_err = {(float)first_idx, (float)idx_cnt, packed_lod_pr, 0.0f},
     };

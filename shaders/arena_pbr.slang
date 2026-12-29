@@ -1,7 +1,7 @@
 // Pora Engine — Pass 3: Single-Source Khronos Slang Primary HDR PBR + VSM PCSS + Contact Shadows +
-//               ReSTIR DI MegaLights + Radiance Cascades GI + GTAO + SVT Atlas Shader (`shaders/arena_pbr.slang`)
+//               ReSTIR DI MegaLights + Radiance Cascades GI + GTAO + SVT Albedo/Normal Detail + Specular IBL
 // Compiles offline via `slangc` to SPIR-V 1.6, Metal MSL, WebGPU WGSL, and DX12 HLSL SM 6.6.
-// Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE4_ABI_CONTRACT.md` §4 Pass 3.
+// Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE5_ABI_CONTRACT.md` §2 Pass 3.
 #include "pora_common.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0);
@@ -13,6 +13,7 @@
 [[vk::binding(6, 0)]] Texture2D<float4> svt_atlas : register(t6, space0);
 [[vk::binding(7, 0)]] Texture2D<float4> svt_indirection : register(t7, space0);
 [[vk::binding(8, 0)]] StructuredBuffer<LightReservoirGpu> restir_reservoirs : register(t8, space0);
+[[vk::binding(9, 0)]] Texture2D<float4> svt_normal_atlas : register(t9, space0);
 
 // Unified 32-byte VertexGpu layout matching Blood `@repr(C, nopad)` `VertexGpu`
 struct VertexIn {
@@ -56,16 +57,51 @@ float3 eval_ggx(float3 N, float3 V, float3 L, float3 albedo, float roughness, fl
     return (diff + spec) * NdotL;
 }
 
-// 16-sample Vogel/Poisson disk for smooth PCSS soft shadows
-static const float2 kPoisson16[16] = {
+// Analytical procedural storm-cathedral specular IBL for wet cobbles, ceramite plates, obsidian & bronze
+float3 eval_procedural_specular_ibl(float3 N, float3 V, float3 albedo, float roughness, float metallic, float3 sunL) {
+    float NdotV = max(dot(N, V), 1e-4);
+    float3 R = reflect(-V, N);
+    float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float3 F = F0 + (max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
+
+    float sky_t = saturate(R.y * 0.65 + 0.35);
+    float3 env = lerp(u.ground_color_mode.rgb * 1.4, lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, sky_t), smoothstep(-0.15, 0.45, R.y));
+    // Crisp directional sun glint lobe modulated by roughness
+    float sun_glint = pow(max(dot(R, sunL), 0.0), lerp(64.0, 4.0, roughness));
+    env += u.sun_color_ambient.rgb * (sun_glint * u.sun_dir_intensity.w * 0.32 * (1.0 - roughness * 0.75));
+    // Subtle burning horizon & central obelisk ambient reflection
+    float horiz = exp(-abs(R.y) * 5.5);
+    env += float3(0.28, 0.12, 0.06) * horiz * 0.35;
+    float spec_atten = (1.0 - roughness * 0.72) * (1.0 - roughness * 0.52);
+    return env * F * spec_atten;
+}
+
+// Safe screen-space cotangent normal perturbation (derivatives hoisted in uniform control flow for WebGPU Tint!)
+float3 perturb_normal_cotangent(float3 N, float3 dp1, float3 dp2, float2 duv1, float2 duv2, float3 ts_n) {
+    float3 dp2perp = cross(dp2, N);
+    float3 dp1perp = cross(N, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invmax_sq = max(dot(T, T), dot(B, B));
+    if (invmax_sq < 1e-10) {
+        // Fallback orthonormal tangent frame for procedural world-planar surfaces
+        float3 up_r = (abs(N.y) > 0.92) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+        T = normalize(cross(up_r, N));
+        B = cross(N, T);
+        return normalize(T * ts_n.x + B * ts_n.y + N * ts_n.z);
+    }
+    float invmax = rsqrt(invmax_sq);
+    return normalize((T * invmax) * ts_n.x + (B * invmax) * ts_n.y + N * ts_n.z);
+}
+
+// 12-sample Vogel/Poisson disk for crisp, ultra-fast PCSS soft shadows
+static const float2 kPoisson12[12] = {
     float2(-0.94201624, -0.39906216), float2( 0.94558609, -0.76890725),
     float2(-0.09418410, -0.92938870), float2( 0.34495938,  0.29387760),
     float2(-0.91588581,  0.45771432), float2(-0.81544232, -0.87912464),
     float2(-0.38277543,  0.27676845), float2( 0.97484398,  0.75648379),
-    float2( 0.44323325, -0.97511554), float2( 0.53742981, -0.47373420),
-    float2(-0.26496911, -0.41893023), float2( 0.79197514,  0.19090188),
-    float2(-0.24188840,  0.99706507), float2(-0.81409955,  0.91437590),
-    float2( 0.19984126,  0.78641367), float2( 0.14383161, -0.14100790)
+    float2( 0.44323325, -0.97511554), float2(-0.24188840,  0.99706507),
+    float2(-0.81409955,  0.91437590), float2( 0.19984126,  0.78641367)
 };
 
 float load_vsm_depth(float2 uv) {
@@ -76,7 +112,7 @@ float load_vsm_depth(float2 uv) {
     return vsm_atlas.Load(int3(px, 0));
 }
 
-// Cached 2048x2048 VSM PCSS Soft Shadows + 6-Step Contact Shadows (zero floating actors/pillars!)
+// Cached 2048x2048 VSM PCSS Soft Shadows + 4-Step Contact Shadows (optimized for 120+ FPS on Apple Silicon!)
 float eval_vsm_pcss_and_contact(
     float3 world_pos, float3 N, float3 sunL, float2 screen_px,
     out float2 out_sun_uv
@@ -88,6 +124,10 @@ float eval_vsm_pcss_and_contact(
     float2 suv = float2(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
     out_sun_uv = suv;
 
+    // Back-facing the sun -> early out (zero wasted VSM loads on shadowed faces!)
+    if (ndl <= -0.02) {
+        return 0.0;
+    }
     if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || sndc.z <= 0.0 || sndc.z >= 1.0) {
         return 1.0;
     }
@@ -102,12 +142,12 @@ float eval_vsm_pcss_and_contact(
     float ca = cos(ang);
     float sa = sin(ang);
 
-    // 1. PCSS Blocker Search (8 taps across 5-texel search cone)
+    // 1. PCSS Blocker Search (6 taps across 5-texel search cone)
     float blocker_sum = 0.0;
     float blocker_cnt = 0.0;
     float search_r = 5.0 * inv_dim;
-    for (uint i = 0u; i < 8u; i++) {
-        float2 p = kPoisson16[i * 2u];
+    for (uint i = 0u; i < 6u; i++) {
+        float2 p = kPoisson12[i * 2u];
         float2 rp = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
         float d = load_vsm_depth(suv + rp * search_r);
         if (d < receiver_z) {
@@ -119,35 +159,40 @@ float eval_vsm_pcss_and_contact(
     float vsm_vis = 1.0;
     if (blocker_cnt > 0.5) {
         float avg_blocker = blocker_sum / blocker_cnt;
-        // Variable penumbra: crisp near contact, soft further up the column!
-        float penumbra_texels = clamp(((receiver_z - avg_blocker) / max(avg_blocker, 0.05)) * 22.0, 1.15, 6.5);
+        if (blocker_cnt >= 5.5 && (receiver_z - avg_blocker) > 0.009) {
+            // Deep umbra early-out: skip 12-tap PCF loop when fully shadowed!
+            return 0.0;
+        }
+        float penumbra_texels = clamp(((receiver_z - avg_blocker) / max(avg_blocker, 0.05)) * 22.0, 1.15, 6.2);
         float filter_r = penumbra_texels * inv_dim;
 
         float lit = 0.0;
-        for (uint i = 0u; i < 16u; i++) {
-            float2 p = kPoisson16[i];
+        for (uint i = 0u; i < 12u; i++) {
+            float2 p = kPoisson12[i];
             float2 rp = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
             float d = load_vsm_depth(suv + rp * filter_r);
             lit += (receiver_z <= d) ? 1.0 : 0.0;
         }
-        vsm_vis = lit * (1.0 / 16.0);
+        vsm_vis = lit * (1.0 / 12.0);
     }
 
-    // 2. 6-Step Micro Contact Shadow Raymarch along sunL against VSM depth
-    //    Locks every actor foot, column plinth, and brazier base to the courtyard floor!
+    // 2. Fast 4-Step Linear-Stepped Micro Contact Shadow Raymarch along sunL against VSM depth
     float contact_vis = 1.0;
-    float step_len = 0.085;
-    for (uint s = 1u; s <= 6u; s++) {
-        float3 mp = world_pos + sunL * ((float)s * step_len) + N * 0.025;
-        float4 mclip = mul_cols(u.sun_vp_col0, u.sun_vp_col1, u.sun_vp_col2, u.sun_vp_col3, float4(mp, 1.0));
-        float3 mndc = mclip.xyz / max(abs(mclip.w), 1e-5);
-        float2 muv = float2(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
-        if (muv.x > 0.002 && muv.x < 0.998 && muv.y > 0.002 && muv.y < 0.998) {
-            float sd = load_vsm_depth(muv);
-            float diff = (mndc.z - 0.0012) - sd;
-            if (diff > 0.0 && diff < 0.022) {
-                float fade = 1.0 - ((float)s / 7.0);
-                contact_vis = min(contact_vis, 1.0 - 0.85 * fade);
+    float3 to_cam_c = u.camera_pos_time.xyz - world_pos;
+    if (vsm_vis > 0.05 && dot(to_cam_c, to_cam_c) < 1296.0) {
+        float4 c_start = mul_cols(u.sun_vp_col0, u.sun_vp_col1, u.sun_vp_col2, u.sun_vp_col3, float4(world_pos + N * 0.025, 1.0));
+        float4 c_step  = mul_cols(u.sun_vp_col0, u.sun_vp_col1, u.sun_vp_col2, u.sun_vp_col3, float4(sunL * 0.115, 0.0));
+        for (uint s = 1u; s <= 4u; s++) {
+            float4 mc = c_start + c_step * (float)s;
+            float3 mndc = mc.xyz / max(abs(mc.w), 1e-5);
+            float2 muv = float2(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
+            if (muv.x > 0.002 && muv.x < 0.998 && muv.y > 0.002 && muv.y < 0.998) {
+                float sd = load_vsm_depth(muv);
+                float diff = (mndc.z - 0.0012) - sd;
+                if (diff > 0.0 && diff < 0.022) {
+                    float fade = 1.0 - ((float)s / 5.0);
+                    contact_vis = min(contact_vis, 1.0 - 0.85 * fade);
+                }
             }
         }
     }
@@ -181,7 +226,6 @@ float4 sky_fs(SkyOut inp) : SV_Target {
 
     float t = saturate(inp.uv.y * 1.15);
     float3 sky = lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.52));
-    // Brooding E-Day storm cloud bands + distant burning city ember glow near horizon
     float storm_band = sin(inp.uv.x * 7.5 + inp.uv.y * 4.0) * cos(inp.uv.x * 3.2 - inp.uv.y * 6.5) * 0.5 + 0.5;
     sky *= lerp(0.82, 1.16, storm_band);
     float d = length(inp.uv - float2(0.78, 0.86));
@@ -190,7 +234,8 @@ float4 sky_fs(SkyOut inp) : SV_Target {
 
     uint flags = (uint)u.svt_params.w;
     if ((flags & PORA_FLAG_HDR_POST) != 0u) {
-        return float4(sky, 1.0); // Linear HDR -> post_agx_bloom.slang applies fog, bloom & AgX!
+        // Alpha = 0.0 marks sky so Pass 6 SSR skips sky pixels in 1 cycle!
+        return float4(sky, 0.0);
     }
     return float4(agx_tonemap_srgb(sky * u.sky_horizon_exp.w), 1.0);
 }
@@ -245,8 +290,16 @@ float4 arena_fs(VSOut inp) : SV_Target {
     float2 screen_uv = inp.clip_pos.xy / max(u.viewport_counts.xy, float2(1.0, 1.0));
     float floor_emissive = 0.0;
     float3 floor_emit_col = float3(0.0, 0.0, 0.0);
+    float puddle_ssr = 0.0;
 
-    // 1. Procedural OpenPBR surface detail + SVT Physical Page Atlas & smooth mip_blend cross-fade
+    // Hoist screen-space derivatives in uniform control flow (WebGPU Tint uniformity + seam-free pre-frac UVs)
+    float2 v_uv_raw = (mesh_id_f > 4.5 && mesh_id_f < 5.5) ? (inp.world_pos.xz * 0.125) : surf_uv;
+    float3 dpdx_w = ddx(inp.world_pos);
+    float3 dpdy_w = ddy(inp.world_pos);
+    float2 duvdx_w = ddx(v_uv_raw);
+    float2 duvdy_w = ddy(v_uv_raw);
+
+    // 1. SVT Physical Page Albedo Atlas (t6) + Wave 5 Paired SVT Normal/Cavity/Soot/Moss Atlas (t9)
     float svt_mip_diag = 0.0;
     float svt_fade_diag = saturate(u.svt_params.x);
     if ((flags & PORA_FLAG_SVT_ATLAS) != 0u) {
@@ -263,7 +316,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
             max(1.0, floor(ah_f / tile_dim + 0.01))
         );
 
-        float2 v_uv = (mesh_id_f > 4.5 && mesh_id_f < 5.5) ? frac(inp.world_pos.xz * 0.125) : frac(surf_uv);
+        float2 v_uv = frac(v_uv_raw);
         float4 ind = svt_indirection.SampleLevel(linear_clamp, v_uv, 0.0);
         svt_mip_diag = ind.b * 4.0;
         svt_fade_diag = saturate(ind.a * max(u.svt_params.x, 0.25));
@@ -274,26 +327,53 @@ float4 arena_fs(VSOut inp) : SV_Target {
             float4 lo_tex = svt_atlas.SampleLevel(linear_clamp, v_uv, 0.0);
             float4 svt_rgba = lerp(lo_tex, hi_tex, svt_fade_diag);
             albedo = albedo * lerp(float3(1.0, 1.0, 1.0), svt_rgba.rgb * 1.15, 0.38);
-            // Modulate surface roughness with SVT physical page A channel (wet puddle / cavity mask)
             roughness = clamp(lerp(roughness, clamp(svt_rgba.a, 0.08, 0.96), 0.35 * svt_fade_diag), 0.05, 0.99);
+
+            // Wave 5 Locked t9 RGBA8 Channel Packing: R=Nx, G=Ny, B=cavity/soot, A=wear/moss/micro-roughness delta
+            if ((flags & PORA_FLAG_SVT_NORMAL) != 0u) {
+                float4 n_hi = svt_normal_atlas.SampleLevel(linear_clamp, phys_uv, 0.0);
+                float4 n_lo = svt_normal_atlas.SampleLevel(linear_clamp, v_uv, 0.0);
+                float4 n_pack = lerp(n_lo, n_hi, svt_fade_diag);
+                float nx = (n_pack.r * 2.0 - 1.0) * 0.85;
+                float ny = (n_pack.g * 2.0 - 1.0) * 0.85;
+                float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.06));
+                if (abs(nx) + abs(ny) > 0.015) {
+                    N = perturb_normal_cotangent(N, dpdx_w, dpdy_w, duvdx_w, duvdy_w, float3(nx, ny, nz));
+                }
+                float cavity_soot = saturate(n_pack.b);
+                float wear_moss = n_pack.a * 2.0 - 1.0; // <0 moss/dust, >0 edge wear/polish
+                albedo *= lerp(0.54, 1.0, cavity_soot);
+                if (wear_moss < -0.12) {
+                    // Damp moss & dusty weathering in recessed stone crevices
+                    float moss_amt = saturate((-wear_moss - 0.12) * 0.95);
+                    albedo = lerp(albedo, float3(0.085, 0.13, 0.072), moss_amt * 0.38);
+                    roughness = clamp(roughness + moss_amt * 0.22, 0.05, 0.99);
+                } else if (wear_moss > 0.12) {
+                    // Burnished chamfer edge wear & subtle specular highlight polish
+                    float wear_amt = saturate((wear_moss - 0.12) * 0.95);
+                    albedo *= lerp(1.0, 1.18, wear_amt);
+                    roughness = clamp(roughness - wear_amt * 0.24, 0.05, 0.99);
+                }
+            }
         }
     }
 
     if (mesh_id_f > 4.5 && mesh_id_f < 5.5) {
-        // Distinguish inner 48m E-Day cobblestone courtyard from outer 240m ruined city wasteland
+        // Inner 48m E-Day cobblestone courtyard vs outer 240m ruined city foundation skirt
         float edge_m = max(abs(inp.world_pos.x), abs(inp.world_pos.z));
         if (edge_m > 23.85) {
-            // Outer scorched basalt canyon / ruined city expanse blending seamlessly into horizon mist
             float ash_n = sin(inp.world_pos.x * 0.35 + cos(inp.world_pos.z * 0.28)) * 0.5 + 0.5;
             albedo = lerp(float3(0.032, 0.035, 0.044), float3(0.062, 0.058, 0.064), ash_n);
             roughness = lerp(0.76, 0.92, ash_n);
             metallic = 0.04;
         } else {
-            // Weathered E-Day Gothic basalt flagstones + staggered masonry seams + rain-slick wet puddles
+            // Weathered E-Day Gothic basalt flagstones + carved stone bevel normals + rain-slick mirror puddles
             float2 stone_uv = inp.world_pos.xz * 0.55;
             float row_idx = floor(stone_uv.y);
             stone_uv.x += fmod(abs(row_idx), 2.0) * 0.5;
             float2 f = frac(stone_uv);
+            float dx_b = smoothstep(0.0, 0.08, f.x) - (1.0 - smoothstep(0.92, 1.0, f.x));
+            float dz_b = smoothstep(0.0, 0.08, f.y) - (1.0 - smoothstep(0.92, 1.0, f.y));
             float seam = smoothstep(0.018, 0.052, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
             float2 tid_f = floor(stone_uv);
             uint th = pcg_hash((uint)((int)tid_f.x * 73856093 ^ (int)tid_f.y * 19349663));
@@ -301,21 +381,29 @@ float4 arena_fs(VSOut inp) : SV_Target {
             float micro = sin(inp.world_pos.x * 3.7 + cos(inp.world_pos.z * 4.1)) * 0.5 + 0.5;
             albedo = albedo * tile_var * lerp(0.86, 1.12, micro) * lerp(0.32, 1.0, seam);
 
-            // Organic rain-slick wet puddles reflecting braziers, obelisk & sun shafts
+            // Organic rain-slick wet puddles mirroring obelisk, braziers, flames & arches via SSR!
             float p_wave = sin(inp.world_pos.x * 0.27 + sin(inp.world_pos.z * 0.23) * 1.6)
                          * cos(inp.world_pos.z * 0.29 - cos(inp.world_pos.x * 0.21) * 1.4);
-            float puddle = smoothstep(0.28, 0.62, p_wave * 0.5 + 0.5) * seam;
-            albedo *= lerp(1.0, 0.62, puddle);
-            float dry_r = roughness * (0.85 + 0.28 * ((float)((th >> 8u) & 255u) / 255.0));
-            roughness = clamp(lerp(lerp(0.92, dry_r, seam), 0.08, puddle), 0.06, 0.98);
-            metallic = lerp(metallic, 0.14, puddle);
+            float puddle = smoothstep(0.24, 0.58, p_wave * 0.5 + 0.5) * seam;
+            puddle_ssr = puddle;
 
-            // Subtle weathered inlaid bronze arena rings
+            // Flatten puddle surface to glass-smooth mirror; keep dry flagstone edges crisp with bevel micro-normals
+            float bevel_scale = (1.0 - puddle * 0.92) * 0.22;
+            N = normalize(N + float3(-dx_b * bevel_scale, 0.0, -dz_b * bevel_scale));
+
+            albedo *= lerp(1.0, 0.58, puddle);
+            float dry_r = roughness * (0.85 + 0.28 * ((float)((th >> 8u) & 255u) / 255.0));
+            roughness = clamp(lerp(lerp(0.92, dry_r, seam), 0.06, puddle), 0.05, 0.98);
+            metallic = lerp(metallic, 0.16, puddle);
+
+            // Weathered inlaid bronze arena rings
             float r_dist = length(inp.world_pos.xz);
             float ring = exp(-pow((r_dist - 8.4) * 7.0, 2.0)) + exp(-pow((r_dist - 15.6) * 6.0, 2.0));
             albedo = lerp(albedo, float3(0.56, 0.41, 0.20), ring * 0.68);
             metallic = lerp(metallic, 0.86, ring * 0.68);
-            roughness = lerp(roughness, 0.26, ring * 0.68);
+            roughness = lerp(roughness, 0.24, ring * 0.68);
+            puddle_ssr = max(puddle_ssr, ring * 0.45);
+
             // Crisp Vanguard tactical cyan aura ring
             float hd = length(inp.world_pos.xz - u.player_pos_aura.xz);
             float aura = exp(-pow((hd - u.player_pos_aura.w) * 5.2, 2.0));
@@ -323,14 +411,17 @@ float4 arena_fs(VSOut inp) : SV_Target {
             floor_emit_col = float3(0.14, 0.80, 1.0);
         }
     } else if (mesh_id_f > 0.5 && mesh_id_f < 1.5) {
-        // War-scarred cathedral limestone column veining & soot base grime
+        // War-scarred cathedral limestone column veining, mortar bands & soot base grime
         float vein = sin(inp.world_pos.y * 2.8 + sin(inp.world_pos.x * 3.5 + inp.world_pos.z * 3.5) * 1.4) * 0.5 + 0.5;
-        albedo *= lerp(0.84, 1.06, vein);
+        float course = smoothstep(0.03, 0.09, abs(frac(inp.world_pos.y * 0.85) - 0.5));
+        albedo *= lerp(0.82, 1.06, vein) * lerp(0.66, 1.0, course);
         float base_grime = smoothstep(0.0, 1.65, inp.world_pos.y);
-        albedo *= lerp(0.58, 1.0, base_grime);
-        roughness = lerp(0.86, roughness, base_grime);
+        albedo *= lerp(0.56, 1.0, base_grime);
+        roughness = lerp(0.88, roughness, base_grime);
+        float bump_y = cos(inp.world_pos.y * 5.34) * (1.0 - course) * 0.14;
+        N = normalize(N + float3(0.0, bump_y, 0.0));
     } else if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
-        // Vanguard Warden Hero: gunmetal-cobalt ceramite plates + bright electric-cyan visor/conduit core
+        // Vanguard Warden Hero: dark gunmetal-cobalt ceramite plates + bright electric-cyan visor/conduit core
         float visor_h = smoothstep(1.38, 1.62, inp.world_pos.y) * smoothstep(1.88, 1.68, inp.world_pos.y);
         float front_glow = saturate(dot(N, float3(0.0, 0.25, 1.0)) * 0.5 + 0.5);
         float accent = visor_h * (0.45 + 0.55 * front_glow);
@@ -345,14 +436,14 @@ float4 arena_fs(VSOut inp) : SV_Target {
         roughness = lerp(0.18, 0.07, energy);
         emissive = 0.35 + energy * 2.55;
     } else if (mesh_id_f > 5.5 && mesh_id_f < 6.5) {
-        // Blight Swarm: dark crimson-charcoal glossy armored chitin (E-Day grimdark readability)
+        // Blight Swarm: dark crimson-charcoal glossy armored chitin
         float chitin = smoothstep(0.22, 0.82, abs(sin(inp.world_pos.y * 9.5 + surf_uv.x * 10.0)));
         albedo = lerp(float3(0.09, 0.035, 0.042), float3(0.30, 0.062, 0.072), chitin);
         roughness = lerp(0.26, 0.44, chitin);
         metallic = 0.24;
         emissive = (1.0 - chitin) * 0.16;
     } else if (mesh_id_f > 6.5 && mesh_id_f < 7.5) {
-        // Magma Brute: charred volcanic basalt-obsidian carapace split by razor-sharp branching lava cracks!
+        // Magma Brute: charred volcanic basalt-obsidian carapace split by razor-sharp branching lava cracks
         float3 fp = inp.world_pos * 2.65 + float3(0.0, u.camera_pos_time.w * 0.22, 0.0);
         float w1 = sin(fp.x + sin(fp.z * 1.45 + fp.y * 1.2)) + 0.45 * cos(fp.y * 1.85 - fp.z * 1.3);
         float w2 = cos(fp.z * 1.25 - sin(fp.x * 1.6 - fp.y * 1.1)) + 0.35 * sin(fp.x * 1.9 + fp.y * 1.4);
@@ -366,10 +457,11 @@ float4 arena_fs(VSOut inp) : SV_Target {
         metallic = lerp(0.36, 0.05, magma_mask);
         emissive = emissive * magma_mask * 0.68;
     } else if (mesh_id_f > 7.5 && mesh_id_f < 10.5) {
-        // Broken Gothic Arches (8), Perimeter Battlements (9), & Skyline Spires (10): soot & rain streaks
+        // Broken Gothic Arches (8), Perimeter Battlements (9), & Skyline Spires (10): soot, courses & rain streaks
         float streak = sin(inp.world_pos.x * 2.4 + inp.world_pos.z * 2.4) * 0.5 + 0.5;
+        float course = smoothstep(0.03, 0.08, abs(frac(inp.world_pos.y * 0.72) - 0.5));
         float grime = smoothstep(0.0, 2.2, inp.world_pos.y);
-        albedo *= lerp(0.60, 1.02, grime) * lerp(0.86, 1.08, streak);
+        albedo *= lerp(0.58, 1.02, grime) * lerp(0.84, 1.08, streak) * lerp(0.72, 1.0, course);
         roughness = clamp(lerp(0.90, roughness, grime), 0.25, 0.98);
     } else if (mesh_id_f > 10.5 && mesh_id_f < 11.5) {
         // Ornate Braziers: tarnished bronze cage + incandescent glowing fire-bowl ember coals on top!
@@ -388,7 +480,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
         return float4(1.0 - d, 1.0 - d, 1.0 - d, 1.0);
     }
 
-    // Mode 5: Authentic VisBuffer / Meshlet Cluster Heatmap from (InstanceID, MeshletID, ClusterID, LOD) — ZERO fake world_pos.xz!
+    // Mode 5: Authentic VisBuffer / Meshlet Cluster Heatmap from (InstanceID, MeshletID, ClusterID, LOD)
     if (mode > 4.5 && mode < 5.5) {
         uint cid = (uint)max(0.0, floor(cluster_tag_f + 0.5));
         uint mid = (uint)max(0.0, floor(mesh_id_f + 0.5));
@@ -400,13 +492,12 @@ float4 arena_fs(VSOut inp) : SV_Target {
             0.25 + 0.72 * ((float)((h >> 8u) & 255u) / 255.0),
             0.25 + 0.72 * ((float)((h >> 16u) & 255u) / 255.0)
         );
-        // Subtle LOD tint shift so LOD levels are visually distinct
         if (lod > 0u) c = lerp(c, float3(1.0, 0.85, 0.35), min((float)lod * 0.18, 0.5));
         float shade = 0.42 + 0.58 * max(dot(N, normalize(u.sun_dir_intensity.xyz)), 0.0);
         return float4(c * shade, 1.0);
     }
 
-    // 2. Cached Virtual Shadow Maps (VSM) PCSS + 6-Step Contact Shadows
+    // 2. Cached Virtual Shadow Maps (VSM) PCSS + 4-Step Contact Shadows
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float2 sun_uv = float2(0.0, 0.0);
     float shadow_vis = 1.0;
@@ -414,7 +505,6 @@ float4 arena_fs(VSOut inp) : SV_Target {
         shadow_vis = eval_vsm_pcss_and_contact(inp.world_pos, N, sunL, inp.clip_pos.xy, sun_uv);
     }
     if (mode > 5.5 && mode < 6.5) {
-        // Visualize live VSM + contact shadow mask & 16x16 VSM page residency boundaries
         float2 pg = frac(sun_uv * 16.0);
         float page_border = 1.0 - smoothstep(0.0, 0.018, min(min(pg.x, 1.0 - pg.x), min(pg.y, 1.0 - pg.y)));
         float3 sc = float3(shadow_vis, shadow_vis, shadow_vis);
@@ -442,7 +532,6 @@ float4 arena_fs(VSOut inp) : SV_Target {
         return float4(gtao, gtao, gtao, 1.0);
     }
     if (mode > 8.5) {
-        // Real SVT mip level + smooth mip_blend cross-fade diagnostic
         float mip_t = saturate(svt_mip_diag * 0.25);
         float3 mip_col = lerp(
             float3(0.12, 0.45, 0.95),
@@ -455,14 +544,14 @@ float4 arena_fs(VSOut inp) : SV_Target {
         return float4(lerp(svt_vis, float3(1.0, 1.0, 1.0), line_m * 0.22), 1.0);
     }
 
-    // 4. Direct Sun PBR (attenuated by VSM PCSS + contact shadow) + Radiance Cascades GI + Specular Ambient
+    // 4. Direct Sun PBR + Radiance Cascades GI + Procedural Specular IBL
     float3 direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w) * shadow_vis;
     float3 ambient = indirect_gi * albedo * (1.0 - metallic * 0.65) * gtao;
-    // Grazing Fresnel rim from sky/horizon, attenuated by GTAO
+    float3 spec_ibl = eval_procedural_specular_ibl(N, V, albedo, roughness, metallic, sunL) * (0.38 + 0.62 * gtao);
     float fresnel_rim = pow(1.0 - max(dot(N, V), 0.0), 3.5) * (0.14 + metallic * 0.48);
-    ambient += lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * fresnel_rim * 0.42 * gtao;
+    ambient += spec_ibl + lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * fresnel_rim * 0.36 * gtao;
 
-    // 5. GPU ReSTIR DI MegaLights (3x3 spatial reservoir neighborhood — O(9) constant cost for 1,024+ lights!)
+    // 5. GPU ReSTIR DI MegaLights (3x3 spatial reservoir neighborhood with local screen-space shadows)
     uint light_count = min((uint)u.viewport_counts.z, 1024u);
     float3 pt_total = float3(0.0, 0.0, 0.0);
     float heat = 0.0;
@@ -476,44 +565,44 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float valid_tiles = 0.0;
         float irrad_heat = 0.0;
 
-        for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                int tx = clamp(tx_c + dx, 0, (int)RESTIR_TILE_COLS - 1);
-                int ty = clamp(ty_c + dy, 0, (int)RESTIR_TILE_ROWS - 1);
-                LightReservoirGpu r = restir_reservoirs[(uint)ty * RESTIR_TILE_COLS + (uint)tx];
-                if (r.sample_count > 0u && r.light_id < light_count && r.final_weight > 0.0) {
-                    float3 rhit = float3(r.hit_x, r.hit_y, r.hit_z);
-                    float surf_d = length(rhit - inp.world_pos);
-                    if (surf_d < 4.5 || (dx == 0 && dy == 0)) {
-                        // Smooth sub-tile Gaussian spatial filter eliminates 16px tile seams completely!
-                        float2 t_delta = float2((float)tx, (float)ty) - tile_f;
-                        float tile_w = exp(-dot(t_delta, t_delta) * 0.48);
-                        PointLightGpu l = lights[r.light_id];
-                        float3 toL = l.pos_radius.xyz - inp.world_pos;
-                        float dist2 = dot(toL, toL);
-                        float radius = max(l.pos_radius.w, 0.1);
-                        float ratio = dist2 / (radius * radius);
-                        valid_tiles += tile_w;
-                        // Unbiased irradiance heat metric (independent of M & light_count!)
-                        float est_irrad = r.target_pdf * clamp(r.final_weight, 0.0, 32.0);
-                        irrad_heat += est_irrad * tile_w;
-                        if (ratio < 1.0) {
-                            float dist = sqrt(max(dist2, 1e-4));
-                            float win = pow(saturate(1.0 - ratio * ratio), 2.0);
-                            float atten = (l.color_intensity.w * win) / (dist2 + 0.55);
-                            float w_clamped = clamp(r.final_weight, 0.0, 28.0);
-                            res_accum += eval_ggx(N, V, toL / dist, albedo, roughness, metallic) * l.color_intensity.rgb * (atten * w_clamped * tile_w);
-                        }
+        static const int2 kCross5[5] = {
+            int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)
+        };
+        for (uint ti = 0u; ti < 5u; ti++) {
+            int dx = kCross5[ti].x;
+            int dy = kCross5[ti].y;
+            int tx = clamp(tx_c + dx, 0, (int)RESTIR_TILE_COLS - 1);
+            int ty = clamp(ty_c + dy, 0, (int)RESTIR_TILE_ROWS - 1);
+            LightReservoirGpu r = restir_reservoirs[(uint)ty * RESTIR_TILE_COLS + (uint)tx];
+            if (r.sample_count > 0u && r.light_id < light_count && r.final_weight > 0.0) {
+                float3 rhit = float3(r.hit_x, r.hit_y, r.hit_z);
+                float surf_d = length(rhit - inp.world_pos);
+                if (surf_d < 4.5 || ti == 0u) {
+                    float2 t_delta = float2((float)tx, (float)ty) - tile_f;
+                    float tile_w = exp(-dot(t_delta, t_delta) * 0.52);
+                    PointLightGpu l = lights[r.light_id];
+                    float3 toL = l.pos_radius.xyz - inp.world_pos;
+                    float dist2 = dot(toL, toL);
+                    float radius = max(l.pos_radius.w, 0.1);
+                    float ratio = dist2 / (radius * radius);
+                    valid_tiles += tile_w;
+                    float est_irrad = r.target_pdf * clamp(r.final_weight, 0.0, 32.0);
+                    irrad_heat += est_irrad * tile_w;
+                    if (ratio < 1.0) {
+                        float dist = sqrt(max(dist2, 1e-4));
+                        float win = pow(saturate(1.0 - ratio * ratio), 2.0);
+                        float atten = (l.color_intensity.w * win) / (dist2 + 0.55);
+                        float w_clamped = clamp(r.final_weight, 0.0, 28.0);
+                        res_accum += eval_ggx(N, V, toL / dist, albedo, roughness, metallic) * l.color_intensity.rgb * (atten * w_clamped * tile_w);
                     }
                 }
             }
         }
         if (valid_tiles > 0.0) {
-            pt_total = (res_accum / valid_tiles) * 1.15;
+            pt_total = (res_accum / valid_tiles) * 1.18;
             heat = log2(1.0 + (irrad_heat / valid_tiles) * 3.5);
         }
     } else {
-        // Bounded fallback (capped at 32 lights, never brute-forcing 1024 lights in fragment)
         uint cap_l = min(light_count, 32u);
         for (uint li = 0u; li < cap_l; li++) {
             PointLightGpu l = lights[li];
@@ -541,7 +630,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
         return float4(col, 1.0);
     }
 
-    // 6. Combine linear HDR radiance (kinetic Fresnel impact rim preserves sculpted silhouettes on hit flash!)
+    // 6. Combine linear HDR radiance + pack per-pixel SSR reflectivity mask into hdr_scene.a (zero extra GBuffer!)
     float flash_rim = 0.10 + 0.90 * pow(1.0 - max(dot(N, V), 0.0), 2.2);
     float3 hdr = direct + ambient + pt_total
         + albedo * emissive
@@ -549,11 +638,11 @@ float4 arena_fs(VSOut inp) : SV_Target {
         + float3(0.65, 0.92, 1.0) * (flash * flash_rim * 1.45);
 
     if ((flags & PORA_FLAG_HDR_POST) != 0u) {
-        // Output linear HDR directly into RGBA16F target (Pass 5 handles volumetric fog, Dual-Kawase bloom & AgX!)
-        return float4(max(hdr, float3(0.0, 0.0, 0.0)), 1.0);
+        float smoothness = saturate((0.46 - roughness) * 2.6);
+        float ssr_mask = saturate(max(puddle_ssr * 0.95, smoothness * (0.28 + 0.72 * metallic)));
+        return float4(max(hdr, float3(0.0, 0.0, 0.0)), ssr_mask);
     }
 
-    // Fallback single-pass path (when HDR Post pass is disabled)
     float fog = 1.0 - exp(-length(u.camera_pos_time.xyz - inp.world_pos) * u.sky_zenith_fog.w);
     hdr = lerp(hdr, lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, 0.5), saturate(fog * 0.52));
     return float4(agx_tonemap_srgb(hdr * u.sky_horizon_exp.w), 1.0);

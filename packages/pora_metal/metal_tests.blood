@@ -70,16 +70,28 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
             svt_params: std.simd.f32x4.from_array([0.85f32, 4.0f32, 1.0f32, 0.0f32]),
             reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.016f32, 1.0f32]),
         }
-        let insts = [pora_rhi.DrawInstance {
-            pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
-            scale_mesh: std.simd.f32x4.from_array([2.0f32, 2.0f32, 2.0f32, 0.0f32]),
-            albedo_rough: std.simd.f32x4.from_array([0.8f32, 0.3f32, 0.2f32, 0.5f32]),
-            metal_emit_flash: std.simd.f32x4.from_array([0.1f32, 0.0f32, 0.0f32, 1.0f32]),
-        }]
+        let insts = [
+            pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+                scale_mesh: std.simd.f32x4.from_array([2.0f32, 2.0f32, 2.0f32, 0.0f32]),
+                albedo_rough: std.simd.f32x4.from_array([0.8f32, 0.3f32, 0.2f32, 0.5f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.1f32, 0.0f32, 0.0f32, 1.0f32]),
+            },
+            // Off-screen instance behind camera to verify real GPU cluster frustum culling (`clusters_culled > 0`)
+            pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 40.0f32, 0.0f32]),
+                scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, 0.0f32]),
+                albedo_rough: std.simd.f32x4.from_array([0.5f32, 0.5f32, 0.5f32, 0.5f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 2.0f32]),
+            },
+        ]
         let lights = [pora_rhi.PointLightGpu {
             pos_radius: std.simd.f32x4.from_array([0.0f32, 1.5f32, 1.5f32, 10.0f32]),
             color_intensity: std.simd.f32x4.from_array([1.0f32, 0.7f32, 0.4f32, 8.0f32]),
         }]
+
+        // Verify live GPU XPBD cloth compute integration + pinned anchor readback
+        pora_metal.verify_gpu_cloth(8u32)?
 
         let st1 = pora_metal.render_frame_png(u, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave4_test1.png")?
         let st2 = pora_metal.render_frame_png(u, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave4_test2.png")?
@@ -87,6 +99,13 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
         assert st2.pso_compiles == 0u32
         assert st2.svt_resident_pages == 2u32
         assert st2.vram_used_kb > 0u32
+        assert st2.render_flags == 1023u32
+        assert st2.clusters_drawn >= 1u32
+        assert st2.clusters_culled >= 1u32
+        assert st2.vsm_cache_hit_pct >= 95u32
+        let pass_sum = st2.pass_cull_us + st2.pass_vsm_us + st2.pass_hiz_us + st2.pass_restir_us
+            + st2.pass_gi_ao_us + st2.pass_pbr_us + st2.pass_particles_us + st2.pass_post_us
+        assert pass_sum > 0u32
 
         // Reset mesh pool cleanly back to empty (built-in fallback)
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
