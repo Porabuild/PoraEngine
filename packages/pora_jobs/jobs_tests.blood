@@ -1,0 +1,173 @@
+namespace pora_jobs.tests
+
+test "jobs_abi_pod_sizes_and_deterministic_chunk_ranges" {
+    assert std.mem.size_of<pora_jobs.JobEntityIn>() == 48u64
+    assert std.mem.size_of<pora_jobs.JobInstanceOut>() == 64u64
+    assert std.mem.size_of<pora_jobs.JobFrameParams>() == 48u64
+    assert std.mem.size_of<pora_jobs.JobDispatchStats>() == 32u64
+
+    let starts = Vec.filled<u32>(64u64, 0u32)
+    let ends = Vec.filled<u32>(64u64, 0u32)
+    let n = pora_jobs.build_deterministic_chunk_ranges(1000u32, 128u32, mut starts.slice_mut(0u64, 64u64), mut ends.slice_mut(0u64, 64u64))
+    assert n == 8u32
+    assert starts[0] == 0u32 && ends[0] == 128u32
+    assert starts[7] == 896u32 && ends[7] == 1000u32
+}
+
+test "jobs_parallel_16384_bit_identical_determinism_and_genuine_multicore_speedup" {
+    provide { pora_jobs.NativeJobs } {
+        let cores = pora_jobs.hw_core_count()
+        let def_t = pora_jobs.default_thread_count()
+        assert cores >= 1u32
+        assert def_t >= 1u32 && def_t <= 16u32
+
+        // Prepare 16,384 deterministic entities spanning Near/Mid/Far/Horizon rings
+        let n: u64 = 16384u64
+        let rng = pora_math.Rng.new(0x7D_16384_2026u64)
+        let entities = Vec.with_capacity<pora_jobs.JobEntityIn>(n)
+        for i in 0u64..n {
+            let px = rng.range_f32(-600.0f32, 600.0f32)
+            let py = rng.range_f32(-2.0f32, 12.0f32)
+            let pz = rng.range_f32(-600.0f32, 600.0f32)
+            let yaw = rng.range_f32(0.0f32, std.f32.TAU)
+            let tx = px + rng.range_f32(-0.8f32, 0.8f32)
+            let ty = py + rng.range_f32(-0.5f32, 0.8f32)
+            let tz = pz + rng.range_f32(-0.8f32, 0.8f32)
+            let phase = rng.range_f32(0.0f32, std.f32.TAU)
+            let scale = rng.range_f32(0.8f32, 1.4f32)
+            entities.push(pora_jobs.JobEntityIn {
+                px, py, pz, yaw,
+                target_x: tx, target_y: ty, target_z: tz,
+                anim_phase: phase,
+                scale,
+                bound_radius: 1.5f32 * scale,
+                lod_bias: 1.0f32,
+                entity_id: i.to_u32() + 1u32,
+            })
+        }
+
+        let params = pora_jobs.JobFrameParams {
+            cam_x: 0.0f32,
+            cam_y: 8.0f32,
+            cam_z: 20.0f32,
+            time_s: 12.345f32,
+            fwd_x: 0.0f32,
+            fwd_y: -0.15f32,
+            fwd_z: -0.988686f32,
+            cos_half_fov: 0.45f32,
+            max_dist: 1200.0f32,
+            ik_iterations: 48u32,
+            pad0: 0u32,
+            pad1: 0u32,
+        }
+
+        let out1 = Vec.filled<pora_jobs.JobInstanceOut>(n, pora_jobs.JobInstanceOut.zeroed())
+        let out4 = Vec.filled<pora_jobs.JobInstanceOut>(n, pora_jobs.JobInstanceOut.zeroed())
+
+        let mt_threads = if cores >= 2u32 { std.num.min(cores, 4u32) } else { 4u32 }
+        let pool1 = pora_jobs.JobPool.create(1u32)?
+        defer pool1.destroy()
+        let pool4 = pora_jobs.JobPool.create(mt_threads)?
+        defer pool4.destroy()
+        assert pool1.threads == 1u32
+        assert pool4.threads == mt_threads
+
+        // Warmup both pools once so thread startup/caches are warm
+        let _ = pool1.parallel_transform_cull_ik(entities.view_of(), mut out1.slice_mut(0u64, n), params, 64u32)
+        let _ = pool4.parallel_transform_cull_ik(entities.view_of(), mut out4.slice_mut(0u64, n), params, 64u32)
+
+        // Timed interleaved runs (take best of 3 rounds to eliminate OS scheduling jitter)
+        let best_t1_us: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        let best_t4_us: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        let last_st1 = pora_jobs.JobDispatchStats.zeroed()
+        let last_st4 = pora_jobs.JobDispatchStats.zeroed()
+
+        for _ in 0u32..3u32 {
+            let st1 = pool1.parallel_transform_cull_ik(entities.view_of(), mut out1.slice_mut(0u64, n), params, 64u32)
+            let st4 = pool4.parallel_transform_cull_ik(entities.view_of(), mut out4.slice_mut(0u64, n), params, 64u32)
+            if st1.elapsed_us < best_t1_us { best_t1_us = st1.elapsed_us }
+            if st4.elapsed_us < best_t4_us { best_t4_us = st4.elapsed_us }
+            last_st1 = st1
+            last_st4 = st4
+        }
+
+        // (a) Prove 100% BIT-IDENTICAL output across all 16,384 elements (`threads=1` == `threads=4`)!
+        assert last_st1.items_processed == 16384u32
+        assert last_st4.items_processed == 16384u32
+        assert last_st1.output_fnv64 == last_st4.output_fnv64
+        assert pora_jobs.fnv1a_instance_output_bits(out1.view_of()) == pora_jobs.fnv1a_instance_output_bits(out4.view_of())
+        for i in 0u64..n {
+            assert std.f32.to_bits(out1[i].world_x) == std.f32.to_bits(out4[i].world_x)
+            assert std.f32.to_bits(out1[i].world_y) == std.f32.to_bits(out4[i].world_y)
+            assert std.f32.to_bits(out1[i].world_z) == std.f32.to_bits(out4[i].world_z)
+            assert std.f32.to_bits(out1[i].ik_elbow_x) == std.f32.to_bits(out4[i].ik_elbow_x)
+            assert std.f32.to_bits(out1[i].ik_wrist_z) == std.f32.to_bits(out4[i].ik_wrist_z)
+            assert std.f32.to_bits(out1[i].hip_rot_w) == std.f32.to_bits(out4[i].hip_rot_w)
+            assert out1[i].lod_ring == out4[i].lod_ring
+            assert out1[i].culled == out4[i].culled
+            assert out1[i].elem_hash == out4[i].elem_hash
+        }
+
+        // (b) Prove genuine wall-clock multi-core speedup (`threads=4` faster than `threads=1`)!
+        assert last_st4.active_workers >= 2u32
+        if cores >= 2u32 {
+            assert best_t4_us < best_t1_us
+        }
+
+        // Also verify parallel broadphase culling determinism across threads=1 vs threads=4
+        let spheres = Vec.with_capacity<f32>(n * 4u64)
+        for i in 0u64..n {
+            let e = entities[i]
+            spheres.push(e.px)
+            spheres.push(e.py)
+            spheres.push(e.pz)
+            spheres.push(e.bound_radius)
+        }
+        let vis1 = Vec.filled<u32>(n, 0u32)
+        let vis4 = Vec.filled<u32>(n, 0u32)
+        let dist1 = Vec.filled<f32>(n, 0.0f32)
+        let dist4 = Vec.filled<f32>(n, 0.0f32)
+        let bp1 = pool1.parallel_broadphase_cull(spheres.view_of(), mut vis1.slice_mut(0u64, n), mut dist1.slice_mut(0u64, n), params, 128u32)
+        let bp4 = pool4.parallel_broadphase_cull(spheres.view_of(), mut vis4.slice_mut(0u64, n), mut dist4.slice_mut(0u64, n), params, 128u32)
+        assert bp1.items_processed == 16384u32 && bp4.items_processed == 16384u32
+        assert bp1.output_fnv64 == bp4.output_fnv64
+        for i in 0u64..n {
+            assert vis1[i] == vis4[i]
+            assert std.f32.to_bits(dist1[i]) == std.f32.to_bits(dist4[i])
+        }
+    }
+}
+
+test "jobs_pool_clean_shutdown_lifecycle_no_orphan_threads" {
+    provide { pora_jobs.NativeJobs } {
+        // Repeatedly spin up default pools, dispatch work, and cleanly destroy them
+        let entities = [
+            pora_jobs.JobEntityIn {
+                px: 1.0f32, py: 0.0f32, pz: -10.0f32, yaw: 0.5f32,
+                target_x: 1.3f32, target_y: 0.4f32, target_z: -9.7f32,
+                anim_phase: 0.2f32, scale: 1.0f32, bound_radius: 1.0f32,
+                lod_bias: 1.0f32, entity_id: 1u32,
+            },
+            pora_jobs.JobEntityIn {
+                px: -2.0f32, py: 0.0f32, pz: -15.0f32, yaw: 1.2f32,
+                target_x: -1.6f32, target_y: 0.3f32, target_z: -14.8f32,
+                anim_phase: 0.9f32, scale: 1.1f32, bound_radius: 1.2f32,
+                lod_bias: 1.0f32, entity_id: 2u32,
+            },
+        ]
+        let params = pora_jobs.JobFrameParams {
+            cam_x: 0.0f32, cam_y: 2.0f32, cam_z: 0.0f32, time_s: 1.0f32,
+            fwd_x: 0.0f32, fwd_y: 0.0f32, fwd_z: -1.0f32,
+            cos_half_fov: 0.5f32, max_dist: 100.0f32, ik_iterations: 4u32,
+            pad0: 0u32, pad1: 0u32,
+        }
+        let out = Vec.filled<pora_jobs.JobInstanceOut>(2u64, pora_jobs.JobInstanceOut.zeroed())
+        for _ in 0u32..6u32 {
+            let p = pora_jobs.JobPool.create_default()?
+            let st = p.parallel_transform_cull_ik(entities, mut out.slice_mut(0u64, 2u64), params, 1u32)
+            assert st.items_processed == 2u32
+            assert p.last_stats().items_processed == 2u32
+            p.destroy()
+        }
+    }
+}

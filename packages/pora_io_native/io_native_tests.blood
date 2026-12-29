@@ -1,0 +1,180 @@
+namespace pora_io_native.tests
+
+test "nvme_abi_pod_sizes_match_c_layout" {
+    assert std.mem.size_of<pora_io_native.NvmeReadReq>() == 24u64
+    assert std.mem.size_of<pora_io_native.NvmeBatchStats>() == 32u64
+}
+
+test "nvme_direct_ppak_write_aligned_readback_checksum_and_throughput" {
+    provide { pora_io_native.NativeNvme } {
+        let bk = pora_io_native.nvme_backend_kind()
+        let bname = pora_io_native.nvme_backend_name()
+        assert pora_io_native.nvme_page_size() == 4096u32
+        assert !bname.is_empty()
+        // On macOS/Linux/Windows we must select a real OS direct-drive backend (> 0)
+        assert bk >= pora_io_native.NVME_BACKEND_MACOS_FNOCACHE
+
+        // Build a ~2 MB realistic multi-asset 4096B LBA-aligned `.ppak` bundle
+        let mesh_blob = Vec.filled<u8>(524288u64, 0u8)
+        for i in 0u64..mesh_blob.len() {
+            mesh_blob[i] = ((i * 7u64 + (i >> 8u64)) & 0xFFu64).to_u8()
+        }
+        let tex_blob = Vec.filled<u8>(1048576u64, 0u8)
+        for i in 0u64..tex_blob.len() {
+            tex_blob[i] = ((i / 32u64) & 0x3Fu64).to_u8()
+        }
+        let rng = pora_math.Rng.new(0x7D_9911_2026u64)
+        let raw_blob = Vec.filled<u8>(524288u64, 0u8)
+        for i in 0u64..raw_blob.len() {
+            raw_blob[i] = (rng.next_u64() & 0xFFu64).to_u8()
+        }
+
+        let builder = pora_io.PpakBuilder.new()
+        builder.add_asset("world/sector_0_0.mesh", mesh_blob.view_of(), true)?
+        builder.add_asset("textures/cathedral_svt.ktx2", tex_blob.view_of(), true)?
+        builder.add_asset("audio/boss_stems.raw", raw_blob.view_of(), false)?
+        let ppak_bytes = builder.build()?
+        assert (ppak_bytes.len() & 4095u64) == 0u64
+
+        let path = pora_io_native.nvme_temp_path("wave7_direct_test.ppak")
+        pora_io_native.write_ppak_file(path, ppak_bytes.view_of())?
+
+        let page_scratch = Vec.filled<u8>(1048576u64, 0u8)
+        let out_raw = Vec.filled<u8>(1048576u64, 0u8)
+        let id_mesh = pora_io.asset_id_from_name("world/sector_0_0.mesh")
+        let id_tex = pora_io.asset_id_from_name("textures/cathedral_svt.ktx2")
+        let id_raw = pora_io.asset_id_from_name("audio/boss_stems.raw")
+
+        // 1. Direct NVMe aligned zero-seek open (`F_NOCACHE` / `O_DIRECT+io_uring` / `NO_BUFFERING`)
+        {
+            let f = pora_io_native.NvmeFile.open(path)?
+            defer f.close()
+            assert f.size_bytes == ppak_bytes.len()
+            let (hdr, toc) = f.load_ppak_toc()?
+            assert hdr.entry_count == 3u32
+
+            let (n_mesh, lat_mesh) = f.stream_ppak_asset_into(
+                hdr, toc.view_of(), id_mesh,
+                mut page_scratch.slice_mut(0u64, 1048576u64),
+                mut out_raw.slice_mut(0u64, 1048576u64),
+            )?
+            assert n_mesh == mesh_blob.len()
+            assert pora_io.fnv1a_bytes(out_raw.view_of()[0u64..n_mesh]) == pora_io.fnv1a_bytes(mesh_blob.view_of())
+
+            let (n_tex, lat_tex) = f.stream_ppak_asset_into(
+                hdr, toc.view_of(), id_tex,
+                mut page_scratch.slice_mut(0u64, 1048576u64),
+                mut out_raw.slice_mut(0u64, 1048576u64),
+            )?
+            assert n_tex == tex_blob.len()
+            assert pora_io.fnv1a_bytes(out_raw.view_of()[0u64..n_tex]) == pora_io.fnv1a_bytes(tex_blob.view_of())
+
+            let (n_raw, lat_raw) = f.stream_ppak_asset_into(
+                hdr, toc.view_of(), id_raw,
+                mut page_scratch.slice_mut(0u64, 1048576u64),
+                mut out_raw.slice_mut(0u64, 1048576u64),
+            )?
+            assert n_raw == raw_blob.len()
+            assert pora_io.fnv1a_bytes(out_raw.view_of()[0u64..n_raw]) == pora_io.fnv1a_bytes(raw_blob.view_of())
+
+            // 2. Batched direct NVMe readback + throughput (MB/s) & latency measurement
+            let e_mesh = match pora_io.lookup_entry_in_dir(hdr, toc.view_of(), id_mesh)? {
+                .Some(e) => e
+                .None => { assert false; return }
+            }
+            let e_raw = match pora_io.lookup_entry_in_dir(hdr, toc.view_of(), id_raw)? {
+                .Some(e) => e
+                .None => { assert false; return }
+            }
+            let pool_sz = e_mesh.aligned_disk_bytes.to_u64() + e_raw.aligned_disk_bytes.to_u64()
+            let dst_pool = Vec.filled<u8>(pool_sz, 0u8)
+            let reqs = [
+                pora_io_native.NvmeReadReq {
+                    file_offset: e_mesh.aligned_offset,
+                    dst_offset: 0u64,
+                    byte_len: e_mesh.aligned_disk_bytes,
+                    reserved: 0u32,
+                },
+                pora_io_native.NvmeReadReq {
+                    file_offset: e_raw.aligned_offset,
+                    dst_offset: e_mesh.aligned_disk_bytes.to_u64(),
+                    byte_len: e_raw.aligned_disk_bytes,
+                    reserved: 0u32,
+                },
+            ]
+            let bstats = f.read_batch(reqs, mut dst_pool.slice_mut(0u64, pool_sz))?
+            assert bstats.status == 0i32
+            assert bstats.ops_completed == 2u32
+            assert bstats.bytes_read == pool_sz
+            let raw_off = e_mesh.aligned_disk_bytes.to_u64()
+            let dec_raw = pora_io.decode_entry_payload_into(
+                e_raw,
+                dst_pool.view_of()[raw_off..(raw_off + e_raw.aligned_disk_bytes.to_u64())],
+                mut out_raw.slice_mut(0u64, 1048576u64),
+            )?
+            assert dec_raw == raw_blob.len()
+
+            // Measure sustained throughput across 8 direct aligned read passes of the 512 KB raw blob
+            let t0 = std.perf.now_ns()
+            let total_streamed: u64 = 0u64
+            for _ in 0u32..8u32 {
+                let (got, _) = f.read_aligned(
+                    e_raw.aligned_offset,
+                    mut page_scratch.slice_mut(0u64, e_raw.aligned_disk_bytes.to_u64()),
+                )?
+                total_streamed += got
+            }
+            let elapsed_ns = std.perf.now_ns() - t0
+            let elapsed_us = if elapsed_ns < 1000u64 { 1u64 } else { elapsed_ns / 1000u64 }
+            let mb_per_sec = (total_streamed.to_f64() / 1_048_576.0f64) / (elapsed_us.to_f64() / 1_000_000.0f64)
+            assert total_streamed == e_raw.aligned_disk_bytes.to_u64() * 8u64
+            assert mb_per_sec > 20.0f64
+            let _ = lat_mesh + lat_tex + lat_raw
+        }
+
+        // 3. Also verify `mmap` zero-copy readback mode works identically
+        {
+            let fm = pora_io_native.NvmeFile.open_with_flags(path, pora_io_native.NVME_FLAG_MMAP)?
+            defer fm.close()
+            let (hm, tm) = fm.load_ppak_toc()?
+            let (nm, _) = fm.stream_ppak_asset_into(
+                hm, tm.view_of(), id_tex,
+                mut page_scratch.slice_mut(0u64, 1048576u64),
+                mut out_raw.slice_mut(0u64, 1048576u64),
+            )?
+            assert nm == tex_blob.len()
+            assert pora_io.fnv1a_bytes(out_raw.view_of()[0u64..nm]) == pora_io.fnv1a_bytes(tex_blob.view_of())
+        }
+
+        assert pora_io_native.remove_ppak_file(path)
+
+        // 4. Regression test: non-4096B-multiple file size (5003 bytes) direct & unaligned EOF reads
+        let odd_len: u64 = 5003u64
+        let odd_src = Vec.filled<u8>(odd_len, 0u8)
+        for i in 0u64..odd_len {
+            odd_src[i] = ((i * 13u64 + 7u64) & 0xFFu64).to_u8()
+        }
+        let odd_path = pora_io_native.nvme_temp_path("wave7_non4k_eof_test.bin")
+        pora_io_native.write_ppak_file(odd_path, odd_src.view_of())?
+        {
+            let fo = pora_io_native.NvmeFile.open(odd_path)?
+            defer fo.close()
+            assert fo.size_bytes == odd_len
+
+            // Full read crossing the 4096B page boundary up to exact unaligned EOF
+            let full_dst = Vec.filled<u8>(odd_len + 128u64, 0u8)
+            let (got_all, _) = fo.read_aligned(0u64, mut full_dst.slice_mut(0u64, odd_len + 128u64))?
+            assert got_all == odd_len
+            assert pora_io.fnv1a_bytes(full_dst.view_of()[0u64..got_all]) == pora_io.fnv1a_bytes(odd_src.view_of())
+
+            // Unaligned tail read spanning across the 4096B boundary to EOF
+            let tail_off: u64 = 3900u64
+            let tail_len = odd_len - tail_off
+            let tail_dst = Vec.filled<u8>(2048u64, 0u8)
+            let (got_tail, _) = fo.read_aligned(tail_off, mut tail_dst.slice_mut(0u64, 2048u64))?
+            assert got_tail == tail_len
+            assert pora_io.fnv1a_bytes(tail_dst.view_of()[0u64..got_tail]) == pora_io.fnv1a_bytes(odd_src.view_of()[tail_off..odd_len])
+        }
+        assert pora_io_native.remove_ppak_file(odd_path)
+    }
+}

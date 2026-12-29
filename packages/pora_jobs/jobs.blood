@@ -1,0 +1,244 @@
+/// Pora Engine — Deterministic Multi-Threaded Work-Stealing Job System (`pora_jobs`).
+/// Strictly native-only (`allow_ffi: true` for native consumers; NEVER imported by `pora_web`).
+namespace pora_jobs
+
+/// 48-byte C-aligned per-entity compute input (matches `PoraJobEntityIn`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct JobEntityIn {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub yaw: f32
+    pub target_x: f32
+    pub target_y: f32
+    pub target_z: f32
+    pub anim_phase: f32
+    pub scale: f32
+    pub bound_radius: f32
+    pub lod_bias: f32
+    pub entity_id: u32
+}
+
+/// 64-byte C-aligned deterministic compute output (matches `PoraJobInstanceOut`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct JobInstanceOut {
+    pub world_x: f32
+    pub world_y: f32
+    pub world_z: f32
+    pub yaw_out: f32
+    pub ik_elbow_x: f32
+    pub ik_elbow_y: f32
+    pub ik_elbow_z: f32
+    pub ik_wrist_x: f32
+    pub ik_wrist_y: f32
+    pub ik_wrist_z: f32
+    pub hip_rot_w: f32
+    pub dist_sq: f32
+    pub lod_ring: u32
+    pub culled: u32
+    pub reserved: u32
+    pub elem_hash: u32
+}
+
+pub fn JobInstanceOut.zeroed() -> JobInstanceOut {
+    JobInstanceOut {
+        world_x: 0.0f32, world_y: 0.0f32, world_z: 0.0f32, yaw_out: 0.0f32,
+        ik_elbow_x: 0.0f32, ik_elbow_y: 0.0f32, ik_elbow_z: 0.0f32,
+        ik_wrist_x: 0.0f32, ik_wrist_y: 0.0f32, ik_wrist_z: 0.0f32,
+        hip_rot_w: 1.0f32, dist_sq: 0.0f32,
+        lod_ring: 0u32, culled: 0u32, reserved: 0u32, elem_hash: 0u32,
+    }
+}
+
+/// 48-byte C-aligned frame & frustum parameters (matches `PoraJobFrameParams`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct JobFrameParams {
+    pub cam_x: f32
+    pub cam_y: f32
+    pub cam_z: f32
+    pub time_s: f32
+    pub fwd_x: f32
+    pub fwd_y: f32
+    pub fwd_z: f32
+    pub cos_half_fov: f32
+    pub max_dist: f32
+    pub ik_iterations: u32
+    pub pad0: u32
+    pub pad1: u32
+}
+
+/// 32-byte C-aligned dispatch telemetry (matches `PoraJobDispatchStats`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct JobDispatchStats {
+    pub items_processed: u32
+    pub chunks_total: u32
+    pub chunks_stolen: u32
+    pub active_workers: u32
+    pub elapsed_us: u64
+    pub output_fnv64: u64
+}
+
+pub fn JobDispatchStats.zeroed() -> JobDispatchStats {
+    JobDispatchStats {
+        items_processed: 0u32,
+        chunks_total: 0u32,
+        chunks_stolen: 0u32,
+        active_workers: 0u32,
+        elapsed_us: 0u64,
+        output_fnv64: 0u64,
+    }
+}
+
+@derive(Show, Eq)
+pub struct JobsError {
+    pub message: str
+}
+
+pub extern service NativeJobs {
+    fn hw_cores() -> u32 = "pora_jobs_hw_cores"
+    fn default_threads() -> u32 = "pora_jobs_default_threads"
+    fn pool_create(requested_threads: u32) -> u64 = "pora_jobs_pool_create"
+    fn pool_threads(pool_handle: u64) -> u32 = "pora_jobs_pool_threads"
+    fn pool_last_stats(pool_handle: u64, mut out_stats: JobDispatchStats) = "pora_jobs_pool_last_stats"
+    fn pool_destroy(pool_handle: u64) = "pora_jobs_pool_destroy"
+    fn parallel_transform_cull_ik(
+        pool_handle: u64,
+        in_entities: [JobEntityIn],
+        mut out_instances: [JobInstanceOut],
+        params: JobFrameParams,
+        grain_size: u32,
+        mut out_stats: JobDispatchStats,
+    ) -> u32 = "pora_jobs_parallel_transform_cull_ik"
+    fn parallel_broadphase_cull(
+        pool_handle: u64,
+        pos_rad_xyzw: [f32],
+        mut out_visible: [u32],
+        mut out_dist_sq: [f32],
+        params: JobFrameParams,
+        grain_size: u32,
+        mut out_stats: JobDispatchStats,
+    ) -> u32 = "pora_jobs_parallel_broadphase_cull"
+}
+
+pub fn hw_core_count() -> u32 needs { NativeJobs } {
+    NativeJobs.hw_cores()
+}
+
+/// Returns `min(hw_cores, 4)` (or `PORA_THREADS` override in `1..16`).
+pub fn default_thread_count() -> u32 needs { NativeJobs } {
+    NativeJobs.default_threads()
+}
+
+/// Pure-Blood helper computing deterministic disjoint index ranges `[start, end)` for `parallel_for`.
+pub fn build_deterministic_chunk_ranges(
+    item_count: u32,
+    grain_size: u32,
+    mut out_starts: [u32],
+    mut out_ends: [u32],
+) -> u32 {
+    if item_count == 0u32 { return 0u32 }
+    let g = if grain_size == 0u32 { 64u32 } else { grain_size }
+    let cap = std.num.min(out_starts.len(), out_ends.len()).to_u32()
+    let count: u32 = 0u32
+    let start: u32 = 0u32
+    while start < item_count && count < cap {
+        let end = if item_count - start < g { item_count } else { start + g }
+        out_starts[count.to_u64()] = start
+        out_ends[count.to_u64()] = end
+        start = end
+        count += 1u32
+    }
+    count
+}
+
+/// Computes exact IEEE-754 bitwise 64-bit FNV-1a checksum over all `JobInstanceOut` fields.
+@overflow(wrap)
+pub fn fnv1a_instance_output_bits(out: [JobInstanceOut]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+    for i in 0u64..out.len() {
+        let o = out[i]
+        h = (h ^ std.f32.to_bits(o.world_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.world_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.world_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.yaw_out).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.ik_elbow_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.ik_elbow_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.ik_elbow_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.ik_wrist_x).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.ik_wrist_y).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.ik_wrist_z).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.hip_rot_w).to_u64()) * prime
+        h = (h ^ std.f32.to_bits(o.dist_sq).to_u64()) * prime
+        h = (h ^ o.lod_ring.to_u64()) * prime
+        h = (h ^ o.culled.to_u64()) * prime
+        h = (h ^ o.elem_hash.to_u64()) * prime
+    }
+    h
+}
+
+/// Linear handle to a cross-OS lock-free work-stealing thread pool (guarantees zero orphan threads).
+pub linear struct JobPool {
+    priv handle: u64
+    pub threads: u32
+}
+
+/// Creates a job pool with `min(hw_cores, 4)` (or `PORA_THREADS`) threads.
+pub fn JobPool.create_default() -> JobPool needs { NativeJobs } fails { JobsError } {
+    JobPool.create(0u32)?
+}
+
+/// Creates a job pool with explicit thread count (`0` = default `min(hw_cores, 4)`).
+pub fn JobPool.create(requested_threads: u32) -> JobPool needs { NativeJobs } fails { JobsError } {
+    let h = NativeJobs.pool_create(requested_threads)
+    if h == 0u64 {
+        fail JobsError { message: "failed to initialize pora_jobs thread pool" }
+    }
+    let nt = NativeJobs.pool_threads(h)
+    JobPool { handle: h, threads: nt }
+}
+
+pub fn JobPool.last_stats(p: JobPool) -> JobDispatchStats needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    NativeJobs.pool_last_stats(p.handle, mut st)
+    st
+}
+
+/// Dispatches deterministic parallel transform + 2-bone IK + frustum cull across the work-stealing pool.
+pub fn JobPool.parallel_transform_cull_ik(
+    p: JobPool,
+    in_entities: [JobEntityIn],
+    mut out_instances: [JobInstanceOut],
+    params: JobFrameParams,
+    grain_size: u32,
+) -> JobDispatchStats needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    let _ = NativeJobs.parallel_transform_cull_ik(p.handle, in_entities, mut out_instances, params, grain_size, mut st)
+    st
+}
+
+/// Dispatches deterministic parallel broadphase sphere/frustum cull across the work-stealing pool.
+pub fn JobPool.parallel_broadphase_cull(
+    p: JobPool,
+    pos_rad_xyzw: [f32],
+    mut out_visible: [u32],
+    mut out_dist_sq: [f32],
+    params: JobFrameParams,
+    grain_size: u32,
+) -> JobDispatchStats needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    let _ = NativeJobs.parallel_broadphase_cull(p.handle, pos_rad_xyzw, mut out_visible, mut out_dist_sq, params, grain_size, mut st)
+    st
+}
+
+/// Gracefully wakes and joins every background worker thread (zero orphan threads!).
+pub fn JobPool.destroy(move p: JobPool) needs { NativeJobs } {
+    let JobPool { handle, .. } = move p
+    if handle != 0u64 {
+        NativeJobs.pool_destroy(handle)
+    }
+}

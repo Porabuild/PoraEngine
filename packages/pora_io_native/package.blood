@@ -1,0 +1,28 @@
+Package {
+    name: "pora_io_native"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pora_io" }
+        Dep { name: "pora_math" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["pora_nvme_*"]
+        common: Link { include_dirs: ["c"] }
+        macos: Link {
+            c_sources: ["c/pora_nvme.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
+        }
+        linux: Link {
+            c_sources: ["c/pora_nvme.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
+        }
+        windows: Link {
+            c_sources: ["c/pora_nvme.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23"]
+        }
+    } }
+}

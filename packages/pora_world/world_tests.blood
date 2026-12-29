@@ -1,0 +1,146 @@
+namespace pora_world.tests
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_partition_tick(
+    mut wp: pora_world.WorldPartition,
+    cam_pos: pora_world.WorldPos64,
+    cam_vel: pora_math.Vec3,
+    cam_fwd_xz: pora_math.Vec2,
+    dt_s: f32,
+) -> pora_world.PartitionTickStats {
+    wp.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
+}
+
+test "world_pos64_proves_sub_1e5m_precision_at_50km_and_origin_rebasing" {
+    // Place camera and target 50,000 meters (50 km) from world origin!
+    let base_x: f64 = 50000.0f64
+    let base_y: f64 = 12.5f64
+    let base_z: f64 = -50000.0f64
+
+    let cam = pora_world.WorldPos64.from_f64(base_x, base_y, base_z)
+    let exact_dx: f64 = 0.123456f64
+    let exact_dy: f64 = 0.004321f64
+    let exact_dz: f64 = -0.654321f64
+    let prop = pora_world.WorldPos64.from_f64(base_x + exact_dx, base_y + exact_dy, base_z + exact_dz)
+
+    // Verify sector decomposition at 50 km (`50000 / 64 = 781.25 -> sector 781, local 16.0`)
+    assert cam.sector_x == 781i32
+    assert cam.local_x >= 0.0f32 && cam.local_x < 64.0f32
+    assert cam.sector_z == -782i32
+    assert cam.local_z >= 0.0f32 && cam.local_z < 64.0f32
+
+    // Rebase camera-relative WorldOrigin to 50 km
+    let origin = pora_world.WorldOrigin.new()
+    assert origin.update_for_camera(cam)
+    assert origin.rebase_count == 1u64
+
+    // Compute GPU f32 camera-relative coordinates after origin rebasing
+    let cam_gpu = origin.to_render_pos(cam)
+    let prop_gpu = origin.to_render_pos(prop)
+    let rel_delta = prop_gpu.sub(cam_gpu)
+
+    // Prove local precision error is strictly < 1e-5 m at 50,000 m from origin!
+    let err_x = std.f64.abs(rel_delta.x.to_f64() - exact_dx)
+    let err_y = std.f64.abs(rel_delta.y.to_f64() - exact_dy)
+    let err_z = std.f64.abs(rel_delta.z.to_f64() - exact_dz)
+    assert err_x < 1.0e-5f64
+    assert err_y < 1.0e-5f64
+    assert err_z < 1.0e-5f64
+
+    // Also verify delta_to_f32 and inverse from_render_pos round-trip at 50 km
+    let direct_delta = cam.delta_to_f32(prop)
+    assert std.f32.abs(direct_delta.x - exact_dx.to_f32()) < 1.0e-5f32
+    assert std.f32.abs(direct_delta.z - exact_dz.to_f32()) < 1.0e-5f32
+
+    let roundtrip = origin.from_render_pos(prop_gpu)
+    let (rx, ry, rz) = roundtrip.to_f64()
+    assert std.f64.abs(rx - (base_x + exact_dx)) < 1.0e-5f64
+    assert std.f64.abs(ry - (base_y + exact_dy)) < 1.0e-5f64
+    assert std.f64.abs(rz - (base_z + exact_dz)) < 1.0e-5f64
+}
+
+test "world_partition_16km_100k_props_10km_sprint_zero_alloc_sub_05ms_and_deterministic" {
+    let wp = pora_world.WorldPartition.new(0x7D_1616_2026u64)
+    let wp_ref = pora_world.WorldPartition.new(0x7D_1616_2026u64)
+
+    // 1. Verify full 16 km x 16 km (256+ km²) grid with 100,000+ logical world props
+    assert wp.cells.len() == pora_world.WORLD_CELL_COUNT
+    assert wp.total_logical_props >= 100_000u64
+    assert wp.horizon_landmarks.len() == pora_world.HORIZON_LANDMARK_COUNT
+
+    // 2. Simulate a continuous 10 km sprint diagonally across the 16 km x 16 km open world:
+    //    500 ticks x 20 m/tick = 10,000 m continuous sprint (velocity ~ 1200 m/min = 20 m/step)
+    let cam = pora_world.WorldPos64.from_f64(-4800.0f64, 2.0f64, -4800.0f64)
+    let dir = pora_math.Vec2.new(0.70710678f32, 0.70710678f32)
+    let step_m: f32 = 20.0f32
+    let dt_s: f32 = 1.0f32 / 60.0f32
+    // Express real-time sprint velocity for 1.5s predictive lookahead (~120 m/s fast traversal vehicle/sprint)
+    let vel = pora_math.Vec3.new(dir.x * 120.0f32, 0.0f32, dir.y * 120.0f32)
+
+    // Warm up 8 ticks before timing window
+    for _ in 0u32..8u32 {
+        let _ = zero_alloc_partition_tick(mut wp, cam, vel, dir, dt_s)
+    }
+
+    let ticks: u64 = 500u64
+    let seen_near: u64 = 0u64
+    let seen_mid: u64 = 0u64
+    let seen_far: u64 = 0u64
+    let seen_horizon: u64 = 0u64
+    let max_active_draws: u32 = 0u32
+
+    let t0 = std.perf.now_ns()
+    for _ in 0u64..ticks {
+        cam = cam.offset_m(dir.x * step_m, 0.0f32, dir.y * step_m)
+        let st = zero_alloc_partition_tick(mut wp, cam, vel, dir, dt_s)
+
+        // Strict <= 1 cell/frame load & unload stutter budget!
+        assert st.cells_loaded <= 1u32
+        assert st.cells_unloaded <= 1u32
+        // Bounded active draw instances!
+        assert st.active_draw_instances > 0u32
+        assert st.active_draw_instances.to_u64() <= pora_world.MAX_VISIBLE_INSTANCES
+        assert st.resident_cells.to_u64() <= pora_world.MAX_RESIDENT_CELLS
+
+        seen_near += st.near_draws.to_u64()
+        seen_mid += st.mid_draws.to_u64()
+        seen_far += st.far_draws.to_u64()
+        seen_horizon += st.horizon_draws.to_u64()
+        if st.active_draw_instances > max_active_draws {
+            max_active_draws = st.active_draw_instances
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let avg_us = (elapsed_ns / ticks) / 1000u64
+
+    // Distance covered across sprint MUST be >= 10,000 m (10 km)!
+    let start_pos = pora_world.WorldPos64.from_f64(-4800.0f64, 2.0f64, -4800.0f64)
+    let sprint_dist_m = start_pos.dist_xz_f64(cam)
+    assert sprint_dist_m >= 9999.0f64
+
+    // Verify all 4 HLOD rings contributed draws, origin rebased repeatedly, and predictive prefetch fired!
+    assert seen_near > 0u64
+    assert seen_mid > 0u64
+    assert seen_far > 0u64
+    assert seen_horizon > 0u64
+    assert wp.origin.rebase_count >= 50u64
+    assert wp.total_cells_loaded >= 40u64
+    assert wp.total_cells_unloaded >= 10u64
+    assert wp.total_prefetched_cells > 0u64
+    assert max_active_draws.to_u64() <= pora_world.MAX_VISIBLE_INSTANCES
+
+    // Hard Wave 7 SLA: average CPU time per tick MUST be < 500 us (< 0.5 ms)!
+    assert avg_us < 500u64
+
+    // 3. Verify bit-identical determinism on a second independent WorldPartition instance
+    let cam_ref = pora_world.WorldPos64.from_f64(-4800.0f64, 2.0f64, -4800.0f64)
+    let wp_check = pora_world.WorldPartition.new(0x7D_1616_2026u64)
+    for _ in 0u32..24u32 {
+        cam_ref = cam_ref.offset_m(dir.x * step_m, 0.0f32, dir.y * step_m)
+        let a = zero_alloc_partition_tick(mut wp_ref, cam_ref, vel, dir, dt_s)
+        let b = zero_alloc_partition_tick(mut wp_check, cam_ref, vel, dir, dt_s)
+        assert a.draw_checksum == b.draw_checksum
+        assert a.active_draw_instances == b.active_draw_instances
+        assert a.cells_loaded == b.cells_loaded
+    }
+}
