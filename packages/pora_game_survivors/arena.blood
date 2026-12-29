@@ -1895,11 +1895,19 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
     let mesh_cnt_u = if g.catalog.pool.mesh_count() > 0u32 { g.catalog.pool.mesh_count() } else { 20u32 }
     let rt_refl_str = std.f32.clamp(0.62f32 + g.mutation_cfg.wetness * 0.25f32, 0.35f32, 0.95f32)
     let packed_pool_rt = pora_rhi.pack_pool_rt_params(mesh_cnt_u, g.sdf_occluder_count, rt_refl_str)
+    let prev_vp0 = if std.simd.f32x4.to_array(g.uniforms.viewport_counts)[0] > 0.0f32 { g.uniforms.vp_col0 } else { vp.c0.to_simd4() }
+    let prev_vp1 = if std.simd.f32x4.to_array(g.uniforms.viewport_counts)[0] > 0.0f32 { g.uniforms.vp_col1 } else { vp.c1.to_simd4() }
+    let prev_vp2 = if std.simd.f32x4.to_array(g.uniforms.viewport_counts)[0] > 0.0f32 { g.uniforms.vp_col2 } else { vp.c2.to_simd4() }
+    let prev_vp3 = if std.simd.f32x4.to_array(g.uniforms.viewport_counts)[0] > 0.0f32 { g.uniforms.vp_col3 } else { vp.c3.to_simd4() }
     g.uniforms = pora_rhi.FrameUniforms.zeroed()
     g.uniforms.vp_col0 = vp.c0.to_simd4()
     g.uniforms.vp_col1 = vp.c1.to_simd4()
     g.uniforms.vp_col2 = vp.c2.to_simd4()
     g.uniforms.vp_col3 = vp.c3.to_simd4()
+    g.uniforms.prev_vp_col0 = prev_vp0
+    g.uniforms.prev_vp_col1 = prev_vp1
+    g.uniforms.prev_vp_col2 = prev_vp2
+    g.uniforms.prev_vp_col3 = prev_vp3
     g.uniforms.camera_pos_time = std.simd.f32x4.from_array([eye.x, eye.y, eye.z, g.elapsed_s])
     g.uniforms.viewport_counts = std.simd.f32x4.from_array([w.to_f32(), h.to_f32(), g.lights.len().to_f32(), g.instances.len().to_f32()])
     g.uniforms.player_pos_aura = std.simd.f32x4.from_array([g.hero_x, 0.98f32, g.hero_z, 3.6f32])
@@ -2086,6 +2094,11 @@ pub fn ArenaGame.extract_coop_frame(
     let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
     let sun_vp = sun_proj.mul(sun_view)
 
+    let has_prev = std.simd.f32x4.to_array(g.uniforms.viewport_counts)[0] > 0.0f32
+    let prev_vp0 = if has_prev { g.uniforms.vp_col0 } else { vp.c0.to_simd4() }
+    let prev_vp1 = if has_prev { g.uniforms.vp_col1 } else { vp.c1.to_simd4() }
+    let prev_vp2 = if has_prev { g.uniforms.vp_col2 } else { vp.c2.to_simd4() }
+    let prev_vp3 = if has_prev { g.uniforms.vp_col3 } else { vp.c3.to_simd4() }
     let packed_pool_rt = pora_rhi.pack_pool_rt_params(20u32, g.sdf_occluder_count, 0.72f32)
     g.uniforms = pora_rhi.FrameUniforms {
         vp_col0: vp.c0.to_simd4(),
@@ -2108,6 +2121,11 @@ pub fn ArenaGame.extract_coop_frame(
         gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.90f32]),
         svt_params: std.simd.f32x4.from_array([1.0f32, 64.0f32, s.tick.to_f32(), 0.0f32]),
         reserved0: std.simd.f32x4.from_array([0.65f32, pora_rhi.pack_godray_sharpen(0.85f32, 0.35f32), dt_fixed, packed_pool_rt]),
+        prev_vp_col0: prev_vp0,
+        prev_vp_col1: prev_vp1,
+        prev_vp_col2: prev_vp2,
+        prev_vp_col3: prev_vp3,
+        jitter_prev_jitter: std.simd.f32x4.splat(0.0f32),
     }
     if g.active_biome == .SunkenCrypt {
         pora_scene.apply_biome_mutation_to_uniforms(mut g.uniforms, .SunkenCrypt, pora_scene.sunken_crypt_default_mutation(), diag)

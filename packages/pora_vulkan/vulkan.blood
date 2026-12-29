@@ -1,5 +1,5 @@
-/// Linux & Cross-Platform Vulkan 1.4 Native GPU Backend (`pora_vulkan`, v4 ABI).
-/// Consumes Blood's auto-generated `pora_abi_gen.h` (320B/64B/32B) and Khronos Slang SPIR-V 1.6
+/// Linux & Cross-Platform Vulkan 1.4 Native GPU Backend (`pora_vulkan`, v8 ABI).
+/// Consumes Blood's auto-generated `pora_abi_gen.h` (400B/96B/64B/32B/16B) and Khronos Slang SPIR-V 1.6
 /// (`out/shaders/arena_pbr.spv`) via Vulkan 1.3/1.4 Dynamic Rendering (4x MSAA + D32F), with
 /// automatic headless Mesa Lavapipe / SwiftShader support for Linux CI visual parity gates.
 namespace pora_vulkan
@@ -17,7 +17,7 @@ pub struct VulkanProbeInfo {
     pub has_present_timing_vrr: u32
 }
 
-/// Extended v6 GPU render telemetry (112 bytes, C-aligned, matches `PoraVulkanRenderStats`).
+/// Extended v8 GPU render telemetry (144 bytes, C-aligned, matches `PoraVulkanRenderStats`).
 @repr(C)
 @derive(Eq, Show)
 pub struct VulkanRenderStats {
@@ -47,6 +47,14 @@ pub struct VulkanRenderStats {
     pub rt_mode: u32
     pub rt_blas_count: u32
     pub rt_tlas_instances: u32
+    pub pass_nanite_sw_us: u32
+    pub pass_nanite_hw_us: u32
+    pub pass_tsr_us: u32
+    pub nanite_sw_clusters: u32
+    pub nanite_hw_clusters: u32
+    pub nanite_tris_drawn: u32
+    pub nb_svt_vram_kb: u32
+    pub mt_worker_threads: u32
 }
 
 pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
@@ -77,6 +85,14 @@ pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
         rt_mode: 0u32,
         rt_blas_count: 0u32,
         rt_tlas_instances: 0u32,
+        pass_nanite_sw_us: 0u32,
+        pass_nanite_hw_us: 0u32,
+        pass_tsr_us: 0u32,
+        nanite_sw_clusters: 0u32,
+        nanite_hw_clusters: 0u32,
+        nanite_tris_drawn: 0u32,
+        nb_svt_vram_kb: 0u32,
+        mt_worker_threads: 0u32,
     }
 }
 
@@ -159,6 +175,17 @@ pub extern service NativeVulkan {
     fn upload_sdf_occluders(
         occluders: [pora_rhi.SdfOccluderGpu],
     ) -> i32 = "pora_vulkan_upload_sdf_occluders"
+    fn upload_nanite_dag(
+        clusters: [pora_rhi.NaniteClusterGpu],
+        packed_tris: [u32],
+        prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+    ) -> i32 = "pora_vulkan_upload_nanite_dag"
+    fn upload_nb_svt_atlas(
+        blocks: [pora_rhi.NbSvtBlockGpu],
+        blocks_w: u32,
+        blocks_h: u32,
+        weights: [pora_rhi.NbSvtWeightsGpu],
+    ) -> i32 = "pora_vulkan_upload_nb_svt_atlas"
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
         instances: [pora_rhi.DrawInstance],
@@ -291,6 +318,27 @@ pub fn upload_sdf_occluders(
     occluders: [pora_rhi.SdfOccluderGpu],
 ) needs { NativeVulkan } fails { VulkanError } {
     let rc = NativeVulkan.upload_sdf_occluders(occluders)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_nanite_dag(
+    clusters: [pora_rhi.NaniteClusterGpu],
+    packed_tris: [u32],
+    prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+) needs { NativeVulkan } fails { VulkanError } {
+    let rc = NativeVulkan.upload_nanite_dag(clusters, packed_tris, prev_instances)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_nb_svt_atlas(
+    blocks: [pora_rhi.NbSvtBlockGpu],
+    blocks_w: u32,
+    blocks_h: u32,
+    weights: [pora_rhi.NbSvtWeightsGpu],
+) needs { NativeVulkan } fails { VulkanError } {
+    let rc = NativeVulkan.upload_nb_svt_atlas(blocks, blocks_w, blocks_h, weights)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }

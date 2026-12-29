@@ -279,8 +279,8 @@ pub fn SceneMutationHistory.reset(mut h: SceneMutationHistory) {
 }
 
 test "Phase 5.0 Wave 5 ABI POD sizes, godray-sharpen packing, and WeatherPreset mutation undo" {
-    // 1. Verify frozen Wave 5 GPU PODs & flag constants
-    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 320u64
+    // 1. Verify frozen Wave 8 GPU PODs & flag constants
+    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 400u64
     assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64
     assert std.mem.size_of<pora_rhi.ParticleEmitterGpu>() == 32u64
     assert pora_rhi.PORA_FLAG_SVT_NORMAL == 64u32

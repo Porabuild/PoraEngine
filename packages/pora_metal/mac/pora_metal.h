@@ -27,6 +27,11 @@ typedef struct {
     pora_f32x4 gi_vsm_params;
     pora_f32x4 svt_params;
     pora_f32x4 reserved0;
+    pora_f32x4 prev_vp_col0;
+    pora_f32x4 prev_vp_col1;
+    pora_f32x4 prev_vp_col2;
+    pora_f32x4 prev_vp_col3;
+    pora_f32x4 jitter_prev_jitter;
 } PoraFrameUniforms;
 
 typedef struct {
@@ -107,6 +112,47 @@ typedef struct {
 } PoraSdfOccluderGpu;
 
 typedef struct {
+    pora_f32x4 cull_sphere;
+    pora_f32x4 cone_axis_cutoff;
+    pora_f32x4 lod_sphere_err;
+    pora_f32x4 parent_sphere_err;
+    uint32_t first_vertex;
+    uint32_t first_tri;
+    uint32_t counts_lod_page;
+    uint32_t radii_f16_packed;
+    uint32_t group_id;
+    uint32_t material_slot_tag;
+    uint32_t mesh_id;
+    uint32_t cluster_flags;
+} PoraNaniteClusterGpu;
+
+typedef struct {
+    uint32_t instance_id;
+    uint32_t cluster_id;
+    uint32_t vis_slot_id;
+    uint32_t flags_lod_mesh;
+} PoraNaniteDrawTaskGpu;
+
+typedef struct {
+    pora_f32x4 prev_pos_yaw;
+    pora_f32x4 prev_scale_pad;
+} PoraNanitePrevInstanceGpu;
+
+typedef struct {
+    uint32_t albedo_ep0_ep1;
+    uint32_t weights_2bpp;
+    uint32_t normal_ep_i8x4;
+    uint32_t pbr_mlp_meta;
+} PoraNbSvtBlockGpu;
+
+typedef struct {
+    pora_f32x4 layer0_scale;
+    pora_f32x4 layer0_bias;
+    pora_f32x4 moss_tint_rough;
+    pora_f32x4 wear_tint_rough;
+} PoraNbSvtWeightsGpu;
+
+typedef struct {
     uint64_t gpu_time_us;
     uint64_t cpu_time_us;
     uint32_t instances_drawn;
@@ -133,9 +179,17 @@ typedef struct {
     uint32_t rt_mode;
     uint32_t rt_blas_count;
     uint32_t rt_tlas_instances;
+    uint32_t pass_nanite_sw_us;
+    uint32_t pass_nanite_hw_us;
+    uint32_t pass_tsr_us;
+    uint32_t nanite_sw_clusters;
+    uint32_t nanite_hw_clusters;
+    uint32_t nanite_tris_drawn;
+    uint32_t nb_svt_vram_kb;
+    uint32_t mt_worker_threads;
 } PoraRenderStats;
 
-_Static_assert(sizeof(PoraFrameUniforms) == 320, "FrameUniforms size must match Blood 320B v6 ABI");
+_Static_assert(sizeof(PoraFrameUniforms) == 400, "FrameUniforms size must match Blood 400B v8 ABI");
 _Static_assert(sizeof(PoraDrawInstance) == 64, "DrawInstance size must match Blood 64B ABI");
 _Static_assert(sizeof(PoraPointLightGpu) == 32, "PointLightGpu size must match Blood 32B ABI");
 _Static_assert(sizeof(PoraVertexGpu) == 32, "VertexGpu size must match Blood 32B ABI");
@@ -148,7 +202,12 @@ _Static_assert(sizeof(PoraSkinWeightGpu) == 32, "SkinWeightGpu size must match B
 _Static_assert(sizeof(PoraBoneMatGpu) == 48, "BoneMatGpu size must match Blood 48B v6 ABI");
 _Static_assert(sizeof(PoraDualQuatGpu) == 32, "DualQuatGpu size must match Blood 32B v6 ABI");
 _Static_assert(sizeof(PoraSdfOccluderGpu) == 32, "SdfOccluderGpu size must match Blood 32B v6 ABI");
-_Static_assert(sizeof(PoraRenderStats) == 112, "RenderStats size must match Blood 112B v6 ABI");
+_Static_assert(sizeof(PoraNaniteClusterGpu) == 96, "NaniteClusterGpu size must match Blood 96B v8 ABI");
+_Static_assert(sizeof(PoraNaniteDrawTaskGpu) == 16, "NaniteDrawTaskGpu size must match Blood 16B v8 ABI");
+_Static_assert(sizeof(PoraNanitePrevInstanceGpu) == 32, "NanitePrevInstanceGpu size must match Blood 32B v8 ABI");
+_Static_assert(sizeof(PoraNbSvtBlockGpu) == 16, "NbSvtBlockGpu size must match Blood 16B v8 ABI");
+_Static_assert(sizeof(PoraNbSvtWeightsGpu) == 64, "NbSvtWeightsGpu size must match Blood 64B v8 ABI");
+_Static_assert(sizeof(PoraRenderStats) == 144, "RenderStats size must match Blood 144B v8 ABI");
 
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,
@@ -197,6 +256,24 @@ int32_t pora_metal_upload_bone_palettes(
 int32_t pora_metal_upload_sdf_occluders(
     const PoraSdfOccluderGpu *occluders,
     size_t occluder_count
+);
+
+int32_t pora_metal_upload_nanite_dag(
+    const PoraNaniteClusterGpu *clusters,
+    size_t cluster_count,
+    const uint32_t *packed_tris,
+    size_t tri_count,
+    const PoraNanitePrevInstanceGpu *prev_instances,
+    size_t prev_instance_count
+);
+
+int32_t pora_metal_upload_nb_svt_atlas(
+    const PoraNbSvtBlockGpu *blocks,
+    size_t block_count,
+    uint32_t blocks_w,
+    uint32_t blocks_h,
+    const PoraNbSvtWeightsGpu *weights,
+    size_t weight_count
 );
 
 int32_t pora_metal_verify_gpu_cloth(uint32_t steps);

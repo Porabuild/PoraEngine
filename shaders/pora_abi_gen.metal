@@ -22,8 +22,13 @@ struct FrameUniforms {
     float4 gi_vsm_params;
     float4 svt_params;
     float4 reserved0;
+    float4 prev_vp_col0;
+    float4 prev_vp_col1;
+    float4 prev_vp_col2;
+    float4 prev_vp_col3;
+    float4 jitter_prev_jitter;
 };
-static_assert(sizeof(FrameUniforms) == 320, "FrameUniforms: size");
+static_assert(sizeof(FrameUniforms) == 400, "FrameUniforms: size");
 static_assert(alignof(FrameUniforms) == 16, "FrameUniforms: align");
 static_assert(__builtin_offsetof(FrameUniforms, vp_col0) == 0, "FrameUniforms.vp_col0: offset");
 static_assert(__builtin_offsetof(FrameUniforms, vp_col1) == 16, "FrameUniforms.vp_col1: offset");
@@ -45,6 +50,11 @@ static_assert(__builtin_offsetof(FrameUniforms, post_params) == 256, "FrameUnifo
 static_assert(__builtin_offsetof(FrameUniforms, gi_vsm_params) == 272, "FrameUniforms.gi_vsm_params: offset");
 static_assert(__builtin_offsetof(FrameUniforms, svt_params) == 288, "FrameUniforms.svt_params: offset");
 static_assert(__builtin_offsetof(FrameUniforms, reserved0) == 304, "FrameUniforms.reserved0: offset");
+static_assert(__builtin_offsetof(FrameUniforms, prev_vp_col0) == 320, "FrameUniforms.prev_vp_col0: offset");
+static_assert(__builtin_offsetof(FrameUniforms, prev_vp_col1) == 336, "FrameUniforms.prev_vp_col1: offset");
+static_assert(__builtin_offsetof(FrameUniforms, prev_vp_col2) == 352, "FrameUniforms.prev_vp_col2: offset");
+static_assert(__builtin_offsetof(FrameUniforms, prev_vp_col3) == 368, "FrameUniforms.prev_vp_col3: offset");
+static_assert(__builtin_offsetof(FrameUniforms, jitter_prev_jitter) == 384, "FrameUniforms.jitter_prev_jitter: offset");
 
 struct DrawInstance {
     float4 pos_yaw;
@@ -187,4 +197,81 @@ static_assert(sizeof(SdfOccluderGpu) == 32, "SdfOccluderGpu: size");
 static_assert(alignof(SdfOccluderGpu) == 16, "SdfOccluderGpu: align");
 static_assert(__builtin_offsetof(SdfOccluderGpu, center_radius) == 0, "SdfOccluderGpu.center_radius: offset");
 static_assert(__builtin_offsetof(SdfOccluderGpu, half_extents_kind) == 16, "SdfOccluderGpu.half_extents_kind: offset");
+
+struct NaniteClusterGpu {
+    float4 cull_sphere;
+    float4 cone_axis_cutoff;
+    float4 lod_sphere_err;
+    float4 parent_sphere_err;
+    uint first_vertex;
+    uint first_tri;
+    uint counts_lod_page;
+    uint radii_f16_packed;
+    uint group_id;
+    uint material_slot_tag;
+    uint mesh_id;
+    uint cluster_flags;
+};
+static_assert(sizeof(NaniteClusterGpu) == 96, "NaniteClusterGpu: size");
+static_assert(alignof(NaniteClusterGpu) == 16, "NaniteClusterGpu: align");
+static_assert(__builtin_offsetof(NaniteClusterGpu, cull_sphere) == 0, "NaniteClusterGpu.cull_sphere: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, cone_axis_cutoff) == 16, "NaniteClusterGpu.cone_axis_cutoff: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, lod_sphere_err) == 32, "NaniteClusterGpu.lod_sphere_err: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, parent_sphere_err) == 48, "NaniteClusterGpu.parent_sphere_err: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, first_vertex) == 64, "NaniteClusterGpu.first_vertex: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, first_tri) == 68, "NaniteClusterGpu.first_tri: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, counts_lod_page) == 72, "NaniteClusterGpu.counts_lod_page: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, radii_f16_packed) == 76, "NaniteClusterGpu.radii_f16_packed: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, group_id) == 80, "NaniteClusterGpu.group_id: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, material_slot_tag) == 84, "NaniteClusterGpu.material_slot_tag: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, mesh_id) == 88, "NaniteClusterGpu.mesh_id: offset");
+static_assert(__builtin_offsetof(NaniteClusterGpu, cluster_flags) == 92, "NaniteClusterGpu.cluster_flags: offset");
+
+struct NaniteDrawTaskGpu {
+    uint instance_id;
+    uint cluster_id;
+    uint vis_slot_id;
+    uint flags_lod_mesh;
+};
+static_assert(sizeof(NaniteDrawTaskGpu) == 16, "NaniteDrawTaskGpu: size");
+static_assert(alignof(NaniteDrawTaskGpu) == 4, "NaniteDrawTaskGpu: align");
+static_assert(__builtin_offsetof(NaniteDrawTaskGpu, instance_id) == 0, "NaniteDrawTaskGpu.instance_id: offset");
+static_assert(__builtin_offsetof(NaniteDrawTaskGpu, cluster_id) == 4, "NaniteDrawTaskGpu.cluster_id: offset");
+static_assert(__builtin_offsetof(NaniteDrawTaskGpu, vis_slot_id) == 8, "NaniteDrawTaskGpu.vis_slot_id: offset");
+static_assert(__builtin_offsetof(NaniteDrawTaskGpu, flags_lod_mesh) == 12, "NaniteDrawTaskGpu.flags_lod_mesh: offset");
+
+struct NanitePrevInstanceGpu {
+    float4 prev_pos_yaw;
+    float4 prev_scale_pad;
+};
+static_assert(sizeof(NanitePrevInstanceGpu) == 32, "NanitePrevInstanceGpu: size");
+static_assert(alignof(NanitePrevInstanceGpu) == 16, "NanitePrevInstanceGpu: align");
+static_assert(__builtin_offsetof(NanitePrevInstanceGpu, prev_pos_yaw) == 0, "NanitePrevInstanceGpu.prev_pos_yaw: offset");
+static_assert(__builtin_offsetof(NanitePrevInstanceGpu, prev_scale_pad) == 16, "NanitePrevInstanceGpu.prev_scale_pad: offset");
+
+struct NbSvtBlockGpu {
+    uint albedo_ep0_ep1;
+    uint weights_2bpp;
+    uint normal_ep_i8x4;
+    uint pbr_mlp_meta;
+};
+static_assert(sizeof(NbSvtBlockGpu) == 16, "NbSvtBlockGpu: size");
+static_assert(alignof(NbSvtBlockGpu) == 4, "NbSvtBlockGpu: align");
+static_assert(__builtin_offsetof(NbSvtBlockGpu, albedo_ep0_ep1) == 0, "NbSvtBlockGpu.albedo_ep0_ep1: offset");
+static_assert(__builtin_offsetof(NbSvtBlockGpu, weights_2bpp) == 4, "NbSvtBlockGpu.weights_2bpp: offset");
+static_assert(__builtin_offsetof(NbSvtBlockGpu, normal_ep_i8x4) == 8, "NbSvtBlockGpu.normal_ep_i8x4: offset");
+static_assert(__builtin_offsetof(NbSvtBlockGpu, pbr_mlp_meta) == 12, "NbSvtBlockGpu.pbr_mlp_meta: offset");
+
+struct NbSvtWeightsGpu {
+    float4 layer0_scale;
+    float4 layer0_bias;
+    float4 moss_tint_rough;
+    float4 wear_tint_rough;
+};
+static_assert(sizeof(NbSvtWeightsGpu) == 64, "NbSvtWeightsGpu: size");
+static_assert(alignof(NbSvtWeightsGpu) == 16, "NbSvtWeightsGpu: align");
+static_assert(__builtin_offsetof(NbSvtWeightsGpu, layer0_scale) == 0, "NbSvtWeightsGpu.layer0_scale: offset");
+static_assert(__builtin_offsetof(NbSvtWeightsGpu, layer0_bias) == 16, "NbSvtWeightsGpu.layer0_bias: offset");
+static_assert(__builtin_offsetof(NbSvtWeightsGpu, moss_tint_rough) == 32, "NbSvtWeightsGpu.moss_tint_rough: offset");
+static_assert(__builtin_offsetof(NbSvtWeightsGpu, wear_tint_rough) == 48, "NbSvtWeightsGpu.wear_tint_rough: offset");
 

@@ -1,9 +1,9 @@
-/// Native macOS Metal 3D PBR + AgX Renderer Bridge for Pora Engine (v4 ABI).
-/// Uses Blood-derived GPU POD structs (`FrameUniforms` 320B, `DrawInstance` 64B, `PointLightGpu` 32B,
-/// `VertexGpu` 32B, `MeshDescriptorGpu` 32B, `MeshletClusterGpu` 64B) with zero drift.
+/// Native macOS Metal 4 3D PBR + Nanite + AgX Renderer Bridge for Pora Engine (v8 ABI).
+/// Uses Blood-derived GPU POD structs (`FrameUniforms` 400B, `DrawInstance` 64B, `NaniteClusterGpu` 96B,
+/// `NbSvtBlockGpu` 16B, `NbSvtWeightsGpu` 64B, `RenderStats` 144B) with zero drift.
 namespace pora_metal
 
-/// Extended v6 GPU render telemetry (112 bytes, C-aligned, matches `PoraRenderStats`).
+/// Extended v8 GPU render telemetry (144 bytes, C-aligned, matches `PoraRenderStats`).
 @repr(C)
 @derive(Eq, Show)
 pub struct RenderStats {
@@ -33,6 +33,14 @@ pub struct RenderStats {
     pub rt_mode: u32
     pub rt_blas_count: u32
     pub rt_tlas_instances: u32
+    pub pass_nanite_sw_us: u32
+    pub pass_nanite_hw_us: u32
+    pub pass_tsr_us: u32
+    pub nanite_sw_clusters: u32
+    pub nanite_hw_clusters: u32
+    pub nanite_tris_drawn: u32
+    pub nb_svt_vram_kb: u32
+    pub mt_worker_threads: u32
 }
 
 pub fn RenderStats.zeroed(width: u32, height: u32) -> RenderStats {
@@ -63,6 +71,14 @@ pub fn RenderStats.zeroed(width: u32, height: u32) -> RenderStats {
         rt_mode: 0u32,
         rt_blas_count: 0u32,
         rt_tlas_instances: 0u32,
+        pass_nanite_sw_us: 0u32,
+        pass_nanite_hw_us: 0u32,
+        pass_tsr_us: 0u32,
+        nanite_sw_clusters: 0u32,
+        nanite_hw_clusters: 0u32,
+        nanite_tris_drawn: 0u32,
+        nb_svt_vram_kb: 0u32,
+        mt_worker_threads: 0u32,
     }
 }
 
@@ -117,6 +133,19 @@ pub extern service NativeMetal {
     fn upload_sdf_occluders(
         occluders: [pora_rhi.SdfOccluderGpu],
     ) -> i32 = "pora_metal_upload_sdf_occluders"
+
+    fn upload_nanite_dag(
+        clusters: [pora_rhi.NaniteClusterGpu],
+        packed_tris: [u32],
+        prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+    ) -> i32 = "pora_metal_upload_nanite_dag"
+
+    fn upload_nb_svt_atlas(
+        blocks: [pora_rhi.NbSvtBlockGpu],
+        blocks_w: u32,
+        blocks_h: u32,
+        weights: [pora_rhi.NbSvtWeightsGpu],
+    ) -> i32 = "pora_metal_upload_nb_svt_atlas"
 
     fn verify_gpu_cloth(steps: u32) -> i32 = "pora_metal_verify_gpu_cloth"
 
@@ -220,6 +249,27 @@ pub fn upload_sdf_occluders(
     occluders: [pora_rhi.SdfOccluderGpu],
 ) needs { NativeMetal } fails { MetalError } {
     let rc = NativeMetal.upload_sdf_occluders(occluders)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_nanite_dag(
+    clusters: [pora_rhi.NaniteClusterGpu],
+    packed_tris: [u32],
+    prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_nanite_dag(clusters, packed_tris, prev_instances)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_nb_svt_atlas(
+    blocks: [pora_rhi.NbSvtBlockGpu],
+    blocks_w: u32,
+    blocks_h: u32,
+    weights: [pora_rhi.NbSvtWeightsGpu],
+) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_nb_svt_atlas(blocks, blocks_w, blocks_h, weights)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }

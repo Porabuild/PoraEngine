@@ -38,8 +38,13 @@ typedef struct FrameUniforms {
     blood_f32x4 gi_vsm_params;
     blood_f32x4 svt_params;
     blood_f32x4 reserved0;
+    blood_f32x4 prev_vp_col0;
+    blood_f32x4 prev_vp_col1;
+    blood_f32x4 prev_vp_col2;
+    blood_f32x4 prev_vp_col3;
+    blood_f32x4 jitter_prev_jitter;
 } FrameUniforms;
-_Static_assert(sizeof(FrameUniforms) == 320, "FrameUniforms: size");
+_Static_assert(sizeof(FrameUniforms) == 400, "FrameUniforms: size");
 _Static_assert(_Alignof(FrameUniforms) == 16, "FrameUniforms: align");
 _Static_assert(offsetof(FrameUniforms, vp_col0) == 0, "FrameUniforms.vp_col0: offset");
 _Static_assert(offsetof(FrameUniforms, vp_col1) == 16, "FrameUniforms.vp_col1: offset");
@@ -61,6 +66,11 @@ _Static_assert(offsetof(FrameUniforms, post_params) == 256, "FrameUniforms.post_
 _Static_assert(offsetof(FrameUniforms, gi_vsm_params) == 272, "FrameUniforms.gi_vsm_params: offset");
 _Static_assert(offsetof(FrameUniforms, svt_params) == 288, "FrameUniforms.svt_params: offset");
 _Static_assert(offsetof(FrameUniforms, reserved0) == 304, "FrameUniforms.reserved0: offset");
+_Static_assert(offsetof(FrameUniforms, prev_vp_col0) == 320, "FrameUniforms.prev_vp_col0: offset");
+_Static_assert(offsetof(FrameUniforms, prev_vp_col1) == 336, "FrameUniforms.prev_vp_col1: offset");
+_Static_assert(offsetof(FrameUniforms, prev_vp_col2) == 352, "FrameUniforms.prev_vp_col2: offset");
+_Static_assert(offsetof(FrameUniforms, prev_vp_col3) == 368, "FrameUniforms.prev_vp_col3: offset");
+_Static_assert(offsetof(FrameUniforms, jitter_prev_jitter) == 384, "FrameUniforms.jitter_prev_jitter: offset");
 
 typedef struct DrawInstance {
     blood_f32x4 pos_yaw;
@@ -203,5 +213,82 @@ _Static_assert(sizeof(SdfOccluderGpu) == 32, "SdfOccluderGpu: size");
 _Static_assert(_Alignof(SdfOccluderGpu) == 16, "SdfOccluderGpu: align");
 _Static_assert(offsetof(SdfOccluderGpu, center_radius) == 0, "SdfOccluderGpu.center_radius: offset");
 _Static_assert(offsetof(SdfOccluderGpu, half_extents_kind) == 16, "SdfOccluderGpu.half_extents_kind: offset");
+
+typedef struct NaniteClusterGpu {
+    blood_f32x4 cull_sphere;
+    blood_f32x4 cone_axis_cutoff;
+    blood_f32x4 lod_sphere_err;
+    blood_f32x4 parent_sphere_err;
+    uint32_t first_vertex;
+    uint32_t first_tri;
+    uint32_t counts_lod_page;
+    uint32_t radii_f16_packed;
+    uint32_t group_id;
+    uint32_t material_slot_tag;
+    uint32_t mesh_id;
+    uint32_t cluster_flags;
+} NaniteClusterGpu;
+_Static_assert(sizeof(NaniteClusterGpu) == 96, "NaniteClusterGpu: size");
+_Static_assert(_Alignof(NaniteClusterGpu) == 16, "NaniteClusterGpu: align");
+_Static_assert(offsetof(NaniteClusterGpu, cull_sphere) == 0, "NaniteClusterGpu.cull_sphere: offset");
+_Static_assert(offsetof(NaniteClusterGpu, cone_axis_cutoff) == 16, "NaniteClusterGpu.cone_axis_cutoff: offset");
+_Static_assert(offsetof(NaniteClusterGpu, lod_sphere_err) == 32, "NaniteClusterGpu.lod_sphere_err: offset");
+_Static_assert(offsetof(NaniteClusterGpu, parent_sphere_err) == 48, "NaniteClusterGpu.parent_sphere_err: offset");
+_Static_assert(offsetof(NaniteClusterGpu, first_vertex) == 64, "NaniteClusterGpu.first_vertex: offset");
+_Static_assert(offsetof(NaniteClusterGpu, first_tri) == 68, "NaniteClusterGpu.first_tri: offset");
+_Static_assert(offsetof(NaniteClusterGpu, counts_lod_page) == 72, "NaniteClusterGpu.counts_lod_page: offset");
+_Static_assert(offsetof(NaniteClusterGpu, radii_f16_packed) == 76, "NaniteClusterGpu.radii_f16_packed: offset");
+_Static_assert(offsetof(NaniteClusterGpu, group_id) == 80, "NaniteClusterGpu.group_id: offset");
+_Static_assert(offsetof(NaniteClusterGpu, material_slot_tag) == 84, "NaniteClusterGpu.material_slot_tag: offset");
+_Static_assert(offsetof(NaniteClusterGpu, mesh_id) == 88, "NaniteClusterGpu.mesh_id: offset");
+_Static_assert(offsetof(NaniteClusterGpu, cluster_flags) == 92, "NaniteClusterGpu.cluster_flags: offset");
+
+typedef struct NaniteDrawTaskGpu {
+    uint32_t instance_id;
+    uint32_t cluster_id;
+    uint32_t vis_slot_id;
+    uint32_t flags_lod_mesh;
+} NaniteDrawTaskGpu;
+_Static_assert(sizeof(NaniteDrawTaskGpu) == 16, "NaniteDrawTaskGpu: size");
+_Static_assert(_Alignof(NaniteDrawTaskGpu) == 4, "NaniteDrawTaskGpu: align");
+_Static_assert(offsetof(NaniteDrawTaskGpu, instance_id) == 0, "NaniteDrawTaskGpu.instance_id: offset");
+_Static_assert(offsetof(NaniteDrawTaskGpu, cluster_id) == 4, "NaniteDrawTaskGpu.cluster_id: offset");
+_Static_assert(offsetof(NaniteDrawTaskGpu, vis_slot_id) == 8, "NaniteDrawTaskGpu.vis_slot_id: offset");
+_Static_assert(offsetof(NaniteDrawTaskGpu, flags_lod_mesh) == 12, "NaniteDrawTaskGpu.flags_lod_mesh: offset");
+
+typedef struct NanitePrevInstanceGpu {
+    blood_f32x4 prev_pos_yaw;
+    blood_f32x4 prev_scale_pad;
+} NanitePrevInstanceGpu;
+_Static_assert(sizeof(NanitePrevInstanceGpu) == 32, "NanitePrevInstanceGpu: size");
+_Static_assert(_Alignof(NanitePrevInstanceGpu) == 16, "NanitePrevInstanceGpu: align");
+_Static_assert(offsetof(NanitePrevInstanceGpu, prev_pos_yaw) == 0, "NanitePrevInstanceGpu.prev_pos_yaw: offset");
+_Static_assert(offsetof(NanitePrevInstanceGpu, prev_scale_pad) == 16, "NanitePrevInstanceGpu.prev_scale_pad: offset");
+
+typedef struct NbSvtBlockGpu {
+    uint32_t albedo_ep0_ep1;
+    uint32_t weights_2bpp;
+    uint32_t normal_ep_i8x4;
+    uint32_t pbr_mlp_meta;
+} NbSvtBlockGpu;
+_Static_assert(sizeof(NbSvtBlockGpu) == 16, "NbSvtBlockGpu: size");
+_Static_assert(_Alignof(NbSvtBlockGpu) == 4, "NbSvtBlockGpu: align");
+_Static_assert(offsetof(NbSvtBlockGpu, albedo_ep0_ep1) == 0, "NbSvtBlockGpu.albedo_ep0_ep1: offset");
+_Static_assert(offsetof(NbSvtBlockGpu, weights_2bpp) == 4, "NbSvtBlockGpu.weights_2bpp: offset");
+_Static_assert(offsetof(NbSvtBlockGpu, normal_ep_i8x4) == 8, "NbSvtBlockGpu.normal_ep_i8x4: offset");
+_Static_assert(offsetof(NbSvtBlockGpu, pbr_mlp_meta) == 12, "NbSvtBlockGpu.pbr_mlp_meta: offset");
+
+typedef struct NbSvtWeightsGpu {
+    blood_f32x4 layer0_scale;
+    blood_f32x4 layer0_bias;
+    blood_f32x4 moss_tint_rough;
+    blood_f32x4 wear_tint_rough;
+} NbSvtWeightsGpu;
+_Static_assert(sizeof(NbSvtWeightsGpu) == 64, "NbSvtWeightsGpu: size");
+_Static_assert(_Alignof(NbSvtWeightsGpu) == 16, "NbSvtWeightsGpu: align");
+_Static_assert(offsetof(NbSvtWeightsGpu, layer0_scale) == 0, "NbSvtWeightsGpu.layer0_scale: offset");
+_Static_assert(offsetof(NbSvtWeightsGpu, layer0_bias) == 16, "NbSvtWeightsGpu.layer0_bias: offset");
+_Static_assert(offsetof(NbSvtWeightsGpu, moss_tint_rough) == 32, "NbSvtWeightsGpu.moss_tint_rough: offset");
+_Static_assert(offsetof(NbSvtWeightsGpu, wear_tint_rough) == 48, "NbSvtWeightsGpu.wear_tint_rough: offset");
 
 #endif

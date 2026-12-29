@@ -39,6 +39,12 @@ test "all_ten_diagnostic_modes_parse_by_name_and_numeric_id" {
     assert(pora_cli.parse_diag_mode_any("svt") == .SvtHeatmap)
     assert(pora_cli.parse_diag_mode_any("10") == .RtReflections)
     assert(pora_cli.parse_diag_mode_any("rt") == .RtReflections)
+    assert(pora_cli.parse_diag_mode_any("11") == .NaniteTriangles)
+    assert(pora_cli.parse_diag_mode_any("tris") == .NaniteTriangles)
+    assert(pora_cli.parse_diag_mode_any("12") == .NaniteSwVsHw)
+    assert(pora_cli.parse_diag_mode_any("nanite_rast") == .NaniteSwVsHw)
+    assert(pora_cli.parse_diag_mode_any("13") == .MotionVectors)
+    assert(pora_cli.parse_diag_mode_any("motion") == .MotionVectors)
 }
 
 test "pure_blood_png_roundtrip_and_2x2_contact_sheet_stitch" {

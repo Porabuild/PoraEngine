@@ -49,7 +49,7 @@ priv fn copy_audio_events_rel(events: [pora_game_survivors.AudioEvent], lx: f32,
 }
 
 priv fn copy_uniforms_from_game(g: pora_game_survivors.ArenaGame, mut out: [f32]) -> u32 {
-    if out.len() < 80u64 { return 0u32 }
+    if out.len() < 100u64 { return 0u32 }
     write_simd4(mut out, 0u64, g.uniforms.vp_col0)
     write_simd4(mut out, 4u64, g.uniforms.vp_col1)
     write_simd4(mut out, 8u64, g.uniforms.vp_col2)
@@ -70,7 +70,12 @@ priv fn copy_uniforms_from_game(g: pora_game_survivors.ArenaGame, mut out: [f32]
     write_simd4(mut out, 68u64, g.uniforms.gi_vsm_params)
     write_simd4(mut out, 72u64, g.uniforms.svt_params)
     write_simd4(mut out, 76u64, g.uniforms.reserved0)
-    80u32
+    write_simd4(mut out, 80u64, g.uniforms.prev_vp_col0)
+    write_simd4(mut out, 84u64, g.uniforms.prev_vp_col1)
+    write_simd4(mut out, 88u64, g.uniforms.prev_vp_col2)
+    write_simd4(mut out, 92u64, g.uniforms.prev_vp_col3)
+    write_simd4(mut out, 96u64, g.uniforms.jitter_prev_jitter)
+    100u32
 }
 
 priv fn write_emitter(mut out: [f32], slot: u64, x: f32, y: f32, z: f32, rad: f32, rate: f32, kind: f32, spd: f32, spread: f32) {

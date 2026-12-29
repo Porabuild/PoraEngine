@@ -26,6 +26,11 @@ struct FrameUniforms {
     float4 gi_vsm_params;
     float4 svt_params;
     float4 reserved0;
+    float4 prev_vp_col0;
+    float4 prev_vp_col1;
+    float4 prev_vp_col2;
+    float4 prev_vp_col3;
+    float4 jitter_prev_jitter;
 };
 
 struct DrawInstance {
@@ -117,22 +122,94 @@ struct SdfOccluderGpu {
     float4 half_extents_kind; // (hx, hy, hz, kind + mat_hint)
 };
 
-static const uint PORA_FLAG_MEGA_GEOM        = 1u;
-static const uint PORA_FLAG_VSM              = 2u;
-static const uint PORA_FLAG_RESTIR           = 4u;
-static const uint PORA_FLAG_RC_GI_AO         = 8u;
-static const uint PORA_FLAG_HDR_POST         = 16u;
-static const uint PORA_FLAG_SVT_ATLAS        = 32u;
-static const uint PORA_FLAG_SVT_NORMAL       = 64u;
-static const uint PORA_FLAG_GPU_PARTICLES    = 128u;
-static const uint PORA_FLAG_SSR              = 256u;
-static const uint PORA_FLAG_CLUSTER_INDIRECT = 512u;
-static const uint PORA_FLAG_GPU_SKINNING     = 1024u;
-static const uint PORA_FLAG_RT_SHADOWS_REFL  = 2048u;
-static const uint PORA_FLAG_HW_RT_ACTIVE     = 4096u;
-static const uint PORA_FLAG_WAVE5_ALL        = 1023u;
-static const uint PORA_FLAG_WAVE6_SW_ALL     = 4095u;
-static const uint PORA_FLAG_WAVE6_HW_ALL     = 8191u;
+// Wave 8 Nanite-Class Visibility Buffer + NB-SVT + TSR PODs (exact 1:1 with Blood `@repr(C, nopad)`)
+struct NaniteClusterGpu {
+    float4 cull_sphere;       // (cx, cy, cz, cull_radius_m)
+    float4 cone_axis_cutoff;  // (ax, ay, az, backface_cone_cutoff)
+    float4 lod_sphere_err;    // (lod_cx, lod_cy, lod_cz, self_error_m)
+    float4 parent_sphere_err; // (parent_cx, parent_cy, parent_cz, parent_error_m)
+    uint first_vertex;
+    uint first_tri;
+    uint counts_lod_page;     // tri_count[7:0] | vert_count[15:8] | lod[19:16] | page_id[31:20]
+    uint radii_f16_packed;    // lod_r_f16[15:0] | parent_r_f16[31:16]
+    uint group_id;
+    uint material_slot_tag;
+    uint mesh_id;
+    uint cluster_flags;
+};
+
+struct NaniteDrawTaskGpu {
+    uint instance_id;
+    uint cluster_id;
+    uint vis_slot_id;
+    uint flags_lod_mesh;
+};
+
+struct NanitePrevInstanceGpu {
+    float4 prev_pos_yaw;
+    float4 prev_scale_pad;
+};
+
+struct NbSvtBlockGpu {
+    uint albedo_ep0_ep1;
+    uint weights_2bpp;
+    uint normal_ep_i8x4;
+    uint pbr_mlp_meta;
+};
+
+struct NbSvtWeightsGpu {
+    float4 layer0_scale;
+    float4 layer0_bias;
+    float4 moss_tint_rough;
+    float4 wear_tint_rough;
+};
+
+static const uint PORA_FLAG_MEGA_GEOM           = 1u;
+static const uint PORA_FLAG_VSM                 = 2u;
+static const uint PORA_FLAG_RESTIR              = 4u;
+static const uint PORA_FLAG_RC_GI_AO            = 8u;
+static const uint PORA_FLAG_HDR_POST            = 16u;
+static const uint PORA_FLAG_SVT_ATLAS           = 32u;
+static const uint PORA_FLAG_SVT_NORMAL          = 64u;
+static const uint PORA_FLAG_GPU_PARTICLES       = 128u;
+static const uint PORA_FLAG_SSR                 = 256u;
+static const uint PORA_FLAG_CLUSTER_INDIRECT    = 512u;
+static const uint PORA_FLAG_GPU_SKINNING        = 1024u;
+static const uint PORA_FLAG_RT_SHADOWS_REFL     = 2048u;
+static const uint PORA_FLAG_HW_RT_ACTIVE        = 4096u;
+static const uint PORA_FLAG_COMPETITIVE_ESPORTS = 8192u;
+static const uint PORA_FLAG_NANITE_VISBUF       = 16384u;
+static const uint PORA_FLAG_NB_SVT              = 32768u;
+static const uint PORA_FLAG_TSR_MOTION          = 65536u;
+static const uint PORA_FLAG_WAVE5_ALL           = 1023u;
+static const uint PORA_FLAG_WAVE6_SW_ALL        = 4095u;
+static const uint PORA_FLAG_WAVE6_HW_ALL        = 8191u;
+static const uint PORA_FLAG_WAVE8_SW_ALL        = 118783u;
+static const uint PORA_FLAG_WAVE8_HW_ALL        = 122879u;
+
+static const uint MAX_NANITE_VIS_CLUSTERS       = 16384u;
+static const uint MAX_NANITE_VERTS_PER_CLUSTER  = 64u;
+static const uint MAX_NANITE_TRIS_PER_CLUSTER   = 124u;
+static const uint MAX_NB_SVT_MATERIALS          = 16u;
+static const uint NANITE_CLUSTER_LEAF           = 1u;
+static const uint NANITE_CLUSTER_ROOT           = 2u;
+static const uint NANITE_CLUSTER_SKINNED        = 4u;
+static const uint NANITE_CLUSTER_DOUBLE_SIDED   = 8u;
+static const uint NANITE_VIS_SW_BIT             = 0x80000000u;
+
+// Pass N0 (`shaders/nanite_cull.slang`) frozen 64B uniform block (`b1, space0`).
+struct NaniteCullParams {
+    float4 proj_err_sw_total; // (proj_y, err_thresh_px, sw_px_thresh, total_pairs_f)
+    uint4  dims_limits;       // (hiz_w, hiz_h, max_vis_clusters, static_vert_count)
+    uint4  counts_flags;      // (instance_count, mesh_count, cluster_count, cull_flags)
+    float4 reserved_pad;      // (fov_scale, near_plane, far_plane, 0.0)
+};
+
+// Pass N2 (`shaders/nanite_shade.slang`) frozen 1040B uniform block (`b1, space0`): 16 x 64B + 16B = 1040B.
+struct NbSvtWeightsUbo {
+    NbSvtWeightsGpu mats[MAX_NB_SVT_MATERIALS];
+    uint4 atlas_dims;         // (blocks_w, blocks_h, weight_count, flags)
+};
 
 static const uint RT_MODE_OFF                = 0u;
 static const uint RT_MODE_SW_SDF             = 1u;
@@ -430,6 +507,136 @@ float3 agx_tonemap_srgb(float3 hdr_linear) {
     float luma = dot(val, float3(0.2126, 0.7152, 0.0722));
     val = lerp(float3(luma, luma, luma), val, 1.22);
     return saturate(val);
+}
+
+// =============================================================================
+// Wave 8 Portable Helpers (SPIR-V caps=[1], Zero f16/u64 Extensions Required!)
+// =============================================================================
+
+// Pure-bitwise IEEE-754 binary16 -> float32 decoder (matches Blood `unpack_f16_u16` 1:1).
+float unpack_f16_bits(uint h_in) {
+    uint h = h_in & 0xFFFFu;
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 0x1Fu;
+    uint mant = h & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return asfloat(sign);
+        uint e = 113u;
+        uint m = mant;
+        [unroll]
+        for (uint k = 0u; k < 10u; k++) {
+            if ((m & 0x0400u) != 0u) break;
+            m <<= 1u;
+            e -= 1u;
+        }
+        return asfloat(sign | (e << 23u) | ((m & 0x03FFu) << 13u));
+    }
+    if (exp == 31u) {
+        return asfloat(sign | 0x7F800000u | (mant << 13u));
+    }
+    return asfloat(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+// Packs `(vis_slot_id [0..16383], tri_id [0..123])` into a non-zero 32-bit Visibility Buffer word (`0` = sky).
+uint pack_nanite_vis_word(uint vis_slot_id, uint tri_id) {
+    return ((vis_slot_id + 1u) << 7u) | (tri_id & 0x7Fu);
+}
+
+// Packs a SW-rasterized Visibility Buffer word with bit 31 (`NANITE_VIS_SW_BIT`) set for Mode 12 (`nanite_rast`).
+uint pack_nanite_vis_word_sw(uint vis_slot_id, uint tri_id) {
+    return NANITE_VIS_SW_BIT | pack_nanite_vis_word(vis_slot_id, tri_id);
+}
+
+bool is_nanite_vis_sw(uint vis_word) {
+    return (vis_word & NANITE_VIS_SW_BIT) != 0u;
+}
+
+// Unpacks `vis_slot_id` and `tri_id`, safely masking off bit 31 (`NANITE_VIS_SW_BIT`) so SW pixels never OOB!
+bool unpack_nanite_vis_word(uint vis_word, out uint vis_slot_id, out uint tri_id) {
+    uint w = vis_word & 0x7FFFFFFFu;
+    if (w == 0u) {
+        vis_slot_id = 0u;
+        tri_id = 0u;
+        return false;
+    }
+    vis_slot_id = (w >> 7u) - 1u;
+    tri_id = w & 0x7Fu;
+    return true;
+}
+
+// Unpacks 3 cluster-local vertex indices (`0..63`) from one `nanite_packed_tris[]` word.
+uint3 unpack_nanite_tri(uint packed_tri) {
+    return uint3(packed_tri & 0x3Fu, (packed_tri >> 6u) & 0x3Fu, (packed_tri >> 12u) & 0x3Fu);
+}
+
+float3 unpack_rgb565_f3(uint c) {
+    return float3(
+        (float)((c >> 11u) & 0x1Fu) / 31.0,
+        (float)((c >> 5u) & 0x3Fu) / 63.0,
+        (float)(c & 0x1Fu) / 31.0
+    );
+}
+
+float unpack_snorm8_byte(uint b) {
+    uint u = b & 0xFFu;
+    int s = (u >= 128u) ? ((int)u - 256) : (int)u;
+    return clamp((float)s / 127.0, -1.0, 1.0);
+}
+
+// Open MIT 8:1 Neural-Block SVT (`NB-SVT`) On-GPU 4x4 Block Micro-MLP Decoder (12 ALU ops, zero f16/tensor reqs).
+void decode_nb_svt_block(
+    NbSvtBlockGpu blk,
+    NbSvtWeightsGpu mw,
+    uint lx,
+    uint ly,
+    out float3 out_albedo,
+    out float out_rough,
+    out float3 out_ts_norm,
+    out float out_cavity,
+    out float out_wear
+) {
+    uint tidx = ((ly & 3u) << 2u) | (lx & 3u);
+    float w = (float)((blk.weights_2bpp >> (tidx * 2u)) & 3u) * (1.0 / 3.0);
+    float3 ep0 = unpack_rgb565_f3(blk.albedo_ep0_ep1 & 0xFFFFu);
+    float3 ep1 = unpack_rgb565_f3((blk.albedo_ep0_ep1 >> 16u) & 0xFFFFu);
+
+    uint meta = blk.pbr_mlp_meta;
+    float r_lo = 0.04 + (float)(meta & 0xFu) * (0.95 / 15.0);
+    float r_hi = 0.04 + (float)((meta >> 4u) & 0xFu) * (0.95 / 15.0);
+    float c_lo = (float)((meta >> 8u) & 0xFu) * (1.0 / 15.0);
+    float c_hi = (float)((meta >> 12u) & 0xFu) * (1.0 / 15.0);
+    float w_lo = (float)((meta >> 16u) & 0xFu) * (1.0 / 15.0);
+    float w_hi = (float)((meta >> 20u) & 0xFu) * (1.0 / 15.0);
+    float freq = 0.5 + (float)((meta >> 28u) & 0xFu) * 0.25;
+
+    // 2-channel spatial micro-MLP non-linearity (`h = tanh-approx(freq * (lx,ly) + latent w)`)
+    float phase = ((float)(lx & 3u) * 0.785398 + (float)(ly & 3u) * 1.178097) * freq + w * 3.14159265;
+    float h0 = sin(phase) * (0.5 - abs(w - 0.5));
+    float4 nl = clamp(mw.layer0_scale * h0 + mw.layer0_bias, float4(-0.18, -0.18, -0.18, -0.18), float4(0.18, 0.18, 0.18, 0.18));
+
+    float3 base_alb = lerp(ep0, ep1, w);
+    float rough = clamp(lerp(r_lo, r_hi, w) + nl.y, 0.04, 0.99);
+    float cavity = saturate(lerp(c_lo, c_hi, w) + nl.z);
+    float wear = saturate(lerp(w_lo, w_hi, w) + nl.w);
+
+    // Blend subtle moss/soot in deep cavities & edge-wear highlight tint from per-material MLP weights
+    float3 alb = saturate(base_alb * (1.0 + nl.x));
+    float moss_k = saturate((0.35 - cavity) * 1.6);
+    alb = lerp(alb, mw.moss_tint_rough.rgb, moss_k * 0.35);
+    rough = lerp(rough, mw.moss_tint_rough.w, moss_k * 0.35);
+    alb = lerp(alb, mw.wear_tint_rough.rgb, wear * 0.28);
+    rough = lerp(rough, mw.wear_tint_rough.w, wear * 0.28);
+
+    float2 n0 = float2(unpack_snorm8_byte(blk.normal_ep_i8x4), unpack_snorm8_byte(blk.normal_ep_i8x4 >> 8u));
+    float2 n1 = float2(unpack_snorm8_byte(blk.normal_ep_i8x4 >> 16u), unpack_snorm8_byte(blk.normal_ep_i8x4 >> 24u));
+    float2 nxy = lerp(n0, n1, w);
+    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.04));
+
+    out_albedo = alb;
+    out_rough = rough;
+    out_ts_norm = normalize(float3(nxy, nz));
+    out_cavity = cavity;
+    out_wear = wear;
 }
 
 #endif

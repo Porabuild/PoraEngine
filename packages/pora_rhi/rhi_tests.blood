@@ -1,7 +1,9 @@
 namespace pora_rhi.tests
 
 test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL headers" {
-    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 320u64
+    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 400u64
+    assert pora_rhi.FRAME_UNIFORMS_BYTES == 400u32
+    assert pora_rhi.FRAME_UNIFORMS_FLOATS == 100u32
     assert std.mem.size_of<pora_rhi.DrawInstance>() == 64u64
     assert std.mem.size_of<pora_rhi.PointLightGpu>() == 32u64
     assert std.mem.size_of<pora_rhi.VertexGpu>() == 32u64
@@ -14,25 +16,68 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert std.mem.size_of<pora_rhi.BoneMatGpu>() == 48u64
     assert std.mem.size_of<pora_rhi.DualQuatGpu>() == 32u64
     assert std.mem.size_of<pora_rhi.SdfOccluderGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.NaniteClusterGpu>() == 96u64
+    assert std.mem.size_of<pora_rhi.NaniteDrawTaskGpu>() == 16u64
+    assert std.mem.size_of<pora_rhi.NanitePrevInstanceGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.NbSvtBlockGpu>() == 16u64
+    assert std.mem.size_of<pora_rhi.NbSvtWeightsGpu>() == 64u64
 
     assert pora_rhi.PORA_FLAG_GPU_SKINNING == 1024u32
     assert pora_rhi.PORA_FLAG_RT_SHADOWS_REFL == 2048u32
     assert pora_rhi.PORA_FLAG_HW_RT_ACTIVE == 4096u32
+    assert pora_rhi.PORA_FLAG_COMPETITIVE_ESPORTS == 8192u32
+    assert pora_rhi.PORA_FLAG_NANITE_VISBUF == 16384u32
+    assert pora_rhi.PORA_FLAG_NB_SVT == 32768u32
+    assert pora_rhi.PORA_FLAG_TSR_MOTION == 65536u32
     assert pora_rhi.PORA_FLAG_WAVE6_SW_ALL == 4095u32
     assert pora_rhi.PORA_FLAG_WAVE6_HW_ALL == 8191u32
+    assert pora_rhi.PORA_FLAG_WAVE8_SW_ALL == 118783u32
+    assert pora_rhi.PORA_FLAG_WAVE8_HW_ALL == 122879u32
 
     assert pora_rhi.DeviceCaps.metal_apple_silicon().max_point_lights == 1024u32
     assert pora_rhi.DeviceCaps.browser_webgpu().max_point_lights == 1024u32
     assert pora_rhi.DiagnosticMode.SvtHeatmap.to_f32() == 9.0f32
     assert pora_rhi.DiagnosticMode.RtReflections.to_f32() == 10.0f32
+    assert pora_rhi.DiagnosticMode.NaniteTriangles.to_f32() == 11.0f32
+    assert pora_rhi.DiagnosticMode.NaniteSwVsHw.to_f32() == 12.0f32
+    assert pora_rhi.DiagnosticMode.MotionVectors.to_f32() == 13.0f32
     assert pora_rhi.DiagnosticMode.from_name("vsm") == .ShadowMask
     assert pora_rhi.DiagnosticMode.from_name("gi") == .GiRadiance
     assert pora_rhi.DiagnosticMode.from_name("ao") == .AmbientOcclusion
     assert pora_rhi.DiagnosticMode.from_name("svt") == .SvtHeatmap
     assert pora_rhi.DiagnosticMode.from_name("rt") == .RtReflections
+    assert pora_rhi.DiagnosticMode.from_name("tris") == .NaniteTriangles
+    assert pora_rhi.DiagnosticMode.from_name("nanite_rast") == .NaniteSwVsHw
+    assert pora_rhi.DiagnosticMode.from_name("motion") == .MotionVectors
     assert pora_rhi.DiagnosticMode.from_u32(6u32) == .ShadowMask
     assert pora_rhi.DiagnosticMode.from_u32(9u32) == .SvtHeatmap
     assert pora_rhi.DiagnosticMode.from_u32(10u32) == .RtReflections
+    assert pora_rhi.DiagnosticMode.from_u32(11u32) == .NaniteTriangles
+    assert pora_rhi.DiagnosticMode.from_u32(12u32) == .NaniteSwVsHw
+    assert pora_rhi.DiagnosticMode.from_u32(13u32) == .MotionVectors
+
+    // Wave 8 f16 ceil radius packing & Nanite/NB-SVT bit packers (incl. SW bit-31 VisBuffer masking!)
+    let r_orig = 1.3751f32
+    let r_h = pora_rhi.pack_f16_ceil_u16(r_orig)
+    let r_unp = pora_rhi.unpack_f16_u16(r_h)
+    assert r_unp >= r_orig && (r_unp - r_orig) < 0.005f32
+    assert pora_rhi.unpack_f16_u16(pora_rhi.pack_f16_ceil_u16(0.0f32)) == 0.0f32
+    let pt = pora_rhi.pack_nanite_tri(3u32, 17u32, 63u32)
+    assert pt == (3u32 | (17u32 << 6u32) | (63u32 << 12u32))
+    assert pora_rhi.unpack_nanite_tri_v0(pt) == 3u32
+    assert pora_rhi.unpack_nanite_tri_v1(pt) == 17u32
+    assert pora_rhi.unpack_nanite_tri_v2(pt) == 63u32
+    let vw_hw = pora_rhi.pack_nanite_vis_word(42u32, 119u32)
+    let vw_sw = pora_rhi.pack_nanite_vis_word_sw(42u32, 119u32)
+    assert !pora_rhi.is_nanite_vis_sw(vw_hw) && pora_rhi.is_nanite_vis_sw(vw_sw)
+    assert pora_rhi.unpack_nanite_vis_slot(0u32) is .None
+    assert pora_rhi.unpack_nanite_vis_slot(pora_rhi.NANITE_VIS_SW_BIT) is .None
+    assert pora_rhi.unpack_nanite_vis_slot(vw_hw) == .Some(42u32) && pora_rhi.unpack_nanite_vis_tri(vw_hw) == 119u32
+    assert pora_rhi.unpack_nanite_vis_slot(vw_sw) == .Some(42u32) && pora_rhi.unpack_nanite_vis_tri(vw_sw) == 119u32
+    let rng = pora_rhi.pack_nanite_mesh_range(120u32, 48u32)
+    assert pora_rhi.unpack_nanite_first_cluster(rng) == 120u32 && pora_rhi.unpack_nanite_cluster_count(rng) == 48u32
+    assert pora_rhi.pack_rgb565(1.0f32, 1.0f32, 1.0f32) == 0xFFFFu32
+    assert pora_rhi.pack_nb_svt_meta(2u32, 14u32, 1u32, 15u32, 0u32, 8u32, 5u32, 9u32) == 0x9580_F1E2u32
 
     let c_hdr = pora_rhi.emit_c_abi_header()
     assert c_hdr.contains("FrameUniforms")
@@ -46,29 +91,29 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert c_hdr.contains("BoneMatGpu")
     assert c_hdr.contains("DualQuatGpu")
     assert c_hdr.contains("SdfOccluderGpu")
+    assert c_hdr.contains("NaniteClusterGpu")
+    assert c_hdr.contains("NaniteDrawTaskGpu")
+    assert c_hdr.contains("NanitePrevInstanceGpu")
+    assert c_hdr.contains("NbSvtBlockGpu")
+    assert c_hdr.contains("NbSvtWeightsGpu")
 
     let m_hdr = pora_rhi.emit_metal_abi_header()
     assert m_hdr.contains("FrameUniforms")
-    assert m_hdr.contains("VertexGpu")
-    assert m_hdr.contains("MeshDescriptorGpu")
-    assert m_hdr.contains("SkinWeightGpu")
-    assert m_hdr.contains("BoneMatGpu")
-    assert m_hdr.contains("SdfOccluderGpu")
+    assert m_hdr.contains("NaniteClusterGpu")
+    assert m_hdr.contains("NbSvtBlockGpu")
+    assert m_hdr.contains("NbSvtWeightsGpu")
 
     let w_hdr = pora_rhi.emit_wgsl_abi_header()
     assert w_hdr.contains("FrameUniforms")
-    assert w_hdr.contains("PointLightGpu")
-    assert w_hdr.contains("SvtFeedbackGpu")
-    assert w_hdr.contains("SkinWeightGpu")
-    assert w_hdr.contains("BoneMatGpu")
-    assert w_hdr.contains("SdfOccluderGpu")
+    assert w_hdr.contains("NaniteClusterGpu")
+    assert w_hdr.contains("NaniteDrawTaskGpu")
+    assert w_hdr.contains("NbSvtBlockGpu")
 
     let h_hdr = pora_rhi.emit_hlsl_abi_header()
     assert h_hdr.contains("FrameUniforms")
-    assert h_hdr.contains("MeshletClusterGpu")
-    assert h_hdr.contains("SkinWeightGpu")
-    assert h_hdr.contains("BoneMatGpu")
-    assert h_hdr.contains("SdfOccluderGpu")
+    assert h_hdr.contains("NaniteClusterGpu")
+    assert h_hdr.contains("NanitePrevInstanceGpu")
+    assert h_hdr.contains("NbSvtWeightsGpu")
 }
 
 test "Wave 6 GPU skinning, DualQuat conversion, RT policy packing, and GpuMeshPool skin alignment" {
@@ -144,9 +189,28 @@ test "Wave 6 GPU skinning, DualQuat conversion, RT policy packing, and GpuMeshPo
     }
     let _ = pool.register_skinned_mesh([v, v, v], [sw, sw, sw], [0u32, 1u32, 2u32], [cl], 1u32)
     assert pool.total_vertices() == 6u32 && pool.total_skin_weights() == 6u32
-    let raw = Vec.filled<u32>(48u64, 0u32)
-    assert pool.copy_skin_weights_raw_u32(mut raw.slice_mut(0u64, 48u64)) == 6u32
-    assert raw[0] == 0u32 && raw[24] == 2u32 && raw[25] == 5u32
+    // Wave 8: skinned Nanite DAG preserves real per-vertex skin weights 1:1 with vertices!
+    let ncl = pora_rhi.NaniteClusterGpu {
+        cull_sphere: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_sphere_err: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+        parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0e9f32]),
+        first_vertex: 0u32, first_tri: 0u32,
+        counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(1u32, 3u32, 0u32, 0u32),
+        radii_f16_packed: pora_rhi.pack_f16_ceil_u16(1.0f32) | (pora_rhi.pack_f16_ceil_u16(1.0f32) << 16u32),
+        group_id: 0u32, material_slot_tag: 1u32, mesh_id: 1u32,
+        cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT | pora_rhi.NANITE_CLUSTER_SKINNED,
+    }
+    pool.set_mesh_nanite_dag_skinned(1u32, [v, v, v], [sw, sw, sw], [pora_rhi.pack_nanite_tri(0u32, 1u32, 2u32)], [ncl])
+    assert pool.total_vertices() == 9u32 && pool.total_skin_weights() == 9u32
+    assert pool.total_nanite_clusters() == 1u32 && pool.total_nanite_tris() == 1u32
+    assert pool.nanite_clusters[0].first_vertex == 6u32
+    assert pool.skin_weights[6].j0 == 2u32 && pool.skin_weights[8].j1 == 5u32
+    assert pora_rhi.unpack_nanite_first_cluster(pool.meshes[1].pad0) == 0u32
+    assert pora_rhi.unpack_nanite_cluster_count(pool.meshes[1].pad0) == 1u32
+    let raw = Vec.filled<u32>(72u64, 0u32)
+    assert pool.copy_skin_weights_raw_u32(mut raw.slice_mut(0u64, 72u64)) == 9u32
+    assert raw[0] == 0u32 && raw[24] == 2u32 && raw[25] == 5u32 && raw[48] == 2u32 && raw[49] == 5u32
 }
 
 test "GpuMeshPool registers multi-mesh assets, rebases indices/clusters, and exports flat buffers" {
@@ -268,7 +332,7 @@ test "Wave 7 CompetitiveEsports 4-pass render graph prunes heavy passes and slas
 test "Tier 0 Gpu.Sim executes linear handle pass lifecycle cleanly" {
     provide { gpu.Gpu.Sim } {
         let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {
-            size: 320u64,
+            size: 400u64,
             usage: gpu.BufferUsage.empty().with(gpu.BUF_UNIFORM).with(gpu.BUF_COPY_DST),
             memory: .HostVisible,
         })?

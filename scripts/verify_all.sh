@@ -251,7 +251,7 @@ const normPtr = ex.blood_alloc(svtW * svtH * 4, 16) >>> 0;
 const normBytes = ex.pora_web_svt_copy_u8(svt, 2, normPtr, svtW * svtH * 4) >>> 0;
 ex.pora_web_free(svt, 3);
 const game = ex.pora_web_create(2026, 260);
-const uPtr = ex.blood_alloc(80 * 4, 16) >>> 0;
+const uPtr = ex.blood_alloc(100 * 4, 16) >>> 0;
 const iPtr = ex.blood_alloc(4096 * 16 * 4, 16) >>> 0;
 const lPtr = ex.blood_alloc(1024 * 8 * 4, 16) >>> 0;
 const sPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
@@ -267,7 +267,7 @@ for (let i = 0; i < 300; i++) {
   totalAudioCues += ex.pora_web_copy_buf_f32(game, 0, 3, aPtr, 64 * 4) >>> 0;
 }
 const ms = performance.now() - t0;
-const uLen = ex.pora_web_copy_uniforms(game, uPtr, 80) >>> 0;
+const uLen = ex.pora_web_copy_uniforms(game, uPtr, 100) >>> 0;
 const iLen = ex.pora_web_copy_instances(game, iPtr, 4096 * 16) >>> 0;
 const lLen = ex.pora_web_copy_lights(game, lPtr, 1024 * 8) >>> 0;
 const dynV = ex.pora_web_copy_buf_f32(game, 0, 4, dPtr, 752 * 8) >>> 0;
@@ -278,12 +278,12 @@ ex.pora_web_copy_buf_u32(game, 3, 0, sPtr, 8);
 const stats = new Uint32Array(ex.memory.buffer, sPtr, 8);
 // Live Wave 7 zero-alloc switch to SunkenCrypt + CompetitiveEsports (biome=1 << 4, quality=1 << 5 -> 48)
 ex.pora_web_step(game, 1/60, 0, 0, 0, 1920, 1080, (1 << 4) | (1 << 5));
-ex.pora_web_copy_uniforms(game, uPtr, 80);
-const uCrypt = new Float32Array(ex.memory.buffer, uPtr, 80);
+ex.pora_web_copy_uniforms(game, uPtr, 100);
+const uCrypt = new Float32Array(ex.memory.buffer, uPtr, 100);
 const zCompInt = Math.floor(uCrypt[78]);
 const qualityBit = (zCompInt >> 2) & 1;
 const cryptHorizonTeal = uCrypt[49] > uCrypt[48];
-if (meshCount !== 20 || swCopied !== meshVerts || boneCnt < 700 || sdfCnt < 50 || svtW !== 512 || normBytes !== 512 * 512 * 4 || emCnt < 7 || dynV !== 752 || uLen !== 80 || iLen < 250 || lLen < 20 || stats[1] === 0 || totalAudioCues === 0 || qualityBit !== 1 || !cryptHorizonTeal) {
+if (meshCount !== 20 || swCopied !== meshVerts || boneCnt < 700 || sdfCnt < 50 || svtW !== 512 || normBytes !== 512 * 512 * 4 || emCnt < 7 || dynV !== 752 || uLen !== 100 || iLen < 250 || lLen < 20 || stats[1] === 0 || totalAudioCues === 0 || qualityBit !== 1 || !cryptHorizonTeal) {
   console.error("WASM validation failed", { meshes: meshCount, swCopied, meshVerts, boneCnt, sdfCnt, svtW, normBytes, emCnt, dynV, uLen, iLen, lLen, kills: stats[1], totalAudioCues, qualityBit, cryptHorizonTeal });
   process.exit(1);
 }

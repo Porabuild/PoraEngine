@@ -1,13 +1,19 @@
 namespace pora_metal.tests
 
-test "Metal v6 RenderStats ABI is 112 bytes and Wave 6 GPU PODs match" {
-    assert std.mem.size_of<pora_metal.RenderStats>() == 112u64
+test "Metal v8 RenderStats ABI is 144 bytes and Wave 8 GPU PODs match" {
+    assert std.mem.size_of<pora_metal.RenderStats>() == 144u64
+    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 400u64
     assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64
     assert std.mem.size_of<pora_rhi.ParticleEmitterGpu>() == 32u64
     assert std.mem.size_of<pora_rhi.SkinWeightGpu>() == 32u64
     assert std.mem.size_of<pora_rhi.BoneMatGpu>() == 48u64
     assert std.mem.size_of<pora_rhi.DualQuatGpu>() == 32u64
     assert std.mem.size_of<pora_rhi.SdfOccluderGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.NaniteClusterGpu>() == 96u64
+    assert std.mem.size_of<pora_rhi.NaniteDrawTaskGpu>() == 16u64
+    assert std.mem.size_of<pora_rhi.NanitePrevInstanceGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.NbSvtBlockGpu>() == 16u64
+    assert std.mem.size_of<pora_rhi.NbSvtWeightsGpu>() == 64u64
 }
 
 @target(os: "macos")
@@ -59,6 +65,38 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
         }]
         pora_metal.upload_sdf_occluders(occ)?
 
+        // 2B. Verify Wave 8 Nanite DAG + NB-SVT 8:1 upload hooks stage cleanly on Metal
+        let ncl = [pora_rhi.NaniteClusterGpu {
+            cull_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.75f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+            lod_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+            first_vertex: 0u32,
+            first_tri: 0u32,
+            counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(1u32, 3u32, 0u32, 0u32),
+            radii_f16_packed: pora_rhi.pack_f16_ceil_u16(0.75f32) | (pora_rhi.pack_f16_ceil_u16(0.75f32) << 16u32),
+            group_id: 0u32,
+            material_slot_tag: 1u32,
+            mesh_id: 0u32,
+            cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT,
+        }]
+        let ntris = [pora_rhi.pack_nanite_tri(0u32, 1u32, 2u32)]
+        let prev_i = [pora_rhi.NanitePrevInstanceGpu {
+            prev_pos_yaw: std.simd.f32x4.splat(0.0f32),
+            prev_scale_pad: std.simd.f32x4.from_array([2.0f32, 2.0f32, 2.0f32, 0.0f32]),
+        }]
+        pora_metal.upload_nanite_dag(ncl, ntris, [])?
+        pora_metal.upload_nanite_dag([], [], prev_i)?
+        let nb_blk = [pora_rhi.NbSvtBlockGpu {
+            albedo_ep0_ep1: pora_rhi.pack_rgb565(0.4f32, 0.4f32, 0.4f32) | (pora_rhi.pack_rgb565(0.8f32, 0.8f32, 0.8f32) << 16u32),
+            weights_2bpp: 0x5555_AAAAu32,
+            normal_ep_i8x4: pora_rhi.pack_normal_ep_i8x4(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            pbr_mlp_meta: pora_rhi.pack_nb_svt_meta(4u32, 10u32, 6u32, 14u32, 1u32, 5u32, 0u32, 2u32),
+        }]
+        pora_metal.upload_nb_svt_atlas(nb_blk, 1u32, 1u32, [pora_rhi.NbSvtWeightsGpu.neutral()])?
+        pora_metal.upload_nanite_dag([], [], [])?
+        pora_metal.upload_nb_svt_atlas([], 0u32, 0u32, [])?
+
         // 3. Render 2 consecutive frames -> verify zero runtime PSO compiles & Wave 6 Hardware RT telemetry!
         let eye = pora_math.Vec3.new(0.0f32, 2.0f32, 5.0f32)
         let vp = pora_math.Mat4.perspective_rh_zo(0.86f32, 16.0f32 / 9.0f32, 0.2f32, 80.0f32)
@@ -80,6 +118,8 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
             gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.85f32]),
             svt_params: std.simd.f32x4.from_array([0.85f32, 4.0f32, 1.0f32, 0.0f32]),
             reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, pora_rhi.pack_dt_rt_policy(0.016f32, pora_rhi.RT_POLICY_AUTO), pora_rhi.pack_pool_rt_params(1u32, 1u32, 0.72f32)]),
+            prev_vp_col0: vp.c0.to_simd4(), prev_vp_col1: vp.c1.to_simd4(), prev_vp_col2: vp.c2.to_simd4(), prev_vp_col3: vp.c3.to_simd4(),
+            jitter_prev_jitter: std.simd.f32x4.splat(0.0f32),
         }
         let insts = [
             pora_rhi.DrawInstance {
@@ -247,6 +287,8 @@ test "Wave 6 Metal GPU skinning visibly deforms a skinned mesh" {
             gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.0f32]),
             svt_params: std.simd.f32x4.from_array([0.0f32, 4.0f32, 1.0f32, 0.0f32]),
             reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, pora_rhi.pack_dt_rt_policy(0.016f32, pora_rhi.RT_POLICY_FORCE_SW_SDF), pora_rhi.pack_pool_rt_params(1u32, 0u32, 0.0f32)]),
+            prev_vp_col0: vp.c0.to_simd4(), prev_vp_col1: vp.c1.to_simd4(), prev_vp_col2: vp.c2.to_simd4(), prev_vp_col3: vp.c3.to_simd4(),
+            jitter_prev_jitter: std.simd.f32x4.splat(0.0f32),
         }
         let skinned_inst = [pora_rhi.DrawInstance {
             pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),

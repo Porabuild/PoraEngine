@@ -1,7 +1,7 @@
 namespace pora_vulkan
 
 test "vulkan_c_abi_geom_png_pool_svt_and_probe" {
-    assert(std.mem.size_of<VulkanRenderStats>() == 112u64)
+    assert(std.mem.size_of<VulkanRenderStats>() == 144u64)
     assert(std.mem.size_of<VulkanWindowInput>() == 32u64)
     provide { NativeVulkan } {
         assert(verify_c_abi())
@@ -40,6 +40,30 @@ test "vulkan_c_abi_geom_png_pool_svt_and_probe" {
             half_extents_kind: std.simd.f32x4.from_array([0.8f32, 1.5f32, 0.8f32, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_BOX, 0.25f32)]),
         }]
         upload_sdf_occluders(occ)?
+        let ncl = [pora_rhi.NaniteClusterGpu {
+            cull_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+            lod_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+            first_vertex: 0u32, first_tri: 0u32,
+            counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(1u32, 3u32, 0u32, 0u32),
+            radii_f16_packed: pora_rhi.pack_f16_ceil_u16(1.0f32) | (pora_rhi.pack_f16_ceil_u16(1.0f32) << 16u32),
+            group_id: 0u32, material_slot_tag: 1u32, mesh_id: 0u32,
+            cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT,
+        }]
+        upload_nanite_dag(ncl, [pora_rhi.pack_nanite_tri(0u32, 1u32, 2u32)], [])?
+        let prev_i = [pora_rhi.NanitePrevInstanceGpu {
+            prev_pos_yaw: std.simd.f32x4.splat(0.0f32),
+            prev_scale_pad: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, 0.0f32]),
+        }]
+        upload_nanite_dag([], [], prev_i)?
+        let nb = [pora_rhi.NbSvtBlockGpu {
+            albedo_ep0_ep1: 0xFFFF_0000u32, weights_2bpp: 0u32,
+            normal_ep_i8x4: 0u32, pbr_mlp_meta: 0u32,
+        }]
+        upload_nb_svt_atlas(nb, 1u32, 1u32, [pora_rhi.NbSvtWeightsGpu.neutral()])?
+        upload_nanite_dag([], [], [])?
+        upload_nb_svt_atlas([], 0u32, 0u32, [])?
 
         let info = probe_vulkan()
         let name = gpu_device_name()

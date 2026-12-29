@@ -22,6 +22,11 @@ struct FrameUniforms {
     gi_vsm_params: vec4<f32>,
     svt_params: vec4<f32>,
     reserved0: vec4<f32>,
+    prev_vp_col0: vec4<f32>,
+    prev_vp_col1: vec4<f32>,
+    prev_vp_col2: vec4<f32>,
+    prev_vp_col3: vec4<f32>,
+    jitter_prev_jitter: vec4<f32>,
 };
 
 struct DrawInstance {

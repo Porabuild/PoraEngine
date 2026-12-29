@@ -76,6 +76,10 @@
 #define PORA_FLAG_RT_SHADOWS_REFL  2048u
 #define PORA_FLAG_HW_RT_ACTIVE     4096u
 #define PORA_FLAG_COMPETITIVE_ESPORTS 8192u
+#define PORA_FLAG_NANITE_VISBUF       16384u
+#define PORA_FLAG_NB_SVT              32768u
+#define PORA_FLAG_TSR_MOTION          65536u
+#define PORA_MAX_NB_SVT_MATERIALS     16u
 
 typedef struct {
     float cam_pos_proj_scale[4];
@@ -574,6 +578,21 @@ typedef struct {
     PoraSdfOccluderGpu sdf_occluders[PORA_MAX_SDF_OCCLUDERS];
     uint32_t sdf_occluder_count;
     id<MTLBuffer> dummy_sdf_occluders_buf;
+
+    // Wave 8 Nanite Cluster DAG & Open MIT 8:1 Neural-Block SVT (`NB-SVT`) Staged GPU Buffers
+    id<MTLBuffer> nanite_clusters_buf;
+    uint32_t nanite_cluster_count;
+    id<MTLBuffer> nanite_packed_tris_buf;
+    uint32_t nanite_tri_count;
+    id<MTLBuffer> nanite_prev_inst_buf;
+    uint32_t nanite_prev_inst_count;
+    id<MTLBuffer> nb_svt_blocks_buf;
+    uint32_t nb_svt_block_count;
+    uint32_t nb_svt_blocks_w;
+    uint32_t nb_svt_blocks_h;
+    id<MTLBuffer> nb_svt_weights_buf;
+    uint32_t nb_svt_weight_count;
+    uint32_t nb_svt_vram_kb;
 
     // Wave 6 Cached Apple Silicon Hardware Metal RT BLAS Pool (1 BLAS per mesh, 0 rebuilds on steady-state frames!)
     id<MTLAccelerationStructure> rt_blas[PORA_MAX_MESH_SLOTS];
@@ -2740,6 +2759,109 @@ int32_t pora_metal_upload_sdf_occluders(
     }
 }
 
+int32_t pora_metal_upload_nanite_dag(
+    const PoraNaniteClusterGpu *clusters,
+    size_t cluster_count,
+    const uint32_t *packed_tris,
+    size_t tri_count,
+    const PoraNanitePrevInstanceGpu *prev_instances,
+    size_t prev_instance_count
+) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if ((cluster_count > 0u && !clusters) || (tri_count > 0u && !packed_tris) ||
+            (prev_instance_count > 0u && !prev_instances)) {
+            return -1;
+        }
+        // Full reset ONLY when all three slices are empty; passing empty `clusters`/`packed_tris`
+        // with non-empty `prev_instances` updates per-frame previous poses WITHOUT wiping static DAG!
+        if (cluster_count == 0u && tri_count == 0u && prev_instance_count == 0u) {
+            ctx->nanite_clusters_buf = nil;
+            ctx->nanite_cluster_count = 0u;
+            ctx->nanite_packed_tris_buf = nil;
+            ctx->nanite_tri_count = 0u;
+            ctx->nanite_prev_inst_buf = nil;
+            ctx->nanite_prev_inst_count = 0u;
+            return 0;
+        }
+        if (cluster_count > 0u && tri_count > 0u) {
+            id<MTLBuffer> cb = [ctx->device newBufferWithBytes:clusters
+                                                        length:cluster_count * sizeof(PoraNaniteClusterGpu)
+                                                       options:MTLResourceStorageModeShared];
+            id<MTLBuffer> tb = [ctx->device newBufferWithBytes:packed_tris
+                                                        length:tri_count * sizeof(uint32_t)
+                                                       options:MTLResourceStorageModeShared];
+            if (!cb || !tb) return -2;
+            ctx->nanite_clusters_buf = cb;
+            ctx->nanite_cluster_count = (uint32_t)cluster_count;
+            ctx->nanite_packed_tris_buf = tb;
+            ctx->nanite_tri_count = (uint32_t)tri_count;
+        } else if (cluster_count > 0u || tri_count > 0u) {
+            return -1;
+        }
+        if (prev_instance_count > 0u) {
+            size_t clamped = prev_instance_count > PORA_MAX_INSTANCES ? PORA_MAX_INSTANCES : prev_instance_count;
+            id<MTLBuffer> pb = [ctx->device newBufferWithBytes:prev_instances
+                                                        length:clamped * sizeof(PoraNanitePrevInstanceGpu)
+                                                       options:MTLResourceStorageModeShared];
+            if (!pb) return -2;
+            ctx->nanite_prev_inst_buf = pb;
+            ctx->nanite_prev_inst_count = (uint32_t)clamped;
+        }
+        return 0;
+    }
+}
+
+int32_t pora_metal_upload_nb_svt_atlas(
+    const PoraNbSvtBlockGpu *blocks,
+    size_t block_count,
+    uint32_t blocks_w,
+    uint32_t blocks_h,
+    const PoraNbSvtWeightsGpu *weights,
+    size_t weight_count
+) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if ((block_count > 0u && !blocks) || (weight_count > 0u && !weights) ||
+            weight_count > PORA_MAX_NB_SVT_MATERIALS) {
+            return -1;
+        }
+        if (block_count == 0u || blocks_w == 0u || blocks_h == 0u) {
+            ctx->nb_svt_blocks_buf = nil;
+            ctx->nb_svt_block_count = 0u;
+            ctx->nb_svt_blocks_w = 0u;
+            ctx->nb_svt_blocks_h = 0u;
+            ctx->nb_svt_weights_buf = nil;
+            ctx->nb_svt_weight_count = 0u;
+            ctx->nb_svt_vram_kb = 0u;
+            return 0;
+        }
+        if ((uint64_t)blocks_w * (uint64_t)blocks_h > (uint64_t)block_count) return -1;
+        id<MTLBuffer> bb = [ctx->device newBufferWithBytes:blocks
+                                                    length:block_count * sizeof(PoraNbSvtBlockGpu)
+                                                   options:MTLResourceStorageModeShared];
+        if (!bb) return -2;
+        id<MTLBuffer> wb = nil;
+        if (weight_count > 0u) {
+            wb = [ctx->device newBufferWithBytes:weights
+                                          length:weight_count * sizeof(PoraNbSvtWeightsGpu)
+                                         options:MTLResourceStorageModeShared];
+            if (!wb) return -2;
+        }
+        ctx->nb_svt_blocks_buf = bb;
+        ctx->nb_svt_block_count = (uint32_t)block_count;
+        ctx->nb_svt_blocks_w = blocks_w;
+        ctx->nb_svt_blocks_h = blocks_h;
+        ctx->nb_svt_weights_buf = wb;
+        ctx->nb_svt_weight_count = (uint32_t)weight_count;
+        size_t total_b = block_count * sizeof(PoraNbSvtBlockGpu) + weight_count * sizeof(PoraNbSvtWeightsGpu);
+        ctx->nb_svt_vram_kb = (uint32_t)((total_b + 1023u) / 1024u);
+        return 0;
+    }
+}
+
 int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
     @autoreleasepool {
         PoraMetalCtx *ctx = get_ctx();
@@ -2872,6 +2994,7 @@ int32_t pora_metal_render_png(
                             ctx->ring[ring_idx].last_rt_mode,
                             ctx->ring[ring_idx].last_rt_blas_count,
                             ctx->ring[ring_idx].last_rt_tlas_instances);
+            out_stats->nb_svt_vram_kb = ctx->nb_svt_vram_kb;
         }
         return png_rc;
     }

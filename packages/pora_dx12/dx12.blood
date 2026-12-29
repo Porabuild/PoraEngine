@@ -1,5 +1,5 @@
-/// Windows DirectX 12 (DXR 1.2 + Mesh Shaders + VRR `ALLOW_TEARING` + WARP CI) Native GPU Backend (v4 ABI).
-/// Consumes Blood's auto-generated `pora_abi_gen.h` (320B/64B/32B) and Slang-compiled HLSL/DXIL SM 6.6.
+/// Windows DirectX 12 (DXR 1.2 + Mesh Shaders + VRR `ALLOW_TEARING` + WARP CI) Native GPU Backend (v8 ABI).
+/// Consumes Blood's auto-generated `pora_abi_gen.h` (400B/96B/64B/32B/16B) and Slang-compiled HLSL/DXIL SM 6.6.
 namespace pora_dx12
 
 @repr(C)
@@ -13,7 +13,7 @@ pub struct Dx12ProbeInfo {
     pub pad0: u32
 }
 
-/// Extended v6 GPU render telemetry (112 bytes, C-aligned, matches `PoraDx12RenderStats`).
+/// Extended v8 GPU render telemetry (144 bytes, C-aligned, matches `PoraDx12RenderStats`).
 @repr(C)
 @derive(Eq, Show)
 pub struct Dx12RenderStats {
@@ -43,6 +43,14 @@ pub struct Dx12RenderStats {
     pub rt_mode: u32
     pub rt_blas_count: u32
     pub rt_tlas_instances: u32
+    pub pass_nanite_sw_us: u32
+    pub pass_nanite_hw_us: u32
+    pub pass_tsr_us: u32
+    pub nanite_sw_clusters: u32
+    pub nanite_hw_clusters: u32
+    pub nanite_tris_drawn: u32
+    pub nb_svt_vram_kb: u32
+    pub mt_worker_threads: u32
 }
 
 pub fn Dx12RenderStats.zeroed(width: u32, height: u32) -> Dx12RenderStats {
@@ -73,6 +81,14 @@ pub fn Dx12RenderStats.zeroed(width: u32, height: u32) -> Dx12RenderStats {
         rt_mode: 0u32,
         rt_blas_count: 0u32,
         rt_tlas_instances: 0u32,
+        pass_nanite_sw_us: 0u32,
+        pass_nanite_hw_us: 0u32,
+        pass_tsr_us: 0u32,
+        nanite_sw_clusters: 0u32,
+        nanite_hw_clusters: 0u32,
+        nanite_tris_drawn: 0u32,
+        nb_svt_vram_kb: 0u32,
+        mt_worker_threads: 0u32,
     }
 }
 
@@ -154,6 +170,17 @@ pub extern service NativeDx12 {
     fn upload_sdf_occluders(
         occluders: [pora_rhi.SdfOccluderGpu],
     ) -> i32 = "pora_dx12_upload_sdf_occluders"
+    fn upload_nanite_dag(
+        clusters: [pora_rhi.NaniteClusterGpu],
+        packed_tris: [u32],
+        prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+    ) -> i32 = "pora_dx12_upload_nanite_dag"
+    fn upload_nb_svt_atlas(
+        blocks: [pora_rhi.NbSvtBlockGpu],
+        blocks_w: u32,
+        blocks_h: u32,
+        weights: [pora_rhi.NbSvtWeightsGpu],
+    ) -> i32 = "pora_dx12_upload_nb_svt_atlas"
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
         instances: [pora_rhi.DrawInstance],
@@ -284,6 +311,27 @@ pub fn upload_sdf_occluders(
     occluders: [pora_rhi.SdfOccluderGpu],
 ) needs { NativeDx12 } fails { Dx12Error } {
     let rc = NativeDx12.upload_sdf_occluders(occluders)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_nanite_dag(
+    clusters: [pora_rhi.NaniteClusterGpu],
+    packed_tris: [u32],
+    prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+) needs { NativeDx12 } fails { Dx12Error } {
+    let rc = NativeDx12.upload_nanite_dag(clusters, packed_tris, prev_instances)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_nb_svt_atlas(
+    blocks: [pora_rhi.NbSvtBlockGpu],
+    blocks_w: u32,
+    blocks_h: u32,
+    weights: [pora_rhi.NbSvtWeightsGpu],
+) needs { NativeDx12 } fails { Dx12Error } {
+    let rc = NativeDx12.upload_nb_svt_atlas(blocks, blocks_w, blocks_h, weights)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }

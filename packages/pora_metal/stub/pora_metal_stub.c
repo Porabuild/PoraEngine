@@ -73,6 +73,33 @@ int32_t pora_metal_upload_sdf_occluders(
     return -99;
 }
 
+int32_t pora_metal_upload_nanite_dag(
+    const PoraNaniteClusterGpu *clusters,
+    size_t cluster_count,
+    const uint32_t *packed_tris,
+    size_t tri_count,
+    const PoraNanitePrevInstanceGpu *prev_instances,
+    size_t prev_instance_count
+) {
+    (void)clusters; (void)cluster_count;
+    (void)packed_tris; (void)tri_count;
+    (void)prev_instances; (void)prev_instance_count;
+    return -99;
+}
+
+int32_t pora_metal_upload_nb_svt_atlas(
+    const PoraNbSvtBlockGpu *blocks,
+    size_t block_count,
+    uint32_t blocks_w,
+    uint32_t blocks_h,
+    const PoraNbSvtWeightsGpu *weights,
+    size_t weight_count
+) {
+    (void)blocks; (void)block_count; (void)blocks_w; (void)blocks_h;
+    (void)weights; (void)weight_count;
+    return -99;
+}
+
 int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
     (void)steps;
     return -99;

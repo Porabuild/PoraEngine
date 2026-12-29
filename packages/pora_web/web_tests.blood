@@ -7,12 +7,12 @@ test "web bridge exports step, extract POD buffers, and report HUD stats cleanly
     let inst_n = pora_web.pora_web_step(h, 1.0f32 / 60.0f32, 1.0f32, 0.0f32, 0u32, 1920u32, 1080u32, 0u32)
     assert inst_n >= 70u32
 
-    let ubuf = Vec.filled<f32>(80u64, 0.0f32)
+    let ubuf = Vec.filled<f32>(100u64, 0.0f32)
     let ibuf = Vec.filled<f32>(2048u64 * 16u64, 0.0f32)
     let lbuf = Vec.filled<f32>(1024u64 * 8u64, 0.0f32)
     let stats = Vec.filled<u32>(8u64, 0u32)
 
-    assert pora_web.pora_web_copy_uniforms(h, mut ubuf.slice_mut(0u64, 80u64)) == 80u32
+    assert pora_web.pora_web_copy_uniforms(h, mut ubuf.slice_mut(0u64, 100u64)) == 100u32
     assert pora_web.pora_web_copy_instances(h, mut ibuf.slice_mut(0u64, 2048u64 * 16u64)) == inst_n
     assert pora_web.pora_web_copy_lights(h, mut lbuf.slice_mut(0u64, 1024u64 * 8u64)) >= 5u32
     assert pora_web.pora_web_hud_stats(h, mut stats.slice_mut(0u64, 8u64)) == 8u32
@@ -155,13 +155,13 @@ test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI 
 test "web bridge compact biome_id and competitive preset packing preserves UltraAAA and activates SunkenCrypt" {
     let h = pora_web.pora_web_create(2026u32, 32u32)
     assert h != 0u64
-    let u_ultra = Vec.filled<f32>(80u64, 0.0f32)
-    let u_comp = Vec.filled<f32>(80u64, 0.0f32)
+    let u_ultra = Vec.filled<f32>(100u64, 0.0f32)
+    let u_comp = Vec.filled<f32>(100u64, 0.0f32)
     let l_crypt = Vec.filled<f32>(1024u64 * 8u64, 0.0f32)
 
     // UltraAAA + EdayCourtyard (packed == 0): bit-2 of reserved0.z must be 0
     let _ = pora_web.pora_web_step(h, 1.0f32 / 60.0f32, 0.0f32, 0.0f32, 0u32, 1280u32, 720u32, pora_web.pack_web_mode_flags(0u32, 0u32, 0u32))
-    assert pora_web.pora_web_copy_uniforms(h, mut u_ultra.slice_mut(0u64, 80u64)) == 80u32
+    assert pora_web.pora_web_copy_uniforms(h, mut u_ultra.slice_mut(0u64, 100u64)) == 100u32
     let z_ultra_int = std.f32.floor(u_ultra[78]).to_u32()
     assert ((z_ultra_int >> 2u32) & 1u32) == 0u32
 
@@ -169,7 +169,7 @@ test "web bridge compact biome_id and competitive preset packing preserves Ultra
     let packed_sc = pora_web.pack_web_mode_flags(0u32, 1u32, 1u32)
     assert packed_sc == 48u32
     let _ = pora_web.pora_web_step(h, 1.0f32 / 60.0f32, 0.0f32, 0.0f32, 0u32, 1280u32, 720u32, packed_sc)
-    assert pora_web.pora_web_copy_uniforms(h, mut u_comp.slice_mut(0u64, 80u64)) == 80u32
+    assert pora_web.pora_web_copy_uniforms(h, mut u_comp.slice_mut(0u64, 100u64)) == 100u32
     let z_comp_int = std.f32.floor(u_comp[78]).to_u32()
     assert ((z_comp_int >> 2u32) & 1u32) == 1u32
     // SunkenCrypt biases sky horizon to subterranean jade-teal (g > r) and boosts SSR wetness

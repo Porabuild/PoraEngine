@@ -20,13 +20,18 @@
 #include "pora_abi_gen.h"
 #include "pora_png_geom.h"
 
-_Static_assert(sizeof(FrameUniforms) == 320, "DX12 FrameUniforms v4 ABI mismatch");
+_Static_assert(sizeof(FrameUniforms) == 400, "DX12 FrameUniforms v8 ABI mismatch");
 _Static_assert(sizeof(DrawInstance) == 64, "DX12 DrawInstance ABI mismatch");
 _Static_assert(sizeof(PointLightGpu) == 32, "DX12 PointLightGpu ABI mismatch");
 _Static_assert(sizeof(VertexGpu) == 32, "DX12 VertexGpu ABI mismatch");
 _Static_assert(sizeof(MeshDescriptorGpu) == 32, "DX12 MeshDescriptorGpu ABI mismatch");
 _Static_assert(sizeof(MeshletClusterGpu) == 64, "DX12 MeshletClusterGpu ABI mismatch");
 _Static_assert(sizeof(SvtFeedbackGpu) == 16, "DX12 SvtFeedbackGpu ABI mismatch");
+_Static_assert(sizeof(NaniteClusterGpu) == 96, "DX12 NaniteClusterGpu v8 ABI mismatch");
+_Static_assert(sizeof(NaniteDrawTaskGpu) == 16, "DX12 NaniteDrawTaskGpu v8 ABI mismatch");
+_Static_assert(sizeof(NanitePrevInstanceGpu) == 32, "DX12 NanitePrevInstanceGpu v8 ABI mismatch");
+_Static_assert(sizeof(NbSvtBlockGpu) == 16, "DX12 NbSvtBlockGpu v8 ABI mismatch");
+_Static_assert(sizeof(NbSvtWeightsGpu) == 64, "DX12 NbSvtWeightsGpu v8 ABI mismatch");
 
 #define PORA_DX_FLAG_MEGA_GEOM        1u
 #define PORA_DX_FLAG_VSM              2u
@@ -42,6 +47,10 @@ _Static_assert(sizeof(SvtFeedbackGpu) == 16, "DX12 SvtFeedbackGpu ABI mismatch")
 #define PORA_DX_FLAG_RT_SHADOWS_REFL     2048u
 #define PORA_DX_FLAG_HW_RT_ACTIVE        4096u
 #define PORA_DX_FLAG_COMPETITIVE_ESPORTS 8192u
+#define PORA_DX_FLAG_NANITE_VISBUF       16384u
+#define PORA_DX_FLAG_NB_SVT              32768u
+#define PORA_DX_FLAG_TSR_MOTION          65536u
+#define PORA_DX_MAX_NB_SVT_MATERIALS     16u
 #define PORA_DX_VSM_DIM                  2048u
 #define PORA_DX_VSM_ESPORTS_DIM          1024u
 #define PORA_DX_VSM_PAGES             256u
@@ -121,9 +130,17 @@ typedef struct {
     uint32_t rt_mode;
     uint32_t rt_blas_count;
     uint32_t rt_tlas_instances;
+    uint32_t pass_nanite_sw_us;
+    uint32_t pass_nanite_hw_us;
+    uint32_t pass_tsr_us;
+    uint32_t nanite_sw_clusters;
+    uint32_t nanite_hw_clusters;
+    uint32_t nanite_tris_drawn;
+    uint32_t nb_svt_vram_kb;
+    uint32_t mt_worker_threads;
 } PoraDx12RenderStats;
 
-_Static_assert(sizeof(PoraDx12RenderStats) == 112, "DX12 RenderStats v6 ABI mismatch");
+_Static_assert(sizeof(PoraDx12RenderStats) == 144, "DX12 RenderStats v8 ABI mismatch");
 _Static_assert(sizeof(ParticleGpu) == 48, "DX12 ParticleGpu v5 ABI mismatch");
 _Static_assert(sizeof(ParticleEmitterGpu) == 32, "DX12 ParticleEmitterGpu v5 ABI mismatch");
 _Static_assert(sizeof(SkinWeightGpu) == 32, "DX12 SkinWeightGpu v6 ABI mismatch");
@@ -200,6 +217,19 @@ static BoneMatGpu g_dx_bone_palettes[PORA_DX_MAX_SKIN_BONES] = {0};
 static uint32_t g_dx_bone_palette_count = 0u;
 static SdfOccluderGpu g_dx_sdf_occluders[PORA_DX_MAX_SDF_OCCLUDERS] = {0};
 static uint32_t g_dx_sdf_occluder_count = 0u;
+static NaniteClusterGpu *g_dx_nanite_clusters = NULL;
+static size_t g_dx_nanite_cluster_count = 0u;
+static uint32_t *g_dx_nanite_tris = NULL;
+static size_t g_dx_nanite_tri_count = 0u;
+static NanitePrevInstanceGpu *g_dx_nanite_prev_insts = NULL;
+static size_t g_dx_nanite_prev_inst_count = 0u;
+static NbSvtBlockGpu *g_dx_nb_svt_blocks = NULL;
+static size_t g_dx_nb_svt_block_count = 0u;
+static uint32_t g_dx_nb_svt_blocks_w = 0u;
+static uint32_t g_dx_nb_svt_blocks_h = 0u;
+static NbSvtWeightsGpu g_dx_nb_svt_weights[PORA_DX_MAX_NB_SVT_MATERIALS] = {0};
+static uint32_t g_dx_nb_svt_weight_count = 0u;
+static uint32_t g_dx_nb_svt_vram_kb = 0u;
 
 static uint8_t *dx12_read_file(const char *path, size_t *out_len) {
     if (!path || !out_len) return NULL;
@@ -222,7 +252,7 @@ static uint8_t *dx12_read_file(const char *path, size_t *out_len) {
 }
 
 int32_t pora_dx12_abi_verify(void) {
-    return (sizeof(FrameUniforms) == 320
+    return (sizeof(FrameUniforms) == 400
         && sizeof(DrawInstance) == 64
         && sizeof(PointLightGpu) == 32
         && sizeof(VertexGpu) == 32
@@ -235,7 +265,12 @@ int32_t pora_dx12_abi_verify(void) {
         && sizeof(BoneMatGpu) == 48
         && sizeof(DualQuatGpu) == 32
         && sizeof(SdfOccluderGpu) == 32
-        && sizeof(PoraDx12RenderStats) == 112) ? 0 : -1;
+        && sizeof(NaniteClusterGpu) == 96
+        && sizeof(NaniteDrawTaskGpu) == 16
+        && sizeof(NanitePrevInstanceGpu) == 32
+        && sizeof(NbSvtBlockGpu) == 16
+        && sizeof(NbSvtWeightsGpu) == 64
+        && sizeof(PoraDx12RenderStats) == 144) ? 0 : -1;
 }
 
 int32_t pora_dx12_upload_mesh_pool(
@@ -401,6 +436,93 @@ int32_t pora_dx12_upload_sdf_occluders(
         memcpy(g_dx_sdf_occluders, occluders, occluder_count * sizeof(SdfOccluderGpu));
     }
     g_dx_sdf_occluder_count = (uint32_t)occluder_count;
+    return 0;
+}
+
+int32_t pora_dx12_upload_nanite_dag(
+    const NaniteClusterGpu *clusters,
+    size_t cluster_count,
+    const uint32_t *packed_tris,
+    size_t tri_count,
+    const NanitePrevInstanceGpu *prev_instances,
+    size_t prev_instance_count
+) {
+    if ((cluster_count > 0u && !clusters) || (tri_count > 0u && !packed_tris) ||
+        (prev_instance_count > 0u && !prev_instances)) {
+        return -1;
+    }
+    // Full reset ONLY when all three slices are empty; passing empty `clusters`/`packed_tris`
+    // with non-empty `prev_instances` updates per-frame previous poses WITHOUT wiping static DAG!
+    if (cluster_count == 0u && tri_count == 0u && prev_instance_count == 0u) {
+        free(g_dx_nanite_clusters); g_dx_nanite_clusters = NULL; g_dx_nanite_cluster_count = 0u;
+        free(g_dx_nanite_tris); g_dx_nanite_tris = NULL; g_dx_nanite_tri_count = 0u;
+        free(g_dx_nanite_prev_insts); g_dx_nanite_prev_insts = NULL; g_dx_nanite_prev_inst_count = 0u;
+        return 0;
+    }
+    if (cluster_count > 0u && tri_count > 0u) {
+        NaniteClusterGpu *nc = (NaniteClusterGpu *)malloc(cluster_count * sizeof(NaniteClusterGpu));
+        uint32_t *nt = (uint32_t *)malloc(tri_count * sizeof(uint32_t));
+        if (!nc || !nt) {
+            free(nc); free(nt);
+            return -2;
+        }
+        memcpy(nc, clusters, cluster_count * sizeof(NaniteClusterGpu));
+        memcpy(nt, packed_tris, tri_count * sizeof(uint32_t));
+        free(g_dx_nanite_clusters);
+        free(g_dx_nanite_tris);
+        g_dx_nanite_clusters = nc;
+        g_dx_nanite_tris = nt;
+        g_dx_nanite_cluster_count = cluster_count;
+        g_dx_nanite_tri_count = tri_count;
+    } else if (cluster_count > 0u || tri_count > 0u) {
+        return -1;
+    }
+    if (prev_instance_count > 0u) {
+        NanitePrevInstanceGpu *np = (NanitePrevInstanceGpu *)malloc(prev_instance_count * sizeof(NanitePrevInstanceGpu));
+        if (!np) return -2;
+        memcpy(np, prev_instances, prev_instance_count * sizeof(NanitePrevInstanceGpu));
+        free(g_dx_nanite_prev_insts);
+        g_dx_nanite_prev_insts = np;
+        g_dx_nanite_prev_inst_count = prev_instance_count;
+    }
+    return 0;
+}
+
+int32_t pora_dx12_upload_nb_svt_atlas(
+    const NbSvtBlockGpu *blocks,
+    size_t block_count,
+    uint32_t blocks_w,
+    uint32_t blocks_h,
+    const NbSvtWeightsGpu *weights,
+    size_t weight_count
+) {
+    if ((block_count > 0u && !blocks) || (weight_count > 0u && !weights) ||
+        weight_count > PORA_DX_MAX_NB_SVT_MATERIALS) {
+        return -1;
+    }
+    free(g_dx_nb_svt_blocks); g_dx_nb_svt_blocks = NULL;
+    g_dx_nb_svt_block_count = 0u;
+    g_dx_nb_svt_blocks_w = 0u;
+    g_dx_nb_svt_blocks_h = 0u;
+    g_dx_nb_svt_weight_count = 0u;
+    g_dx_nb_svt_vram_kb = 0u;
+    if (block_count == 0u || blocks_w == 0u || blocks_h == 0u) return 0;
+    if ((uint64_t)blocks_w * (uint64_t)blocks_h > (uint64_t)block_count) return -1;
+    g_dx_nb_svt_blocks = (NbSvtBlockGpu *)malloc(block_count * sizeof(NbSvtBlockGpu));
+    if (!g_dx_nb_svt_blocks) return -2;
+    memcpy(g_dx_nb_svt_blocks, blocks, block_count * sizeof(NbSvtBlockGpu));
+    g_dx_nb_svt_block_count = block_count;
+    g_dx_nb_svt_blocks_w = blocks_w;
+    g_dx_nb_svt_blocks_h = blocks_h;
+    if (weight_count > 0u) {
+        memcpy(g_dx_nb_svt_weights, weights, weight_count * sizeof(NbSvtWeightsGpu));
+        g_dx_nb_svt_weight_count = (uint32_t)weight_count;
+    }
+    size_t total_b = block_count * sizeof(NbSvtBlockGpu) + weight_count * sizeof(NbSvtWeightsGpu);
+    g_dx_nb_svt_vram_kb = (uint32_t)((total_b + 1023u) / 1024u);
+    (void)g_dx_nanite_cluster_count; (void)g_dx_nanite_tri_count; (void)g_dx_nanite_prev_inst_count;
+    (void)g_dx_nb_svt_block_count; (void)g_dx_nb_svt_blocks_w; (void)g_dx_nb_svt_blocks_h;
+    (void)g_dx_nb_svt_weight_count; (void)g_dx_nb_svt_vram_kb;
     return 0;
 }
 
@@ -2735,6 +2857,7 @@ cleanup:
         out_stats->rt_mode           = rt_mode;
         out_stats->rt_blas_count     = rt_blas_count;
         out_stats->rt_tlas_instances = rt_tlas_instances;
+        out_stats->nb_svt_vram_kb    = g_dx_nb_svt_vram_kb;
     }
     return rc;
 }

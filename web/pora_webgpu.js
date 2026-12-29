@@ -11,8 +11,8 @@ import {
 const MAX_MESH_ASSETS = 64;
 const MAX_INSTANCES = 4096;
 const MAX_LIGHTS = 1024;
-const UNIFORM_FLOATS = 80;
-const UNIFORM_BYTES = 320;
+const UNIFORM_FLOATS = 100;
+const UNIFORM_BYTES = 400;
 const FIXED_DT = 1.0 / 60.0;
 const PORA_FLAG_MEGA_GEOM = 1;
 const PORA_FLAG_VSM = 2;
@@ -28,6 +28,9 @@ const PORA_FLAG_GPU_SKINNING = 1024;
 const PORA_FLAG_RT_SHADOWS_REFL = 2048;
 const PORA_FLAG_HW_RT_ACTIVE = 4096;
 const PORA_FLAG_COMPETITIVE_ESPORTS = 8192;
+const PORA_FLAG_NANITE_VISBUF = 16384;
+const PORA_FLAG_NB_SVT = 32768;
+const PORA_FLAG_TSR_MOTION = 65536;
 const MAX_GPU_PARTICLES = 4096;
 const MAX_PARTICLE_EMITTERS = 16;
 const MAX_SKIN_BONES = 4096;
@@ -1557,6 +1560,9 @@ async function boot() {
   const MODE_NAMES = {
     beauty: 0, albedo: 1, normals: 2, depth: 3, lights: 4,
     clusters: 5, vsm: 6, shadow: 6, shadows: 6, gi: 7, ao: 8, svt: 9, rt: 10,
+    tris: 11, nanite_tris: 11, triangles: 11,
+    nanite_rast: 12, sw_hw: 12, nanite_sw_hw: 12,
+    motion: 13, velocity: 13, mv: 13, tsr_motion: 13,
   };
   const initialDiagMode = Number.isNaN(Number(modeParam))
     ? (MODE_NAMES[modeParam.toLowerCase()] ?? 0)

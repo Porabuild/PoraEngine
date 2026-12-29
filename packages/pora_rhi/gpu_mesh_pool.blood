@@ -10,6 +10,8 @@ pub struct GpuMeshPool {
     pub indices: Vec<u32>
     pub clusters: Vec<MeshletClusterGpu>
     pub meshes: Vec<MeshDescriptorGpu>
+    pub nanite_clusters: Vec<NaniteClusterGpu>
+    pub nanite_packed_tris: Vec<u32>
     pub version: u64
 }
 
@@ -20,6 +22,8 @@ pub fn GpuMeshPool.new(vert_cap: u64, idx_cap: u64, cluster_cap: u64) -> GpuMesh
         indices: Vec.with_capacity<u32>(idx_cap),
         clusters: Vec.with_capacity<MeshletClusterGpu>(cluster_cap),
         meshes: Vec.with_capacity<MeshDescriptorGpu>(MAX_MESH_ASSETS.to_u64()),
+        nanite_clusters: Vec.with_capacity<NaniteClusterGpu>(0u64),
+        nanite_packed_tris: Vec.with_capacity<u32>(0u64),
         version: 1u64,
     }
 }
@@ -30,6 +34,8 @@ pub fn GpuMeshPool.clear(mut pool: GpuMeshPool) {
     pool.indices.clear()
     pool.clusters.clear()
     pool.meshes.clear()
+    pool.nanite_clusters.clear()
+    pool.nanite_packed_tris.clear()
     pool.version += 1u64
 }
 
@@ -129,6 +135,84 @@ pub fn GpuMeshPool.total_vertices(pool: GpuMeshPool) -> u32 { pool.vertices.len(
 pub fn GpuMeshPool.total_skin_weights(pool: GpuMeshPool) -> u32 { pool.skin_weights.len().to_u32() }
 pub fn GpuMeshPool.total_indices(pool: GpuMeshPool) -> u32 { pool.indices.len().to_u32() }
 pub fn GpuMeshPool.total_clusters(pool: GpuMeshPool) -> u32 { pool.clusters.len().to_u32() }
+pub fn GpuMeshPool.total_nanite_clusters(pool: GpuMeshPool) -> u32 { pool.nanite_clusters.len().to_u32() }
+pub fn GpuMeshPool.total_nanite_tris(pool: GpuMeshPool) -> u32 { pool.nanite_packed_tris.len().to_u32() }
+
+/// Appends a cooked crack-free Nanite QEM cluster DAG (`dag_verts`, optional `dag_skin_weights`,
+/// `dag_tris`, `dag_clusters`) for an already-registered `mesh_id`, rebasing vertex/tri offsets
+/// into unified pool space, preserving 1:1 `pool.skin_weights` alignment for skinned characters
+/// (`NANITE_CLUSTER_SKINNED`), and storing `pack_nanite_mesh_range(first_cluster, count)` in `pad0`.
+pub fn GpuMeshPool.set_mesh_nanite_dag_skinned(
+    mut pool: GpuMeshPool,
+    mesh_id: u32,
+    dag_verts: [VertexGpu],
+    dag_skin_weights: [SkinWeightGpu],
+    dag_tris: [u32],
+    dag_clusters: [NaniteClusterGpu],
+) {
+    if mesh_id.to_u64() >= pool.meshes.len() || dag_clusters.len() == 0u64 { return }
+    let vert_base = pool.vertices.len().to_u32()
+    let tri_base = pool.nanite_packed_tris.len().to_u32()
+    let cl_base = pool.nanite_clusters.len().to_u32()
+    let zero_sw = SkinWeightGpu.unskinned()
+    if dag_skin_weights.len() > 0u64 {
+        while pool.skin_weights.len() < pool.vertices.len() {
+            pool.skin_weights.push(zero_sw)
+        }
+    }
+    for i in 0..dag_verts.len() {
+        pool.vertices.push(dag_verts[i])
+    }
+    if pool.skin_weights.len() > 0u64 || dag_skin_weights.len() > 0u64 {
+        for i in 0..dag_verts.len() {
+            let sw = if i < dag_skin_weights.len() { dag_skin_weights[i] } else { zero_sw }
+            pool.skin_weights.push(sw)
+        }
+    }
+    for i in 0..dag_tris.len() {
+        pool.nanite_packed_tris.push(dag_tris[i])
+    }
+    for i in 0..dag_clusters.len() {
+        let c = dag_clusters[i]
+        pool.nanite_clusters.push(NaniteClusterGpu {
+            cull_sphere: c.cull_sphere,
+            cone_axis_cutoff: c.cone_axis_cutoff,
+            lod_sphere_err: c.lod_sphere_err,
+            parent_sphere_err: c.parent_sphere_err,
+            first_vertex: vert_base + c.first_vertex,
+            first_tri: tri_base + c.first_tri,
+            counts_lod_page: c.counts_lod_page,
+            radii_f16_packed: c.radii_f16_packed,
+            group_id: c.group_id,
+            material_slot_tag: c.material_slot_tag,
+            mesh_id,
+            cluster_flags: c.cluster_flags,
+        })
+    }
+    let old = pool.meshes[mesh_id.to_u64()]
+    pool.meshes[mesh_id.to_u64()] = MeshDescriptorGpu {
+        first_vertex: old.first_vertex,
+        vertex_count: old.vertex_count,
+        first_index: old.first_index,
+        index_count: old.index_count,
+        first_cluster: old.first_cluster,
+        cluster_count: old.cluster_count,
+        material_flags: old.material_flags,
+        pad0: pack_nanite_mesh_range(cl_base, dag_clusters.len().to_u32()),
+    }
+    pool.version += 1u64
+}
+
+/// Static convenience wrapper over `set_mesh_nanite_dag_skinned` for unskinned meshes.
+pub fn GpuMeshPool.set_mesh_nanite_dag(
+    mut pool: GpuMeshPool,
+    mesh_id: u32,
+    dag_verts: [VertexGpu],
+    dag_tris: [u32],
+    dag_clusters: [NaniteClusterGpu],
+) {
+    pool.set_mesh_nanite_dag_skinned(mesh_id, dag_verts, [], dag_tris, dag_clusters)
+}
 
 pub fn GpuMeshPool.gpu_bytes(pool: GpuMeshPool) -> u64 {
     pool.vertices.len() * 32u64
@@ -136,6 +220,42 @@ pub fn GpuMeshPool.gpu_bytes(pool: GpuMeshPool) -> u64 {
         + pool.indices.len() * 4u64
         + pool.clusters.len() * 64u64
         + pool.meshes.len() * 32u64
+        + pool.nanite_clusters.len() * 96u64
+        + pool.nanite_packed_tris.len() * 4u64
+}
+
+/// Zero-alloc raw 32-bit word export of `nanite_clusters` (24 `u32` = 96B per `NaniteClusterGpu`) for WebGPU.
+pub fn GpuMeshPool.copy_nanite_clusters_raw_u32(pool: GpuMeshPool, mut out: [u32]) -> u32 {
+    let cap_c = out.len() / 24u64
+    let n = std.num.min(pool.nanite_clusters.len(), cap_c)
+    for i in 0..n {
+        let c = pool.nanite_clusters[i]
+        let a0 = std.simd.f32x4.to_array(c.cull_sphere)
+        let a1 = std.simd.f32x4.to_array(c.cone_axis_cutoff)
+        let a2 = std.simd.f32x4.to_array(c.lod_sphere_err)
+        let a3 = std.simd.f32x4.to_array(c.parent_sphere_err)
+        let b = i * 24u64
+        out[b +  0u64] = a0[0].to_bits(); out[b +  1u64] = a0[1].to_bits(); out[b +  2u64] = a0[2].to_bits(); out[b +  3u64] = a0[3].to_bits()
+        out[b +  4u64] = a1[0].to_bits(); out[b +  5u64] = a1[1].to_bits(); out[b +  6u64] = a1[2].to_bits(); out[b +  7u64] = a1[3].to_bits()
+        out[b +  8u64] = a2[0].to_bits(); out[b +  9u64] = a2[1].to_bits(); out[b + 10u64] = a2[2].to_bits(); out[b + 11u64] = a2[3].to_bits()
+        out[b + 12u64] = a3[0].to_bits(); out[b + 13u64] = a3[1].to_bits(); out[b + 14u64] = a3[2].to_bits(); out[b + 15u64] = a3[3].to_bits()
+        out[b + 16u64] = c.first_vertex
+        out[b + 17u64] = c.first_tri
+        out[b + 18u64] = c.counts_lod_page
+        out[b + 19u64] = c.radii_f16_packed
+        out[b + 20u64] = c.group_id
+        out[b + 21u64] = c.material_slot_tag
+        out[b + 22u64] = c.mesh_id
+        out[b + 23u64] = c.cluster_flags
+    }
+    n.to_u32()
+}
+
+/// Zero-alloc flat u32 export of `nanite_packed_tris` for WebGPU.
+pub fn GpuMeshPool.copy_nanite_packed_tris_u32(pool: GpuMeshPool, mut out: [u32]) -> u32 {
+    let n = std.num.min(pool.nanite_packed_tris.len(), out.len())
+    for i in 0..n { out[i] = pool.nanite_packed_tris[i] }
+    n.to_u32()
 }
 
 /// Zero-alloc raw 32-bit word export of `skin_weights` (8 `u32` = 32B per `SkinWeightGpu`:
