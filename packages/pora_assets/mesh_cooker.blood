@@ -1724,6 +1724,10 @@ pub fn register_glb_scene_in_pool(
         mat_flags = mat_flags | (1u32 << tag)
     }
     let id = pool.register_mesh(verts.view_of(), dag_idxs.view_of(), clusters.view_of(), mat_flags)
+    // Keep `MeshDescriptorGpu.index_count` scoped strictly to LOD 0 (`raw_idxs.len()`) so direct,
+    // VSM shadow, and bucketed draws render LOD 0 once with zero coplanar LOD 1..N Z-fighting,
+    // while `pool.indices` & `pool.clusters` retain the full rebased multi-LOD DAG for `mega_cull_cs`.
+    pool.meshes[id.to_u64()].index_count = raw_idxs.len().to_u32()
     (id, (raw_idxs.len() / 3u64).to_u32(), max_lod)
 }
 

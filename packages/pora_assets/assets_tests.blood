@@ -263,20 +263,35 @@ test "cooked_eday_17_assets_glb_roundtrip_outward_winding_and_cluster_dags" {
             }
         }
 
-        // Verify GpuMeshPool descriptor & MeshletClusterGpu invariants for this mesh
+        // Verify GpuMeshPool descriptor & MeshletClusterGpu invariants for this mesh:
+        // - `desc.index_count` equals exact LOD 0 triangle indices (`parsed_tris * 3`, zero LOD 1..N Z-fighting!)
+        // - Every LOD 0..N cluster slice lies cleanly within `pool.total_indices()`
+        let (_, parsed_tris) = parsed.stats()
         let desc = cat.pool.meshes[mid.to_u64()]
-        assert(desc.vertex_count > 0u32 && desc.index_count >= 12u32 && desc.cluster_count >= 1u32)
+        assert(desc.vertex_count > 0u32 && desc.index_count == parsed_tris * 3u32 && desc.cluster_count >= 1u32)
         assert(desc.first_index + desc.index_count <= cat.pool.total_indices())
         assert(desc.first_cluster + desc.cluster_count <= cat.pool.total_clusters())
+        let lod0_idx_sum: u32 = 0u32
         for ci in 0..desc.cluster_count.to_u64() {
             let cl = cat.pool.clusters[desc.first_cluster.to_u64() + ci]
             let bs = std.simd.f32x4.to_array(cl.bound_sphere)
             let ps = std.simd.f32x4.to_array(cl.lod_parent_sphere)
             let meta = std.simd.f32x4.to_array(cl.index_lod_err)
+            let cl_first = meta[0].to_u32()
+            let cl_cnt = meta[1].to_u32()
+            let cl_lod = meta[2].to_u32()
             assert(bs[3] > 0.0f32)
             assert(ps[3] > meta[3]) // monotone parent_error > self_error
-            assert(meta[1] >= 3.0f32)
+            assert(cl_cnt >= 3u32 && (cl_cnt % 3u32) == 0u32)
+            assert(cl_first >= desc.first_index && cl_first + cl_cnt <= cat.pool.total_indices())
+            if cl_lod == 0u32 {
+                assert(cl_first + cl_cnt <= desc.first_index + desc.index_count)
+                lod0_idx_sum += cl_cnt
+            } else {
+                assert(cl_first >= desc.first_index + desc.index_count)
+            }
         }
+        assert(lod0_idx_sum == desc.index_count)
     }
 }
 
