@@ -81,13 +81,11 @@ pub fn ArpgRollbackPeer.new_seeded(
 priv fn advance_arpg_confirmed_frontier(mut peer: ArpgRollbackPeer) {
     while peer.confirmed_tick < peer.current_tick {
         let ct = peer.confirmed_tick
-        let all_ok = true
-        for p in 0..peer.player_count {
+        let all_ok = for p in 0..peer.player_count {
             if peer.confirmed_ring[arpg_input_idx(p, ct)] != ct {
-                all_ok = false
-                break
+                break false
             }
-        }
+        } else { true }
         if all_ok {
             peer.confirmed_tick += 1u32
         } else {

@@ -41,12 +41,25 @@ pub const PORA_FLAG_COMPETITIVE_ESPORTS: u32 = 8192u32
 pub const PORA_FLAG_NANITE_VISBUF: u32 = 16384u32
 pub const PORA_FLAG_NB_SVT: u32 = 32768u32
 pub const PORA_FLAG_TSR_MOTION: u32 = 65536u32
+pub const PORA_FLAG_GPU_PCG: u32 = 131072u32
 pub const PORA_FLAG_WAVE4_ALL: u32 = 63u32
 pub const PORA_FLAG_WAVE5_ALL: u32 = 1023u32
 pub const PORA_FLAG_WAVE6_SW_ALL: u32 = 4095u32
 pub const PORA_FLAG_WAVE6_HW_ALL: u32 = 8191u32
 pub const PORA_FLAG_WAVE8_SW_ALL: u32 = 118783u32
 pub const PORA_FLAG_WAVE8_HW_ALL: u32 = 122879u32
+pub const PORA_FLAG_WAVE10_SW_ALL: u32 = 249855u32
+pub const PORA_FLAG_WAVE10_HW_ALL: u32 = 253951u32
+
+// Wave 10 Frozen PoE2-style ~55° Top-Down Isometric ARPG Camera & GPU PCG Scatter Constants.
+pub const W10_CAM_OFFSET_Y: f32 = 16.8f32
+pub const W10_CAM_OFFSET_Z: f32 = 11.8f32
+pub const W10_CAM_TARGET_Y: f32 = 0.85f32
+pub const W10_CAM_FOV_RAD: f32 = 0.60f32
+pub const W10_VSM_ORTHO_HALF: f32 = 20.0f32
+pub const W10_PCG_GRID_DIM: u32 = 24u32
+pub const W10_PCG_MAX_INSTANCES: u32 = 576u32
+pub const W10_PCG_COUNTER_SLOT: u32 = 144u32
 
 // Frozen `NaniteClusterGpu.cluster_flags` & Visibility Buffer bit masks.
 pub const NANITE_CLUSTER_LEAF: u32 = 1u32
@@ -932,7 +945,39 @@ pub fn NbSvtWeightsGpu.neutral() -> NbSvtWeightsGpu {
     }
 }
 
-/// Emits C11 header declaring all Pora Engine v8 GPU ABI structs with `_Static_assert` checks.
+/// Wave 10 Deterministic GPU PCG Scatter Uniforms (64 bytes, 16-byte aligned, Copy, MSVC x86_64 safe).
+/// Scalar `u32` fields match Slang `uint4 grid_counts; uint4 mesh_ids;` byte-for-byte with zero `blood_u32x4`.
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct PcgScatterParams {
+    pub origin_cell_seed: simd<f32, 4>
+    pub biome_water_density: simd<f32, 4>
+    pub grid_dim: u32
+    pub base_inst_count: u32
+    pub world_seed_lo: u32
+    pub world_seed_hi: u32
+    pub reeds_mesh_id: u32
+    pub boulder_mesh_id: u32
+    pub pillar_mesh_id: u32
+    pub pcg_flags: u32
+}
+
+pub fn PcgScatterParams.zeroed() -> PcgScatterParams {
+    PcgScatterParams {
+        origin_cell_seed: std.simd.f32x4.splat(0.0f32),
+        biome_water_density: std.simd.f32x4.splat(0.0f32),
+        grid_dim: 0u32,
+        base_inst_count: 0u32,
+        world_seed_lo: 0u32,
+        world_seed_hi: 0u32,
+        reeds_mesh_id: 0u32,
+        boulder_mesh_id: 0u32,
+        pillar_mesh_id: 0u32,
+        pcg_flags: 0u32,
+    }
+}
+
+/// Emits C11 header declaring all Pora Engine v10 GPU ABI structs with `_Static_assert` checks.
 pub fn emit_c_abi_header() -> str {
     abi.c_header("PORA_GPU_ABI_H", [
         abi.C.c_decl(Option<FrameUniforms>.None),
@@ -953,6 +998,7 @@ pub fn emit_c_abi_header() -> str {
         abi.C.c_decl(Option<NanitePrevInstanceGpu>.None),
         abi.C.c_decl(Option<NbSvtBlockGpu>.None),
         abi.C.c_decl(Option<NbSvtWeightsGpu>.None),
+        abi.C.c_decl(Option<PcgScatterParams>.None),
     ])
 }
 
@@ -977,6 +1023,7 @@ pub fn emit_metal_abi_header() -> str {
         abi.Metal.metal_decl(Option<NanitePrevInstanceGpu>.None),
         abi.Metal.metal_decl(Option<NbSvtBlockGpu>.None),
         abi.Metal.metal_decl(Option<NbSvtWeightsGpu>.None),
+        abi.Metal.metal_decl(Option<PcgScatterParams>.None),
     ])
 }
 
@@ -1001,6 +1048,7 @@ pub fn emit_wgsl_abi_header() -> str {
         abi.Wgsl.wgsl_decl(Option<NanitePrevInstanceGpu>.None),
         abi.Wgsl.wgsl_decl(Option<NbSvtBlockGpu>.None),
         abi.Wgsl.wgsl_decl(Option<NbSvtWeightsGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<PcgScatterParams>.None),
     ])
 }
 
@@ -1025,5 +1073,6 @@ pub fn emit_hlsl_abi_header() -> str {
         abi.Hlsl.hlsl_decl(Option<NanitePrevInstanceGpu>.None),
         abi.Hlsl.hlsl_decl(Option<NbSvtBlockGpu>.None),
         abi.Hlsl.hlsl_decl(Option<NbSvtWeightsGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<PcgScatterParams>.None),
     ])
 }

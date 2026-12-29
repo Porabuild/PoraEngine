@@ -150,9 +150,11 @@ typedef struct {
     uint32_t nanite_tris_drawn;
     uint32_t nb_svt_vram_kb;
     uint32_t mt_worker_threads;
+    uint32_t pcg_instances_emitted;
+    uint32_t pcg_pad0;
 } PoraVulkanRenderStats;
 
-_Static_assert(sizeof(PoraVulkanRenderStats) == 144, "Vulkan RenderStats v8 ABI mismatch");
+_Static_assert(sizeof(PoraVulkanRenderStats) == 152, "Vulkan RenderStats v10 ABI mismatch");
 _Static_assert(sizeof(ParticleGpu) == 48, "Vulkan ParticleGpu v5 ABI mismatch");
 _Static_assert(sizeof(ParticleEmitterGpu) == 32, "Vulkan ParticleEmitterGpu v5 ABI mismatch");
 _Static_assert(sizeof(SkinWeightGpu) == 32, "Vulkan SkinWeightGpu v6 ABI mismatch");
@@ -308,7 +310,7 @@ int32_t pora_vulkan_abi_verify(void) {
         && sizeof(NanitePrevInstanceGpu) == 32
         && sizeof(NbSvtBlockGpu) == 16
         && sizeof(NbSvtWeightsGpu) == 64
-        && sizeof(PoraVulkanRenderStats) == 144) ? 0 : -1;
+        && sizeof(PoraVulkanRenderStats) == 152) ? 0 : -1;
 }
 
 int32_t pora_vulkan_upload_mesh_pool(

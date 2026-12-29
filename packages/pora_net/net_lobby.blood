@@ -2,7 +2,7 @@
 /// 100% Pure Blood, zero heap allocations on wire encode/decode/ping/pong/desync-audit paths.
 namespace pora_net
 
-pub const LOBBY_PROTOCOL_VERSION: u16 = 4u16
+pub const LOBBY_PROTOCOL_VERSION: u16 = 5u16
 pub const WIRE_MSG_HELLO: u8 = 2u8
 pub const WIRE_MSG_HELLO_ACK: u8 = 3u8
 pub const WIRE_MSG_PING: u8 = 4u8
@@ -133,27 +133,30 @@ pub struct HelloPacket {
     pub transport_id: u8
     pub room_seed: u64
     pub client_nonce: u32
+    pub biome_id: u8
 }
 
 pub fn encode_hello(pkt: HelloPacket, mut out: [u8]) -> u32 {
-    if out.len() < 17u64 { return 0u32 }
+    if out.len() < 18u64 { return 0u32 }
     out[0] = WIRE_MSG_HELLO
     put_u16_le(mut out, 1u64, pkt.protocol_version)
     out[3] = pkt.player_slot
     out[4] = pkt.transport_id
     put_u64_le(mut out, 5u64, pkt.room_seed)
     put_u32_le(mut out, 13u64, pkt.client_nonce)
-    17u32
+    out[17] = pkt.biome_id
+    18u32
 }
 
 pub fn decode_hello(data: [u8]) -> Option<HelloPacket> {
-    if data.len() < 17u64 || data[0] != WIRE_MSG_HELLO { return .None }
+    if data.len() < 18u64 || data[0] != WIRE_MSG_HELLO { return .None }
     .Some(HelloPacket {
         protocol_version: get_u16_le(data, 1u64),
         player_slot: data[3],
         transport_id: data[4],
         room_seed: get_u64_le(data, 5u64),
         client_nonce: get_u32_le(data, 13u64),
+        biome_id: data[17],
     })
 }
 
@@ -163,25 +166,28 @@ pub struct HelloAckPacket {
     pub assigned_slot: u8
     pub host_tick: u32
     pub room_seed: u64
+    pub biome_id: u8
 }
 
 pub fn encode_hello_ack(pkt: HelloAckPacket, mut out: [u8]) -> u32 {
-    if out.len() < 15u64 { return 0u32 }
+    if out.len() < 16u64 { return 0u32 }
     out[0] = WIRE_MSG_HELLO_ACK
     out[1] = if pkt.accepted { 1u8 } else { 0u8 }
     out[2] = pkt.assigned_slot
     put_u32_le(mut out, 3u64, pkt.host_tick)
     put_u64_le(mut out, 7u64, pkt.room_seed)
-    15u32
+    out[15] = pkt.biome_id
+    16u32
 }
 
 pub fn decode_hello_ack(data: [u8]) -> Option<HelloAckPacket> {
-    if data.len() < 15u64 || data[0] != WIRE_MSG_HELLO_ACK { return .None }
+    if data.len() < 16u64 || data[0] != WIRE_MSG_HELLO_ACK { return .None }
     .Some(HelloAckPacket {
         accepted: data[1] != 0u8,
         assigned_slot: data[2],
         host_tick: get_u32_le(data, 3u64),
         room_seed: get_u64_le(data, 7u64),
+        biome_id: data[15],
     })
 }
 
@@ -368,6 +374,7 @@ pub enum DesyncStatus {
 pub struct LobbySession {
     pub room: RoomCode
     pub room_seed: u64
+    pub room_biome: u8
     pub local_slot: u8
     pub connected_peers: u32
     pub phase: LobbyPhase
@@ -388,6 +395,7 @@ pub fn LobbySession.new_host(room: RoomCode, transport: TransportKind) -> LobbyS
     LobbySession {
         room,
         room_seed: room.seed(),
+        room_biome: 0u8,
         local_slot: 0u8,
         connected_peers: 1u32,
         phase: .Hosting,
@@ -409,6 +417,7 @@ pub fn LobbySession.new_joiner(room: RoomCode, slot: u8, transport: TransportKin
     LobbySession {
         room,
         room_seed: room.seed(),
+        room_biome: 0u8,
         local_slot: slot,
         connected_peers: 1u32,
         phase: .Joining,
@@ -451,6 +460,7 @@ pub fn LobbySession.make_hello(mut sess: LobbySession, nonce: u32) -> HelloPacke
         transport_id: transport_to_u8(sess.transport),
         room_seed: sess.room_seed,
         client_nonce: nonce,
+        biome_id: sess.room_biome,
     }
 }
 
@@ -470,6 +480,7 @@ pub fn LobbySession.on_hello(mut sess: LobbySession, hello: HelloPacket, host_ti
         assigned_slot: assigned,
         host_tick,
         room_seed: sess.room_seed,
+        biome_id: sess.room_biome,
     }
 }
 
@@ -477,6 +488,7 @@ pub fn LobbySession.on_hello(mut sess: LobbySession, hello: HelloPacket, host_ti
 pub fn LobbySession.on_hello_ack(mut sess: LobbySession, ack: HelloAckPacket) -> bool {
     if ack.accepted && ack.room_seed == sess.room_seed && ack.assigned_slot < MAX_COOP_PLAYERS.to_u8() {
         sess.local_slot = ack.assigned_slot
+        sess.room_biome = ack.biome_id
         let min_peers = ack.assigned_slot.to_u32() + 1u32
         if sess.connected_peers < min_peers { sess.connected_peers = min_peers }
         sess.phase = .Connected

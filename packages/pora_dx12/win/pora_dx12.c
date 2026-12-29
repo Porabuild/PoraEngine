@@ -146,9 +146,11 @@ typedef struct {
     uint32_t nanite_tris_drawn;
     uint32_t nb_svt_vram_kb;
     uint32_t mt_worker_threads;
+    uint32_t pcg_instances_emitted;
+    uint32_t pcg_pad0;
 } PoraDx12RenderStats;
 
-_Static_assert(sizeof(PoraDx12RenderStats) == 144, "DX12 RenderStats v8 ABI mismatch");
+_Static_assert(sizeof(PoraDx12RenderStats) == 152, "DX12 RenderStats v10 ABI mismatch");
 _Static_assert(sizeof(ParticleGpu) == 48, "DX12 ParticleGpu v5 ABI mismatch");
 _Static_assert(sizeof(ParticleEmitterGpu) == 32, "DX12 ParticleEmitterGpu v5 ABI mismatch");
 _Static_assert(sizeof(SkinWeightGpu) == 32, "DX12 SkinWeightGpu v6 ABI mismatch");
@@ -304,7 +306,7 @@ int32_t pora_dx12_abi_verify(void) {
         && sizeof(NanitePrevInstanceGpu) == 32
         && sizeof(NbSvtBlockGpu) == 16
         && sizeof(NbSvtWeightsGpu) == 64
-        && sizeof(PoraDx12RenderStats) == 144) ? 0 : -1;
+        && sizeof(PoraDx12RenderStats) == 152) ? 0 : -1;
 }
 
 int32_t pora_dx12_upload_mesh_pool(

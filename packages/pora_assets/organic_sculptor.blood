@@ -578,7 +578,7 @@ priv fn eval_poly_r(ctrl_r: [f32], s01: f32) -> f32 {
 
 /// Rotation-minimizing Bishop-frame Catmull-Rom 3D spline loft with harmonic fluting,
 /// elliptical Z scale, twist, and watertight dome caps (or closed torus loop!).
-pub fn loft_bishop_tube(
+priv fn loft_bishop_tube(
     mut out: OrganicPart,
     ctrl_pts: [pora_math.Vec3],
     ctrl_radii: [f32],
@@ -705,7 +705,7 @@ pub fn loft_bishop_tube(
 // Primitive 3: `lathe_harmonic` (Smooth Revolved Surface w/ Harmonic Lobes)
 // =============================================================================
 
-pub fn lathe_harmonic(
+priv fn lathe_harmonic(
     mut out: OrganicPart,
     prof_r: [f32],
     prof_y: [f32],
@@ -3447,10 +3447,9 @@ priv fn push_organic_part_to_pool(
         for ti in 0u64..n_tris {
             let raw_m = part.tri_mats[ti]
             let m = if raw_m == MAT_DEFAULT { dom_mat & 31u32 } else { raw_m & 31u32 }
-            let found = false
-            for di in 0u64..distinct_mats.len() {
-                if distinct_mats[di] == m { found = true; break }
-            }
+            let found = for di in 0u64..distinct_mats.len() {
+                if distinct_mats[di] == m { break true }
+            } else { false }
             if !found {
                 distinct_mats.push(m)
                 mat_flags = mat_flags | (1u32 << m)

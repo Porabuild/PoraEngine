@@ -132,6 +132,7 @@ pub fn CoopArpgState.initial_seeded(seed: u64, biome_id: u32, player_count_in: u
     let s = CoopArpgState {
         tick: 0u32,
         active_biome: bm,
+        world_seed: if seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { seed },
         rng_state: if seed == 0u64 { 0xA9F9_2026u64 } else { seed },
         player_count: pc,
         next_item_id: 16u16,
@@ -786,13 +787,11 @@ pub fn CoopArpgState.step_tick(mut s: CoopArpgState, inputs: [pora_net.NetInputF
     }
 
     // Instant camp respawn on solo death or full party wipe
-    let any_standing = false
-    for hi in 0..4u64 {
+    let any_standing = for hi in 0..4u64 {
         if s.heroes[hi].active && s.heroes[hi].alive && !s.heroes[hi].downed {
-            any_standing = true
-            break
+            break true
         }
-    }
+    } else { false }
     if !any_standing {
         instant_camp_respawn(mut s)
     }

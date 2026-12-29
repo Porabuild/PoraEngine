@@ -187,6 +187,8 @@ typedef struct {
     uint32_t nanite_tris_drawn;
     uint32_t nb_svt_vram_kb;
     uint32_t mt_worker_threads;
+    uint32_t pcg_instances_emitted;
+    uint32_t pcg_pad0;
 } PoraRenderStats;
 
 _Static_assert(sizeof(PoraFrameUniforms) == 400, "FrameUniforms size must match Blood 400B v8 ABI");
@@ -207,7 +209,7 @@ _Static_assert(sizeof(PoraNaniteDrawTaskGpu) == 16, "NaniteDrawTaskGpu size must
 _Static_assert(sizeof(PoraNanitePrevInstanceGpu) == 32, "NanitePrevInstanceGpu size must match Blood 32B v8 ABI");
 _Static_assert(sizeof(PoraNbSvtBlockGpu) == 16, "NbSvtBlockGpu size must match Blood 16B v8 ABI");
 _Static_assert(sizeof(PoraNbSvtWeightsGpu) == 64, "NbSvtWeightsGpu size must match Blood 64B v8 ABI");
-_Static_assert(sizeof(PoraRenderStats) == 144, "RenderStats size must match Blood 144B v8 ABI");
+_Static_assert(sizeof(PoraRenderStats) == 152, "RenderStats size must match Blood 152B v10 ABI");
 
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,

@@ -275,3 +275,28 @@ static_assert(__builtin_offsetof(NbSvtWeightsGpu, layer0_bias) == 16, "NbSvtWeig
 static_assert(__builtin_offsetof(NbSvtWeightsGpu, moss_tint_rough) == 32, "NbSvtWeightsGpu.moss_tint_rough: offset");
 static_assert(__builtin_offsetof(NbSvtWeightsGpu, wear_tint_rough) == 48, "NbSvtWeightsGpu.wear_tint_rough: offset");
 
+struct PcgScatterParams {
+    float4 origin_cell_seed;
+    float4 biome_water_density;
+    uint grid_dim;
+    uint base_inst_count;
+    uint world_seed_lo;
+    uint world_seed_hi;
+    uint reeds_mesh_id;
+    uint boulder_mesh_id;
+    uint pillar_mesh_id;
+    uint pcg_flags;
+};
+static_assert(sizeof(PcgScatterParams) == 64, "PcgScatterParams: size");
+static_assert(alignof(PcgScatterParams) == 16, "PcgScatterParams: align");
+static_assert(__builtin_offsetof(PcgScatterParams, origin_cell_seed) == 0, "PcgScatterParams.origin_cell_seed: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, biome_water_density) == 16, "PcgScatterParams.biome_water_density: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, grid_dim) == 32, "PcgScatterParams.grid_dim: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, base_inst_count) == 36, "PcgScatterParams.base_inst_count: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, world_seed_lo) == 40, "PcgScatterParams.world_seed_lo: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, world_seed_hi) == 44, "PcgScatterParams.world_seed_hi: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, reeds_mesh_id) == 48, "PcgScatterParams.reeds_mesh_id: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, boulder_mesh_id) == 52, "PcgScatterParams.boulder_mesh_id: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, pillar_mesh_id) == 56, "PcgScatterParams.pillar_mesh_id: offset");
+static_assert(__builtin_offsetof(PcgScatterParams, pcg_flags) == 60, "PcgScatterParams.pcg_flags: offset");
+

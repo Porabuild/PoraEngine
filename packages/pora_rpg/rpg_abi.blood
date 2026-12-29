@@ -388,7 +388,7 @@ pub fn SpellHazardState.empty() -> SpellHazardState {
     }
 }
 
-/// Flat zero-alloc Action-RPG HUD snapshot exported by `pora_web` & `pora_cli` (140 B, non-Copy `Eq`).
+/// Flat zero-alloc Action-RPG HUD snapshot exported by `pora_web` & `pora_cli` (160 B / 40 u32, non-Copy `Eq`).
 @repr(C)
 @derive(Eq)
 pub struct ArpgHudSnapshot {
@@ -427,6 +427,11 @@ pub struct ArpgHudSnapshot {
     pub ally_downed: u32
     pub checksum_lo: u32
     pub checksum_hi: u32
+    pub boss_hp: f32
+    pub boss_max_hp: f32
+    pub boss_phase: u32
+    pub boss_flags: u32
+    pub world_seed_lo: u32
 }
 
 /// Full deterministic zero-alloc Co-Op Action-RPG simulation state (rollback-safe, 64-bit FNV-1a hashed).
@@ -434,6 +439,7 @@ pub struct ArpgHudSnapshot {
 pub struct CoopArpgState {
     pub tick: u32
     pub active_biome: u32
+    pub world_seed: u64
     pub rng_state: u64
     pub player_count: u8
     pub next_item_id: u16
@@ -450,6 +456,7 @@ pub fn CoopArpgState.duplicate(s: CoopArpgState) -> CoopArpgState {
     CoopArpgState {
         tick: s.tick,
         active_biome: s.active_biome,
+        world_seed: s.world_seed,
         rng_state: s.rng_state,
         player_count: s.player_count,
         next_item_id: s.next_item_id,
@@ -485,6 +492,7 @@ priv fn mix_item(hash: u64, it: ArpgItem) -> u64 {
 pub fn CoopArpgState.checksum_u64(s: CoopArpgState) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325u64
     h = pora_net.fnv1a_mix_u64(h, s.tick.to_u64() | (s.active_biome.to_u64() << 32u64))
+    h = pora_net.fnv1a_mix_u64(h, s.world_seed)
     h = pora_net.fnv1a_mix_u64(h, s.rng_state)
     h = pora_net.fnv1a_mix_u64(h, s.total_kills.to_u64() | (s.boss_kills.to_u64() << 32u64))
     h = pora_net.fnv1a_mix_u64(h, s.player_count.to_u64() | (s.next_item_id.to_u64() << 8u64) | (s.survival_s.to_bits().to_u64() << 32u64))
@@ -579,6 +587,24 @@ pub fn CoopArpgState.extract_hud_snapshot(s: CoopArpgState, player_id: u8) -> Ar
     } else {
         0u32
     }
+    let boss_hp = 0.0f32
+    let boss_max_hp = 0.0f32
+    let boss_phase: u32 = 0u32
+    let boss_flags: u32 = 0u32
+    for bi in 0..48u64 {
+        let be = s.enemies[bi]
+        if be.active && be.is_boss {
+            boss_hp = std.f32.max(0.0f32, be.hp)
+            boss_max_hp = std.f32.max(1.0f32, be.max_hp)
+            let frac = boss_hp / boss_max_hp
+            boss_phase = if frac < 0.20f32 { 3u32 } else if frac < 0.50f32 { 2u32 } else { 1u32 }
+            boss_flags = 1u32
+                | (if boss_phase >= 2u32 { 2u32 } else { 0u32 })
+                | (if boss_phase >= 3u32 { 4u32 } else { 0u32 })
+                | (if be.action_tag == ACTION_TAG_HEAVY_RMB && be.action_timer > 0.0f32 { 8u32 } else { 0u32 })
+            break
+        }
+    }
     let cs = s.checksum_u64()
     ArpgHudSnapshot {
         tick: s.tick,
@@ -616,5 +642,10 @@ pub fn CoopArpgState.extract_hud_snapshot(s: CoopArpgState, player_id: u8) -> Ar
         ally_downed: if ally.active && ally.downed { 1u32 } else { 0u32 },
         checksum_lo: (cs & 0xFFFF_FFFFu64).to_u32(),
         checksum_hi: ((cs >> 32u64) & 0xFFFF_FFFFu64).to_u32(),
+        boss_hp,
+        boss_max_hp,
+        boss_phase,
+        boss_flags,
+        world_seed_lo: (s.world_seed & 0xFFFF_FFFFu64).to_u32(),
     }
 }

@@ -1,7 +1,7 @@
 namespace pora_metal.tests
 
 test "Metal v8 RenderStats ABI is 144 bytes and Wave 8 GPU PODs match" {
-    assert std.mem.size_of<pora_metal.RenderStats>() == 144u64
+    assert std.mem.size_of<pora_metal.RenderStats>() == 152u64
     assert std.mem.size_of<pora_metal.WindowInput>() == 52u64
     assert std.mem.size_of<pora_rhi.FrameUniforms>() == 400u64
     assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64

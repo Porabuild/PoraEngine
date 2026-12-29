@@ -21,6 +21,7 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert std.mem.size_of<pora_rhi.NanitePrevInstanceGpu>() == 32u64
     assert std.mem.size_of<pora_rhi.NbSvtBlockGpu>() == 16u64
     assert std.mem.size_of<pora_rhi.NbSvtWeightsGpu>() == 64u64
+    assert std.mem.size_of<pora_rhi.PcgScatterParams>() == 64u64
 
     assert pora_rhi.PORA_FLAG_GPU_SKINNING == 1024u32
     assert pora_rhi.PORA_FLAG_RT_SHADOWS_REFL == 2048u32
@@ -29,10 +30,18 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert pora_rhi.PORA_FLAG_NANITE_VISBUF == 16384u32
     assert pora_rhi.PORA_FLAG_NB_SVT == 32768u32
     assert pora_rhi.PORA_FLAG_TSR_MOTION == 65536u32
+    assert pora_rhi.PORA_FLAG_GPU_PCG == 131072u32
     assert pora_rhi.PORA_FLAG_WAVE6_SW_ALL == 4095u32
     assert pora_rhi.PORA_FLAG_WAVE6_HW_ALL == 8191u32
     assert pora_rhi.PORA_FLAG_WAVE8_SW_ALL == 118783u32
     assert pora_rhi.PORA_FLAG_WAVE8_HW_ALL == 122879u32
+    assert pora_rhi.PORA_FLAG_WAVE10_SW_ALL == 249855u32
+    assert pora_rhi.PORA_FLAG_WAVE10_HW_ALL == 253951u32
+    assert pora_rhi.W10_PCG_GRID_DIM == 24u32
+    assert pora_rhi.W10_PCG_MAX_INSTANCES == 576u32
+    assert std.f32.abs(pora_rhi.W10_CAM_OFFSET_Y - 16.8f32) < 1.0e-5f32
+    assert std.f32.abs(pora_rhi.W10_CAM_OFFSET_Z - 11.8f32) < 1.0e-5f32
+    assert std.f32.abs(pora_rhi.W10_CAM_FOV_RAD - 0.60f32) < 1.0e-5f32
 
     assert pora_rhi.DeviceCaps.metal_apple_silicon().max_point_lights == 1024u32
     assert pora_rhi.DeviceCaps.browser_webgpu().max_point_lights == 1024u32
@@ -109,24 +118,28 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert c_hdr.contains("NanitePrevInstanceGpu")
     assert c_hdr.contains("NbSvtBlockGpu")
     assert c_hdr.contains("NbSvtWeightsGpu")
+    assert c_hdr.contains("PcgScatterParams")
 
     let m_hdr = pora_rhi.emit_metal_abi_header()
     assert m_hdr.contains("FrameUniforms")
     assert m_hdr.contains("NaniteClusterGpu")
     assert m_hdr.contains("NbSvtBlockGpu")
     assert m_hdr.contains("NbSvtWeightsGpu")
+    assert m_hdr.contains("PcgScatterParams")
 
     let w_hdr = pora_rhi.emit_wgsl_abi_header()
     assert w_hdr.contains("FrameUniforms")
     assert w_hdr.contains("NaniteClusterGpu")
     assert w_hdr.contains("NaniteDrawTaskGpu")
     assert w_hdr.contains("NbSvtBlockGpu")
+    assert w_hdr.contains("PcgScatterParams")
 
     let h_hdr = pora_rhi.emit_hlsl_abi_header()
     assert h_hdr.contains("FrameUniforms")
     assert h_hdr.contains("NaniteClusterGpu")
     assert h_hdr.contains("NanitePrevInstanceGpu")
     assert h_hdr.contains("NbSvtWeightsGpu")
+    assert h_hdr.contains("PcgScatterParams")
 }
 
 test "Wave 6 GPU skinning, DualQuat conversion, RT policy packing, and GpuMeshPool skin alignment" {

@@ -895,6 +895,7 @@ pub fn run_capture_v1_json(
 // Wave 9 WebGPU Offline Asset Bundle Cooker (`pora cook-web-assets [out.ppak]`)
 // =============================================================================
 
+@derive(Copy)
 pub struct WebAssetsBundleSummary {
     pub bytes: u64
     pub meshes: u32

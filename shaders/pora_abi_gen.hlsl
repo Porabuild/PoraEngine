@@ -164,3 +164,17 @@ struct NbSvtWeightsGpu {
     float4 wear_tint_rough; // offset 48
 };
 
+// abi: size=64 align=16
+struct PcgScatterParams {
+    float4 origin_cell_seed; // offset 0
+    float4 biome_water_density; // offset 16
+    uint grid_dim; // offset 32
+    uint base_inst_count; // offset 36
+    uint world_seed_lo; // offset 40
+    uint world_seed_hi; // offset 44
+    uint reeds_mesh_id; // offset 48
+    uint boulder_mesh_id; // offset 52
+    uint pillar_mesh_id; // offset 56
+    uint pcg_flags; // offset 60
+};
+

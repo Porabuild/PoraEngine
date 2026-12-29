@@ -181,11 +181,17 @@ static const uint PORA_FLAG_COMPETITIVE_ESPORTS = 8192u;
 static const uint PORA_FLAG_NANITE_VISBUF       = 16384u;
 static const uint PORA_FLAG_NB_SVT              = 32768u;
 static const uint PORA_FLAG_TSR_MOTION          = 65536u;
+static const uint PORA_FLAG_GPU_PCG             = 131072u;
 static const uint PORA_FLAG_WAVE5_ALL           = 1023u;
 static const uint PORA_FLAG_WAVE6_SW_ALL        = 4095u;
 static const uint PORA_FLAG_WAVE6_HW_ALL        = 8191u;
 static const uint PORA_FLAG_WAVE8_SW_ALL        = 118783u;
 static const uint PORA_FLAG_WAVE8_HW_ALL        = 122879u;
+static const uint PORA_FLAG_WAVE10_SW_ALL       = 249855u;
+static const uint PORA_FLAG_WAVE10_HW_ALL       = 253951u;
+static const uint W10_PCG_GRID_DIM              = 24u;
+static const uint W10_PCG_MAX_INSTANCES         = 576u;
+static const uint W10_PCG_COUNTER_SLOT          = 144u;
 
 static const uint MAX_NANITE_VIS_CLUSTERS       = 16384u;
 static const uint MAX_NANITE_VERTS_PER_CLUSTER  = 64u;
@@ -275,7 +281,15 @@ struct NaniteCullParams {
     float4 proj_err_sw_total; // (proj_y, err_thresh_px, sw_px_thresh, total_pairs_f)
     uint4  dims_limits;       // (hiz_w, hiz_h, max_vis_clusters, static_vert_count)
     uint4  counts_flags;      // (instance_count, mesh_count, cluster_count, cull_flags)
-    float4 reserved_pad;      // (fov_scale, near_plane, far_plane, 0.0)
+    float4 reserved_pad;      // (inst_offset, cl_stride_override, 0.0, 0.0)
+};
+
+// Wave 10 Pass N-1 (`shaders/pcg_scatter.slang`) frozen 64B uniform block.
+struct PcgScatterParams {
+    float4 origin_cell_seed;    // (cam_snap_x, cam_snap_z, cell_size_m, world_seed_lo_f32)
+    float4 biome_water_density; // (biome_id_f32, water_level_m, density_01, max_slope_ny)
+    uint4  grid_counts;         // (grid_dim, base_inst_count, world_seed_lo, world_seed_hi)
+    uint4  mesh_ids;            // (reeds_mesh_id, boulder_mesh_id, pillar_mesh_id, flags)
 };
 
 // Pass N2 (`shaders/nanite_shade.slang`) frozen 1040B uniform block (`b1, space0`): 16 x 64B + 16B = 1040B.

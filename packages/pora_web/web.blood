@@ -315,7 +315,7 @@ pub fn pora_web_copy_buf_f32(handle: u64, group: u32, kind: u32, mut out: [f32])
 /// Multiplexed flat u32 query/copy export:
 /// - `group == 2`: `WebCoopHost` checksum (`kind = use_confirmed`, `4` u32s)
 /// - `group == 3`: `ArenaGame` (`0=HUD stats[8 u32], 1=Engine Lab telemetry[8 u32]`)
-/// - `group == 4`: `CoopArpgState` (`0..3=ArpgHudSnapshot[35 u32]`, `4..7=equip[6]+inv[16][88 u32]`, `8=ground_loot items`)
+/// - `group == 4`: `CoopArpgState` (`0..3=ArpgHudSnapshot[40 u32]`, `4..7=equip[6]+inv[16][88 u32]`, `8=ground_loot items`)
 @export("pora_web_copy_buf_u32")
 pub fn pora_web_copy_buf_u32(handle: u64, group: u32, kind: u32, mut out: [u32]) -> u32 {
     if group == 2u32 {
@@ -448,6 +448,7 @@ pub fn pora_web_coop_create(seed: u32, local_player: u32) -> u64 {
     let lobby = pora_net.LobbySession {
         room: pora_net.RoomCode { bytes: [80u8, 82u8, 65u8, 66u8, 45u8, 50u8, 51u8, 52u8, 53u8] },
         room_seed: s64,
+        room_biome: 0u8,
         local_slot: slot,
         connected_peers: 1u32,
         phase: if slot == 0u8 { .Hosting } else { .Joining },
@@ -881,7 +882,7 @@ priv fn arpg_copy_u32_impl(handle: u64, kind: u32, mut out: [u32]) -> u32 {
         .None => 0u32
         .Some(s) => {
             let n: u32 = if kind <= 3u32 {
-                if out.len() < 35u64 {
+                if out.len() < 40u64 {
                     0u32
                 } else {
                     let h = s.extract_hud_snapshot(kind.to_u8())
@@ -920,7 +921,12 @@ priv fn arpg_copy_u32_impl(handle: u64, kind: u32, mut out: [u32]) -> u32 {
                     out[32] = h.ally_downed
                     out[33] = h.checksum_lo
                     out[34] = h.checksum_hi
-                    35u32
+                    out[35] = h.boss_hp.to_bits()
+                    out[36] = h.boss_max_hp.to_bits()
+                    out[37] = h.boss_phase
+                    out[38] = h.boss_flags
+                    out[39] = h.world_seed_lo
+                    40u32
                 }
             } else if kind <= 7u32 {
                 if out.len() < 88u64 {

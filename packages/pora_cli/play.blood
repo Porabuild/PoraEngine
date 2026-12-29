@@ -473,7 +473,7 @@ priv fn run_coop_soak_headless(
                 let le = pora_net.ws_parse_lobby_event(ws_rx_buf.view_of()[0u64..len.to_u64()])
                 if le.kind == .RoomJoined {
                     local_slot = le.slot
-                    if le.seed > 0u32 { match_seed = le.seed }
+                    if le.seed > 0u64 { match_seed = le.seed.to_u32() }
                     peers_in_room = le.peers
                     if local_slot == 0u8 && peers_in_room >= 2u8 && !sent_start_match {
                         let _ = ws.start_match(match_seed)
@@ -486,7 +486,7 @@ priv fn run_coop_soak_headless(
                         sent_start_match = true
                     }
                 } else if le.kind == .StartMatch {
-                    if le.seed > 0u32 { match_seed = le.seed }
+                    if le.seed > 0u64 { match_seed = le.seed.to_u32() }
                     peers_in_room = if le.peers >= 2u8 { le.peers } else { 2u8 }
                     match_started = true
                 } else if le.kind == .Error {

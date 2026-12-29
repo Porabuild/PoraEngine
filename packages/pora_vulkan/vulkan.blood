@@ -55,6 +55,8 @@ pub struct VulkanRenderStats {
     pub nanite_tris_drawn: u32
     pub nb_svt_vram_kb: u32
     pub mt_worker_threads: u32
+    pub pcg_instances_emitted: u32
+    pub pcg_pad0: u32
 }
 
 pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
@@ -93,6 +95,8 @@ pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
         nanite_tris_drawn: 0u32,
         nb_svt_vram_kb: 0u32,
         mt_worker_threads: 0u32,
+        pcg_instances_emitted: 0u32,
+        pcg_pad0: 0u32,
     }
 }
 

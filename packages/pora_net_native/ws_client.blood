@@ -165,7 +165,7 @@ pub fn NativeWsClient.join_room(mut c: NativeWsClient, room_code: str, seed: u32
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     ]
-    let jlen = pora_net.ws_build_join_room_json(rb, seed, mut jbuf)
+    let jlen = pora_net.ws_build_join_room_json(rb, seed.to_u64(), 0u8, mut jbuf)
     if jlen == 0u32 { return false }
     let mk = next_mask_key(mut c)
     let n = pora_net.ws_encode_client_text(jbuf[0u64..jlen.to_u64()], mk, mut c.tx_buf.slice_mut(0u64, c.tx_buf.len()))
@@ -181,7 +181,7 @@ pub fn NativeWsClient.start_match(mut c: NativeWsClient, seed: u32) -> bool need
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     ]
-    let jlen = pora_net.ws_build_start_match_json(seed, mut jbuf)
+    let jlen = pora_net.ws_build_start_match_json(seed.to_u64(), 0u8, mut jbuf)
     if jlen == 0u32 { return false }
     let mk = next_mask_key(mut c)
     let n = pora_net.ws_encode_client_text(jbuf[0u64..jlen.to_u64()], mk, mut c.tx_buf.slice_mut(0u64, c.tx_buf.len()))

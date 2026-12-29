@@ -8,7 +8,7 @@ priv fn step_and_snapshot_zero_alloc(mut s: pora_rpg.CoopArpgState, inputs: [por
 
 test "Wave 9 pora_rpg ABI POD sizes, zero-alloc step, weapon/location swap, and deterministic FNV-1a checksum" {
     assert std.mem.size_of<pora_rpg.ArpgItem>() == 16u64
-    assert std.mem.size_of<pora_rpg.ArpgHudSnapshot>() == 140u64
+    assert std.mem.size_of<pora_rpg.ArpgHudSnapshot>() == 160u64
     assert pora_rpg.EquipSlot.from_u8(pora_rpg.EquipSlot.Amulet.to_u8()) == .Amulet
     assert pora_rpg.StatKind.from_u8(pora_rpg.StatKind.Vit.to_u8()) == .Vit
     assert pora_rpg.SkillId.from_u8(pora_rpg.SkillId.WarcryAegis.to_u8()) == .WarcryAegis
@@ -48,6 +48,19 @@ test "Wave 9 pora_rpg ABI POD sizes, zero-alloc step, weapon/location swap, and 
     assert snap_a.tick == 1u32
     assert snap_a.weapon_kind == pora_rpg.WEAPON_WAR_HAMMER.to_u32()
     assert snap_a.ally_hp_pct == 100u32
+    assert snap_a.boss_max_hp == 1200.0f32
+    assert snap_a.boss_hp == 1200.0f32
+    assert snap_a.boss_phase == 1u32
+    assert (snap_a.boss_flags & 1u32) == 1u32
+    assert snap_a.world_seed_lo == 2026u32
+    // Verify phase 2 (<50%) and phase 3 (<20%) transitions
+    a.enemies[47].hp = 480.0f32
+    let p2_snap = a.extract_hud_snapshot(0u8)
+    assert p2_snap.boss_phase == 2u32 && (p2_snap.boss_flags & 2u32) == 2u32
+    a.enemies[47].hp = 180.0f32
+    let p3_snap = a.extract_hud_snapshot(0u8)
+    assert p3_snap.boss_phase == 3u32 && (p3_snap.boss_flags & 4u32) == 4u32
+    a.enemies[47].hp = 1200.0f32
 
     // Location switch command flips biome deterministically and re-grounds hero onto Sunken Mire terrain
     let sw = pora_net.NetInputFrame.from_arpg(1u32, 0.0f32, 0.0f32, 0.0f32, 4.0f32, 0u16, pora_net.RPG_CMD_SWITCH_LOCATION, 1u8)

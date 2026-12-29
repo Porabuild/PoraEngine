@@ -118,3 +118,29 @@ test "Wave 9 terrain_field is C1 continuous, unit-normal, NaN-safe, zero-alloc, 
     let (h_nan, n_nan, w_nan, ok_nan) = sample_terrain_zero_alloc(pora_math.BIOME_ASHEN_HIGHLANDS, std.f32.NAN, std.f32.INFINITY)
     assert std.f32.is_finite(h_nan) && n_nan.is_finite() && std.f32.is_finite(w_nan.x) && !ok_nan
 }
+
+test "Wave 10 deterministic 16x16 WFC Obsidian Catacombs connectivity and seeded terrain uniqueness" {
+    assert pora_math.W10_BIOME_COUNT == 3u32
+    assert pora_math.BIOME_OBSIDIAN_CATACOMBS == 2u32
+
+    let l_a = pora_math.DungeonWfcLayout.generate(2026u64)
+    let l_b = pora_math.DungeonWfcLayout.generate(2026u64)
+    let l_c = pora_math.DungeonWfcLayout.generate(9001u64)
+    assert l_a.signature_u64() == l_b.signature_u64()
+    assert l_a.signature_u64() != l_c.signature_u64()
+    assert l_a.is_connected() && l_c.is_connected()
+    assert l_a.open_cell_count >= 6u32 && l_c.open_cell_count >= 6u32
+    let (scx, scz) = pora_math.wfc_cell_center_xz(l_a.spawn_gx.to_u32(), l_a.spawn_gz.to_u32())
+    assert std.f32.abs(scx) < 1.0e-5f32 && std.f32.abs(scz) < 1.0e-5f32
+    let (cgx, cgz) = pora_math.wfc_world_to_cell(0.0f32, 0.0f32)
+    assert cgx == 8u32 && cgz == 8u32
+
+    // Default seed (2026) preserves unseeded wrapper bit-exact; seed 9001 produces distinct heights
+    assert pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, 18.0f32, -24.0f32)
+        == pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, 2026u64, 18.0f32, -24.0f32)
+    let h_2026 = pora_math.terrain_height_seeded(pora_math.BIOME_OBSIDIAN_CATACOMBS, 2026u64, 32.0f32, -32.0f32)
+    let h_9001 = pora_math.terrain_height_seeded(pora_math.BIOME_OBSIDIAN_CATACOMBS, 9001u64, 32.0f32, -32.0f32)
+    assert std.f32.is_finite(h_2026) && std.f32.is_finite(h_9001)
+    assert std.f32.abs(h_2026 - h_9001) > 0.01f32
+    assert pora_math.terrain_is_walkable_seeded(pora_math.BIOME_OBSIDIAN_CATACOMBS, 2026u64, 0.0f32, 0.0f32)
+}

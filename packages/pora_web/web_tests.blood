@@ -177,21 +177,22 @@ test "web bridge Wave 9 multiplexed CoopArpgState HUD, gear/inv, loot, weapon sw
     let arpg_h = pora_web.pora_web_create(2026u32, 0x4000_0002u32) // Highlands, 2 players
     assert arpg_h != 0u64
 
-    let hud = Vec.filled<u32>(35u64, 0u32)
-    assert pora_web.pora_web_copy_buf_u32(arpg_h, 4u32, 0u32, mut hud.slice_mut(0u64, 35u64)) == 35u32
+    let hud = Vec.filled<u32>(40u64, 0u32)
+    assert pora_web.pora_web_copy_buf_u32(arpg_h, 4u32, 0u32, mut hud.slice_mut(0u64, 40u64)) == 40u32
     assert hud[0] == 0u32 && hud[1] == pora_math.BIOME_ASHEN_HIGHLANDS && hud[3] == 1u32 && hud[19] == 0u32
+    assert hud[37] == 1u32 && hud[39] == 2026u32
 
     let cmd_btns = pora_net.BTN_LMB_ATTACK.to_u32() | (pora_net.RPG_CMD_QUICK_SWAP_WEAPON.to_u32() << 12u32) | (2u32 << 16u32)
     let aim_pk = (128u32 + 64u32) | (160u32 << 8u32)
     let tick_after = pora_web.pora_web_step(arpg_h, -3.0f32, 0.5f32, -0.25f32, cmd_btns, aim_pk, 3u32, 0u32)
     assert tick_after == 3u32
 
-    assert pora_web.pora_web_copy_buf_u32(arpg_h, 4u32, 0u32, mut hud.slice_mut(0u64, 35u64)) == 35u32
+    assert pora_web.pora_web_copy_buf_u32(arpg_h, 4u32, 0u32, mut hud.slice_mut(0u64, 40u64)) == 40u32
     assert hud[0] == 3u32 && hud[19] == 2u32
 
     let sw_cmd = (pora_net.RPG_CMD_SWITCH_LOCATION.to_u32() << 12u32) | (1u32 << 16u32)
     let _ = pora_web.pora_web_step(arpg_h, -3.0f32, 0.0f32, 0.0f32, sw_cmd, 128u32 | (96u32 << 8u32), 1u32, 0u32)
-    assert pora_web.pora_web_copy_buf_u32(arpg_h, 4u32, 0u32, mut hud.slice_mut(0u64, 35u64)) == 35u32
+    assert pora_web.pora_web_copy_buf_u32(arpg_h, 4u32, 0u32, mut hud.slice_mut(0u64, 40u64)) == 40u32
     assert hud[1] == pora_math.BIOME_SUNKEN_MIRE
 
     let gear = Vec.filled<u32>(88u64, 0u32)

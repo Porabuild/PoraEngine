@@ -265,15 +265,15 @@ test "lobby_room_codes_handshake_clock_sync_and_desync_diagnostics" {
 
     let hello = joiner.make_hello(0xCAFE_BABEu32)
     let hn = encode_hello(hello, mut buf.slice_mut(0u64, 64u64))
-    assert(hn == 17u32)
-    let ack = match decode_hello(buf[0..17]) {
+    assert(hn == 18u32)
+    let ack = match decode_hello(buf[0..18]) {
         .Some(dec_h) => host.on_hello(dec_h, 0u32)
-        .None => { assert(false); HelloAckPacket { accepted: false, assigned_slot: 255u8, host_tick: 0u32, room_seed: 0u64 } }
+        .None => { assert(false); HelloAckPacket { accepted: false, assigned_slot: 255u8, host_tick: 0u32, room_seed: 0u64, biome_id: 0u8 } }
     }
     assert(ack.accepted && ack.assigned_slot == 1u8 && host.phase == .Connected)
     let an = encode_hello_ack(ack, mut buf.slice_mut(0u64, 64u64))
-    assert(an == 15u32)
-    assert(decode_hello_ack(buf[0..15]) is .Some(dec_a) && joiner.on_hello_ack(dec_a))
+    assert(an == 16u32)
+    assert(decode_hello_ack(buf[0..16]) is .Some(dec_a) && joiner.on_hello_ack(dec_a))
     assert(joiner.phase == .Connected && joiner.connected_peers == 2u32)
 
     // 3. Zero-alloc Ping/Pong clock-sync + ChecksumAudit match + intentional Mismatch diagnostic!
@@ -484,16 +484,16 @@ test "rfc6455_ws_codec_handshake_test_vector_zero_alloc_and_fuzz_hardening" {
     // 5. Lobby JSON signaling builder & parser
     let jbuf = Vec.filled<u8>(128u64, 0u8)
     let rcode: [u8] = "PRAB-2345"
-    let jn = ws_build_join_room_json(rcode, 2026u32, mut jbuf.slice_mut(0u64, 128u64))
+    let jn = ws_build_join_room_json(rcode, 2026u64, 1u8, mut jbuf.slice_mut(0u64, 128u64))
     assert(jn > 30u32)
-    let srv_msg: [u8] = "{\"type\":\"room_joined\",\"room\":\"PRAB-2345\",\"slot\":1,\"seed\":2026,\"peers\":2}"
+    let srv_msg: [u8] = "{\"type\":\"room_joined\",\"room\":\"PRAB-2345\",\"slot\":1,\"seed\":2026,\"biome\":2,\"peers\":2}"
     let ev = ws_parse_lobby_event(srv_msg)
-    assert(ev.kind == .RoomJoined && ev.slot == 1u8 && ev.peers == 2u8 && ev.seed == 2026u32)
+    assert(ev.kind == .RoomJoined && ev.slot == 1u8 && ev.peers == 2u8 && ev.biome == 2u8 && ev.seed == 2026u64)
 
-    // Untrusted huge integer (> u32::MAX and > u64::MAX) must saturate safely without trapping
+    // Untrusted huge integer (> u64::MAX) must saturate safely without trapping
     let huge_msg: [u8] = "{\"type\":\"start_match\",\"seed\":999999999999999999999999999999,\"slot\":99999999999,\"peers\":99999999999}"
     let ev_huge = ws_parse_lobby_event(huge_msg)
-    assert(ev_huge.kind == .StartMatch && ev_huge.seed == std.u32.MAX && ev_huge.slot == 255u8 && ev_huge.peers == 255u8)
+    assert(ev_huge.kind == .StartMatch && ev_huge.seed == std.u64.MAX && ev_huge.slot == 255u8 && ev_huge.peers == 255u8)
 }
 
 test "shared_coop_script_soak_v1_determinism_and_aliases" {
