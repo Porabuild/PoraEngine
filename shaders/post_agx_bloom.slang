@@ -78,8 +78,8 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     float du = scene_depth.Load(int3(pu, 0));
     float dd = scene_depth.Load(int3(pd, 0));
     float2 inv_d = float2(1.0 / (float)ddim.x, 1.0 / (float)ddim.y);
-    bool pick_l = abs(dl - depth01) * 1.001 + 1e-6 < abs(dr - depth01);
-    bool pick_u = abs(du - depth01) * 1.001 + 1e-6 < abs(dd - depth01);
+    bool pick_l = (dpx.x > 0) && ((dpx.x >= ddim.x - 1) || (abs(dl - depth01) * 1.001 + 1e-6 < abs(dr - depth01)));
+    bool pick_u = (dpx.y > 0) && ((dpx.y >= ddim.y - 1) || (abs(du - depth01) * 1.001 + 1e-6 < abs(dd - depth01)));
     float3 pos_x = reconstruct_world_pos((float2(pick_l ? pl : pr) + 0.5) * inv_d, pick_l ? dl : dr, ivp0, ivp1, ivp2, ivp3);
     float3 pos_y = reconstruct_world_pos((float2(pick_u ? pu : pd) + 0.5) * inv_d, pick_u ? du : dd, ivp0, ivp1, ivp2, ivp3);
     float3 dx_n = pick_l ? (P - pos_x) : (pos_x - P);

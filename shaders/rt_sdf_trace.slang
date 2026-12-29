@@ -28,9 +28,9 @@ float3 rt_reconstruct_normal(
     float dd = scene_depth.Load(int3(pd, 0));
 
     float2 inv_dim = float2(1.0 / (float)full_dim.x, 1.0 / (float)full_dim.y);
-    // Deterministic flat-plane tie-breaker prevents 1-ULP rasterizer depth differences from flipping pick side
-    bool pick_l = abs(dl - center_d) * 1.001 + 1e-6 < abs(dr - center_d);
-    bool pick_u = abs(du - center_d) * 1.001 + 1e-6 < abs(dd - center_d);
+    // Border-safe + deterministic flat-plane tie-breaker prevents y=0/x=0 self-diff collapse & 1-ULP flips
+    bool pick_l = (full_px.x > 0) && ((full_px.x >= full_dim.x - 1) || (abs(dl - center_d) * 1.001 + 1e-6 < abs(dr - center_d)));
+    bool pick_u = (full_px.y > 0) && ((full_px.y >= full_dim.y - 1) || (abs(du - center_d) * 1.001 + 1e-6 < abs(dd - center_d)));
     float3 pos_x = reconstruct_world_pos((float2(pick_l ? pl : pr) + 0.5) * inv_dim, pick_l ? dl : dr, ivp0, ivp1, ivp2, ivp3);
     float3 pos_y = reconstruct_world_pos((float2(pick_u ? pu : pd) + 0.5) * inv_dim, pick_u ? du : dd, ivp0, ivp1, ivp2, ivp3);
 

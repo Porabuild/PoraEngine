@@ -175,7 +175,9 @@ float eval_light_pdf(PointLightGpu l, float3 p, float3 n) {
     float win = max(0.0, 1.0 - ratio * ratio);
     float luma = dot(l.color_intensity.rgb, float3(0.2126, 0.7152, 0.0722));
     float vis = (l.pos_radius.y > -0.25) ? 1.0 : 0.25;
-    return (luma * l.color_intensity.w * win * win * ndotl * vis) / (d2 + 0.55);
+    float raw_pdf = (luma * l.color_intensity.w * win * win * ndotl * vis) / (d2 + 0.55);
+    // Exact dyadic quantization (2^-11) prevents 1-ULP fast-math/depth drift from flipping RIS reservoir coin flips across GPUs
+    return floor(raw_pdf * 2048.0 + 0.5) * (1.0 / 2048.0);
 }
 
 // 4-step screen-space local point-light occlusion raymarch against tile depth buffer:
@@ -341,7 +343,7 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
     out_r.sample_count = min(m_samples, 512u);
     out_r.weight_sum = w_sum;
     out_r.target_pdf = sel_pdf;
-    out_r.final_weight = min(final_w, 64.0);
+    out_r.final_weight = floor(min(final_w, 64.0) * 2048.0 + 0.5) * (1.0 / 2048.0);
     out_r.hit_x = shade_pos.x;
     out_r.hit_y = shade_pos.y;
     out_r.hit_z = shade_pos.z;
