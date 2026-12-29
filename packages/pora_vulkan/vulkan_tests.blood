@@ -2,7 +2,7 @@ namespace pora_vulkan
 
 test "vulkan_c_abi_geom_png_pool_svt_and_probe" {
     assert(std.mem.size_of<VulkanRenderStats>() == 144u64)
-    assert(std.mem.size_of<VulkanWindowInput>() == 32u64)
+    assert(std.mem.size_of<VulkanWindowInput>() == 52u64)
     provide { NativeVulkan } {
         assert(verify_c_abi())
         assert(selftest_geometry_and_png(""))

@@ -679,7 +679,7 @@ pub fn pora_web_coop_step(handle: u64, move_x: f32, move_z: f32, buttons: u32, m
     match std.hot.try_box_take<WebCoopHost>(handle) {
         .None => 0u32
         .Some(h) => {
-            let inp = pora_net.NetInputFrame.from_analog(h.peer.current_tick, move_x, move_z, (buttons & 0xFFu32).to_u8(), 0.0f32)
+            let inp = pora_net.NetInputFrame.from_analog(h.peer.current_tick, move_x, move_z, (buttons & 0xFFFFu32).to_u16(), 0.0f32)
             let pkt = h.peer.advance_local_tick(inp)
             let n = pora_net.encode_redundant_packet(pkt, h.peer.confirmed_tick, mut out_pkt)
 
@@ -704,7 +704,7 @@ pub fn pora_web_coop_step(handle: u64, move_x: f32, move_z: f32, buttons: u32, m
                 }
             }
             h.prev_bolt_active = mask
-            if (buttons & 1u32) != 0u32 && h.audio_events.len() < 8u64 {
+            if (buttons & pora_net.BTN_SKILL_1.to_u32()) != 0u32 && h.audio_events.len() < 8u64 {
                 h.audio_events.push(pora_game_survivors.AudioEvent { kind: 5u32, x: lx, z: lz, pitch: 1.0f32 })
             }
             std.hot.box_put<WebCoopHost>(handle, move h)
@@ -785,7 +785,7 @@ pub fn pora_web_coop_recv(handle: u64, pkt_bytes: [u8], now_ms: u32, mut out_rep
                     let prev_rb = h.peer.rollbacks_executed
                     h.peer.receive_remote_packet_with_ack(pkt, ack)
                     let status: u32 = if h.peer.rollbacks_executed > prev_rb { 101u32 } else { 1u32 }
-                    let rlen: u32 = if ack < h.peer.current_tick && h.peer.confirmed_tick >= h.peer.current_tick && out_reply.len() >= 64u64 {
+                    let rlen: u32 = if ack < h.peer.current_tick && h.peer.confirmed_tick >= h.peer.current_tick && out_reply.len() >= 80u64 {
                         pack_latest_into(h.peer, mut out_reply)
                     } else {
                         0u32

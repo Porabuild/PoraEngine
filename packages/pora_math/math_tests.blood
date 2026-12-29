@@ -55,3 +55,66 @@ test "deterministic rng produces identical sequences for same seed" {
         assert r1.next_u64() == r2.next_u64()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn sample_terrain_zero_alloc(biome_id: u32, x: f32, z: f32) -> (f32, pora_math.Vec3, pora_math.Vec4, bool) {
+    let h = pora_math.terrain_height(biome_id, x, z)
+    let n = pora_math.terrain_normal(biome_id, x, z)
+    let w = pora_math.terrain_splat_weights(biome_id, x, z)
+    let ok = pora_math.terrain_is_walkable(biome_id, x, z)
+    (h, n, w, ok)
+}
+
+test "Wave 9 terrain_field is C1 continuous, unit-normal, NaN-safe, zero-alloc, and distinct per biome" {
+    // 1. Spawn clearings in both open-world survival locations are dry, gentle, and walkable
+    let (h_hi0, n_hi0, w_hi0, ok_hi0) = sample_terrain_zero_alloc(pora_math.BIOME_ASHEN_HIGHLANDS, 0.0f32, 0.0f32)
+    assert ok_hi0 && std.f32.is_finite(h_hi0) && h_hi0 > 0.5f32 && h_hi0 < 3.0f32
+    assert n_hi0.y > 0.90f32 && std.f32.abs(n_hi0.len() - 1.0f32) < 1.0e-4f32
+    assert std.f32.abs((w_hi0.x + w_hi0.y + w_hi0.z) - 1.0f32) < 1.0e-4f32 && w_hi0.w == 0.0f32
+
+    let (h_mi0, n_mi0, w_mi0, ok_mi0) = sample_terrain_zero_alloc(pora_math.BIOME_SUNKEN_MIRE, 0.0f32, 0.0f32)
+    assert ok_mi0 && std.f32.is_finite(h_mi0) && h_mi0 > 0.35f32 && h_mi0 < 2.0f32
+    assert n_mi0.y > 0.90f32 && std.f32.abs(n_mi0.len() - 1.0f32) < 1.0e-4f32
+    assert std.f32.abs((w_mi0.x + w_mi0.y + w_mi0.z) - 1.0f32) < 1.0e-4f32 && w_mi0.w == 0.0f32
+
+    // 2. Sweep 512m x 512m basin verifying continuity, unit normals, rolling hills (Ashen Highlands),
+    //    and flooded mirror-water basins + dry islands (Sunken Mire)
+    let hi_min = 1.0e9f32
+    let hi_max = -1.0e9f32
+    let mire_wet_samples: u32 = 0u32
+    let mire_dry_samples: u32 = 0u32
+    for iz in -10..11i32 {
+        for ix in -10..11i32 {
+            let x = ix.to_f32() * 18.0f32
+            let z = iz.to_f32() * 18.0f32
+            let (hh, nh, wh, _) = sample_terrain_zero_alloc(pora_math.BIOME_ASHEN_HIGHLANDS, x, z)
+            assert std.f32.is_finite(hh) && nh.is_finite() && nh.y > 0.0f32
+            assert std.f32.abs(nh.len() - 1.0f32) < 1.0e-3f32
+            assert std.f32.abs((wh.x + wh.y + wh.z) - 1.0f32) < 1.0e-3f32
+            if hh < hi_min { hi_min = hh }
+            if hh > hi_max { hi_max = hh }
+
+            // Local continuity across 0.25m step (no vertical cliffs/tears)
+            let hh_adj = pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, x + 0.25f32, z)
+            assert std.f32.abs(hh_adj - hh) < 0.75f32
+
+            let (hm, nm, wm, _) = sample_terrain_zero_alloc(pora_math.BIOME_SUNKEN_MIRE, x, z)
+            assert std.f32.is_finite(hm) && nm.is_finite() && nm.y > 0.0f32
+            assert std.f32.abs(nm.len() - 1.0f32) < 1.0e-3f32
+            assert std.f32.abs((wm.x + wm.y + wm.z) - 1.0f32) < 1.0e-3f32
+            if wm.w > 0.05f32 { mire_wet_samples += 1u32 } else { mire_dry_samples += 1u32 }
+        }
+    }
+    // Ashen Highlands must exhibit genuine rolling terrain relief (> 6m vertical span)
+    assert (hi_max - hi_min) > 6.0f32
+    // Sunken Mire must contain BOTH expansive mirror-water basins AND dry mossy hummocks/causeways
+    assert mire_wet_samples > 30u32 && mire_dry_samples > 30u32
+
+    // 3. Outer ridge climbs smoothly beyond 256m basin border and bounds non-walkable out-of-basin
+    assert pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, 280.0f32, 0.0f32) > 15.0f32
+    assert !pora_math.terrain_is_walkable(pora_math.BIOME_ASHEN_HIGHLANDS, 260.0f32, 0.0f32)
+
+    // 4. NaN / Inf inputs never propagate non-finite values
+    let (h_nan, n_nan, w_nan, ok_nan) = sample_terrain_zero_alloc(pora_math.BIOME_ASHEN_HIGHLANDS, std.f32.NAN, std.f32.INFINITY)
+    assert std.f32.is_finite(h_nan) && n_nan.is_finite() && std.f32.is_finite(w_nan.x) && !ok_nan
+}

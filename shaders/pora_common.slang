@@ -197,6 +197,79 @@ static const uint NANITE_CLUSTER_SKINNED        = 4u;
 static const uint NANITE_CLUSTER_DOUBLE_SIDED   = 8u;
 static const uint NANITE_VIS_SW_BIT             = 0x80000000u;
 
+// Wave 9 Frozen 27 Organic Mesh IDs, 16 NB-SVT Material Slots & Shading-Model Bit Flags (0 extra storage buffers!).
+static const uint W9_MESH_ID_TERRAIN_HIGHLANDS_CORE    = 0u;
+static const uint W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER   = 1u;
+static const uint W9_MESH_ID_TERRAIN_MIRE_CORE         = 2u;
+static const uint W9_MESH_ID_WATER_SURFACE_PLANE       = 3u;
+static const uint W9_MESH_ID_HERO_BODY                 = 4u;
+static const uint W9_MESH_ID_HERO_CAPE_XPBD            = 5u;
+static const uint W9_MESH_ID_WEAPON_GREATSWORD         = 6u;
+static const uint W9_MESH_ID_WEAPON_TWIN_DAGGERS       = 7u;
+static const uint W9_MESH_ID_WEAPON_ARCANE_STAFF       = 8u;
+static const uint W9_MESH_ID_WEAPON_WAR_HAMMER         = 9u;
+static const uint W9_MESH_ID_HERO_ARMOR_HEAVY_OVERLAY  = 10u;
+static const uint W9_MESH_ID_HERO_AURA_RUNE_RING       = 11u;
+static const uint W9_MESH_ID_ENEMY_ASH_STALKER         = 12u;
+static const uint W9_MESH_ID_ENEMY_DREAD_RAVAGER       = 13u;
+static const uint W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS   = 14u;
+static const uint W9_MESH_ID_ENEMY_MIRE_WRAITH         = 15u;
+static const uint W9_MESH_ID_CLIFF_CRAG_LARGE          = 16u;
+static const uint W9_MESH_ID_BOULDER_CLUSTER           = 17u;
+static const uint W9_MESH_ID_GNARLED_PINE_TREE         = 18u;
+static const uint W9_MESH_ID_SWAMP_CYPRESS_TREE        = 19u;
+static const uint W9_MESH_ID_SWAYING_GRASS_REEDS       = 20u;
+static const uint W9_MESH_ID_ERODED_AQUEDUCT_ARCH      = 21u;
+static const uint W9_MESH_ID_RUINED_SHRINE_PILLAR      = 22u;
+static const uint W9_MESH_ID_CAMPFIRE_HEARTH           = 23u;
+static const uint W9_MESH_ID_BIOLUM_MONOLITH           = 24u;
+static const uint W9_MESH_ID_LOOT_DROP_RELIC           = 25u;
+static const uint W9_MESH_ID_PROJECTILE_SPELL_ORB      = 26u;
+static const uint W9_MESH_ASSET_COUNT                  = 27u;
+
+static const uint NB_MAT_HIGHLAND_GRASS                = 0u;
+static const uint NB_MAT_CLIFF_ROCK                    = 1u;
+static const uint NB_MAT_MUDDY_TRAIL                   = 2u;
+static const uint NB_MAT_MIRROR_WATER                  = 3u;
+static const uint NB_MAT_MOSSY_RUIN_STONE              = 4u;
+static const uint NB_MAT_GNARLED_BARK                  = 5u;
+static const uint NB_MAT_ORGANIC_FOLIAGE               = 6u;
+static const uint NB_MAT_ANISO_STEEL                   = 7u;
+static const uint NB_MAT_HERO_PLATE                    = 8u;
+static const uint NB_MAT_WOVEN_CLOAK                   = 9u;
+static const uint NB_MAT_CREATURE_FLESH                = 10u;
+static const uint NB_MAT_VOLCANIC_CRUST                = 11u;
+static const uint NB_MAT_BIOLUM_OBSIDIAN               = 12u;
+static const uint NB_MAT_CAMPFIRE_EMBER                = 13u;
+static const uint NB_MAT_RUNIC_ALLOY                   = 14u;
+static const uint NB_MAT_SPELL_VFX                     = 15u;
+
+static const uint MAT_SHADE_TERRAIN_TRIPLANAR          = 1u;
+static const uint MAT_SHADE_SSS_ORGANIC                = 2u;
+static const uint MAT_SHADE_ANISO_STEEL                = 4u;
+static const uint MAT_SHADE_CLEARCOAT_RAIN             = 8u;
+static const uint MAT_SHADE_WATER_MIRROR               = 16u;
+static const uint MAT_SHADE_LOOT_BEAM                  = 32u;
+
+static const uint WEAPON_KIND_GREATSWORD               = 0u;
+static const uint WEAPON_KIND_TWIN_DAGGERS             = 1u;
+static const uint WEAPON_KIND_ARCANE_STAFF             = 2u;
+static const uint WEAPON_KIND_WAR_HAMMER               = 3u;
+
+static const uint ACTION_TAG_LOCOMOTION                = 0u;
+static const uint ACTION_TAG_DODGE                     = 1u;
+static const uint ACTION_TAG_COMBO_1                   = 2u;
+static const uint ACTION_TAG_COMBO_2                   = 3u;
+static const uint ACTION_TAG_COMBO_3                   = 4u;
+static const uint ACTION_TAG_HEAVY_RMB                 = 5u;
+static const uint ACTION_TAG_SKILL_DASH                = 6u;
+static const uint ACTION_TAG_SKILL_FROST_NOVA          = 7u;
+static const uint ACTION_TAG_SKILL_METEOR              = 8u;
+static const uint ACTION_TAG_SKILL_WARCRY              = 9u;
+static const uint ACTION_TAG_HIT_FLINCH                = 10u;
+static const uint ACTION_TAG_REVIVE                    = 11u;
+static const uint ACTION_TAG_DEATH                     = 12u;
+
 // Pass N0 (`shaders/nanite_cull.slang`) frozen 64B uniform block (`b1, space0`).
 struct NaniteCullParams {
     float4 proj_err_sw_total; // (proj_y, err_thresh_px, sw_px_thresh, total_pairs_f)
@@ -583,6 +656,18 @@ float unpack_snorm8_byte(uint b) {
     return clamp((float)s / 127.0, -1.0, 1.0);
 }
 
+// Unpacks Wave 9 `MAT_SHADE_*` bitmask (`0..63`) from `NbSvtWeightsGpu.layer0_bias.w`.
+uint unpack_nb_shade_flags(float packed_w) {
+    return (packed_w < 0.5) ? 0u : (((uint)floor(packed_w)) & 0x3Fu);
+}
+
+// Unpacks micro-MLP `bias_w` (`[-0.18, +0.18]`) from `NbSvtWeightsGpu.layer0_bias.w` (bit-exact 0.0 for Wave 8).
+float unpack_nb_bias_w(float packed_w) {
+    return (packed_w < 0.5)
+        ? clamp(packed_w, -0.18, 0.18)
+        : clamp((packed_w - floor(packed_w)) - 0.25, -0.18, 0.18);
+}
+
 // Open MIT 8:1 Neural-Block SVT (`NB-SVT`) On-GPU 4x4 Block Micro-MLP Decoder (12 ALU ops, zero f16/tensor reqs).
 void decode_nb_svt_block(
     NbSvtBlockGpu blk,
@@ -612,7 +697,8 @@ void decode_nb_svt_block(
     // 2-channel spatial micro-MLP non-linearity (`h = tanh-approx(freq * (lx,ly) + latent w)`)
     float phase = ((float)(lx & 3u) * 0.785398 + (float)(ly & 3u) * 1.178097) * freq + w * 3.14159265;
     float h0 = sin(phase) * (0.5 - abs(w - 0.5));
-    float4 nl = clamp(mw.layer0_scale * h0 + mw.layer0_bias, float4(-0.18, -0.18, -0.18, -0.18), float4(0.18, 0.18, 0.18, 0.18));
+    float4 bias4 = float4(mw.layer0_bias.xyz, unpack_nb_bias_w(mw.layer0_bias.w));
+    float4 nl = clamp(mw.layer0_scale * h0 + bias4, float4(-0.18, -0.18, -0.18, -0.18), float4(0.18, 0.18, 0.18, 0.18));
 
     float3 base_alb = lerp(ep0, ep1, w);
     float rough = clamp(lerp(r_lo, r_hi, w) + nl.y, 0.04, 0.99);

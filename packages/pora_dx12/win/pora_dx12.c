@@ -93,9 +93,14 @@ typedef struct {
     uint32_t quit_requested;
     uint32_t width;
     uint32_t height;
+    float cursor_ndc_x;
+    float cursor_ndc_y;
+    uint32_t buttons;
+    uint32_t rpg_cmd_op;
+    uint32_t rpg_cmd_arg;
 } PoraDx12WindowInput;
 
-_Static_assert(sizeof(PoraDx12WindowInput) == 32, "DX12 WindowInput v7 ABI mismatch");
+_Static_assert(sizeof(PoraDx12WindowInput) == 52, "DX12 WindowInput v9 ABI mismatch");
 
 typedef struct {
     uint32_t available;

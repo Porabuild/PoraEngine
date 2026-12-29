@@ -2,7 +2,7 @@ namespace pora_dx12
 
 test "dx12_c_abi_geom_png_pool_svt_and_probe" {
     assert(std.mem.size_of<Dx12RenderStats>() == 144u64)
-    assert(std.mem.size_of<Dx12WindowInput>() == 32u64)
+    assert(std.mem.size_of<Dx12WindowInput>() == 52u64)
     provide { NativeDx12 } {
         assert(verify_c_abi())
         assert(selftest_geometry_and_png(""))

@@ -72,7 +72,7 @@ test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI 
 
     let sc_buf = Vec.filled<f32>(3u64, 0.0f32)
     assert pora_web.pora_web_coop_script_input(1u32, 0u32, 10u32, mut sc_buf.slice_mut(0u64, 3u64)) == 3u32
-    assert sc_buf[2] == 3.0f32 // BTN_FIRE | BTN_DASH on tick 10 for slot 0
+    assert sc_buf[2] == 5.0f32 // BTN_LMB_ATTACK (1) | BTN_SKILL_1 (4) on tick 10 for slot 0
 
     // 2. Room code + 2-player co-op rollback + wire packet exchange + checksum parity + delta snapshot
     let rc = Vec.filled<u8>(9u64, 0u8)
@@ -83,32 +83,32 @@ test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI 
     let h1 = pora_web.pora_web_coop_create(2026u32, 1u32)
     assert h0 != 0u64 && h1 != 0u64
 
-    let pkt0 = Vec.filled<u8>(64u64, 0u8)
-    let pkt1 = Vec.filled<u8>(64u64, 0u8)
-    let reply = Vec.filled<u8>(64u64, 0u8)
+    let pkt0 = Vec.filled<u8>(96u64, 0u8)
+    let pkt1 = Vec.filled<u8>(96u64, 0u8)
+    let reply = Vec.filled<u8>(96u64, 0u8)
 
     for t in 0..40u32 {
-        let n0 = pora_web.pora_web_coop_step(h0, 0.8f32, -0.4f32, 2u32, mut pkt0.slice_mut(0u64, 64u64))
-        let n1 = pora_web.pora_web_coop_step(h1, -0.6f32, 0.7f32, 2u32, mut pkt1.slice_mut(0u64, 64u64))
-        assert n0 >= 17u32 && n0 <= 52u32
-        assert n1 >= 17u32 && n1 <= 52u32
+        let n0 = pora_web.pora_web_coop_step(h0, 0.8f32, -0.4f32, 1u32, mut pkt0.slice_mut(0u64, 96u64))
+        let n1 = pora_web.pora_web_coop_step(h1, -0.6f32, 0.7f32, 1u32, mut pkt1.slice_mut(0u64, 96u64))
+        assert n0 >= 20u32 && n0 <= 76u32
+        assert n1 >= 20u32 && n1 <= 76u32
         // Deliver with simulated 1-tick delay on odd ticks -> exercises real rollback over WASM FFI!
         // Also intentionally DROP h0's final tick-39 packet to h1 to verify tail-loss auto-reply recovery!
         if (t % 2u32) == 1u32 || t == 39u32 {
             if t < 39u32 {
-                let _ = pora_web.pora_web_coop_recv(h1, pkt0[0..n0.to_u64()], t * 17u32, mut reply.slice_mut(0u64, 64u64))
+                let _ = pora_web.pora_web_coop_recv(h1, pkt0[0..n0.to_u64()], t * 17u32, mut reply.slice_mut(0u64, 96u64))
             }
-            let _ = pora_web.pora_web_coop_recv(h0, pkt1[0..n1.to_u64()], t * 17u32, mut reply.slice_mut(0u64, 64u64))
+            let _ = pora_web.pora_web_coop_recv(h0, pkt1[0..n1.to_u64()], t * 17u32, mut reply.slice_mut(0u64, 96u64))
         }
     }
 
     // h0 is confirmed at tick 40 while h1 missed h0's tick 39: h1 resends tail (ack=39) -> h0 auto-replies!
-    let tail_n = pora_web.pora_web_coop_pack_latest(h1, mut pkt1.slice_mut(0u64, 64u64))
-    assert tail_n >= 17u32
-    let rec_res = pora_web.pora_web_coop_recv(h0, pkt1[0..tail_n.to_u64()], 700u32, mut reply.slice_mut(0u64, 64u64))
+    let tail_n = pora_web.pora_web_coop_pack_latest(h1, mut pkt1.slice_mut(0u64, 96u64))
+    assert tail_n >= 20u32
+    let rec_res = pora_web.pora_web_coop_recv(h0, pkt1[0..tail_n.to_u64()], 700u32, mut reply.slice_mut(0u64, 96u64))
     let rec_len = rec_res >> 8u32
-    assert rec_len >= 17u32 && rec_len <= 52u32
-    let _ = pora_web.pora_web_coop_recv(h1, reply[0..rec_len.to_u64()], 740u32, mut pkt0.slice_mut(0u64, 64u64))
+    assert rec_len >= 20u32 && rec_len <= 76u32
+    let _ = pora_web.pora_web_coop_recv(h1, reply[0..rec_len.to_u64()], 740u32, mut pkt0.slice_mut(0u64, 96u64))
 
     // Ping/pong + checksum audit wire round-trip
     let pn = pora_web.pora_web_coop_make_ping(h1, 1000u32, mut pkt1.slice_mut(0u64, 64u64))
@@ -277,10 +277,10 @@ test "web bridge Wave 8 Nanite DAG, 8:1 NB-SVT block/weights export, and diagnos
     assert inst_c >= 75u32
     let cm = Vec.filled<f32>(16u64, 0.0f32)
     assert pora_web.pora_web_copy_buf_f32(ch, 1u32, 8u32, mut cm.slice_mut(0u64, 16u64)) == 16u32
-    let pkt = Vec.filled<u8>(64u64, 0u8)
-    let _ = pora_web.pora_web_coop_step(ch, 0.5f32, 0.0f32, 2u32, mut pkt.slice_mut(0u64, 64u64))
-    assert pora_web.pora_web_svt_copy_u8(ch, 3u32, mut pkt.slice_mut(0u64, 64u64)) >= 17u32
-    assert pora_web.pora_web_svt_copy_u8(ch, 4u32, mut pkt.slice_mut(0u64, 64u64)) == 29u32
-    assert pora_web.pora_web_svt_copy_u8(ch, (1000u32 << 3u32) | 5u32, mut pkt.slice_mut(0u64, 64u64)) == 13u32
+    let pkt = Vec.filled<u8>(96u64, 0u8)
+    let _ = pora_web.pora_web_coop_step(ch, 0.5f32, 0.0f32, 1u32, mut pkt.slice_mut(0u64, 96u64))
+    assert pora_web.pora_web_svt_copy_u8(ch, 3u32, mut pkt.slice_mut(0u64, 96u64)) >= 20u32
+    assert pora_web.pora_web_svt_copy_u8(ch, 4u32, mut pkt.slice_mut(0u64, 96u64)) == 29u32
+    assert pora_web.pora_web_svt_copy_u8(ch, (1000u32 << 3u32) | 5u32, mut pkt.slice_mut(0u64, 96u64)) == 13u32
     assert pora_web.pora_web_free(ch, 1u32) == 1u32
 }

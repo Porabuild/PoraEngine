@@ -79,6 +79,19 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert pora_rhi.pack_rgb565(1.0f32, 1.0f32, 1.0f32) == 0xFFFFu32
     assert pora_rhi.pack_nb_svt_meta(2u32, 14u32, 1u32, 15u32, 0u32, 8u32, 5u32, 9u32) == 0x9580_F1E2u32
 
+    // Wave 9 organic mesh roster, NB-SVT shading-model bit packing & zero-drift Wave 8 compatibility
+    assert pora_rhi.W9_MESH_ASSET_COUNT == 27u32
+    assert pora_rhi.W9_MESH_ID_PROJECTILE_SPELL_ORB == 26u32
+    assert pora_rhi.NB_MAT_SPELL_VFX == 15u32
+    assert pora_rhi.unpack_nb_shade_flags(0.0f32) == 0u32
+    assert pora_rhi.unpack_nb_bias_w(0.0f32) == 0.0f32
+    let p_steel = pora_rhi.pack_nb_shade_bias_w(pora_rhi.MAT_SHADE_ANISO_STEEL | pora_rhi.MAT_SHADE_CLEARCOAT_RAIN, -0.08f32)
+    assert pora_rhi.unpack_nb_shade_flags(p_steel) == (pora_rhi.MAT_SHADE_ANISO_STEEL | pora_rhi.MAT_SHADE_CLEARCOAT_RAIN)
+    assert std.f32.abs(pora_rhi.unpack_nb_bias_w(p_steel) + 0.08f32) < 1.0e-5f32
+    let p_water = pora_rhi.pack_nb_shade_bias_w(pora_rhi.MAT_SHADE_WATER_MIRROR | pora_rhi.MAT_SHADE_LOOT_BEAM, 0.14f32)
+    assert pora_rhi.unpack_nb_shade_flags(p_water) == (pora_rhi.MAT_SHADE_WATER_MIRROR | pora_rhi.MAT_SHADE_LOOT_BEAM)
+    assert std.f32.abs(pora_rhi.unpack_nb_bias_w(p_water) - 0.14f32) < 1.0e-5f32
+
     let c_hdr = pora_rhi.emit_c_abi_header()
     assert c_hdr.contains("FrameUniforms")
     assert c_hdr.contains("DrawInstance")

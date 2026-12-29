@@ -93,6 +93,11 @@ pub struct WindowInput {
     pub quit_requested: u32
     pub width: u32
     pub height: u32
+    pub cursor_ndc_x: f32
+    pub cursor_ndc_y: f32
+    pub buttons: u32
+    pub rpg_cmd_op: u32
+    pub rpg_cmd_arg: u32
 }
 
 pub extern service NativeMetal {
@@ -333,6 +338,11 @@ pub fn MetalWindow.poll(w: MetalWindow) -> WindowInput needs { NativeMetal } {
         quit_requested: 0u32,
         width: 1280u32,
         height: 720u32,
+        cursor_ndc_x: 0.0f32,
+        cursor_ndc_y: 0.0f32,
+        buttons: 0u32,
+        rpg_cmd_op: 0u32,
+        rpg_cmd_arg: 0u32,
     }
     let _ = NativeMetal.win_poll(w.handle, mut inp)
     inp

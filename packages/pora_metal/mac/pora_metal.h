@@ -301,7 +301,14 @@ typedef struct {
     uint32_t quit_requested;
     uint32_t width;
     uint32_t height;
+    float cursor_ndc_x;
+    float cursor_ndc_y;
+    uint32_t buttons;
+    uint32_t rpg_cmd_op;
+    uint32_t rpg_cmd_arg;
 } PoraWindowInput;
+
+_Static_assert(sizeof(PoraWindowInput) == 52, "WindowInput size must match Blood 52B v9 ABI");
 
 uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app);
 int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input);

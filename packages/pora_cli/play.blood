@@ -917,6 +917,11 @@ priv fn NativePlayWindow.poll(w: NativePlayWindow, fallback_w: u32, fallback_h: 
             quit_requested: vi.quit_requested,
             width: if vi.width > 0u32 { vi.width } else { fallback_w },
             height: if vi.height > 0u32 { vi.height } else { fallback_h },
+            cursor_ndc_x: vi.cursor_ndc_x,
+            cursor_ndc_y: vi.cursor_ndc_y,
+            buttons: vi.buttons,
+            rpg_cmd_op: vi.rpg_cmd_op,
+            rpg_cmd_arg: vi.rpg_cmd_arg,
         }
     }
     if w.dx12 is .Some(dw) {
@@ -930,6 +935,11 @@ priv fn NativePlayWindow.poll(w: NativePlayWindow, fallback_w: u32, fallback_h: 
             quit_requested: di.quit_requested,
             width: if di.width > 0u32 { di.width } else { fallback_w },
             height: if di.height > 0u32 { di.height } else { fallback_h },
+            cursor_ndc_x: di.cursor_ndc_x,
+            cursor_ndc_y: di.cursor_ndc_y,
+            buttons: di.buttons,
+            rpg_cmd_op: di.rpg_cmd_op,
+            rpg_cmd_arg: di.rpg_cmd_arg,
         }
     }
     pora_metal.WindowInput {
@@ -937,6 +947,8 @@ priv fn NativePlayWindow.poll(w: NativePlayWindow, fallback_w: u32, fallback_h: 
         dash: 0u32, diag_mode: 0u32,
         reload_requested: 0u32, quit_requested: 1u32,
         width: fallback_w, height: fallback_h,
+        cursor_ndc_x: 0.0f32, cursor_ndc_y: 0.0f32,
+        buttons: 0u32, rpg_cmd_op: 0u32, rpg_cmd_arg: 0u32,
     }
 }
 
@@ -1216,13 +1228,17 @@ pub fn run_play_with_config(
                             match move cur_ws {
                                 .Some(ws_ref) => {
                                     for _ in 0..run_steps.to_u64() {
-                                        let btns = if win_inp.dash != 0u32 { 1u8 } else { 0u8 }
-                                        let net_inp = pora_net.NetInputFrame.from_analog(
+                                        let btns: u16 = (win_inp.buttons & 0x0FFFu32).to_u16() | (if win_inp.dash != 0u32 { pora_net.BTN_SKILL_1 } else { 0u16 })
+                                        let aim_yaw = std.f32.atan2(win_inp.cursor_ndc_x, -win_inp.cursor_ndc_y)
+                                        let net_inp = pora_net.NetInputFrame.from_arpg(
                                             net_peer.current_tick,
                                             win_inp.move_x,
                                             win_inp.move_z,
+                                            aim_yaw,
+                                            6.0f32,
                                             btns,
-                                            0.0f32,
+                                            (win_inp.rpg_cmd_op & 0x0Fu32).to_u8(),
+                                            (win_inp.rpg_cmd_arg & 0xFFu32).to_u8(),
                                         )
                                         let pkt = net_peer.advance_local_tick(net_inp)
                                         let n = pora_net.encode_redundant_packet(
@@ -1263,13 +1279,17 @@ pub fn run_play_with_config(
                                 }
                                 .None => {
                                     for _ in 0..run_steps.to_u64() {
-                                        let btns = if win_inp.dash != 0u32 { 1u8 } else { 0u8 }
-                                        let net_inp = pora_net.NetInputFrame.from_analog(
+                                        let btns: u16 = (win_inp.buttons & 0x0FFFu32).to_u16() | (if win_inp.dash != 0u32 { pora_net.BTN_SKILL_1 } else { 0u16 })
+                                        let aim_yaw = std.f32.atan2(win_inp.cursor_ndc_x, -win_inp.cursor_ndc_y)
+                                        let net_inp = pora_net.NetInputFrame.from_arpg(
                                             net_peer.current_tick,
                                             win_inp.move_x,
                                             win_inp.move_z,
+                                            aim_yaw,
+                                            6.0f32,
                                             btns,
-                                            0.0f32,
+                                            (win_inp.rpg_cmd_op & 0x0Fu32).to_u8(),
+                                            (win_inp.rpg_cmd_arg & 0xFFu32).to_u8(),
                                         )
                                         let _ = net_peer.advance_local_tick(net_inp)
                                     }

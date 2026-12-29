@@ -12,5 +12,6 @@ Package {
         Dep { name: "pora_geometry" }
         Dep { name: "pora_anim" }
         Dep { name: "pora_net" }
+        Dep { name: "pora_rpg" }
     ]
 }

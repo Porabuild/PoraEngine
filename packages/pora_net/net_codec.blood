@@ -8,32 +8,98 @@
 ///   - Audited transport abstraction (`WebTransport` / `WebRTC DataChannel` / `QUIC` — never raw unaudited crypto)
 namespace pora_net
 
-/// Compact per-tick input frame for one player (quantized to 24 bits on the wire!).
-@derive(Copy, Eq, Show)
+/// Compact Wave 9 per-tick Action-RPG input frame for one player (`12 B` struct, `8 B` wire!).
+@derive(Copy, Eq)
 pub struct NetInputFrame {
     pub tick: u32
     /// Quantized move X in [-127, +127] (1/127 precision)
     pub move_x_q: i8
     /// Quantized move Z in [-127, +127]
     pub move_z_q: i8
-    /// Bitmask: bit 0 = dash, bit 1 = fire, bit 2 = ability, bit 3 = interact
-    pub buttons: u8
-    pub subtick_frac: u8
+    /// Quantized cursor ground-plane aim yaw in [-pi, +pi] (~1.4 deg precision)
+    pub aim_yaw_q: i8
+    /// Quantized cursor distance from hero in [0, 16m] (~6.3 cm precision)
+    pub aim_dist_q: u8
+    /// Action-RPG button bitmask (`BTN_LMB_ATTACK..BTN_INTERACT`, bits 0..11 carried on wire)
+    pub buttons: u16
+    /// One-shot deterministic RPG command opcode (`RPG_CMD_*`, 0..15; never hold-predicted!)
+    pub rpg_cmd_op: u8
+    /// One-shot deterministic RPG command argument (stat/node/slot/location/weapon index)
+    pub rpg_cmd_arg: u8
 }
 
-pub const BTN_DASH: u8 = 1u8
-pub const BTN_FIRE: u8 = 2u8
+// Frozen Wave 9 Action-RPG button bitmask (`u16`)
+pub const BTN_LMB_ATTACK: u16 = 1u16
+pub const BTN_RMB_HEAVY: u16 = 2u16
+pub const BTN_SKILL_1: u16 = 4u16   // Shadow Dash (1 / Q)
+pub const BTN_SKILL_2: u16 = 8u16   // Frost Nova  (2 / W)
+pub const BTN_SKILL_3: u16 = 16u16  // Meteor Call (3 / E)
+pub const BTN_SKILL_4: u16 = 32u16  // Warcry Aegis (4 / R)
+pub const BTN_FLASK: u16 = 64u16    // Vitality Flask (F)
+pub const BTN_INTERACT: u16 = 128u16 // Ground Loot Pickup / Co-Op Ally Revive (Space / G)
 
-pub fn NetInputFrame.from_analog(tick: u32, mx: f32, mz: f32, buttons: u8, subtick: f32) -> NetInputFrame {
-    let qx = std.f32.clamp(mx * 127.0f32, -127.0f32, 127.0f32).to_i32().to_i8()
-    let qz = std.f32.clamp(mz * 127.0f32, -127.0f32, 127.0f32).to_i32().to_i8()
-    let st = std.f32.clamp(subtick * 255.0f32, 0.0f32, 255.0f32).to_u32().to_u8()
-    NetInputFrame { tick, move_x_q: qx, move_z_q: qz, buttons, subtick_frac: st }
+// Frozen Wave 9 one-shot deterministic RPG UI command opcodes (`u8`, piggybacked over rollback)
+pub const RPG_CMD_NONE: u8 = 0u8
+pub const RPG_CMD_ALLOC_STAT: u8 = 1u8          // arg: 0=STR, 1=DEX, 2=INT, 3=VIT
+pub const RPG_CMD_UNLOCK_SKILL_NODE: u8 = 2u8   // arg: 0..11
+pub const RPG_CMD_EQUIP_INV_SLOT: u8 = 3u8      // arg: 0..15
+pub const RPG_CMD_UNEQUIP_GEAR_SLOT: u8 = 4u8   // arg: 0..5
+pub const RPG_CMD_SALVAGE_INV_SLOT: u8 = 5u8    // arg: 0..15
+pub const RPG_CMD_SWITCH_LOCATION: u8 = 6u8     // arg: 0=AshenHighlands, 1=SunkenMire
+pub const RPG_CMD_QUICK_SWAP_WEAPON: u8 = 7u8   // arg: 0..3
+
+pub fn NetInputFrame.zero(tick: u32) -> NetInputFrame {
+    NetInputFrame {
+        tick,
+        move_x_q: 0i8,
+        move_z_q: 0i8,
+        aim_yaw_q: 0i8,
+        aim_dist_q: 96u8,
+        buttons: 0u16,
+        rpg_cmd_op: RPG_CMD_NONE,
+        rpg_cmd_arg: 0u8,
+    }
+}
+
+priv fn quantize_i8_unit(v: f32) -> i8 {
+    std.f32.clamp(v * 127.0f32, -127.0f32, 127.0f32).to_i32().to_i8()
+}
+
+pub fn NetInputFrame.from_arpg(
+    tick: u32,
+    mx: f32,
+    mz: f32,
+    aim_yaw_rad: f32,
+    aim_dist_m: f32,
+    buttons: u16,
+    rpg_cmd_op: u8,
+    rpg_cmd_arg: u8,
+) -> NetInputFrame {
+    let qd = std.f32.clamp(aim_dist_m * 15.9375f32, 0.0f32, 255.0f32).to_u32().to_u8()
+    NetInputFrame {
+        tick,
+        move_x_q: quantize_i8_unit(mx),
+        move_z_q: quantize_i8_unit(mz),
+        aim_yaw_q: quantize_i8_unit(aim_yaw_rad * 0.31830988f32),
+        aim_dist_q: qd,
+        buttons: buttons & 0x0FFFu16,
+        rpg_cmd_op: rpg_cmd_op & 0x0Fu8,
+        rpg_cmd_arg,
+    }
+}
+
+pub fn NetInputFrame.from_analog(tick: u32, mx: f32, mz: f32, buttons: u16, aim_yaw_rad: f32) -> NetInputFrame {
+    NetInputFrame.from_arpg(tick, mx, mz, aim_yaw_rad, 6.0f32, buttons, RPG_CMD_NONE, 0u8)
 }
 
 pub fn NetInputFrame.move_x(f: NetInputFrame) -> f32 { f.move_x_q.to_i32().to_f32() / 127.0f32 }
 pub fn NetInputFrame.move_z(f: NetInputFrame) -> f32 { f.move_z_q.to_i32().to_f32() / 127.0f32 }
-pub fn NetInputFrame.dash(f: NetInputFrame) -> bool { (f.buttons & 1u8) != 0u8 }
+pub fn NetInputFrame.aim_yaw(f: NetInputFrame) -> f32 { (f.aim_yaw_q.to_i32().to_f32() / 127.0f32) * std.f32.PI }
+pub fn NetInputFrame.aim_dist(f: NetInputFrame) -> f32 { (f.aim_dist_q.to_u32().to_f32() / 255.0f32) * 16.0f32 }
+pub fn NetInputFrame.dash(f: NetInputFrame) -> bool { (f.buttons & BTN_SKILL_1) != 0u16 }
+pub fn NetInputFrame.lmb(f: NetInputFrame) -> bool { (f.buttons & BTN_LMB_ATTACK) != 0u16 }
+pub fn NetInputFrame.rmb(f: NetInputFrame) -> bool { (f.buttons & BTN_RMB_HEAVY) != 0u16 }
+pub fn NetInputFrame.has_btn(f: NetInputFrame, bit: u16) -> bool { (f.buttons & bit) != 0u16 }
 
 /// Bit-level zero-alloc packet writer writing into a pre-allocated `Vec<u8>`.
 pub struct BitWriter {
@@ -111,7 +177,7 @@ pub fn dequantize_coord16(q: u32) -> f32 {
 }
 
 /// Quantized entity snapshot state (16 bytes raw -> 1 bit if unchanged, 49 bits if moved!).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct NetEntityPose {
     pub entity_id: u32
     pub x: f32

@@ -1,0 +1,39 @@
+namespace pora_rpg.tests
+
+@budget(max_heap_allocs: 0)
+priv fn step_and_snapshot_zero_alloc(mut s: pora_rpg.CoopArpgState, inputs: [pora_net.NetInputFrame; 4]) -> pora_rpg.ArpgHudSnapshot {
+    s.step_tick(inputs)
+    s.extract_hud_snapshot(0u8)
+}
+
+test "Wave 9 pora_rpg ABI POD sizes, zero-alloc step, weapon/location swap, and deterministic FNV-1a checksum" {
+    assert std.mem.size_of<pora_rpg.ArpgItem>() == 16u64
+    assert pora_rpg.EquipSlot.from_u8(pora_rpg.EquipSlot.Amulet.to_u8()) == .Amulet
+    assert pora_rpg.StatKind.from_u8(pora_rpg.StatKind.Vit.to_u8()) == .Vit
+    assert pora_rpg.SkillId.from_u8(pora_rpg.SkillId.WarcryAegis.to_u8()) == .WarcryAegis
+    assert pora_rpg.Rarity.from_u8(pora_rpg.Rarity.Legendary.to_u8()) == .Legendary
+
+    let a = pora_rpg.CoopArpgState.initial_seeded(2026u64, pora_math.BIOME_ASHEN_HIGHLANDS, 2u8)
+    let b = pora_rpg.CoopArpgState.initial_seeded(2026u64, pora_math.BIOME_ASHEN_HIGHLANDS, 2u8)
+    assert a.checksum_u64() == b.checksum_u64()
+    assert a.heroes[0].weapon_kind() == pora_rpg.WEAPON_GREATSWORD
+    assert a.heroes[1].weapon_kind() == pora_rpg.WEAPON_ARCANE_STAFF
+
+    let z = pora_net.NetInputFrame.zero(0u32)
+    let in0 = pora_net.NetInputFrame.from_arpg(0u32, 0.8f32, -0.4f32, 0.5f32, 5.0f32, pora_net.BTN_LMB_ATTACK, pora_net.RPG_CMD_QUICK_SWAP_WEAPON, pora_rpg.WEAPON_WAR_HAMMER)
+    let in1 = pora_net.NetInputFrame.from_arpg(0u32, -0.5f32, 0.6f32, -0.4f32, 8.0f32, pora_net.BTN_SKILL_1, pora_net.RPG_CMD_NONE, 0u8)
+
+    let snap_a = step_and_snapshot_zero_alloc(mut a, [in0, in1, z, z])
+    let snap_b = step_and_snapshot_zero_alloc(mut b, [in0, in1, z, z])
+    assert snap_a == snap_b
+    assert snap_a.tick == 1u32
+    assert snap_a.weapon_kind == pora_rpg.WEAPON_WAR_HAMMER.to_u32()
+    assert snap_a.ally_hp_pct == 100u32
+
+    // Location switch command flips biome deterministically and re-grounds hero onto Sunken Mire terrain
+    let sw = pora_net.NetInputFrame.from_arpg(1u32, 0.0f32, 0.0f32, 0.0f32, 4.0f32, 0u16, pora_net.RPG_CMD_SWITCH_LOCATION, 1u8)
+    let snap2 = step_and_snapshot_zero_alloc(mut a, [sw, z, z, z])
+    assert snap2.active_biome == pora_math.BIOME_SUNKEN_MIRE
+    let expected_y = pora_math.terrain_height(pora_math.BIOME_SUNKEN_MIRE, a.heroes[0].x, a.heroes[0].z)
+    assert std.f32.abs(a.heroes[0].y - expected_y) < 1.0e-5f32
+}

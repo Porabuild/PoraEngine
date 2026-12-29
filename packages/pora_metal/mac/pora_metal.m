@@ -596,10 +596,10 @@ typedef struct {
     uint32_t builtin_cluster_count;
     uint32_t builtin_vertex_count;
 
-    // Uploaded GpuMeshPool (up to 64 meshes, 2-slot zero-realloc vertex ring!)
+    // Uploaded GpuMeshPool (up to 64 meshes, 3-slot zero-realloc vertex ring — zero CPU/GPU overlap!)
     id<MTLBuffer> pool_vbuf;
-    id<MTLBuffer> pool_vbuf_ring[2];
-    size_t pool_vbuf_ring_cap[2];
+    id<MTLBuffer> pool_vbuf_ring[3];
+    size_t pool_vbuf_ring_cap[3];
     uint32_t pool_vbuf_ring_idx;
     id<MTLBuffer> pool_ibuf;
     size_t pool_ibuf_count;
@@ -3054,7 +3054,7 @@ int32_t pora_metal_upload_mesh_pool(
             return 0;
         }
         size_t pool_vb_verts = (((size_t)vertex_count + 63u) & ~63ull) + PORA_NANITE_SKIN_SCRATCH_V;
-        uint32_t ridx = ctx->pool_vbuf_ring_idx ^ 1u;
+        uint32_t ridx = (ctx->pool_vbuf_ring_idx + 1u) % 3u;
         ctx->pool_vbuf_ring_idx = ridx;
         if (!ctx->pool_vbuf_ring[ridx] || ctx->pool_vbuf_ring_cap[ridx] < pool_vb_verts) {
             ctx->pool_vbuf_ring[ridx] = [ctx->device newBufferWithLength:pool_vb_verts * sizeof(PoraVertexGpu)
@@ -3571,6 +3571,11 @@ int32_t pora_metal_render_png(
 @implementation PoraMetalWindowBox {
 @public
     bool keys[256];
+    bool mouseDownL;
+    bool mouseDownR;
+    uint32_t pendingRpgCmdOp;
+    uint32_t pendingRpgCmdArg;
+    uint32_t activeLocationToggle;
     PoraTargetSet targets;
     dispatch_semaphore_t in_flight_sem;
     _Atomic uint64_t last_gpu_us;
@@ -3666,12 +3671,26 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
                 else if (kc == 33) box.diagMode = 12;
                 else if (kc == 30) box.diagMode = 13;
                 else if (kc == 15) box.reloadRequested = YES;
+                else if (kc == 48) {
+                    box->activeLocationToggle ^= 1u;
+                    box->pendingRpgCmdOp = 6u;
+                    box->pendingRpgCmdArg = box->activeLocationToggle;
+                }
                 continue;
             }
             if (ev.type == NSEventTypeKeyUp) {
                 uint16_t kc = ev.keyCode;
                 if (kc < 256) box->keys[kc] = false;
                 continue;
+            }
+            if (ev.type == NSEventTypeLeftMouseDown) {
+                box->mouseDownL = true;
+            } else if (ev.type == NSEventTypeLeftMouseUp) {
+                box->mouseDownL = false;
+            } else if (ev.type == NSEventTypeRightMouseDown) {
+                box->mouseDownR = true;
+            } else if (ev.type == NSEventTypeRightMouseUp) {
+                box->mouseDownR = false;
             }
             [NSApp sendEvent:ev];
         }
@@ -3681,6 +3700,21 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
         float mz = ((box->keys[1] || box->keys[125]) ? 1.0f : 0.0f) - ((box->keys[13] || box->keys[126]) ? 1.0f : 0.0f);
 
         NSRect bounds = box.view.bounds;
+        NSPoint curPt = [box.view convertPoint:[box.window mouseLocationOutsideOfEventStream] fromView:nil];
+        float cur_ndc_x = (bounds.size.width > 1.0)
+            ? (float)fmax(-1.0, fmin(1.0, (curPt.x / bounds.size.width) * 2.0 - 1.0)) : 0.0f;
+        float cur_ndc_y = (bounds.size.height > 1.0)
+            ? (float)fmax(-1.0, fmin(1.0, (curPt.y / bounds.size.height) * 2.0 - 1.0)) : 0.0f;
+        uint32_t btns = 0u;
+        if (box->mouseDownL) btns |= 1u;
+        if (box->mouseDownR) btns |= 2u;
+        if (box->keys[12]) btns |= 4u;
+        if (box->keys[6]) btns |= 8u;
+        if (box->keys[14]) btns |= 16u;
+        if (box->keys[7]) btns |= 32u;
+        if (box->keys[3]) btns |= 64u;
+        if (box->keys[49] || box->keys[5]) btns |= 128u;
+
         CGFloat scale = box.window.backingScaleFactor > 0.0 ? box.window.backingScaleFactor : 1.0;
         uint32_t dw = (uint32_t)fmax(1.0, round(bounds.size.width * scale));
         uint32_t dh = (uint32_t)fmax(1.0, round(bounds.size.height * scale));
@@ -3699,6 +3733,13 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
         out_input->quit_requested = box.quitRequested ? 1u : 0u;
         out_input->width = dw;
         out_input->height = dh;
+        out_input->cursor_ndc_x = cur_ndc_x;
+        out_input->cursor_ndc_y = cur_ndc_y;
+        out_input->buttons = btns;
+        out_input->rpg_cmd_op = box->pendingRpgCmdOp;
+        out_input->rpg_cmd_arg = box->pendingRpgCmdArg;
+        box->pendingRpgCmdOp = 0u;
+        box->pendingRpgCmdArg = 0u;
         return 0;
     }
 }

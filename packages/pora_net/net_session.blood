@@ -7,11 +7,12 @@
 namespace pora_net
 
 pub const WIRE_MSG_INPUT_BUNDLE: u8 = 1u8
-pub const REDUNDANT_WIRE_MAX_BYTES: u32 = 52u32 // 12B header + 8 * 5B frames <= 64B
+pub const REDUNDANT_WIRE_FRAME_BYTES: u32 = 8u32 // Wave 9 modernized ARPG wire frame = 8B
+pub const REDUNDANT_WIRE_MAX_BYTES: u32 = 76u32  // 12B header + 8 * 8B frames = 76B
 pub const MAX_PREDICTION_TICKS: u32 = 48u32
 
 /// Fixed-size deterministic plasma bolt inside `CoopState` (zero-alloc, Copy).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct CoopBolt {
     pub active: bool
     pub owner: u8
@@ -27,7 +28,7 @@ pub fn CoopBolt.empty() -> CoopBolt {
 }
 
 /// Fixed-size deterministic arena enemy drone inside `CoopState` (zero-alloc, Copy).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct CoopDrone {
     pub alive: bool
     pub kind: u8 // 0 = swarm, 1 = elite
@@ -43,7 +44,7 @@ pub fn CoopDrone.empty() -> CoopDrone {
 }
 
 /// Deterministic fractured masonry debris chunk inside `CoopState` (zero-alloc, Copy).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct CoopDebris {
     pub active: bool
     pub x: f32
@@ -72,7 +73,7 @@ pub fn coop_cover_center(idx: u32) -> (f32, f32) {
 
 /// Full 2-player deterministic E-Day co-op combat & destruction state used by `RollbackPeer`
 /// (zero-alloc, stack-copyable via `.duplicate()`, bit-deterministic across Native & Browser WASM32).
-@derive(Eq, Show)
+@derive(Eq)
 pub struct CoopState {
     pub tick: u32
     pub p0_x: f32
@@ -363,12 +364,12 @@ pub fn CoopState.step(mut s: CoopState, in0: NetInputFrame, in1: NetInputFrame) 
         s.p1_z = s.p1_z + dz * half_push
     }
 
-    // Co-op auto/button plasma fire (fires on BTN_FIRE or continuous combat cadence)
-    if ((in0.buttons & BTN_FIRE) != 0u8 || (s.tick % 24u32) == 6u32) && s.p0_fire_cd <= 0.0f32 {
+    // Co-op auto/button primary attack (fires on BTN_LMB_ATTACK or continuous combat cadence)
+    if ((in0.buttons & BTN_LMB_ATTACK) != 0u16 || (s.tick % 24u32) == 6u32) && s.p0_fire_cd <= 0.0f32 {
         fire_coop_bolt(mut s, 0u8, s.p0_x, s.p0_z, s.p0_yaw)
         s.p0_fire_cd = 0.24f32
     }
-    if ((in1.buttons & BTN_FIRE) != 0u8 || (s.tick % 24u32) == 18u32) && s.p1_fire_cd <= 0.0f32 {
+    if ((in1.buttons & BTN_LMB_ATTACK) != 0u16 || (s.tick % 24u32) == 18u32) && s.p1_fire_cd <= 0.0f32 {
         fire_coop_bolt(mut s, 1u8, s.p1_x, s.p1_z, s.p1_yaw)
         s.p1_fire_cd = 0.24f32
     }
@@ -560,8 +561,8 @@ pub fn CoopState.checksum(s: CoopState) -> u64 {
     h
 }
 
-/// 8-tick redundant sliding-window input bundle (wire-encodes to `<= 52 bytes`, fits in 1 cache line!).
-@derive(Eq, Show)
+/// 8-tick redundant sliding-window Action-RPG input bundle (wire-encodes to `<= 76 bytes`!).
+@derive(Eq)
 pub struct RedundantInputPacket {
     pub sender_player: u8
     pub count: u8
@@ -573,7 +574,7 @@ pub fn RedundantInputPacket.duplicate(p: RedundantInputPacket) -> RedundantInput
 }
 
 pub fn RedundantInputPacket.empty(sender_player: u8) -> RedundantInputPacket {
-    let z = NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
+    let z = NetInputFrame.zero(0u32)
     RedundantInputPacket { sender_player, count: 0u8, frames: [z, z, z, z, z, z, z, z] }
 }
 
@@ -591,7 +592,7 @@ priv fn read_u32_le(data: [u8], off: u64) -> u32 {
         | (data[off + 3u64].to_u32() << 24u32)
 }
 
-/// Encodes an 8-tick `RedundantInputPacket` + `ack_tick` into `out` (`12 + 5 * count <= 52` bytes, 0 allocs).
+/// Encodes an 8-tick `RedundantInputPacket` + `ack_tick` into `out` (`12 + 8 * count <= 76` bytes, 0 allocs).
 pub fn encode_redundant_packet(pkt: RedundantInputPacket, ack_tick: u32, mut out: [u8]) -> u32 {
     let raw_cnt = std.num.min(pkt.count.to_u64(), COOP_REDUNDANT_WINDOW.to_u64())
     if out.len() < 12u64 { return 0u32 }
@@ -608,47 +609,59 @@ pub fn encode_redundant_packet(pkt: RedundantInputPacket, ack_tick: u32, mut out
         let f = pkt.frames[i]
         let delta = base_tick - f.tick
         if delta > 255u32 { continue }
-        if pos + 5u64 > out.len() { break }
+        if pos + 8u64 > out.len() { break }
+        let b_lo = (f.buttons & 0xFFu16).to_u8()
+        let b_hi_op = (((f.buttons >> 8u16) & 0x0Fu16) | ((f.rpg_cmd_op.to_u16() & 0x0Fu16) << 4u16)).to_u8()
         out[pos + 0u64] = delta.to_u8()
         out[pos + 1u64] = f.move_x_q.to_u8()
         out[pos + 2u64] = f.move_z_q.to_u8()
-        out[pos + 3u64] = f.buttons
-        out[pos + 4u64] = f.subtick_frac
-        pos += 5u64
+        out[pos + 3u64] = f.aim_yaw_q.to_u8()
+        out[pos + 4u64] = f.aim_dist_q
+        out[pos + 5u64] = b_lo
+        out[pos + 6u64] = b_hi_op
+        out[pos + 7u64] = f.rpg_cmd_arg
+        pos += 8u64
         written += 1u64
     }
 
     out[0] = WIRE_MSG_INPUT_BUNDLE
     out[1] = pkt.sender_player
     out[2] = written.to_u8()
-    out[3] = 0u8
+    out[3] = 1u8
     write_u32_le(mut out, 4u64, base_tick)
     write_u32_le(mut out, 8u64, ack_tick)
     pos.to_u32()
 }
 
-/// Decodes a wire-packed redundant input packet (`<= 52B`), returning `(RedundantInputPacket, ack_tick)`.
+/// Decodes a Wave 9 wire-packed redundant input packet (`<= 76B`), returning `(RedundantInputPacket, ack_tick)`.
 pub fn decode_redundant_packet(data: [u8]) -> Option<(RedundantInputPacket, u32)> {
     if data.len() < 12u64 || data[0] != WIRE_MSG_INPUT_BUNDLE { return .None }
     let sender = data[1]
     let cnt = data[2].to_u64()
     if sender >= MAX_COOP_PLAYERS.to_u8() || cnt > COOP_REDUNDANT_WINDOW.to_u64() { return .None }
-    if data.len() < 12u64 + cnt * 5u64 { return .None }
+    if data.len() < 12u64 + cnt * 8u64 { return .None }
 
     let base_tick = read_u32_le(data, 4u64)
     let ack_tick = read_u32_le(data, 8u64)
     let pkt = RedundantInputPacket.empty(sender)
     let valid: u64 = 0u64
     for i in 0..cnt {
-        let off = 12u64 + i * 5u64
+        let off = 12u64 + i * 8u64
         let delta = data[off + 0u64].to_u32()
         if delta > base_tick { continue }
+        let b_lo = data[off + 5u64].to_u16()
+        let b_hi_op = data[off + 6u64]
+        let buttons = b_lo | ((b_hi_op & 0x0Fu8).to_u16() << 8u16)
+        let rpg_cmd_op = (b_hi_op >> 4u8) & 0x0Fu8
         pkt.frames[valid] = NetInputFrame {
             tick: base_tick - delta,
             move_x_q: data[off + 1u64].to_i8(),
             move_z_q: data[off + 2u64].to_i8(),
-            buttons: data[off + 3u64],
-            subtick_frac: data[off + 4u64],
+            aim_yaw_q: data[off + 3u64].to_i8(),
+            aim_dist_q: data[off + 4u64],
+            buttons,
+            rpg_cmd_op,
+            rpg_cmd_arg: data[off + 7u64],
         }
         valid += 1u64
     }
@@ -682,7 +695,7 @@ pub struct RollbackPeer {
 
 pub fn RollbackPeer.new_seeded(local_player: u8, seed: u64) -> RollbackPeer {
     let init = CoopState.initial_seeded(seed)
-    let zero_in = NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
+    let zero_in = NetInputFrame.zero(0u32)
     let ring = Vec.with_capacity<CoopState>(64u64)
     for _ in 0..64u64 {
         ring.push(init.duplicate())
@@ -774,43 +787,55 @@ pub fn RollbackPeer.pack_latest_packet(peer: RollbackPeer) -> RedundantInputPack
     pkt
 }
 
+priv fn predict_remote_frame(tick: u32, prev: NetInputFrame) -> NetInputFrame {
+    NetInputFrame {
+        tick,
+        move_x_q: prev.move_x_q,
+        move_z_q: prev.move_z_q,
+        aim_yaw_q: prev.aim_yaw_q,
+        aim_dist_q: prev.aim_dist_q,
+        buttons: prev.buttons,
+        rpg_cmd_op: RPG_CMD_NONE,
+        rpg_cmd_arg: 0u8,
+    }
+}
+
+/// Predicts the unconfirmed remote player's input at `rt` from `rt - 1` (never hold-predicting one-shot rpg_cmd!).
+priv fn fill_unconfirmed_remote(mut peer: RollbackPeer, rt: u32) {
+    let sl = ring_slot(rt)
+    if peer.local_player == 0u8 {
+        if peer.p1_confirmed_tick[sl] != rt {
+            peer.p1_inputs[sl] = if rt > 0u32 {
+                predict_remote_frame(rt, peer.p1_inputs[ring_slot(rt - 1u32)])
+            } else {
+                NetInputFrame.zero(rt)
+            }
+        }
+    } else {
+        if peer.p0_confirmed_tick[sl] != rt {
+            peer.p0_inputs[sl] = if rt > 0u32 {
+                predict_remote_frame(rt, peer.p0_inputs[ring_slot(rt - 1u32)])
+            } else {
+                NetInputFrame.zero(rt)
+            }
+        }
+    }
+}
+
 /// Advances local simulation by 1 tick with 0 ms perceived input lag, returning an 8-tick redundant packet.
 pub fn RollbackPeer.advance_local_tick(mut peer: RollbackPeer, local_in: NetInputFrame) -> RedundantInputPacket {
     let t = peer.current_tick
     let slot = ring_slot(t)
     peer.state_ring[slot] = peer.state.duplicate()
 
-    let zero_in = NetInputFrame { tick: t, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
     if peer.local_player == 0u8 {
         peer.p0_inputs[slot] = local_in
         peer.p0_confirmed_tick[slot] = t
-        if peer.p1_confirmed_tick[slot] != t {
-            // Predict remote peer continues last known input (zero-latency hold prediction)
-            if t > 0u32 {
-                let pred = peer.p1_inputs[ring_slot(t - 1u32)]
-                peer.p1_inputs[slot] = NetInputFrame {
-                    tick: t, move_x_q: pred.move_x_q, move_z_q: pred.move_z_q,
-                    buttons: pred.buttons, subtick_frac: pred.subtick_frac,
-                }
-            } else {
-                peer.p1_inputs[slot] = zero_in
-            }
-        }
     } else {
         peer.p1_inputs[slot] = local_in
         peer.p1_confirmed_tick[slot] = t
-        if peer.p0_confirmed_tick[slot] != t {
-            if t > 0u32 {
-                let pred = peer.p0_inputs[ring_slot(t - 1u32)]
-                peer.p0_inputs[slot] = NetInputFrame {
-                    tick: t, move_x_q: pred.move_x_q, move_z_q: pred.move_z_q,
-                    buttons: pred.buttons, subtick_frac: pred.subtick_frac,
-                }
-            } else {
-                peer.p0_inputs[slot] = zero_in
-            }
-        }
     }
+    fill_unconfirmed_remote(mut peer, t)
 
     peer.state.step(peer.p0_inputs[slot], peer.p1_inputs[slot])
     peer.current_tick = t + 1u32
@@ -878,27 +903,7 @@ pub fn RollbackPeer.receive_remote_packet(mut peer: RollbackPeer, pkt: Redundant
         while rt < peer.current_tick {
             let sl = ring_slot(rt)
             // Re-predict unconfirmed remote inputs from updated prior tick so rollback never uses stale predictions
-            if peer.local_player == 0u8 && peer.p1_confirmed_tick[sl] != rt {
-                if rt > 0u32 {
-                    let pred = peer.p1_inputs[ring_slot(rt - 1u32)]
-                    peer.p1_inputs[sl] = NetInputFrame {
-                        tick: rt, move_x_q: pred.move_x_q, move_z_q: pred.move_z_q,
-                        buttons: pred.buttons, subtick_frac: pred.subtick_frac,
-                    }
-                } else {
-                    peer.p1_inputs[sl] = NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
-                }
-            } else if peer.local_player == 1u8 && peer.p0_confirmed_tick[sl] != rt {
-                if rt > 0u32 {
-                    let pred = peer.p0_inputs[ring_slot(rt - 1u32)]
-                    peer.p0_inputs[sl] = NetInputFrame {
-                        tick: rt, move_x_q: pred.move_x_q, move_z_q: pred.move_z_q,
-                        buttons: pred.buttons, subtick_frac: pred.subtick_frac,
-                    }
-                } else {
-                    peer.p0_inputs[sl] = NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
-                }
-            }
+            fill_unconfirmed_remote(mut peer, rt)
             peer.state_ring[sl] = sim.duplicate()
             sim.step(peer.p0_inputs[sl], peer.p1_inputs[sl])
             rt += 1u32

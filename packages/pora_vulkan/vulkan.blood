@@ -105,7 +105,7 @@ pub const VK_WIN_BACKEND_WAYLAND: u32 = 2u32
 pub const VK_WIN_BACKEND_X11: u32 = 3u32
 pub const VK_WIN_BACKEND_HEADLESS: u32 = 4u32
 
-/// Cross-OS interactive window input packet (32 bytes, C-aligned, byte-identical to `pora_metal.WindowInput`).
+/// Cross-OS interactive window input packet (52 bytes, C-aligned, byte-identical to `pora_metal.WindowInput`).
 @repr(C)
 @derive(Copy, Eq, Show)
 pub struct VulkanWindowInput {
@@ -117,6 +117,11 @@ pub struct VulkanWindowInput {
     pub quit_requested: u32
     pub width: u32
     pub height: u32
+    pub cursor_ndc_x: f32
+    pub cursor_ndc_y: f32
+    pub buttons: u32
+    pub rpg_cmd_op: u32
+    pub rpg_cmd_arg: u32
 }
 
 pub fn VulkanWindowInput.zeroed(width: u32, height: u32) -> VulkanWindowInput {
@@ -129,6 +134,11 @@ pub fn VulkanWindowInput.zeroed(width: u32, height: u32) -> VulkanWindowInput {
         quit_requested: 0u32,
         width,
         height,
+        cursor_ndc_x: 0.0f32,
+        cursor_ndc_y: 0.0f32,
+        buttons: 0u32,
+        rpg_cmd_op: 0u32,
+        rpg_cmd_arg: 0u32,
     }
 }
 

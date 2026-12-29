@@ -86,32 +86,49 @@ test "rollback_zero_desync_under_120ms_rtt_25ms_jitter_15pct_loss_and_ooo" {
     let peer1 = RollbackPeer.new(1u8)
     let q_0_to_1 = Vec.with_capacity<InFlightPkt>(512u64)
     let q_1_to_0 = Vec.with_capacity<InFlightPkt>(512u64)
-    let wire_buf = Vec.filled<u8>(64u64, 0u8)
+    let wire_buf = Vec.filled<u8>(96u64, 0u8)
     let rng = pora_math.Rng.new(424242u64)
+
+    // Verify Wave 9 12B NetInputFrame POD & 8B/frame wire round-trip (aim + buttons + rpg_cmd)
+    assert(std.mem.size_of<NetInputFrame>() == 12u64)
+    let arpg_f = NetInputFrame.from_arpg(
+        42u32, 0.5f32, -0.75f32, 1.25f32, 9.5f32,
+        BTN_LMB_ATTACK | BTN_SKILL_3 | BTN_FLASK,
+        RPG_CMD_UNLOCK_SKILL_NODE, 7u8,
+    )
+    let arpg_p = make_single_pkt(0u8, arpg_f)
+    let arpg_n = encode_redundant_packet(arpg_p, 41u32, mut wire_buf.slice_mut(0u64, 96u64))
+    assert(arpg_n == 20u32)
+    if decode_redundant_packet(wire_buf[0..20]) is .Some((dec_p, dec_a)) {
+        assert(dec_a == 41u32 && dec_p.count == 1u8 && dec_p.frames[0] == arpg_f)
+        assert(dec_p.frames[0].rpg_cmd_op == RPG_CMD_UNLOCK_SKILL_NODE && dec_p.frames[0].rpg_cmd_arg == 7u8)
+    } else {
+        assert(false)
+    }
 
     // Simulate 300 ticks (5 full seconds of 2-player co-op combat) over harsh Wi-Fi:
     //   - 120 ms RTT (~4 ticks one-way base latency)
     //   - 25 ms jitter (+/- 2 ticks -> frequent out-of-order delivery!)
     //   - 15% packet drop rate!
-    //   - Every packet serialized through the <= 52B 8-tick wire codec with 0 heap allocs!
+    //   - Every packet serialized through the <= 76B 8-tick wire codec with 0 heap allocs!
     for t in 0..300u32 {
         let a0 = t.to_f32() * 0.08f32
         let (s0, c0) = std.f32.sin_cos(a0)
-        let btn0: u8 = BTN_FIRE | (if (t % 40u32) == 10u32 { BTN_DASH } else { 0u8 })
+        let btn0: u16 = BTN_LMB_ATTACK | (if (t % 40u32) == 10u32 { BTN_SKILL_1 } else { 0u16 })
         let in0 = NetInputFrame.from_analog(t, c0, s0, btn0, 0.5f32)
 
         let a1 = t.to_f32() * 0.11f32 + 1.2f32
         let (s1, c1) = std.f32.sin_cos(a1)
-        let btn1: u8 = BTN_FIRE | (if (t % 55u32) == 20u32 { BTN_DASH } else { 0u8 })
+        let btn1: u16 = BTN_LMB_ATTACK | (if (t % 55u32) == 20u32 { BTN_SKILL_1 } else { 0u16 })
         let in1 = NetInputFrame.from_analog(t, -s1, c1, btn1, 0.25f32)
 
         // Both peers advance immediately with 0 ms local lag and 0 heap allocations!
         let pkt0 = step_peer_zero_alloc(mut peer0, in0)
         let pkt1 = step_peer_zero_alloc(mut peer1, in1)
 
-        // Verify 8-tick redundant wire encoding fits strictly within 52B <= 64B and zero-allocs!
-        let wlen0 = wire_roundtrip_zero_alloc(pkt0, peer0.confirmed_tick, mut wire_buf.slice_mut(0u64, 64u64))
-        assert(wlen0 >= 17u32 && wlen0 <= REDUNDANT_WIRE_MAX_BYTES)
+        // Verify 8-tick redundant wire encoding fits strictly within 76B and zero-allocs!
+        let wlen0 = wire_roundtrip_zero_alloc(pkt0, peer0.confirmed_tick, mut wire_buf.slice_mut(0u64, 96u64))
+        assert(wlen0 >= 20u32 && wlen0 <= REDUNDANT_WIRE_MAX_BYTES)
 
         // Enqueue with 15% packet loss + 3..6 tick jittered delay (causes out-of-order arrival!)
         if rng.next_f32() > 0.15f32 {
@@ -263,8 +280,8 @@ test "lobby_room_codes_handshake_clock_sync_and_desync_diagnostics" {
     let p0 = RollbackPeer.new_seeded(0u8, rc1.seed())
     let p1 = RollbackPeer.new_seeded(1u8, rc1.seed())
     for t in 0..20u32 {
-        let f0 = NetInputFrame.from_analog(t, 0.5f32, -0.3f32, BTN_FIRE, 0.0f32)
-        let f1 = NetInputFrame.from_analog(t, -0.4f32, 0.6f32, 0u8, 0.0f32)
+        let f0 = NetInputFrame.from_analog(t, 0.5f32, -0.3f32, BTN_LMB_ATTACK, 0.0f32)
+        let f1 = NetInputFrame.from_analog(t, -0.4f32, 0.6f32, 0u16, 0.0f32)
         let pkt0 = p0.advance_local_tick(f0)
         let pkt1 = p1.advance_local_tick(f1)
         p1.receive_remote_packet_with_ack(pkt0, p0.confirmed_tick)
@@ -302,8 +319,8 @@ test "ack_guided_burst_loss_recovery_beyond_8_ticks" {
     // Drop 12 consecutive packets from p0 -> p1 (exceeding the 8-tick window!),
     // while p1's acks reach p0 -> p0's ack-guided packer automatically recovers ticks 10..21!
     for t in 0..40u32 {
-        let in0 = NetInputFrame.from_analog(t, 0.8f32, -0.2f32, BTN_FIRE, 0.0f32)
-        let in1 = NetInputFrame.from_analog(t, -0.5f32, 0.7f32, 0u8, 0.0f32)
+        let in0 = NetInputFrame.from_analog(t, 0.8f32, -0.2f32, BTN_LMB_ATTACK, 0.0f32)
+        let in1 = NetInputFrame.from_analog(t, -0.5f32, 0.7f32, 0u16, 0.0f32)
         let pkt0 = p0.advance_local_tick(in0)
         let pkt1 = p1.advance_local_tick(in1)
         p0.receive_remote_packet_with_ack(pkt1, p1.confirmed_tick)
@@ -322,8 +339,8 @@ test "ring_wrap_stops_confirmed_frontier_on_dropped_tick_and_hardens_malformed_p
 
     // Run past the 64-slot ring wrap (ticks 0..78); withhold peer1's input for tick 70!
     for t in 0..78u32 {
-        let in0 = NetInputFrame.from_analog(t, 0.5f32, -0.25f32, 0u8, 0.0f32)
-        let in1 = NetInputFrame.from_analog(t, -0.4f32, if t >= 70u32 { 0.9f32 } else { -0.3f32 }, 0u8, 0.0f32)
+        let in0 = NetInputFrame.from_analog(t, 0.5f32, -0.25f32, 0u16, 0.0f32)
+        let in1 = NetInputFrame.from_analog(t, -0.4f32, if t >= 70u32 { 0.9f32 } else { -0.3f32 }, 0u16, 0.0f32)
         let pkt0 = step_peer_zero_alloc(mut peer0, in0)
         let pkt1 = step_peer_zero_alloc(mut peer1, in1)
         peer1.receive_remote_packet(pkt0)
@@ -345,13 +362,13 @@ test "ring_wrap_stops_confirmed_frontier_on_dropped_tick_and_hardens_malformed_p
         count: 255u8,
         frames: held_pkt70.frames,
     }
-    let far_in = NetInputFrame.from_analog(peer0.current_tick + 30u32, 1.0f32, 1.0f32, BTN_DASH, 0.0f32)
+    let far_in = NetInputFrame.from_analog(peer0.current_tick + 30u32, 1.0f32, 1.0f32, BTN_SKILL_1, 0.0f32)
     let bad_future = RedundantInputPacket {
         sender_player: 1u8,
         count: 255u8,
         frames: [
-            NetInputFrame.from_analog(peer0.current_tick + 64u32, 1.0f32, 1.0f32, BTN_DASH, 0.0f32),
-            NetInputFrame.from_analog(peer0.current_tick + 20u32, 1.0f32, 1.0f32, BTN_DASH, 0.0f32),
+            NetInputFrame.from_analog(peer0.current_tick + 64u32, 1.0f32, 1.0f32, BTN_SKILL_1, 0.0f32),
+            NetInputFrame.from_analog(peer0.current_tick + 20u32, 1.0f32, 1.0f32, BTN_SKILL_1, 0.0f32),
             far_in, far_in, far_in, far_in, far_in, far_in,
         ],
     }

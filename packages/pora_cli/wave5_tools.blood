@@ -236,7 +236,7 @@ priv struct DelayedWirePacket {
     pub from_peer: u8
     pub len: u32
     pub ack_tick: u32
-    pub bytes: [u8; 64]
+    pub bytes: [u8; 96]
 }
 
 /// 13. `pora_net_inspect`: Inspects live/deterministic `pora_net` 2-peer rollback & lobby session
@@ -312,11 +312,11 @@ pub fn run_net_inspect_json(
         // Advance both peers with distinct deterministic combat inputs
         let ang0 = t.to_f32() * 0.08f32
         let (s0, c0) = std.f32.sin_cos(ang0)
-        let b0_mask = (if (t % 40u32) == 10u32 { 1u8 } else { 0u8 }) | (if (t % 12u32) == 0u32 { 2u8 } else { 0u8 })
+        let b0_mask: u16 = (if (t % 40u32) == 10u32 { pora_net.BTN_SKILL_1 } else { 0u16 }) | (if (t % 12u32) == 0u32 { pora_net.BTN_LMB_ATTACK } else { 0u16 })
         let in0 = pora_net.NetInputFrame.from_analog(t, c0, s0, b0_mask, 0.0f32)
         let ang1 = t.to_f32() * -0.07f32 + 1.2f32
         let (s1, c1) = std.f32.sin_cos(ang1)
-        let b1_mask = (if (t % 45u32) == 22u32 { 1u8 } else { 0u8 }) | (if (t % 14u32) == 5u32 { 2u8 } else { 0u8 })
+        let b1_mask: u16 = (if (t % 45u32) == 22u32 { pora_net.BTN_SKILL_1 } else { 0u16 }) | (if (t % 14u32) == 5u32 { pora_net.BTN_LMB_ATTACK } else { 0u16 })
         let in1 = pora_net.NetInputFrame.from_analog(t, c1, s1, b1_mask, 0.0f32)
 
         let pkt0 = p0.advance_local_tick(in0)
@@ -324,7 +324,7 @@ pub fn run_net_inspect_json(
 
         // Enqueue P0 -> P1 unless dropped by simulated packet loss
         if rng.next_f32() >= loss_prob || t + 6u32 >= ticks {
-            let b0 = [0u8; 64]
+            let b0 = [0u8; 96]
             let n0 = pora_net.encode_redundant_packet(pkt0, p0.confirmed_tick, mut b0)
             let jit = if jitter_ticks > 0u32 { (rng.next_u64() % (jitter_ticks.to_u64() + 1u64)).to_u32() } else { 0u32 }
             queue.push(DelayedWirePacket {
@@ -334,7 +334,7 @@ pub fn run_net_inspect_json(
         }
         // Enqueue P1 -> P0
         if rng.next_f32() >= loss_prob || t + 6u32 >= ticks {
-            let b1 = [0u8; 64]
+            let b1 = [0u8; 96]
             let n1 = pora_net.encode_redundant_packet(pkt1, p1.confirmed_tick, mut b1)
             let jit = if jitter_ticks > 0u32 { (rng.next_u64() % (jitter_ticks.to_u64() + 1u64)).to_u32() } else { 0u32 }
             queue.push(DelayedWirePacket {

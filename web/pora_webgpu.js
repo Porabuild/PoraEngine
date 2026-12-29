@@ -2476,9 +2476,9 @@ async function boot() {
   const lPtr = ex.blood_alloc(MAX_LIGHTS * 8 * 4, 16) >>> 0;
   const sPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
   const aPtr = ex.blood_alloc(64 * 4 * 4, 16) >>> 0;
-  const pktOutPtr = ex.blood_alloc(64, 16) >>> 0;
+  const pktOutPtr = ex.blood_alloc(96, 16) >>> 0;
   const pktInPtr = ex.blood_alloc(128, 16) >>> 0;
-  const pktReplyPtr = ex.blood_alloc(64, 16) >>> 0;
+  const pktReplyPtr = ex.blood_alloc(96, 16) >>> 0;
   const mPtr = ex.blood_alloc(20 * 4, 16) >>> 0;
   const csPtr = ex.blood_alloc(4 * 4, 16) >>> 0;
   const dynVPtr = ex.blood_alloc(DYN_MESH_VERTS * 8 * 4, 16) >>> 0;
@@ -2759,7 +2759,7 @@ async function boot() {
       if (!coopActive || coopHandle === 0n || bytes.byteLength > 128) return;
       new Uint8Array(ex.memory.buffer, pktInPtr, bytes.byteLength).set(bytes);
       const nowMs = Math.floor(performance.now()) >>> 0;
-      const res = ex.pora_web_coop_recv(coopHandle, pktInPtr, bytes.byteLength, nowMs, pktReplyPtr, 64) >>> 0;
+      const res = ex.pora_web_coop_recv(coopHandle, pktInPtr, bytes.byteLength, nowMs, pktReplyPtr, 96) >>> 0;
       const replyLen = res >>> 8;
       if (replyLen > 0) {
         sendWasmPacket(pktReplyPtr, replyLen);
@@ -2975,7 +2975,7 @@ async function boot() {
     },
     sendTailPacket: () => {
       if (!coopActive || coopHandle === 0n) return;
-      const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 64) >>> 0;
+      const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 96) >>> 0;
       sendWasmPacket(pktOutPtr, n);
     },
     leave: () => netClient.leaveRoom(),
@@ -2998,15 +2998,15 @@ async function boot() {
       if (snap.confirmedTick < coopTargetTicks) {
         coopTailRetryTick++;
         if (coopTailRetryTick === 1 || (coopTailRetryTick % 3) === 0) {
-          const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 64) >>> 0;
+          const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 96) >>> 0;
           sendWasmPacket(pktOutPtr, n);
         }
       } else if (coopFinalAckBursts < 3) {
         coopTailRetryTick++;
         if (coopFinalAckBursts === 0 || (coopTailRetryTick % 3) === 0) {
-          const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 64) >>> 0;
+          const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 96) >>> 0;
           sendWasmPacket(pktOutPtr, n);
-          const an = ex.pora_web_coop_make_audit(coopHandle, pktOutPtr, 64) >>> 0;
+          const an = ex.pora_web_coop_make_audit(coopHandle, pktOutPtr, 96) >>> 0;
           sendWasmPacket(pktOutPtr, an);
           coopFinalAckBursts++;
         }
@@ -3016,24 +3016,24 @@ async function boot() {
 
     // Respect GGPO 48-tick prediction cap: if stalled by extreme blackout, resend recovery packet
     if (ex.pora_web_coop_can_predict(coopHandle) === 0) {
-      const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 64) >>> 0;
+      const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 96) >>> 0;
       sendWasmPacket(pktOutPtr, n);
       return;
     }
 
-    let mx = 0, mz = 0, buttons = 2;
+    let mx = 0, mz = 0, buttons = 1;
     if (coopScriptMode) {
       const sc = getScriptedInput(netClient.slot, snap.localTick);
       mx = sc.mx; mz = sc.mz; buttons = sc.buttons;
     } else {
       mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
       mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
-      const dash = keys.has("Space") ? 1 : 0;
-      const fire = keys.has("KeyF") ? 2 : 0;
+      const dash = keys.has("Space") ? 4 : 0;
+      const fire = keys.has("KeyF") ? 1 : 0;
       buttons = dash | fire;
     }
 
-    const pktLen = ex.pora_web_coop_step(coopHandle, mx, mz, buttons, pktOutPtr, 64) >>> 0;
+    const pktLen = ex.pora_web_coop_step(coopHandle, mx, mz, buttons, pktOutPtr, 96) >>> 0;
     sendWasmPacket(pktOutPtr, pktLen);
 
     const nEv = ex.pora_web_coop_copy_audio_events(coopHandle, aPtr, 64 * 4) >>> 0;
@@ -3045,7 +3045,7 @@ async function boot() {
     const post = getCoopSnapshot();
     if (post.confirmedTick >= coopLastAuditTick + 30) {
       coopLastAuditTick = post.confirmedTick;
-      const an = ex.pora_web_coop_make_audit(coopHandle, pktOutPtr, 64) >>> 0;
+      const an = ex.pora_web_coop_make_audit(coopHandle, pktOutPtr, 96) >>> 0;
       sendWasmPacket(pktOutPtr, an);
     }
   };
@@ -3070,7 +3070,7 @@ async function boot() {
       // Periodic clock-sync ping every 250ms (stop spamming pings once confirmed parity snapshot is frozen)
       if (!coopRenderConfirmed && now - coopLastPingMs >= 250) {
         coopLastPingMs = now;
-        const pn = ex.pora_web_coop_make_ping(coopHandle, Math.floor(now) >>> 0, pktOutPtr, 64) >>> 0;
+        const pn = ex.pora_web_coop_make_ping(coopHandle, Math.floor(now) >>> 0, pktOutPtr, 96) >>> 0;
         sendWasmPacket(pktOutPtr, pn);
       }
 

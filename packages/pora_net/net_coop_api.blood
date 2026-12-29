@@ -15,7 +15,7 @@ pub enum TransportKind {
 }
 
 /// Single player input tagged with slot index and connection status.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct CoopPlayerInput {
     pub player_id: u8
     pub connected: bool
@@ -23,7 +23,7 @@ pub struct CoopPlayerInput {
 }
 
 /// Fixed-size 4-player deterministic tick input batch (zero heap allocations).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct CoopTickBatch {
     pub tick: u32
     pub player_count: u8
@@ -31,7 +31,7 @@ pub struct CoopTickBatch {
 }
 
 pub fn CoopTickBatch.empty(tick: u32) -> CoopTickBatch {
-    let z = NetInputFrame { tick, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
+    let z = NetInputFrame.zero(tick)
     CoopTickBatch {
         tick,
         player_count: 2u8,
@@ -40,7 +40,7 @@ pub fn CoopTickBatch.empty(tick: u32) -> CoopTickBatch {
 }
 
 /// Deterministic per-player co-op pose snapshot for rollback ring storage & delta sync.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct CoopPlayerPose {
     pub player_id: u8
     pub alive: bool
@@ -84,7 +84,7 @@ pub fn CoopPlayerPose.mix_checksum(p: CoopPlayerPose, hash: u64) -> u64 {
 }
 
 /// Live multiplayer transport & rollback telemetry exposed to Web HUD & `pora mcp`.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct CoopNetMetrics {
     pub transport: TransportKind
     pub connected_peers: u32
@@ -158,28 +158,28 @@ pub fn CoopScriptKind.from_u32(id: u32) -> CoopScriptKind {
     else { .None }
 }
 
-/// Returns canonical analog `(move_x, move_z, buttons)` for `(kind, slot, tick)` per Wave 6 ABI §4.
-pub fn coop_script_analog(kind: CoopScriptKind, slot: u8, tick: u32) -> (f32, f32, u8) {
+/// Returns canonical analog `(move_x, move_z, buttons)` for `(kind, slot, tick)` per Wave 9 ABI §4.
+pub fn coop_script_analog(kind: CoopScriptKind, slot: u8, tick: u32) -> (f32, f32, u16) {
     match kind {
-        .None => (0.0f32, 0.0f32, 0u8)
+        .None => (0.0f32, 0.0f32, 0u16)
         .SoakV1 => {
             if slot == 0u8 {
                 let a = tick.to_f32() * 0.08f32
                 let (sa, ca) = std.f32.sin_cos(a)
-                let dash: u8 = if (tick % 40u32) == 10u32 { BTN_DASH } else { 0u8 }
-                (ca, sa, BTN_FIRE | dash)
+                let dash: u16 = if (tick % 40u32) == 10u32 { BTN_SKILL_1 } else { 0u16 }
+                (ca, sa, BTN_LMB_ATTACK | dash)
             } else {
                 let a = tick.to_f32() * 0.11f32 + 1.2f32
                 let (sa, ca) = std.f32.sin_cos(a)
-                let dash: u8 = if (tick % 55u32) == 20u32 { BTN_DASH } else { 0u8 }
-                (-sa, ca, BTN_FIRE | dash)
+                let dash: u16 = if (tick % 55u32) == 20u32 { BTN_SKILL_1 } else { 0u16 }
+                (-sa, ca, BTN_LMB_ATTACK | dash)
             }
         }
         .Circle => {
             let phase = if slot == 0u8 { 0.0f32 } else { std.f32.PI }
             let a = tick.to_f32() * 0.06f32 + phase
             let (sa, ca) = std.f32.sin_cos(a)
-            (ca, sa, BTN_FIRE)
+            (ca, sa, BTN_LMB_ATTACK)
         }
     }
 }
