@@ -1702,14 +1702,21 @@ static int encode_wave5_frame(
                     w_to_pool[w_cnt] = pcid;
                     w_cnt++;
                 } else {
-                    // Capacity overflow guard: conservatively mark truncated cluster visible so zero geometry drops!
-                    cl_args[pcid] = (MTLDrawIndexedPrimitivesIndirectArguments){
-                        .indexCount = (uint32_t)pool_clusters[pcid].index_lod_err[1],
-                        .instanceCount = counts[m],
-                        .indexStart = (uint32_t)pool_clusters[pcid].index_lod_err[0],
-                        .baseVertex = 0,
-                        .baseInstance = 0,
-                    };
+                    // Capacity overflow guard: conservatively mark truncated LOD 0 cluster visible
+                    // without drawing coarse LOD 1+ parent clusters coplanar on top of LOD 0!
+                    uint32_t c_start = (uint32_t)pool_clusters[pcid].index_lod_err[0];
+                    uint32_t c_cnt = (uint32_t)pool_clusters[pcid].index_lod_err[1];
+                    uint32_t m_start = mesh_descs[m].first_index;
+                    uint32_t m_end = m_start + mesh_descs[m].index_count;
+                    if (mesh_descs[m].index_count == 0u || (c_start >= m_start && (c_start + c_cnt) <= m_end)) {
+                        cl_args[pcid] = (MTLDrawIndexedPrimitivesIndirectArguments){
+                            .indexCount = c_cnt,
+                            .instanceCount = counts[m],
+                            .indexStart = c_start,
+                            .baseVertex = 0,
+                            .baseInstance = 0,
+                        };
+                    }
                 }
             }
         }
@@ -1914,25 +1921,14 @@ static int encode_wave5_frame(
                 bool is_floor = (m == 5u);
                 if ((pass_ord == 0u && is_floor) || (pass_ord == 1u && !is_floor)) continue;
                 [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
-                uint32_t fc = mesh_descs[m].first_cluster;
-                uint32_t cc = mesh_descs[m].cluster_count;
-                if (cc > 0u && fc + cc <= pool_cluster_count && w_cnt > 0u) {
-                    for (uint32_t ci = 0; ci < cc; ci++) {
-                        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                         indexType:MTLIndexTypeUInt32
-                                       indexBuffer:active_ibuf
-                                 indexBufferOffset:0
-                                    indirectBuffer:slot->cluster_indirect_args_buf
-                              indirectBufferOffset:(NSUInteger)(fc + ci) * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
-                    }
-                } else {
-                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                     indexType:MTLIndexTypeUInt32
-                                   indexBuffer:active_ibuf
-                             indexBufferOffset:0
-                                indirectBuffer:slot->indirect_draw_args_buf
-                          indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
-                }
+                // Use GPU-built per-mesh LOD 0 indirect args (matching Vulkan/DX12/WebGPU) so instanced meshes
+                // neither Z-fight coplanar LOD 0 + LOD 1 clusters nor drop thin DAG-promoted LOD 0 clusters!
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexType:MTLIndexTypeUInt32
+                               indexBuffer:active_ibuf
+                         indexBufferOffset:0
+                            indirectBuffer:slot->indirect_draw_args_buf
+                      indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
             }
         }
         [enc endEncoding];
@@ -2154,25 +2150,13 @@ static int encode_wave5_frame(
                 bool is_floor = (m == 5u);
                 if ((pass_ord == 0u && is_floor) || (pass_ord == 1u && !is_floor)) continue;
                 [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
-                uint32_t fc = mesh_descs[m].first_cluster;
-                uint32_t cc = mesh_descs[m].cluster_count;
-                if (cc > 0u && fc + cc <= pool_cluster_count && w_cnt > 0u) {
-                    for (uint32_t ci = 0; ci < cc; ci++) {
-                        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                         indexType:MTLIndexTypeUInt32
-                                       indexBuffer:active_ibuf
-                                 indexBufferOffset:0
-                                    indirectBuffer:slot->cluster_indirect_args_buf
-                              indirectBufferOffset:(NSUInteger)(fc + ci) * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
-                    }
-                } else {
-                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                     indexType:MTLIndexTypeUInt32
-                                   indexBuffer:active_ibuf
-                             indexBufferOffset:0
-                                indirectBuffer:slot->indirect_draw_args_buf
-                          indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
-                }
+                // Use GPU-built per-mesh LOD 0 indirect args (matching Vulkan/DX12/WebGPU) for bit-exact cross-backend geometry!
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexType:MTLIndexTypeUInt32
+                               indexBuffer:active_ibuf
+                         indexBufferOffset:0
+                            indirectBuffer:slot->indirect_draw_args_buf
+                      indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
             }
         }
         [enc endEncoding];

@@ -67,15 +67,23 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     invert_mat4_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, ivp0, ivp1, ivp2, ivp3);
     float3 P = reconstruct_world_pos(uv, depth01, ivp0, ivp1, ivp2, ivp3);
 
-    // Reconstruct geometric normal from 4-tap depth derivatives; snap flat floor puddles to crisp (0,1,0)
-    int2 pr = int2(min(dpx.x + 2, ddim.x - 1), dpx.y);
-    int2 pd = int2(dpx.x, min(dpx.y + 2, ddim.y - 1));
+    // Edge-preserving geometric normal from 5-tap depth derivatives; snap flat floor puddles to crisp (0,1,0)
+    int2 pl = int2(max(dpx.x - 1, 0), dpx.y);
+    int2 pr = int2(min(dpx.x + 1, ddim.x - 1), dpx.y);
+    int2 pu = int2(dpx.x, max(dpx.y - 1, 0));
+    int2 pd = int2(dpx.x, min(dpx.y + 1, ddim.y - 1));
+    float dl = scene_depth.Load(int3(pl, 0));
     float dr = scene_depth.Load(int3(pr, 0));
+    float du = scene_depth.Load(int3(pu, 0));
     float dd = scene_depth.Load(int3(pd, 0));
     float2 inv_d = float2(1.0 / (float)ddim.x, 1.0 / (float)ddim.y);
-    float3 pos_r = reconstruct_world_pos((float2(pr) + 0.5) * inv_d, dr, ivp0, ivp1, ivp2, ivp3);
-    float3 pos_d = reconstruct_world_pos((float2(pd) + 0.5) * inv_d, dd, ivp0, ivp1, ivp2, ivp3);
-    float3 gn = cross(pos_d - P, pos_r - P);
+    bool pick_l = abs(dl - depth01) * 1.001 + 1e-6 < abs(dr - depth01);
+    bool pick_u = abs(du - depth01) * 1.001 + 1e-6 < abs(dd - depth01);
+    float3 pos_x = reconstruct_world_pos((float2(pick_l ? pl : pr) + 0.5) * inv_d, pick_l ? dl : dr, ivp0, ivp1, ivp2, ivp3);
+    float3 pos_y = reconstruct_world_pos((float2(pick_u ? pu : pd) + 0.5) * inv_d, pick_u ? du : dd, ivp0, ivp1, ivp2, ivp3);
+    float3 dx_n = pick_l ? (P - pos_x) : (pos_x - P);
+    float3 dy_n = pick_u ? (P - pos_y) : (pos_y - P);
+    float3 gn = cross(dy_n, dx_n);
     float gl = length(gn);
     float3 N = (gl > 1e-6) ? (gn / gl) : float3(0.0, 1.0, 0.0);
     if (dot(N, u.camera_pos_time.xyz - P) < 0.0) N = -N;

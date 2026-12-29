@@ -17,10 +17,10 @@ float3 rt_reconstruct_normal(
     int2 full_px, int2 full_dim, float center_d, float3 center_p,
     float4 ivp0, float4 ivp1, float4 ivp2, float4 ivp3
 ) {
-    int2 pl = int2(max(full_px.x - 2, 0), full_px.y);
-    int2 pr = int2(min(full_px.x + 2, full_dim.x - 1), full_px.y);
-    int2 pu = int2(full_px.x, max(full_px.y - 2, 0));
-    int2 pd = int2(full_px.x, min(full_px.y + 2, full_dim.y - 1));
+    int2 pl = int2(max(full_px.x - 1, 0), full_px.y);
+    int2 pr = int2(min(full_px.x + 1, full_dim.x - 1), full_px.y);
+    int2 pu = int2(full_px.x, max(full_px.y - 1, 0));
+    int2 pd = int2(full_px.x, min(full_px.y + 1, full_dim.y - 1));
 
     float dl = scene_depth.Load(int3(pl, 0));
     float dr = scene_depth.Load(int3(pr, 0));
@@ -28,8 +28,9 @@ float3 rt_reconstruct_normal(
     float dd = scene_depth.Load(int3(pd, 0));
 
     float2 inv_dim = float2(1.0 / (float)full_dim.x, 1.0 / (float)full_dim.y);
-    bool pick_l = abs(dl - center_d) < abs(dr - center_d);
-    bool pick_u = abs(du - center_d) < abs(dd - center_d);
+    // Deterministic flat-plane tie-breaker prevents 1-ULP rasterizer depth differences from flipping pick side
+    bool pick_l = abs(dl - center_d) * 1.001 + 1e-6 < abs(dr - center_d);
+    bool pick_u = abs(du - center_d) * 1.001 + 1e-6 < abs(dd - center_d);
     float3 pos_x = reconstruct_world_pos((float2(pick_l ? pl : pr) + 0.5) * inv_dim, pick_l ? dl : dr, ivp0, ivp1, ivp2, ivp3);
     float3 pos_y = reconstruct_world_pos((float2(pick_u ? pu : pd) + 0.5) * inv_dim, pick_u ? du : dd, ivp0, ivp1, ivp2, ivp3);
 
@@ -163,12 +164,12 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
     uint occ_cnt = min(unpack_sdf_occluder_count(u.reserved0.w), MAX_SDF_OCCLUDERS);
     uint light_count = min((uint)u.viewport_counts.z, 1024u);
 
-    // 1. Ray-Traced Soft Sun Shadow Visibility
+    // 1. Ray-Traced Soft Sun Shadow Visibility (guard bevel depth-normal noise; Pass 3 applies exact vertex NdotL)
     float rt_shadow = 1.0;
-    if (dot(N, sunL) <= -0.02) {
+    if (dot(N, sunL) <= -0.25) {
         rt_shadow = 0.0;
     } else if (occ_cnt > 0u) {
-        rt_shadow = trace_sdf_sun_shadow(P + N * 0.08 + sunL * 0.04, sunL, occ_cnt);
+        rt_shadow = trace_sdf_sun_shadow(P + N * 0.07 + sunL * 0.07, sunL, occ_cnt);
     }
 
     // 2. Ray-Traced Glossy Reflection (SDF Sphere Trace + Floor Plane + Prev-HDR Tint + Point-Light Glints)

@@ -373,13 +373,19 @@ float4 arena_fs(VSOut inp) : SV_Target {
             max(1.0, floor(ah_f / tile_dim + 0.01))
         );
 
-        float2 v_uv = frac(v_uv_raw);
-        float4 ind = svt_indirection.SampleLevel(linear_clamp, v_uv, 0.0);
+        float2 v_uv = frac(v_uv_raw + float2(1.0e-4, 1.0e-4));
+        uint iw, ih;
+        svt_indirection.GetDimensions(iw, ih);
+        int2 ind_dim = int2(max((int)iw, 1), max((int)ih, 1));
+        int2 ind_px = clamp(int2(v_uv * float2((float)ind_dim.x, (float)ind_dim.y)), int2(0, 0), ind_dim - int2(1, 1));
+        float4 ind = svt_indirection.Load(int3(ind_px, 0));
         svt_mip_diag = ind.b * 4.0;
         svt_fade_diag = saturate(ind.a * max(u.svt_params.x, 0.25));
         if (ind.a > 0.01) {
             float2 page_idx = clamp(floor(ind.rg * grid_dim), float2(0.0, 0.0), grid_dim - float2(1.0, 1.0));
-            float2 phys_uv = (page_idx + frac(v_uv * grid_dim)) / grid_dim;
+            float half_tx = 0.5 / max(tile_dim, 2.0);
+            float2 tile_uv = lerp(float2(half_tx, half_tx), float2(1.0 - half_tx, 1.0 - half_tx), frac(v_uv * grid_dim));
+            float2 phys_uv = (page_idx + tile_uv) / grid_dim;
             float4 hi_tex = svt_atlas.SampleLevel(linear_clamp, phys_uv, 0.0);
             float4 svt_rgba = (svt_fade_diag >= 0.99)
                 ? hi_tex
