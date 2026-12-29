@@ -872,7 +872,12 @@ priv fn run_slang_compile_step(
         argv.push("spirv")
         argv.push("-profile")
         argv.push("spirv_1_6")
+        if shader_path.ends_with("rt_hw_query.slang") {
+            argv.push("-capability")
+            argv.push("spvRayQueryKHR")
+        }
         argv.push("-emit-spirv-directly")
+        argv.push("-fvk-use-entrypoint-name")
         "spv"
     } else if target == "metal" {
         argv.push("metal")
@@ -996,6 +1001,10 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
 
         for ti in 0..targets.len() {
             let tgt = targets[ti]
+            // Wave 7 §2.1: Isolated HW RT inline RayQuery shader compiles for Vulkan SPIR-V & DX12 HLSL only.
+            if !explicit_shader && sp.ends_with("rt_hw_query.slang") && tgt != "spirv" && tgt != "hlsl" {
+                continue
+            }
             let (ok, ms, diag) = run_slang_compile_step(slangc, sp, tgt, entries.view_of(), tmp_dir)
             let errs_j = std.bytes.Bytes.with_capacity(128u64)
             let warns_j = std.bytes.Bytes.with_capacity(128u64)

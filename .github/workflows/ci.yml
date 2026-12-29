@@ -40,7 +40,7 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Compile Wave 6 Slang shaders (8 modules, 24 entry points -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6)
+      - name: Compile Wave 7 Slang shaders (9 modules, 25 entry points -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6 + smoothstep lint & SPIR-V cap isolation)
         shell: bash
         run: |
           mkdir -p out
@@ -50,18 +50,20 @@ jobs:
             test -s "out/shaders/${mod}.slang.metal"
             test -s "out/shaders/${mod}.slang.wgsl"
           done
-      - name: Blood check, lint, and guarded tests (incl. JoltC, Vulkan, DX12, Metal RT, DualQuat IK Anim, GI, Destruction, Ragdolls, Cloth, Foliage, Acoustics, Co-Op, Native WS, MCP)
+          test -s "out/shaders/rt_hw_query.spv"
+          test -s "out/shaders/rt_hw_query_cs.hlsl"
+      - name: Blood check, lint, and guarded tests (100+ tests incl. NVMe .ppak, Respawn, 16km World, Parallel Jobs, SunkenCrypt, LevelSpec, DualQuat IK, Metal/Vulkan/DX12 RT, MCP)
         shell: bash
         run: |
           blood pkg lock
           blood check --all-errors
           blood lint
           blood test --guard --skip-tag vm_fuzz
-      - name: Blood VM deterministic fuzz tests (9 suites x 40 cases = 360 VM runs)
+      - name: Blood VM deterministic fuzz tests (13 suites x 40 cases = 520 VM runs)
         shell: bash
         run: |
           blood test --tag vm_fuzz --engine vm --fuzz 40
-      - name: Wave 6 --export-rt build, 14-tool 23-check MCP streaming, WASM32 (<=256 KB) & 9-pass 1080p render (SW SDF)
+      - name: Wave 7 --export-rt build, 17-tool 31-check MCP streaming, WASM32 (<=250KB macOS / <=256KB Linux), SunkenCrypt, CompetitiveEsports & 9-pass 1080p render
         shell: bash
         run: |
           blood build pora_cli.main --export-rt --release -o out/pora
@@ -73,21 +75,37 @@ jobs:
           ./out/pora playtest 180 200
           ./out/pora reload 20
           node packages/pora_cli/test_mcp_streaming.mjs ./out/pora
+          blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
+          WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
           if [ "$(uname -s)" = "Darwin" ]; then
+            echo "macOS WASM32 size: ${WASM_BYTES} bytes (<= 250000 budget)"
+            test "$WASM_BYTES" -le 250000
             RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_metal.png 1920 1080 beauty 90 metal)"
             echo "$RENDER_OUT"
             echo "$RENDER_OUT" | grep -q '"render_flags":4095'
             echo "$RENDER_OUT" | grep -q '"rt_mode":1'
+            CRYPT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave7_sunken_crypt_metal.png 1280 720 beauty 60 metal --biome sunken_crypt)"
+            echo "$CRYPT_OUT" | grep -q '"biome":"sunken_crypt"'
+            COMP_OUT="$(./out/pora render out/wave7_competitive_metal.png 1280 720 beauty 60 metal --preset competitive)"
+            echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
+            echo "$COMP_OUT" | grep -q '"rt_mode":0'
           else
-            blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
-            WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
-            echo "WASM32 size: ${WASM_BYTES} bytes (<= 262144 budget)"
+            echo "Linux WASM32 size: ${WASM_BYTES} bytes (<= 262144 budget)"
             test "$WASM_BYTES" -le 262144
             node --check web/lobby_server.mjs web/net_client.js web/pora_webgpu.js
             RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_vulkan.png 1920 1080 beauty 90 vulkan)"
             echo "$RENDER_OUT"
             echo "$RENDER_OUT" | grep -q '"render_flags":4095'
             echo "$RENDER_OUT" | grep -q '"rt_mode":1'
+            CRYPT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave7_sunken_crypt_vulkan.png 1280 720 beauty 60 vulkan --biome sunken_crypt)"
+            echo "$CRYPT_OUT" | grep -q '"biome":"sunken_crypt"'
+            COMP_OUT="$(./out/pora render out/wave7_competitive_vulkan.png 1280 720 beauty 60 vulkan --preset competitive)"
+            echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
+            echo "$COMP_OUT" | grep -q '"rt_mode":0'
+            PLAY_OUT="$(PORA_HEADLESS=1 ./out/pora play 640 360 5 beauty --backend vulkan)"
+            echo "$PLAY_OUT"
+            echo "$PLAY_OUT" | grep -q '"ok":true'
+            echo "$PLAY_OUT" | grep -q '"window_backend":"headless_fallback"'
           fi
       - name: Upload 1080p native render artifact
         uses: actions/upload-artifact@v4
@@ -114,7 +132,7 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Compile all 24 Wave 6 Slang HLSL -> DXIL SM 6.6 entry points, run checks & render 9-pass 1080p on DX12 WARP
+      - name: Compile all 25 Wave 7 Slang HLSL -> DXIL SM 6.6 entry points (incl. rt_hw_query_cs), run checks & render 9-pass 1080p on DX12 WARP
         shell: bash
         run: |
           mkdir -p out/shaders
@@ -123,7 +141,7 @@ jobs:
             mega_cull_cs megalights_restir_cs xpbd_cloth_cs mega_vbuf_vs mega_vbuf_fs \
             vsm_depth_vs vsm_depth_fs vsm_feedback_cs hiz_downsample_cs \
             sky_vs sky_fs arena_vs arena_fs \
-            rc_gtao_cs rc_cascade_merge_cs rt_sdf_trace_cs \
+            rc_gtao_cs rc_cascade_merge_cs rt_sdf_trace_cs rt_hw_query_cs \
             particle_sim_cs particle_vs particle_fs \
             ssr_trace_cs bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs; do
             if [ ! -s "out/shaders/${ep}.dxil" ]; then
@@ -140,6 +158,15 @@ jobs:
           echo "$RENDER_OUT"
           echo "$RENDER_OUT" | grep -q '"render_flags":4095'
           echo "$RENDER_OUT" | grep -q '"rt_mode":1'
+          CRYPT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/wave7_sunken_crypt_dx12.png 1280 720 beauty 60 dx12 --biome sunken_crypt)"
+          echo "$CRYPT_OUT" | grep -q '"biome":"sunken_crypt"'
+          COMP_OUT="$(./out/pora.exe render out/wave7_competitive_dx12.png 1280 720 beauty 60 dx12 --preset competitive)"
+          echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
+          echo "$COMP_OUT" | grep -q '"rt_mode":0'
+          PLAY_OUT="$(PORA_HEADLESS=1 ./out/pora.exe play 640 360 5 beauty --backend dx12)"
+          echo "$PLAY_OUT"
+          echo "$PLAY_OUT" | grep -q '"ok":true'
+          echo "$PLAY_OUT" | grep -q '"window_backend":"headless_fallback"'
       - name: Upload 1080p DX12 WARP render artifact
         uses: actions/upload-artifact@v4
         with:
@@ -153,7 +180,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Compare macOS Metal 4 1080p vs Linux Vulkan 1.4 Lavapipe & Windows DX12 WARP via uidiff (zero MISSING/EXTRA/SHIFTED)
+      - name: Compare macOS Metal 4 1080p vs Linux Vulkan 1.4 Lavapipe & Windows DX12 WARP via uidiff (strict boxes=[])
         shell: bash
         run: |
           curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/Porabuild/uidiff/releases/download/v1.0.4/uidiff-linux-x64" -o /tmp/uidiff
@@ -173,8 +200,8 @@ jobs:
               const d = JSON.parse(raw);
               const boxes = d.boxes || [];
               console.log(`PARITY_SUMMARY ${label}: status=${d.status} fg_iou=${d.fg_iou} whole_mae=${d.whole_mae} boxes=${boxes.length} missing=${d.missing_count} extra=${d.extra_count} shifted=${d.shifted_count} changed=${d.changed_count}`);
-              if (d.missing_count !== 0 || d.extra_count !== 0 || d.shifted_count !== 0) {
-                console.error(`Cross-backend parity structural diff on ${label}:`, boxes);
+              if (d.status !== "PASS" || boxes.length !== 0 || d.missing_count !== 0 || d.extra_count !== 0 || d.shifted_count !== 0) {
+                console.error(`Cross-backend parity diff on ${label}:`, boxes);
                 process.exit(1);
               }
             }

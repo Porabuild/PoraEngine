@@ -499,10 +499,11 @@ float4 arena_fs(VSOut inp) : SV_Target {
             roughness = clamp(lerp(lerp(0.92, dry_r, seam), 0.06, puddle), 0.05, 0.98);
             metallic = lerp(metallic, 0.16, puddle);
 
-            // Weathered inlaid bronze arena rings
+            // Weathered inlaid bronze (E-Day) or verdigris-jade (Sunken Crypt) arena rings
             float r_dist = length(inp.world_pos.xz);
             float ring = exp(-pow((r_dist - 8.4) * 7.0, 2.0)) + exp(-pow((r_dist - 15.6) * 6.0, 2.0));
-            albedo = lerp(albedo, float3(0.56, 0.41, 0.20), ring * 0.68);
+            float3 ring_col = (inp.albedo.g > inp.albedo.r * 2.0) ? float3(0.18, 0.56, 0.48) : float3(0.56, 0.41, 0.20);
+            albedo = lerp(albedo, ring_col, ring * 0.68);
             metallic = lerp(metallic, 0.86, ring * 0.68);
             roughness = lerp(roughness, 0.24, ring * 0.68);
             puddle_ssr = max(puddle_ssr, ring * 0.45);
@@ -572,8 +573,10 @@ float4 arena_fs(VSOut inp) : SV_Target {
         roughness = clamp(lerp(0.90, roughness, grime), 0.25, 0.98);
     } else if (mesh_id_f > 10.5 && mesh_id_f < 11.5) {
         // Ornate Braziers: tarnished bronze cage + incandescent glowing fire-bowl ember coals on top!
+        // CryptLantern shrines (verdigris/jade albedo) glow bioluminescent turquoise-jade instead of orange fire.
         float bowl = smoothstep(1.05, 1.38, inp.world_pos.y) * smoothstep(0.05, 0.45, N.y);
-        albedo = lerp(albedo, float3(1.0, 0.40, 0.08), bowl);
+        float3 bowl_col = (inp.albedo.g > inp.albedo.r) ? float3(0.14, 0.96, 0.74) : float3(1.0, 0.40, 0.08);
+        albedo = lerp(albedo, bowl_col, bowl);
         metallic = lerp(metallic, 0.04, bowl);
         roughness = lerp(roughness, 0.22, bowl);
         emissive = emissive + bowl * 4.8;
@@ -858,7 +861,8 @@ float4 arena_esports_fs(VSOut inp) : SV_Target {
             metallic = 0.04;
             float r_dist = length(inp.world_pos.xz);
             float ring = exp(-pow((r_dist - 8.4) * 7.0, 2.0)) + exp(-pow((r_dist - 15.6) * 6.0, 2.0));
-            albedo = lerp(albedo, float3(0.56, 0.41, 0.20), ring * 0.65);
+            float3 ring_col = (inp.albedo.g > inp.albedo.r * 2.0) ? float3(0.18, 0.56, 0.48) : float3(0.56, 0.41, 0.20);
+            albedo = lerp(albedo, ring_col, ring * 0.65);
             metallic = lerp(metallic, 0.72, ring * 0.65);
             roughness = lerp(roughness, 0.28, ring * 0.65);
             float hd = length(inp.world_pos.xz - u.player_pos_aura.xz);
@@ -882,7 +886,8 @@ float4 arena_esports_fs(VSOut inp) : SV_Target {
         emissive = emissive * crack * 0.75;
     } else if (mesh_id_f > 10.5 && mesh_id_f < 11.5) {
         float bowl = smoothstep(1.05, 1.38, inp.world_pos.y) * smoothstep(0.05, 0.45, N.y);
-        albedo = lerp(albedo, float3(1.0, 0.42, 0.08), bowl);
+        float3 bowl_col = (inp.albedo.g > inp.albedo.r) ? float3(0.14, 0.96, 0.74) : float3(1.0, 0.42, 0.08);
+        albedo = lerp(albedo, bowl_col, bowl);
         emissive = emissive + bowl * 4.5;
     }
 

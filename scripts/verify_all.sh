@@ -12,23 +12,25 @@ if [ ! -f packages/pora_audio/vendor/include/miniaudio.h ]; then
   bash scripts/fetch_miniaudio.sh
 fi
 
-echo "=== 1. Khronos Slang single-source 4-target shader compile (8 modules, 24 entry points -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6) ==="
+echo "=== 1. Wave 7 Khronos Slang single-source 4-target + isolated HW RT shader compile (9 modules, 25 entry points, smoothstep lint + SPIR-V isolation) ==="
 bash scripts/compile_shaders.sh
 for mod in mega_geometry vsm_shadow hiz_downsample arena_pbr radiance_cascades_gi rt_sdf_trace gpu_particles post_agx_bloom; do
   test -s "out/shaders/${mod}.spv"
   test -s "out/shaders/${mod}.slang.metal"
   test -s "out/shaders/${mod}.slang.wgsl"
 done
+test -s "out/shaders/rt_hw_query.spv"
+test -s "out/shaders/rt_hw_query_cs.hlsl"
 
-echo "=== 2. Blood check, lint & guarded native tests (JoltC, Vulkan, DX12, Metal RT, DualQuat IK Anim, GI, Destruction, Ragdolls, Cloth, Foliage, Acoustics, Co-Op, Native WS, MCP) ==="
+echo "=== 2. Blood check, lint & guarded native tests (100+ tests: NVMe .ppak, Respawn, 16km World, Parallel Jobs, SunkenCrypt, LevelSpec, DualQuat IK, Metal/Vulkan/DX12 RT, MCP) ==="
 blood check --all-errors
 blood lint
 blood test --guard --skip-tag vm_fuzz
 
-echo "=== 3. Blood VM deterministic tape fuzzing (9 sim_fuzz suites x 40 cases = 360 VM runs) ==="
+echo "=== 3. Blood VM deterministic tape fuzzing (13 sim_fuzz suites x 40 cases = 520 VM runs) ==="
 blood test --tag vm_fuzz --engine vm --fuzz 40
 
-echo "=== 4. Build --export-rt pora CLI (release) & verify zero-drift Wave 6 GPU + Mega Geometry ABI headers ==="
+echo "=== 4. Build --export-rt pora CLI (release) & verify zero-drift Wave 7 GPU + Mega Geometry ABI headers ==="
 mkdir -p out
 rm -rf out/motion
 mkdir -p out/motion
@@ -40,14 +42,22 @@ cmp -s packages/pora_vulkan/linux/pora_png_geom.h packages/pora_dx12/win/pora_pn
 test -s shaders/pora_mega_geometry_abi.h
 ./out/pora lint
 ./out/pora playtest 300 260
-./out/pora shader-check
+SHADER_CHECK_JSON="$(./out/pora shader-check)"
+node -e '
+  const sc = JSON.parse(process.argv[1]);
+  if (!sc.ok || sc.error_count !== 0 || sc.checked_count < 34) {
+    console.error("pora shader-check gate failed:", sc);
+    process.exit(1);
+  }
+  console.log(`SHADER_CHECK_PASS: checked=${sc.checked_count} passed=${sc.passed_count} errors=${sc.error_count}`);
+' "$SHADER_CHECK_JSON"
 ./out/pora query-spatial radius 18 all >/dev/null
 ./out/pora net-inspect EDAY-5555 90 100 20 12 webrtc >/dev/null
 
 echo "=== 5. State-preserving live hot-reload (blood build --dev --emit dylib --state-type) ==="
 ./out/pora reload 30
 
-echo "=== 6. Native 9-Pass Wave 6 GPU 1080p renders (HW Metal RT + SW SDF), Mode 10 RT, 2x2 Grid, profiler, 1080p live window (<= 5.5ms) & 16-frame 1080p motion QA ==="
+echo "=== 6. Native 9-Pass Wave 7 GPU 1080p renders (E-Day HW RT + SW SDF + Flooded Sunken Crypt + CompetitiveEsports <= 2.0ms + UltraAAA <= 5.5ms + 16-frame motion QA) ==="
 if [ "$(uname -s)" = "Darwin" ]; then
   BEAUTY_JSON="$(./out/pora render out/arena_1080p_beauty.png 1920 1080 beauty 90 metal)"
   echo "$BEAUTY_JSON"
@@ -56,11 +66,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
     const passSum = (r.pass_cull_us||0)+(r.pass_vsm_us||0)+(r.pass_hiz_us||0)+(r.pass_restir_us||0)+(r.pass_gi_ao_us||0)+(r.pass_rt_us||0)+(r.pass_pbr_us||0)+(r.pass_particles_us||0)+(r.pass_post_us||0);
     const hwOk = r.rt_mode === 2 && r.render_flags === 8191 && r.rt_blas_count === 20 && r.rt_tlas_instances > 0;
     const swOk = r.rt_mode === 1 && r.render_flags === 4095;
-    if (!r.ok || !(hwOk || swOk) || r.clusters_culled <= 0 || passSum <= 0 || (r.pass_rt_us||0) <= 0) {
-      console.error("Wave 6 Metal render gate failed:", r);
+    if (!r.ok || r.biome !== "eday_courtyard" || !(hwOk || swOk) || r.clusters_culled <= 0 || passSum <= 0 || (r.pass_rt_us||0) <= 0) {
+      console.error("Wave 7 Metal E-Day beauty gate failed:", r);
       process.exit(1);
     }
-    console.log(`WAVE6_METAL_BEAUTY_PASS: flags=${r.render_flags} rt_mode=${r.rt_mode} blas=${r.rt_blas_count} tlas=${r.rt_tlas_instances} pass_rt_us=${r.pass_rt_us} culled=${r.clusters_culled}`);
+    console.log(`WAVE7_METAL_EDAY_PASS: flags=${r.render_flags} rt_mode=${r.rt_mode} blas=${r.rt_blas_count} tlas=${r.rt_tlas_instances} pass_rt_us=${r.pass_rt_us} culled=${r.clusters_culled}`);
   ' "$BEAUTY_JSON"
 
   SW_JSON="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_beauty_sw_sdf.png 1920 1080 beauty 90 metal)"
@@ -68,17 +78,41 @@ if [ "$(uname -s)" = "Darwin" ]; then
   node -e '
     const r = JSON.parse(process.argv[1]);
     if (!r.ok || r.render_flags !== 4095 || r.rt_mode !== 1 || (r.pass_rt_us||0) <= 0) {
-      console.error("Wave 6 Metal deterministic SW SDF gate failed:", r);
+      console.error("Wave 7 Metal deterministic SW SDF gate failed:", r);
       process.exit(1);
     }
   ' "$SW_JSON"
+
+  CRYPT_JSON="$(./out/pora render out/arena_1080p_sunken_crypt.png 1920 1080 beauty 90 metal --biome sunken_crypt)"
+  echo "$CRYPT_JSON"
+  node -e '
+    const r = JSON.parse(process.argv[1]);
+    const hwOk = r.rt_mode === 2 && r.render_flags === 8191 && r.rt_blas_count === 20 && r.rt_tlas_instances > 0;
+    const swOk = r.rt_mode === 1 && r.render_flags === 4095;
+    if (!r.ok || r.biome !== "sunken_crypt" || !(hwOk || swOk) || (r.pass_rt_us||0) <= 0) {
+      console.error("Wave 7 Metal Flooded Sunken Crypt render gate failed:", r);
+      process.exit(1);
+    }
+    console.log(`WAVE7_METAL_CRYPT_PASS: biome=${r.biome} flags=${r.render_flags} rt_mode=${r.rt_mode} tlas=${r.rt_tlas_instances} pass_rt_us=${r.pass_rt_us}`);
+  ' "$CRYPT_JSON"
+
+  COMP_JSON="$(./out/pora render out/arena_1080p_competitive.png 1920 1080 beauty 90 metal --preset competitive)"
+  echo "$COMP_JSON"
+  node -e '
+    const r = JSON.parse(process.argv[1]);
+    if (!r.ok || r.preset !== "competitive_esports" || r.rt_mode !== 0 || r.pass_rt_us !== 0 || (r.render_flags & 8192) === 0) {
+      console.error("Wave 7 Metal CompetitiveEsports render gate failed:", r);
+      process.exit(1);
+    }
+    console.log(`WAVE7_METAL_ESPORTS_RENDER_PASS: preset=${r.preset} flags=${r.render_flags} rt_mode=${r.rt_mode} pass_pbr_us=${r.pass_pbr_us}`);
+  ' "$COMP_JSON"
 
   RT_DIAG_JSON="$(./out/pora render out/arena_1080p_rt.png 1920 1080 rt 90 metal)"
   echo "$RT_DIAG_JSON"
   node -e '
     const r = JSON.parse(process.argv[1]);
     if (!r.ok || r.mode !== "rt" || r.mode_id !== 10 || (r.render_flags !== 8191 && r.render_flags !== 4095)) {
-      console.error("Wave 6 Mode 10 RT render gate failed:", r);
+      console.error("Wave 7 Mode 10 RT render gate failed:", r);
       process.exit(1);
     }
   ' "$RT_DIAG_JSON"
@@ -88,7 +122,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   node -e '
     const r = JSON.parse(process.argv[1]);
     if (!r.ok || (r.render_flags !== 8191 && r.render_flags !== 4095)) {
-      console.error("Wave 6 Clusters render gate failed:", r);
+      console.error("Wave 7 Clusters render gate failed:", r);
       process.exit(1);
     }
   ' "$CLUSTERS_JSON"
@@ -102,7 +136,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     const flagsOk = (p.rt_mode === 2 && p.render_flags === 8191 && p.rt_blas_count === 20 && p.rt_tlas_instances > 0)
       || (p.rt_mode === 1 && p.render_flags === 4095);
     if (!p.ok || !flagsOk || p.vsm_cache_hit_pct < 95 || p.clusters_culled <= 0 || p.passes_sum_us <= 0 || (p.pass_rt_us||0) <= 0) {
-      console.error("Wave 6 Metal perf profiler gate failed:", p);
+      console.error("Wave 7 Metal perf profiler gate failed:", p);
       process.exit(1);
     }
     console.log(`PERF_PROFILER_PASS: flags=${p.render_flags} rt_mode=${p.rt_mode} vsm_hit=${p.vsm_cache_hit_pct}% culled=${p.clusters_culled} pass_rt_us=${p.pass_rt_us} passes_sum_us=${p.passes_sum_us}`);
@@ -117,15 +151,40 @@ if [ "$(uname -s)" = "Darwin" ]; then
     const flagsOk = (p.rt_mode === 2 && p.render_flags === 8191 && p.rt_blas_count === 20 && p.rt_tlas_instances > 0)
       || (p.rt_mode === 1 && p.render_flags === 4095);
     if (!p.ok || !flagsOk || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 5500) {
-      console.error("Wave 6 1080p Retina live window <= 5.5ms GPU gate failed:", p);
+      console.error("Wave 7 1080p Retina live window UltraAAA <= 5.5ms GPU gate failed:", p);
       process.exit(1);
     }
-    console.log(`LIVE_1080P_GPU_PASS: frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} blas=${p.rt_blas_count} tlas=${p.rt_tlas_instances} avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
+    console.log(`LIVE_1080P_ULTRA_PASS: frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} blas=${p.rt_blas_count} tlas=${p.rt_tlas_instances} avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
   ' "$PLAY_JSON"
+
+  PLAY_COMP_JSON="$(./out/pora play 960 540 60 beauty --preset competitive)"
+  echo "$PLAY_COMP_JSON"
+  node -e '
+    const p = JSON.parse(process.argv[1]);
+    if (!p.ok || p.preset !== "competitive_esports" || p.rt_mode !== 0 || p.pass_rt_us !== 0 || (p.render_flags & 8192) === 0 || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 2000) {
+      console.error("Wave 7 1080p Retina CompetitiveEsports <= 2.0ms GPU gate failed:", p);
+      process.exit(1);
+    }
+    console.log(`LIVE_1080P_ESPORTS_PASS: frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
+  ' "$PLAY_COMP_JSON"
+
+  PLAY_CRYPT_JSON="$(./out/pora play 960 540 60 beauty --biome sunken_crypt)"
+  echo "$PLAY_CRYPT_JSON"
+  node -e '
+    const p = JSON.parse(process.argv[1]);
+    const flagsOk = (p.rt_mode === 2 && p.render_flags === 8191 && p.rt_blas_count === 20 && p.rt_tlas_instances > 0)
+      || (p.rt_mode === 1 && p.render_flags === 4095);
+    if (!p.ok || p.biome !== "sunken_crypt" || !flagsOk || p.reloads !== 0 || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 5500) {
+      console.error("Wave 7 1080p Retina Flooded Sunken Crypt live window gate failed:", p);
+      process.exit(1);
+    }
+    console.log(`LIVE_1080P_CRYPT_PASS: biome=${p.biome} frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
+  ' "$PLAY_CRYPT_JSON"
 
   if command -v uidiff >/dev/null 2>&1; then
     echo "=== 6b. Visual & 16-Frame 1080p Motion QA via uidiff (assert stutter_frames=0 & teleport_count=0) ==="
     uidiff inspect out/arena_1080p_beauty.png || true
+    uidiff inspect out/arena_1080p_sunken_crypt.png || true
     MOTION_JSON="$(uidiff motion out/motion --fps 60 --max-jump 45 --out out/motion_audit --format json)"
     echo "$MOTION_JSON"
     node -e '
@@ -142,18 +201,30 @@ elif [ "$(uname -s)" = "Linux" ]; then
   if [ -n "${VK_JSON:-}" ]; then
     echo "$VK_JSON"
     echo "$VK_JSON" | grep -q '"render_flags":4095'
+    VK_CRYPT_JSON="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_vulkan_crypt.png 1920 1080 beauty 90 vulkan --biome sunken_crypt)"
+    echo "$VK_CRYPT_JSON" | grep -q '"biome":"sunken_crypt"'
+    VK_COMP_JSON="$(./out/pora render out/arena_1080p_vulkan_comp.png 1920 1080 beauty 90 vulkan --preset competitive)"
+    echo "$VK_COMP_JSON" | grep -q '"preset":"competitive_esports"'
+    echo "$VK_COMP_JSON" | grep -q '"rt_mode":0'
+    VK_PLAY_JSON="$(PORA_HEADLESS=1 ./out/pora play 640 360 5 beauty --backend vulkan)"
+    echo "$VK_PLAY_JSON" | grep -q '"ok":true'
   fi
 fi
 
-echo "=== 7. Persistent-pipe streaming MCP JSON-RPC 2.0 test (all 14 tools, 23/23 checks, zero EOF deadlock) ==="
+echo "=== 7. Persistent-pipe streaming MCP JSON-RPC 2.0 test (all 17 tools, 31/31 checks, Wave 7D NVMe/World/Jobs + SunkenCrypt pso_compiles==0 + Competitive) ==="
 node packages/pora_cli/test_mcp_streaming.mjs ./out/pora
 
-echo "=== 8. Compact Browser WASM32 cdylib build (<= 256 KB) & live Wave 6 DualQuat IK + SDF execution benchmark ==="
+echo "=== 8. Compact Browser WASM32 cdylib build (<= 250,000 B macOS / <= 262,144 B Linux) & live Wave 7 Multi-Biome + Competitive WASM benchmark ==="
 blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
 WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
-echo "WASM32 binary size: ${WASM_BYTES} bytes (budget <= 262144 bytes / 256 KB)"
-if [ "$WASM_BYTES" -gt 262144 ]; then
-  echo "ERROR: web/pora_web.wasm (${WASM_BYTES} B) exceeds 256 KB budget!" >&2
+if [ "$(uname -s)" = "Darwin" ]; then
+  WASM_CAP=250000
+else
+  WASM_CAP=262144
+fi
+echo "WASM32 binary size: ${WASM_BYTES} bytes (budget <= ${WASM_CAP} bytes)"
+if [ "$WASM_BYTES" -gt "$WASM_CAP" ]; then
+  echo "ERROR: web/pora_web.wasm (${WASM_BYTES} B) exceeds ${WASM_CAP} B budget!" >&2
   exit 1
 fi
 node --check web/lobby_server.mjs web/net_client.js web/pora_webgpu.js
@@ -205,16 +276,23 @@ const boneCnt = ex.pora_web_copy_buf_f32(game, 0, 6, bPtr, 4096 * 12) >>> 0;
 const sdfCnt = ex.pora_web_copy_buf_f32(game, 0, 7, oPtr, 128 * 8) >>> 0;
 ex.pora_web_copy_buf_u32(game, 3, 0, sPtr, 8);
 const stats = new Uint32Array(ex.memory.buffer, sPtr, 8);
-if (meshCount !== 20 || swCopied !== meshVerts || boneCnt < 700 || sdfCnt < 50 || svtW !== 512 || normBytes !== 512 * 512 * 4 || emCnt < 7 || dynV !== 752 || uLen !== 80 || iLen < 250 || lLen < 20 || stats[1] === 0 || totalAudioCues === 0) {
-  console.error("WASM validation failed", { meshes: meshCount, swCopied, meshVerts, boneCnt, sdfCnt, svtW, normBytes, emCnt, dynV, uLen, iLen, lLen, kills: stats[1], totalAudioCues });
+// Live Wave 7 zero-alloc switch to SunkenCrypt + CompetitiveEsports (biome=1 << 4, quality=1 << 5 -> 48)
+ex.pora_web_step(game, 1/60, 0, 0, 0, 1920, 1080, (1 << 4) | (1 << 5));
+ex.pora_web_copy_uniforms(game, uPtr, 80);
+const uCrypt = new Float32Array(ex.memory.buffer, uPtr, 80);
+const zCompInt = Math.floor(uCrypt[78]);
+const qualityBit = (zCompInt >> 2) & 1;
+const cryptHorizonTeal = uCrypt[49] > uCrypt[48];
+if (meshCount !== 20 || swCopied !== meshVerts || boneCnt < 700 || sdfCnt < 50 || svtW !== 512 || normBytes !== 512 * 512 * 4 || emCnt < 7 || dynV !== 752 || uLen !== 80 || iLen < 250 || lLen < 20 || stats[1] === 0 || totalAudioCues === 0 || qualityBit !== 1 || !cryptHorizonTeal) {
+  console.error("WASM validation failed", { meshes: meshCount, swCopied, meshVerts, boneCnt, sdfCnt, svtW, normBytes, emCnt, dynV, uLen, iLen, lLen, kills: stats[1], totalAudioCues, qualityBit, cryptHorizonTeal });
   process.exit(1);
 }
-console.log(JSON.stringify({ wasm_bytes: bytes.byteLength, meshes: meshCount, verts: meshVerts, skin_weights: swCopied, bones: boneCnt, sdf_occluders: sdfCnt, svt_atlas: `${svtW}x${svtH}`, svt_normal_bytes: normBytes, emitters: emCnt, dyn_verts: dynV, ticks_300_ms: Number(ms.toFixed(2)), us_per_tick: Number(((ms * 1000) / 300).toFixed(1)), instances: iLen, lights: lLen, score: stats[0], kills: stats[1], audio_cues: totalAudioCues }));
+console.log(JSON.stringify({ wasm_bytes: bytes.byteLength, meshes: meshCount, verts: meshVerts, skin_weights: swCopied, bones: boneCnt, sdf_occluders: sdfCnt, svt_atlas: `${svtW}x${svtH}`, svt_normal_bytes: normBytes, emitters: emCnt, dyn_verts: dynV, ticks_300_ms: Number(ms.toFixed(2)), us_per_tick: Number(((ms * 1000) / 300).toFixed(1)), instances: iLen, lights: lLen, score: stats[0], kills: stats[1], audio_cues: totalAudioCues, wave7_crypt_esports_ok: true }));
 ex.pora_web_destroy(game);
 '
 
 if [ "$(uname -s)" = "Darwin" ] && command -v node >/dev/null 2>&1 && command -v uidiff >/dev/null 2>&1; then
-  echo "=== 9. Full 9-Pass Wave 6 Browser WebGPU 1080p vs macOS Metal 4 1080p Zero-Variance Parity Gate (Beauty & Clusters: boxes=[], fg_iou >= 0.999) ==="
+  echo "=== 9. Full 9-Pass Wave 7 Browser WebGPU 1080p vs macOS Metal 4 1080p Zero-Variance Parity Gate (Beauty & Clusters: boxes=[], fg_iou >= 0.999) ==="
   PORA_PARITY_ASSERT_ZERO_BOXES=1 PORA_PARITY_MIN_IOU=0.999 node scripts/verify_webgpu_parity.mjs
   PORA_PARITY_MODE=5 PORA_PARITY_ASSERT_ZERO_BOXES=1 PORA_PARITY_MIN_IOU=0.999 node scripts/verify_webgpu_parity.mjs
 
@@ -225,4 +303,4 @@ if [ "$(uname -s)" = "Darwin" ] && command -v node >/dev/null 2>&1 && command -v
   node scripts/verify_native_browser_crossplay.mjs
 fi
 
-echo "=== ALL PORA ENGINE WAVE 6 CHECKS PASSED ==="
+echo "=== ALL PORA ENGINE WAVE 7 CHECKS PASSED ==="
