@@ -1966,9 +1966,11 @@ async function boot() {
     const copiedEmitters = typeof ex.pora_web_coop_copy_particle_emitters === "function"
       ? (ex.pora_web_coop_copy_particle_emitters(coopHandle, emPtr, MAX_PARTICLE_EMITTERS * 8) >>> 0)
       : 0;
-    const copiedBones = typeof ex.pora_web_copy_bone_palettes === "function"
-      ? (ex.pora_web_copy_bone_palettes(game, bonePtr, MAX_SKIN_BONES * 12) >>> 0)
-      : 0;
+    const copiedBones = typeof ex.pora_web_coop_copy_bone_palettes === "function"
+      ? (ex.pora_web_coop_copy_bone_palettes(coopHandle, bonePtr, MAX_SKIN_BONES * 12) >>> 0)
+      : (typeof ex.pora_web_copy_bone_palettes === "function"
+        ? (ex.pora_web_copy_bone_palettes(game, bonePtr, MAX_SKIN_BONES * 12) >>> 0)
+        : 0);
     const copiedSdfs = typeof ex.pora_web_coop_copy_sdf_occluders === "function"
       ? (ex.pora_web_coop_copy_sdf_occluders(coopHandle, sdfPtr, MAX_SDF_OCCLUDERS * 8) >>> 0)
       : 0;

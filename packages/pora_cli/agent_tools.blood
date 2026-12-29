@@ -127,8 +127,9 @@ pub fn parse_diag_mode_any(s: str) -> pora_rhi.DiagnosticMode {
 }
 
 /// Uploads unified `GpuMeshPool`, paired GPU KTX2 `SvtGpuAtlas` (albedo `t6` + normal/cavity `t9`),
-/// and Wave 5 `CombatVfxSystem` particle emitters to Metal.
-/// Returns bitmask: bit 0 = mesh pool, bit 1 = SVT albedo, bit 2 = SVT normal, bit 3 = particle emitters.
+/// Wave 5 `CombatVfxSystem` particle emitters, and Wave 6 `SkinWeightGpu` (`t11`), live `BoneMatGpu`
+/// palettes (`t12`), and deterministic `SdfOccluderGpu` (`t3`) buffers to Metal.
+/// Returns bitmask: 1=mesh pool, 2=SVT albedo, 4=SVT normal, 8=particles, 16=skin weights, 32=bones, 64=SDFs.
 pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_svt: bool) -> u32 needs { pora_metal.NativeMetal } {
     let mesh_ok: u32 = try {
         pora_metal.upload_mesh_pool(g.catalog.pool)?
@@ -181,7 +182,39 @@ pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_svt: bool)
         | pora_metal.MetalError.InvalidPath
         | pora_metal.MetalError.RenderFailed { .. } => 0u32
     }
-    mesh_ok | svt_ok | norm_ok | part_ok
+    let sw_ok: u32 = if upload_svt && g.catalog.pool.skin_weights.len() > 0u64 {
+        try {
+            pora_metal.upload_skin_weights(g.catalog.pool.skin_weights.view_of())?
+            16u32
+        } catch {
+            pora_metal.MetalError.Unavailable
+            | pora_metal.MetalError.InvalidPath
+            | pora_metal.MetalError.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    let bone_ok: u32 = try {
+        pora_metal.upload_bone_palettes(g.active_bone_palettes())?
+        32u32
+    } catch {
+        pora_metal.MetalError.Unavailable
+        | pora_metal.MetalError.InvalidPath
+        | pora_metal.MetalError.RenderFailed { .. } => 0u32
+    }
+    let sdf_ok: u32 = if g.sdf_occluder_count > 0u32 {
+        try {
+            pora_metal.upload_sdf_occluders(g.active_sdf_occluders())?
+            64u32
+        } catch {
+            pora_metal.MetalError.Unavailable
+            | pora_metal.MetalError.InvalidPath
+            | pora_metal.MetalError.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok
 }
 
 priv fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame) -> u32 needs { pora_vulkan.NativeVulkan } {
@@ -228,7 +261,39 @@ priv fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame) -> u32 needs { 
         | pora_vulkan.VulkanError.InvalidPath
         | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
     }
-    mesh_ok | svt_ok | norm_ok | part_ok
+    let sw_ok: u32 = if g.catalog.pool.skin_weights.len() > 0u64 {
+        try {
+            pora_vulkan.upload_skin_weights(g.catalog.pool.skin_weights.view_of())?
+            16u32
+        } catch {
+            pora_vulkan.VulkanError.Unavailable
+            | pora_vulkan.VulkanError.InvalidPath
+            | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    let bone_ok: u32 = try {
+        pora_vulkan.upload_bone_palettes(g.active_bone_palettes())?
+        32u32
+    } catch {
+        pora_vulkan.VulkanError.Unavailable
+        | pora_vulkan.VulkanError.InvalidPath
+        | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+    }
+    let sdf_ok: u32 = if g.sdf_occluder_count > 0u32 {
+        try {
+            pora_vulkan.upload_sdf_occluders(g.active_sdf_occluders())?
+            64u32
+        } catch {
+            pora_vulkan.VulkanError.Unavailable
+            | pora_vulkan.VulkanError.InvalidPath
+            | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok
 }
 
 priv fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame) -> u32 needs { pora_dx12.NativeDx12 } {
@@ -275,7 +340,39 @@ priv fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame) -> u32 needs { po
         | pora_dx12.Dx12Error.InvalidPath
         | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
     }
-    mesh_ok | svt_ok | norm_ok | part_ok
+    let sw_ok: u32 = if g.catalog.pool.skin_weights.len() > 0u64 {
+        try {
+            pora_dx12.upload_skin_weights(g.catalog.pool.skin_weights.view_of())?
+            16u32
+        } catch {
+            pora_dx12.Dx12Error.Unavailable
+            | pora_dx12.Dx12Error.InvalidPath
+            | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    let bone_ok: u32 = try {
+        pora_dx12.upload_bone_palettes(g.active_bone_palettes())?
+        32u32
+    } catch {
+        pora_dx12.Dx12Error.Unavailable
+        | pora_dx12.Dx12Error.InvalidPath
+        | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+    }
+    let sdf_ok: u32 = if g.sdf_occluder_count > 0u32 {
+        try {
+            pora_dx12.upload_sdf_occluders(g.active_sdf_occluders())?
+            64u32
+        } catch {
+            pora_dx12.Dx12Error.Unavailable
+            | pora_dx12.Dx12Error.InvalidPath
+            | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok
 }
 
 /// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend).

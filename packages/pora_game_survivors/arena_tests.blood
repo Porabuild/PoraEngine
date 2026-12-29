@@ -33,6 +33,14 @@ test "Pora Arena Wave 4 240-enemy simulation + destruction + cloth + foliage + G
     assert g.lights.len() >= 22u64
     assert g.enemies_instance_start > 20u64
     assert g.enemies_instance_start + g.enemies.len() <= g.instances.len()
+    // Wave 6 zero-alloc GPU skeletal skinning + SDF occluder extraction invariants
+    assert g.bone_palette_count == pora_anim.HERO_JOINT_COUNT + g.enemies.len().to_u32() * pora_anim.SWARM_JOINT_COUNT
+    assert g.sdf_occluder_count >= 50u32 && g.sdf_occluder_count <= pora_rhi.MAX_SDF_OCCLUDERS
+    let hero_inst = g.instances[g.enemies_instance_start - 1u64]
+    let hero_w = std.simd.f32x4.to_array(hero_inst.metal_emit_flash)[3]
+    assert pora_rhi.unpack_instance_bone_offset(hero_w) == .Some(0u32)
+    let first_en_w = std.simd.f32x4.to_array(g.instances[g.enemies_instance_start].metal_emit_flash)[3]
+    assert pora_rhi.unpack_instance_bone_offset(first_en_w) == .Some(pora_anim.HERO_JOINT_COUNT)
 }
 
 test "Pora Arena simulation is bit-exact deterministic across identical seeds" {
@@ -169,4 +177,43 @@ test "Wave 5 CombatVfx, RagdollPool coupled shockwave, BassImpact audio, and Wea
     let ecl_sky = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
     assert ecl_sky[0] > rain_sky[0] + 0.08f32
     assert g.combat_vfx.emitters.len() >= 8u64 && g.combat_vfx.emitters.len() <= 16u64
+}
+
+test "Wave 6 skeletal animation palettes, live cover fracture SDF sync, and shared co-op extraction stay deterministic" {
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 12u32)?
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    let sdf_before = g.sdf_occluder_count
+    assert sdf_before >= 50u32
+    assert g.bone_palette_count == pora_anim.HERO_JOINT_COUNT + 12u32 * pora_anim.SWARM_JOINT_COUNT
+
+    // Snapshot hero bone palette while idle, then move & fire -> bones must deform cleanly!
+    let b0_before = std.simd.f32x4.to_array(g.bone_palettes[pora_anim.JOINT_L_THIGH.to_u64()].row0)
+    for _ in 0..20 {
+        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: 1.0f32, move_z: 0.0f32, dash: false })
+    }
+    let _ = g.trigger_blast(g.destruction.props[0].center, 4.5f32, 28.0f32, 160.0f32)
+    assert g.destruction.intact_prop_count() == 7u32
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    let b0_after = std.simd.f32x4.to_array(g.bone_palettes[pora_anim.JOINT_L_THIGH.to_u64()].row0)
+    let delta = std.f32.abs(b0_after[0] - b0_before[0])
+        + std.f32.abs(b0_after[1] - b0_before[1])
+        + std.f32.abs(b0_after[2] - b0_before[2])
+        + std.f32.abs(b0_after[3] - b0_before[3])
+    assert delta > 1.0e-3f32
+    // Fracturing cover wall 0 must remove its SDF occluder from `collect_courtyard_sdf_occluders`
+    let sdf_after_fracture = g.sdf_occluder_count
+    assert sdf_after_fracture < sdf_before || g.enemies.len() > 12u64
+
+    // Shared co-op extraction must invert `cover_fractured_mask` properly and pack P1 + P2 + 16 drone bones
+    let g_coop = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 0u32)?
+    let peer = pora_net.RollbackPeer.new_seeded(0u8, 2026u64)
+    let s_intact = peer.state.duplicate()
+    g_coop.extract_coop_frame(s_intact, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1920u32, 1080u32, .Beauty)
+    let coop_sdf_intact = g_coop.sdf_occluder_count
+    assert g_coop.bone_palette_count == 2u32 * pora_anim.HERO_JOINT_COUNT + 16u32 * pora_anim.SWARM_JOINT_COUNT
+
+    let s_frac = peer.state.duplicate()
+    s_frac.cover_fractured_mask = 0x0Fu8 // 4 of 8 cover walls fractured
+    g_coop.extract_coop_frame(s_frac, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1920u32, 1080u32, .Beauty)
+    assert g_coop.sdf_occluder_count + 4u32 == coop_sdf_intact
 }

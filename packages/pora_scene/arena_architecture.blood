@@ -315,7 +315,7 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
         let bx = ca * 8.4f32
         let bz = sa * 8.4f32
         let bid = b.add(
-            "ornate_brazier_$i",
+            "ornate_brazier",
             .Box,
             pora_math.Vec3.new(1.15f32, 1.65f32, 1.15f32),
             ang,
@@ -333,7 +333,7 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
         let sx = ca * 10.5f32
         let sz = sa * 10.5f32
         let _std_id = b.add(
-            "war_banner_standard_$i",
+            "war_banner_standard",
             .Box,
             pora_math.Vec3.new(1.05f32, 3.60f32, 0.35f32),
             -ang + 1.5707963f32,
@@ -364,7 +364,7 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
         let mesh_id = if is_wall { pora_assets.MESH_ID_MASONRY_RUIN_WALL } else { pora_assets.MESH_ID_COVER_BLOCK }
         let mat = if is_wall { OPENPBR_WEATHERED_LIMESTONE } else { OPENPBR_WET_BASALT_COBBLESTONE }
         let _cov = b.add(
-            "tactical_cover_$i",
+            "tactical_cover",
             .Box,
             scale,
             -ang + 1.5707963f32,
@@ -386,7 +386,7 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
         let col_h = 5.35f32 + rng.range_f32(0.0f32, 1.05f32)
         let col_yaw = rng.range_f32(0.0f32, std.f32.TAU)
         let cid = b.add(
-            "cathedral_column_$i",
+            "cathedral_column",
             .Column,
             pora_math.Vec3.new(1.45f32, col_h, 1.45f32),
             col_yaw,
@@ -407,7 +407,7 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
         let ang = arch_angles[i]
         let (sa, ca) = std.f32.sin_cos(ang)
         let aid = b.add(
-            "gothic_portal_arch_$i",
+            "gothic_portal_arch",
             .Box,
             pora_math.Vec3.new(5.40f32, 6.40f32, 1.50f32),
             -ang + 1.5707963f32,
@@ -433,7 +433,7 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
         let ang = bat_deg[i] * (std.f32.PI / 180.0f32)
         let (sa, ca) = std.f32.sin_cos(ang)
         let _bat = b.add(
-            "perimeter_battlement_$i",
+            "perimeter_battlement",
             .Box,
             pora_math.Vec3.new(5.60f32, 4.10f32, 1.65f32),
             -ang + 1.5707963f32,
@@ -459,7 +459,7 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
         let yaw = -ang + rng.range_f32(-0.35f32, 0.35f32)
         // Planted 3.2m below courtyard elevation so horizon silhouettes rise solidly out of the city wasteland
         let _sp = b.add(
-            "ruined_skyline_spire_$i",
+            "ruined_skyline_spire",
             .Column,
             pora_math.Vec3.new(width_m, height_m, width_m),
             yaw,

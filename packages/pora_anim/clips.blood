@@ -134,6 +134,56 @@ pub fn AnimStateMachine.select_combat_clip(
     std.f32.clamp(1.0f32 - lift * std.f32.min(1.0f32, stride_amp), 0.15f32, 1.0f32)
 }
 
+/// Compact non-inlined Euler-angle setter (`px, py, pz` -> unit quaternion stored directly into
+/// `out.local[joint].rot`). Keeping the trig inside one out-of-line function avoids 100+ sret/bounds
+/// copies across all 15 procedural clips in WASM32.
+priv fn set_jrot(mut out: SkeletonPose, joint: u32, px: f32, py: f32, pz: f32) {
+    let idx = joint.to_u64()
+    if idx >= 12u64 { return }
+    let (sp, cp) = std.f32.sin_cos(px * 0.5f32)
+    let (sy, cy) = std.f32.sin_cos(py * 0.5f32)
+    let (sr, cr) = std.f32.sin_cos(pz * 0.5f32)
+    let qx = pora_math.Quat { x: sp, y: 0.0f32, z: 0.0f32, w: cp }
+    let qy = pora_math.Quat { x: 0.0f32, y: sy, z: 0.0f32, w: cy }
+    let qz = pora_math.Quat { x: 0.0f32, y: 0.0f32, z: sr, w: cr }
+    out.local[idx].rot = quat_normalize(quat_mul(qy, quat_mul(qx, qz)))
+}
+
+priv fn set_pelvis(mut out: SkeletonPose, dx: f32, dy: f32, dz: f32, rx: f32, ry: f32, rz: f32) {
+    out.local[0].trans.x = out.local[0].trans.x + dx
+    out.local[0].trans.y = out.local[0].trans.y + dy
+    out.local[0].trans.z = out.local[0].trans.z + dz
+    set_jrot(mut out, JOINT_PELVIS, rx, ry, rz)
+}
+
+priv fn set_torso(mut out: SkeletonPose, sx: f32, sy: f32, sz: f32, hx: f32, hy: f32, hz: f32) {
+    set_jrot(mut out, JOINT_SPINE, sx, sy, sz)
+    set_jrot(mut out, JOINT_HEAD, hx, hy, hz)
+}
+
+priv fn set_legs(mut out: SkeletonPose, lh_x: f32, lk_x: f32, rh_x: f32, rk_x: f32, hip_z: f32) {
+    set_jrot(mut out, JOINT_L_THIGH, lh_x, 0.0f32, hip_z)
+    set_jrot(mut out, JOINT_L_SHIN, lk_x, 0.0f32, 0.0f32)
+    set_jrot(mut out, JOINT_R_THIGH, rh_x, 0.0f32, -hip_z)
+    set_jrot(mut out, JOINT_R_SHIN, rk_x, 0.0f32, 0.0f32)
+}
+
+priv fn set_arms(mut out: SkeletonPose, la_x: f32, ra_x: f32, py: f32, pz: f32) {
+    set_jrot(mut out, JOINT_L_ARM, la_x, py, pz)
+    set_jrot(mut out, JOINT_R_ARM, ra_x, -py, -pz)
+}
+
+priv fn set_distal_pair(mut out: SkeletonPose, lj: u32, rj: u32, lx: f32, rx: f32, py: f32) {
+    set_jrot(mut out, lj, lx, py, 0.0f32)
+    set_jrot(mut out, rj, rx, -py, 0.0f32)
+}
+
+priv fn set_weapon(mut out: SkeletonPose, dz: f32, rx: f32, ry: f32) {
+    let idx = JOINT_HERO_WEAPON.to_u64()
+    out.local[idx].trans.z = out.local[idx].trans.z + dz
+    set_jrot(mut out, JOINT_HERO_WEAPON, rx, ry, 0.0f32)
+}
+
 // =============================================================================
 // Archetype 1: Vanguard Warden / P2 Sentinel Procedural Clips
 // =============================================================================
@@ -160,105 +210,59 @@ priv fn sample_vanguard_clip(
         .Idle => {
             let breath = std.f32.sin(t * 2.4f32)
             let scan = std.f32.sin(t * 0.9f32)
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y + breath * 0.012f32
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(0.02f32, scan * 0.03f32, 0.0f32)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.03f32 + breath * 0.025f32 - rec * 0.09f32, aim * 0.55f32 - scan * 0.04f32, 0.0f32)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(-breath * 0.015f32, aim * 0.35f32 + scan * 0.14f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.06f32 + breath * 0.02f32 - rec * 0.12f32, 0.06f32, 0.03f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.05f32 + breath * 0.02f32 - rec * 0.18f32, -0.05f32, -0.02f32)
-            out.local[JOINT_HERO_WEAPON.to_u64()].trans.z = skel.joints[JOINT_HERO_WEAPON.to_u64()].rest_local_pos.z + rec * 0.075f32
-            out.local[JOINT_HERO_WEAPON.to_u64()].rot = quat_from_euler_xyz(rec * 0.14f32, 0.0f32, 0.0f32)
+            set_pelvis(mut out, 0.0f32, breath * 0.012f32, 0.0f32, 0.02f32, scan * 0.03f32, 0.0f32)
+            set_torso(mut out, -0.03f32 + breath * 0.025f32 - rec * 0.09f32, aim * 0.55f32 - scan * 0.04f32, 0.0f32, -breath * 0.015f32, aim * 0.35f32 + scan * 0.14f32, 0.0f32)
+            set_jrot(mut out, JOINT_L_ARM, 0.06f32 + breath * 0.02f32 - rec * 0.12f32, 0.06f32, 0.03f32)
+            set_jrot(mut out, JOINT_R_ARM, 0.05f32 + breath * 0.02f32 - rec * 0.18f32, -0.05f32, -0.02f32)
+            set_weapon(mut out, rec * 0.075f32, rec * 0.14f32, 0.0f32)
         }
         .Walk => {
             let amp = std.f32.clamp(0.35f32 + spd * 0.65f32, 0.25f32, 1.15f32)
-            let phase = t * (6.2f32 + spd * 3.0f32)
-            let s = std.f32.sin(phase)
-            let c = std.f32.cos(phase)
+            let (s, c) = std.f32.sin_cos(t * (6.2f32 + spd * 3.0f32))
             let bob = std.f32.abs(c) * 0.055f32 * amp
-            let sway = s * 0.045f32 * amp
 
-            out.local[JOINT_PELVIS.to_u64()].trans.x = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.x + sway
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - 0.035f32 * amp + bob
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-0.08f32 * amp, s * 0.12f32 * amp, -s * 0.045f32 * amp)
-            // Counter-rotating armored torso stabilizes rifle aim while hips drive stride
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(
-                -0.06f32 * amp - rec * 0.08f32,
-                aim * 0.60f32 - s * 0.17f32 * amp,
-                s * 0.055f32 * amp,
-            )
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.08f32 * amp, aim * 0.30f32 + s * 0.05f32 * amp, 0.0f32)
+            set_pelvis(mut out, s * 0.045f32 * amp, -0.035f32 * amp + bob, 0.0f32, -0.08f32 * amp, s * 0.12f32 * amp, -s * 0.045f32 * amp)
+            set_torso(mut out, -0.06f32 * amp - rec * 0.08f32, aim * 0.60f32 - s * 0.17f32 * amp, s * 0.055f32 * amp, 0.08f32 * amp, aim * 0.30f32 + s * 0.05f32 * amp, 0.0f32)
 
-            // Athletic leg stride: forward swing lifts knee cleanly, push-off extends rear leg
-            let l_hip_pitch = s * 0.56f32 * amp
-            let r_hip_pitch = -s * 0.56f32 * amp
-            let l_knee_flex = std.f32.max(0.08f32, (0.35f32 + 0.55f32 * std.f32.max(0.0f32, c) + 0.25f32 * std.f32.max(0.0f32, s)) * amp)
-            let r_knee_flex = std.f32.max(0.08f32, (0.35f32 + 0.55f32 * std.f32.max(0.0f32, -c) + 0.25f32 * std.f32.max(0.0f32, -s)) * amp)
+            let l_knee = std.f32.max(0.08f32, (0.35f32 + 0.55f32 * std.f32.max(0.0f32, c) + 0.25f32 * std.f32.max(0.0f32, s)) * amp)
+            let r_knee = std.f32.max(0.08f32, (0.35f32 + 0.55f32 * std.f32.max(0.0f32, -c) + 0.25f32 * std.f32.max(0.0f32, -s)) * amp)
+            set_legs(mut out, s * 0.56f32 * amp, -l_knee, -s * 0.56f32 * amp, -r_knee, 0.02f32)
 
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(l_hip_pitch, 0.0f32, 0.02f32)
-            out.local[JOINT_L_SHIN.to_u64()].rot = quat_from_euler_xyz(-l_knee_flex, 0.0f32, 0.0f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(r_hip_pitch, 0.0f32, -0.02f32)
-            out.local[JOINT_R_SHIN.to_u64()].rot = quat_from_euler_xyz(-r_knee_flex, 0.0f32, 0.0f32)
-
-            // Shouldered rifle arm stabilization + recoil kick
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.12f32 - s * 0.09f32 * amp - rec * 0.10f32, 0.10f32, 0.04f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.10f32 + s * 0.07f32 * amp - rec * 0.16f32, -0.06f32, -0.03f32)
-            out.local[JOINT_HERO_WEAPON.to_u64()].trans.z = skel.joints[JOINT_HERO_WEAPON.to_u64()].rest_local_pos.z + rec * 0.07f32
-            out.local[JOINT_HERO_WEAPON.to_u64()].rot = quat_from_euler_xyz(rec * 0.13f32 + bob * 0.4f32, 0.0f32, 0.0f32)
+            set_jrot(mut out, JOINT_L_ARM, 0.12f32 - s * 0.09f32 * amp - rec * 0.10f32, 0.10f32, 0.04f32)
+            set_jrot(mut out, JOINT_R_ARM, 0.10f32 + s * 0.07f32 * amp - rec * 0.16f32, -0.06f32, -0.03f32)
+            set_weapon(mut out, rec * 0.07f32, rec * 0.13f32 + bob * 0.4f32, 0.0f32)
 
             l_lock = stride_foot_lock(s, amp)
             r_lock = stride_foot_lock(-s, amp)
         }
         .Dash => {
-            // Explosive forward combat lunge
             let u = smoothstep01(t * 5.0f32)
             let flutter = std.f32.sin(t * 24.0f32) * 0.03f32
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - 0.15f32 * u
-            out.local[JOINT_PELVIS.to_u64()].trans.z = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.z - 0.10f32 * u
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-0.28f32 * u, 0.16f32 * u, 0.0f32)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.24f32 * u, -0.18f32 * u + aim * 0.35f32, -0.06f32 * u)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.38f32 * u, aim * 0.25f32, 0.0f32)
-            // Front driving leg + trailing thrust leg
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(0.72f32 * u + flutter, 0.0f32, 0.05f32)
-            out.local[JOINT_L_SHIN.to_u64()].rot = quat_from_euler_xyz(-0.92f32 * u, 0.0f32, 0.0f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(-0.68f32 * u - flutter, 0.0f32, -0.05f32)
-            out.local[JOINT_R_SHIN.to_u64()].rot = quat_from_euler_xyz(-0.42f32 * u, 0.0f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.32f32 * u, 0.22f32 * u, 0.08f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.26f32 * u, -0.16f32 * u, -0.08f32)
-            out.local[JOINT_HERO_WEAPON.to_u64()].rot = quat_from_euler_xyz(-0.18f32 * u, -0.14f32 * u, 0.0f32)
+            set_pelvis(mut out, 0.0f32, -0.15f32 * u, -0.10f32 * u, -0.28f32 * u, 0.16f32 * u, 0.0f32)
+            set_torso(mut out, -0.24f32 * u, -0.18f32 * u + aim * 0.35f32, -0.06f32 * u, 0.38f32 * u, aim * 0.25f32, 0.0f32)
+            set_legs(mut out, 0.72f32 * u + flutter, -0.92f32 * u, -0.68f32 * u - flutter, -0.42f32 * u, 0.05f32)
+            set_jrot(mut out, JOINT_L_ARM, 0.32f32 * u, 0.22f32 * u, 0.08f32)
+            set_jrot(mut out, JOINT_R_ARM, 0.26f32 * u, -0.16f32 * u, -0.08f32)
+            set_weapon(mut out, 0.0f32, -0.18f32 * u, -0.14f32 * u)
             l_lock = 0.25f32
             r_lock = 0.25f32
         }
         .Attack => {
-            // Braced heavy pulse-rifle burst with sharp recoil kick & muzzle recovery
-            let cycle = t * 12.0f32
-            let burst = std.f32.max(0.0f32, std.f32.sin(cycle))
-            let kick = std.f32.max(rec, burst * 0.85f32)
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - 0.06f32
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-0.08f32, -0.20f32, 0.0f32)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.06f32 + kick * 0.14f32, 0.22f32 + aim * 0.6f32, 0.0f32)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.08f32 - kick * 0.06f32, aim * 0.3f32, 0.0f32)
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(0.24f32, 0.0f32, 0.08f32)
-            out.local[JOINT_L_SHIN.to_u64()].rot = quat_from_euler_xyz(-0.34f32, 0.0f32, 0.0f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(-0.22f32, 0.0f32, -0.08f32)
-            out.local[JOINT_R_SHIN.to_u64()].rot = quat_from_euler_xyz(-0.28f32, 0.0f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.24f32 + kick * 0.16f32, 0.16f32, 0.0f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.22f32 + kick * 0.24f32, -0.08f32, 0.0f32)
-            out.local[JOINT_HERO_WEAPON.to_u64()].trans.z = skel.joints[JOINT_HERO_WEAPON.to_u64()].rest_local_pos.z + kick * 0.11f32
-            out.local[JOINT_HERO_WEAPON.to_u64()].rot = quat_from_euler_xyz(kick * 0.20f32, 0.0f32, 0.0f32)
+            let kick = std.f32.max(rec, std.f32.max(0.0f32, std.f32.sin(t * 12.0f32)) * 0.85f32)
+            set_pelvis(mut out, 0.0f32, -0.06f32, 0.0f32, -0.08f32, -0.20f32, 0.0f32)
+            set_torso(mut out, -0.06f32 + kick * 0.14f32, 0.22f32 + aim * 0.6f32, 0.0f32, 0.08f32 - kick * 0.06f32, aim * 0.3f32, 0.0f32)
+            set_legs(mut out, 0.24f32, -0.34f32, -0.22f32, -0.28f32, 0.08f32)
+            set_jrot(mut out, JOINT_L_ARM, 0.24f32 + kick * 0.16f32, 0.16f32, 0.0f32)
+            set_jrot(mut out, JOINT_R_ARM, 0.22f32 + kick * 0.24f32, -0.08f32, 0.0f32)
+            set_weapon(mut out, kick * 0.11f32, kick * 0.20f32, 0.0f32)
         }
         .HitReact => {
             let env = std.f32.sin(std.f32.min(1.0f32, t * 4.5f32) * std.f32.PI)
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - 0.09f32 * env
-            out.local[JOINT_PELVIS.to_u64()].trans.z = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.z + 0.08f32 * env
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(0.16f32 * env, -0.18f32 * env, 0.08f32 * env)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(0.32f32 * env, -0.26f32 * env, 0.12f32 * env)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.28f32 * env, 0.22f32 * env, -0.14f32 * env)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.45f32 * env, 0.25f32 * env, 0.30f32 * env)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.38f32 * env, -0.30f32 * env, -0.24f32 * env)
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(0.26f32 * env, 0.0f32, 0.05f32)
-            out.local[JOINT_L_SHIN.to_u64()].rot = quat_from_euler_xyz(-0.42f32 * env, 0.0f32, 0.0f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(0.22f32 * env, 0.0f32, -0.05f32)
-            out.local[JOINT_R_SHIN.to_u64()].rot = quat_from_euler_xyz(-0.38f32 * env, 0.0f32, 0.0f32)
+            set_pelvis(mut out, 0.0f32, -0.09f32 * env, 0.08f32 * env, 0.16f32 * env, -0.18f32 * env, 0.08f32 * env)
+            set_torso(mut out, 0.32f32 * env, -0.26f32 * env, 0.12f32 * env, 0.28f32 * env, 0.22f32 * env, -0.14f32 * env)
+            set_jrot(mut out, JOINT_L_ARM, 0.45f32 * env, 0.25f32 * env, 0.30f32 * env)
+            set_jrot(mut out, JOINT_R_ARM, 0.38f32 * env, -0.30f32 * env, -0.24f32 * env)
+            set_legs(mut out, 0.26f32 * env, -0.42f32 * env, 0.22f32 * env, -0.38f32 * env, 0.05f32)
         }
     }
 
@@ -286,93 +290,60 @@ priv fn sample_blight_clip(
         .Idle => {
             let heave = std.f32.sin(t * 4.2f32)
             let twitch = std.f32.sin(t * 9.5f32) * 0.05f32
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y + heave * 0.025f32
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.08f32 + heave * 0.07f32, twitch, 0.0f32)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.06f32 - heave * 0.05f32, std.f32.sin(t * 2.1f32) * 0.22f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.12f32 + heave * 0.08f32, 0.0f32, 0.14f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.12f32 - heave * 0.08f32, 0.0f32, -0.14f32)
-            out.local[JOINT_SWARM_L_CLAW.to_u64()].rot = quat_from_euler_xyz(0.15f32 + twitch * 2.0f32, 0.0f32, 0.0f32)
-            out.local[JOINT_SWARM_R_CLAW.to_u64()].rot = quat_from_euler_xyz(0.15f32 - twitch * 2.0f32, 0.0f32, 0.0f32)
+            set_pelvis(mut out, 0.0f32, heave * 0.025f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            set_torso(mut out, -0.08f32 + heave * 0.07f32, twitch, 0.0f32, 0.06f32 - heave * 0.05f32, std.f32.sin(t * 2.1f32) * 0.22f32, 0.0f32)
+            set_arms(mut out, 0.12f32 + heave * 0.08f32, 0.12f32 - heave * 0.08f32, 0.0f32, 0.14f32)
+            set_distal_pair(mut out, JOINT_SWARM_L_CLAW, JOINT_SWARM_R_CLAW, 0.15f32 + twitch * 2.0f32, 0.15f32 - twitch * 2.0f32, 0.0f32)
         }
         .Walk => {
-            // Aggressive hunched rapid skittering stride
             let amp = std.f32.clamp(0.45f32 + spd * 0.65f32, 0.35f32, 1.25f32)
-            let phase = t * (9.5f32 + spd * 4.0f32)
-            let s = std.f32.sin(phase)
-            let c = std.f32.cos(phase)
+            let (s, c) = std.f32.sin_cos(t * (9.5f32 + spd * 4.0f32))
 
-            out.local[JOINT_PELVIS.to_u64()].trans.x = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.x + s * 0.055f32 * amp
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - 0.05f32 * amp + std.f32.abs(c) * 0.065f32 * amp
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-0.18f32 * amp, s * 0.18f32 * amp, -s * 0.10f32 * amp)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.22f32 * amp + c * 0.06f32, -s * 0.24f32 * amp, s * 0.12f32 * amp)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.26f32 * amp, s * 0.12f32 * amp, -s * 0.08f32 * amp)
-
-            // Digitigrade rapid leg cycling (positive knee pitch flexes backward-hinged shin)
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(s * 0.68f32 * amp, 0.0f32, 0.06f32)
-            out.local[JOINT_L_SHIN.to_u64()].rot = quat_from_euler_xyz(0.30f32 * amp + std.f32.max(0.0f32, c) * 0.50f32 * amp, 0.0f32, 0.0f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(-s * 0.68f32 * amp, 0.0f32, -0.06f32)
-            out.local[JOINT_R_SHIN.to_u64()].rot = quat_from_euler_xyz(0.30f32 * amp + std.f32.max(0.0f32, -c) * 0.50f32 * amp, 0.0f32, 0.0f32)
-
-            // Rapid alternating claw pump
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(-s * 0.55f32 * amp + 0.18f32, 0.12f32, 0.16f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz( s * 0.55f32 * amp + 0.18f32, -0.12f32, -0.16f32)
-            out.local[JOINT_SWARM_L_CLAW.to_u64()].rot = quat_from_euler_xyz(0.30f32 - s * 0.35f32 * amp, 0.0f32, 0.0f32)
-            out.local[JOINT_SWARM_R_CLAW.to_u64()].rot = quat_from_euler_xyz(0.30f32 + s * 0.35f32 * amp, 0.0f32, 0.0f32)
+            set_pelvis(mut out, s * 0.055f32 * amp, -0.05f32 * amp + std.f32.abs(c) * 0.065f32 * amp, 0.0f32, -0.18f32 * amp, s * 0.18f32 * amp, -s * 0.10f32 * amp)
+            set_torso(mut out, -0.22f32 * amp + c * 0.06f32, -s * 0.24f32 * amp, s * 0.12f32 * amp, 0.26f32 * amp, s * 0.12f32 * amp, -s * 0.08f32 * amp)
+            set_legs(mut out, s * 0.68f32 * amp, 0.30f32 * amp + std.f32.max(0.0f32, c) * 0.50f32 * amp, -s * 0.68f32 * amp, 0.30f32 * amp + std.f32.max(0.0f32, -c) * 0.50f32 * amp, 0.06f32)
+            set_arms(mut out, -s * 0.55f32 * amp + 0.18f32, s * 0.55f32 * amp + 0.18f32, 0.12f32, 0.16f32)
+            set_distal_pair(mut out, JOINT_SWARM_L_CLAW, JOINT_SWARM_R_CLAW, 0.30f32 - s * 0.35f32 * amp, 0.30f32 + s * 0.35f32 * amp, 0.0f32)
 
             l_lock = stride_foot_lock(s, amp)
             r_lock = stride_foot_lock(-s, amp)
         }
         .Dash => {
-            let phase = t * 14.0f32
-            let s = std.f32.sin(phase)
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - 0.10f32 + std.f32.abs(s) * 0.08f32
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-0.34f32, 0.0f32, 0.0f32)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.32f32, s * 0.14f32, 0.0f32)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.52f32, 0.0f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.75f32, 0.18f32, 0.12f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.75f32, -0.18f32, -0.12f32)
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(s * 0.85f32, 0.0f32, 0.0f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(-s * 0.85f32, 0.0f32, 0.0f32)
+            let s = std.f32.sin(t * 14.0f32)
+            set_pelvis(mut out, 0.0f32, -0.10f32 + std.f32.abs(s) * 0.08f32, 0.0f32, -0.34f32, 0.0f32, 0.0f32)
+            set_torso(mut out, -0.32f32, s * 0.14f32, 0.0f32, 0.52f32, 0.0f32, 0.0f32)
+            set_arms(mut out, 0.75f32, 0.75f32, 0.18f32, 0.12f32)
+            set_legs(mut out, s * 0.85f32, 0.0f32, -s * 0.85f32, 0.0f32, 0.0f32)
             l_lock = 0.20f32
             r_lock = 0.20f32
         }
         .Attack => {
-            // Leaping dual-claw attack lunge (windup -> explosive slash -> recover)
             let p = t * 1.6f32
             let frac = p - std.f32.floor(p)
             let lunge = if frac < 0.35f32 {
                 -smoothstep01(frac / 0.35f32) * 0.85f32
             } else if frac < 0.72f32 {
-                let k = smoothstep01((frac - 0.35f32) / 0.37f32)
-                std.f32.lerp(-0.85f32, 1.15f32, k)
+                std.f32.lerp(-0.85f32, 1.15f32, smoothstep01((frac - 0.35f32) / 0.37f32))
             } else {
-                let k = smoothstep01((frac - 0.72f32) / 0.28f32)
-                std.f32.lerp(1.15f32, 0.0f32, k)
+                std.f32.lerp(1.15f32, 0.0f32, smoothstep01((frac - 0.72f32) / 0.28f32))
             }
             let air = if frac > 0.32f32 && frac < 0.78f32 {
                 std.f32.sin(((frac - 0.32f32) / 0.46f32) * std.f32.PI) * 0.22f32
             } else {
                 0.0f32
             }
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y + air - 0.06f32
-            out.local[JOINT_PELVIS.to_u64()].trans.z = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.z - lunge * 0.16f32
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-0.22f32 * lunge, 0.0f32, 0.0f32)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.38f32 * lunge, 0.0f32, 0.0f32)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.32f32 * lunge, 0.0f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.45f32 - lunge * 0.95f32, 0.35f32 * lunge, 0.45f32 - 0.35f32 * lunge)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.45f32 - lunge * 0.95f32, -0.35f32 * lunge, -0.45f32 + 0.35f32 * lunge)
-            out.local[JOINT_SWARM_L_CLAW.to_u64()].rot = quat_from_euler_xyz(-0.35f32 * lunge, 0.25f32 * lunge, 0.0f32)
-            out.local[JOINT_SWARM_R_CLAW.to_u64()].rot = quat_from_euler_xyz(-0.35f32 * lunge, -0.25f32 * lunge, 0.0f32)
+            set_pelvis(mut out, 0.0f32, air - 0.06f32, -lunge * 0.16f32, -0.22f32 * lunge, 0.0f32, 0.0f32)
+            set_torso(mut out, -0.38f32 * lunge, 0.0f32, 0.0f32, 0.32f32 * lunge, 0.0f32, 0.0f32)
+            set_arms(mut out, 0.45f32 - lunge * 0.95f32, 0.45f32 - lunge * 0.95f32, 0.35f32 * lunge, 0.45f32 - 0.35f32 * lunge)
+            set_distal_pair(mut out, JOINT_SWARM_L_CLAW, JOINT_SWARM_R_CLAW, -0.35f32 * lunge, -0.35f32 * lunge, 0.25f32 * lunge)
             l_lock = if air > 0.04f32 { 0.10f32 } else { 0.95f32 }
             r_lock = l_lock
         }
         .HitReact => {
             let env = std.f32.sin(std.f32.min(1.0f32, t * 5.0f32) * std.f32.PI)
-            out.local[JOINT_PELVIS.to_u64()].trans.z = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.z + 0.10f32 * env
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(0.48f32 * env, 0.35f32 * env, -0.22f32 * env)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.35f32 * env, -0.42f32 * env, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.65f32 * env, 0.0f32, 0.55f32 * env)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.65f32 * env, 0.0f32, -0.55f32 * env)
+            set_pelvis(mut out, 0.0f32, 0.0f32, 0.10f32 * env, 0.0f32, 0.0f32, 0.0f32)
+            set_torso(mut out, 0.48f32 * env, 0.35f32 * env, -0.22f32 * env, 0.35f32 * env, -0.42f32 * env, 0.0f32)
+            set_arms(mut out, 0.65f32 * env, 0.65f32 * env, 0.0f32, 0.55f32 * env)
         }
     }
 
@@ -399,62 +370,42 @@ priv fn sample_brute_clip(
     match clip {
         .Idle => {
             let breath = std.f32.sin(t * 1.8f32)
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y + breath * 0.022f32
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.06f32 + breath * 0.05f32, 0.0f32, breath * 0.02f32)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.04f32 - breath * 0.03f32, std.f32.sin(t * 0.7f32) * 0.14f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(breath * 0.06f32, 0.0f32, 0.10f32 + breath * 0.04f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(breath * 0.06f32, 0.0f32, -0.10f32 - breath * 0.04f32)
+            set_pelvis(mut out, 0.0f32, breath * 0.022f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            set_torso(mut out, -0.06f32 + breath * 0.05f32, 0.0f32, breath * 0.02f32, 0.04f32 - breath * 0.03f32, std.f32.sin(t * 0.7f32) * 0.14f32, 0.0f32)
+            set_arms(mut out, breath * 0.06f32, breath * 0.06f32, 0.0f32, 0.10f32 + breath * 0.04f32)
         }
         .Walk => {
-            // Heavy ground-shaking stomping stride with pronounced shoulder roll
             let amp = std.f32.clamp(0.40f32 + spd * 0.60f32, 0.30f32, 1.15f32)
-            let phase = t * (4.2f32 + spd * 1.8f32)
-            let s = std.f32.sin(phase)
-            let c = std.f32.cos(phase)
-            let stomp_drop = std.f32.pow(std.f32.abs(s), 1.6f32) * 0.075f32 * amp
+            let (s, c) = std.f32.sin_cos(t * (4.2f32 + spd * 1.8f32))
+            let abs_s = std.f32.abs(s)
+            let stomp_drop = abs_s * std.f32.sqrt(abs_s) * 0.075f32 * amp
 
-            out.local[JOINT_PELVIS.to_u64()].trans.x = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.x + s * 0.085f32 * amp
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - stomp_drop + 0.03f32 * amp
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-0.10f32 * amp, s * 0.14f32 * amp, -s * 0.10f32 * amp)
-            // Pronounced juggernaut shoulder roll & torso counterweight
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.12f32 * amp, -s * 0.22f32 * amp, s * 0.16f32 * amp)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.14f32 * amp, s * 0.10f32 * amp, -s * 0.08f32 * amp)
-
-            // Heavy stomping legs
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(s * 0.48f32 * amp, 0.0f32, 0.06f32)
-            out.local[JOINT_L_SHIN.to_u64()].rot = quat_from_euler_xyz(-std.f32.max(0.06f32, (0.28f32 + 0.42f32 * std.f32.max(0.0f32, c)) * amp), 0.0f32, 0.0f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(-s * 0.48f32 * amp, 0.0f32, -0.06f32)
-            out.local[JOINT_R_SHIN.to_u64()].rot = quat_from_euler_xyz(-std.f32.max(0.06f32, (0.28f32 + 0.42f32 * std.f32.max(0.0f32, -c)) * amp), 0.0f32, 0.0f32)
-
-            // Heavy swinging siege gauntlets counter-phase to legs
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(-s * 0.42f32 * amp, 0.0f32, 0.14f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz( s * 0.42f32 * amp, 0.0f32, -0.14f32)
-            out.local[JOINT_BRUTE_L_GAUNTLET.to_u64()].rot = quat_from_euler_xyz(0.18f32 - s * 0.18f32 * amp, 0.0f32, 0.0f32)
-            out.local[JOINT_BRUTE_R_GAUNTLET.to_u64()].rot = quat_from_euler_xyz(0.18f32 + s * 0.18f32 * amp, 0.0f32, 0.0f32)
+            set_pelvis(mut out, s * 0.085f32 * amp, -stomp_drop + 0.03f32 * amp, 0.0f32, -0.10f32 * amp, s * 0.14f32 * amp, -s * 0.10f32 * amp)
+            set_torso(mut out, -0.12f32 * amp, -s * 0.22f32 * amp, s * 0.16f32 * amp, 0.14f32 * amp, s * 0.10f32 * amp, -s * 0.08f32 * amp)
+            set_legs(
+                mut out,
+                s * 0.48f32 * amp,
+                -std.f32.max(0.06f32, (0.28f32 + 0.42f32 * std.f32.max(0.0f32, c)) * amp),
+                -s * 0.48f32 * amp,
+                -std.f32.max(0.06f32, (0.28f32 + 0.42f32 * std.f32.max(0.0f32, -c)) * amp),
+                0.06f32,
+            )
+            set_arms(mut out, -s * 0.42f32 * amp, s * 0.42f32 * amp, 0.0f32, 0.14f32)
+            set_distal_pair(mut out, JOINT_BRUTE_L_GAUNTLET, JOINT_BRUTE_R_GAUNTLET, 0.18f32 - s * 0.18f32 * amp, 0.18f32 + s * 0.18f32 * amp, 0.0f32)
 
             l_lock = stride_foot_lock(s, amp)
             r_lock = stride_foot_lock(-s, amp)
         }
         .Dash => {
-            // Horn-lowered bull charge
-            let phase = t * 7.5f32
-            let s = std.f32.sin(phase)
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - 0.10f32
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-0.24f32, s * 0.12f32, -s * 0.08f32)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(-0.34f32, -s * 0.16f32, s * 0.12f32)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(-0.18f32, 0.0f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(-0.48f32, 0.0f32, 0.28f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(-0.48f32, 0.0f32, -0.28f32)
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(s * 0.62f32, 0.0f32, 0.06f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(-s * 0.62f32, 0.0f32, -0.06f32)
+            let s = std.f32.sin(t * 7.5f32)
+            set_pelvis(mut out, 0.0f32, -0.10f32, 0.0f32, -0.24f32, s * 0.12f32, -s * 0.08f32)
+            set_torso(mut out, -0.34f32, -s * 0.16f32, s * 0.12f32, -0.18f32, 0.0f32, 0.0f32)
+            set_arms(mut out, -0.48f32, -0.48f32, 0.0f32, 0.28f32)
+            set_legs(mut out, s * 0.62f32, 0.0f32, -s * 0.62f32, 0.0f32, 0.06f32)
             l_lock = stride_foot_lock(s, 1.0f32)
             r_lock = stride_foot_lock(-s, 1.0f32)
         }
         .Attack => {
-            // Telegraphing two-handed molten overhead slam!
-            // 0.00..0.48: dramatic raise high overhead, torso arches back
-            // 0.48..0.68: violent two-handed overhead smash down to flagstones
-            // 0.68..1.00: heavy impact recovery
             let p = t * 0.90f32
             let frac = p - std.f32.floor(p)
             let arm_pitch = 0.0f32
@@ -476,27 +427,18 @@ priv fn sample_brute_clip(
                 spine_pitch = std.f32.lerp(-0.52f32, 0.0f32, k)
                 pelv_drop = std.f32.lerp(0.22f32, 0.0f32, k)
             }
-            out.local[JOINT_PELVIS.to_u64()].trans.y = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.y - pelv_drop
-            out.local[JOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(spine_pitch * 0.35f32, 0.0f32, 0.0f32)
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(spine_pitch, 0.0f32, 0.0f32)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(-spine_pitch * 0.45f32, 0.0f32, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(arm_pitch, -0.18f32, 0.14f32)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(arm_pitch,  0.18f32, -0.14f32)
-            out.local[JOINT_BRUTE_L_GAUNTLET.to_u64()].rot = quat_from_euler_xyz(0.28f32, -0.12f32, 0.0f32)
-            out.local[JOINT_BRUTE_R_GAUNTLET.to_u64()].rot = quat_from_euler_xyz(0.28f32,  0.12f32, 0.0f32)
-            // Wide braced feet locked solidly throughout slam!
-            out.local[JOINT_L_THIGH.to_u64()].rot = quat_from_euler_xyz(0.18f32 + pelv_drop * 1.1f32, 0.0f32, 0.10f32)
-            out.local[JOINT_L_SHIN.to_u64()].rot = quat_from_euler_xyz(-(0.22f32 + pelv_drop * 1.8f32), 0.0f32, 0.0f32)
-            out.local[JOINT_R_THIGH.to_u64()].rot = quat_from_euler_xyz(-0.14f32 + pelv_drop * 1.1f32, 0.0f32, -0.10f32)
-            out.local[JOINT_R_SHIN.to_u64()].rot = quat_from_euler_xyz(-(0.20f32 + pelv_drop * 1.8f32), 0.0f32, 0.0f32)
+            set_pelvis(mut out, 0.0f32, -pelv_drop, 0.0f32, spine_pitch * 0.35f32, 0.0f32, 0.0f32)
+            set_torso(mut out, spine_pitch, 0.0f32, 0.0f32, -spine_pitch * 0.45f32, 0.0f32, 0.0f32)
+            set_arms(mut out, arm_pitch, arm_pitch, -0.18f32, 0.14f32)
+            set_distal_pair(mut out, JOINT_BRUTE_L_GAUNTLET, JOINT_BRUTE_R_GAUNTLET, 0.28f32, 0.28f32, -0.12f32)
+            set_legs(mut out, 0.18f32 + pelv_drop * 1.1f32, -(0.22f32 + pelv_drop * 1.8f32), -0.14f32 + pelv_drop * 1.1f32, -(0.20f32 + pelv_drop * 1.8f32), 0.10f32)
         }
         .HitReact => {
             let env = std.f32.sin(std.f32.min(1.0f32, t * 3.8f32) * std.f32.PI)
-            out.local[JOINT_PELVIS.to_u64()].trans.z = skel.joints[JOINT_PELVIS.to_u64()].rest_local_pos.z + 0.08f32 * env
-            out.local[JOINT_SPINE.to_u64()].rot = quat_from_euler_xyz(0.26f32 * env, -0.22f32 * env, 0.12f32 * env)
-            out.local[JOINT_HEAD.to_u64()].rot = quat_from_euler_xyz(0.18f32 * env, 0.24f32 * env, 0.0f32)
-            out.local[JOINT_L_ARM.to_u64()].rot = quat_from_euler_xyz(0.75f32 * env, 0.35f32 * env, 0.22f32 * env)
-            out.local[JOINT_R_ARM.to_u64()].rot = quat_from_euler_xyz(0.22f32 * env, -0.25f32 * env, -0.28f32 * env)
+            set_pelvis(mut out, 0.0f32, 0.0f32, 0.08f32 * env, 0.0f32, 0.0f32, 0.0f32)
+            set_torso(mut out, 0.26f32 * env, -0.22f32 * env, 0.12f32 * env, 0.18f32 * env, 0.24f32 * env, 0.0f32)
+            set_jrot(mut out, JOINT_L_ARM, 0.75f32 * env, 0.35f32 * env, 0.22f32 * env)
+            set_jrot(mut out, JOINT_R_ARM, 0.22f32 * env, -0.25f32 * env, -0.28f32 * env)
         }
     }
 
@@ -521,18 +463,14 @@ pub fn sample_clip_pose(
     }
 }
 
-/// Full zero-alloc per-actor evaluation pipeline:
-///   1) Evaluates current procedural clip (and smooth cubic crossfade from `prev_clip` if active)
-///   2) Solves hierarchical FK (`DualQuat` or `LinearBlendMatrix`)
-///   3) Optionally solves 2-bone foot-locking IK against `courtyard_ground_height(x, z)`
-/// Caller provides pre-allocated `out_pose` & `scratch_prev` so heap allocations == 0!
-pub fn evaluate_actor_pose(
+/// Dual-Quaternion-only zero-alloc per-actor evaluation pipeline (compact WASM32 codegen;
+/// does not pull `eval_fk_lbs` into `pora_web.wasm`).
+pub fn evaluate_actor_pose_dq(
     skel: Skeleton,
     sm: AnimStateMachine,
     world_pos: pora_math.Vec3,
     world_yaw: f32,
     enable_foot_ik: bool,
-    skin_mode: SkinMode,
     mut out_pose: SkeletonPose,
     mut scratch_prev: SkeletonPose,
 ) {
@@ -564,17 +502,40 @@ pub fn evaluate_actor_pose(
         final_r = std.f32.lerp(pr, r_lock, w)
     }
 
-    skel.eval_fk(mut out_pose, skin_mode)
+    skel.eval_fk_dq(mut out_pose)
 
     if enable_foot_ik {
-        let _ = apply_foot_locking_ik(
+        let _ = apply_foot_locking_ik_dq(
             skel,
             mut out_pose,
             world_pos,
             world_yaw,
             final_l,
             final_r,
-            skin_mode,
         )
+    }
+}
+
+/// Full zero-alloc per-actor evaluation pipeline:
+///   1) Evaluates current procedural clip (and smooth cubic crossfade from `prev_clip` if active)
+///   2) Solves hierarchical FK (`DualQuat` or `LinearBlendMatrix`)
+///   3) Optionally solves 2-bone foot-locking IK against `courtyard_ground_height(x, z)`
+/// Caller provides pre-allocated `out_pose` & `scratch_prev` so heap allocations == 0!
+pub fn evaluate_actor_pose(
+    skel: Skeleton,
+    sm: AnimStateMachine,
+    world_pos: pora_math.Vec3,
+    world_yaw: f32,
+    enable_foot_ik: bool,
+    skin_mode: SkinMode,
+    mut out_pose: SkeletonPose,
+    mut scratch_prev: SkeletonPose,
+) {
+    evaluate_actor_pose_dq(
+        skel, sm, world_pos, world_yaw, enable_foot_ik,
+        mut out_pose, mut scratch_prev,
+    )
+    if skin_mode == .LinearBlendMatrix {
+        skel.eval_fk_lbs(mut out_pose)
     }
 }

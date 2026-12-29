@@ -295,6 +295,9 @@ priv fn upload_coop_gpu_assets_metal(
         svt_atlas.cfg.atlas_height,
     )).is_ok() { mask = mask | 4u32 }
     if (try pora_metal.upload_particle_emitters(emitters)).is_ok() { mask = mask | 8u32 }
+    if g.catalog.pool.skin_weights.len() > 0u64 && (try pora_metal.upload_skin_weights(g.catalog.pool.skin_weights.view_of())).is_ok() {
+        mask = mask | 64u32
+    }
     if (try pora_metal.upload_bone_palettes(bones)).is_ok() { mask = mask | 16u32 }
     if (try pora_metal.upload_sdf_occluders(sdfs)).is_ok() { mask = mask | 32u32 }
     mask
@@ -332,60 +335,10 @@ priv fn build_coop_eday_emitters(s: pora_net.CoopState) -> Vec<pora_rhi.Particle
     out
 }
 
-/// Builds the exact same Wave 6 `SdfOccluderGpu` list for 2-player E-Day co-op Pass 4B RT.
-priv fn build_coop_eday_sdf_occluders(
-    g: pora_game_survivors.ArenaGame,
-    s: pora_net.CoopState,
-) -> Vec<pora_rhi.SdfOccluderGpu> {
-    let cap = pora_rhi.MAX_SDF_OCCLUDERS.to_u64()
-    let out = Vec.with_capacity<pora_rhi.SdfOccluderGpu>(cap)
-    for i in 0..g.static_props.len() {
-        if out.len() + 2u64 >= cap { break }
-        let p = g.static_props[i]
-        if p.is_skyline || p.mesh_id == 5.0f32 { continue }
-        if p.destructible_index >= 0i32 && p.destructible_index < 8i32 {
-            let bit = (1u32 << p.destructible_index.to_u32()).to_u8()
-            if (s.cover_fractured_mask & bit) != 0u8 { continue }
-        }
-        let hx = p.sx * 0.5f32
-        let hy = p.sy * 0.5f32
-        let hz = p.sz * 0.5f32
-        if hx < 0.15f32 && hy < 0.15f32 && hz < 0.15f32 { continue }
-        let mid = p.mesh_id.to_u32()
-        let kind = if mid == pora_assets.MESH_ID_FLUTED_COLUMN || mid == pora_assets.MESH_ID_ORNATE_BRAZIER || mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
-            pora_rhi.SDF_KIND_CYLINDER_Y
-        } else if mid == pora_assets.MESH_ID_PLASMA_ORB {
-            pora_rhi.SDF_KIND_SPHERE
-        } else {
-            pora_rhi.SDF_KIND_BOX
-        }
-        let hint = std.f32.clamp(p.openpbr.metallic * 0.55f32 + (1.0f32 - p.openpbr.roughness) * 0.40f32, 0.05f32, 0.95f32)
-        let r = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
-        out.push(pora_rhi.SdfOccluderGpu {
-            center_radius: std.simd.f32x4.from_array([p.cx, p.cy, p.cz, r]),
-            half_extents_kind: std.simd.f32x4.from_array([hx, hy, hz, pora_rhi.pack_sdf_kind_hint(kind, hint)]),
-        })
-    }
-    if out.len() < cap {
-        let r0 = std.f32.sqrt(0.45f32 * 0.45f32 + 0.98f32 * 0.98f32 + 0.45f32 * 0.45f32)
-        out.push(pora_rhi.SdfOccluderGpu {
-            center_radius: std.simd.f32x4.from_array([s.p0_x, 0.98f32, s.p0_z, r0]),
-            half_extents_kind: std.simd.f32x4.from_array([0.45f32, 0.98f32, 0.45f32, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_CAPSULE_Y, 0.80f32)]),
-        })
-    }
-    if out.len() < cap {
-        let r1 = std.f32.sqrt(0.45f32 * 0.45f32 + 0.98f32 * 0.98f32 + 0.45f32 * 0.45f32)
-        out.push(pora_rhi.SdfOccluderGpu {
-            center_radius: std.simd.f32x4.from_array([s.p1_x, 0.98f32, s.p1_z, r1]),
-            half_extents_kind: std.simd.f32x4.from_array([0.45f32, 0.98f32, 0.45f32, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_CAPSULE_Y, 0.82f32)]),
-        })
-    }
-    out
-}
-
 /// Extracts the exact 20-mesh E-Day Ruined Cathedral-Fortress 2-player co-op frame from `CoopState`,
-/// bit-for-bit identical to `pora_web_coop_extract_frame` in `web/pora_web.wasm`, and writes live
-/// deformed cloth & ash-reed foliage vertices directly into `g.catalog.pool.vertices` for Metal 4.
+/// bit-for-bit identical to `pora_web_coop_extract_frame` in `web/pora_web.wasm`, writing live
+/// deformed cloth & ash-reed foliage vertices directly into `g.catalog.pool.vertices` and populating
+/// live `pora_anim` bone palettes + `pora_scene.collect_courtyard_sdf_occluders` for Metal 4.
 pub fn extract_coop_eday_frame_native(
     mut g: pora_game_survivors.ArenaGame,
     s: pora_net.CoopState,
@@ -394,260 +347,8 @@ pub fn extract_coop_eday_frame_native(
     height: u32,
     mode: pora_rhi.DiagnosticMode,
 ) {
-    let t_s = s.tick.to_f32() / 60.0f32
-    let dt_fixed = 1.0f32 / 60.0f32
-
-    while dyn_mesh_tick < s.tick {
-        dyn_mesh_tick += 1u32
-        let step_t = dyn_mesh_tick.to_f32() * dt_fixed
-        for bi in 0..g.banners.len() {
-            g.banners[bi].step(dt_fixed, step_t)
-        }
-        g.foliage.step(dt_fixed)
-    }
-
-    // Write deformed continuous cloth & foliage vertices in-place into `g.catalog.pool.vertices`
-    for bi in 0..g.banners.len() {
-        if bi < g.cloth_vert_offsets.len() {
-            let v_start = g.cloth_vert_offsets[bi].to_u64()
-            let v_cnt = g.banners[bi].mesh_vertex_count(true).to_u64()
-            if v_start + v_cnt <= g.catalog.pool.vertices.len() {
-                let _ = g.banners[bi].write_mesh_vertices(
-                    mut g.catalog.pool.vertices.slice_mut(v_start, v_start + v_cnt),
-                    mut g.cloth_norm_scratch.slice_mut(0u64, g.cloth_norm_scratch.len()),
-                    true,
-                )
-            }
-        }
-    }
-    let f_vstart = g.foliage_vert_offset.to_u64()
-    let f_vcnt = g.foliage.tufts.len() * pora_physics.FOLIAGE_VERTS_PER_TUFT.to_u64()
-    if f_vstart + f_vcnt <= g.catalog.pool.vertices.len() {
-        let _ = g.foliage.write_ribbon_mesh(
-            mut g.catalog.pool.vertices.slice_mut(f_vstart, f_vstart + f_vcnt),
-            mut g.foliage_idx_scratch.slice_mut(0u64, g.foliage_idx_scratch.len()),
-        )
-    }
-    g.catalog.pool.version += 1u64
-
-    g.instances.clear()
-    g.lights.clear()
-    let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
-    let max_lights = pora_rhi.MAX_POINT_LIGHTS.to_u64()
-    let wetness = 0.62f32
-
-    // 1. E-Day Ruined Cathedral-Fortress architecture, 360° skyline, & synchronized destructible cover
-    for i in 0..g.static_props.len() {
-        if g.instances.len() >= max_inst { break }
-        let p = g.static_props[i]
-        if p.destructible_index >= 0i32 && p.destructible_index < 8i32 {
-            let bit = (1u32 << p.destructible_index.to_u32()).to_u8()
-            if (s.cover_fractured_mask & bit) != 0u8 { continue }
-        }
-        let is_crown = p.mesh_id == pora_assets.MESH_ID_RUNIC_CROWN.to_f32()
-        let bob_y = if p.mat.emissive > 2.0f32 || is_crown {
-            std.f32.sin(t_s * 2.8f32 + i.to_f32()) * 0.08f32
-        } else { 0.0f32 }
-        let rot = if p.mat.emissive > 2.0f32 {
-            p.yaw + t_s * 0.85f32
-        } else if is_crown {
-            p.yaw + t_s * 0.35f32
-        } else { p.yaw }
-        g.instances.push(pora_rhi.DrawInstance {
-            pos_yaw: std.simd.f32x4.from_array([p.cx, p.cy + bob_y, p.cz, rot]),
-            scale_mesh: std.simd.f32x4.from_array([p.sx, p.sy, p.sz, p.mesh_id]),
-            albedo_rough: p.openpbr.pack_albedo_rough(wetness),
-            metal_emit_flash: p.openpbr.pack_metal_emit_tag(0.0f32, (i + 1u64).to_u32()),
-        })
-        if p.light_intensity > 0.0f32 && g.lights.len() < max_lights {
-            let flick = 0.90f32 + 0.10f32 * std.f32.sin(t_s * 9.0f32 + i.to_f32() * 1.7f32)
-            let ly = if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER.to_f32() {
-                p.cy + p.sy * 0.52f32
-            } else if p.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN.to_f32() {
-                1.15f32
-            } else {
-                p.cy + 1.15f32
-            }
-            g.lights.push(pora_rhi.PointLightGpu {
-                pos_radius: std.simd.f32x4.from_array([p.cx, ly, p.cz, p.light_radius]),
-                color_intensity: std.simd.f32x4.from_array([p.light_r, p.light_g, p.light_b, p.light_intensity * flick]),
-            })
-        }
-    }
-
-    // 2. Player 1 (Dark-Ceramite Cyan-Visor Vanguard Warden) & Player 2 (Amber-Gold Sentinel)
-    let rx0 = s.p0_x
-    let rz0 = s.p0_z
-    let rx1 = s.p1_x
-    let rz1 = s.p1_z
-
-    g.instances.push(pora_rhi.DrawInstance {
-        pos_yaw: std.simd.f32x4.from_array([rx0, 0.98f32, rz0, s.p0_yaw]),
-        scale_mesh: std.simd.f32x4.from_array([1.14f32, 1.98f32, 1.06f32, pora_assets.MESH_ID_VANGUARD_HERO.to_f32()]),
-        albedo_rough: std.simd.f32x4.from_array([0.095f32, 0.115f32, 0.150f32, 0.26f32]),
-        metal_emit_flash: std.simd.f32x4.from_array([0.78f32, 0.08f32, s.p0_flash, (100u32 * 16u32 + 3u32).to_f32()]),
-    })
-    g.instances.push(pora_rhi.DrawInstance {
-        pos_yaw: std.simd.f32x4.from_array([rx0, 2.26f32, rz0, s.p0_yaw + t_s * 1.8f32]),
-        scale_mesh: std.simd.f32x4.from_array([0.30f32, 0.42f32, 0.30f32, pora_assets.MESH_ID_XP_SHARD.to_f32()]),
-        albedo_rough: std.simd.f32x4.from_array([0.14f32, 0.88f32, 1.0f32, 0.14f32]),
-        metal_emit_flash: std.simd.f32x4.from_array([0.20f32, 4.2f32, 0.0f32, (101u32 * 16u32 + 3u32).to_f32()]),
-    })
-    if g.lights.len() < max_lights {
-        g.lights.push(pora_rhi.PointLightGpu {
-            pos_radius: std.simd.f32x4.from_array([rx0, 1.65f32, rz0, 11.5f32]),
-            color_intensity: std.simd.f32x4.from_array([0.20f32, 0.78f32, 1.0f32, 11.5f32]),
-        })
-    }
-
-    g.instances.push(pora_rhi.DrawInstance {
-        pos_yaw: std.simd.f32x4.from_array([rx1, 0.98f32, rz1, s.p1_yaw]),
-        scale_mesh: std.simd.f32x4.from_array([1.14f32, 1.98f32, 1.06f32, pora_assets.MESH_ID_VANGUARD_HERO.to_f32()]),
-        albedo_rough: std.simd.f32x4.from_array([0.19f32, 0.14f32, 0.095f32, 0.25f32]),
-        metal_emit_flash: std.simd.f32x4.from_array([0.82f32, 0.10f32, s.p1_flash, (102u32 * 16u32 + 2u32).to_f32()]),
-    })
-    g.instances.push(pora_rhi.DrawInstance {
-        pos_yaw: std.simd.f32x4.from_array([rx1, 2.26f32, rz1, s.p1_yaw - t_s * 1.8f32]),
-        scale_mesh: std.simd.f32x4.from_array([0.30f32, 0.42f32, 0.30f32, pora_assets.MESH_ID_XP_SHARD.to_f32()]),
-        albedo_rough: std.simd.f32x4.from_array([1.0f32, 0.72f32, 0.16f32, 0.14f32]),
-        metal_emit_flash: std.simd.f32x4.from_array([0.22f32, 4.4f32, 0.0f32, (103u32 * 16u32 + 2u32).to_f32()]),
-    })
-    if g.lights.len() < max_lights {
-        g.lights.push(pora_rhi.PointLightGpu {
-            pos_radius: std.simd.f32x4.from_array([rx1, 1.65f32, rz1, 11.5f32]),
-            color_intensity: std.simd.f32x4.from_array([1.0f32, 0.66f32, 0.18f32, 11.5f32]),
-        })
-    }
-
-    // 3. Synchronized Blight Swarm (`6`) & Magma Brutes (`7`)
-    for di in 0..16u64 {
-        let d = s.drones[di]
-        if !d.alive { continue }
-        let elite = d.kind == 1u8
-        let sc = if elite { 1.35f32 } else { 0.88f32 }
-        let ht = if elite { 1.92f32 } else { 1.32f32 }
-        let bob = std.f32.abs(std.f32.sin(t_s * 6.5f32 + di.to_f32() * 0.7f32)) * 0.12f32
-        let mesh_id = if elite { pora_assets.MESH_ID_MAGMA_BRUTE.to_f32() } else { pora_assets.MESH_ID_BLIGHT_SWARM.to_f32() }
-        let ar = if elite {
-            std.simd.f32x4.from_array([0.14f32, 0.07f32, 0.05f32, 0.44f32])
-        } else {
-            std.simd.f32x4.from_array([0.52f32, 0.09f32, 0.14f32, 0.36f32])
-        }
-        let mef = if elite {
-            std.simd.f32x4.from_array([0.18f32, 1.65f32, d.flash, ((120u64 + di) * 16u64 + 4u64).to_f32()])
-        } else {
-            std.simd.f32x4.from_array([0.22f32, 0.24f32, d.flash, ((120u64 + di) * 16u64 + 5u64).to_f32()])
-        }
-        g.instances.push(pora_rhi.DrawInstance {
-            pos_yaw: std.simd.f32x4.from_array([d.x, ht * 0.5f32 + bob, d.z, d.yaw]),
-            scale_mesh: std.simd.f32x4.from_array([sc, ht, sc, mesh_id]),
-            albedo_rough: ar,
-            metal_emit_flash: mef,
-        })
-        if elite && g.lights.len() < max_lights {
-            g.lights.push(pora_rhi.PointLightGpu {
-                pos_radius: std.simd.f32x4.from_array([d.x, 1.25f32, d.z, 5.4f32]),
-                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.34f32, 0.08f32, 2.4f32]),
-            })
-        }
-    }
-
-    // 4. Synchronized Co-op Plasma Bolts (`MESH_ID_PLASMA_ORB=2`)
-    for bi in 0..8u64 {
-        let b = s.bolts[bi]
-        if !b.active { continue }
-        let is_p1 = b.owner == 1u8
-        let br = if is_p1 { 1.0f32 } else { 0.22f32 }
-        let bg = if is_p1 { 0.68f32 } else { 0.88f32 }
-        let bb = if is_p1 { 0.18f32 } else { 1.0f32 }
-        g.instances.push(pora_rhi.DrawInstance {
-            pos_yaw: std.simd.f32x4.from_array([b.x, 0.98f32, b.z, t_s * 9.0f32]),
-            scale_mesh: std.simd.f32x4.from_array([0.38f32, 0.38f32, 0.38f32, pora_assets.MESH_ID_PLASMA_ORB.to_f32()]),
-            albedo_rough: std.simd.f32x4.from_array([br, bg, bb, 0.16f32]),
-            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 4.2f32, 0.0f32, ((200u64 + bi) * 16u64 + 3u64).to_f32()]),
-        })
-        if g.lights.len() < max_lights {
-            g.lights.push(pora_rhi.PointLightGpu {
-                pos_radius: std.simd.f32x4.from_array([b.x, 1.0f32, b.z, 7.2f32]),
-                color_intensity: std.simd.f32x4.from_array([br, bg, bb, 7.0f32]),
-            })
-        }
-    }
-
-    // 5. Synchronized Fractured Masonry Debris Chunks (`MESH_ID_COVER_BLOCK=0`)
-    for ki in 0..12u64 {
-        let db = s.debris[ki]
-        if !db.active || g.instances.len() >= max_inst - 4u64 { continue }
-        g.instances.push(pora_rhi.DrawInstance {
-            pos_yaw: std.simd.f32x4.from_array([db.x, db.y, db.z, db.yaw]),
-            scale_mesh: std.simd.f32x4.from_array([db.scale * 1.25f32, db.scale * 0.85f32, db.scale, pora_assets.MESH_ID_COVER_BLOCK.to_f32()]),
-            albedo_rough: std.simd.f32x4.from_array([0.28f32, 0.26f32, 0.24f32, 0.84f32]),
-            metal_emit_flash: std.simd.f32x4.from_array([0.02f32, 0.0f32, 0.0f32, ((220u64 + ki) * 16u64 + 1u64).to_f32()]),
-        })
-    }
-
-    // 6. Live Continuous Deformed Cloth Banners (`17`, `18`) & Wind-Swept Ash-Reed Foliage (`19`)
-    g.instances.push(pora_rhi.DrawInstance {
-        pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
-        scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.cloth_royal_mesh_id.to_f32()]),
-        albedo_rough: std.simd.f32x4.from_array([0.11f32, 0.30f32, 0.62f32, 0.84f32]),
-        metal_emit_flash: std.simd.f32x4.from_array([0.04f32, 0.12f32, 0.0f32, (240u32 * 16u32 + 5u32).to_f32()]),
-    })
-    g.instances.push(pora_rhi.DrawInstance {
-        pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
-        scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.cloth_crimson_mesh_id.to_f32()]),
-        albedo_rough: std.simd.f32x4.from_array([0.52f32, 0.10f32, 0.12f32, 0.86f32]),
-        metal_emit_flash: std.simd.f32x4.from_array([0.04f32, 0.06f32, 0.0f32, (241u32 * 16u32 + 5u32).to_f32()]),
-    })
-    g.instances.push(pora_rhi.DrawInstance {
-        pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
-        scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.foliage_mesh_id.to_f32()]),
-        albedo_rough: std.simd.f32x4.from_array([0.22f32, 0.25f32, 0.17f32, 0.78f32]),
-        metal_emit_flash: std.simd.f32x4.from_array([0.02f32, 0.0f32, 0.0f32, (242u32 * 16u32 + 1u32).to_f32()]),
-    })
-
-    // 7. Shared deterministic co-op camera framing BOTH P1 & P2 inside the E-Day cathedral courtyard
-    let w = if width == 0u32 { 1920u32 } else { width }
-    let ht_px = if height == 0u32 { 1080u32 } else { height }
-    let aspect = w.to_f32() / ht_px.to_f32()
-    let mid_x = (rx0 + rx1) * 0.5f32
-    let mid_z = (rz0 + rz1) * 0.5f32
-    let sep = std.f32.sqrt((rx1 - rx0) * (rx1 - rx0) + (rz1 - rz0) * (rz1 - rz0))
-    let zoom_y = std.f32.clamp(sep * 0.32f32, 0.0f32, 5.0f32)
-    let zoom_z = std.f32.clamp(sep * 0.42f32, 0.0f32, 6.0f32)
-    let eye = pora_math.Vec3.new(mid_x * 0.55f32, 13.8f32 + zoom_y, mid_z * 0.55f32 + 15.8f32 + zoom_z)
-    let target = pora_math.Vec3.new(mid_x * 0.55f32, 1.05f32, mid_z * 0.55f32)
-    let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
-    let proj = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 180.0f32)
-    let vp = proj.mul(view)
-
-    let sun_dir = pora_math.Vec3.new(0.58f32, 0.62f32, 0.44f32).normalize_or_zero()
-    let sun_view = pora_math.Mat4.look_at_rh(sun_dir.scale(42.0f32), pora_math.VEC3_ZERO, pora_math.VEC3_UP)
-    let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
-    let sun_vp = sun_proj.mul(sun_view)
-
-    g.uniforms = pora_rhi.FrameUniforms {
-        vp_col0: vp.c0.to_simd4(),
-        vp_col1: vp.c1.to_simd4(),
-        vp_col2: vp.c2.to_simd4(),
-        vp_col3: vp.c3.to_simd4(),
-        sun_vp_col0: sun_vp.c0.to_simd4(),
-        sun_vp_col1: sun_vp.c1.to_simd4(),
-        sun_vp_col2: sun_vp.c2.to_simd4(),
-        sun_vp_col3: sun_vp.c3.to_simd4(),
-        camera_pos_time: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, t_s]),
-        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.55f32]),
-        sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.74f32, 0.50f32, 0.16f32]),
-        sky_zenith_fog: std.simd.f32x4.from_array([0.012f32, 0.020f32, 0.044f32, 0.013f32]),
-        sky_horizon_exp: std.simd.f32x4.from_array([0.16f32, 0.078f32, 0.062f32, 1.06f32]),
-        ground_color_mode: std.simd.f32x4.from_array([0.028f32, 0.032f32, 0.042f32, mode.to_f32()]),
-        viewport_counts: std.simd.f32x4.from_array([w.to_f32(), ht_px.to_f32(), g.lights.len().to_f32(), g.instances.len().to_f32()]),
-        player_pos_aura: std.simd.f32x4.from_array([rx0, 0.98f32, rz0, 3.6f32]),
-        post_params: std.simd.f32x4.from_array([1.04f32, 1.18f32, 0.28f32, 0.16f32]),
-        gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.90f32]),
-        svt_params: std.simd.f32x4.from_array([1.0f32, 64.0f32, s.tick.to_f32(), 0.0f32]),
-        reserved0: std.simd.f32x4.from_array([0.65f32, pora_rhi.pack_godray_sharpen(0.85f32, 0.35f32), dt_fixed, 20.0f32]),
-    }
+    g.step_dynamic_meshes_to_tick(s.tick, mut dyn_mesh_tick, 0u32)
+    g.extract_coop_frame(s, 0.0f32, 0.0f32, 0.0f32, 0.0f32, width, height, mode)
 }
 
 priv fn send_coop_latest_pkt(
@@ -971,13 +672,12 @@ priv fn run_coop_soak_headless(
                 inst_count = g.instances.len()
                 light_count = g.lights.len()
 
-                // Upload exact 20-mesh E-Day pool (with deformed cloth+foliage), 512x512 SVT albedo+normal,
-                // co-op particle emitters, identity bone palette, and Wave 6 SDF occluders to Metal 4
+                // Upload exact 20-mesh E-Day pool (with deformed cloth+foliage + skin weights), 512x512 SVT
+                // albedo+normal, co-op particle emitters, live `pora_anim` bone palettes, and deterministic
+                // `collect_courtyard_sdf_occluders` SDF occluders to Metal 4
                 let svt_atlas = pora_game_survivors.build_eday_svt_atlas()
                 let emitters = build_coop_eday_emitters(frozen_state)
-                let sdfs = build_coop_eday_sdf_occluders(g, frozen_state)
-                let id_bones = [pora_rhi.BoneMatGpu.identity()]
-                let _ = upload_coop_gpu_assets_metal(g, svt_atlas, emitters.view_of(), id_bones, sdfs.view_of())
+                let _ = upload_coop_gpu_assets_metal(g, svt_atlas, emitters.view_of(), g.active_bone_palettes(), g.active_sdf_occluders())
 
                 match try pora_metal.render_frame_png(
                     g.uniforms,

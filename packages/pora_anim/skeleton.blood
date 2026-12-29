@@ -75,7 +75,7 @@ pub enum SkinMode {
     quat_dot(q, q)
 }
 
-@inline pub fn quat_normalize(q: pora_math.Quat) -> pora_math.Quat {
+pub fn quat_normalize(q: pora_math.Quat) -> pora_math.Quat {
     let n2 = quat_norm_sq(q)
     if n2 > 1.0e-12f32 && std.f32.is_finite(n2) {
         let inv = 1.0f32 / std.f32.sqrt(n2)
@@ -85,7 +85,7 @@ pub enum SkinMode {
     }
 }
 
-@inline pub fn quat_mul(a: pora_math.Quat, b: pora_math.Quat) -> pora_math.Quat {
+pub fn quat_mul(a: pora_math.Quat, b: pora_math.Quat) -> pora_math.Quat {
     pora_math.Quat {
         x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
         y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
@@ -95,7 +95,7 @@ pub enum SkinMode {
 }
 
 /// Rotates a 3D vector by a unit quaternion `q`.
-@inline pub fn quat_rotate_vec3(q: pora_math.Quat, v: pora_math.Vec3) -> pora_math.Vec3 {
+pub fn quat_rotate_vec3(q: pora_math.Quat, v: pora_math.Vec3) -> pora_math.Vec3 {
     let qv = pora_math.Vec3.new(q.x, q.y, q.z)
     let t = qv.cross(v).scale(2.0f32)
     v.add(t.scale(q.w)).add(qv.cross(t))
@@ -668,9 +668,16 @@ priv fn finalize_skeleton(
             rest_local_pos: lp,
             rest_model_pos: mp,
         }
-        let bind_dq = DualQuat.from_rot_trans(pora_math.QUAT_IDENTITY, mp)
-        inv_bind_dq[i] = bind_dq.inverse()
-        inv_bind_mat[i] = bone_mat_inverse_rigid(bone_mat_from_rot_trans(pora_math.QUAT_IDENTITY, mp))
+        // Closed-form exact inverse of pure-translation bind transform `(QUAT_IDENTITY, mp)`
+        inv_bind_dq[i] = DualQuat {
+            real: pora_math.QUAT_IDENTITY,
+            dual: pora_math.Quat { x: -0.5f32 * mp.x, y: -0.5f32 * mp.y, z: -0.5f32 * mp.z, w: 0.0f32 },
+        }
+        inv_bind_mat[i] = pora_rhi.BoneMatGpu {
+            row0: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, -mp.x]),
+            row1: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, -mp.y]),
+            row2: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, -mp.z]),
+        }
     }
 
     let thigh_len = rest_model[JOINT_L_SHIN.to_u64()].sub(rest_model[JOINT_L_THIGH.to_u64()]).len()
