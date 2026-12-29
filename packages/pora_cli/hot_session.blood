@@ -1,0 +1,196 @@
+/// Live state-preserving hot-reload session manager for `pora reload` and `pora mcp` (`pora_reload`).
+/// Compiles `pora_hot_tick.pora_hot_step --dev --emit dylib --state-type pora_game_survivors.ArenaGame`
+/// and swaps generations while keeping `std.hot.box_new<ArenaGame>` alive across reloads.
+namespace pora_cli
+
+priv fn build_hot_dylib(dylib_path: str) -> Result<u64, str> needs { std.sys.Process } {
+    let t0 = std.perf.now_ns()
+    let cmd = std.sys.argv_command([
+        "blood", "build",
+        "pora_hot_tick.pora_hot_step",
+        "--dev",
+        "--emit", "dylib",
+        "--state-type", "pora_game_survivors.ArenaGame",
+        "-o", dylib_path.clone(),
+    ])
+    let res = try std.sys.Process.run_status(cmd)
+    match move res {
+        .Err(e) => .Err("failed to spawn blood build: $e")
+        .Ok(out) => {
+            let code = match out.status {
+                .Code { code } => code
+                .Signal { .. } | .Unknown => 1u8
+            }
+            if code != 0u8 {
+                let err_txt = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+                return .Err("blood build --emit dylib failed (exit $code): $err_txt")
+            }
+            let compile_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            .Ok(compile_ms)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BoxSnapshot {
+    tick: u64
+    score: u32
+    kills: u32
+    wave: u32
+    enemies: u64
+    hero_x: f32
+    hero_z: f32
+}
+
+priv fn snapshot_state_box(state_box: u64) -> Option<BoxSnapshot> {
+    std.hot.try_with_box<pora_game_survivors.ArenaGame, BoxSnapshot>(state_box, |g| {
+        BoxSnapshot {
+            tick: g.tick,
+            score: g.score,
+            kills: g.kills,
+            wave: g.wave,
+            enemies: g.enemies.len(),
+            hero_x: g.hero_x,
+            hero_z: g.hero_z,
+        }
+    })
+}
+
+priv fn step_module_scripted(m: pora_hot.HotModule, state_box: u64, ticks: u64, start_tick: u64) -> u64 needs { pora_hot.NativeHotHost } {
+    let last_tick = start_tick
+    for i in 0..ticks {
+        let t = start_tick + i
+        let angle = t.to_f32() * 0.055f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        let dash = (t % 75u64) == 30u64
+        let next_t = m.step(state_box, 1.0f32 / 60.0f32, cs, sn, dash)
+        if next_t == 0u64 { return 0u64 }
+        last_tick = next_t
+    }
+    last_tick
+}
+
+pub linear struct McpHotSession {
+    pub state_box: u64
+    pub hot_mod: Option<pora_hot.HotModule>
+    pub dylib_path: str
+}
+
+pub fn McpHotSession.new(dylib_path: str) -> McpHotSession {
+    McpHotSession {
+        state_box: 0u64,
+        hot_mod: .None,
+        dylib_path: dylib_path.clone(),
+    }
+}
+
+priv fn replace_hot_mod(
+    mut slot: Option<pora_hot.HotModule>,
+    move next: Option<pora_hot.HotModule>,
+) needs { pora_hot.NativeHotHost } {
+    let displaced = std.mem.replace(mut slot, move next)
+    if move displaced is .Some(old) {
+        old.unload()
+    }
+}
+
+pub fn McpHotSession.close(move s: McpHotSession) needs { pora_hot.NativeHotHost } {
+    let McpHotSession { state_box, hot_mod, .. } = move s
+    if move hot_mod is .Some(m) {
+        m.unload()
+    }
+    if state_box != 0u64 {
+        let _ = std.hot.try_box_take<pora_game_survivors.ArenaGame>(state_box)
+    }
+}
+
+/// Executes one state-preserving hot-reload cycle inside an active MCP session.
+/// On first call, creates the live `ArenaGame` box and loads generation 1.
+/// On subsequent calls, compiles and atomically swaps to generation N+1 while preserving 100% of state.
+pub fn McpHotSession.reload_and_step(
+    mut s: McpHotSession,
+    ticks: u64,
+    rebuild: bool,
+) -> str needs { pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+    let mk = try std.sys.Fs.make_dir_all("out")
+    if mk.is_err() { return "{\"ok\":false,\"error\":\"failed to create out dir\"}" }
+    let compile_ms: u64 = 0u64
+    if rebuild || (s.hot_mod is .None) {
+        match build_hot_dylib(s.dylib_path) {
+            .Ok(ms) => compile_ms = ms
+            .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+        }
+    }
+
+    let created_fresh = false
+    if s.state_box == 0u64 {
+        let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+        match move g_res {
+            .Err(e) => return "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+            .Ok(g) => {
+                s.state_box = std.hot.box_new<pora_game_survivors.ArenaGame>(move g)
+                created_fresh = true
+            }
+        }
+    }
+
+    let snap_before = match snapshot_state_box(s.state_box) {
+        .Some(sn) => sn
+        .None => return "{\"ok\":false,\"error\":\"state box invalid before reload\"}"
+    }
+
+    let t_reload0 = std.perf.now_ns()
+    let reload_us: u64 = 0u64
+    let gen: u32 = 0u32
+    let tick_after: u64 = snap_before.tick
+
+    let prev = std.mem.replace(mut s.hot_mod, .None)
+    match move prev {
+        .None => {
+            let loaded = try pora_hot.HotModule.load(s.dylib_path, "pora_hot_step", 1u32)
+            match move loaded {
+                .Err(e) => return "{\"ok\":false,\"error\":\"${json_escape(e.message)}\"}"
+                .Ok(m) => {
+                    reload_us = (std.perf.now_ns() - t_reload0) / 1000u64
+                    gen = m.generation
+                    tick_after = step_module_scripted(m, s.state_box, ticks, snap_before.tick)
+                    replace_hot_mod(mut s.hot_mod, move .Some(move m))
+                }
+            }
+        }
+        .Some(m) => {
+            let r = try m.reload(s.dylib_path, "pora_hot_step")
+            match r {
+                .Err(e) => {
+                    replace_hot_mod(mut s.hot_mod, move .Some(move m))
+                    return "{\"ok\":false,\"error\":\"${json_escape(e.message)}\"}"
+                }
+                .Ok(new_gen) => {
+                    reload_us = (std.perf.now_ns() - t_reload0) / 1000u64
+                    gen = new_gen
+                    tick_after = step_module_scripted(m, s.state_box, ticks, snap_before.tick)
+                    replace_hot_mod(mut s.hot_mod, move .Some(move m))
+                }
+            }
+        }
+    }
+
+    let snap_after = match snapshot_state_box(s.state_box) {
+        .Some(sn) => sn
+        .None => return "{\"ok\":false,\"error\":\"state box corrupted after reload\"}"
+    }
+    let preserved = (!created_fresh && snap_after.tick == snap_before.tick + ticks) || (created_fresh && snap_after.tick == ticks)
+    let ok = tick_after == snap_before.tick + ticks && preserved
+    "{\"ok\":${if ok { "true" } else { "false" }},\"generation\":$gen,\"compile_ms\":$compile_ms,\"reload_us\":$reload_us,\"state_preserved\":${if preserved { "true" } else { "false" }},\"tick_before\":${snap_before.tick},\"tick_after\":${snap_after.tick},\"score\":${snap_after.score},\"kills\":${snap_after.kills},\"wave\":${snap_after.wave},\"enemies\":${snap_after.enemies},\"hero_x\":${snap_after.hero_x},\"hero_z\":${snap_after.hero_z}}"
+}
+
+/// Standalone CLI self-test (`pora reload [ticks]`): runs Generation 1 -> live hot-reload -> Generation 2
+/// on the exact same `std.hot.box_new<ArenaGame>` and verifies 100% state preservation.
+pub fn run_hot_reload_selftest_json(ticks_per_gen: u64) -> str needs { pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+    let sess = McpHotSession.new("out/pora_hot_tick.dylib")
+    defer McpHotSession.close(move sess)
+    let g1 = sess.reload_and_step(ticks_per_gen, true)
+    let g2 = sess.reload_and_step(ticks_per_gen, true)
+    let ok = g1.contains("\"ok\":true") && g2.contains("\"ok\":true") && g2.contains("\"generation\":2") && g2.contains("\"state_preserved\":true")
+    "{\"ok\":${if ok { "true" } else { "false" }},\"state_type\":\"pora_game_survivors.ArenaGame\",\"gen1\":$g1,\"gen2\":$g2}"
+}

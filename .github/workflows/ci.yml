@@ -27,6 +27,9 @@ jobs:
           mkdir -p "$HOME/.local/blood"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${ver}/blood-${ver}-${host}.tar.gz" | tar -xz -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - name: Build static deterministic Jolt Physics (joltc, MIT)
+        shell: bash
+        run: bash scripts/build_joltc.sh
       - name: Blood check, lint, and guarded tests
         shell: bash
         run: |
@@ -38,11 +41,15 @@ jobs:
         shell: bash
         run: |
           blood test --tag vm_fuzz --engine vm --fuzz 40
-      - name: Build native CLI and Browser WASM32 target
+      - name: Build --export-rt native CLI, verify ABI sync, hot-reload & Browser WASM32
         shell: bash
         run: |
           mkdir -p out
-          blood build pora_cli.main --release -o out/pora
+          blood build pora_cli.main --export-rt --release -o out/pora
+          ./out/pora emit-abi shaders
+          cmp -s shaders/pora_abi_gen.h packages/pora_vulkan/linux/pora_abi_gen.h
+          cmp -s shaders/pora_abi_gen.h packages/pora_dx12/win/pora_abi_gen.h
           ./out/pora lint
           ./out/pora playtest 180 200
+          ./out/pora reload 20
           blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release -o web/pora_web.wasm

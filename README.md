@@ -34,31 +34,40 @@ Wave 0 ships **Pora Arena** (`packages/pora_game_survivors`) — 1,000+ `@derive
 
 ## Quickstart
 
-Requires **Blood `0.0.25`**, Clang 16+, Xcode Command Line Tools (macOS Metal), and [`uidiff`](https://github.com/Porabuild/uidiff) (optional for visual audit):
+Requires **Blood `0.0.25`**, Clang 16+, CMake 3.16+, Xcode Command Line Tools (macOS Metal), and [`uidiff`](https://github.com/Porabuild/uidiff) (for visual/motion & Metal-vs-WebGPU parity QA):
 
 ```sh
-# 1. Check, lint, and run all native guarded + 0-alloc budget tests
-blood check
+# 0. Build static deterministic Jolt Physics (joltc, MIT)
+bash scripts/build_joltc.sh
+
+# 1. Check, lint, and run all native guarded + 0-alloc + JoltC/Vulkan/DX12/VRR tests
+blood check --all-errors
 blood lint
-blood test --guard
+blood test --guard --skip-tag vm_fuzz
 
-# 2. Run deterministic Blood VM property/fuzz tests (separate package)
-(cd sim_fuzz && blood test --engine vm --fuzz 50)
+# 2. Run deterministic Blood VM property/fuzz tests (pure-Blood solver)
+blood test --tag vm_fuzz --engine vm --fuzz 40
 
-# 3. Build unified CLI + native macOS Metal renderer
-blood build pora_cli.main --release -o out/pora
+# 3. Compile single-source Khronos Slang shader -> SPIR-V 1.6, Metal MSL, WGSL, HLSL SM 6.6
+bash scripts/compile_shaders.sh
+
+# 4. Build --export-rt unified CLI + native macOS Metal renderer & live hot-reload host
+blood build pora_cli.main --export-rt --release -o out/pora
 ./out/pora lint
-./out/pora playtest --ticks 300
-./out/pora render --out out/arena_1080p.png --width 1920 --height 1080 --mode beauty
+./out/pora playtest 300 260
+./out/pora reload 30
+./out/pora render out/arena_1080p.png 1920 1080 beauty 120
+./out/pora play 1280 720
 
-# 4. Build Browser WebAssembly + WebGPU target and launch local server (COOP/COEP)
-blood build pora_web --target wasm32-unknown-unknown --emit cdylib --export-memory --release -o web/pora_web.wasm
+# 5. Build Browser WebAssembly + WebGPU target, run 1080p parity gate, or launch local server
+blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release -o web/pora_web.wasm
+node scripts/verify_webgpu_parity.mjs
 python3 web/serve.py
 
-# 5. Start native MCP server for Claude Code / Codex / Cursor
+# 6. Start native MCP server for Claude Code / Codex / Cursor (incl. live `pora_reload`)
 ./out/pora mcp
 
-# 6. Run full verification suite (native + VM fuzz + Metal 1080p + uidiff + WASM + MCP)
+# 7. Run complete Wave 1 verification suite (JoltC + tests + VM fuzz + Slang + hot-reload + Metal + WebGPU parity + MCP)
 bash scripts/verify_all.sh
 ```
 

@@ -109,6 +109,22 @@ pub fn PhysicsWorld.apply_impulse(mut w: PhysicsWorld, h: BodyHandle, impulse: p
     }
 }
 
+pub fn PhysicsWorld.body_pos(w: PhysicsWorld, h: BodyHandle) -> pora_math.Vec3 {
+    let i = h.index.to_u64()
+    if i < w.bodies.len() && w.bodies[i].handle == h {
+        return w.bodies[i].pos
+    }
+    pora_math.VEC3_ZERO
+}
+
+pub fn PhysicsWorld.body_vel(w: PhysicsWorld, h: BodyHandle) -> pora_math.Vec3 {
+    let i = h.index.to_u64()
+    if i < w.bodies.len() && w.bodies[i].handle == h {
+        return w.bodies[i].vel
+    }
+    pora_math.VEC3_ZERO
+}
+
 priv fn shape_radius(s: Shape) -> f32 {
     match s {
         .Sphere { radius } => radius

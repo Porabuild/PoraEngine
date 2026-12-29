@@ -1,0 +1,8 @@
+namespace pora_vulkan.tests
+
+test "Vulkan 1.4 C shim compiles cleanly against Blood-generated pora_abi_gen.h with exact struct layout" {
+    provide { pora_vulkan.NativeVulkan } {
+        assert pora_vulkan.verify_c_abi()
+        let _ = pora_vulkan.probe_vulkan()
+    }
+}

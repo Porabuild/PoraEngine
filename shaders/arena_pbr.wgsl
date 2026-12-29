@@ -1,4 +1,5 @@
-// Pora Engine — WebGPU WGSL 3D PBR + AgX Shader (byte-aligned with Blood @derive(abi.Wgsl) structs)
+// Pora Engine — WebGPU WGSL 3D PBR + Filmic Shader (byte-aligned with Blood @derive(abi.Wgsl) structs
+// and tuned 1:1 with macOS Metal `arena_shader_msl.h` and Khronos Slang `arena_pbr.slang`).
 
 struct FrameUniforms {
     vp_col0: vec4<f32>,
@@ -98,11 +99,11 @@ fn sky_vs(@builtin(vertex_index) vid: u32) -> SkyOut {
 fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let mode = u.ground_color_mode.w;
     if (mode > 2.5 && mode < 3.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
-    if (mode > 3.5) { return vec4<f32>(0.02, 0.02, 0.05, 1.0); }
-    let t = clamp(in.uv.y * 1.15, 0.0, 1.0);
-    var sky = mix(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.65));
-    let d = length(in.uv - vec2<f32>(0.72, 0.78));
-    sky += u.sun_color_ambient.rgb * exp(-d * 6.5) * 0.45;
+    if (mode > 3.5) { return vec4<f32>(0.01, 0.01, 0.03, 1.0); }
+    let t = clamp(in.uv.y * 1.1, 0.0, 1.0);
+    var sky = mix(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.6));
+    let d = length(in.uv - vec2<f32>(0.76, 0.84));
+    sky += u.sun_color_ambient.rgb * exp(-d * 7.5) * 0.55;
     return vec4<f32>(linear_to_srgb(filmic_tonemap(sky * u.sky_horizon_exp.w)), 1.0);
 }
 
@@ -141,24 +142,33 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
     let V = normalize(u.camera_pos_time.xyz - in.world_pos);
     var albedo = in.albedo;
     var roughness = in.pbr_params.x;
-    let metallic = in.pbr_params.y;
+    var metallic = in.pbr_params.y;
     let emissive = in.pbr_params.z;
     let flash = in.pbr_params.w;
+    var floor_emissive = 0.0;
+    var floor_emit_col = vec3<f32>(0.0);
 
     if (in.mesh_id > 4.5) {
         let tile_uv = in.world_pos.xz * 0.5;
         let f = fract(tile_uv);
-        let seam = smoothstep(0.025, 0.055, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
+        let seam = smoothstep(0.02, 0.05, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
         let checker = abs((floor(tile_uv.x) + floor(tile_uv.y)) % 2.0);
-        albedo = albedo * mix(0.88, 1.06, checker) * mix(0.55, 1.0, seam);
-        roughness = mix(0.88, roughness, seam);
+        albedo = albedo * mix(0.84, 1.12, checker) * mix(0.40, 1.0, seam);
+        roughness = mix(0.85, roughness, seam);
+        // Subtle inlaid bronze arena rings
         let r_dist = length(in.world_pos.xz);
-        let ring = exp(-pow((r_dist - 8.5) * 6.0, 2.0)) + exp(-pow((r_dist - 15.5) * 5.0, 2.0));
-        albedo = mix(albedo, vec3<f32>(0.42, 0.34, 0.22), ring * 0.45);
-        roughness = mix(roughness, 0.32, ring * 0.5);
+        let ring = exp(-pow((r_dist - 8.5) * 6.5, 2.0)) + exp(-pow((r_dist - 15.5) * 5.5, 2.0));
+        albedo = mix(albedo, vec3<f32>(0.55, 0.42, 0.22), ring * 0.65);
+        metallic = mix(metallic, 0.80, ring * 0.65);
+        roughness = mix(roughness, 0.26, ring * 0.65);
+        // Soft ground contact AO under center dais & hero + subtle cyan tactical aura ring
+        let cd = length(in.world_pos.xz);
+        albedo *= mix(0.45, 1.0, smoothstep(1.2, 2.8, cd));
         let hd = length(in.world_pos.xz - u.player_pos_aura.xz);
-        albedo *= mix(0.45, 1.0, smoothstep(0.35, 1.15, hd));
-        albedo += vec3<f32>(0.12, 0.52, 0.85) * exp(-pow((hd - u.player_pos_aura.w) * 3.5, 2.0)) * 0.35;
+        albedo *= mix(0.38, 1.0, smoothstep(0.32, 1.05, hd));
+        let aura = exp(-pow((hd - u.player_pos_aura.w) * 4.0, 2.0));
+        floor_emissive = aura * 1.15;
+        floor_emit_col = vec3<f32>(0.14, 0.72, 1.0);
     }
 
     let mode = u.ground_color_mode.w;
@@ -172,9 +182,9 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
     let sunL = normalize(u.sun_dir_intensity.xyz);
     let direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w);
     let hemi = N.y * 0.5 + 0.5;
-    let sky_col = mix(u.ground_color_mode.rgb, mix(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, 0.6), hemi);
-    var ambient = sky_col * albedo * (1.0 - metallic * 0.65) * u.sun_color_ambient.w * 2.2;
-    ambient += u.sky_horizon_exp.rgb * (pow(1.0 - max(dot(N, V), 0.0), 4.0) * (0.18 + metallic * 0.45)) * 0.55;
+    let sky_col = mix(u.ground_color_mode.rgb, mix(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, 0.55), hemi);
+    var ambient = sky_col * albedo * (1.0 - metallic * 0.65) * u.sun_color_ambient.w * 1.6;
+    ambient += mix(u.sky_horizon_exp.rgb, vec3<f32>(0.35, 0.55, 0.85), 0.4) * (pow(1.0 - max(dot(N, V), 0.0), 3.5) * (0.16 + metallic * 0.45)) * 0.5;
 
     let light_count = min(u32(u.viewport_counts.z), 48u);
     var pt_total = vec3<f32>(0.0);
@@ -188,7 +198,7 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
         if (ratio < 1.0) {
             let dist = sqrt(max(dist2, 1e-4));
             let win = pow(clamp(1.0 - ratio * ratio, 0.0, 1.0), 2.0);
-            let atten = (l.color_intensity.w * win) / (dist2 + 0.65);
+            let atten = (l.color_intensity.w * win) / (dist2 + 0.55);
             pt_total += eval_ggx(N, V, toL / dist, albedo, roughness, metallic) * l.color_intensity.rgb * atten;
             heat += win;
         }
@@ -200,8 +210,8 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col, 1.0);
     }
 
-    var hdr = direct + ambient + pt_total + albedo * emissive + vec3<f32>(1.0, 0.92, 0.80) * (flash * 2.2);
+    var hdr = direct + ambient + pt_total + albedo * emissive + floor_emit_col * floor_emissive + vec3<f32>(1.0, 0.92, 0.80) * (flash * 2.8);
     let fog = 1.0 - exp(-length(u.camera_pos_time.xyz - in.world_pos) * u.sky_zenith_fog.w);
-    hdr = mix(hdr, mix(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, 0.35), clamp(fog * 0.72, 0.0, 1.0));
+    hdr = mix(hdr, mix(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, 0.5), clamp(fog * 0.52, 0.0, 1.0));
     return vec4<f32>(linear_to_srgb(filmic_tonemap(hdr * u.sky_horizon_exp.w)), 1.0);
 }

@@ -1,0 +1,130 @@
+namespace pora_physics_jolt
+
+test "jolt_ccd_prevents_fast_projectile_tunneling_parity_with_pure_blood" {
+    provide { NativeJolt } {
+        // 1. Jolt Physics (MIT, LinearCast CCD)
+        let jw = JoltWorld.new(-9.81f32, 0.0f32, 512u32)?
+        let _wall_j = jw.add_body(
+            .Static,
+            .Box { hx: 0.25f32, hy: 3.0f32, hz: 4.0f32 },
+            pora_math.Vec3.new(5.0f32, 3.0f32, 0.0f32),
+            0.0f32,
+            0.4f32,
+            false,
+        )
+        let bullet_j = jw.add_body(
+            .Dynamic,
+            .Sphere { radius: 0.2f32 },
+            pora_math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+            1.0f32,
+            0.5f32,
+            true,
+        )
+        jw.set_velocity(bullet_j, pora_math.Vec3.new(90.0f32, 0.0f32, 0.0f32))
+
+        // 2. Pure-Blood deterministic solver on the exact same setup
+        let bw = pora_physics.PhysicsWorld.new(-9.81f32, 0.0f32, 16u64)
+        bw.substeps = 16u32
+        let _wall_b = bw.add_body(
+            .Static,
+            .Box { hx: 0.25f32, hy: 3.0f32, hz: 4.0f32 },
+            pora_math.Vec3.new(5.0f32, 3.0f32, 0.0f32),
+            0.0f32,
+            0.4f32,
+            false,
+        )
+        let bullet_b = bw.add_body(
+            .Dynamic,
+            .Sphere { radius: 0.2f32 },
+            pora_math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+            1.0f32,
+            0.5f32,
+            true,
+        )
+        bw.set_velocity(bullet_b, pora_math.Vec3.new(90.0f32, 0.0f32, 0.0f32))
+
+        for _ in 0..10u64 {
+            let err = jw.step(1.0f32 / 60.0f32)
+            assert(err == 0i32)
+            bw.step(1.0f32 / 60.0f32)
+        }
+
+        let jp = jw.body_pos(bullet_j)
+        let bp = bw.body_pos(bullet_b)
+        // Neither Jolt LinearCast nor Pure-Blood CCD tunnels past the x=5.0 thin wall
+        assert(jp.x < 5.0f32)
+        assert(bp.x < 5.0f32)
+        assert(jw.body_count() == 3u32) // floor + wall + bullet
+        jw.destroy()
+    }
+}
+
+test "jolt_gravity_floor_bounce_and_narrowphase_raycast" {
+    provide { NativeJolt } {
+        let jw = JoltWorld.new(-9.81f32, 0.0f32, 256u32)?
+        let sphere = jw.add_body(
+            .Dynamic,
+            .Sphere { radius: 0.5f32 },
+            pora_math.Vec3.new(0.0f32, 3.5f32, 0.0f32),
+            2.0f32,
+            0.55f32,
+            false,
+        )
+        let target = jw.add_body(
+            .Static,
+            .Box { hx: 1.0f32, hy: 1.0f32, hz: 1.0f32 },
+            pora_math.Vec3.new(0.0f32, 1.0f32, -8.0f32),
+            0.0f32,
+            0.2f32,
+            false,
+        )
+
+        for _ in 0..120u64 {
+            let _ = jw.step(1.0f32 / 60.0f32)
+        }
+        let p = jw.body_pos(sphere)
+        // Sphere settled above floor_y = 0 with radius 0.5
+        assert(p.y >= 0.44f32 && p.y <= 1.2f32)
+
+        // Impulse kicks sphere upward
+        jw.apply_impulse(sphere, pora_math.Vec3.new(0.0f32, 12.0f32, 0.0f32))
+        let v = jw.body_vel(sphere)
+        assert(v.y > 4.0f32)
+
+        // Narrowphase raycast from z = -2 (clear of the sphere at origin) hits static target box
+        // front face at z = -7.0 (distance ~ 5.0) with +Z outward surface normal
+        let ray = pora_math.Ray {
+            origin: pora_math.Vec3.new(0.0f32, 1.0f32, -2.0f32),
+            dir: pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+        }
+        let hit = jw.raycast(ray, 25.0f32)
+        assert(hit is .Some(_))
+        if hit is .Some(h) {
+            assert(h.body == target)
+            assert(std.f32.abs(h.distance - 5.0f32) < 0.08f32)
+            assert(h.normal.z > 0.9f32)
+        }
+        jw.destroy()
+    }
+}
+
+test "jolt_deterministic_replay_matches_bit_for_bit" {
+    provide { NativeJolt } {
+        let w1 = JoltWorld.new(-9.81f32, 0.0f32, 256u32)?
+        defer JoltWorld.destroy(move w1)
+        let w2 = JoltWorld.new(-9.81f32, 0.0f32, 256u32)?
+        defer JoltWorld.destroy(move w2)
+        let b1 = w1.add_body(.Dynamic, .Capsule { radius: 0.35f32, half_height: 0.55f32 }, pora_math.Vec3.new(1.0f32, 4.0f32, -2.0f32), 1.5f32, 0.3f32, true)
+        let b2 = w2.add_body(.Dynamic, .Capsule { radius: 0.35f32, half_height: 0.55f32 }, pora_math.Vec3.new(1.0f32, 4.0f32, -2.0f32), 1.5f32, 0.3f32, true)
+        w1.set_velocity(b1, pora_math.Vec3.new(3.2f32, 1.5f32, -2.1f32))
+        w2.set_velocity(b2, pora_math.Vec3.new(3.2f32, 1.5f32, -2.1f32))
+
+        for _ in 0..90u64 {
+            let _ = w1.step(1.0f32 / 60.0f32)
+            let _ = w2.step(1.0f32 / 60.0f32)
+        }
+        let p1 = w1.body_pos(b1)
+        let p2 = w2.body_pos(b2)
+        assert(p1.x == p2.x && p1.y == p2.y && p1.z == p2.z)
+    }
+}

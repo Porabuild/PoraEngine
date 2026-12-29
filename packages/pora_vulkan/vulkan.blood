@@ -1,0 +1,44 @@
+/// Linux & Cross-Platform Vulkan 1.4 Backend Shim (`pora_vulkan`).
+/// Consumes Blood's auto-generated `shaders/pora_abi_gen.h` with compile-time `_Static_assert`
+/// ABI checks, probing Vulkan 1.4 core, `VK_EXT_graphics_pipeline_library` (zero shader stutter),
+/// `VK_EXT_present_timing` (VRR), `VK_EXT_mesh_shader`, `VK_KHR_ray_tracing_pipeline`, and
+/// `VK_KHR_cooperative_matrix`.
+namespace pora_vulkan
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct VulkanProbeInfo {
+    pub available: u32
+    pub api_major: u32
+    pub api_minor: u32
+    pub has_mesh_shader: u32
+    pub has_ray_tracing: u32
+    pub has_cooperative_matrix: u32
+    pub has_gpl_zero_stutter: u32
+    pub has_present_timing_vrr: u32
+}
+
+pub extern service NativeVulkan {
+    fn probe(mut out: VulkanProbeInfo) -> i32 = "pora_vulkan_probe"
+    fn abi_verify() -> i32 = "pora_vulkan_abi_verify"
+    fn device_name(mut dst: [u8]) -> u64 = "pora_vulkan_device_name"
+}
+
+pub fn probe_vulkan() -> VulkanProbeInfo needs { NativeVulkan } {
+    let info = VulkanProbeInfo {
+        available: 0u32,
+        api_major: 0u32,
+        api_minor: 0u32,
+        has_mesh_shader: 0u32,
+        has_ray_tracing: 0u32,
+        has_cooperative_matrix: 0u32,
+        has_gpl_zero_stutter: 0u32,
+        has_present_timing_vrr: 0u32,
+    }
+    let _ = NativeVulkan.probe(mut info)
+    info
+}
+
+pub fn verify_c_abi() -> bool needs { NativeVulkan } {
+    NativeVulkan.abi_verify() == 0i32
+}

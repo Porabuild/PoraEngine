@@ -126,12 +126,33 @@ function showError(msg) {
 }
 
 async function boot() {
+  const params = new URLSearchParams(window.location.search);
+  const captureMode = params.get("capture") === "1";
+  const seed = Number(params.get("seed") ?? 2026);
+  const initialEnemies = Number(params.get("enemies") ?? 260);
+  const captureTicks = Number(params.get("ticks") ?? 90);
+  const initialDiagMode = Number(params.get("mode") ?? 0);
+  const forcedW = Number(params.get("w") ?? 0);
+  const forcedH = Number(params.get("h") ?? 0);
+
+  if (captureMode) {
+    for (const id of ["hud", "diag", "controls"]) {
+      const el = document.getElementById(id);
+      if (el) el.style.display = "none";
+    }
+  }
+
   if (!navigator.gpu) {
     showError("WebGPU is not available in this browser. Use Chrome 113+, Safari 26+, or Firefox with WebGPU enabled.");
+    window.__PORA_CAPTURE_ERROR = "navigator.gpu unavailable";
     return;
   }
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-  if (!adapter) { showError("Failed to acquire a WebGPU adapter."); return; }
+  if (!adapter) {
+    showError("Failed to acquire a WebGPU adapter.");
+    window.__PORA_CAPTURE_ERROR = "no WebGPU adapter";
+    return;
+  }
   const device = await adapter.requestDevice();
 
   const canvas = document.getElementById("viewport");
@@ -146,8 +167,12 @@ async function boot() {
   const ex = instance.exports;
   if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
 
-  const game = ex.pora_web_create(2026, 260);
-  if (game === 0n) { showError("Failed to initialize Blood ArenaGame in WASM."); return; }
+  const game = ex.pora_web_create(seed, initialEnemies);
+  if (game === 0n) {
+    showError("Failed to initialize Blood ArenaGame in WASM.");
+    window.__PORA_CAPTURE_ERROR = "pora_web_create failed";
+    return;
+  }
 
   // Allocate persistent WASM scratch transfer buffers once (zero per-frame allocs!)
   const uPtr = ex.blood_alloc(48 * 4, 16) >>> 0;
@@ -212,12 +237,16 @@ async function boot() {
 
   let msaaTex = null, depthTex = null, curW = 0, curH = 0;
   const ensureSize = () => {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(1, Math.floor(window.innerWidth * dpr));
-    const h = Math.max(1, Math.floor(window.innerHeight * dpr));
+    const dpr = captureMode ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    const w = forcedW > 0 ? forcedW : Math.max(1, Math.floor(window.innerWidth * dpr));
+    const h = forcedH > 0 ? forcedH : Math.max(1, Math.floor(window.innerHeight * dpr));
     if (w !== curW || h !== curH) {
       curW = w; curH = h;
       canvas.width = w; canvas.height = h;
+      if (captureMode) {
+        canvas.style.width = `${w}px`;
+        canvas.style.height = `${h}px`;
+      }
       ctx.configure({ device, format, alphaMode: "opaque" });
       msaaTex?.destroy(); depthTex?.destroy();
       msaaTex = device.createTexture({ size: [w, h], sampleCount: 4, format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
@@ -226,11 +255,12 @@ async function boot() {
   };
 
   const keys = new Set();
-  let diagMode = 0;
+  let diagMode = initialDiagMode;
   const setDiag = (m) => {
     diagMode = m;
     document.querySelectorAll("#diag button").forEach((b) => b.classList.toggle("active", Number(b.dataset.mode) === m));
   };
+  setDiag(initialDiagMode);
   document.querySelectorAll("#diag button").forEach((b) => b.addEventListener("click", () => setDiag(Number(b.dataset.mode))));
   window.addEventListener("keydown", (e) => {
     keys.add(e.code);
@@ -239,18 +269,8 @@ async function boot() {
   window.addEventListener("keyup", (e) => keys.delete(e.code));
 
   const sortedScratch = new Float32Array(MAX_INSTANCES * 16);
-  let lastT = performance.now(), fpsFrames = 0, fpsLast = lastT;
 
-  const frame = (now) => {
-    ensureSize();
-    const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
-    lastT = now;
-
-    const mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
-    const mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
-    const dash = keys.has("Space") ? 1 : 0;
-
-    const nInst = ex.pora_web_step(game, dt, mx, mz, dash, curW, curH, diagMode) >>> 0;
+  const renderCurrentState = () => {
     ex.pora_web_copy_uniforms(game, uPtr, 48);
     const copiedInst = ex.pora_web_copy_instances(game, iPtr, MAX_INSTANCES * 16) >>> 0;
     const copiedLights = ex.pora_web_copy_lights(game, lPtr, MAX_LIGHTS * 8) >>> 0;
@@ -314,6 +334,52 @@ async function boot() {
     }
     pass.end();
     device.queue.submit([enc.finish()]);
+    return { copiedInst, copiedLights, sView };
+  };
+
+  if (captureMode) {
+    ensureSize();
+    const dt = Math.fround(1.0 / 60.0);
+    for (let t = 0; t < captureTicks; t++) {
+      const angle = Math.fround(t * 0.055);
+      const sn = Math.fround(Math.sin(angle));
+      const cs = Math.fround(Math.cos(angle));
+      ex.pora_web_step(game, dt, cs, sn, 0, curW, curH, diagMode);
+    }
+    if (captureTicks === 0) {
+      ex.pora_web_step(game, 0.0, 0.0, 0.0, 0, curW, curH, diagMode);
+    }
+    const { copiedInst, copiedLights, sView } = renderCurrentState();
+    await device.queue.onSubmittedWorkDone();
+    window.__PORA_CAPTURE_READY = {
+      ok: true,
+      width: curW,
+      height: curH,
+      ticks: captureTicks,
+      mode: diagMode,
+      instances: copiedInst,
+      lights: copiedLights,
+      score: sView[0],
+      kills: sView[1],
+      enemies: sView[4],
+      format,
+    };
+    return;
+  }
+
+  let lastT = performance.now(), fpsFrames = 0, fpsLast = lastT;
+
+  const frame = (now) => {
+    ensureSize();
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
+    lastT = now;
+
+    const mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+    const mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
+    const dash = keys.has("Space") ? 1 : 0;
+
+    ex.pora_web_step(game, dt, mx, mz, dash, curW, curH, diagMode);
+    const { sView } = renderCurrentState();
 
     fpsFrames++;
     if (now - fpsLast >= 250) {
@@ -331,4 +397,7 @@ async function boot() {
   requestAnimationFrame(frame);
 }
 
-boot().catch((e) => showError(String(e)));
+boot().catch((e) => {
+  window.__PORA_CAPTURE_ERROR = String(e);
+  showError(String(e));
+});

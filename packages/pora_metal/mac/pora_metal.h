@@ -62,4 +62,28 @@ int32_t pora_metal_render_png(
 
 uint64_t pora_metal_device_name(uint8_t *dst, size_t dst_len);
 
+typedef struct {
+    float move_x;
+    float move_z;
+    uint32_t dash;
+    uint32_t diag_mode;
+    uint32_t reload_requested;
+    uint32_t quit_requested;
+    uint32_t width;
+    uint32_t height;
+} PoraWindowInput;
+
+uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app);
+int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input);
+int32_t pora_metal_win_present(
+    uint64_t win_handle,
+    const PoraFrameUniforms *uniforms,
+    const PoraDrawInstance *instances,
+    size_t instance_count,
+    const PoraPointLightGpu *lights,
+    size_t light_count,
+    PoraRenderStats *out_stats
+);
+void pora_metal_win_close(uint64_t win_handle);
+
 #endif

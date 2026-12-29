@@ -129,3 +129,25 @@ test "SVT pager enforces hard DMA cap, VRAM eviction ceiling, and smooth zero-po
     assert pager.tiles[4].resident
     assert !pager.tiles[0].resident
 }
+
+@budget(max_heap_allocs: 0)
+priv fn step_vrr_pacer_zero_alloc(mut p: pora_rhi.LowLatencyVrrPacer, cpu_us: u64, gpu_us: u64) -> pora_rhi.PacingAdvice {
+    p.update_and_advise(cpu_us, gpu_us)
+}
+
+test "VRR low-latency pacer stays below VSync ceiling, uses 1-frame queue when fast, and collapses GPU-bound queue" {
+    // 1. Apple ProMotion 120 Hz VRR: caps at 117 Hz (~8547 us), 1 frame in flight when fast
+    let p_mac = pora_rhi.LowLatencyVrrPacer.new(pora_rhi.DisplayVrrCaps.promotion_120hz(), .VrrLowLatency)
+    let adv_fast = step_vrr_pacer_zero_alloc(mut p_mac, 200u64, 1600u64)
+    assert adv_fast.target_interval_us >= 8500u64 && adv_fast.target_interval_us <= 8600u64
+    assert adv_fast.max_frames_in_flight == 1u32
+    assert adv_fast.pre_input_sleep_us > 7000u64
+    assert !adv_fast.in_lfc_zone
+
+    // 2. GPU-bound FreeSync 144 Hz scenario (CPU 1.2ms, GPU 11ms): delays input polling by ~9.4ms (Anti-Lag 2 behavior)
+    let p_pc = pora_rhi.LowLatencyVrrPacer.new(pora_rhi.DisplayVrrCaps.freesync_144hz(), .VrrLowLatency)
+    let adv_gpu = step_vrr_pacer_zero_alloc(mut p_pc, 1200u64, 11000u64)
+    assert adv_gpu.max_frames_in_flight == 2u32
+    assert adv_gpu.pre_input_sleep_us >= 9000u64 && adv_gpu.pre_input_sleep_us <= 9800u64
+    assert !adv_gpu.in_lfc_zone
+}

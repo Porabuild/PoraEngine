@@ -1,0 +1,29 @@
+Package {
+    name: "pora_vulkan"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pora_rhi" }
+        Dep { name: "pora_math" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["pora_vulkan_*"]
+        common: Link { include_dirs: ["linux"] }
+        linux: Link {
+            c_sources: ["linux/pora_vulkan.c"]
+            include_dirs: ["linux"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["optional=vulkan"]
+        }
+        macos: Link {
+            c_sources: ["linux/pora_vulkan.c"]
+            include_dirs: ["linux"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["linux/pora_vulkan.c"]
+            include_dirs: ["linux"]
+            c_flags: ["-std=c23"]
+        }
+    } }
+}

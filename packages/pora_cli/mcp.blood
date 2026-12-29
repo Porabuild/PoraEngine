@@ -15,11 +15,11 @@ priv fn mcp_tool_result(id_json: str, payload_json: str) -> str {
 }
 
 priv fn mcp_tools_list_json(id_json: str) -> str {
-    let tools = "[{\"name\":\"pora_scene_lint\",\"description\":\"Run 3D spatial constraint solver, overlap, floating, light budget, and navmesh reachability linter on Pora Arena.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"pora_playtest\",\"description\":\"Run deterministic fixed-step headless playtest and check zero-tunneling & performance invariants.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"enemies\":{\"type\":\"integer\"}}}},{\"name\":\"pora_render_frame\",\"description\":\"Render a 1080p 3D frame on native Apple Silicon Metal (modes: beauty, albedo, normals, depth, lights).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"}}}},{\"name\":\"pora_visual_audit\",\"description\":\"Run uidiff reference-free inspect or animation motion/teleport audit on rendered frames.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"motion\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_emit_abi\",\"description\":\"Emit byte-verified C11, Metal, WGSL, and HLSL GPU ABI headers directly from Blood structs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\"}}}}]"
+    let tools = "[{\"name\":\"pora_scene_lint\",\"description\":\"Run 3D spatial constraint solver, overlap, floating, light budget, and navmesh reachability linter on Pora Arena.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"pora_playtest\",\"description\":\"Run deterministic fixed-step headless playtest and check zero-tunneling & performance invariants.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"enemies\":{\"type\":\"integer\"}}}},{\"name\":\"pora_render_frame\",\"description\":\"Render a 1080p 3D frame on native Apple Silicon Metal (modes: beauty, albedo, normals, depth, lights).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"}}}},{\"name\":\"pora_visual_audit\",\"description\":\"Run uidiff reference-free inspect or animation motion/teleport audit on rendered frames.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"motion\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_emit_abi\",\"description\":\"Emit byte-verified C11, Metal, WGSL, and HLSL GPU ABI headers directly from Blood structs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\"}}}},{\"name\":\"pora_reload\",\"description\":\"Compile pora_hot_tick via blood build --dev --emit dylib --state-type pora_game_survivors.ArenaGame and hot-reload into the live session without losing ArenaGame state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"rebuild\":{\"type\":\"boolean\"}}}}]"
     "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":$tools}}"
 }
 
-priv fn handle_mcp_line(line: str) -> Option<str> needs { pora_metal.NativeMetal, std.sys.Fs, std.sys.Process } {
+priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs { pora_metal.NativeMetal, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
     let parsed = try std.json.Value.parse(trimmed)
@@ -105,6 +105,17 @@ priv fn handle_mcp_line(line: str) -> Option<str> needs { pora_metal.NativeMetal
                     }
                     return .Some(mcp_tool_result(id_json, run_emit_abi_json(d)))
                 }
+                if tool_name == "pora_reload" {
+                    let ticks = match args {
+                        .Some(a) => match a.get_view("ticks") { .Some(v) => v.as_u64() ?? 30u64, .None => 30u64 }
+                        .None => 30u64
+                    }
+                    let rebuild = match args {
+                        .Some(a) => match a.get_view("rebuild") { .Some(v) => v.as_bool() ?? true, .None => true }
+                        .None => true
+                    }
+                    return .Some(mcp_tool_result(id_json, hot.reload_and_step(ticks, rebuild)))
+                }
                 return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Unknown tool: ${json_escape(tool_name)}\"}}")
             }
             .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Unknown method: ${json_escape(method)}\"}}")
@@ -112,12 +123,14 @@ priv fn handle_mcp_line(line: str) -> Option<str> needs { pora_metal.NativeMetal
     }
 }
 
-pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, std.sys.Fs, std.sys.Process } {
+pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
     let all = try { std.sys.Stdio.read_all_bytes(16_777_216u64)? } catch { std.sys.IoError { .. } => return }
     let text = try { all.to_str()? } catch { std.Malformed { .. } => return }
+    let hot = McpHotSession.new("out/pora_hot_tick.dylib")
+    defer McpHotSession.close(move hot)
     let lines = text.lines()
     for i in 0..lines.len() {
-        let resp = handle_mcp_line(lines[i])
+        let resp = handle_mcp_line(lines[i], mut hot)
         if resp is .Some(out) {
             let _ = try { std.sys.Stdio.write_out("$out\n")? } catch { std.sys.IoError { .. } => return }
         }

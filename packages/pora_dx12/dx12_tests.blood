@@ -1,0 +1,8 @@
+namespace pora_dx12.tests
+
+test "DX12 C shim compiles cleanly against Blood-generated pora_abi_gen.h with exact struct layout" {
+    provide { pora_dx12.NativeDx12 } {
+        assert pora_dx12.verify_c_abi()
+        let _ = pora_dx12.probe_dx12()
+    }
+}

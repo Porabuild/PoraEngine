@@ -1,0 +1,181 @@
+#!/usr/bin/env node
+// Pora Engine — Automated Playwright Browser WebGPU 1080p Capture + Metal-vs-WebGPU `uidiff` Parity Gate.
+// Boots an ephemeral local COOP/COEP HTTP server, renders Pora Arena in Chromium WebGPU (Dawn/Metal)
+// from the compiled Blood WASM32 binary (`web/pora_web.wasm`) at 1920x1080, and compares the output
+// pixel-for-pixel against native macOS Metal (`out/arena_1080p_metal.png`) via `uidiff`.
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+function loadPlaywright() {
+  const candidates = [
+    process.env.PLAYWRIGHT_PATH,
+    path.join(ROOT, "node_modules/playwright"),
+    "/Users/svecherenko/work/porabuild-website/node_modules/playwright",
+  ].filter(Boolean);
+  const req = createRequire(import.meta.url);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return req(c);
+  }
+  return req("playwright");
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".wgsl": "text/plain; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".png": "image/png",
+};
+
+function startServer() {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+      let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
+      if (!rel || rel === "web" || rel === "web/") rel = "web/index.html";
+      const abs = path.resolve(ROOT, rel);
+      if (!abs.startsWith(ROOT) || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      const ext = path.extname(abs);
+      res.writeHead(200, {
+        "Content-Type": MIME[ext] || "application/octet-stream",
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+        "Cache-Control": "no-store",
+      });
+      fs.createReadStream(abs).pipe(res);
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port });
+    });
+  });
+}
+
+async function main() {
+  const ticks = Number(process.env.PORA_PARITY_TICKS ?? 90);
+  const mode = Number(process.env.PORA_PARITY_MODE ?? 0);
+  const modeName = ["beauty", "albedo", "normals", "depth", "lights"][mode] ?? "beauty";
+  const width = 1920;
+  const height = 1080;
+  const outMetal = path.join(ROOT, "out", `arena_1080p_metal_${modeName}.png`);
+  const outWebgpu = path.join(ROOT, "out", `arena_1080p_webgpu_${modeName}.png`);
+  const outDiffDir = path.join(ROOT, "out", `parity_diff_${modeName}`);
+  fs.mkdirSync(path.join(ROOT, "out"), { recursive: true });
+
+  // 1. Render reference 1080p frame on native macOS Metal
+  const poraBin = path.join(ROOT, "out", "pora");
+  if (!fs.existsSync(poraBin)) {
+    throw new Error(`Missing ${poraBin}; build with: blood build pora_cli.main --export-rt --release -o out/pora`);
+  }
+  const metalRun = spawnSync(
+    poraBin,
+    ["render", outMetal, String(width), String(height), modeName, String(ticks)],
+    { cwd: ROOT, encoding: "utf-8" }
+  );
+  if (metalRun.status !== 0) {
+    throw new Error(`Metal render failed: ${metalRun.stdout}\n${metalRun.stderr}`);
+  }
+  console.log("METAL:", metalRun.stdout.trim());
+
+  // 2. Capture Browser WebGPU 1080p frame via Playwright Chromium (Dawn/Metal backend)
+  const { chromium } = loadPlaywright();
+  const { server, port } = await startServer();
+  let browser;
+  try {
+    const chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    const launchOpts = {
+      headless: true,
+      args: [
+        "--headless=new",
+        "--enable-unsafe-webgpu",
+        "--use-angle=metal",
+        "--ignore-gpu-blocklist",
+        "--no-sandbox",
+      ],
+    };
+    if (process.platform === "darwin" && fs.existsSync(chromePath)) {
+      launchOpts.executablePath = chromePath;
+    }
+
+    browser = await chromium.launch(launchOpts);
+    const context = await browser.newContext({
+      viewport: { width, height },
+      deviceScaleFactor: 1,
+    });
+    const page = await context.newPage();
+
+    const consoleErrors = [];
+    page.on("pageerror", (err) => consoleErrors.push(String(err)));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+
+    const url = `http://127.0.0.1:${port}/web/index.html?capture=1&seed=2026&enemies=260&ticks=${ticks}&mode=${mode}&w=${width}&h=${height}`;
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForFunction(
+      () => Boolean(window.__PORA_CAPTURE_READY || window.__PORA_CAPTURE_ERROR),
+      { timeout: 30000 }
+    );
+
+    const err = await page.evaluate(() => window.__PORA_CAPTURE_ERROR || null);
+    if (err) {
+      throw new Error(`WebGPU capture error: ${err} | console: ${consoleErrors.join("; ")}`);
+    }
+    const meta = await page.evaluate(() => window.__PORA_CAPTURE_READY);
+    console.log("WEBGPU:", JSON.stringify(meta));
+
+    // Give browser compositor one animation frame to present the submitted WebGPU swapchain texture
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await page.screenshot({ path: outWebgpu, type: "png" });
+  } finally {
+    if (browser) await browser.close();
+    server.close();
+  }
+
+  // 3. Compare Native macOS Metal 1080p vs Browser WebGPU 1080p using `uidiff`
+  const uidiffBin = process.env.UIDIFF_BIN || "uidiff";
+  const maxMae = process.env.PORA_PARITY_MAX_MAE || "1.0";
+  const minIou = process.env.PORA_PARITY_MIN_IOU || "0.99";
+  const diffRun = spawnSync(
+    uidiffBin,
+    [
+      outMetal,
+      outWebgpu,
+      "--profile", "render-tolerant",
+      "--out", outDiffDir,
+      "--format", "json",
+      "--max-mae", maxMae,
+      "--min-iou", minIou,
+    ],
+    { cwd: ROOT, encoding: "utf-8" }
+  );
+
+  console.log("UIDIFF:", diffRun.stdout.trim());
+  if (diffRun.stderr && diffRun.stderr.trim()) {
+    console.error("UIDIFF_STDERR:", diffRun.stderr.trim());
+  }
+  if (diffRun.status !== 0) {
+    process.exit(diffRun.status || 2);
+  }
+  console.log(`=== Metal vs WebGPU 1080p (${modeName}) PARITY PASSED ===`);
+}
+
+main().catch((err) => {
+  console.error("PARITY_ERROR:", err?.stack || String(err));
+  process.exit(1);
+});

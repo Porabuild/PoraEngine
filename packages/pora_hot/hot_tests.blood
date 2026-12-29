@@ -1,0 +1,16 @@
+namespace pora_hot
+
+test "hot_module_rejects_missing_dylib_cleanly" {
+    provide { NativeHotHost } {
+        let res = try HotModule.load("out/does_not_exist_99999.dylib", "pora_hot_step", 1u32)
+        match move res {
+            .Ok(m) => {
+                m.unload()
+                assert(false)
+            }
+            .Err(e) => {
+                assert(!e.message.is_empty())
+            }
+        }
+    }
+}

@@ -1,0 +1,165 @@
+/// Pure-Blood Low-Latency & Variable Refresh Rate (VRR) Frame Pacer (`low_latency_vrr.blood`).
+/// Works identically across macOS ProMotion (`CAMetalDisplayLink`), Windows DX12/FreeSync/G-Sync
+/// (`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` + AMD Anti-Lag 2 MIT hook), Linux Vulkan 1.4
+/// (`VK_EXT_present_timing`), and Browser WebGPU — with 0 heap allocations per frame.
+///
+/// Core principle (same algorithm as AMD Anti-Lag 2 / Reflex):
+///   Never let the CPU race ahead and fill a 2-3 frame GPU render queue. Measure EWMA CPU & GPU
+///   times and sleep *before* polling player input so input-to-photon latency stays minimal while
+///   keeping the GPU fed smoothly inside the display's VRR window (staying ~3 Hz below VRR max
+///   so presentation never hits the VSync ceiling latency cliff).
+namespace pora_rhi
+
+@derive(Copy, Eq, Show)
+pub enum PresentMode {
+    /// Variable Refresh Rate (FreeSync / G-Sync / ProMotion / Adaptive-Sync) with safety ceiling cap.
+    VrrLowLatency
+    /// Uncapped mailbox / immediate (lowest latency on non-VRR monitors).
+    MailboxImmediate
+    /// Standard VSync FIFO fallback.
+    VsyncFifo
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplayVrrCaps {
+    pub vrr_supported: bool
+    pub min_hz: f32
+    pub max_hz: f32
+    /// Safety margin below `max_hz` (typically 3.0 Hz) to stay inside VRR window without hitting VSync stall.
+    pub vrr_headroom_hz: f32
+    pub anti_lag_2_available: bool
+    pub metal_display_link: bool
+}
+
+pub fn DisplayVrrCaps.promotion_120hz() -> DisplayVrrCaps {
+    DisplayVrrCaps {
+        vrr_supported: true,
+        min_hz: 24.0f32,
+        max_hz: 120.0f32,
+        vrr_headroom_hz: 3.0f32,
+        anti_lag_2_available: false,
+        metal_display_link: true,
+    }
+}
+
+pub fn DisplayVrrCaps.freesync_144hz() -> DisplayVrrCaps {
+    DisplayVrrCaps {
+        vrr_supported: true,
+        min_hz: 48.0f32,
+        max_hz: 144.0f32,
+        vrr_headroom_hz: 3.0f32,
+        anti_lag_2_available: true,
+        metal_display_link: false,
+    }
+}
+
+pub fn DisplayVrrCaps.fixed_60hz() -> DisplayVrrCaps {
+    DisplayVrrCaps {
+        vrr_supported: false,
+        min_hz: 60.0f32,
+        max_hz: 60.0f32,
+        vrr_headroom_hz: 0.0f32,
+        anti_lag_2_available: false,
+        metal_display_link: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PacingAdvice {
+    /// Microseconds to sleep *before* polling mouse/keyboard/gamepad input.
+    pub pre_input_sleep_us: u64
+    /// Target frame interval in microseconds (inside safe VRR range when VRR is enabled).
+    pub target_interval_us: u64
+    /// Recommended swapchain max frames in flight (1 for minimal latency when fast, 2 when GPU-heavy).
+    pub max_frames_in_flight: u32
+    /// True if predicted frame rate fell below `min_hz` (triggers VRR LFC awareness).
+    pub in_lfc_zone: bool
+}
+
+@derive(Copy)
+pub struct LowLatencyVrrPacer {
+    pub caps: DisplayVrrCaps
+    pub mode: PresentMode
+    pub ewma_cpu_us: f32
+    pub ewma_gpu_us: f32
+    pub safety_margin_us: f32
+    pub samples: u64
+}
+
+pub fn LowLatencyVrrPacer.new(caps: DisplayVrrCaps, mode: PresentMode) -> LowLatencyVrrPacer {
+    LowLatencyVrrPacer {
+        caps,
+        mode,
+        ewma_cpu_us: 500.0f32,
+        ewma_gpu_us: 3000.0f32,
+        safety_margin_us: 350.0f32,
+        samples: 0u64,
+    }
+}
+
+/// Computes safe target frame period in microseconds:
+/// when VRR is active, caps at `(max_hz - vrr_headroom_hz)` so VRR stays engaged without VSync latency spikes.
+pub fn LowLatencyVrrPacer.safe_target_us(p: LowLatencyVrrPacer) -> u64 {
+    let hz = match p.mode {
+        .VrrLowLatency => {
+            if p.caps.vrr_supported && p.caps.max_hz > p.caps.vrr_headroom_hz + 10.0f32 {
+                p.caps.max_hz - p.caps.vrr_headroom_hz
+            } else {
+                p.caps.max_hz
+            }
+        }
+        .MailboxImmediate => p.caps.max_hz
+        .VsyncFifo => p.caps.max_hz
+    }
+    let safe_hz = if hz < 30.0f32 { 30.0f32 } else { hz }
+    (1_000_000.0f32 / safe_hz).to_u64()
+}
+
+/// Feeds measured CPU/GPU durations from the last completed frame and computes exact just-in-time
+/// pre-input sleep duration to collapse CPU->GPU queue latency without starving the GPU.
+pub fn LowLatencyVrrPacer.update_and_advise(
+    mut p: LowLatencyVrrPacer,
+    last_cpu_us: u64,
+    last_gpu_us: u64,
+) -> PacingAdvice {
+    let cpu_f = last_cpu_us.to_f32()
+    let gpu_f = last_gpu_us.to_f32()
+    if p.samples == 0u64 {
+        p.ewma_cpu_us = cpu_f
+        p.ewma_gpu_us = gpu_f
+    } else {
+        // Fast attack on spikes (0.35), smooth decay on drops (0.15) to avoid sudden undershoots
+        let a_cpu = if cpu_f > p.ewma_cpu_us { 0.35f32 } else { 0.15f32 }
+        let a_gpu = if gpu_f > p.ewma_gpu_us { 0.35f32 } else { 0.15f32 }
+        p.ewma_cpu_us = std.f32.lerp(p.ewma_cpu_us, cpu_f, a_cpu)
+        p.ewma_gpu_us = std.f32.lerp(p.ewma_gpu_us, gpu_f, a_gpu)
+    }
+    p.samples += 1u64
+
+    let target_us = p.safe_target_us()
+    let target_f = target_us.to_f32()
+
+    // In GPU-bound frames (`gpu > cpu`), delay CPU input polling by `gpu - cpu - margin`
+    // so the frame finishes CPU prep right as the GPU becomes free (Anti-Lag 2 / Reflex principle).
+    // In VRR-capped fast frames (`max(cpu, gpu) < target`), delay until `target - cpu - margin`.
+    let pacing_period = std.f32.max(target_f, p.ewma_gpu_us)
+    let raw_sleep = pacing_period - p.ewma_cpu_us - p.safety_margin_us
+    let pre_input_sleep_us = if raw_sleep > 0.0f32 { raw_sleep.to_u64() } else { 0u64 }
+
+    // If total CPU + GPU fits comfortably within a single frame interval, keep queue depth = 1!
+    let max_frames_in_flight = if (p.ewma_cpu_us + p.ewma_gpu_us + p.safety_margin_us) < target_f {
+        1u32
+    } else {
+        2u32
+    }
+
+    let min_vrr_period_us = if p.caps.min_hz > 1.0f32 { 1_000_000.0f32 / p.caps.min_hz } else { 33_333.0f32 }
+    let in_lfc_zone = p.caps.vrr_supported && pacing_period > min_vrr_period_us
+
+    PacingAdvice {
+        pre_input_sleep_us,
+        target_interval_us: target_us,
+        max_frames_in_flight,
+        in_lfc_zone,
+    }
+}

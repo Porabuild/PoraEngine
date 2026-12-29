@@ -15,6 +15,19 @@ pub struct RenderStats {
     pub pad0: i32
 }
 
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WindowInput {
+    pub move_x: f32
+    pub move_z: f32
+    pub dash: u32
+    pub diag_mode: u32
+    pub reload_requested: u32
+    pub quit_requested: u32
+    pub width: u32
+    pub height: u32
+}
+
 pub extern service NativeMetal {
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
@@ -27,6 +40,17 @@ pub extern service NativeMetal {
     ) -> i32 = "pora_metal_render_png"
 
     fn device_name(mut dst: [u8]) -> u64 = "pora_metal_device_name"
+
+    fn win_open(width: u32, height: u32, title: std.ffi.CStr, activate_app: u32) -> u64 = "pora_metal_win_open"
+    fn win_poll(handle: u64, mut out_input: WindowInput) -> i32 = "pora_metal_win_poll"
+    fn win_present(
+        handle: u64,
+        uniforms: pora_rhi.FrameUniforms,
+        instances: [pora_rhi.DrawInstance],
+        lights: [pora_rhi.PointLightGpu],
+        mut out_stats: RenderStats,
+    ) -> i32 = "pora_metal_win_present"
+    fn win_close(handle: u64) = "pora_metal_win_close"
 }
 
 @derive(Copy, Eq, Show)
@@ -71,4 +95,60 @@ pub fn gpu_device_name() -> str needs { NativeMetal } {
     let clamped = if n > 128u64 { 128u64 } else { n }
     let slice = buf.view_of()[0u64..clamped]
     try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "Metal GPU" }
+}
+
+/// Linear resource handle for a live macOS AppKit + CAMetalLayer ProMotion VRR window.
+pub linear struct MetalWindow {
+    priv handle: u64
+}
+
+pub fn MetalWindow.open(width: u32, height: u32, title: str, activate_app: bool) -> MetalWindow needs { NativeMetal } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let ctitle = try { std.ffi.CStr.from_str(title)? } catch { std.Malformed { .. } => fail .InvalidPath }
+        let h = NativeMetal.win_open(width, height, ctitle, if activate_app { 1u32 } else { 0u32 })
+        if h == 0u64 { fail .Unavailable }
+        MetalWindow { handle: h }
+    }
+}
+
+pub fn MetalWindow.poll(w: MetalWindow) -> WindowInput needs { NativeMetal } {
+    let inp = WindowInput {
+        move_x: 0.0f32,
+        move_z: 0.0f32,
+        dash: 0u32,
+        diag_mode: 0u32,
+        reload_requested: 0u32,
+        quit_requested: 0u32,
+        width: 1280u32,
+        height: 720u32,
+    }
+    let _ = NativeMetal.win_poll(w.handle, mut inp)
+    inp
+}
+
+pub fn MetalWindow.present(
+    w: MetalWindow,
+    uniforms: pora_rhi.FrameUniforms,
+    instances: [pora_rhi.DrawInstance],
+    lights: [pora_rhi.PointLightGpu],
+) -> RenderStats needs { NativeMetal } fails { MetalError } {
+    let stats = RenderStats {
+        gpu_time_us: 0u64,
+        cpu_time_us: 0u64,
+        instances_drawn: 0u32,
+        lights_active: 0u32,
+        width: 0u32,
+        height: 0u32,
+        status: 0i32,
+        pad0: 0i32,
+    }
+    let rc = NativeMetal.win_present(w.handle, uniforms, instances, lights, mut stats)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+    stats
+}
+
+pub fn MetalWindow.close(move w: MetalWindow) needs { NativeMetal } {
+    let MetalWindow { handle } = move w
+    NativeMetal.win_close(handle)
 }

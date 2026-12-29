@@ -1,0 +1,165 @@
+/// Pora Engine — Jolt Physics (`joltc`, MIT) Native C23 Backend (`pora_physics_jolt`).
+/// Shares the exact `pora_physics` types (`BodyKind`, `Shape`, `BodyHandle`, `RayHit`) while
+/// backing rigid bodies, Continuous Collision Detection (`LinearCast`), and narrowphase raycasts
+/// with Jolt Physics v5.7.0 (`CROSS_PLATFORM_DETERMINISTIC=ON`).
+///
+/// Use `pora_physics_jolt.JoltWorld` for AAA native 3D physics and `pora_physics.PhysicsWorld`
+/// for zero-FFI Blood VM fuzzing (`sim_fuzz`) and minimal WASM32 builds.
+namespace pora_physics_jolt
+
+@derive(Show, Eq)
+pub struct JoltError {
+    pub code: i32
+    pub message: str
+}
+
+@repr(C) @derive(Copy)
+pub struct JoltVec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub pad: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct JoltRayHitRaw {
+    pub hit: u32
+    pub body_id: u32
+    pub distance: f32
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub nx: f32
+    pub ny: f32
+    pub nz: f32
+    pub pad: f32
+}
+
+pub extern service NativeJolt {
+    fn world_create(gravity_y: f32, floor_y: f32, max_bodies: u32) -> u64 = "pora_jolt_world_create"
+    fn world_destroy(handle: u64) = "pora_jolt_world_destroy"
+    fn add_body(
+        handle: u64,
+        kind: u32,
+        shape_kind: u32,
+        p0: f32,
+        p1: f32,
+        p2: f32,
+        x: f32,
+        y: f32,
+        z: f32,
+        mass: f32,
+        restitution: f32,
+        ccd_enabled: u32,
+    ) -> u32 = "pora_jolt_add_body"
+    fn set_velocity(handle: u64, body_id: u32, vx: f32, vy: f32, vz: f32) = "pora_jolt_set_velocity"
+    fn apply_impulse(handle: u64, body_id: u32, ix: f32, iy: f32, iz: f32) = "pora_jolt_apply_impulse"
+    fn get_pos(handle: u64, body_id: u32, mut out: JoltVec3) = "pora_jolt_get_pos"
+    fn get_vel(handle: u64, body_id: u32, mut out: JoltVec3) = "pora_jolt_get_vel"
+    fn step(handle: u64, dt: f32, collision_steps: u32) -> i32 = "pora_jolt_step"
+    fn raycast(
+        handle: u64,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        max_dist: f32,
+        mut out: JoltRayHitRaw,
+    ) -> u32 = "pora_jolt_raycast"
+    fn body_count(handle: u64) -> u32 = "pora_jolt_body_count"
+}
+
+/// Linear resource handle wrapping a Jolt `JPH_PhysicsSystem`: compile-time guaranteed destruction.
+pub linear struct JoltWorld {
+    priv raw: u64
+    pub collision_steps: u32
+}
+
+pub fn JoltWorld.new(gravity_y: f32, floor_y: f32, max_bodies: u32) -> JoltWorld needs { NativeJolt } fails { JoltError } {
+    let raw = NativeJolt.world_create(gravity_y, floor_y, max_bodies)
+    if raw == 0u64 {
+        fail JoltError { code: -1i32, message: "Jolt PhysicsSystem creation failed" }
+    }
+    JoltWorld { raw, collision_steps: 2u32 }
+}
+
+pub fn JoltWorld.destroy(move w: JoltWorld) needs { NativeJolt } {
+    let JoltWorld { raw, .. } = move w
+    NativeJolt.world_destroy(raw)
+}
+
+pub fn JoltWorld.add_body(
+    mut w: JoltWorld,
+    kind: pora_physics.BodyKind,
+    shape: pora_physics.Shape,
+    pos: pora_math.Vec3,
+    mass: f32,
+    restitution: f32,
+    ccd_enabled: bool,
+) -> pora_physics.BodyHandle needs { NativeJolt } {
+    let k = match kind {
+        .Static => 0u32
+        .Dynamic => 1u32
+        .Kinematic => 2u32
+    }
+    let (sk, p0, p1, p2) = match shape {
+        .Sphere { radius } => (0u32, radius, 0.0f32, 0.0f32)
+        .Capsule { radius, half_height } => (1u32, radius, half_height, 0.0f32)
+        .Box { hx, hy, hz } => (2u32, hx, hy, hz)
+    }
+    let ccd = if ccd_enabled { 1u32 } else { 0u32 }
+    let bid = NativeJolt.add_body(w.raw, k, sk, p0, p1, p2, pos.x, pos.y, pos.z, mass, restitution, ccd)
+    pora_physics.BodyHandle { index: bid, gen: 1u32 }
+}
+
+pub fn JoltWorld.set_velocity(mut w: JoltWorld, h: pora_physics.BodyHandle, vel: pora_math.Vec3) needs { NativeJolt } {
+    NativeJolt.set_velocity(w.raw, h.index, vel.x, vel.y, vel.z)
+}
+
+pub fn JoltWorld.apply_impulse(mut w: JoltWorld, h: pora_physics.BodyHandle, impulse: pora_math.Vec3) needs { NativeJolt } {
+    NativeJolt.apply_impulse(w.raw, h.index, impulse.x, impulse.y, impulse.z)
+}
+
+pub fn JoltWorld.body_pos(w: JoltWorld, h: pora_physics.BodyHandle) -> pora_math.Vec3 needs { NativeJolt } {
+    let out = JoltVec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32, pad: 0.0f32 }
+    NativeJolt.get_pos(w.raw, h.index, mut out)
+    pora_math.Vec3.new(out.x, out.y, out.z)
+}
+
+pub fn JoltWorld.body_vel(w: JoltWorld, h: pora_physics.BodyHandle) -> pora_math.Vec3 needs { NativeJolt } {
+    let out = JoltVec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32, pad: 0.0f32 }
+    NativeJolt.get_vel(w.raw, h.index, mut out)
+    pora_math.Vec3.new(out.x, out.y, out.z)
+}
+
+pub fn JoltWorld.step(mut w: JoltWorld, dt: f32) -> i32 needs { NativeJolt } {
+    NativeJolt.step(w.raw, dt, w.collision_steps)
+}
+
+pub fn JoltWorld.raycast(w: JoltWorld, ray: pora_math.Ray, max_dist: f32) -> Option<pora_physics.RayHit> needs { NativeJolt } {
+    let out = JoltRayHitRaw {
+        hit: 0u32, body_id: 0u32, distance: 0.0f32,
+        px: 0.0f32, py: 0.0f32, pz: 0.0f32,
+        nx: 0.0f32, ny: 0.0f32, nz: 0.0f32, pad: 0.0f32,
+    }
+    let ok = NativeJolt.raycast(
+        w.raw,
+        ray.origin.x, ray.origin.y, ray.origin.z,
+        ray.dir.x, ray.dir.y, ray.dir.z,
+        max_dist,
+        mut out,
+    )
+    if ok == 0u32 { return .None }
+    .Some(pora_physics.RayHit {
+        body: pora_physics.BodyHandle { index: out.body_id, gen: 1u32 },
+        distance: out.distance,
+        point: pora_math.Vec3.new(out.px, out.py, out.pz),
+        normal: pora_math.Vec3.new(out.nx, out.ny, out.nz),
+    })
+}
+
+pub fn JoltWorld.body_count(w: JoltWorld) -> u32 needs { NativeJolt } {
+    NativeJolt.body_count(w.raw)
+}

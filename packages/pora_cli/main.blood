@@ -203,10 +203,10 @@ priv fn write_line(s: str) -> bool needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pora_metal.NativeMetal } {
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_hot.NativeHotHost } {
         let args = std.os.args()
         if args.len() == 0u64 {
-            let _ = write_line("Pora Engine CLI v0.1.0 — commands: lint | playtest [ticks] | render [out.png] [w] [h] [mode] [ticks] | sequence [dir] [frames] | emit-abi [dir] | mcp")
+            let _ = write_line("Pora Engine CLI v0.1.0 — commands: lint | playtest [ticks] | render [out.png] [w] [h] [mode] [ticks] | sequence [dir] [frames] | play [w] [h] [max_frames] | emit-abi [dir] | reload [ticks] | mcp")
             return 0u8
         }
         let cmd = args[0]
@@ -237,10 +237,24 @@ pub fn main() -> u8 {
             let _ = write_line(run_sequence_json(out_d, frames, w, h))
             return 0u8
         }
+        if cmd == "play" {
+            let w = if args.len() > 1u64 { ((try std.num.parse_u64(args[1])).ok() ?? 1280u64).to_u32() } else { 1280u32 }
+            let h = if args.len() > 2u64 { ((try std.num.parse_u64(args[2])).ok() ?? 720u64).to_u32() } else { 720u32 }
+            let max_frames = if args.len() > 3u64 { (try std.num.parse_u64(args[3])).ok() ?? 0u64 } else { 0u64 }
+            let out = run_play_json(w, h, max_frames)
+            let _ = write_line(out)
+            return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
+        }
         if cmd == "emit-abi" {
             let out_d = if args.len() > 1u64 { args[1].clone() } else { "shaders" }
             let _ = write_line(run_emit_abi_json(out_d))
             return 0u8
+        }
+        if cmd == "reload" {
+            let ticks = if args.len() > 1u64 { (try std.num.parse_u64(args[1])).ok() ?? 30u64 } else { 30u64 }
+            let out = run_hot_reload_selftest_json(ticks)
+            let _ = write_line(out)
+            return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
         }
         if cmd == "mcp" {
             run_mcp_stdio()

@@ -1,0 +1,25 @@
+/// Hot-reloadable Pora Arena simulation module.
+/// Compiled via:
+///   `blood build pora_hot_tick.pora_hot_step --dev --emit dylib --state-type pora_game_survivors.ArenaGame -o out/pora_hot_tick.dylib`
+///
+/// Operates directly on the host-owned `std.hot.box_new<pora_game_survivors.ArenaGame>` handle,
+/// so reloading freshly compiled machine code preserves 100% of live game state (tick, score,
+/// kills, XP, wave, hero transform, and all SoA enemies/bolts/gems) with zero serialization!
+namespace pora_hot_tick
+
+/// Steps the live `ArenaGame` inside `state_box` by `dt` with explicit player input.
+/// Returns the updated `tick` count (or 0 if handle/type-hash validation fails).
+@export("pora_hot_step")
+pub fn pora_hot_step(state_box: u64, dt: f32, move_x: f32, move_z: f32, dash: u32) -> u64 {
+    if state_box == 0u64 { return 0u64 }
+    let res = std.hot.try_with_box_mut<pora_game_survivors.ArenaGame, u64>(state_box, |mut g| {
+        let inp = pora_game_survivors.PlayerInput {
+            move_x,
+            move_z,
+            dash: dash != 0u32,
+        }
+        g.step(dt, inp)
+        g.tick
+    })
+    res ?? 0u64
+}

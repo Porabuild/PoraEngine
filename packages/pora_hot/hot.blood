@@ -1,0 +1,70 @@
+/// Pora Engine — State-Preserving Live Hot-Reload Host (`pora_hot`).
+/// Loads Blood `--dev --emit dylib --state-type pora_game_survivors.ArenaGame` images
+/// into a `--export-rt` host binary while preserving `std.hot.box_new<ArenaGame>` across reloads.
+namespace pora_hot
+
+@derive(Show, Eq)
+pub struct HotError {
+    pub message: str
+}
+
+pub extern service NativeHotHost {
+    fn load(dylib_path: std.ffi.CStr, symbol_name: std.ffi.CStr, generation: u32) -> u64 = "pora_hot_host_load"
+    fn step(handle: u64, state_box: u64, dt: f32, move_x: f32, move_z: f32, dash: u32) -> u64 = "pora_hot_host_step"
+    fn unload(handle: u64) = "pora_hot_host_unload"
+    fn last_error(mut dst: [u8]) -> u64 = "pora_hot_host_last_error"
+}
+
+priv fn fetch_last_error() -> str needs { NativeHotHost } {
+    let buf = Vec.filled<u8>(512u64, 0u8)
+    let n = NativeHotHost.last_error(mut buf.slice_mut(0u64, 512u64))
+    let clamped = if n > 512u64 { 512u64 } else { n }
+    let slice = buf.view_of()[0u64..clamped]
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "hot-reload error" }
+}
+
+/// Linear handle to a loaded hot-reload generation; guarantees rollback-safe swaps and unload.
+pub linear struct HotModule {
+    priv handle: u64
+    pub generation: u32
+}
+
+pub fn HotModule.load(dylib_path: str, symbol_name: str, generation: u32) -> HotModule needs { NativeHotHost } fails { HotError } {
+    provide { std.mem.Arena } {
+        let cp = try { std.ffi.CStr.from_str(dylib_path)? } catch { std.Malformed { .. } => fail HotError { message: "invalid dylib path" } }
+        let cs = try { std.ffi.CStr.from_str(symbol_name)? } catch { std.Malformed { .. } => fail HotError { message: "invalid symbol name" } }
+        let h = NativeHotHost.load(cp, cs, generation)
+        if h == 0u64 {
+            fail HotError { message: fetch_last_error() }
+        }
+        HotModule { handle: h, generation }
+    }
+}
+
+/// Atomically loads generation `N + 1` before unloading generation `N`.
+/// If loading fails, the previous generation stays alive and untouched.
+pub fn HotModule.reload(mut m: HotModule, dylib_path: str, symbol_name: str) -> u32 needs { NativeHotHost } fails { HotError } {
+    let next_gen = m.generation + 1u32
+    provide { std.mem.Arena } {
+        let cp = try { std.ffi.CStr.from_str(dylib_path)? } catch { std.Malformed { .. } => fail HotError { message: "invalid dylib path" } }
+        let cs = try { std.ffi.CStr.from_str(symbol_name)? } catch { std.Malformed { .. } => fail HotError { message: "invalid symbol name" } }
+        let new_h = NativeHotHost.load(cp, cs, next_gen)
+        if new_h == 0u64 {
+            fail HotError { message: fetch_last_error() }
+        }
+        let old_h = m.handle
+        m.handle = new_h
+        m.generation = next_gen
+        NativeHotHost.unload(old_h)
+        next_gen
+    }
+}
+
+pub fn HotModule.step(m: HotModule, state_box: u64, dt: f32, move_x: f32, move_z: f32, dash: bool) -> u64 needs { NativeHotHost } {
+    NativeHotHost.step(m.handle, state_box, dt, move_x, move_z, if dash { 1u32 } else { 0u32 })
+}
+
+pub fn HotModule.unload(move m: HotModule) needs { NativeHotHost } {
+    let HotModule { handle, .. } = move m
+    NativeHotHost.unload(handle)
+}

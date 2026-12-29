@@ -1,0 +1,128 @@
+/// Live macOS Interactive Metal Window (`pora play [width] [height] [max_frames]`).
+/// Drives AppKit + CAMetalLayer (4x MSAA, BGRA8Unorm, ProMotion VRR) using `pora_ecs.FixedClock`,
+/// `pora_rhi.LowLatencyVrrPacer`, and live state-preserving hot-reload on pressing `R`.
+namespace pora_cli
+
+priv fn diag_mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
+    if m == 1u32 { .Albedo }
+    else if m == 2u32 { .WorldNormals }
+    else if m == 3u32 { .Depth }
+    else if m == 4u32 { .LightHeatmap }
+    else { .Beauty }
+}
+
+pub fn run_play_json(
+    width: u32,
+    height: u32,
+    max_frames: u64,
+) -> str needs { pora_metal.NativeMetal, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+    match move g_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(g) => {
+            let activate = max_frames == 0u64
+            let title = "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-5 Diag | R Hot-Reload | Esc Quit]"
+            let win_res = try pora_metal.MetalWindow.open(width, height, title, activate)
+            match move win_res {
+                .Err(err) => "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
+                .Ok(win) => {
+                    defer pora_metal.MetalWindow.close(move win)
+                    let state_box = std.hot.box_new<pora_game_survivors.ArenaGame>(move g)
+                    let hot = McpHotSession.new("out/pora_hot_tick.dylib")
+                    hot.state_box = state_box
+                    defer McpHotSession.close(move hot)
+
+                    let clock = pora_ecs.FixedClock.new(60.0f32)
+                    let pacer = pora_rhi.LowLatencyVrrPacer.new(
+                        pora_rhi.DisplayVrrCaps.promotion_120hz(),
+                        .VrrLowLatency,
+                    )
+
+                    let frames: u64 = 0u64
+                    let total_gpu_us: u64 = 0u64
+                    let total_cpu_us: u64 = 0u64
+                    let reloads: u32 = 0u32
+                    let last_ns = std.perf.now_ns()
+                    let last_advice = pacer.update_and_advise(500u64, 2000u64)
+
+                    while max_frames == 0u64 || frames < max_frames {
+                        let win_inp = win.poll()
+                        if win_inp.quit_requested != 0u32 { break }
+
+                        if win_inp.reload_requested != 0u32 {
+                            let rj = hot.reload_and_step(0u64, true)
+                            if rj.contains("\"ok\":true") { reloads += 1u32 }
+                        }
+
+                        let now_ns = std.perf.now_ns()
+                        let dt_s = if frames == 0u64 {
+                            1.0f32 / 60.0f32
+                        } else {
+                            ((now_ns - last_ns).to_f64() / 1_000_000_000.0f64).to_f32()
+                        }
+                        last_ns = now_ns
+
+                        let steps = clock.advance(dt_s)
+                        let run_steps = if steps == 0u32 && max_frames > 0u64 { 1u32 } else { steps }
+                        let mode = diag_mode_from_u32(win_inp.diag_mode)
+
+                        // If hot-reloaded dylib is active (user pressed R), step through live reloaded code!
+                        let stepped_hot = false
+                        let cur_mod = std.mem.replace(mut hot.hot_mod, .None)
+                        if move cur_mod is .Some(m) {
+                            for _ in 0..run_steps.to_u64() {
+                                let _ = m.step(
+                                    hot.state_box,
+                                    clock.step_s,
+                                    win_inp.move_x,
+                                    win_inp.move_z,
+                                    win_inp.dash != 0u32,
+                                )
+                            }
+                            stepped_hot = true
+                            replace_hot_mod(mut hot.hot_mod, move .Some(move m))
+                        }
+
+                        let taken = std.hot.try_box_take<pora_game_survivors.ArenaGame>(hot.state_box)
+                        match move taken {
+                            .None => break
+                            .Some(game) => {
+                                if !stepped_hot {
+                                    for _ in 0..run_steps.to_u64() {
+                                        let pi = pora_game_survivors.PlayerInput {
+                                            move_x: win_inp.move_x,
+                                            move_z: win_inp.move_z,
+                                            dash: win_inp.dash != 0u32,
+                                        }
+                                        game.step(clock.step_s, pi)
+                                    }
+                                }
+                                game.extract_frame(win_inp.width, win_inp.height, mode)
+                                let pr = try win.present(
+                                    game.uniforms,
+                                    game.instances.view_of(),
+                                    game.lights.view_of(),
+                                )
+                                std.hot.box_put<pora_game_survivors.ArenaGame>(hot.state_box, move game)
+                                match pr {
+                                    .Ok(st) => {
+                                        total_gpu_us += st.gpu_time_us
+                                        total_cpu_us += st.cpu_time_us
+                                        last_advice = pacer.update_and_advise(st.cpu_time_us, st.gpu_time_us)
+                                        frames += 1u64
+                                    }
+                                    .Err(_) => break
+                                }
+                            }
+                        }
+                    }
+
+                    let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
+                    let avg_cpu = if frames > 0u64 { total_cpu_us / frames } else { 0u64 }
+                    let dev = pora_metal.gpu_device_name()
+                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"reloads\":$reloads}"
+                }
+            }
+        }
+    }
+}

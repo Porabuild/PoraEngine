@@ -1,0 +1,14 @@
+Package {
+    name: "pora_hot_tick"
+    version: "0.1.0"
+    entry: "pora_hot_tick.pora_hot_step"
+    caps: []
+    deps: [
+        Dep { name: "pora_math" }
+        Dep { name: "pora_rhi" }
+        Dep { name: "pora_game_survivors" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["pora_hot_*"]
+    } }
+}

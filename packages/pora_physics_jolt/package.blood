@@ -1,0 +1,34 @@
+Package {
+    name: "pora_physics_jolt"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pora_math" }
+        Dep { name: "pora_physics" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["pora_jolt_*"]
+        common: Link { include_dirs: ["c", "vendor/include"] }
+        macos: Link {
+            c_sources: ["c/pora_jolt.c"]
+            include_dirs: ["c", "vendor/include"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            ld_flags: ["-Lvendor/lib"]
+            libs: ["joltc", "Jolt", "c++"]
+        }
+        linux: Link {
+            c_sources: ["c/pora_jolt.c"]
+            include_dirs: ["c", "vendor/include"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            ld_flags: ["-Lvendor/lib", "-pthread"]
+            libs: ["joltc", "Jolt", "stdc++", "m"]
+        }
+        windows: Link {
+            c_sources: ["c/pora_jolt.c"]
+            include_dirs: ["c", "vendor/include"]
+            c_flags: ["-std=c23"]
+            ld_flags: ["-Lvendor/lib"]
+            libs: ["joltc", "Jolt"]
+        }
+    } }
+}

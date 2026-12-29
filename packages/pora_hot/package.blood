@@ -1,0 +1,28 @@
+Package {
+    name: "pora_hot"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pora_game_survivors" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["pora_hot_host_*"]
+        common: Link { include_dirs: ["c"] }
+        macos: Link {
+            c_sources: ["c/pora_hot_host.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["c/pora_hot_host.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["dl"]
+        }
+        windows: Link {
+            c_sources: ["c/pora_hot_host.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23"]
+        }
+    } }
+}

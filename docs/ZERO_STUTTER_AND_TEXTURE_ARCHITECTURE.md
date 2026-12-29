@@ -59,3 +59,39 @@ Every benchmark/playtest run validates:
 - `frame_budget_misses == 0` (no frame > `1.5×` target frame time, e.g., `12.5 ms` at 120 Hz / `25 ms` at 60 Hz)
 - `dma_upload_bytes <= per_frame_cap`
 - `uidiff motion` reports `stutter == 0`!
+
+---
+
+## 4. Ultra-Low Input Latency & Variable Refresh Rate (VRR)
+
+Implemented natively in pure Blood (`packages/pora_rhi/low_latency_vrr.blood`) with zero external dependencies and optional driver hooks:
+
+- **Just-In-Time Pre-Input Sleep (Anti-Lag 2 / Reflex Principle):** Instead of letting the CPU sprint 2–3 frames ahead of the GPU and pile stale inputs into a deep render queue, `LowLatencyVrrPacer` measures EWMA CPU/GPU durations and sleeps *immediately before polling input* (`pre_input_sleep_us`), dropping queue depth to **1 frame in flight** whenever `cpu + gpu < target_interval`.
+- **VRR Window Protection:** Caps frame delivery slightly below `max_hz` (default `max_hz - 3 Hz`, e.g., `117 Hz` on `120 Hz` ProMotion or `141 Hz` on `144 Hz` FreeSync) so presentation stays locked inside the VRR range without ever slamming into the VSync ceiling latency cliff, and tracks LFC (Low Framerate Compensation) entry below `min_hz`.
+- **Platform Hooks:**
+  - **Windows DX12:** `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, `SetMaximumFrameLatency(1)` waitable swapchain, plus **AMD GPUOpen Anti-Lag 2 SDK (MIT License!)** pre-input hook.
+  - **Linux Vulkan 1.4:** `VK_EXT_present_timing`, `VK_KHR_present_wait`, `VK_PRESENT_MODE_MAILBOX_KHR` / `FIFO_RELAXED`, Wayland tearing-control protocol.
+  - **macOS / iOS Metal 4:** **`CAMetalDisplayLink`** (Apple ProMotion VRR 10–120 Hz) + `maximumDrawableCount = 2`.
+  - **Browser WebGPU:** `requestAnimationFrame` VRR-synced pacing + zero-copy single-frame submission.
+
+---
+
+## 5. Pure-Blood-First vs. Thin-OS-Shim Engineering Policy
+
+> **Rule:** Whenever an algorithm can be written cleanly in **Pure Blood** (with `@derive(std.SoA)`, `std.simd`, `@budget(max_heap_allocs: 0)`, and LLVM LTO), **build it in Blood instead of wrapping a C/C++ library**.
+
+**Why Pure Blood is often FASTER and better than C/C++ libraries here:**
+1. **Zero FFI boundary barrier:** Cross-module LLVM LTO inlines and auto-vectorizes across ECS, spatial queries, animation, and render extraction with zero C-ABI marshaling or defensive null/overlap checks.
+2. **Zero-copy shared `@derive(std.SoA)` memory:** No copying arrays between engine ECS and third-party library structs.
+3. **Tiny Browser WASM32 builds & Blood VM fuzzability:** Pure Blood compiles directly to ~72 KB SIMD128 `.wasm` AND runs deterministically in `blood test --engine vm --fuzz` (C/C++ libraries cannot run in Blood's VM!).
+
+| Subsystem | Decision | Rationale |
+|---|---|---|
+| **ECS, Spatial BVH/Grid, Scene IR, Render Graph, SVT Pager, Low-Latency VRR Pacer** | **100% Pure Blood** | Faster via zero-copy SoA + LTO; VM-fuzzable; 0 FFI cost |
+| **Procedural SDF/CSG Geometry, Meshlet Clustering, Vertex-Cache Opt** | **Pure Blood** | Compact math kernels; eliminates C++ build chains & Emscripten bloat |
+| **Skeletal Animation, Blend Trees, Two-Bone/FABRIK IK, Learned Motion Matching** | **Pure Blood SIMD** | Zero-copy into GPU skinning buffers; matches/beats `ozz-animation` |
+| **glTF 2.0 / GLB & KTX2 Container Parsers** | **Pure Blood** | Reuses `std.json`, `std.compress`, `pkg/image`; tiny WASM footprint |
+| **Audio DSP Mixer, Spatial Panning, Procedural SFX** | **Pure Blood (`pkg/audio`) + Tiny ~150-LOC OS Audio Ring Shim** | Zero third-party audio engine bloat; runs identically in Browser `AudioWorklet` |
+| **Physics Core (`pora_physics`)** | **Pure Blood Default** (upgraded with BVH + GJK/EPA + XPBD) + **Optional `joltc` (MIT) Plugin** | Pure Blood wins on speed, WASM size, & VM fuzzing for 90% of games; optional Jolt layer available only when complex stacked convex ragdolls/vehicles are needed |
+| **GPU Drivers, Window/DisplayLink, Audited OS Crypto/QUIC, Optional IHV Accelerators** | **Thin C23/ObjC/JS Shims** | OS/GPU hardware interfaces only exist in C/ObjC/JS (Metal 4, Vulkan 1.4, DX12, WebGPU, AMD Anti-Lag 2 / FidelityFX MIT) |
+

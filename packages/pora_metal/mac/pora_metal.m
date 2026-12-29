@@ -5,6 +5,8 @@
 #endif
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
@@ -187,6 +189,8 @@ typedef struct {
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> sky_pso;
     id<MTLRenderPipelineState> mesh_pso;
+    id<MTLRenderPipelineState> sky_pso_bgra;
+    id<MTLRenderPipelineState> mesh_pso_bgra;
     id<MTLDepthStencilState> depth_state;
     id<MTLBuffer> vbuf;
     id<MTLBuffer> ibuf;
@@ -240,6 +244,15 @@ static PoraMetalCtx *get_ctx(void) {
     ctx.mesh_pso = [ctx.device newRenderPipelineStateWithDescriptor:meshDesc error:&err];
     if (!ctx.mesh_pso) return NULL;
 
+    // Native CAMetalLayer swapchain pipelines (BGRA8Unorm for zero-copy ProMotion VRR scanout)
+    skyDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    ctx.sky_pso_bgra = [ctx.device newRenderPipelineStateWithDescriptor:skyDesc error:&err];
+    if (!ctx.sky_pso_bgra) return NULL;
+
+    meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    ctx.mesh_pso_bgra = [ctx.device newRenderPipelineStateWithDescriptor:meshDesc error:&err];
+    if (!ctx.mesh_pso_bgra) return NULL;
+
     MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
     dsd.depthCompareFunction = MTLCompareFunctionLessEqual;
     dsd.depthWriteEnabled = YES;
@@ -289,6 +302,97 @@ static int save_rgba_png(const uint8_t *rgba, uint32_t w, uint32_t h, const char
     return ok ? 0 : -13;
 }
 
+static int encode_arena_frame(
+    PoraMetalCtx *ctx,
+    id<MTLCommandBuffer> cb,
+    id<MTLTexture> msaaTex,
+    id<MTLTexture> resolveTex,
+    id<MTLTexture> depthTex,
+    bool is_bgra,
+    const PoraFrameUniforms *uniforms,
+    const PoraDrawInstance *instances,
+    size_t instance_count,
+    const PoraPointLightGpu *lights,
+    size_t light_count
+) {
+    // Group instances by MeshKind (0..5) so we issue at most 6 instanced draw calls total!
+    size_t counts[PORA_MESH_COUNT] = {0};
+    for (size_t i = 0; i < instance_count; i++) {
+        int mk = (int)lroundf(instances[i].scale_mesh[3]);
+        if (mk < 0 || mk >= PORA_MESH_COUNT) mk = 0;
+        counts[mk]++;
+    }
+    size_t offsets[PORA_MESH_COUNT] = {0};
+    size_t running = 0;
+    for (int m = 0; m < PORA_MESH_COUNT; m++) {
+        offsets[m] = running;
+        running += counts[m];
+    }
+    size_t sorted_bytes = (running > 0 ? running : 1u) * sizeof(PoraDrawInstance);
+    PoraDrawInstance *sorted = (PoraDrawInstance *)malloc(sorted_bytes);
+    if (!sorted) return -2;
+    size_t cursor[PORA_MESH_COUNT];
+    memcpy(cursor, offsets, sizeof(offsets));
+    for (size_t i = 0; i < instance_count; i++) {
+        int mk = (int)lroundf(instances[i].scale_mesh[3]);
+        if (mk < 0 || mk >= PORA_MESH_COUNT) mk = 0;
+        sorted[cursor[mk]++] = instances[i];
+    }
+
+    id<MTLBuffer> instBuf = [ctx->device newBufferWithBytes:sorted length:sorted_bytes options:MTLResourceStorageModeShared];
+    free(sorted);
+
+    size_t light_bytes = (light_count > 0 ? light_count : 1u) * sizeof(PoraPointLightGpu);
+    PoraPointLightGpu dummy_light = {0};
+    id<MTLBuffer> lightBuf = [ctx->device newBufferWithBytes:(light_count > 0 ? lights : &dummy_light)
+                                                      length:light_bytes
+                                                     options:MTLResourceStorageModeShared];
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = msaaTex;
+    rpd.colorAttachments[0].resolveTexture = resolveTex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.04, 0.05, 0.09, 1.0);
+    rpd.depthAttachment.texture = depthTex;
+    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.depthAttachment.clearDepth = 1.0;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+
+    // Pass 1: Atmospheric sky gradient
+    [enc setRenderPipelineState:(is_bgra ? ctx->sky_pso_bgra : ctx->sky_pso)];
+    [enc setFragmentBytes:uniforms length:sizeof(PoraFrameUniforms) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    // Pass 2: Instanced 3D PBR meshes (<= 6 draw calls for 1,000+ objects!)
+    [enc setRenderPipelineState:(is_bgra ? ctx->mesh_pso_bgra : ctx->mesh_pso)];
+    [enc setDepthStencilState:ctx->depth_state];
+    [enc setCullMode:MTLCullModeBack];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBytes:uniforms length:sizeof(PoraFrameUniforms) atIndex:0];
+    [enc setVertexBuffer:instBuf offset:0 atIndex:1];
+    [enc setVertexBuffer:ctx->vbuf offset:0 atIndex:3];
+    [enc setFragmentBytes:uniforms length:sizeof(PoraFrameUniforms) atIndex:0];
+    [enc setFragmentBuffer:lightBuf offset:0 atIndex:1];
+
+    for (int m = 0; m < PORA_MESH_COUNT; m++) {
+        if (counts[m] == 0) continue;
+        uint32_t base_inst = (uint32_t)offsets[m];
+        [enc setVertexBytes:&base_inst length:sizeof(uint32_t) atIndex:2];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                        indexCount:ctx->ranges[m].index_count
+                         indexType:MTLIndexTypeUInt32
+                       indexBuffer:ctx->ibuf
+                 indexBufferOffset:ctx->ranges[m].first_index * sizeof(uint32_t)
+                     instanceCount:counts[m]];
+    }
+
+    [enc endEncoding];
+    return 0;
+}
+
 int32_t pora_metal_render_png(
     const PoraFrameUniforms *uniforms,
     const PoraDrawInstance *instances,
@@ -305,39 +409,6 @@ int32_t pora_metal_render_png(
         if (!uniforms || !out_path || width == 0 || height == 0) return -1;
         PoraMetalCtx *ctx = get_ctx();
         if (!ctx) return -99;
-
-        // Group instances by MeshKind (0..5) so we issue at most 6 instanced draw calls total!
-        size_t counts[PORA_MESH_COUNT] = {0};
-        for (size_t i = 0; i < instance_count; i++) {
-            int mk = (int)lroundf(instances[i].scale_mesh[3]);
-            if (mk < 0 || mk >= PORA_MESH_COUNT) mk = 0;
-            counts[mk]++;
-        }
-        size_t offsets[PORA_MESH_COUNT] = {0};
-        size_t running = 0;
-        for (int m = 0; m < PORA_MESH_COUNT; m++) {
-            offsets[m] = running;
-            running += counts[m];
-        }
-        size_t sorted_bytes = (running > 0 ? running : 1u) * sizeof(PoraDrawInstance);
-        PoraDrawInstance *sorted = (PoraDrawInstance *)malloc(sorted_bytes);
-        if (!sorted) return -2;
-        size_t cursor[PORA_MESH_COUNT];
-        memcpy(cursor, offsets, sizeof(offsets));
-        for (size_t i = 0; i < instance_count; i++) {
-            int mk = (int)lroundf(instances[i].scale_mesh[3]);
-            if (mk < 0 || mk >= PORA_MESH_COUNT) mk = 0;
-            sorted[cursor[mk]++] = instances[i];
-        }
-
-        id<MTLBuffer> instBuf = [ctx->device newBufferWithBytes:sorted length:sorted_bytes options:MTLResourceStorageModeShared];
-        free(sorted);
-
-        size_t light_bytes = (light_count > 0 ? light_count : 1u) * sizeof(PoraPointLightGpu);
-        PoraPointLightGpu dummy_light = {0};
-        id<MTLBuffer> lightBuf = [ctx->device newBufferWithBytes:(light_count > 0 ? lights : &dummy_light)
-                                                          length:light_bytes
-                                                         options:MTLResourceStorageModeShared];
 
         MTLTextureDescriptor *msaaDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:width height:height mipmapped:NO];
         msaaDesc.textureType = MTLTextureType2DMultisample;
@@ -358,49 +429,13 @@ int32_t pora_metal_render_png(
         depthDesc.usage = MTLTextureUsageRenderTarget;
         id<MTLTexture> depthTex = [ctx->device newTextureWithDescriptor:depthDesc];
 
-        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = msaaTex;
-        rpd.colorAttachments[0].resolveTexture = resolveTex;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.04, 0.05, 0.09, 1.0);
-        rpd.depthAttachment.texture = depthTex;
-        rpd.depthAttachment.loadAction = MTLLoadActionClear;
-        rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
-        rpd.depthAttachment.clearDepth = 1.0;
-
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        int enc_rc = encode_arena_frame(
+            ctx, cb, msaaTex, resolveTex, depthTex, false,
+            uniforms, instances, instance_count, lights, light_count
+        );
+        if (enc_rc != 0) return enc_rc;
 
-        // Pass 1: Atmospheric sky gradient
-        [enc setRenderPipelineState:ctx->sky_pso];
-        [enc setFragmentBytes:uniforms length:sizeof(PoraFrameUniforms) atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
-        // Pass 2: Instanced 3D PBR meshes (<= 6 draw calls for 1,000+ objects!)
-        [enc setRenderPipelineState:ctx->mesh_pso];
-        [enc setDepthStencilState:ctx->depth_state];
-        [enc setCullMode:MTLCullModeBack];
-        [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-        [enc setVertexBytes:uniforms length:sizeof(PoraFrameUniforms) atIndex:0];
-        [enc setVertexBuffer:instBuf offset:0 atIndex:1];
-        [enc setVertexBuffer:ctx->vbuf offset:0 atIndex:3];
-        [enc setFragmentBytes:uniforms length:sizeof(PoraFrameUniforms) atIndex:0];
-        [enc setFragmentBuffer:lightBuf offset:0 atIndex:1];
-
-        for (int m = 0; m < PORA_MESH_COUNT; m++) {
-            if (counts[m] == 0) continue;
-            uint32_t base_inst = (uint32_t)offsets[m];
-            [enc setVertexBytes:&base_inst length:sizeof(uint32_t) atIndex:2];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                            indexCount:ctx->ranges[m].index_count
-                             indexType:MTLIndexTypeUInt32
-                           indexBuffer:ctx->ibuf
-                     indexBufferOffset:ctx->ranges[m].first_index * sizeof(uint32_t)
-                         instanceCount:counts[m]];
-        }
-
-        [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
 
@@ -429,6 +464,241 @@ int32_t pora_metal_render_png(
             out_stats->pad0 = 0;
         }
         return png_rc;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Live macOS Interactive Metal Window (`pora play`) — AppKit + CAMetalLayer (VRR)
+// -----------------------------------------------------------------------------
+@interface PoraMetalView : NSView
+@property (nonatomic, strong) CAMetalLayer *metalLayer;
+@end
+
+@implementation PoraMetalView
+- (CALayer *)makeBackingLayer {
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    self.metalLayer = layer;
+    return layer;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+@end
+
+@interface PoraMetalWindowBox : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) PoraMetalView *view;
+@property (nonatomic, strong) id<MTLTexture> msaaTex;
+@property (nonatomic, strong) id<MTLTexture> depthTex;
+@property (nonatomic, assign) uint32_t texW;
+@property (nonatomic, assign) uint32_t texH;
+@property (nonatomic, assign) uint32_t diagMode;
+@property (nonatomic, assign) BOOL reloadRequested;
+@property (nonatomic, assign) BOOL quitRequested;
+@end
+
+@implementation PoraMetalWindowBox {
+@public
+    bool keys[256];
+}
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    self.quitRequested = YES;
+}
+@end
+
+uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return 0;
+
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:(activate_app ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory)];
+        [app finishLaunching];
+
+        CGFloat w = width > 0 ? (CGFloat)width : 1280.0;
+        CGFloat h = height > 0 ? (CGFloat)height : 720.0;
+        NSRect rect = NSMakeRect(120.0, 120.0, w, h);
+        NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:rect styleMask:style backing:NSBackingStoreBuffered defer:NO];
+        [win setReleasedWhenClosed:NO];
+        NSString *nsTitle = title ? [NSString stringWithUTF8String:title] : @"Pora Engine — Live Metal";
+        [win setTitle:nsTitle];
+
+        PoraMetalView *view = [[PoraMetalView alloc] initWithFrame:NSMakeRect(0.0, 0.0, w, h)];
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = ctx->device;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
+        layer.maximumDrawableCount = 2;
+        layer.displaySyncEnabled = YES;
+        CGFloat scale = win.backingScaleFactor > 0.0 ? win.backingScaleFactor : 1.0;
+        layer.contentsScale = scale;
+        layer.drawableSize = CGSizeMake(w * scale, h * scale);
+        view.metalLayer = layer;
+        [view setLayer:layer];
+        [view setWantsLayer:YES];
+
+        PoraMetalWindowBox *box = [[PoraMetalWindowBox alloc] init];
+        box.window = win;
+        box.view = view;
+        [win setDelegate:box];
+        [win setContentView:view];
+        [win center];
+        if (activate_app) {
+            [win makeKeyAndOrderFront:nil];
+            [app activateIgnoringOtherApps:YES];
+        } else {
+            [win orderFront:nil];
+        }
+
+        return (uint64_t)(uintptr_t)(__bridge_retained void *)box;
+    }
+}
+
+int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
+    @autoreleasepool {
+        if (!out_input) return -1;
+        memset(out_input, 0, sizeof(*out_input));
+        if (win_handle == 0) {
+            out_input->quit_requested = 1;
+            return -1;
+        }
+        PoraMetalWindowBox *box = (__bridge PoraMetalWindowBox *)(void *)(uintptr_t)win_handle;
+
+        NSEvent *ev = nil;
+        while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                        untilDate:[NSDate distantPast]
+                                           inMode:NSDefaultRunLoopMode
+                                          dequeue:YES]) != nil) {
+            if (ev.type == NSEventTypeKeyDown) {
+                uint16_t kc = ev.keyCode;
+                if (kc < 256) box->keys[kc] = true;
+                if (kc == 53) box.quitRequested = YES;      // Esc
+                else if (kc == 18) box.diagMode = 0;        // 1: Beauty
+                else if (kc == 19) box.diagMode = 1;        // 2: Albedo
+                else if (kc == 20) box.diagMode = 2;        // 3: Normals
+                else if (kc == 21) box.diagMode = 3;        // 4: Depth
+                else if (kc == 23) box.diagMode = 4;        // 5: Light Heatmap
+                else if (kc == 15) box.reloadRequested = YES; // R: Hot-Reload
+                continue;
+            }
+            if (ev.type == NSEventTypeKeyUp) {
+                uint16_t kc = ev.keyCode;
+                if (kc < 256) box->keys[kc] = false;
+                continue;
+            }
+            [NSApp sendEvent:ev];
+        }
+        [NSApp updateWindows];
+
+        float mx = ((box->keys[2] || box->keys[124]) ? 1.0f : 0.0f) - ((box->keys[0] || box->keys[123]) ? 1.0f : 0.0f);
+        float mz = ((box->keys[1] || box->keys[125]) ? 1.0f : 0.0f) - ((box->keys[13] || box->keys[126]) ? 1.0f : 0.0f);
+
+        NSRect bounds = box.view.bounds;
+        CGFloat scale = box.window.backingScaleFactor > 0.0 ? box.window.backingScaleFactor : 1.0;
+        uint32_t dw = (uint32_t)fmax(1.0, round(bounds.size.width * scale));
+        uint32_t dh = (uint32_t)fmax(1.0, round(bounds.size.height * scale));
+        CAMetalLayer *layer = box.view.metalLayer;
+        if (layer && ((uint32_t)layer.drawableSize.width != dw || (uint32_t)layer.drawableSize.height != dh)) {
+            layer.contentsScale = scale;
+            layer.drawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
+        }
+
+        out_input->move_x = mx;
+        out_input->move_z = mz;
+        out_input->dash = box->keys[49] ? 1u : 0u;
+        out_input->diag_mode = box.diagMode;
+        out_input->reload_requested = box.reloadRequested ? 1u : 0u;
+        box.reloadRequested = NO;
+        out_input->quit_requested = box.quitRequested ? 1u : 0u;
+        out_input->width = dw;
+        out_input->height = dh;
+        return 0;
+    }
+}
+
+int32_t pora_metal_win_present(
+    uint64_t win_handle,
+    const PoraFrameUniforms *uniforms,
+    const PoraDrawInstance *instances,
+    size_t instance_count,
+    const PoraPointLightGpu *lights,
+    size_t light_count,
+    PoraRenderStats *out_stats
+) {
+    @autoreleasepool {
+        uint64_t t_cpu_start = now_us();
+        if (win_handle == 0 || !uniforms) return -1;
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        PoraMetalWindowBox *box = (__bridge PoraMetalWindowBox *)(void *)(uintptr_t)win_handle;
+        CAMetalLayer *layer = box.view.metalLayer;
+        if (!layer) return -4;
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) return -4;
+
+        uint32_t w = (uint32_t)drawable.texture.width;
+        uint32_t h = (uint32_t)drawable.texture.height;
+        if (w != box.texW || h != box.texH || !box.msaaTex || !box.depthTex) {
+            MTLTextureDescriptor *msaaDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+            msaaDesc.textureType = MTLTextureType2DMultisample;
+            msaaDesc.sampleCount = 4;
+            msaaDesc.storageMode = MTLStorageModePrivate;
+            msaaDesc.usage = MTLTextureUsageRenderTarget;
+            box.msaaTex = [ctx->device newTextureWithDescriptor:msaaDesc];
+
+            MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
+            depthDesc.textureType = MTLTextureType2DMultisample;
+            depthDesc.sampleCount = 4;
+            depthDesc.storageMode = MTLStorageModePrivate;
+            depthDesc.usage = MTLTextureUsageRenderTarget;
+            box.depthTex = [ctx->device newTextureWithDescriptor:depthDesc];
+
+            box.texW = w;
+            box.texH = h;
+        }
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        int enc_rc = encode_arena_frame(
+            ctx, cb, box.msaaTex, drawable.texture, box.depthTex, true,
+            uniforms, instances, instance_count, lights, light_count
+        );
+        if (enc_rc != 0) return enc_rc;
+
+        [cb presentDrawable:drawable];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        uint64_t gpu_us = 0;
+        if (cb.GPUEndTime > cb.GPUStartTime) {
+            gpu_us = (uint64_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
+        }
+        uint64_t cpu_us = now_us() - t_cpu_start;
+        if (out_stats) {
+            out_stats->gpu_time_us = gpu_us;
+            out_stats->cpu_time_us = cpu_us;
+            out_stats->instances_drawn = (uint32_t)instance_count;
+            out_stats->lights_active = (uint32_t)light_count;
+            out_stats->width = w;
+            out_stats->height = h;
+            out_stats->status = 0;
+            out_stats->pad0 = 0;
+        }
+        return 0;
+    }
+}
+
+void pora_metal_win_close(uint64_t win_handle) {
+    @autoreleasepool {
+        if (win_handle == 0) return;
+        PoraMetalWindowBox *box = (__bridge_transfer PoraMetalWindowBox *)(void *)(uintptr_t)win_handle;
+        [box.window setDelegate:nil];
+        [box.window orderOut:nil];
+        [box.window close];
+        box.msaaTex = nil;
+        box.depthTex = nil;
+        box.window = nil;
+        box.view = nil;
     }
 }
 
