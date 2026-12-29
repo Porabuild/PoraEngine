@@ -417,18 +417,25 @@ pub fn run_zoom_audit_json(
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
+            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+                .Ok(r) => move r
+                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+            }
+            defer pora_jobs.JobRuntime.shutdown(move rt)
+            let mt = MtArenaSession.new()
+
             g.set_quality_preset(quality)
             for t in 0..45u64 {
                 let angle = t.to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
-                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
             }
             let level_spec = pora_scene.LevelSpec.default_for_biome(biome, 2026u64)
             let mut_cfg = pora_scene.default_mutation_for_biome(biome)
             if biome == .SunkenCrypt {
-                let _ = apply_level_to_arena_game(mut g, level_spec, mut_cfg, quality, w, h, mode)
+                let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, level_spec, mut_cfg, quality, w, h, mode)
             } else {
-                g.extract_frame(w, h, mode)
+                mt.extract_frame_mt(rt, mut g, w, h, mode)
                 pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
             }
 
@@ -440,7 +447,7 @@ pub fn run_zoom_audit_json(
             let proj_y = (0.5f32 * h.to_f32()) / std.f32.tan(fov_y * 0.5f32)
 
             let nb_est_kb = (((g.svt_atlas.cfg.atlas_width.to_u64() / 4u64) * (g.svt_atlas.cfg.atlas_height.to_u64() / 4u64) * 16u64 + 1024u64 + 1023u64) / 1024u64).to_u32()
-            let workers = pora_jobs.default_thread_count()
+            let workers = rt.threads
 
             let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(g.instances.len())
             snapshot_prev_instances(g.instances.view_of(), mut prev_insts)
@@ -586,7 +593,8 @@ pub fn run_zoom_audit_json(
             let avg_gpu_us = if gpu_frames > 0u64 { total_gpu_us / gpu_frames } else { 0u64 }
             let avg_gpu_ms = avg_gpu_us.to_f64() / 1000.0f64
             let final_nb_kb = if reported_nb_kb > 0u32 { reported_nb_kb } else { nb_est_kb }
-            let final_mt = if reported_mt > 0u32 { reported_mt } else { workers }
+            let final_mt = effective_mt_threads(reported_mt, workers)
+            let mt_m = mt.last_metrics
 
             // Run `uidiff motion <out_dir>` to verify stutter=0 and teleports=0 across the rendered pullback
             let uidiff_avail = false
@@ -628,7 +636,7 @@ pub fn run_zoom_audit_json(
                 && hybrid_sw_hw_active
                 && motion_ok
 
-            "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"mt_worker_threads\":$final_mt,\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
+            "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"mt_worker_threads\":$final_mt,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
         }
     }
 }

@@ -773,7 +773,7 @@ pub fn run_play_json(
     width: u32,
     height: u32,
     max_frames: u64,
-) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, pora_jobs.NativeJobs, std.sys.Process, std.sys.Fs } {
     run_play_json_mode(width, height, max_frames, "beauty")
 }
 
@@ -1011,7 +1011,7 @@ pub fn run_play_json_mode(
     height: u32,
     max_frames: u64,
     initial_mode_name: str,
-) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, pora_jobs.NativeJobs, std.sys.Process, std.sys.Fs } {
     let cfg = PlaySessionConfig.default_local()
     cfg.width = width
     cfg.height = height
@@ -1023,7 +1023,7 @@ pub fn run_play_json_mode(
 
 pub fn run_play_with_config(
     cfg: PlaySessionConfig,
-) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, pora_jobs.NativeJobs, std.sys.Process, std.sys.Fs } {
     let room_trimmed = cfg.room_code.trim()
     let mp_enabled = !room_trimmed.is_empty()
     let is_coop_soak = mp_enabled && (
@@ -1130,6 +1130,13 @@ pub fn run_play_with_config(
                 .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
                 .Ok(win) => {
                     defer NativePlayWindow.close(move win)
+                    let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+                        .Ok(r) => move r
+                        .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+                    }
+                    defer pora_jobs.JobRuntime.shutdown(move rt)
+                    let mt = MtArenaSession.new()
+
                     let acoustic_scene = build_courtyard_acoustics(g)
                     let _ = win.sync_assets(g, true)
                     let state_box = std.hot.box_new<pora_game_survivors.ArenaGame>(move g)
@@ -1171,8 +1178,7 @@ pub fn run_play_with_config(
                     let last_nanite_hw_clusters: u32 = 0u32
                     let last_nanite_tris_drawn: u32 = 0u32
                     let last_nb_svt_vram_kb: u32 = 0u32
-                    let last_mt_worker_threads: u32 = 0u32
-                    let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(512u64)
+                    let last_mt_worker_threads: u32 = rt.threads
                     let reloads: u32 = 0u32
                     let last_ns = std.perf.now_ns()
                     let last_advice = pacer.update_and_advise(500u64, 2000u64)
@@ -1298,7 +1304,7 @@ pub fn run_play_with_config(
                                             move_z: win_inp.move_z,
                                             dash: win_inp.dash != 0u32,
                                         }
-                                        game.step(clock.step_s, pi)
+                                        mt.step_mt(rt, mut game, clock.step_s, pi)
                                     }
                                 }
                                 if audio_opt is .Some(ref_a) {
@@ -1322,19 +1328,18 @@ pub fn run_play_with_config(
                                     }
                                 }
                                 if use_custom_level || active_biome != .EdayCourtyard || play_spec.placements.len() > 0u64 {
-                                    let _ = apply_level_to_arena_game(mut game, play_spec, play_mut_cfg, active_quality, win_inp.width, win_inp.height, mode)
+                                    let _ = apply_level_to_arena_game_mt(mut mt, rt, mut game, play_spec, play_mut_cfg, active_quality, win_inp.width, win_inp.height, mode)
                                 } else {
-                                    game.extract_frame(win_inp.width, win_inp.height, mode)
+                                    mt.extract_frame_mt(rt, mut game, win_inp.width, win_inp.height, mode)
                                     pora_scene.apply_quality_to_uniforms(mut game.uniforms, active_quality)
                                 }
                                 let _ = win.sync_assets(game, game.svt_atlas.atlas_dirty || game.svt_atlas.indirection_dirty)
-                                if prev_insts.len() > 0u64 { let _ = win.sync_prev_instances(prev_insts.view_of()) }
+                                if mt.frame_prev_instances.len() > 0u64 { let _ = win.sync_prev_instances(mt.frame_prev_instances.view_of()) }
                                 let pr = win.present(
                                     game.uniforms,
                                     game.instances.view_of(),
                                     game.lights.view_of(),
                                 )
-                                snapshot_prev_instances(game.instances.view_of(), mut prev_insts)
                                 std.hot.box_put<pora_game_survivors.ArenaGame>(hot.state_box, move game)
                                 match pr {
                                     .Ok(st) => {
@@ -1352,7 +1357,7 @@ pub fn run_play_with_config(
                                         last_nanite_hw_clusters = st.nanite_hw_clusters
                                         last_nanite_tris_drawn = st.nanite_tris_drawn
                                         last_nb_svt_vram_kb = st.nb_svt_vram_kb
-                                        last_mt_worker_threads = st.mt_worker_threads
+                                        last_mt_worker_threads = effective_mt_threads(st.mt_worker_threads, rt.threads)
                                         last_advice = pacer.update_and_advise(st.cpu_time_us, st.gpu_time_us)
                                         frames += 1u64
                                     }
@@ -1369,7 +1374,8 @@ pub fn run_play_with_config(
                     let win_backend = win.window_backend.clone()
                     let net_cs = format_hex_u64(net_peer.confirmed_state().checksum())
                     let transport_s = if mp_enabled { "websocket_relay" } else { "local_offline" }
-                    let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"window_backend\":\"${json_escape(win_backend)}\",\"gpu\":\"${json_escape(dev)}\",\"biome\":\"${active_biome.name()}\",\"preset\":\"${active_quality.name()}\",\"quality\":\"${active_quality.name()}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"rt_mode\":$last_rt_mode,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"pass_nanite_sw_us\":$last_pass_nanite_sw_us,\"pass_nanite_hw_us\":$last_pass_nanite_hw_us,\"pass_tsr_us\":$last_pass_tsr_us,\"nanite_sw_clusters\":$last_nanite_sw_clusters,\"nanite_hw_clusters\":$last_nanite_hw_clusters,\"nanite_tris_drawn\":$last_nanite_tris_drawn,\"nb_svt_vram_kb\":$last_nb_svt_vram_kb,\"mt_worker_threads\":$last_mt_worker_threads,\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
+                    let mt_m = mt.last_metrics
+                    let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"window_backend\":\"${json_escape(win_backend)}\",\"gpu\":\"${json_escape(dev)}\",\"biome\":\"${active_biome.name()}\",\"preset\":\"${active_quality.name()}\",\"quality\":\"${active_quality.name()}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"rt_mode\":$last_rt_mode,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"pass_nanite_sw_us\":$last_pass_nanite_sw_us,\"pass_nanite_hw_us\":$last_pass_nanite_hw_us,\"pass_tsr_us\":$last_pass_tsr_us,\"nanite_sw_clusters\":$last_nanite_sw_clusters,\"nanite_hw_clusters\":$last_nanite_hw_clusters,\"nanite_tris_drawn\":$last_nanite_tris_drawn,\"nb_svt_vram_kb\":$last_nb_svt_vram_kb,\"mt_worker_threads\":$last_mt_worker_threads,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
                     write_stats_file_if_requested(cfg.stats_out, out_json)
                     out_json
                 }

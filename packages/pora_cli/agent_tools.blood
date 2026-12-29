@@ -741,21 +741,27 @@ pub fn run_perf_report_json_v7(
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
+            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+                .Ok(r) => move r
+                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+            }
+            defer pora_jobs.JobRuntime.shutdown(move rt)
+            let mt = MtArenaSession.new()
+
             let level_spec = pora_scene.LevelSpec.default_for_biome(biome, 2026u64)
             let mut_cfg = pora_scene.default_mutation_for_biome(biome)
             g.set_quality_preset(quality)
-            // Warm up 45 ticks so horde, projectiles, cloth, and SVT paging reach steady state
+            // Warm up 45 ticks via live MT `JobRuntime` so horde, projectiles, cloth, and SVT paging reach steady state
             let peak_dma: u64 = 0u64
             for t in 0..45u64 {
                 let angle = t.to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
-                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
                 if g.svt_last_dma_bytes > peak_dma { peak_dma = g.svt_last_dma_bytes }
             }
 
             let cpu_samples = Vec.with_capacity<u64>(frames)
             let gpu_samples = Vec.with_capacity<u64>(frames)
-            let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(512u64)
             let probe_path = "out/.pora_perf_probe.png"
             let used_backend = backend.clone()
             let gpu_name = "CPU-Sim"
@@ -780,18 +786,18 @@ pub fn run_perf_report_json_v7(
                 let t_cpu0 = std.perf.now_ns()
                 let angle = (45u64 + fi).to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
-                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
                 if g.svt_last_dma_bytes > peak_dma { peak_dma = g.svt_last_dma_bytes }
                 if biome == .SunkenCrypt {
-                    let _ = apply_level_to_arena_game(mut g, level_spec, mut_cfg, quality, w, h, mode)
+                    let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, level_spec, mut_cfg, quality, w, h, mode)
                 } else {
-                    g.extract_frame(w, h, mode)
+                    mt.extract_frame_mt(rt, mut g, w, h, mode)
                     pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
                 }
                 let sim_cpu_us = (std.perf.now_ns() - t_cpu0) / 1000u64
 
                 if gpu_available {
-                    match render_extracted_frame_ex(g, w, h, probe_path, backend, fi == 0u64, prev_insts.view_of()) {
+                    match render_extracted_frame_ex(g, w, h, probe_path, backend, fi == 0u64, mt.frame_prev_instances.view_of()) {
                         .Ok(res) => {
                             used_backend = res.backend
                             gpu_name = res.gpu
@@ -824,7 +830,6 @@ pub fn run_perf_report_json_v7(
                     cpu_samples.push(sim_cpu_us)
                     gpu_samples.push(0u64)
                 }
-                snapshot_prev_instances(g.instances.view_of(), mut prev_insts)
             }
             let _ = try_remove_temp(probe_path)
 
@@ -900,9 +905,10 @@ pub fn run_perf_report_json_v7(
             let passes_sum_us = pass_cull_us + pass_vsm_us + pass_hiz_us + pass_restir_us + pass_gi_ao_us + pass_pbr_us + pass_particles_us + pass_post_us + pass_rt_us + pass_nanite_sw_us + pass_nanite_hw_us + pass_tsr_us
             let nb_est_kb = (((g.svt_atlas.cfg.atlas_width.to_u64() / 4u64) * (g.svt_atlas.cfg.atlas_height.to_u64() / 4u64) * 16u64 + 1024u64 + 1023u64) / 1024u64).to_u32()
             let nb_svt_vram_kb = if last_stats.nb_svt_vram_kb > 0u32 { last_stats.nb_svt_vram_kb } else { nb_est_kb }
-            let mt_worker_threads = if last_stats.mt_worker_threads > 0u32 { last_stats.mt_worker_threads } else { pora_jobs.default_thread_count() }
+            let mt_worker_threads = effective_mt_threads(last_stats.mt_worker_threads, rt.threads)
+            let mt_m = mt.last_metrics
 
-            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"quality_id\":${quality.to_u32()},\"target_gpu_budget_us\":${quality.target_gpu_budget_us()},\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"pass_rt_us\":$pass_rt_us,\"rt_mode\":${last_stats.rt_mode},\"rt_blas_count\":${last_stats.rt_blas_count},\"rt_tlas_instances\":${last_stats.rt_tlas_instances},\"pass_nanite_sw_us\":$pass_nanite_sw_us,\"pass_nanite_hw_us\":$pass_nanite_hw_us,\"pass_tsr_us\":$pass_tsr_us,\"nanite_sw_clusters\":${last_stats.nanite_sw_clusters},\"nanite_hw_clusters\":${last_stats.nanite_hw_clusters},\"nanite_tris_drawn\":${last_stats.nanite_tris_drawn},\"nb_svt_vram_kb\":$nb_svt_vram_kb,\"mt_worker_threads\":$mt_worker_threads,\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"rt\":$pass_rt_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us,\"nanite_sw\":$pass_nanite_sw_us,\"nanite_hw\":$pass_nanite_hw_us,\"tsr\":$pass_tsr_us}}"
+            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"quality_id\":${quality.to_u32()},\"target_gpu_budget_us\":${quality.target_gpu_budget_us()},\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"pass_rt_us\":$pass_rt_us,\"rt_mode\":${last_stats.rt_mode},\"rt_blas_count\":${last_stats.rt_blas_count},\"rt_tlas_instances\":${last_stats.rt_tlas_instances},\"pass_nanite_sw_us\":$pass_nanite_sw_us,\"pass_nanite_hw_us\":$pass_nanite_hw_us,\"pass_tsr_us\":$pass_tsr_us,\"nanite_sw_clusters\":${last_stats.nanite_sw_clusters},\"nanite_hw_clusters\":${last_stats.nanite_hw_clusters},\"nanite_tris_drawn\":${last_stats.nanite_tris_drawn},\"nb_svt_vram_kb\":$nb_svt_vram_kb,\"mt_worker_threads\":$mt_worker_threads,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_steals\":${mt_m.steals},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"rt\":$pass_rt_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us,\"nanite_sw\":$pass_nanite_sw_us,\"nanite_hw\":$pass_nanite_hw_us,\"tsr\":$pass_tsr_us}}"
         }
     }
 }
@@ -1476,7 +1482,7 @@ pub fn run_capture_grid_json(
     grid_modes: GridLabels,
     ticks: u64,
     backend: str,
-) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs, std.sys.Fs } {
     let t0 = std.perf.now_ns()
     let raw_w = if width_in < 128u32 { 1920u32 } else { width_in }
     let raw_h = if height_in < 128u32 { 1080u32 } else { height_in }
@@ -1510,10 +1516,17 @@ pub fn run_capture_grid_json(
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
+            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+                .Ok(r) => move r
+                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+            }
+            defer pora_jobs.JobRuntime.shutdown(move rt)
+            let mt = MtArenaSession.new()
+
             for t in 0..ticks {
                 let angle = t.to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
-                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
             }
 
             let tile_paths = [
@@ -1528,8 +1541,8 @@ pub fn run_capture_grid_json(
             let gpu_name = ""
 
             for qi in 0..4u64 {
-                g.extract_frame(tile_w, tile_h, modes[qi])
-                match render_extracted_frame_ex(g, tile_w, tile_h, tile_paths[qi], backend, qi == 0u64, []) {
+                mt.extract_frame_mt(rt, mut g, tile_w, tile_h, modes[qi])
+                match render_extracted_frame_ex(g, tile_w, tile_h, tile_paths[qi], backend, qi == 0u64, mt.frame_prev_instances.view_of()) {
                     .Err(err) => {
                         for cj in 0..qi { let _ = try_remove_temp(tile_paths[cj]) }
                         return "{\"ok\":false,\"error\":\"quadrant $qi (${names[qi]}) render failed: ${json_escape(err)}\"}"

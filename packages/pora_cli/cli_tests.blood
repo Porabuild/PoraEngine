@@ -397,3 +397,107 @@ test "wave8_nb_svt_encoder_prev_instances_and_zoom_audit_args" {
         assert(false)
     }
 }
+
+test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_kernels" {
+    provide { pora_jobs.NativeJobs } {
+        let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+            .Ok(r) => move r
+            .Err(_) => { assert(false); return }
+        }
+        defer pora_jobs.JobRuntime.shutdown(move rt)
+
+        let g_serial_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+        let g_mt_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+        let g_ser = match move g_serial_res {
+            .Ok(g) => g
+            .Err(_) => { assert(false); return }
+        }
+        let g_mt = match move g_mt_res {
+            .Ok(g) => g
+            .Err(_) => { assert(false); return }
+        }
+
+        let mt = pora_cli.MtArenaSession.new()
+        for t in 0..30u64 {
+            let angle = t.to_f32() * 0.055f32
+            let (sn, cs) = std.f32.sin_cos(angle)
+            let inp = pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: (t % 15u64) == 7u64 }
+            g_ser.step(1.0f32 / 60.0f32, inp)
+            mt.step_mt(rt, mut g_mt, 1.0f32 / 60.0f32, inp)
+        }
+
+        // Extract frame 1 & frame 2 so prev_actor_poses populates real object-space motion vectors
+        g_ser.extract_frame(1920u32, 1080u32, .Beauty)
+        mt.extract_frame_mt(rt, mut g_mt, 1920u32, 1080u32, .Beauty)
+
+        let inp2 = pora_game_survivors.PlayerInput { move_x: 0.6f32, move_z: -0.8f32, dash: false }
+        g_ser.step(1.0f32 / 60.0f32, inp2)
+        mt.step_mt(rt, mut g_mt, 1.0f32 / 60.0f32, inp2)
+        g_ser.extract_frame(1920u32, 1080u32, .Beauty)
+        mt.extract_frame_mt(rt, mut g_mt, 1920u32, 1080u32, .Beauty)
+
+        // 1. Live persistent MT JobRuntime counters prove all 3 kernels ran across OS workers!
+        assert(rt.threads >= 1u32)
+        assert(mt.last_metrics.mt_worker_threads == rt.threads)
+        assert(mt.last_metrics.dispatches_total >= 3u64)
+        assert(mt.last_metrics.jobs_executed > 0u64)
+        assert(mt.last_extract_visible == (1u64 + g_mt.enemies.len()).to_u32())
+
+        // 2. 100% BIT-EXACT BoneMatGpu palettes (parallel DualQuat FK + 2-Bone IK vs serial ArenaGame)!
+        assert(g_mt.bone_palette_count == g_ser.bone_palette_count && g_mt.bone_palette_count > 100u32)
+        let fnv_ser = pora_anim.fnv1a_bone_mats_bits(g_ser.active_bone_palettes(), g_ser.bone_palette_count.to_u64())
+        let fnv_mt = pora_anim.fnv1a_bone_mats_bits(g_mt.active_bone_palettes(), g_mt.bone_palette_count.to_u64())
+        assert(fnv_mt == fnv_ser)
+
+        // 3. 100% BIT-EXACT foliage wind physics across all 64 tufts!
+        assert(g_mt.foliage.tufts.len() == g_ser.foliage.tufts.len() && g_mt.foliage.tufts.len() == 64u64)
+        for fi in 0..g_mt.foliage.tufts.len() {
+            assert(g_mt.foliage.tufts[fi].bend_x.to_bits() == g_ser.foliage.tufts[fi].bend_x.to_bits())
+            assert(g_mt.foliage.tufts[fi].bend_z.to_bits() == g_ser.foliage.tufts[fi].bend_z.to_bits())
+            assert(g_mt.foliage.tufts[fi].vel_x.to_bits() == g_ser.foliage.tufts[fi].vel_x.to_bits())
+            assert(g_mt.foliage.tufts[fi].vel_z.to_bits() == g_ser.foliage.tufts[fi].vel_z.to_bits())
+        }
+
+        // 4. 100% BIT-EXACT DrawInstance array + aligned NanitePrevInstanceGpu motion history!
+        assert(g_mt.instances.len() == g_ser.instances.len())
+        assert(g_mt.lights.len() == g_ser.lights.len())
+        assert(g_mt.sdf_occluder_count == g_ser.sdf_occluder_count)
+        assert(mt.frame_prev_instances.len() == g_mt.instances.len())
+        for ii in 0..g_mt.instances.len() {
+            let a0 = std.simd.f32x4.to_array(g_ser.instances[ii].pos_yaw)
+            let b0 = std.simd.f32x4.to_array(g_mt.instances[ii].pos_yaw)
+            let a1 = std.simd.f32x4.to_array(g_ser.instances[ii].scale_mesh)
+            let b1 = std.simd.f32x4.to_array(g_mt.instances[ii].scale_mesh)
+            let a2 = std.simd.f32x4.to_array(g_ser.instances[ii].albedo_rough)
+            let b2 = std.simd.f32x4.to_array(g_mt.instances[ii].albedo_rough)
+            let a3 = std.simd.f32x4.to_array(g_ser.instances[ii].metal_emit_flash)
+            let b3 = std.simd.f32x4.to_array(g_mt.instances[ii].metal_emit_flash)
+            for c in 0..4u64 {
+                assert(a0[c].to_bits() == b0[c].to_bits())
+                assert(a1[c].to_bits() == b1[c].to_bits())
+                assert(a2[c].to_bits() == b2[c].to_bits())
+                assert(a3[c].to_bits() == b3[c].to_bits())
+            }
+        }
+
+        // 5. Fractured cover debris burst via `mt.step_debris_only_mt` & `mt.step_mt` stays finite & bounded
+        let mut_cfg = pora_scene.SceneMutationConfig.default_eday()
+        mut_cfg.blast_cover_mask = 1u32
+        let spawned = g_mt.set_mutation(mut_cfg)
+        assert(spawned >= 8u32)
+        for _ in 0..10u64 {
+            mt.step_debris_only_mt(rt, mut g_mt, 1.0f32 / 60.0f32)
+        }
+        let active_chunks: u32 = 0u32
+        for di in 0..g_mt.destruction.chunks.len() {
+            let ch = g_mt.destruction.chunks[di]
+            if ch.active {
+                active_chunks += 1u32
+                assert(ch.pos.is_finite() && ch.pos.y >= g_mt.destruction.floor_y)
+                assert(std.f32.abs(ch.pos.x) <= g_mt.destruction.arena_half + 0.01f32)
+                assert(std.f32.abs(ch.pos.z) <= g_mt.destruction.arena_half + 0.01f32)
+            }
+        }
+        assert(active_chunks >= 8u32)
+    }
+}

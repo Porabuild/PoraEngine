@@ -219,7 +219,7 @@ pub fn run_render_json(
     warmup_ticks: u64,
     initial_enemies: u32,
     backend: str,
-) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
     let spec = pora_scene.LevelSpec.default_for_biome(.EdayCourtyard, 2026u64)
     let mut_cfg = pora_scene.SceneMutationConfig.default_eday()
     run_render_json_v7(out_path, width, height, mode_name, warmup_ticks, initial_enemies, backend, spec, mut_cfg, .UltraAAA, false)
@@ -237,7 +237,7 @@ pub fn run_render_json_v7(
     mut_cfg: pora_scene.SceneMutationConfig,
     quality: pora_scene.RenderQualityPreset,
     use_custom_level: bool,
-) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
     let mode = parse_diag_mode(mode_name)
     let canon_mode = diag_mode_canonical_name(mode)
     let mode_id = mode.to_f32().to_u32()
@@ -246,22 +246,31 @@ pub fn run_render_json_v7(
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
+            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+                .Ok(r) => move r
+                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+            }
+            defer pora_jobs.JobRuntime.shutdown(move rt)
+            let mt = MtArenaSession.new()
+
             for t in 0..warmup_ticks {
                 let angle = t.to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
-                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
             }
             if use_custom_level || spec.biome != .EdayCourtyard || spec.placements.len() > 0u64 {
-                let _ = apply_level_to_arena_game(mut g, spec, mut_cfg, quality, width, height, mode)
+                let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, spec, mut_cfg, quality, width, height, mode)
             } else {
-                g.extract_frame(width, height, mode)
+                mt.extract_frame_mt(rt, mut g, width, height, mode)
                 pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
             }
 
-            match render_extracted_frame(g, width, height, out_path, backend) {
+            match render_extracted_frame_ex(g, width, height, out_path, backend, true, mt.frame_prev_instances.view_of()) {
                 .Ok(res) => {
                     let st = res.stats
-                    "{\"ok\":true,\"backend\":\"${json_escape(res.backend)}\",\"gpu\":\"${json_escape(res.gpu)}\",\"biome\":\"${spec.biome.name()}\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"$canon_mode\",\"mode_id\":$mode_id,\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us},\"pso_compiles\":${st.pso_compiles},\"clusters_drawn\":${st.clusters_drawn},\"clusters_culled\":${st.clusters_culled},\"vsm_cache_hit_pct\":${st.vsm_cache_hit_pct},\"vram_used_kb\":${st.vram_used_kb},\"render_flags\":${st.render_flags},\"pass_cull_us\":${st.pass_cull_us},\"pass_vsm_us\":${st.pass_vsm_us},\"pass_hiz_us\":${st.pass_hiz_us},\"pass_restir_us\":${st.pass_restir_us},\"pass_gi_ao_us\":${st.pass_gi_ao_us},\"pass_pbr_us\":${st.pass_pbr_us},\"pass_particles_us\":${st.pass_particles_us},\"pass_post_us\":${st.pass_post_us},\"pass_rt_us\":${st.pass_rt_us},\"rt_mode\":${st.rt_mode},\"rt_blas_count\":${st.rt_blas_count},\"rt_tlas_instances\":${st.rt_tlas_instances},\"pass_nanite_sw_us\":${st.pass_nanite_sw_us},\"pass_nanite_hw_us\":${st.pass_nanite_hw_us},\"pass_tsr_us\":${st.pass_tsr_us},\"nanite_sw_clusters\":${st.nanite_sw_clusters},\"nanite_hw_clusters\":${st.nanite_hw_clusters},\"nanite_tris_drawn\":${st.nanite_tris_drawn},\"nb_svt_vram_kb\":${st.nb_svt_vram_kb},\"mt_worker_threads\":${st.mt_worker_threads}}"
+                    let mt_threads = effective_mt_threads(st.mt_worker_threads, rt.threads)
+                    let m = mt.last_metrics
+                    "{\"ok\":true,\"backend\":\"${json_escape(res.backend)}\",\"gpu\":\"${json_escape(res.gpu)}\",\"biome\":\"${spec.biome.name()}\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"$canon_mode\",\"mode_id\":$mode_id,\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us},\"pso_compiles\":${st.pso_compiles},\"clusters_drawn\":${st.clusters_drawn},\"clusters_culled\":${st.clusters_culled},\"vsm_cache_hit_pct\":${st.vsm_cache_hit_pct},\"vram_used_kb\":${st.vram_used_kb},\"render_flags\":${st.render_flags},\"pass_cull_us\":${st.pass_cull_us},\"pass_vsm_us\":${st.pass_vsm_us},\"pass_hiz_us\":${st.pass_hiz_us},\"pass_restir_us\":${st.pass_restir_us},\"pass_gi_ao_us\":${st.pass_gi_ao_us},\"pass_pbr_us\":${st.pass_pbr_us},\"pass_particles_us\":${st.pass_particles_us},\"pass_post_us\":${st.pass_post_us},\"pass_rt_us\":${st.pass_rt_us},\"rt_mode\":${st.rt_mode},\"rt_blas_count\":${st.rt_blas_count},\"rt_tlas_instances\":${st.rt_tlas_instances},\"pass_nanite_sw_us\":${st.pass_nanite_sw_us},\"pass_nanite_hw_us\":${st.pass_nanite_hw_us},\"pass_tsr_us\":${st.pass_tsr_us},\"nanite_sw_clusters\":${st.nanite_sw_clusters},\"nanite_hw_clusters\":${st.nanite_hw_clusters},\"nanite_tris_drawn\":${st.nanite_tris_drawn},\"nb_svt_vram_kb\":${st.nb_svt_vram_kb},\"mt_worker_threads\":$mt_threads,\"mt_jobs_executed\":${m.jobs_executed},\"mt_dispatches\":${m.dispatches_total},\"mt_steals\":${m.steals},\"mt_parallel_eval_us\":${m.parallel_eval_us}}"
                 }
                 .Err(err) => "{\"ok\":false,\"backend\":\"${json_escape(backend)}\",\"error\":\"${json_escape(err)}\"}"
             }
@@ -269,29 +278,35 @@ pub fn run_render_json_v7(
     }
 }
 
-pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> str needs { pora_metal.NativeMetal, std.sys.Fs } {
+pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> str needs { pora_metal.NativeMetal, pora_jobs.NativeJobs, std.sys.Fs } {
     let mk = try std.sys.Fs.make_dir_all(out_dir)
     if mk.is_err() { return "{\"ok\":false,\"error\":\"failed to create out_dir\"}" }
     let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
+            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+                .Ok(r) => move r
+                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+            }
+            defer pora_jobs.JobRuntime.shutdown(move rt)
+            let mt = MtArenaSession.new()
+
             // Warm up 45 ticks so projectiles and horde motion are active
             for t in 0..45u64 {
                 let angle = t.to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
-                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
             }
             let _ = sync_gpu_assets_metal(g, true)
-            let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(512u64)
             let total_gpu_us: u64 = 0u64
             for fi in 0..frames {
                 let angle = (45u64 + fi).to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
-                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-                g.extract_frame(width, height, .Beauty)
+                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                mt.extract_frame_mt(rt, mut g, width, height, .Beauty)
                 let _ = sync_gpu_assets_metal(g, g.svt_atlas.atlas_dirty || g.svt_atlas.indirection_dirty)
-                if prev_insts.len() > 0u64 { let _ = sync_prev_instances_metal(prev_insts.view_of()) }
+                if mt.frame_prev_instances.len() > 0u64 { let _ = sync_prev_instances_metal(mt.frame_prev_instances.view_of()) }
                 let pad = if fi < 10u64 { "0$fi" } else { "$fi" }
                 let fp = std.path.join(out_dir, "frame_$pad.png")
                 let r = try pora_metal.render_frame_png(
@@ -302,14 +317,14 @@ pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> 
                     height,
                     fp,
                 )
-                snapshot_prev_instances(g.instances.view_of(), mut prev_insts)
                 match r {
                     .Ok(st) => total_gpu_us += st.gpu_time_us
                     .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
                 }
             }
             let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
-            "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"frames\":$frames,\"width\":$width,\"height\":$height,\"avg_gpu_time_us\":$avg_gpu}"
+            let m = mt.last_metrics
+            "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"frames\":$frames,\"width\":$width,\"height\":$height,\"avg_gpu_time_us\":$avg_gpu,\"mt_worker_threads\":${rt.threads},\"mt_jobs_executed\":${m.jobs_executed},\"mt_dispatches\":${m.dispatches_total}}"
         }
     }
 }
@@ -333,14 +348,22 @@ pub fn run_streaming_stats_json(ticks: u64) -> str needs { pora_io_native.Native
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
+            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+                .Ok(r) => move r
+                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+            }
+            defer pora_jobs.JobRuntime.shutdown(move rt)
+            let mt = MtArenaSession.new()
+
             let max_dma: u64 = 0u64
-            for t in 0..ticks {
+            let run_ticks = if ticks == 0u64 { 1u64 } else { ticks }
+            for t in 0..run_ticks {
                 let angle = t.to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
-                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
                 if g.svt_last_dma_bytes > max_dma { max_dma = g.svt_last_dma_bytes }
             }
-            g.extract_frame(1920u32, 1080u32, .ClusterHeatmap)
+            mt.extract_frame_mt(rt, mut g, 1920u32, 1080u32, .ClusterHeatmap)
             let res_tiles: u64 = 0u64
             let faded_tiles: u64 = 0u64
             for i in 0..g.svt_atlas.pager.tiles.len() {
@@ -352,7 +375,7 @@ pub fn run_streaming_stats_json(ticks: u64) -> str needs { pora_io_native.Native
             let svt_m = g.svt_atlas.metrics()
             let max_stretch = if g.banners.len() > 0u64 { g.banners[0].max_stretch_ratio() } else { 0.0f32 }
 
-            // Wave 7D Live Telemetry: NVMe Direct-Drive .ppak + <0.1ms RespawnSnapshotRing + 16kmx16km WorldPartition + Work-Stealing JobPool
+            // Wave 7D Live Telemetry: NVMe Direct-Drive .ppak + <0.1ms RespawnSnapshotRing + 16kmx16km WorldPartition + Live Persistent MT JobRuntime
             let nvme_backend = pora_io_native.nvme_backend_name()
             let nvme_page = pora_io_native.nvme_page_size()
             let ppak_read_us: u64 = 0u64
@@ -401,34 +424,12 @@ pub fn run_streaming_stats_json(ticks: u64) -> str needs { pora_io_native.Native
             let wp_st = wp.tick(cam_p, pora_math.Vec3.new(12.0f32, 0.0f32, -8.0f32), pora_math.Vec2.new(0.0f32, -1.0f32), 1.0f32 / 60.0f32)
             let world_tick_us = (std.perf.now_ns() - t_wp0) / 1000u64
 
-            // Lock-free work-stealing parallel job pool probe (min(cores, 4))
+            // Live persistent work-stealing `JobRuntime` metrics from real `ArenaGame` frame execution!
             let hw_cores = pora_jobs.hw_core_count()
-            let workers = pora_jobs.default_thread_count()
-            let jobs_us: u64 = 0u64
-            let jobs_ok = false
-            if (try pora_jobs.JobPool.create_default()) is .Ok(jpool) {
-                defer jpool.destroy()
-                let jin = Vec.with_capacity<pora_jobs.JobEntityIn>(512u64)
-                for ji in 0..512u32 {
-                    let px = (ji % 32u32).to_f32() - 16.0f32
-                    let pz = (ji / 32u32).to_f32() - 8.0f32
-                    jin.push(pora_jobs.JobEntityIn {
-                        px, py: 0.0f32, pz, yaw: 0.0f32,
-                        target_x: px + 0.5f32, target_y: 1.2f32, target_z: pz - 0.5f32,
-                        anim_phase: ji.to_f32() * 0.1f32, scale: 1.0f32,
-                        bound_radius: 1.0f32, lod_bias: 0.0f32, entity_id: ji,
-                    })
-                }
-                let jout = Vec.filled<pora_jobs.JobInstanceOut>(512u64, pora_jobs.JobInstanceOut.zeroed())
-                let jparams = pora_jobs.JobFrameParams {
-                    cam_x: 0.0f32, cam_y: 14.0f32, cam_z: 18.0f32, time_s: 1.5f32,
-                    fwd_x: 0.0f32, fwd_y: -0.5f32, fwd_z: -0.866f32, cos_half_fov: 0.5f32,
-                    max_dist: 80.0f32, ik_iterations: 4u32, pad0: 0u32, pad1: 0u32,
-                }
-                let jst = jpool.parallel_transform_cull_ik(jin.view_of(), mut jout.slice_mut(0u64, 512u64), jparams, 64u32)
-                jobs_us = jst.elapsed_us
-                jobs_ok = jst.items_processed == 512u32
-            }
+            let workers = rt.threads
+            let mt_m = mt.last_metrics
+            let jobs_us = mt_m.parallel_eval_us
+            let jobs_ok = mt_m.jobs_executed > 0u64 && mt_m.dispatches_total >= 3u64 && mt.last_anim_fnv64 != 0u64 && mt.last_extract_visible > 0u32
 
             // Wave 8 Telemetry: 8:1 NB-SVT atlas footprint + live Nanite DAG cut & worker thread count
             let nb = encode_nb_svt_from_svt_atlas(g.svt_atlas)
@@ -439,7 +440,7 @@ pub fn run_streaming_stats_json(ticks: u64) -> str needs { pora_io_native.Native
             let proj_y_v = (0.5f32 * 1080.0f32) / std.f32.tan(0.86f32 * 0.5f32)
             let (nanite_sw_clusters, nanite_hw_clusters, nanite_tris_drawn) = evaluate_zoom_dag_cut(g, eye_v, tgt_v, proj_y_v)
 
-            "{\"ok\":true,\"ticks\":$ticks,\"svt_total_tiles\":${g.svt_atlas.pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${svt_m.physical_vram_bytes},\"svt_max_vram_bytes\":${g.svt_atlas.pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_atlas.pager.max_dma_bytes_per_frame},\"svt_avg_mip_blend\":${svt_m.avg_mip_blend},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mesh_pool_count\":${g.catalog.pool.mesh_count()},\"mesh_pool_tris\":${g.catalog.total_triangles},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()},\"nvme_backend\":\"${json_escape(nvme_backend)}\",\"nvme_page_bytes\":$nvme_page,\"ppak_verified\":${if ppak_ok { "true" } else { "false" }},\"ppak_read_us\":$ppak_read_us,\"respawn_verified\":${if rs_ok { "true" } else { "false" }},\"respawn_us\":$respawn_us,\"world_size_m\":16384,\"world_logical_props\":${wp.total_logical_props},\"world_tick_us\":$world_tick_us,\"world_visible_draws\":${wp_st.active_draw_instances},\"world_origin_rebased\":${if wp_st.rebased_this_tick { "true" } else { "false" }},\"jobs_hw_cores\":$hw_cores,\"jobs_workers\":$workers,\"jobs_parallel_us\":$jobs_us,\"jobs_deterministic\":${if jobs_ok { "true" } else { "false" }},\"pass_nanite_sw_us\":0,\"pass_nanite_hw_us\":0,\"pass_tsr_us\":0,\"nanite_sw_clusters\":$nanite_sw_clusters,\"nanite_hw_clusters\":$nanite_hw_clusters,\"nanite_tris_drawn\":$nanite_tris_drawn,\"nb_svt_vram_kb\":${nb.vram_kb},\"mt_worker_threads\":$workers,\"nanite_dag_clusters\":$nanite_dag_clusters,\"nanite_dag_tris\":$nanite_dag_tris}"
+            "{\"ok\":true,\"ticks\":$run_ticks,\"svt_total_tiles\":${g.svt_atlas.pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${svt_m.physical_vram_bytes},\"svt_max_vram_bytes\":${g.svt_atlas.pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_atlas.pager.max_dma_bytes_per_frame},\"svt_avg_mip_blend\":${svt_m.avg_mip_blend},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mesh_pool_count\":${g.catalog.pool.mesh_count()},\"mesh_pool_tris\":${g.catalog.total_triangles},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()},\"nvme_backend\":\"${json_escape(nvme_backend)}\",\"nvme_page_bytes\":$nvme_page,\"ppak_verified\":${if ppak_ok { "true" } else { "false" }},\"ppak_read_us\":$ppak_read_us,\"respawn_verified\":${if rs_ok { "true" } else { "false" }},\"respawn_us\":$respawn_us,\"world_size_m\":16384,\"world_logical_props\":${wp.total_logical_props},\"world_tick_us\":$world_tick_us,\"world_visible_draws\":${wp_st.active_draw_instances},\"world_origin_rebased\":${if wp_st.rebased_this_tick { "true" } else { "false" }},\"jobs_hw_cores\":$hw_cores,\"jobs_workers\":$workers,\"jobs_parallel_us\":$jobs_us,\"jobs_deterministic\":${if jobs_ok { "true" } else { "false" }},\"pass_nanite_sw_us\":0,\"pass_nanite_hw_us\":0,\"pass_tsr_us\":0,\"nanite_sw_clusters\":$nanite_sw_clusters,\"nanite_hw_clusters\":$nanite_hw_clusters,\"nanite_tris_drawn\":$nanite_tris_drawn,\"nb_svt_vram_kb\":${nb.vram_kb},\"mt_worker_threads\":$workers,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_steals\":${mt_m.steals},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"nanite_dag_clusters\":$nanite_dag_clusters,\"nanite_dag_tris\":$nanite_dag_tris}"
         }
     }
 }

@@ -1349,6 +1349,12 @@ pub fn ArenaGame.trigger_blast(
 
 /// Executes one deterministic fixed simulation tick (0 heap allocations after init!).
 pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
+    step_arena_core(mut g, dt, input, true)
+}
+
+/// Shared core simulation step (`step_debris_and_foliage == false` delegates debris+foliage stepping
+/// to native multi-threaded `pora_jobs.JobRuntime.parallel_step_destruction_and_foliage`).
+pub fn step_arena_core(mut g: ArenaGame, dt: f32, input: PlayerInput, step_debris_and_foliage: bool) {
     g.elapsed_s = g.elapsed_s + dt
     g.tick += 1u64
     g.audio_events.clear()
@@ -1635,7 +1641,9 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
     })
     g.hero_anim.advance(dt, hero_speed, 7.2f32)
 
-    g.destruction.step(dt)
+    if step_debris_and_foliage {
+        g.destruction.step(dt)
+    }
     g.ragdolls.step(dt)
     g.combat_vfx.step(dt)
     g.foliage.apply_actor_trample(
@@ -1644,7 +1652,11 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
         1.55f32,
         6.5f32,
     )
-    g.foliage.step(dt)
+    if step_debris_and_foliage {
+        g.foliage.step(dt)
+    } else if std.f32.is_finite(dt) && dt > 0.0f32 {
+        g.foliage.time_s = g.foliage.time_s + std.f32.clamp(dt, 0.0005f32, 0.033f32)
+    }
     for bi in 0..g.banners.len() {
         g.banners[bi].step(dt, g.elapsed_s)
     }

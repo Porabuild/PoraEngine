@@ -775,6 +775,18 @@ priv fn write_mcp_response(out: str) -> bool needs { std.sys.Stdio } {
 /// Reads one newline-delimited request at a time via `std.io.StdinLineReader` (single `read_in`
 /// per chunk, NEVER waits for EOF!) and flushes each JSON-RPC response line immediately.
 pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, pora_io_native.NativeNvme, pora_jobs.NativeJobs, std.sys.Fs, std.sys.Process } {
+    // Hold one persistent ref-counted `JobRuntime` handle alive across the entire MCP stdio session
+    // so every render/perf/zoom-audit/streaming RPC reuses the exact same live OS worker threads (0 spawns!).
+    let mcp_rt_opt: Option<pora_jobs.JobRuntime> = match move (try pora_jobs.JobRuntime.acquire_default()) {
+        .Ok(r) => .Some(move r)
+        .Err(_) => .None
+    }
+    defer {
+        if move mcp_rt_opt is .Some(r) {
+            pora_jobs.JobRuntime.shutdown(move r)
+        }
+    }
+
     let reader = std.io.StdinLineReader.new(std.io.Options {
         max_line_bytes: 4_194_304u64,
         buffer_bytes: 16_384u64,

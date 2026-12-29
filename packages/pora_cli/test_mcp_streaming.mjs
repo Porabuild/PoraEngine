@@ -6,9 +6,11 @@
 // plus 8 per-pass `pass_*_us` hardware GPU timings in `pora_perf_report`) on ONE live pipe.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const binPath = process.argv[2] || "./out/pora";
+const minMtWorkers = os.cpus().length >= 2 ? 2 : 1;
 const uidiffProbe = spawnSync("uidiff", ["--help"], { stdio: "ignore" });
 const hasUidiff = !uidiffProbe.error && uidiffProbe.status === 0;
 const expectedCompareEngine = hasUidiff ? "uidiff" : "pure_blood";
@@ -127,15 +129,15 @@ async function run() {
     ];
     const r5 = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "pora_streaming_stats", arguments: { ticks: 30 } } });
     const ss = r5.msg.result.structuredContent;
-    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic || ss.nb_svt_vram_kb <= 0 || ss.nb_svt_vram_kb > 260) {
-      throw new Error("pora_streaming_stats Wave 7D/8 telemetry failed: " + JSON.stringify(ss));
+    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic || ss.nb_svt_vram_kb <= 0 || ss.nb_svt_vram_kb > 260 || ss.mt_worker_threads < minMtWorkers || !(ss.mt_dispatches >= 3) || !(ss.mt_jobs_executed > 0)) {
+      throw new Error("pora_streaming_stats Wave 7D/8 live MT telemetry failed: " + JSON.stringify(ss));
     }
     for (const wk of wave8Keys) {
       if (typeof ss[wk] !== "number") {
         throw new Error(`pora_streaming_stats missing Wave 8 field ${wk}: ` + JSON.stringify(ss));
       }
     }
-    console.log(`[5] pora_streaming_stats (${r5.ms}ms): ok nvme=${ss.nvme_backend} nb_svt=${ss.nb_svt_vram_kb}KB mt=${ss.mt_worker_threads} world_props=${ss.world_logical_props}`);
+    console.log(`[5] pora_streaming_stats (${r5.ms}ms): ok nvme=${ss.nvme_backend} nb_svt=${ss.nb_svt_vram_kb}KB mt=${ss.mt_worker_threads}T(dispatches=${ss.mt_dispatches},jobs=${ss.mt_jobs_executed}) world_props=${ss.world_logical_props}`);
 
     const r6 = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "pora_reload", arguments: { ticks: 15, rebuild: true } } }, 60000);
     if (!r6.msg.result.structuredContent.ok || r6.msg.result.structuredContent.generation !== 1) {
@@ -186,7 +188,10 @@ async function run() {
         throw new Error(`pora_perf_report missing Wave 8 field ${wk}: ` + JSON.stringify(perf));
       }
     }
-    console.log(`[8] pora_perf_report + 12-pass Wave 8 GPU/RT profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms rt_mode=${perf.rt_mode} nb_svt=${perf.nb_svt_vram_kb}KB mt=${perf.mt_worker_threads}`);
+    if (perf.mt_worker_threads < minMtWorkers || !(perf.mt_dispatches >= 3) || !(perf.mt_jobs_executed > 0)) {
+      throw new Error("pora_perf_report live MT JobRuntime telemetry failed: " + JSON.stringify(perf));
+    }
+    console.log(`[8] pora_perf_report + 12-pass Wave 8 GPU/RT profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms rt_mode=${perf.rt_mode} nb_svt=${perf.nb_svt_vram_kb}KB mt=${perf.mt_worker_threads}T(jobs=${perf.mt_jobs_executed})`);
 
     const r9 = await rpc({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "pora_shader_check", arguments: { targets: ["spirv", "metal", "wgsl", "hlsl"] } } }, 30000);
     const sc = r9.msg.result.structuredContent;
@@ -372,6 +377,9 @@ async function run() {
         throw new Error(`pora_render_frame missing Wave 8 field ${wk}: ` + JSON.stringify(rf));
       }
     }
+    if (rf.mt_worker_threads < minMtWorkers || !(rf.mt_dispatches >= 3) || !(rf.mt_jobs_executed > 0)) {
+      throw new Error("pora_render_frame live MT JobRuntime telemetry failed: " + JSON.stringify(rf));
+    }
     const r23 = await rpc({
       jsonrpc: "2.0", id: 23, method: "tools/call",
       params: { name: "pora_render_frame", arguments: { out_path: renderRtOut, width: 640, height: 360, mode: "rt", ticks: 30 } },
@@ -550,7 +558,7 @@ async function run() {
       },
     }, 180000);
     const za = r32.msg.result.structuredContent;
-    if (!za.ok || typeof za.gpu_nanite_active !== "boolean" || (za.telemetry_source !== "gpu_visbuf" && za.telemetry_source !== "cpu_dag_analytic") || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb <= 0 || za.nb_svt_vram_kb > 260 || za.mt_worker_threads < 1 || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
+    if (!za.ok || typeof za.gpu_nanite_active !== "boolean" || (za.telemetry_source !== "gpu_visbuf" && za.telemetry_source !== "cpu_dag_analytic") || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb <= 0 || za.nb_svt_vram_kb > 260 || za.mt_worker_threads < minMtWorkers || !(za.mt_dispatches >= 3) || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
       throw new Error("pora_zoom_audit failed: " + JSON.stringify(za));
     }
     if (hasUidiff && (!za.uidiff_available || za.stutter_frames !== 0 || za.teleport_count !== 0)) {
