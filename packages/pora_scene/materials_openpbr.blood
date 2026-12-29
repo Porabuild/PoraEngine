@@ -1,0 +1,336 @@
+/// OpenPBR Physically-Based Material Recipes for Pora Engine Wave 4 (Gears of War: E-Day Look-Dev).
+/// Zero magic numbers: every architectural, armor, swarm, magma, and cloth surface is defined as a
+/// statically typed linear-light OpenPBR recipe wired directly to KTX2 SVT material asset IDs and
+/// `DrawInstance` GPU buffers (`albedo_rough`, `metal_emit_flash`).
+namespace pora_scene
+
+/// Canonical SVT material asset IDs matching `pora_assets.svt_gpu_atlas`.
+pub const SVT_MAT_WET_BASALT: u8 = 0u8
+pub const SVT_MAT_WEATHERED_LIMESTONE: u8 = 1u8
+pub const SVT_MAT_TARNISHED_BRONZE: u8 = 2u8
+pub const SVT_MAT_CERAMITE_ARMOR: u8 = 3u8
+pub const SVT_MAT_MOLTEN_MAGMA: u8 = 4u8
+pub const SVT_MAT_CRIMSON_CLOTH: u8 = 5u8
+
+@derive(Copy, Eq, Show)
+pub enum OpenPbrMaterialClass {
+    WetBasaltCobblestone
+    WeatheredLimestone
+    TarnishedBronze
+    ForgedIron
+    CeramiteArmor
+    VanguardVisorArc
+    BlightChitin
+    MoltenMagma
+    ObsidianMonolith
+    TatteredCrimsonCloth
+    RoyalAzureCloth
+    BrazierEmber
+    AetherShard
+}
+
+pub fn OpenPbrMaterialClass.to_u32(c: OpenPbrMaterialClass) -> u32 {
+    match c {
+        .WetBasaltCobblestone => 0u32
+        .WeatheredLimestone => 1u32
+        .TarnishedBronze => 2u32
+        .ForgedIron => 3u32
+        .CeramiteArmor => 4u32
+        .VanguardVisorArc => 5u32
+        .BlightChitin => 6u32
+        .MoltenMagma => 7u32
+        .ObsidianMonolith => 8u32
+        .TatteredCrimsonCloth => 9u32
+        .RoyalAzureCloth => 10u32
+        .BrazierEmber => 11u32
+        .AetherShard => 12u32
+    }
+}
+
+/// Full OpenPBR linear-light surface recipe with clearcoat/wet-puddle and SVT metadata (64 bytes, 1 cache line).
+@derive(Copy, Eq, Show)
+pub struct OpenPbrMaterial {
+    pub albedo: pora_math.Vec3
+    pub roughness: f32
+    pub metallic: f32
+    pub emissive_color: pora_math.Vec3
+    pub emissive_strength: f32
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    pub puddle_mask: f32
+    pub puddle_roughness: f32
+    pub sheen_weight: f32
+    pub ao_cavity_strength: f32
+    pub class_id: OpenPbrMaterialClass
+    pub svt_asset_id: u8
+}
+
+/// Wet weathered dark basalt cobblestone with rain-slick puddle gloss regions.
+pub const OPENPBR_WET_BASALT_COBBLESTONE: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WetBasaltCobblestone,
+    svt_asset_id: SVT_MAT_WET_BASALT,
+    albedo: pora_math.Vec3 { x: 0.11f32, y: 0.12f32, z: 0.145f32 },
+    roughness: 0.56f32,
+    metallic: 0.04f32,
+    emissive_color: pora_math.VEC3_ZERO,
+    emissive_strength: 0.0f32,
+    coat_weight: 0.55f32,
+    coat_roughness: 0.08f32,
+    puddle_mask: 0.42f32,
+    puddle_roughness: 0.07f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.85f32,
+}
+
+/// War-scarred Gothic cathedral ashlar masonry & damaged fluted columns.
+pub const OPENPBR_WEATHERED_LIMESTONE: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WeatheredLimestone,
+    svt_asset_id: SVT_MAT_WEATHERED_LIMESTONE,
+    albedo: pora_math.Vec3 { x: 0.34f32, y: 0.32f32, z: 0.295f32 },
+    roughness: 0.82f32,
+    metallic: 0.0f32,
+    emissive_color: pora_math.VEC3_ZERO,
+    emissive_strength: 0.0f32,
+    coat_weight: 0.08f32,
+    coat_roughness: 0.35f32,
+    puddle_mask: 0.10f32,
+    puddle_roughness: 0.18f32,
+    sheen_weight: 0.04f32,
+    ao_cavity_strength: 0.90f32,
+}
+
+/// Aged cathedral bronze for brazier fire bowls, runic crown halo, and inlaid filigree.
+pub const OPENPBR_TARNISHED_BRONZE: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .TarnishedBronze,
+    svt_asset_id: SVT_MAT_TARNISHED_BRONZE,
+    albedo: pora_math.Vec3 { x: 0.68f32, y: 0.50f32, z: 0.24f32 },
+    roughness: 0.34f32,
+    metallic: 0.88f32,
+    emissive_color: pora_math.VEC3_ZERO,
+    emissive_strength: 0.0f32,
+    coat_weight: 0.12f32,
+    coat_roughness: 0.22f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.20f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.75f32,
+}
+
+/// Dark hammered wrought iron for chains, rebar, battlements, and weapon chassis.
+pub const OPENPBR_FORGED_IRON: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .ForgedIron,
+    svt_asset_id: SVT_MAT_TARNISHED_BRONZE,
+    albedo: pora_math.Vec3 { x: 0.20f32, y: 0.21f32, z: 0.23f32 },
+    roughness: 0.44f32,
+    metallic: 0.86f32,
+    emissive_color: pora_math.VEC3_ZERO,
+    emissive_strength: 0.0f32,
+    coat_weight: 0.05f32,
+    coat_roughness: 0.30f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.24f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.80f32,
+}
+
+/// Vanguard Warden slate-cobalt ceramite combat armor plate.
+pub const OPENPBR_CERAMITE_ARMOR: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .CeramiteArmor,
+    svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
+    albedo: pora_math.Vec3 { x: 0.22f32, y: 0.34f32, z: 0.48f32 },
+    roughness: 0.30f32,
+    metallic: 0.62f32,
+    emissive_color: pora_math.Vec3 { x: 0.14f32, y: 0.65f32, z: 1.0f32 },
+    emissive_strength: 0.24f32,
+    coat_weight: 0.28f32,
+    coat_roughness: 0.14f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.16f32,
+    sheen_weight: 0.05f32,
+    ao_cavity_strength: 0.72f32,
+}
+
+/// Glowing Vanguard visor slit & pulse rifle energy barrel arc.
+pub const OPENPBR_VANGUARD_VISOR_ARC: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .VanguardVisorArc,
+    svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
+    albedo: pora_math.Vec3 { x: 0.18f32, y: 0.88f32, z: 1.0f32 },
+    roughness: 0.10f32,
+    metallic: 0.10f32,
+    emissive_color: pora_math.Vec3 { x: 0.18f32, y: 0.88f32, z: 1.0f32 },
+    emissive_strength: 7.2f32,
+    coat_weight: 0.60f32,
+    coat_roughness: 0.05f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.08f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.20f32,
+}
+
+/// Armored Blight Swarm chitinous crimson-charcoal carapace.
+pub const OPENPBR_BLIGHT_CHITIN: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .BlightChitin,
+    svt_asset_id: SVT_MAT_MOLTEN_MAGMA,
+    albedo: pora_math.Vec3 { x: 0.42f32, y: 0.11f32, z: 0.13f32 },
+    roughness: 0.36f32,
+    metallic: 0.24f32,
+    emissive_color: pora_math.Vec3 { x: 0.92f32, y: 0.22f32, z: 0.08f32 },
+    emissive_strength: 0.38f32,
+    coat_weight: 0.32f32,
+    coat_roughness: 0.18f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.18f32,
+    sheen_weight: 0.10f32,
+    ao_cavity_strength: 0.82f32,
+}
+
+/// Magma Brute volcanic obsidian crust & glowing incandescent core fissures.
+pub const OPENPBR_MOLTEN_MAGMA: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .MoltenMagma,
+    svt_asset_id: SVT_MAT_MOLTEN_MAGMA,
+    albedo: pora_math.Vec3 { x: 0.98f32, y: 0.34f32, z: 0.06f32 },
+    roughness: 0.24f32,
+    metallic: 0.12f32,
+    emissive_color: pora_math.Vec3 { x: 1.0f32, y: 0.40f32, z: 0.08f32 },
+    emissive_strength: 4.8f32,
+    coat_weight: 0.10f32,
+    coat_roughness: 0.20f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.20f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.50f32,
+}
+
+/// Carved dark obsidian stone for the central stepped ritual dais & obelisk plinth.
+pub const OPENPBR_OBSIDIAN_MONOLITH: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .ObsidianMonolith,
+    svt_asset_id: SVT_MAT_WET_BASALT,
+    albedo: pora_math.Vec3 { x: 0.085f32, y: 0.095f32, z: 0.12f32 },
+    roughness: 0.22f32,
+    metallic: 0.35f32,
+    emissive_color: pora_math.VEC3_ZERO,
+    emissive_strength: 0.0f32,
+    coat_weight: 0.45f32,
+    coat_roughness: 0.09f32,
+    puddle_mask: 0.18f32,
+    puddle_roughness: 0.08f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.78f32,
+}
+
+/// Heavy tattered crimson war-banner cloth with matte weave & velvet grazing sheen.
+pub const OPENPBR_TATTERED_CRIMSON_CLOTH: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .TatteredCrimsonCloth,
+    svt_asset_id: SVT_MAT_CRIMSON_CLOTH,
+    albedo: pora_math.Vec3 { x: 0.52f32, y: 0.09f32, z: 0.11f32 },
+    roughness: 0.86f32,
+    metallic: 0.0f32,
+    emissive_color: pora_math.VEC3_ZERO,
+    emissive_strength: 0.04f32,
+    coat_weight: 0.0f32,
+    coat_roughness: 0.60f32,
+    puddle_mask: 0.05f32,
+    puddle_roughness: 0.40f32,
+    sheen_weight: 0.62f32,
+    ao_cavity_strength: 0.70f32,
+}
+
+/// Royal Vanguard azure standard cloth hanging from the central conduit.
+pub const OPENPBR_ROYAL_AZURE_CLOTH: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .RoyalAzureCloth,
+    svt_asset_id: SVT_MAT_CRIMSON_CLOTH,
+    albedo: pora_math.Vec3 { x: 0.11f32, y: 0.30f32, z: 0.62f32 },
+    roughness: 0.84f32,
+    metallic: 0.04f32,
+    emissive_color: pora_math.Vec3 { x: 0.12f32, y: 0.42f32, z: 0.88f32 },
+    emissive_strength: 0.12f32,
+    coat_weight: 0.0f32,
+    coat_roughness: 0.55f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.40f32,
+    sheen_weight: 0.58f32,
+    ao_cavity_strength: 0.68f32,
+}
+
+/// High-intensity glowing brazier fire bed (drives Dual-Kawase bloom + warm GI bounce).
+pub const OPENPBR_BRAZIER_EMBER: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .BrazierEmber,
+    svt_asset_id: SVT_MAT_MOLTEN_MAGMA,
+    albedo: pora_math.Vec3 { x: 1.0f32, y: 0.44f32, z: 0.10f32 },
+    roughness: 0.18f32,
+    metallic: 0.0f32,
+    emissive_color: pora_math.Vec3 { x: 1.0f32, y: 0.46f32, z: 0.10f32 },
+    emissive_strength: 6.2f32,
+    coat_weight: 0.0f32,
+    coat_roughness: 0.20f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.20f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.15f32,
+}
+
+/// Faceted emerald-cyan XP aether shard.
+pub const OPENPBR_AETHER_SHARD: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .AetherShard,
+    svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
+    albedo: pora_math.Vec3 { x: 0.14f32, y: 0.94f32, z: 0.56f32 },
+    roughness: 0.12f32,
+    metallic: 0.22f32,
+    emissive_color: pora_math.Vec3 { x: 0.14f32, y: 0.94f32, z: 0.56f32 },
+    emissive_strength: 3.6f32,
+    coat_weight: 0.65f32,
+    coat_roughness: 0.06f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.08f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.25f32,
+}
+
+/// Converts an OpenPBR recipe into legacy `MaterialDef` for `SceneBuilder` compatibility.
+pub fn OpenPbrMaterial.to_material_def(m: OpenPbrMaterial) -> MaterialDef {
+    MaterialDef {
+        r: m.albedo.x,
+        g: m.albedo.y,
+        b: m.albedo.z,
+        roughness: m.roughness,
+        metallic: m.metallic,
+        emissive: m.emissive_strength,
+    }
+}
+
+/// Evaluates effective surface roughness modulated by wet puddle coverage (`wetness` in `[0, 1]`).
+pub fn OpenPbrMaterial.effective_roughness(m: OpenPbrMaterial, wetness: f32) -> f32 {
+    let w = std.f32.clamp(wetness * m.puddle_mask, 0.0f32, 1.0f32)
+    std.f32.clamp(std.f32.lerp(m.roughness, m.puddle_roughness, w), 0.04f32, 0.99f32)
+}
+
+/// Packs `(albedo.rgb, effective_roughness)` for `pora_rhi.DrawInstance.albedo_rough`.
+pub fn OpenPbrMaterial.pack_albedo_rough(m: OpenPbrMaterial, wetness: f32) -> simd<f32, 4> {
+    let eff_r = m.effective_roughness(wetness)
+    std.simd.f32x4.from_array([m.albedo.x, m.albedo.y, m.albedo.z, eff_r])
+}
+
+/// Packs `(metallic, emissive_strength, hit_flash, mat_class_and_cluster_tag)` for `DrawInstance.metal_emit_flash`.
+/// Low 4 bits carry `svt_asset_id` (`0..15`), upper bits carry `cluster_tag` (`>= 0`).
+pub fn OpenPbrMaterial.pack_metal_emit_tag(m: OpenPbrMaterial, hit_flash: f32, cluster_tag: u32) -> simd<f32, 4> {
+    let packed_tag = (cluster_tag * 16u32 + (m.svt_asset_id.to_u32() & 15u32)).to_f32()
+    std.simd.f32x4.from_array([m.metallic, m.emissive_strength, std.f32.clamp(hit_flash, 0.0f32, 1.0f32), packed_tag])
+}
+
+pub fn openpbr_material_by_class(c: OpenPbrMaterialClass) -> OpenPbrMaterial {
+    match c {
+        .WetBasaltCobblestone => OPENPBR_WET_BASALT_COBBLESTONE
+        .WeatheredLimestone => OPENPBR_WEATHERED_LIMESTONE
+        .TarnishedBronze => OPENPBR_TARNISHED_BRONZE
+        .ForgedIron => OPENPBR_FORGED_IRON
+        .CeramiteArmor => OPENPBR_CERAMITE_ARMOR
+        .VanguardVisorArc => OPENPBR_VANGUARD_VISOR_ARC
+        .BlightChitin => OPENPBR_BLIGHT_CHITIN
+        .MoltenMagma => OPENPBR_MOLTEN_MAGMA
+        .ObsidianMonolith => OPENPBR_OBSIDIAN_MONOLITH
+        .TatteredCrimsonCloth => OPENPBR_TATTERED_CRIMSON_CLOTH
+        .RoyalAzureCloth => OPENPBR_ROYAL_AZURE_CLOTH
+        .BrazierEmber => OPENPBR_BRAZIER_EMBER
+        .AetherShard => OPENPBR_AETHER_SHARD
+    }
+}
