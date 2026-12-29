@@ -446,7 +446,14 @@ export function createLobbyServer(options = {}) {
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-    const pathname = decodeURIComponent(reqUrl.pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(reqUrl.pathname);
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
 
     if (pathname === "/health") {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });

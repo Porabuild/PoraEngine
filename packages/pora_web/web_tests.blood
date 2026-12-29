@@ -26,7 +26,7 @@ test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI 
     assert mp != 0u64
     let counts = Vec.filled<u32>(4u64, 0u32)
     assert pora_web.pora_web_mesh_pool_counts(mp, mut counts.slice_mut(0u64, 4u64)) == 4u32
-    assert counts[3] == 6u32 && counts[0] > 500u32 && counts[1] > 1500u32 && counts[2] == 6u32
+    assert counts[3] == 20u32 && counts[0] > 500u32 && counts[1] > 1500u32 && counts[2] >= 20u32
 
     let vbuf = Vec.filled<f32>(counts[0].to_u64() * 8u64, 0.0f32)
     let idxs = Vec.filled<u32>(counts[1].to_u64(), 0u32)

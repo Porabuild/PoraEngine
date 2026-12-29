@@ -25,7 +25,7 @@ pub fn run_lint_json() -> str {
     match move resolved_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(scene) => {
-            let rep = pora_scene.lint_scene(scene, 16u32, 0.45f32)
+            let rep = pora_scene.lint_scene(scene, 64u32, 0.45f32)
             let out = std.bytes.Bytes.with_capacity(512u64)
             out.push_str("{\"ok\":")
             out.push_str(if rep.passed() { "true" } else { "false" })
@@ -128,12 +128,14 @@ pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> 
                 let (sn, cs) = std.f32.sin_cos(angle)
                 g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
             }
+            let _ = sync_gpu_assets_metal(g, true)
             let total_gpu_us: u64 = 0u64
             for fi in 0..frames {
                 let angle = (45u64 + fi).to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
                 g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
                 g.extract_frame(width, height, .Beauty)
+                let _ = sync_gpu_assets_metal(g, g.svt_atlas.atlas_dirty || g.svt_atlas.indirection_dirty)
                 let pad = if fi < 10u64 { "0$fi" } else { "$fi" }
                 let fp = std.path.join(out_dir, "frame_$pad.png")
                 let r = try pora_metal.render_frame_png(
@@ -184,14 +186,15 @@ pub fn run_streaming_stats_json(ticks: u64) -> str {
             g.extract_frame(1920u32, 1080u32, .ClusterHeatmap)
             let res_tiles: u64 = 0u64
             let faded_tiles: u64 = 0u64
-            for i in 0..g.svt_pager.tiles.len() {
-                if g.svt_pager.tiles[i].resident {
+            for i in 0..g.svt_atlas.pager.tiles.len() {
+                if g.svt_atlas.pager.tiles[i].resident {
                     res_tiles += 1u64
-                    if g.svt_pager.tiles[i].fade_alpha >= 0.99f32 { faded_tiles += 1u64 }
+                    if g.svt_atlas.pager.tiles[i].fade_alpha >= 0.99f32 { faded_tiles += 1u64 }
                 }
             }
+            let svt_m = g.svt_atlas.metrics()
             let max_stretch = if g.banners.len() > 0u64 { g.banners[0].max_stretch_ratio() } else { 0.0f32 }
-            "{\"ok\":true,\"ticks\":$ticks,\"svt_total_tiles\":${g.svt_pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${g.svt_pager.used_vram_bytes},\"svt_max_vram_bytes\":${g.svt_pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_pager.max_dma_bytes_per_frame},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()}}"
+            "{\"ok\":true,\"ticks\":$ticks,\"svt_total_tiles\":${g.svt_atlas.pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${svt_m.physical_vram_bytes},\"svt_max_vram_bytes\":${g.svt_atlas.pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_atlas.pager.max_dma_bytes_per_frame},\"svt_avg_mip_blend\":${svt_m.avg_mip_blend},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mesh_pool_count\":${g.catalog.pool.mesh_count()},\"mesh_pool_tris\":${g.catalog.total_triangles},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()}}"
         }
     }
 }

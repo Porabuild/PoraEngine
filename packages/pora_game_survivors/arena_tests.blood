@@ -1,11 +1,12 @@
 namespace pora_game_survivors.tests
 
-test "Pora Arena scene passes spatial constraint linter with zero overlaps and full reachability" {
+test "E-Day cathedral courtyard scene passes spatial linter with zero overlaps and full reachability" {
     let scene = pora_game_survivors.build_arena_scene()?
-    let report = pora_scene.lint_scene(scene, 16u32, 0.45f32)
+    let report = pora_scene.lint_scene(scene, 64u32, 0.45f32)
     assert report.passed()
     assert report.reachable_landmarks == 4u32
     assert report.total_landmarks == 4u32
+    assert report.light_count >= 20u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -15,16 +16,23 @@ priv fn tick_and_extract_zero_alloc(mut g: pora_game_survivors.ArenaGame) {
     g.extract_frame(1920u32, 1080u32, .Beauty)
 }
 
-test "Pora Arena 240-enemy simulation + GPU extract runs with zero heap allocations" {
+test "Pora Arena Wave 4 240-enemy simulation + destruction + cloth + foliage + GPU extract runs with zero heap allocations" {
     let g = pora_game_survivors.ArenaGame.new(2026u64, 240u32)?
+    assert g.catalog.pool.mesh_count() == 20u32
+    assert g.destruction.props.len() == 8u64
+    assert g.banners.len() == 5u64
+    assert g.foliage.tufts.len() == 64u64
+
     // Warm up 2 frames to stabilize pre-reserved capacities
     let inp = pora_game_survivors.PlayerInput { move_x: 1.0f32, move_z: 0.0f32, dash: false }
     g.step(1.0f32 / 60.0f32, inp)
     g.extract_frame(1920u32, 1080u32, .Beauty)
 
     tick_and_extract_zero_alloc(mut g)
-    assert g.instances.len() >= 250u64
-    assert g.lights.len() >= 6u64
+    assert g.instances.len() >= 290u64
+    assert g.lights.len() >= 22u64
+    assert g.enemies_instance_start > 20u64
+    assert g.enemies_instance_start + g.enemies.len() <= g.instances.len()
 }
 
 test "Pora Arena simulation is bit-exact deterministic across identical seeds" {
@@ -42,9 +50,10 @@ test "Pora Arena simulation is bit-exact deterministic across identical seeds" {
     assert g1.score == g2.score
     assert g1.kills == g2.kills
     assert g1.kills > 0u32
+    assert g1.destruction.active_chunk_count() == g2.destruction.active_chunk_count()
 }
 
-test "hero never tunnels through central plinth even while dashing directly into it" {
+test "hero never tunnels through central obsidian dais even while dashing directly into it" {
     let g = pora_game_survivors.ArenaGame.new(42u64, 10u32)?
     let inp = pora_game_survivors.PlayerInput { move_x: 0.0f32, move_z: -1.0f32, dash: true }
     for _ in 0..120 {
@@ -52,4 +61,62 @@ test "hero never tunnels through central plinth even while dashing directly into
         let d = std.f32.sqrt(g.hero_x * g.hero_x + g.hero_z * g.hero_z)
         assert d >= 1.65f32
     }
+}
+
+test "destructible cover shatters into debris with MasonryShatter cue while continuous cloth and foliage deform in-place" {
+    let g = pora_game_survivors.ArenaGame.new(2026u64, 16u32)?
+    assert g.destruction.intact_prop_count() == 8u32
+    let target_cover = g.destruction.props[0].center
+
+    // Snapshot initial cloth & foliage vertices in GpuMeshPool before stepping
+    let royal_v_idx = g.cloth_vert_offsets[0].to_u64() + 35u64
+    let fol_v_idx = g.foliage_vert_offset.to_u64() + 6u64
+    let cloth_before = std.simd.f32x4.to_array(g.catalog.pool.vertices[royal_v_idx].pos_u)
+    let fol_before = std.simd.f32x4.to_array(g.catalog.pool.vertices[fol_v_idx].pos_u)
+
+    let spawned = g.trigger_blast(target_cover, 4.5f32, 28.0f32, 160.0f32)
+    assert spawned >= 12u32
+    assert g.destruction.intact_prop_count() == 7u32
+
+    // Verify MasonryShatter (kind 7) audio cue emitted on fracture
+    let saw_shatter = false
+    for i in 0..g.audio_events.len() {
+        if g.audio_events[i].kind == 7u32 { saw_shatter = true }
+    }
+    assert saw_shatter
+
+    // Step 120 ticks so debris bounces/settles and cloth + foliage deform dynamically
+    for _ in 0..120 {
+        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: 0.2f32, move_z: 0.0f32, dash: false })
+    }
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    assert g.destruction.sleeping_chunk_count() >= 1u32
+
+    let cloth_after = std.simd.f32x4.to_array(g.catalog.pool.vertices[royal_v_idx].pos_u)
+    let fol_after = std.simd.f32x4.to_array(g.catalog.pool.vertices[fol_v_idx].pos_u)
+    let cloth_delta = std.f32.abs(cloth_after[0] - cloth_before[0]) + std.f32.abs(cloth_after[2] - cloth_before[2])
+    let fol_delta = std.f32.abs(fol_after[0] - fol_before[0]) + std.f32.abs(fol_after[2] - fol_before[2])
+    assert cloth_delta > 0.01f32
+    assert fol_delta > 0.005f32
+}
+
+test "ArenaGame.new and ArenaGame.new_sim_only execute bit-identical gameplay trajectories" {
+    let g_full = pora_game_survivors.ArenaGame.new(909u64, 64u32)?
+    let g_sim = pora_game_survivors.ArenaGame.new_sim_only(909u64, 64u32)?
+    for t in 0..90 {
+        let angle = t.to_f32() * 0.08f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        let inp = pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: (t % 45) == 10 }
+        g_full.step(1.0f32 / 60.0f32, inp)
+        g_sim.step(1.0f32 / 60.0f32, inp)
+    }
+    g_full.extract_frame(1920u32, 1080u32, .Beauty)
+    g_sim.extract_frame(1920u32, 1080u32, .Beauty)
+    assert g_full.hero_x.to_bits() == g_sim.hero_x.to_bits()
+    assert g_full.hero_z.to_bits() == g_sim.hero_z.to_bits()
+    assert g_full.score == g_sim.score
+    assert g_full.kills == g_sim.kills
+    assert g_full.instances.len() == g_sim.instances.len()
+    assert g_full.lights.len() == g_sim.lights.len()
+    assert g_full.destruction.active_chunk_count() == g_sim.destruction.active_chunk_count()
 }

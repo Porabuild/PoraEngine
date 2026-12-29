@@ -195,8 +195,11 @@ export class PoraNetClient {
       this.impairment = msg.impairment || this.impairment;
       this.activeTransport = TRANSPORT_WS_RELAY;
       this._emitState();
-      if (this.peers >= 2 && this.slot === 0 && this._shouldAttemptWebRtc()) {
-        this._initiateWebRtcOffer().catch(() => this._fallbackToRelay());
+      if (this.peers >= 2 && this.slot === 0) {
+        if (this._shouldAttemptWebRtc()) {
+          this._initiateWebRtcOffer().catch(() => this._fallbackToRelay());
+        }
+        this.startMatch(this.seed);
       }
       return;
     }

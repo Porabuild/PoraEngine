@@ -50,6 +50,93 @@ pub fn parse_diag_mode_any(s: str) -> pora_rhi.DiagnosticMode {
     pora_rhi.DiagnosticMode.from_name(t)
 }
 
+/// Uploads unified `GpuMeshPool` and GPU KTX2 `SvtGpuAtlas` to Metal.
+/// Returns bitmask: bit 0 = mesh pool uploaded, bit 1 = SVT atlas uploaded.
+pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_svt: bool) -> u32 needs { pora_metal.NativeMetal } {
+    let mesh_ok: u32 = try {
+        pora_metal.upload_mesh_pool(g.catalog.pool)?
+        1u32
+    } catch {
+        pora_metal.MetalError.Unavailable
+        | pora_metal.MetalError.InvalidPath
+        | pora_metal.MetalError.RenderFailed { .. } => 0u32
+    }
+    let svt_ok: u32 = if upload_svt {
+        try {
+            pora_metal.upload_svt_atlas(
+                g.svt_atlas.physical_rgba.view_of(),
+                g.svt_atlas.cfg.atlas_width,
+                g.svt_atlas.cfg.atlas_height,
+                g.svt_atlas.indirection_rgba.view_of(),
+                g.svt_atlas.cfg.indirection_width,
+                g.svt_atlas.cfg.indirection_height,
+            )?
+            2u32
+        } catch {
+            pora_metal.MetalError.Unavailable
+            | pora_metal.MetalError.InvalidPath
+            | pora_metal.MetalError.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    mesh_ok | svt_ok
+}
+
+priv fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame) -> u32 needs { pora_vulkan.NativeVulkan } {
+    let mesh_ok: u32 = try {
+        pora_vulkan.upload_mesh_pool(g.catalog.pool)?
+        1u32
+    } catch {
+        pora_vulkan.VulkanError.Unavailable
+        | pora_vulkan.VulkanError.InvalidPath
+        | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+    }
+    let svt_ok: u32 = try {
+        pora_vulkan.upload_svt_atlas(
+            g.svt_atlas.physical_rgba.view_of(),
+            g.svt_atlas.cfg.atlas_width,
+            g.svt_atlas.cfg.atlas_height,
+            g.svt_atlas.indirection_rgba.view_of(),
+            g.svt_atlas.cfg.indirection_width,
+            g.svt_atlas.cfg.indirection_height,
+        )?
+        2u32
+    } catch {
+        pora_vulkan.VulkanError.Unavailable
+        | pora_vulkan.VulkanError.InvalidPath
+        | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+    }
+    mesh_ok | svt_ok
+}
+
+priv fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame) -> u32 needs { pora_dx12.NativeDx12 } {
+    let mesh_ok: u32 = try {
+        pora_dx12.upload_mesh_pool(g.catalog.pool)?
+        1u32
+    } catch {
+        pora_dx12.Dx12Error.Unavailable
+        | pora_dx12.Dx12Error.InvalidPath
+        | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+    }
+    let svt_ok: u32 = try {
+        pora_dx12.upload_svt_atlas(
+            g.svt_atlas.physical_rgba.view_of(),
+            g.svt_atlas.cfg.atlas_width,
+            g.svt_atlas.cfg.atlas_height,
+            g.svt_atlas.indirection_rgba.view_of(),
+            g.svt_atlas.cfg.indirection_width,
+            g.svt_atlas.cfg.indirection_height,
+        )?
+        2u32
+    } catch {
+        pora_dx12.Dx12Error.Unavailable
+        | pora_dx12.Dx12Error.InvalidPath
+        | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+    }
+    mesh_ok | svt_ok
+}
+
 /// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend).
 pub fn render_extracted_frame(
     g: pora_game_survivors.ArenaGame,
@@ -60,6 +147,7 @@ pub fn render_extracted_frame(
 ) -> Result<BackendRenderResult, str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
     if backend == "vulkan" {
         let dev = pora_vulkan.gpu_device_name()
+        let _ = sync_gpu_assets_vulkan(g)
         let r = try pora_vulkan.render_frame_png(
             g.uniforms, g.instances.view_of(), g.lights.view_of(),
             width, height, "out/shaders/arena_pbr.spv", out_path,
@@ -89,6 +177,7 @@ pub fn render_extracted_frame(
     }
     if backend == "dx12" {
         let dev = pora_dx12.gpu_device_name()
+        let _ = sync_gpu_assets_dx12(g)
         let r = try pora_dx12.render_frame_png(
             g.uniforms, g.instances.view_of(), g.lights.view_of(),
             width, height, "out/shaders", out_path,
@@ -119,6 +208,7 @@ pub fn render_extracted_frame(
 
     // Default ("auto" or "metal"): Metal -> Vulkan -> DX12
     let dev_m = pora_metal.gpu_device_name()
+    let _ = sync_gpu_assets_metal(g, true)
     let r_m = try pora_metal.render_frame_png(
         g.uniforms, g.instances.view_of(), g.lights.view_of(),
         width, height, out_path,
@@ -148,6 +238,7 @@ pub fn render_extracted_frame(
                 return .Err("metal render failed: $err")
             }
             let dev_v = pora_vulkan.gpu_device_name()
+            let _ = sync_gpu_assets_vulkan(g)
             let r_v = try pora_vulkan.render_frame_png(
                 g.uniforms, g.instances.view_of(), g.lights.view_of(),
                 width, height, "out/shaders/arena_pbr.spv", out_path,
@@ -174,6 +265,7 @@ pub fn render_extracted_frame(
                 })
                 .Err(_) => {
                     let dev_d = pora_dx12.gpu_device_name()
+                    let _ = sync_gpu_assets_dx12(g)
                     let r_d = try pora_dx12.render_frame_png(
                         g.uniforms, g.instances.view_of(), g.lights.view_of(),
                         width, height, "out/shaders", out_path,
@@ -336,14 +428,13 @@ pub fn run_perf_report_json(
             let cpu_avg_ms = cpu_avg_us.to_f64() / 1000.0f64
             let gpu_avg_ms = gpu_avg_us.to_f64() / 1000.0f64
 
-            // SVT metrics & ratios
+            // SVT metrics & ratios from live GPU `SvtGpuAtlas`
+            let svt_m = g.svt_atlas.metrics()
             let res_tiles: u64 = 0u64
-            let fade_sum = 0.0f32
-            let total_tiles = g.svt_pager.tiles.len()
+            let total_tiles = g.svt_atlas.pager.tiles.len()
             for i in 0..total_tiles {
-                if g.svt_pager.tiles[i].resident {
+                if g.svt_atlas.pager.tiles[i].resident {
                     res_tiles += 1u64
-                    fade_sum = fade_sum + g.svt_pager.tiles[i].fade_alpha
                 }
             }
             let svt_residency_ratio = if total_tiles > 0u64 { res_tiles.to_f64() / total_tiles.to_f64() } else { 0.0f64 }
@@ -352,20 +443,20 @@ pub fn run_perf_report_json(
             } else {
                 1.0f64
             }
-            let svt_dma_budget_ratio = if g.svt_pager.max_dma_bytes_per_frame > 0u64 {
-                peak_dma.to_f64() / g.svt_pager.max_dma_bytes_per_frame.to_f64()
+            let svt_dma_budget_ratio = if g.svt_atlas.pager.max_dma_bytes_per_frame > 0u64 {
+                peak_dma.to_f64() / g.svt_atlas.pager.max_dma_bytes_per_frame.to_f64()
             } else {
                 0.0f64
             }
-            let svt_mip_blend = if res_tiles > 0u64 { fade_sum / res_tiles.to_f32() } else { 0.0f32 }
+            let svt_mip_blend = svt_m.avg_mip_blend
 
             // Prefer backend GPU cluster/VRAM counters when populated; fall back to live DAG/SVT counters
             let dag_culled = g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled
             let clusters_drawn = if last_stats.clusters_drawn > 0u32 { last_stats.clusters_drawn } else { g.monument_cull.emitted_draws }
             let clusters_culled = if last_stats.clusters_culled > 0u32 { last_stats.clusters_culled } else { dag_culled }
-            let svt_pages = if last_stats.svt_resident_pages > 0u32 { last_stats.svt_resident_pages } else { res_tiles.to_u32() }
+            let svt_pages = if last_stats.svt_resident_pages > 0u32 { last_stats.svt_resident_pages } else { svt_m.resident_pages }
             let rt_kb = (w.to_u64() * h.to_u64() * 8u64) / 1024u64
-            let svt_kb = g.svt_pager.used_vram_bytes / 1024u64
+            let svt_kb = svt_m.physical_vram_bytes / 1024u64
             let vram_used_kb = if last_stats.vram_used_kb > 0u32 { last_stats.vram_used_kb } else { (rt_kb + svt_kb).to_u32() }
             let inst_drawn = if last_stats.instances_drawn > 0u32 { last_stats.instances_drawn } else { g.instances.len().to_u32() }
             let lights_act = if last_stats.lights_active > 0u32 { last_stats.lights_active } else { g.lights.len().to_u32() }
@@ -754,34 +845,9 @@ pub fn run_query_spatial_json(
 
             // Reconstruct exact camera VP used by ArenaGame
             let eye = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
-            let target = pora_math.Vec3.new(g.hero_x * 0.65f32, 0.9f32, g.hero_z * 0.65f32)
-            let vp = pora_math.Mat4.perspective_rh_zo(0.86f32, 16.0f32 / 9.0f32, 0.2f32, 160.0f32)
+            let target = pora_math.Vec3.new(g.hero_x * 0.65f32, 1.05f32, g.hero_z * 0.65f32)
+            let vp = pora_math.Mat4.perspective_rh_zo(0.86f32, 16.0f32 / 9.0f32, 0.2f32, 180.0f32)
                 .mul(pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP))
-
-            // Populate deterministic courtyard destructibles matching arena cover/columns
-            let dw = pora_physics.DestructionWorld.new(-9.81f32, 0.0f32, g.arena_half, 16u64, 64u64)
-            for ci in 0..4u32 {
-                let ang = (ci.to_f32() / 4.0f32) * std.f32.TAU + 0.785398f32
-                let (sa, ca) = std.f32.sin_cos(ang)
-                let _ = dw.add_prop(
-                    .CoverWall,
-                    pora_math.Vec3.new(ca * 6.5f32, 0.65f32, sa * 6.5f32),
-                    pora_math.Vec3.new(1.0f32, 0.65f32, 0.35f32),
-                    100.0f32,
-                    100u64 + ci.to_u64(),
-                )
-            }
-            for ci in 0..12u32 {
-                let ang = (ci.to_f32() / 12.0f32) * std.f32.TAU
-                let (sa, ca) = std.f32.sin_cos(ang)
-                let _ = dw.add_prop(
-                    .StonePillar,
-                    pora_math.Vec3.new(ca * 15.5f32, 2.6f32, sa * 15.5f32),
-                    pora_math.Vec3.new(0.58f32, 2.6f32, 0.58f32),
-                    240.0f32,
-                    200u64 + ci.to_u64(),
-                )
-            }
 
             let items = Vec.with_capacity<SpatialHitItem>(128u64)
             let want_entities = filt == "all" || filt == "entities" || filt == "hero"
@@ -824,10 +890,10 @@ pub fn run_query_spatial_json(
                 }
             }
 
-            // 3. Destructibles (masonry cover walls & stone pillars)
+            // 3. Destructibles (live `ArenaGame.destruction.props` tactical cover masonry)
             if want_dest {
-                for i in 0..dw.props.len() {
-                    let p = dw.props[i]
+                for i in 0..g.destruction.props.len() {
+                    let p = g.destruction.props[i]
                     let d = p.center.dist(origin)
                     let pad = std.f32.max(p.half_extents.x, std.f32.max(p.half_extents.y, p.half_extents.z))
                     let vis = point_in_frustum(vp, p.center, pad)
@@ -858,9 +924,11 @@ pub fn run_query_spatial_json(
                 }
             }
 
-            // 5. Enemies (read directly from public extracted DrawInstance slice right after static_props + hero)
+            // 5. Enemies (read using exact `g.enemies_instance_start` recorded by `ArenaGame.extract_frame`)
+            let extra_enemy_matches: u64 = 0u64
             if want_enemies {
-                let en_start = g.static_props.len() + 1u64
+                let enemy_hits = Vec.with_capacity<SpatialHitItem>(64u64)
+                let en_start = g.enemies_instance_start
                 let en_end = std.num.min(en_start + g.enemies.len(), g.instances.len())
                 for idx in en_start..en_end {
                     let i = idx - en_start
@@ -870,12 +938,36 @@ pub fn run_query_spatial_json(
                     let d = ep.dist(origin)
                     let vis = point_in_frustum(vp, ep, 0.8f32)
                     if (is_frustum && vis) || (!is_frustum && d <= rad) {
-                        let elite = sm[3] > 3.5f32
-                        items.push(SpatialHitItem {
+                        let elite = sm[3] > 6.5f32
+                        enemy_hits.push(SpatialHitItem {
                             dist_m: d,
                             json: "{\"category\":\"enemy\",\"name\":\"enemy_$i\",\"pos\":[${ep.x},${ep.y},${ep.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"yaw\":${py[3]},\"elite\":${if elite { "true" } else { "false" }}}}",
                         })
                     }
+                }
+                // Sort enemies by ascending distance; when `filter == "all"`, cap swarm enemy rows to
+                // max_res / 4 so dense hordes never crowd out cover, destructibles, or lights.
+                let n_eh = enemy_hits.len()
+                for i in 1..n_eh {
+                    let j = i
+                    while j > 0u64 && enemy_hits[j - 1u64].dist_m > enemy_hits[j].dist_m {
+                        let td = enemy_hits[j - 1u64].dist_m
+                        let ts = enemy_hits[j - 1u64].json.clone()
+                        enemy_hits[j - 1u64].dist_m = enemy_hits[j].dist_m
+                        enemy_hits[j - 1u64].json = enemy_hits[j].json.clone()
+                        enemy_hits[j].dist_m = td
+                        enemy_hits[j].json = ts
+                        j -= 1u64
+                    }
+                }
+                let keep_e = if filt == "all" {
+                    std.num.min(n_eh, std.num.max(8u64, max_res / 4u64))
+                } else {
+                    n_eh
+                }
+                extra_enemy_matches = n_eh - keep_e
+                for i in 0..keep_e {
+                    items.push(SpatialHitItem { dist_m: enemy_hits[i].dist_m, json: enemy_hits[i].json.clone() })
                 }
             }
 
@@ -918,7 +1010,8 @@ pub fn run_query_spatial_json(
             }
             let arr_s = arr.into_str_lossy()
             let q_mode_s = if is_frustum { "frustum" } else { "radius" }
-            "{\"ok\":true,\"query\":\"$q_mode_s\",\"filter\":\"${json_escape(filt)}\",\"origin\":[${origin.x},${origin.y},${origin.z}],\"radius_m\":$rad,\"total_matches\":$n_items,\"returned\":$emitted,\"items\":[$arr_s]}"
+            let total_matches = n_items + extra_enemy_matches
+            "{\"ok\":true,\"query\":\"$q_mode_s\",\"filter\":\"${json_escape(filt)}\",\"origin\":[${origin.x},${origin.y},${origin.z}],\"radius_m\":$rad,\"total_matches\":$total_matches,\"returned\":$emitted,\"items\":[$arr_s]}"
         }
     }
 }

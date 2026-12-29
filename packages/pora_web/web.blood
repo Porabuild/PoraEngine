@@ -20,7 +20,7 @@ priv fn write_simd4(mut out: [f32], base: u64, v: simd<f32, 4>) {
 // =============================================================================
 @export("pora_web_create")
 pub fn pora_web_create(seed: u32, initial_enemies: u32) -> u64 {
-    let res = try pora_game_survivors.ArenaGame.new(seed.to_u64(), initial_enemies)
+    let res = try pora_game_survivors.ArenaGame.new_sim_only(seed.to_u64(), initial_enemies)
     match move res {
         .Ok(game) => std.hot.box_new<pora_game_survivors.ArenaGame>(move game)
         .Err(_) => 0u64
@@ -199,152 +199,9 @@ pub fn pora_web_destroy(handle: u64) -> u32 {
 // =============================================================================
 // 2. Unified `GpuMeshPool` Flat Buffer FFI (32B VertexGpu + MeshletClusterGpu)
 // =============================================================================
-priv fn push_vtx(mut vs: Vec<pora_rhi.VertexGpu>, px: f32, py: f32, pz: f32, u: f32, nx: f32, ny: f32, nz: f32, v: f32) -> u32 {
-    let idx = vs.len().to_u32()
-    vs.push(pora_rhi.VertexGpu {
-        pos_u: std.simd.f32x4.from_array([px, py, pz, u]),
-        norm_v: std.simd.f32x4.from_array([nx, ny, nz, v]),
-    })
-    idx
-}
-
-priv fn push_quad(
-    mut vs: Vec<pora_rhi.VertexGpu>,
-    mut idxs: Vec<u32>,
-    p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3],
-    n: [f32; 3],
-) {
-    let b = push_vtx(mut vs, p0[0], p0[1], p0[2], 0.0f32, n[0], n[1], n[2], 0.0f32)
-    let _ = push_vtx(mut vs, p1[0], p1[1], p1[2], 1.0f32, n[0], n[1], n[2], 0.0f32)
-    let _ = push_vtx(mut vs, p2[0], p2[1], p2[2], 1.0f32, n[0], n[1], n[2], 1.0f32)
-    let _ = push_vtx(mut vs, p3[0], p3[1], p3[2], 0.0f32, n[0], n[1], n[2], 1.0f32)
-    idxs.push(b); idxs.push(b + 1u32); idxs.push(b + 2u32)
-    idxs.push(b); idxs.push(b + 2u32); idxs.push(b + 3u32)
-}
-
-priv fn register_with_cluster(mut pool: pora_rhi.GpuMeshPool, vs: Vec<pora_rhi.VertexGpu>, idxs: Vec<u32>, radius: f32, mat_flags: u32) {
-    let cl = [pora_rhi.MeshletClusterGpu {
-        bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, radius]),
-        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
-        lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e6f32]),
-        index_lod_err: std.simd.f32x4.from_array([0.0f32, idxs.len().to_f32(), 0.0f32, 0.001f32]),
-    }]
-    let _ = pool.register_mesh(vs.view_of(), idxs.view_of(), cl, mat_flags)
-}
-
-priv fn add_box_mesh(mut pool: pora_rhi.GpuMeshPool, mat_flags: u32) {
-    let vs = Vec.with_capacity<pora_rhi.VertexGpu>(24u64)
-    let idxs = Vec.with_capacity<u32>(36u64)
-    let h = 0.5f32
-    push_quad(mut vs, mut idxs, [-h,-h, h], [ h,-h, h], [ h, h, h], [-h, h, h], [ 0.0f32, 0.0f32, 1.0f32])
-    push_quad(mut vs, mut idxs, [ h,-h,-h], [-h,-h,-h], [-h, h,-h], [ h, h,-h], [ 0.0f32, 0.0f32,-1.0f32])
-    push_quad(mut vs, mut idxs, [ h,-h, h], [ h,-h,-h], [ h, h,-h], [ h, h, h], [ 1.0f32, 0.0f32, 0.0f32])
-    push_quad(mut vs, mut idxs, [-h,-h,-h], [-h,-h, h], [-h, h, h], [-h, h,-h], [-1.0f32, 0.0f32, 0.0f32])
-    push_quad(mut vs, mut idxs, [-h, h, h], [ h, h, h], [ h, h,-h], [-h, h,-h], [ 0.0f32, 1.0f32, 0.0f32])
-    push_quad(mut vs, mut idxs, [-h,-h,-h], [ h,-h,-h], [ h,-h, h], [-h,-h, h], [ 0.0f32,-1.0f32, 0.0f32])
-    register_with_cluster(mut pool, vs, idxs, 0.866f32, mat_flags)
-}
-
-priv fn add_column_mesh(mut pool: pora_rhi.GpuMeshPool) {
-    let segs: u32 = 24u32
-    let vs = Vec.with_capacity<pora_rhi.VertexGpu>(80u64)
-    let idxs = Vec.with_capacity<u32>(256u64)
-    for i in 0..(segs + 1u32) {
-        let u = i.to_f32() / segs.to_f32()
-        let a = std.f32.TAU * u
-        let (sa, ca) = std.f32.sin_cos(a)
-        let flute = 1.0f32 - 0.055f32 * (0.5f32 + 0.5f32 * std.f32.cos(a * 12.0f32))
-        let r = 0.44f32 * flute
-        let _ = push_vtx(mut vs, ca * r, -0.5f32, sa * r, u, ca, 0.0f32, sa, 0.0f32)
-        let _ = push_vtx(mut vs, ca * r * 0.94f32, 0.5f32, sa * r * 0.94f32, u, ca, 0.0f32, sa, 1.0f32)
-    }
-    for i in 0..segs {
-        let k = i * 2u32
-        idxs.push(k); idxs.push(k + 1u32); idxs.push(k + 2u32)
-        idxs.push(k + 1u32); idxs.push(k + 3u32); idxs.push(k + 2u32)
-    }
-    let top_c = push_vtx(mut vs, 0.0f32, 0.5f32, 0.0f32, 0.5f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32)
-    for i in 0..(segs + 1u32) {
-        let a = std.f32.TAU * (i.to_f32() / segs.to_f32())
-        let (sa, ca) = std.f32.sin_cos(a)
-        let _ = push_vtx(mut vs, ca * 0.48f32, 0.5f32, sa * 0.48f32, 0.5f32 + ca * 0.5f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32 + sa * 0.5f32)
-    }
-    for i in 0..segs {
-        idxs.push(top_c); idxs.push(top_c + 1u32 + i + 1u32); idxs.push(top_c + 1u32 + i)
-    }
-    register_with_cluster(mut pool, vs, idxs, 0.72f32, 1u32)
-}
-
-priv fn add_sphere_mesh(mut pool: pora_rhi.GpuMeshPool, rings: u32, sectors: u32, capsule: bool) {
-    let vs = Vec.with_capacity<pora_rhi.VertexGpu>(((rings + 1u32) * (sectors + 1u32)).to_u64())
-    let idxs = Vec.with_capacity<u32>((rings * sectors * 6u32).to_u64())
-    for r in 0..(rings + 1u32) {
-        let v = r.to_f32() / rings.to_f32()
-        let phi = v * std.f32.PI
-        let (sp, cp) = std.f32.sin_cos(phi)
-        for s in 0..(sectors + 1u32) {
-            let u = s.to_f32() / sectors.to_f32()
-            let theta = u * std.f32.TAU
-            let (st, ct) = std.f32.sin_cos(theta)
-            let nx = sp * ct
-            let ny = cp
-            let nz = sp * st
-            let y = if capsule { ny * 0.30f32 + (if ny >= 0.0f32 { 0.20f32 } else { -0.20f32 }) } else { ny * 0.5f32 }
-            let _ = push_vtx(mut vs, nx * 0.5f32, y, nz * 0.5f32, u, nx, ny, nz, v)
-        }
-    }
-    let stride = sectors + 1u32
-    for r in 0..rings {
-        for s in 0..sectors {
-            let a = r * stride + s
-            let b = a + stride
-            idxs.push(a); idxs.push(a + 1u32); idxs.push(b)
-            idxs.push(b); idxs.push(a + 1u32); idxs.push(b + 1u32)
-        }
-    }
-    register_with_cluster(mut pool, vs, idxs, 0.55f32, if capsule { 3u32 } else { 2u32 })
-}
-
-priv fn add_crystal_mesh(mut pool: pora_rhi.GpuMeshPool) {
-    let sides: u32 = 8u32
-    let vs = Vec.with_capacity<pora_rhi.VertexGpu>(48u64)
-    let idxs = Vec.with_capacity<u32>(48u64)
-    for i in 0..sides {
-        let a0 = std.f32.TAU * (i.to_f32() / sides.to_f32())
-        let a1 = std.f32.TAU * ((i + 1u32).to_f32() / sides.to_f32())
-        let mid = 0.5f32 * (a0 + a1)
-        let (s0, c0) = std.f32.sin_cos(a0)
-        let (s1, c1) = std.f32.sin_cos(a1)
-        let (sm, cm) = std.f32.sin_cos(mid)
-        let nx = cm * 0.85f32
-        let nz = sm * 0.85f32
-        let b = push_vtx(mut vs, 0.0f32, 0.5f32, 0.0f32, 0.5f32, nx, 0.52f32, nz, 1.0f32)
-        let _ = push_vtx(mut vs, c1 * 0.5f32, 0.0f32, s1 * 0.5f32, 1.0f32, nx, 0.52f32, nz, 0.5f32)
-        let _ = push_vtx(mut vs, c0 * 0.5f32, 0.0f32, s0 * 0.5f32, 0.0f32, nx, 0.52f32, nz, 0.5f32)
-        idxs.push(b); idxs.push(b + 1u32); idxs.push(b + 2u32)
-
-        let b2 = push_vtx(mut vs, 0.0f32, -0.5f32, 0.0f32, 0.5f32, nx, -0.52f32, nz, 0.0f32)
-        let _ = push_vtx(mut vs, c0 * 0.5f32, 0.0f32, s0 * 0.5f32, 0.0f32, nx, -0.52f32, nz, 0.5f32)
-        let _ = push_vtx(mut vs, c1 * 0.5f32, 0.0f32, s1 * 0.5f32, 1.0f32, nx, -0.52f32, nz, 0.5f32)
-        idxs.push(b2); idxs.push(b2 + 1u32); idxs.push(b2 + 2u32)
-    }
-    register_with_cluster(mut pool, vs, idxs, 0.55f32, 4u32)
-}
-
-priv fn build_default_mesh_pool() -> pora_rhi.GpuMeshPool {
-    let pool = pora_rhi.GpuMeshPool.new(1024u64, 4096u64, 16u64)
-    add_box_mesh(mut pool, 0u32)               // 0: Box
-    add_column_mesh(mut pool)                  // 1: Fluted Column
-    add_sphere_mesh(mut pool, 14u32, 20u32, false) // 2: Sphere
-    add_sphere_mesh(mut pool, 16u32, 20u32, true)  // 3: Capsule
-    add_crystal_mesh(mut pool)                 // 4: Crystal
-    add_box_mesh(mut pool, 5u32)               // 5: Ground
-    pool
-}
-
 @export("pora_web_mesh_pool_create")
 pub fn pora_web_mesh_pool_create() -> u64 {
-    std.hot.box_new<pora_rhi.GpuMeshPool>(build_default_mesh_pool())
+    std.hot.box_new<pora_rhi.GpuMeshPool>(pora_game_survivors.build_eday_arena_mesh_pool())
 }
 
 @export("pora_web_mesh_pool_counts")
@@ -445,7 +302,7 @@ pub fn pora_web_room_code(seed: u32, mut out: [u8]) -> u32 {
 pub fn pora_web_coop_create(seed: u32, local_player: u32) -> u64 {
     let slot = if local_player > 0u32 { 1u8 } else { 0u8 }
     let s64 = if seed == 0u32 { 2026u64 } else { seed.to_u64() }
-    let res = try pora_game_survivors.ArenaGame.new(s64, 0u32)
+    let res = try pora_game_survivors.ArenaGame.new_sim_only(s64, 0u32)
     match move res {
         .Err(_) => 0u64
         .Ok(game) => {
@@ -668,8 +525,8 @@ pub fn pora_web_coop_extract_frame(
                 h.game.instances.push(pora_rhi.DrawInstance {
                     pos_yaw: std.simd.f32x4.from_array([p.cx, p.cy + bob_y, p.cz, rot]),
                     scale_mesh: std.simd.f32x4.from_array([p.sx, p.sy, p.sz, p.mesh_id]),
-                    albedo_rough: std.simd.f32x4.from_array([p.mat.r, p.mat.g, p.mat.b, p.mat.roughness]),
-                    metal_emit_flash: std.simd.f32x4.from_array([p.mat.metallic, p.mat.emissive, 0.0f32, 1.0f32]),
+                    albedo_rough: p.openpbr.pack_albedo_rough(0.62f32),
+                    metal_emit_flash: p.openpbr.pack_metal_emit_tag(0.0f32, (i + 1u64).to_u32()),
                 })
                 if p.light_intensity > 0.0f32 && h.game.lights.len() < 1024u64 {
                     let flick = 0.92f32 + 0.08f32 * std.f32.sin(t_s * 9.0f32 + i.to_f32() * 1.7f32)
@@ -691,16 +548,16 @@ pub fn pora_web_coop_extract_frame(
             let rx1 = s.p1_x + off1_x
             let rz1 = s.p1_z + off1_z
 
-            // P1 body + crystalline visor crest + cyan light
+            // P1 Vanguard body + glowing visor shard + cyan light
             h.game.instances.push(pora_rhi.DrawInstance {
-                pos_yaw: std.simd.f32x4.from_array([rx0, 0.95f32, rz0, s.p0_yaw]),
-                scale_mesh: std.simd.f32x4.from_array([0.84f32, 1.88f32, 0.84f32, 3.0f32]),
+                pos_yaw: std.simd.f32x4.from_array([rx0, 0.98f32, rz0, s.p0_yaw]),
+                scale_mesh: std.simd.f32x4.from_array([1.10f32, 1.94f32, 1.04f32, 3.0f32]),
                 albedo_rough: std.simd.f32x4.from_array([0.16f32, 0.56f32, 0.98f32, 0.28f32]),
                 metal_emit_flash: std.simd.f32x4.from_array([0.75f32, 0.45f32, s.p0_flash, 10.0f32]),
             })
             h.game.instances.push(pora_rhi.DrawInstance {
-                pos_yaw: std.simd.f32x4.from_array([rx0, 2.02f32, rz0, s.p0_yaw + t_s * 1.8f32]),
-                scale_mesh: std.simd.f32x4.from_array([0.36f32, 0.44f32, 0.36f32, 4.0f32]),
+                pos_yaw: std.simd.f32x4.from_array([rx0, 2.25f32, rz0, s.p0_yaw + t_s * 1.8f32]),
+                scale_mesh: std.simd.f32x4.from_array([0.34f32, 0.46f32, 0.34f32, 15.0f32]),
                 albedo_rough: std.simd.f32x4.from_array([0.24f32, 0.88f32, 1.0f32, 0.18f32]),
                 metal_emit_flash: std.simd.f32x4.from_array([0.20f32, 2.4f32, 0.0f32, 11.0f32]),
             })
@@ -709,16 +566,16 @@ pub fn pora_web_coop_extract_frame(
                 color_intensity: std.simd.f32x4.from_array([0.24f32, 0.78f32, 1.0f32, 12.5f32]),
             })
 
-            // P2 body + golden crest + solar-gold light
+            // P2 Vanguard body + golden shard + solar-gold light
             h.game.instances.push(pora_rhi.DrawInstance {
-                pos_yaw: std.simd.f32x4.from_array([rx1, 0.95f32, rz1, s.p1_yaw]),
-                scale_mesh: std.simd.f32x4.from_array([0.84f32, 1.88f32, 0.84f32, 3.0f32]),
+                pos_yaw: std.simd.f32x4.from_array([rx1, 0.98f32, rz1, s.p1_yaw]),
+                scale_mesh: std.simd.f32x4.from_array([1.10f32, 1.94f32, 1.04f32, 3.0f32]),
                 albedo_rough: std.simd.f32x4.from_array([0.96f32, 0.66f32, 0.14f32, 0.26f32]),
                 metal_emit_flash: std.simd.f32x4.from_array([0.78f32, 0.48f32, s.p1_flash, 12.0f32]),
             })
             h.game.instances.push(pora_rhi.DrawInstance {
-                pos_yaw: std.simd.f32x4.from_array([rx1, 2.02f32, rz1, s.p1_yaw - t_s * 1.8f32]),
-                scale_mesh: std.simd.f32x4.from_array([0.36f32, 0.44f32, 0.36f32, 4.0f32]),
+                pos_yaw: std.simd.f32x4.from_array([rx1, 2.25f32, rz1, s.p1_yaw - t_s * 1.8f32]),
+                scale_mesh: std.simd.f32x4.from_array([0.34f32, 0.46f32, 0.34f32, 15.0f32]),
                 albedo_rough: std.simd.f32x4.from_array([1.0f32, 0.82f32, 0.24f32, 0.18f32]),
                 metal_emit_flash: std.simd.f32x4.from_array([0.25f32, 2.5f32, 0.0f32, 13.0f32]),
             })
@@ -727,17 +584,17 @@ pub fn pora_web_coop_extract_frame(
                 color_intensity: std.simd.f32x4.from_array([1.0f32, 0.68f32, 0.20f32, 12.5f32]),
             })
 
-            // 3. Co-op swarm drones & magma elites
+            // 3. Co-op swarm drones (`MESH_ID_BLIGHT_SWARM=6`) & magma brutes (`MESH_ID_MAGMA_BRUTE=7`)
             for di in 0..16u64 {
                 let d = s.drones[di]
                 if !d.alive { continue }
                 let elite = d.kind == 1u8
-                let sc = if elite { 1.15f32 } else { 0.78f32 }
-                let ht = if elite { 1.68f32 } else { 1.18f32 }
-                let bob = std.f32.abs(std.f32.sin(t_s * 6.0f32 + di.to_f32() * 0.7f32)) * 0.14f32
+                let sc = if elite { 1.32f32 } else { 0.88f32 }
+                let ht = if elite { 1.88f32 } else { 1.30f32 }
+                let bob = std.f32.abs(std.f32.sin(t_s * 6.0f32 + di.to_f32() * 0.7f32)) * 0.12f32
                 h.game.instances.push(pora_rhi.DrawInstance {
                     pos_yaw: std.simd.f32x4.from_array([d.x, ht * 0.5f32 + bob, d.z, d.yaw]),
-                    scale_mesh: std.simd.f32x4.from_array([sc, ht, sc, if elite { 4.0f32 } else { 3.0f32 }]),
+                    scale_mesh: std.simd.f32x4.from_array([sc, ht, sc, if elite { 7.0f32 } else { 6.0f32 }]),
                     albedo_rough: std.simd.f32x4.from_array([if elite { 0.98f32 } else { 0.84f32 }, if elite { 0.32f32 } else { 0.14f32 }, if elite { 0.08f32 } else { 0.22f32 }, 0.42f32]),
                     metal_emit_flash: std.simd.f32x4.from_array([0.35f32, if elite { 0.95f32 } else { 0.22f32 }, d.flash, (30u64 + di).to_f32()]),
                 })
@@ -771,16 +628,25 @@ pub fn pora_web_coop_extract_frame(
                 }
             }
 
-            // 5. Colonnade uplights
-            for ci in 0..12u32 {
-                if h.game.lights.len() >= 1024u64 { break }
-                let ang = (ci.to_f32() / 12.0f32) * std.f32.TAU
-                let (sa, ca) = std.f32.sin_cos(ang)
-                h.game.lights.push(pora_rhi.PointLightGpu {
-                    pos_radius: std.simd.f32x4.from_array([ca * 14.4f32, 0.65f32, sa * 14.4f32, 7.5f32]),
-                    color_intensity: std.simd.f32x4.from_array([0.96f32, 0.62f32, 0.28f32, 3.2f32]),
-                })
-            }
+            // 5. Continuous cloth banners & foliage static-pose overlays for E-Day co-op atmosphere
+            h.game.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+                scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, h.game.cloth_royal_mesh_id.to_f32()]),
+                albedo_rough: std.simd.f32x4.from_array([0.11f32, 0.30f32, 0.62f32, 0.84f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.04f32, 0.12f32, 0.0f32, 240.0f32]),
+            })
+            h.game.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+                scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, h.game.cloth_crimson_mesh_id.to_f32()]),
+                albedo_rough: std.simd.f32x4.from_array([0.52f32, 0.10f32, 0.12f32, 0.86f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.04f32, 0.06f32, 0.0f32, 241.0f32]),
+            })
+            h.game.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+                scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, h.game.foliage_mesh_id.to_f32()]),
+                albedo_rough: std.simd.f32x4.from_array([0.22f32, 0.25f32, 0.17f32, 0.78f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.02f32, 0.0f32, 0.0f32, 242.0f32]),
+            })
 
             // 6. Shared deterministic co-op camera framing BOTH P1 & P2 cleanly
             let w = if width == 0u32 { 1920u32 } else { width }
@@ -821,8 +687,8 @@ pub fn pora_web_coop_extract_frame(
                 player_pos_aura: std.simd.f32x4.from_array([rx0, 0.95f32, rz0, 3.2f32]),
                 post_params: std.simd.f32x4.from_array([1.05f32, 1.15f32, 0.32f32, 0.14f32]),
                 gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.85f32]),
-                svt_params: std.simd.f32x4.from_array([1.0f32, 256.0f32, s.tick.to_f32(), 0.0f32]),
-                reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32 / 60.0f32, 6.0f32]),
+                svt_params: std.simd.f32x4.from_array([1.0f32, 64.0f32, s.tick.to_f32(), 0.0f32]),
+                reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32 / 60.0f32, 20.0f32]),
             }
 
             let n = h.game.instances.len().to_u32()

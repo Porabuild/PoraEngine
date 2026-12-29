@@ -3,7 +3,7 @@ namespace pora_sim_fuzz
 
 @tag("vm_fuzz")
 test "fuzz: random player inputs never cause NaN, out-of-bounds, or central plinth tunneling" (seed: u64, mut tape: std.Tape) {
-    let g = pora_game_survivors.ArenaGame.new(seed, 32u32)?
+    let g = pora_game_survivors.ArenaGame.new_sim_only(seed, 32u32)?
     for _ in 0..45 {
         let mx = (tape.pick(3u64).to_i64() - 1).to_f32()
         let mz = (tape.pick(3u64).to_i64() - 1).to_f32()

@@ -1,7 +1,24 @@
-/// "Pora Arena" — Wave 0 Vibe-Coder Vertical Slice Showcase (3D Stylized Survivors-Like Arena).
+/// "Pora Arena" — Wave 4 E-Day Ruined Cathedral-Fortress Showcase (3D Survivors-Like Arena).
 /// Runs bit-identically across macOS Metal, Browser WebGPU (WASM32), Linux Vulkan, Windows DX12,
 /// and Blood VM fuzz tests — with zero heap allocations per simulation tick and render extract.
+///
+/// Wave 4 systems integrated in pure FFI-free Blood (`caps: []`):
+/// - `pora_scene.load_eday_courtyard`: 17 multi-part `.glb` silhouettes, 13 OpenPBR materials,
+///   360° ruined cathedral-fortress skyline, and GPU KTX2 `SvtGpuAtlas` with smooth `mip_blend`.
+/// - `pora_physics.DestructionWorld`: 8 destructible tactical masonry cover walls that fracture
+///   under combat impacts / hero dashes into physics debris chunks with ground bounce & sleep.
+/// - `pora_physics.XpbdClothBanner`: 5 continuous double-sided deformed triangle-mesh war banners
+///   updated in-place inside `GpuMeshPool` (0 heap allocations, zero rigid box slices).
+/// - `pora_physics.FoliageField`: 64 wind-swept courtyard ash-reed ribbon blades responding to
+///   traveling gusts, hero trample wake, and blast shockwaves (updated in-place, 0 allocs).
+/// - Spatial combat & acoustics cues (`AudioEvent` kinds `1..8`, incl. `7=MasonryShatter` and
+///   `8=AmbientRumble`) routed to occluded `pora_audio.AcousticScene` + Hadamard FDN reverb.
 namespace pora_game_survivors
+
+/// Dynamic mesh asset IDs appended right after `pora_assets.COOKED_MESH_ASSET_COUNT` (`0..16`).
+pub const MESH_ID_CLOTH_ROYAL: u32 = 17u32
+pub const MESH_ID_CLOTH_CRIMSON: u32 = 18u32
+pub const MESH_ID_COURTYARD_FOLIAGE: u32 = 19u32
 
 @derive(Copy, Eq, Show)
 pub struct PlayerInput {
@@ -10,8 +27,9 @@ pub struct PlayerInput {
     pub dash: bool = false
 }
 
-/// Zero-alloc combat audio cue emitted by `ArenaGame.step` for `pora_audio` (miniaudio) & WebAudio.
-/// `kind`: 1=PlasmaShot, 2=EnemyHit, 3=EnemyKill, 4=XpPickup, 5=HeroDash, 6=HeroDamage.
+/// Zero-alloc combat & acoustics audio cue emitted by `ArenaGame.step` for `pora_audio` & WebAudio.
+/// `kind`: 1=PlasmaShot, 2=EnemyHit, 3=EnemyKill, 4=XpPickup, 5=HeroDash, 6=HeroDamage,
+///         7=MasonryShatter, 8=AmbientRumble.
 @derive(Copy, Eq, Show)
 pub struct AudioEvent {
     pub kind: u32
@@ -61,7 +79,11 @@ pub struct StaticProp {
     pub yaw: f32
     pub mesh_id: f32
     pub mat: pora_scene.MaterialDef
+    pub openpbr: pora_scene.OpenPbrMaterial
     pub collider_radius: f32
+    pub is_destructible_cover: bool
+    pub is_skyline: bool
+    pub destructible_index: i32
     pub light_r: f32
     pub light_g: f32
     pub light_b: f32
@@ -104,17 +126,33 @@ pub struct ArenaGame {
     pub instances: Vec<pora_rhi.DrawInstance>
     pub lights: Vec<pora_rhi.PointLightGpu>
     pub audio_events: Vec<AudioEvent>
+    /// Exact start index of enemies inside `instances` (used by `pora_query_spatial`).
+    pub enemies_instance_start: u64
 
-    // Wave 3: Pure-Blood XPBD cloth banners, glTF 2.0 (.glb) Mega Geometry DAG, & KTX2 SVT pager
+    // Wave 4: Multi-part `.glb` E-Day GpuMeshPool + GPU KTX2 SVT Physical Page Atlas
+    pub catalog: pora_assets.CookedAssetCatalog
+    pub svt_atlas: pora_assets.SvtGpuAtlas
+    pub svt_last_dma_bytes: u64
+    pub svt_ktx2_disk_bytes: u64
+    pub svt_ktx2_raw_bytes: u64
+
+    // Wave 4: Destructible cover masonry, continuous XPBD cloth mesh, & wind-animated foliage
+    pub destruction: pora_physics.DestructionWorld
+    pub foliage: pora_physics.FoliageField
     pub banners: Vec<pora_physics.XpbdClothBanner>
+    pub cloth_royal_mesh_id: u32
+    pub cloth_crimson_mesh_id: u32
+    pub foliage_mesh_id: u32
+    pub cloth_vert_offsets: Vec<u32>
+    pub cloth_norm_scratch: Vec<pora_math.Vec3>
+    pub foliage_vert_offset: u32
+    pub foliage_idx_scratch: Vec<u32>
+
+    // Mega Geometry Hierarchical Cluster DAG telemetry (glTF 2.0 `.glb` runic crown)
     pub monument_dag: pora_geometry.ClusterDag
     pub monument_hiz: pora_geometry.HiZPyramid
     pub monument_cmds: Vec<pora_geometry.IndirectClusterCmd>
     pub monument_cull: pora_geometry.CullStats
-    pub svt_pager: pora_rhi.VirtualTexturePager
-    pub svt_last_dma_bytes: u64
-    pub svt_ktx2_disk_bytes: u64
-    pub svt_ktx2_raw_bytes: u64
 }
 
 /// Builds a sculpted 3D Runic Crown Arch monument mesh, round-trips it through a real Khronos
@@ -134,7 +172,7 @@ priv fn build_monument_glb_dag() -> pora_geometry.ClusterDag {
             let major = 2.05f32
             let minor = 0.24f32
             let rad = major + minor * cp
-            positions.push(pora_math.Vec3.new(rad * ct, 3.65f32 + minor * sp, rad * st))
+            positions.push(pora_math.Vec3.new(rad * ct, 4.95f32 + minor * sp, rad * st))
             normals.push(pora_math.Vec3.new(cp * ct, sp, cp * st).normalize_or_zero())
         }
     }
@@ -157,12 +195,12 @@ priv fn build_monument_glb_dag() -> pora_geometry.ClusterDag {
         uvs: Vec.with_capacity<pora_math.Vec2>(0u64),
         indices,
         bounds: pora_math.Aabb {
-            min: pora_math.Vec3.new(-2.3f32, 3.4f32, -2.3f32),
-            max: pora_math.Vec3.new( 2.3f32, 3.9f32,  2.3f32),
+            min: pora_math.Vec3.new(-2.3f32, 4.7f32, -2.3f32),
+            max: pora_math.Vec3.new( 2.3f32, 5.2f32,  2.3f32),
         },
         material: pora_assets.PbrMaterialAsset {
-            base_color: pora_math.Vec3.new(0.86f32, 0.72f32, 0.34f32),
-            roughness: 0.24f32,
+            base_color: pora_math.Vec3.new(0.68f32, 0.50f32, 0.24f32),
+            roughness: 0.34f32,
             metallic: 0.88f32,
         },
     }
@@ -174,171 +212,280 @@ priv fn build_monument_glb_dag() -> pora_geometry.ClusterDag {
     pora_geometry.build_cluster_dag(parsed, 64u32, 124u32)
 }
 
-/// Declarative Scene IR for the Pora Arena courtyard — resolved & verified by `pora_scene`.
+/// Declarative Scene IR for the Wave 4 E-Day Ruined Cathedral-Fortress Courtyard — resolved &
+/// verified by `pora_scene` (zero prop overlaps, 100% navmesh landmark reachability).
 pub fn build_arena_scene() -> pora_scene.ResolvedScene fails { pora_scene.ResolveError } {
-    let b = pora_scene.SceneBuilder.new()
-    let floor = b.add(
-        "arena_floor",
-        .Ground,
-        pora_math.Vec3.new(44.0f32, 0.5f32, 44.0f32),
-        0.0f32,
-        pora_scene.MAT_BASALT_FLOOR,
-        .AtWorld { x: 0.0f32, y: -0.25f32, z: 0.0f32 },
-        .Ground,
-    )
-
-    // 12 ringed marble columns anchored cleanly flush on the courtyard floor
-    for i in 0..12 {
-        let _ = b.add(
-            "column_$i",
-            .Column,
-            pora_math.Vec3.new(1.15f32, 5.2f32, 1.15f32),
-            0.0f32,
-            pora_scene.MAT_MARBLE_CARRARA,
-            .OnRing { surface_id: floor, center_x: 0.0f32, center_z: 0.0f32, radius_m: 15.5f32, index: i.to_u32(), count: 12u32 },
-            .SolidProp,
-        )
-    }
-
-    // 4 inner glowing brass/ember braziers lighting the arena dynamically
-    for i in 0..4 {
-        let bid = b.add(
-            "brazier_$i",
-            .Box,
-            pora_math.Vec3.new(0.9f32, 1.35f32, 0.9f32),
-            0.785398f32,
-            pora_scene.MAT_BRUSHED_BRASS,
-            .OnRing { surface_id: floor, center_x: 0.0f32, center_z: 0.0f32, radius_m: 8.5f32, index: i.to_u32(), count: 4u32 },
-            .SolidProp,
-        )
-        let _ = b.add(
-            "brazier_flame_$i",
-            .Crystal,
-            pora_math.Vec3.new(0.55f32, 0.85f32, 0.55f32),
-            0.0f32,
-            pora_scene.MAT_EMBER_CORE,
-            .OnTopOf { target_id: bid, offset_x: 0.0f32, offset_z: 0.0f32 },
-            .Decoration,
-        )
-        b.attach_light(bid, pora_math.Vec3.new(1.0f32, 0.52f32, 0.18f32), 18.0f32, 15.0f32)
-    }
-
-    // Central raised dais (walk-around focal monument)
-    let plinth = b.add(
-        "center_plinth",
-        .Box,
-        pora_math.Vec3.new(2.2f32, 0.7f32, 2.2f32),
-        0.0f32,
-        pora_scene.MAT_OBSIDIAN_METAL,
-        .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 0.0f32 },
-        .SolidProp,
-    )
-    let obelisk = b.add(
-        "center_obelisk",
-        .Crystal,
-        pora_math.Vec3.new(0.85f32, 3.2f32, 0.85f32),
-        0.785398f32,
-        pora_scene.MAT_PLASMA_BOLT,
-        .OnTopOf { target_id: plinth, offset_x: 0.0f32, offset_z: 0.0f32 },
-        .Decoration,
-    )
-    b.attach_light(obelisk, pora_math.Vec3.new(0.25f32, 0.85f32, 1.0f32), 22.0f32, 18.0f32)
-
-    // Hero spawn point (clear of center plinth) + 4 cardinal landmarks for navmesh lint
-    let _ = b.add(
-        "hero_spawn",
-        .Capsule,
-        pora_math.Vec3.new(0.8f32, 1.8f32, 0.8f32),
-        0.0f32,
-        pora_scene.MAT_HERO_AZURE,
-        .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 4.5f32 },
-        .SpawnPoint,
-    )
-    let _ = b.add("landmark_north", .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32, pora_scene.MAT_LIMESTONE, .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: -12.0f32 }, .Landmark)
-    let _ = b.add("landmark_south", .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32, pora_scene.MAT_LIMESTONE, .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 12.0f32 }, .Landmark)
-    let _ = b.add("landmark_east", .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32, pora_scene.MAT_LIMESTONE, .OnTopOf { target_id: floor, offset_x: 12.0f32, offset_z: 0.0f32 }, .Landmark)
-    let _ = b.add("landmark_west", .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32, pora_scene.MAT_LIMESTONE, .OnTopOf { target_id: floor, offset_x: -12.0f32, offset_z: 0.0f32 }, .Landmark)
-
-    b.resolve()?
+    let (scene, _, _, _, _, _) = pora_scene.build_eday_courtyard_scene(0xED47_2026u64)?
+    scene
 }
 
-pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_scene.ResolveError } {
-    let resolved = build_arena_scene()?
-    let static_props = Vec.with_capacity<StaticProp>(resolved.nodes.len())
-    let hero_x = 0.0f32
-    let hero_z = 4.5f32
+/// Creates the 5 courtyard XPBD cloth banners anchored at `banner_anchors` (1 central royal azure
+/// obelisk banner + 4 crimson war banners flanking the forged-iron standards).
+priv fn create_courtyard_banners(anchors: [pora_math.Vec3]) -> Vec<pora_physics.XpbdClothBanner> {
+    let banners = Vec.with_capacity<pora_physics.XpbdClothBanner>(5u64)
+    let royal_anchor = if anchors.len() > 0u64 {
+        anchors[0]
+    } else {
+        pora_math.Vec3.new(0.0f32, 3.85f32, -0.68f32)
+    }
+    banners.push(pora_physics.XpbdClothBanner.new(royal_anchor, 0.0f32, 0.90f32, 2.05f32, 5u32, 8u32, 0.0f32))
 
-    for i in 0..resolved.nodes.len() {
-        let n = resolved.nodes[i]
-        if n.role is .SpawnPoint {
-            hero_x = n.center.x
-            hero_z = n.center.z
-            continue
-        }
-        if n.role is .Landmark { continue }
-        let col_r = if n.role is .SolidProp {
-            std.f32.max(n.scale.x, n.scale.z) * 0.55f32
+    for bi in 0..4u32 {
+        let ang = (bi.to_f32() * 0.25f32 + 0.125f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let anchor = if (bi.to_u64() + 1u64) < anchors.len() {
+            anchors[bi.to_u64() + 1u64]
         } else {
-            0.0f32
+            pora_math.Vec3.new(ca * 10.5f32, 2.98f32, sa * 10.5f32)
         }
+        banners.push(pora_physics.XpbdClothBanner.new(
+            anchor,
+            -ang + 1.5707963f32,
+            0.72f32,
+            1.72f32,
+            4u32,
+            7u32,
+            (bi + 1u32).to_f32() * 1.35f32,
+        ))
+    }
+    banners
+}
+
+/// Registers dynamic continuous double-sided XPBD cloth meshes (`MESH_ID_CLOTH_ROYAL = 17`,
+/// `MESH_ID_CLOTH_CRIMSON = 18`) and wind-swept ash-reed foliage (`MESH_ID_COURTYARD_FOLIAGE = 19`)
+/// into `pool`, returning `(royal_id, crimson_id, foliage_id, cloth_vert_offsets, foliage_vert_offset)`.
+priv fn register_dynamic_courtyard_meshes(
+    mut pool: pora_rhi.GpuMeshPool,
+    banners: [pora_physics.XpbdClothBanner],
+    foliage: pora_physics.FoliageField,
+) -> (u32, u32, u32, Vec<u32>, u32) {
+    let cloth_offsets = Vec.with_capacity<u32>(banners.len())
+
+    // Slot 17: Central Royal Azure Banner (double-sided continuous triangle mesh)
+    let royal_base_v = pool.vertices.len().to_u32()
+    cloth_offsets.push(royal_base_v)
+    let (v_royal, i_royal) = banners[0].build_triangle_mesh(true)
+    let ra = banners[0].anchor
+    let c_royal = [pora_rhi.MeshletClusterGpu {
+        bound_sphere: std.simd.f32x4.from_array([ra.x, ra.y - 1.05f32, ra.z, 2.6f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_parent_sphere: std.simd.f32x4.from_array([ra.x, ra.y - 1.05f32, ra.z, 1.0e9f32]),
+        index_lod_err: std.simd.f32x4.from_array([0.0f32, i_royal.len().to_f32(), 0.0f32, 0.0f32]),
+    }]
+    let royal_id = pool.register_mesh(
+        v_royal.view_of(),
+        i_royal.view_of(),
+        c_royal,
+        1u32 << pora_assets.MAT_TAG_CRIMSON_CLOTH,
+    )
+
+    // Slot 18: 4 Crimson War Banners combined into one continuous double-sided mesh
+    let crimson_base_v = pool.vertices.len().to_u32()
+    let v_crim = Vec.with_capacity<pora_rhi.VertexGpu>(256u64)
+    let i_crim = Vec.with_capacity<u32>(1024u64)
+    let c_crim = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(4u64)
+    for bi in 1..banners.len() {
+        let local_base_v = v_crim.len().to_u32()
+        let local_first_i = i_crim.len().to_u32()
+        cloth_offsets.push(crimson_base_v + local_base_v)
+        let (vb, ib) = banners[bi].build_triangle_mesh(true)
+        for vi in 0..vb.len() { v_crim.push(vb[vi]) }
+        for ii in 0..ib.len() { i_crim.push(local_base_v + ib[ii]) }
+        let ba = banners[bi].anchor
+        c_crim.push(pora_rhi.MeshletClusterGpu {
+            bound_sphere: std.simd.f32x4.from_array([ba.x, ba.y - 0.90f32, ba.z, 2.3f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+            lod_parent_sphere: std.simd.f32x4.from_array([ba.x, ba.y - 0.90f32, ba.z, 1.0e9f32]),
+            index_lod_err: std.simd.f32x4.from_array([local_first_i.to_f32(), ib.len().to_f32(), 0.0f32, 0.0f32]),
+        })
+    }
+    let crimson_id = pool.register_mesh(
+        v_crim.view_of(),
+        i_crim.view_of(),
+        c_crim.view_of(),
+        1u32 << pora_assets.MAT_TAG_CRIMSON_CLOTH,
+    )
+
+    // Slot 19: Wind-swept courtyard ash-reed foliage ribbon blades
+    let foliage_base_v = pool.vertices.len().to_u32()
+    let fv_cnt = foliage.tufts.len() * pora_physics.FOLIAGE_VERTS_PER_TUFT.to_u64()
+    let fi_cnt = foliage.tufts.len() * pora_physics.FOLIAGE_INDICES_PER_TUFT.to_u64()
+    let zero_v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.splat(0.0f32),
+        norm_v: std.simd.f32x4.splat(0.0f32),
+    }
+    let v_fol = Vec.filled<pora_rhi.VertexGpu>(fv_cnt, zero_v)
+    let i_fol = Vec.filled<u32>(fi_cnt, 0u32)
+    let _ = foliage.write_ribbon_mesh(mut v_fol.slice_mut(0u64, fv_cnt), mut i_fol.slice_mut(0u64, fi_cnt))
+    let c_fol = [pora_rhi.MeshletClusterGpu {
+        bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.45f32, 0.0f32, 21.0f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.45f32, 0.0f32, 1.0e9f32]),
+        index_lod_err: std.simd.f32x4.from_array([0.0f32, fi_cnt.to_f32(), 0.0f32, 0.0f32]),
+    }]
+    let foliage_id = pool.register_mesh(
+        v_fol.view_of(),
+        i_fol.view_of(),
+        c_fol,
+        1u32 << pora_assets.MAT_TAG_LIMESTONE,
+    )
+
+    (royal_id, crimson_id, foliage_id, cloth_offsets, foliage_base_v)
+}
+
+/// Builds the complete 20-mesh E-Day Courtyard `GpuMeshPool` (`0..16` cooked `.glb` silhouettes +
+/// `17` royal cloth + `18` crimson banners + `19` ash-reed foliage) for WASM32/WebGPU upload.
+pub fn build_eday_arena_mesh_pool() -> pora_rhi.GpuMeshPool {
+    let cat = pora_assets.cook_eday_courtyard_pool()
+    let default_anchors = [
+        pora_math.Vec3.new(0.0f32, 3.85f32, -0.68f32),
+        pora_math.Vec3.new( 7.4246f32, 2.98f32,  7.4246f32),
+        pora_math.Vec3.new(-7.4246f32, 2.98f32,  7.4246f32),
+        pora_math.Vec3.new(-7.4246f32, 2.98f32, -7.4246f32),
+        pora_math.Vec3.new( 7.4246f32, 2.98f32, -7.4246f32),
+    ]
+    let banners = create_courtyard_banners(default_anchors)
+    let foliage = pora_physics.FoliageField.new(64u64, pora_physics.WindParams.courtyard_ash())
+    foliage.spawn_courtyard_tufts(0xED47_2026u64 ^ 0xF011_A6E0u64, 64u32, 0.0f32, 3.2f32, 17.6f32)
+    let (_, _, _, _, _) = register_dynamic_courtyard_meshes(mut cat.pool, banners.view_of(), foliage)
+    cat.pool
+}
+
+priv fn empty_catalog() -> pora_assets.CookedAssetCatalog {
+    pora_assets.CookedAssetCatalog {
+        pool: pora_rhi.GpuMeshPool.new(0u64, 0u64, 0u64),
+        mesh_ids: pora_assets.CourtyardMeshIds.canonical(),
+        natural_scales: Vec.with_capacity<pora_math.Vec3>(0u64),
+        total_triangles: 0u32,
+        total_clusters: 0u32,
+        max_lod: 0u8,
+    }
+}
+
+priv fn empty_cluster_dag() -> pora_geometry.ClusterDag {
+    pora_geometry.ClusterDag {
+        mesh_name: "sim_only",
+        max_lod: 0u8,
+        leaf_count: 0u32,
+        total_triangles: 0u32,
+        clusters: Vec.with_capacity<pora_geometry.DagCluster>(0u64),
+        gpu_clusters: Vec.with_capacity<pora_rhi.MeshletClusterGpu>(0u64),
+        indices: Vec.with_capacity<u32>(0u64),
+    }
+}
+
+priv fn sim_only_svt_cfg() -> pora_assets.SvtAtlasConfig {
+    pora_assets.SvtAtlasConfig {
+        atlas_width: 8u32,
+        atlas_height: 8u32,
+        tile_px: 8u32,
+        indirection_width: 4u32,
+        indirection_height: 4u32,
+        max_dma_bytes_per_frame: pora_rhi.SVT_WEBGPU_DMA_BUDGET_BYTES,
+        max_tracked_tiles: 16u64,
+        fade_duration_s: 0.16f32,
+    }
+}
+
+/// Lightweight bit-exact simulation-only constructor (skips `.glb` mesh sculpting and 512x512 SVT
+/// pixel synthesis) for Blood VM fuzzing and WASM32 sessions that upload `GpuMeshPool` separately.
+pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_scene.ResolveError } {
+    let courtyard_seed = 0xED47_2026u64
+    let (_, props_in, hero_spawn, banner_anchors, _, _) = pora_scene.build_eday_courtyard_scene(courtyard_seed)?
+    let arena_half = 19.4f32
+    let hero_x = hero_spawn.x
+    let hero_z = hero_spawn.z
+
+    let destruction = pora_physics.DestructionWorld.new(-9.81f32, 0.0f32, arena_half, 16u64, 64u64)
+    let static_props = Vec.with_capacity<StaticProp>(props_in.len())
+    let dest_seed_idx: u64 = 0u64
+
+    for i in 0..props_in.len() {
+        let bp = props_in[i]
+        let dest_idx: i32 = -1i32
+        if bp.is_destructible_cover {
+            let prop_idx = destruction.props.len()
+            let _ = destruction.add_prop(
+                .CoverWall,
+                pora_math.Vec3.new(bp.cx, bp.cy, bp.cz),
+                pora_math.Vec3.new(bp.sx * 0.5f32, bp.sy * 0.5f32, bp.sz * 0.5f32),
+                95.0f32,
+                0xD357_2026u64 ^ (dest_seed_idx * 0x9E37_79B9u64 + seed),
+            )
+            dest_idx = prop_idx.to_i32()
+            dest_seed_idx += 1u64
+        } else if bp.is_solid && !bp.is_skyline {
+            destruction.add_static_aabb(pora_math.Aabb.from_center_half(
+                pora_math.Vec3.new(bp.cx, bp.cy, bp.cz),
+                pora_math.Vec3.new(bp.sx * 0.5f32, bp.sy * 0.5f32, bp.sz * 0.5f32),
+            ))
+        }
+
         static_props.push(StaticProp {
-            cx: n.center.x,
-            cy: n.center.y,
-            cz: n.center.z,
-            sx: n.scale.x,
-            sy: n.scale.y,
-            sz: n.scale.z,
-            yaw: n.yaw_rad,
-            mesh_id: n.mesh.to_f32(),
-            mat: n.mat,
-            collider_radius: col_r,
-            light_r: n.light_color.x,
-            light_g: n.light_color.y,
-            light_b: n.light_color.z,
-            light_intensity: n.light_intensity,
-            light_radius: n.light_radius,
+            cx: bp.cx,
+            cy: bp.cy,
+            cz: bp.cz,
+            sx: bp.sx,
+            sy: bp.sy,
+            sz: bp.sz,
+            yaw: bp.yaw,
+            mesh_id: bp.mesh_id.to_f32(),
+            mat: bp.mat.to_material_def(),
+            openpbr: bp.mat,
+            collider_radius: bp.collider_radius,
+            is_destructible_cover: bp.is_destructible_cover,
+            is_skyline: bp.is_skyline,
+            destructible_index: dest_idx,
+            light_r: bp.light_r,
+            light_g: bp.light_g,
+            light_b: bp.light_b,
+            light_intensity: bp.light_intensity,
+            light_radius: bp.light_radius,
         })
     }
 
-    // Build real glTF 2.0 (.glb) Mega Geometry Monument DAG + KTX2 SVT pager + 5 XPBD cloth banners
-    let monument_dag = build_monument_glb_dag()
-    let monument_cmds = Vec.with_capacity<pora_geometry.IndirectClusterCmd>(monument_dag.clusters.len())
-    let monument_hiz = pora_geometry.HiZPyramid.new_clear(8u32, 4u32)
+    // Wind-swept courtyard ash-reed foliage nudged cleanly outside solid stone plinths & columns
+    let foliage = pora_physics.FoliageField.new(64u64, pora_physics.WindParams.courtyard_ash())
+    foliage.spawn_courtyard_tufts(courtyard_seed ^ 0xF011_A6E0u64, 64u32, 0.0f32, 3.2f32, 17.6f32)
+    for fi in 0..foliage.tufts.len() {
+        let tx = foliage.tufts[fi].base_pos.x
+        let tz = foliage.tufts[fi].base_pos.z
+        for pi in 0..static_props.len() {
+            let p = static_props[pi]
+            if p.collider_radius <= 0.0f32 { continue }
+            let dx = tx - p.cx
+            let dz = tz - p.cz
+            let min_d = p.collider_radius + 0.35f32
+            let d2 = dx * dx + dz * dz
+            if d2 < min_d * min_d {
+                let d = std.f32.sqrt(d2)
+                if d > 1.0e-4f32 {
+                    tx = p.cx + (dx / d) * min_d
+                    tz = p.cz + (dz / d) * min_d
+                } else {
+                    tx = p.cx + min_d
+                }
+            }
+        }
+        foliage.tufts[fi].base_pos.x = std.f32.clamp(tx, -arena_half + 0.8f32, arena_half - 0.8f32)
+        foliage.tufts[fi].base_pos.z = std.f32.clamp(tz, -arena_half + 0.8f32, arena_half - 0.8f32)
+    }
+
+    let banners = create_courtyard_banners(banner_anchors.view_of())
+    let max_banner_verts: u64 = 40u64
+    let cloth_norm_scratch = Vec.filled<pora_math.Vec3>(max_banner_verts, pora_math.VEC3_ZERO)
+    let foliage_idx_scratch = Vec.filled<u32>(
+        foliage.tufts.len() * pora_physics.FOLIAGE_INDICES_PER_TUFT.to_u64(),
+        0u32,
+    )
+    let monument_dag = empty_cluster_dag()
     let zero_cull = pora_geometry.CullStats {
-        total_clusters: monument_dag.clusters.len().to_u32(),
+        total_clusters: 0u32,
         dag_cut_selected: 0u32,
         frustum_culled: 0u32,
         cone_culled: 0u32,
         hiz_culled: 0u32,
         emitted_draws: 0u32,
-    }
-
-    let svt_pager = pora_rhi.VirtualTexturePager.new(512u64 * 1024u64, 64u64 * 1024u64, 256u64)
-    let ktx_bytes = pora_assets.encode_ktx2_basisu_synthetic(1024u32, 1024u32, 8u32, 16u32)
-    let svt_disk: u64 = 0u64
-    let svt_raw: u64 = 0u64
-    if (try pora_assets.parse_ktx2(ktx_bytes.view_of())) is .Ok(ktx) {
-        svt_disk = ktx.total_disk_bytes()
-        svt_raw = ktx.uncompressed_rgba8_bytes()
-        let _ = ktx.schedule_svt_tiles(1u32, mut svt_pager, 256u32, 10u32)
-    }
-
-    let banners = Vec.with_capacity<pora_physics.XpbdClothBanner>(5u64)
-    // Central obelisk royal banner
-    banners.push(pora_physics.XpbdClothBanner.new(pora_math.Vec3.new(0.0f32, 3.85f32, -0.58f32), 0.0f32, 0.72f32, 1.85f32, 3u32, 6u32, 0.0f32))
-    // 4 inner brazier crimson war banners
-    for bi in 0..4u32 {
-        let ang = (bi.to_f32() / 4.0f32) * std.f32.TAU
-        let (sa, ca) = std.f32.sin_cos(ang)
-        banners.push(pora_physics.XpbdClothBanner.new(
-            pora_math.Vec3.new(ca * 8.5f32, 2.35f32, sa * 8.5f32),
-            ang + 1.5707963f32,
-            0.52f32,
-            1.35f32,
-            3u32,
-            5u32,
-            bi.to_f32() * 1.4f32,
-        ))
     }
 
     let g = ArenaGame {
@@ -360,26 +507,37 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_
         fire_cd: 0.0f32,
         dash_cd: 0.0f32,
         cam_x: hero_x,
-        cam_y: 13.5f32,
-        cam_z: hero_z + 15.5f32,
-        arena_half: 20.5f32,
+        cam_y: 13.8f32,
+        cam_z: hero_z + 15.8f32,
+        arena_half,
         static_props,
         enemies: Enemy.SoA.with_capacity(1024u64),
         bolts: Bolt.SoA.with_capacity(128u64),
         gems: Gem.SoA.with_capacity(256u64),
         uniforms: pora_rhi.FrameUniforms.zeroed(),
-        instances: Vec.with_capacity<pora_rhi.DrawInstance>(1536u64),
+        instances: Vec.with_capacity<pora_rhi.DrawInstance>(pora_rhi.MAX_DRAW_INSTANCES.to_u64()),
         lights: Vec.with_capacity<pora_rhi.PointLightGpu>(pora_rhi.MAX_POINT_LIGHTS.to_u64()),
         audio_events: Vec.with_capacity<AudioEvent>(64u64),
-        banners,
-        monument_dag,
-        monument_hiz,
-        monument_cmds,
-        monument_cull: zero_cull,
-        svt_pager,
+        enemies_instance_start: 0u64,
+        catalog: empty_catalog(),
+        svt_atlas: pora_assets.SvtGpuAtlas.new(sim_only_svt_cfg()),
         svt_last_dma_bytes: 0u64,
-        svt_ktx2_disk_bytes: svt_disk,
-        svt_ktx2_raw_bytes: svt_raw,
+        svt_ktx2_disk_bytes: 0u64,
+        svt_ktx2_raw_bytes: 0u64,
+        destruction,
+        foliage,
+        banners,
+        cloth_royal_mesh_id: MESH_ID_CLOTH_ROYAL,
+        cloth_crimson_mesh_id: MESH_ID_CLOTH_CRIMSON,
+        foliage_mesh_id: MESH_ID_COURTYARD_FOLIAGE,
+        cloth_vert_offsets: Vec.with_capacity<u32>(5u64),
+        cloth_norm_scratch,
+        foliage_vert_offset: 0u32,
+        foliage_idx_scratch,
+        monument_dag,
+        monument_hiz: pora_geometry.HiZPyramid.new_clear(8u32, 4u32),
+        monument_cmds: Vec.with_capacity<pora_geometry.IndirectClusterCmd>(0u64),
+        monument_cull: zero_cull,
     }
 
     let capped = if initial_enemies > 1000u32 { 1000u32 } else { initial_enemies }
@@ -389,13 +547,58 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_
     g
 }
 
+/// Full Wave 4 E-Day Arena constructor: hydrates all 17 multi-part `.glb` meshes + 3 dynamic meshes
+/// into `GpuMeshPool` (20 meshes), pre-warms the 512x512 GPU KTX2 `SvtGpuAtlas`, and compiles the
+/// glTF 2.0 `.glb` Monument Cluster DAG.
+pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_scene.ResolveError } {
+    let g = ArenaGame.new_sim_only(seed, initial_enemies)?
+    let catalog = pora_assets.cook_eday_courtyard_pool()
+    let (r_id, c_id, f_id, c_offs, f_off) =
+        register_dynamic_courtyard_meshes(mut catalog.pool, g.banners.view_of(), g.foliage)
+    g.catalog = catalog
+    g.cloth_royal_mesh_id = r_id
+    g.cloth_crimson_mesh_id = c_id
+    g.foliage_mesh_id = f_id
+    g.cloth_vert_offsets = c_offs
+    g.foliage_vert_offset = f_off
+
+    let atlas = pora_assets.SvtGpuAtlas.new(pora_assets.SvtAtlasConfig.webgpu_512())
+    atlas.seed_courtyard_materials(12u32)
+    g.svt_atlas = atlas
+
+    let monument_dag = build_monument_glb_dag()
+    g.monument_cmds = Vec.with_capacity<pora_geometry.IndirectClusterCmd>(monument_dag.clusters.len())
+    g.monument_cull = pora_geometry.CullStats {
+        total_clusters: monument_dag.clusters.len().to_u32(),
+        dag_cut_selected: 0u32,
+        frustum_culled: 0u32,
+        cone_culled: 0u32,
+        hiz_culled: 0u32,
+        emitted_draws: 0u32,
+    }
+    g.monument_dag = monument_dag
+
+    let ktx_bytes = pora_assets.encode_ktx2_basisu_synthetic(1024u32, 1024u32, 8u32, 16u32)
+    if (try pora_assets.parse_ktx2(ktx_bytes.view_of())) is .Ok(ktx) {
+        g.svt_ktx2_disk_bytes = ktx.total_disk_bytes()
+        g.svt_ktx2_raw_bytes = ktx.uncompressed_rgba8_bytes()
+    }
+    g
+}
+
 priv fn ArenaGame.spawn_enemy_ring(mut g: ArenaGame) {
     if g.enemies.len() >= 1000u64 { return }
     let angle = g.rng.range_f32(0.0f32, std.f32.TAU)
-    let radius = g.rng.range_f32(10.5f32, 19.2f32)
+    let radius = g.rng.range_f32(10.0f32, 17.8f32)
     let (sn, cs) = std.f32.sin_cos(angle)
-    let ex = cs * radius
-    let ez = sn * radius
+    let (ex, ez) = resolve_prop_collisions(
+        g.static_props.view_of(),
+        g.destruction.props.view_of(),
+        cs * radius,
+        sn * radius,
+        0.40f32,
+        g.arena_half,
+    )
     let kind: u8 = if g.rng.next_f32() > 0.82f32 { 1u8 } else { 0u8 }
     let hp = if kind == 1u8 { 75.0f32 } else { 30.0f32 }
     g.enemies.push(Enemy {
@@ -411,13 +614,24 @@ priv fn ArenaGame.spawn_enemy_ring(mut g: ArenaGame) {
     })
 }
 
-/// Resolves circle-vs-static-prop slide collision so neither hero nor enemies can ever tunnel into pillars.
-priv fn resolve_prop_collisions(props: [StaticProp], x: f32, z: f32, body_r: f32, arena_half: f32) -> (f32, f32) {
+/// Resolves circle-vs-static-prop slide collision, skipping any destructible cover already shattered.
+priv fn resolve_prop_collisions(
+    props: [StaticProp],
+    dest_props: [pora_physics.DestructibleProp],
+    x: f32,
+    z: f32,
+    body_r: f32,
+    arena_half: f32,
+) -> (f32, f32) {
     let px = std.f32.clamp(x, -arena_half, arena_half)
     let pz = std.f32.clamp(z, -arena_half, arena_half)
     for i in 0..props.len() {
         let p = props[i]
         if p.collider_radius <= 0.0f32 { continue }
+        if p.destructible_index >= 0i32 {
+            let di = p.destructible_index.to_u64()
+            if di < dest_props.len() && dest_props[di].fractured { continue }
+        }
         let dx = px - p.cx
         let dz = pz - p.cz
         let min_d = p.collider_radius + body_r
@@ -442,22 +656,44 @@ priv fn emit_audio_cue(mut g: ArenaGame, kind: u32, x: f32, z: f32, pitch: f32) 
     }
 }
 
+/// Triggers a zero-alloc combat shockwave across destructible cover, cloth banners, and foliage,
+/// emitting `AudioEvent { kind: 7 /* MasonryShatter */ }` if any cover wall shatters.
+pub fn ArenaGame.trigger_blast(
+    mut g: ArenaGame,
+    origin: pora_math.Vec3,
+    radius_m: f32,
+    impulse: f32,
+    damage: f32,
+) -> u32 {
+    let chunks_spawned = g.destruction.apply_radial_explosion(origin, radius_m, impulse, damage, 3.4f32)
+    g.foliage.apply_radial_blast(origin, radius_m * 1.35f32, impulse * 0.65f32)
+    for bi in 0..g.banners.len() {
+        g.banners[bi].apply_radial_gust(origin, radius_m * 1.6f32, 0.20f32)
+    }
+    if chunks_spawned > 0u32 {
+        emit_audio_cue(mut g, 7u32, origin.x, origin.z, 0.90f32 + ((g.tick % 4u64).to_f32() * 0.05f32))
+    }
+    chunks_spawned
+}
+
 /// Executes one deterministic fixed simulation tick (0 heap allocations after init!).
 pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
     g.elapsed_s = g.elapsed_s + dt
     g.tick += 1u64
     g.audio_events.clear()
 
-    // 1. Hero movement with crisp acceleration, dash impulse, and swept pillar slide collision
+    // 1. Hero movement with crisp acceleration, dash shockwave, and swept pillar slide collision
     let in_len = std.f32.sqrt(input.move_x * input.move_x + input.move_z * input.move_z)
     let dir_x = if in_len > 1.0e-4f32 { input.move_x / in_len } else { 0.0f32 }
     let dir_z = if in_len > 1.0e-4f32 { input.move_z / in_len } else { 0.0f32 }
 
     if g.dash_cd > 0.0f32 { g.dash_cd = std.f32.max(0.0f32, g.dash_cd - dt) }
     let speed = 7.2f32
+    let dashed = false
     if input.dash && g.dash_cd <= 0.0f32 && in_len > 1.0e-4f32 {
         speed = 20.0f32
         g.dash_cd = 1.0f32
+        dashed = true
         emit_audio_cue(mut g, 5u32, g.hero_x, g.hero_z, 1.0f32)
     }
 
@@ -465,13 +701,31 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
     g.hero_vx = std.f32.lerp(g.hero_vx, dir_x * speed, blend)
     g.hero_vz = std.f32.lerp(g.hero_vz, dir_z * speed, blend)
 
-    // Sub-step hero if fast (continuous collision anti-tunneling)
+    // Sub-step hero for continuous collision anti-tunneling
     let sub_x = g.hero_x + g.hero_vx * (dt * 0.5f32)
     let sub_z = g.hero_z + g.hero_vz * (dt * 0.5f32)
-    let (mx, mz) = resolve_prop_collisions(g.static_props.view_of(), sub_x, sub_z, 0.48f32, g.arena_half)
-    let (nx, nz) = resolve_prop_collisions(g.static_props.view_of(), mx + g.hero_vx * (dt * 0.5f32), mz + g.hero_vz * (dt * 0.5f32), 0.48f32, g.arena_half)
+    let (mx, mz) = resolve_prop_collisions(
+        g.static_props.view_of(),
+        g.destruction.props.view_of(),
+        sub_x,
+        sub_z,
+        0.48f32,
+        g.arena_half,
+    )
+    let (nx, nz) = resolve_prop_collisions(
+        g.static_props.view_of(),
+        g.destruction.props.view_of(),
+        mx + g.hero_vx * (dt * 0.5f32),
+        mz + g.hero_vz * (dt * 0.5f32),
+        0.48f32,
+        g.arena_half,
+    )
     g.hero_x = nx
     g.hero_z = nz
+
+    if dashed {
+        let _ = g.trigger_blast(pora_math.Vec3.new(g.hero_x, 0.85f32, g.hero_z), 4.2f32, 22.0f32, 65.0f32)
+    }
 
     if in_len > 1.0e-4f32 {
         g.hero_yaw = std.f32.atan2(dir_x, dir_z)
@@ -511,7 +765,6 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
                 life: 1.4f32,
                 hue: (g.tick & 1u64).to_u8(),
             })
-            // Triple-spread burst every 4th shot for juicy visual energy
             if (g.tick % 4u64) == 0u64 && g.bolts.len() + 2u64 < 120u64 {
                 let (s1, c1) = std.f32.sin_cos(0.22f32)
                 g.bolts.push(Bolt {
@@ -532,7 +785,7 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
         }
     }
 
-    // 3. Advance plasma bolts + hit enemies (swap-remove dead bolts)
+    // 3. Advance plasma bolts + hit enemies or chip/fracture tactical destructible cover walls
     let bi: u64 = 0u64
     while bi < g.bolts.len() {
         let bx = g.bolts.x[bi] + g.bolts.vx[bi] * dt
@@ -551,6 +804,22 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
                     g.enemies.vx[ei] = g.enemies.vx[ei] + g.bolts.vx[bi] * 0.25f32
                     g.enemies.vz[ei] = g.enemies.vz[ei] + g.bolts.vz[bi] * 0.25f32
                     emit_audio_cue(mut g, 2u32, g.enemies.x[ei], g.enemies.z[ei], 1.0f32)
+                    hit = true
+                    break
+                }
+            }
+        }
+
+        // Check plasma bolt impact against intact destructible tactical cover walls
+        if !hit {
+            for di in 0..g.destruction.props.len() {
+                if g.destruction.props[di].fractured { continue }
+                let dp = g.destruction.props[di]
+                let dx = bx - dp.center.x
+                let dz = bz - dp.center.z
+                let r_hit = std.f32.max(dp.half_extents.x, dp.half_extents.z) * 0.85f32
+                if dx * dx + dz * dz < r_hit * r_hit {
+                    let _ = g.trigger_blast(pora_math.Vec3.new(bx, 0.75f32, bz), 2.8f32, 18.0f32, 34.0f32)
                     hit = true
                     break
                 }
@@ -593,7 +862,6 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
         let tx = if dist > 0.05f32 { (dx / dist) * spd } else { 0.0f32 }
         let tz = if dist > 0.05f32 { (dz / dist) * spd } else { 0.0f32 }
 
-        // Lightweight ring neighbor separation (O(1) per enemy, avoids O(N^2) pileup)
         let n_en = g.enemies.len()
         let sep_x = 0.0f32
         let sep_z = 0.0f32
@@ -620,7 +888,14 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
 
         let nvx = std.f32.lerp(g.enemies.vx[ei], tx + sep_x, std.f32.min(1.0f32, dt * 6.0f32))
         let nvz = std.f32.lerp(g.enemies.vz[ei], tz + sep_z, std.f32.min(1.0f32, dt * 6.0f32))
-        let (rx, rz) = resolve_prop_collisions(g.static_props.view_of(), ex + nvx * dt, ez + nvz * dt, 0.38f32, g.arena_half)
+        let (rx, rz) = resolve_prop_collisions(
+            g.static_props.view_of(),
+            g.destruction.props.view_of(),
+            ex + nvx * dt,
+            ez + nvz * dt,
+            0.38f32,
+            g.arena_half,
+        )
 
         g.enemies.x[ei] = rx
         g.enemies.z[ei] = rz
@@ -672,125 +947,229 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
 
     let cam_t = std.f32.min(1.0f32, dt * 6.5f32)
     g.cam_x = std.f32.lerp(g.cam_x, g.hero_x * 0.72f32, cam_t)
-    g.cam_y = std.f32.lerp(g.cam_y, 13.5f32, cam_t)
-    g.cam_z = std.f32.lerp(g.cam_z, g.hero_z * 0.72f32 + 15.5f32, cam_t)
+    g.cam_y = std.f32.lerp(g.cam_y, 13.8f32, cam_t)
+    g.cam_z = std.f32.lerp(g.cam_z, g.hero_z * 0.72f32 + 15.8f32, cam_t)
 
-    // 7. Zero-alloc XPBD cloth banners & KTX2 Sparse Virtual Texture smooth mip fade/streaming
+    // 7. Zero-alloc destruction debris, hero foliage trample, XPBD cloth banners, & GPU SVT paging
+    g.destruction.step(dt)
+    g.foliage.apply_actor_trample(
+        pora_math.Vec3.new(g.hero_x, 0.0f32, g.hero_z),
+        pora_math.Vec3.new(g.hero_vx, 0.0f32, g.hero_vz),
+        1.55f32,
+        6.5f32,
+    )
+    g.foliage.step(dt)
     for bi in 0..g.banners.len() {
         g.banners[bi].step(dt, g.elapsed_s)
     }
-    g.svt_last_dma_bytes = g.svt_pager.step_frame(dt, 0.18f32)
+    let empty_fb: [pora_rhi.SvtFeedbackGpu] = []
+    g.svt_last_dma_bytes = g.svt_atlas.step_streaming(empty_fb, dt)
+
+    // Periodic deep cathedral-courtyard rumble cue (kind 8 = AmbientRumble)
+    if (g.tick % 240u64) == 60u64 {
+        emit_audio_cue(mut g, 8u32, 0.0f32, -14.0f32, 0.85f32)
+    }
 }
 
-/// Extracts flat zero-alloc GPU POD frame buffers (identical across Metal, WebGPU, Vulkan, DX12).
+/// Extracts flat zero-alloc GPU POD frame buffers (identical across Metal, WebGPU, Vulkan, DX12)
+/// and deforms continuous cloth & foliage meshes in-place inside `g.catalog.pool.vertices`.
 pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: pora_rhi.DiagnosticMode) {
     g.instances.clear()
     g.lights.clear()
+    let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
+    let max_lights = pora_rhi.MAX_POINT_LIGHTS.to_u64()
+    let wetness = 0.62f32
 
-    // 1. Static architecture & brazier point lights
+    // 1. E-Day Ruined Cathedral-Fortress architecture, tactical cover, & 360° perimeter skyline
     for i in 0..g.static_props.len() {
+        if g.instances.len() >= max_inst { break }
         let p = g.static_props[i]
-        let bob_y = if p.mat.emissive > 2.0f32 {
-            std.f32.sin(g.elapsed_s * 3.5f32 + i.to_f32()) * 0.08f32
+        if p.destructible_index >= 0i32 {
+            let di = p.destructible_index.to_u64()
+            if di < g.destruction.props.len() && g.destruction.props[di].fractured { continue }
+        }
+        let is_crown = p.mesh_id == pora_assets.MESH_ID_RUNIC_CROWN.to_f32()
+        let bob_y = if p.mat.emissive > 2.0f32 || is_crown {
+            std.f32.sin(g.elapsed_s * 2.8f32 + i.to_f32()) * 0.08f32
         } else {
             0.0f32
         }
-        let rot = if p.mat.emissive > 2.0f32 { p.yaw + g.elapsed_s * 0.9f32 } else { p.yaw }
+        let rot = if p.mat.emissive > 2.0f32 {
+            p.yaw + g.elapsed_s * 0.85f32
+        } else if is_crown {
+            p.yaw + g.elapsed_s * 0.35f32
+        } else {
+            p.yaw
+        }
         g.instances.push(pora_rhi.DrawInstance {
             pos_yaw: std.simd.f32x4.from_array([p.cx, p.cy + bob_y, p.cz, rot]),
             scale_mesh: std.simd.f32x4.from_array([p.sx, p.sy, p.sz, p.mesh_id]),
-            albedo_rough: std.simd.f32x4.from_array([p.mat.r, p.mat.g, p.mat.b, p.mat.roughness]),
-            metal_emit_flash: std.simd.f32x4.from_array([p.mat.metallic, p.mat.emissive, 0.0f32, 1.0f32]),
+            albedo_rough: p.openpbr.pack_albedo_rough(wetness),
+            metal_emit_flash: p.openpbr.pack_metal_emit_tag(0.0f32, (i + 1u64).to_u32()),
         })
-        if p.light_intensity > 0.0f32 && g.lights.len() < 256u64 {
-            let flicker = 0.92f32 + 0.08f32 * std.f32.sin(g.elapsed_s * 9.0f32 + i.to_f32() * 1.7f32)
+        if p.light_intensity > 0.0f32 && g.lights.len() < max_lights {
+            let flicker = 0.90f32 + 0.10f32 * std.f32.sin(g.elapsed_s * 9.0f32 + i.to_f32() * 1.7f32)
+            let ly = if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER.to_f32() {
+                p.cy + p.sy * 0.52f32
+            } else if p.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN.to_f32() {
+                1.15f32
+            } else {
+                p.cy + 1.15f32
+            }
             g.lights.push(pora_rhi.PointLightGpu {
-                pos_radius: std.simd.f32x4.from_array([p.cx, p.cy + 1.15f32, p.cz, p.light_radius]),
+                pos_radius: std.simd.f32x4.from_array([p.cx, ly, p.cz, p.light_radius]),
                 color_intensity: std.simd.f32x4.from_array([p.light_r, p.light_g, p.light_b, p.light_intensity * flicker]),
             })
         }
     }
 
-    // 2. Hero character (capsule body + bright azure aura point light)
-    let hero_mat = pora_scene.MAT_HERO_AZURE
-    g.instances.push(pora_rhi.DrawInstance {
-        pos_yaw: std.simd.f32x4.from_array([g.hero_x, 0.95f32, g.hero_z, g.hero_yaw]),
-        scale_mesh: std.simd.f32x4.from_array([0.82f32, 1.85f32, 0.82f32, pora_scene.MeshKind.Capsule.to_f32()]),
-        albedo_rough: std.simd.f32x4.from_array([hero_mat.r, hero_mat.g, hero_mat.b, hero_mat.roughness]),
-        metal_emit_flash: std.simd.f32x4.from_array([hero_mat.metallic, hero_mat.emissive, g.hero_flash, 1.0f32]),
-    })
-    if g.lights.len() < 256u64 {
+    // 2. Vanguard Warden Hero (`MESH_ID_VANGUARD_HERO` + ceramite armor + bright azure aura)
+    let hero_mat = pora_scene.OPENPBR_CERAMITE_ARMOR
+    if g.instances.len() < max_inst {
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([g.hero_x, 0.98f32, g.hero_z, g.hero_yaw]),
+            scale_mesh: std.simd.f32x4.from_array([1.12f32, 1.96f32, 1.05f32, pora_assets.MESH_ID_VANGUARD_HERO.to_f32()]),
+            albedo_rough: hero_mat.pack_albedo_rough(0.0f32),
+            metal_emit_flash: hero_mat.pack_metal_emit_tag(g.hero_flash, 100u32),
+        })
+    }
+    if g.lights.len() < max_lights {
         g.lights.push(pora_rhi.PointLightGpu {
-            pos_radius: std.simd.f32x4.from_array([g.hero_x, 1.6f32, g.hero_z, 11.0f32]),
-            color_intensity: std.simd.f32x4.from_array([0.28f32, 0.72f32, 1.0f32, 10.5f32]),
+            pos_radius: std.simd.f32x4.from_array([g.hero_x, 1.65f32, g.hero_z, 12.0f32]),
+            color_intensity: std.simd.f32x4.from_array([0.24f32, 0.78f32, 1.0f32, 11.5f32]),
         })
     }
 
-    // 3. SoA enemy horde (up to 1,000+ instances)
-    let swarm_mat = pora_scene.MAT_CRIMSON_SWARM
+    // 3. SoA enemy horde (`MESH_ID_BLIGHT_SWARM` & `MESH_ID_MAGMA_BRUTE`)
+    g.enemies_instance_start = g.instances.len()
+    let swarm_mat = pora_scene.OPENPBR_BLIGHT_CHITIN
+    let brute_mat = pora_scene.OPENPBR_MOLTEN_MAGMA
     for i in 0..g.enemies.len() {
+        if g.instances.len() >= max_inst { break }
         let is_elite = g.enemies.kind[i] == 1u8
-        let sc = if is_elite { 1.12f32 } else { 0.74f32 }
-        let h = if is_elite { 1.65f32 } else { 1.15f32 }
-        let bounce = std.f32.abs(std.f32.sin(g.elapsed_s * 6.5f32 + g.enemies.phase[i])) * 0.14f32
-        let r = if is_elite { 0.98f32 } else { swarm_mat.r }
-        let gr = if is_elite { 0.34f32 } else { swarm_mat.g }
-        let b = if is_elite { 0.08f32 } else { swarm_mat.b }
-        let mesh_id = if is_elite { pora_scene.MeshKind.Crystal.to_f32() } else { pora_scene.MeshKind.Capsule.to_f32() }
+        let sc = if is_elite { 1.35f32 } else { 0.88f32 }
+        let h = if is_elite { 1.92f32 } else { 1.32f32 }
+        let bounce = std.f32.abs(std.f32.sin(g.elapsed_s * 6.5f32 + g.enemies.phase[i])) * 0.12f32
+        let mesh_id = if is_elite {
+            pora_assets.MESH_ID_MAGMA_BRUTE.to_f32()
+        } else {
+            pora_assets.MESH_ID_BLIGHT_SWARM.to_f32()
+        }
+        let emat = if is_elite { brute_mat } else { swarm_mat }
         g.instances.push(pora_rhi.DrawInstance {
             pos_yaw: std.simd.f32x4.from_array([g.enemies.x[i], h * 0.5f32 + bounce, g.enemies.z[i], g.enemies.yaw[i]]),
             scale_mesh: std.simd.f32x4.from_array([sc, h, sc, mesh_id]),
-            albedo_rough: std.simd.f32x4.from_array([r, gr, b, swarm_mat.roughness]),
-            metal_emit_flash: std.simd.f32x4.from_array([swarm_mat.metallic, if is_elite { 0.9f32 } else { swarm_mat.emissive }, g.enemies.flash[i], 1.0f32]),
+            albedo_rough: emat.pack_albedo_rough(0.0f32),
+            metal_emit_flash: emat.pack_metal_emit_tag(g.enemies.flash[i], (120u64 + (i & 63u64)).to_u32()),
         })
     }
 
-    // 4. Glowing plasma projectiles + dynamic spell point lights
-    let bolt_mat = pora_scene.MAT_PLASMA_BOLT
+    // 4. Glowing plasma projectiles (`MESH_ID_PLASMA_ORB`) + dynamic spell point lights
+    let bolt_mat = pora_scene.OPENPBR_VANGUARD_VISOR_ARC
     for i in 0..g.bolts.len() {
+        if g.instances.len() >= max_inst { break }
         let bx = g.bolts.x[i]
         let bz = g.bolts.z[i]
         let alt = g.bolts.hue[i] == 1u8
-        let br = if alt { 0.98f32 } else { bolt_mat.r }
-        let bg = if alt { 0.52f32 } else { bolt_mat.g }
-        let bb = if alt { 1.0f32 } else { bolt_mat.b }
+        let br = if alt { 0.98f32 } else { bolt_mat.albedo.x }
+        let bg = if alt { 0.52f32 } else { bolt_mat.albedo.y }
+        let bb = if alt { 1.0f32 } else { bolt_mat.albedo.z }
         g.instances.push(pora_rhi.DrawInstance {
-            pos_yaw: std.simd.f32x4.from_array([bx, 0.95f32, bz, g.elapsed_s * 8.0f32]),
-            scale_mesh: std.simd.f32x4.from_array([0.34f32, 0.34f32, 0.34f32, pora_scene.MeshKind.Sphere.to_f32()]),
+            pos_yaw: std.simd.f32x4.from_array([bx, 0.98f32, bz, g.elapsed_s * 8.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([0.36f32, 0.36f32, 0.36f32, pora_assets.MESH_ID_PLASMA_ORB.to_f32()]),
             albedo_rough: std.simd.f32x4.from_array([br, bg, bb, bolt_mat.roughness]),
-            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, bolt_mat.emissive, 0.0f32, 1.0f32]),
+            metal_emit_flash: bolt_mat.pack_metal_emit_tag(0.0f32, 200u32),
         })
-        if g.lights.len() < 256u64 {
+        if g.lights.len() < max_lights {
             g.lights.push(pora_rhi.PointLightGpu {
-                pos_radius: std.simd.f32x4.from_array([bx, 1.0f32, bz, 6.5f32]),
-                color_intensity: std.simd.f32x4.from_array([br, bg, bb, 6.0f32]),
+                pos_radius: std.simd.f32x4.from_array([bx, 1.0f32, bz, 6.8f32]),
+                color_intensity: std.simd.f32x4.from_array([br, bg, bb, 6.4f32]),
             })
         }
     }
 
-    // 5. XP emerald gems
-    let gem_mat = pora_scene.MAT_XP_EMERALD
+    // 5. Faceted XP aether shards (`MESH_ID_XP_SHARD`)
+    let gem_mat = pora_scene.OPENPBR_AETHER_SHARD
     for i in 0..g.gems.len() {
+        if g.instances.len() >= max_inst { break }
         let bob = 0.45f32 + 0.14f32 * std.f32.sin(g.elapsed_s * 5.0f32 + g.gems.bob[i])
         g.instances.push(pora_rhi.DrawInstance {
             pos_yaw: std.simd.f32x4.from_array([g.gems.x[i], bob, g.gems.z[i], g.elapsed_s * 3.0f32]),
-            scale_mesh: std.simd.f32x4.from_array([0.32f32, 0.55f32, 0.32f32, pora_scene.MeshKind.Crystal.to_f32()]),
-            albedo_rough: std.simd.f32x4.from_array([gem_mat.r, gem_mat.g, gem_mat.b, gem_mat.roughness]),
-            metal_emit_flash: std.simd.f32x4.from_array([gem_mat.metallic, gem_mat.emissive, 0.0f32, 1.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([0.34f32, 0.58f32, 0.34f32, pora_assets.MESH_ID_XP_SHARD.to_f32()]),
+            albedo_rough: gem_mat.pack_albedo_rough(0.0f32),
+            metal_emit_flash: gem_mat.pack_metal_emit_tag(0.0f32, 210u32),
         })
     }
 
-    // 6. Camera view-projection & Mega Geometry DAG Cull + XPBD Cloth Banners + MegaLights (up to 256!)
+    // 6. Active shattered masonry debris chunks (`DestructionWorld`, 0 heap allocs)
+    let _ = g.destruction.pack_draw_instances(
+        mut g.instances,
+        max_inst - 4u64,
+        pora_assets.MESH_ID_COVER_BLOCK.to_f32(),
+    )
+
+    // 7. In-place deformed continuous double-sided XPBD cloth meshes + wind-swept foliage ribbons (0 allocs!)
+    for bi in 0..g.banners.len() {
+        if bi < g.cloth_vert_offsets.len() {
+            let v_start = g.cloth_vert_offsets[bi].to_u64()
+            let v_cnt = g.banners[bi].mesh_vertex_count(true).to_u64()
+            if v_start + v_cnt <= g.catalog.pool.vertices.len() {
+                let _ = g.banners[bi].write_mesh_vertices(
+                    mut g.catalog.pool.vertices.slice_mut(v_start, v_start + v_cnt),
+                    mut g.cloth_norm_scratch.slice_mut(0u64, g.cloth_norm_scratch.len()),
+                    true,
+                )
+            }
+        }
+    }
+    let f_vstart = g.foliage_vert_offset.to_u64()
+    let f_vcnt = g.foliage.tufts.len() * pora_physics.FOLIAGE_VERTS_PER_TUFT.to_u64()
+    if f_vstart + f_vcnt <= g.catalog.pool.vertices.len() {
+        let _ = g.foliage.write_ribbon_mesh(
+            mut g.catalog.pool.vertices.slice_mut(f_vstart, f_vstart + f_vcnt),
+            mut g.foliage_idx_scratch.slice_mut(0u64, g.foliage_idx_scratch.len()),
+        )
+    }
+    g.catalog.pool.version += 1u64
+
+    // Emit world-space identity instances for continuous royal banner, crimson banners, & ash-reed foliage
+    let royal_mat = pora_scene.OPENPBR_ROYAL_AZURE_CLOTH
+    let crim_mat = pora_scene.OPENPBR_TATTERED_CRIMSON_CLOTH
+    if g.instances.len() < max_inst {
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.cloth_royal_mesh_id.to_f32()]),
+            albedo_rough: royal_mat.pack_albedo_rough(0.0f32),
+            metal_emit_flash: royal_mat.pack_metal_emit_tag(0.0f32, 240u32),
+        })
+    }
+    if g.instances.len() < max_inst {
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.cloth_crimson_mesh_id.to_f32()]),
+            albedo_rough: crim_mat.pack_albedo_rough(0.0f32),
+            metal_emit_flash: crim_mat.pack_metal_emit_tag(0.0f32, 241u32),
+        })
+    }
+    if g.instances.len() < max_inst {
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.foliage_mesh_id.to_f32()]),
+            albedo_rough: std.simd.f32x4.from_array([0.22f32, 0.25f32, 0.17f32, 0.78f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.02f32, 0.0f32, 0.0f32, (242u32 * 16u32 + 1u32).to_f32()]),
+        })
+    }
+
+    // 8. Camera VP, Mega Geometry Cluster DAG telemetry, & ReSTIR MegaLights expansion (up to 1024!)
     let w = if width == 0u32 { 1920u32 } else { width }
     let h = if height == 0u32 { 1080u32 } else { height }
     let aspect = w.to_f32() / h.to_f32()
     let eye = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
-    let target = pora_math.Vec3.new(g.hero_x * 0.65f32, 0.9f32, g.hero_z * 0.65f32)
+    let target = pora_math.Vec3.new(g.hero_x * 0.65f32, 1.05f32, g.hero_z * 0.65f32)
     let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
-    let proj = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 160.0f32)
+    let proj = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 180.0f32)
     let vp = proj.mul(view)
 
-    // 6a. Zero-alloc glTF 2.0 (.glb) Mega Geometry Monument Cluster DAG cut & visible cluster draw packets
     g.monument_cull = pora_geometry.select_and_cull_clusters(
         g.monument_dag,
         100u32,
@@ -802,87 +1181,32 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         g.monument_hiz,
         mut g.monument_cmds,
     )
-    for ci in 0..g.monument_cmds.len() {
-        let cid = g.monument_cmds[ci].cluster_id
-        if cid.to_u64() < g.monument_dag.clusters.len() {
-            let cl = g.monument_dag.clusters[cid.to_u64()]
-            let rot = g.elapsed_s * 0.35f32 + cid.to_f32() * 0.45f32
-            let sc = std.f32.clamp(cl.radius * 0.72f32, 0.32f32, 0.78f32)
-            g.instances.push(pora_rhi.DrawInstance {
-                pos_yaw: std.simd.f32x4.from_array([cl.center.x, cl.center.y, cl.center.z, rot]),
-                scale_mesh: std.simd.f32x4.from_array([sc * 1.15f32, sc * 0.55f32, sc * 1.15f32, pora_scene.MeshKind.Crystal.to_f32()]),
-                albedo_rough: std.simd.f32x4.from_array([0.88f32, 0.72f32, 0.32f32, 0.24f32]),
-                metal_emit_flash: std.simd.f32x4.from_array([0.88f32, 0.35f32, 0.0f32, (cid + 10u32).to_f32()]),
-            })
-        }
-    }
 
-    // 6b. Fluttering Pure-Blood XPBD Cloth Banners attached to obelisk & 4 braziers
-    for bi in 0..g.banners.len() {
-        let is_royal = bi == 0u64
-        let br = if is_royal { 0.12f32 } else { 0.68f32 }
-        let bg = if is_royal { 0.42f32 } else { 0.14f32 }
-        let bb = if is_royal { 0.88f32 } else { 0.18f32 }
-        let seg_count = g.banners[bi].rows - 1u32
-        for sr in 0..seg_count {
-            let c = g.banners[bi].segment_center(sr)
-            let p_top = g.banners[bi].particles[(sr * g.banners[bi].cols).to_u64()].pos
-            let p_bot = g.banners[bi].particles[((sr + 1u32) * g.banners[bi].cols).to_u64()].pos
-            let seg_h = std.f32.max(0.18f32, p_top.sub(p_bot).len() * 1.04f32)
-            let seg_w = if is_royal { 0.72f32 } else { 0.50f32 }
-            let wave_yaw = g.banners[bi].yaw + (p_bot.x - p_top.x) * 0.75f32
-            g.instances.push(pora_rhi.DrawInstance {
-                pos_yaw: std.simd.f32x4.from_array([c.x, c.y, c.z, wave_yaw]),
-                scale_mesh: std.simd.f32x4.from_array([seg_w, seg_h, 0.07f32, pora_scene.MeshKind.Box.to_f32()]),
-                albedo_rough: std.simd.f32x4.from_array([br, bg, bb, 0.76f32]),
-                metal_emit_flash: std.simd.f32x4.from_array([0.08f32, 0.12f32, 0.0f32, (200u64 + bi * 16u64 + sr.to_u64()).to_f32()]),
-            })
-        }
-    }
-
-    // 6c. MegaLights expansion (up to 256 live point lights: colonnade uplights + elite cores + XP gems!)
-    for ci in 0..12u32 {
-        if g.lights.len() >= 256u64 { break }
-        let ang = (ci.to_f32() / 12.0f32) * std.f32.TAU
-        let (sa, ca) = std.f32.sin_cos(ang)
-        g.lights.push(pora_rhi.PointLightGpu {
-            pos_radius: std.simd.f32x4.from_array([ca * 14.4f32, 0.65f32, sa * 14.4f32, 7.5f32]),
-            color_intensity: std.simd.f32x4.from_array([0.96f32, 0.62f32, 0.28f32, 3.2f32]),
-        })
-    }
+    // Dynamic MegaLights from magma brutes & aether XP shards (scales cleanly up to 1024 lights!)
     for i in 0..g.enemies.len() {
-        if g.lights.len() >= 256u64 { break }
+        if g.lights.len() >= max_lights { break }
         if g.enemies.kind[i] == 1u8 {
             g.lights.push(pora_rhi.PointLightGpu {
-                pos_radius: std.simd.f32x4.from_array([g.enemies.x[i], 1.1f32, g.enemies.z[i], 4.8f32]),
-                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.34f32, 0.10f32, 1.8f32]),
+                pos_radius: std.simd.f32x4.from_array([g.enemies.x[i], 1.25f32, g.enemies.z[i], 5.4f32]),
+                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.34f32, 0.08f32, 2.4f32]),
             })
         }
     }
     for i in 0..g.gems.len() {
-        if g.lights.len() >= 256u64 { break }
+        if g.lights.len() >= max_lights { break }
         g.lights.push(pora_rhi.PointLightGpu {
-            pos_radius: std.simd.f32x4.from_array([g.gems.x[i], 0.55f32, g.gems.z[i], 3.4f32]),
-            color_intensity: std.simd.f32x4.from_array([0.18f32, 0.95f32, 0.55f32, 1.1f32]),
+            pos_radius: std.simd.f32x4.from_array([g.gems.x[i], 0.55f32, g.gems.z[i], 3.8f32]),
+            color_intensity: std.simd.f32x4.from_array([0.14f32, 0.94f32, 0.56f32, 1.35f32]),
         })
     }
 
-    let sun_dir = pora_math.Vec3.new(0.55f32, 0.72f32, 0.42f32).normalize_or_zero()
-    let sun_eye = sun_dir.scale(38.0f32)
+    let sun_dir = pora_math.Vec3.new(0.58f32, 0.62f32, 0.44f32).normalize_or_zero()
+    let sun_eye = sun_dir.scale(42.0f32)
     let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
-    let sun_proj = pora_math.Mat4.ortho_rh_zo(-26.0f32, 26.0f32, -26.0f32, 26.0f32, 1.0f32, 90.0f32)
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
     let sun_vp = sun_proj.mul(sun_view)
 
-    let svt_fade_sum = 0.0f32
-    let svt_res_cnt: u32 = 0u32
-    for ti in 0..g.svt_pager.tiles.len() {
-        if g.svt_pager.tiles[ti].resident {
-            svt_fade_sum = svt_fade_sum + g.svt_pager.tiles[ti].fade_alpha
-            svt_res_cnt += 1u32
-        }
-    }
-    let svt_mip_blend = if svt_res_cnt > 0u32 { svt_fade_sum / svt_res_cnt.to_f32() } else { 0.0f32 }
-
+    let mesh_cnt_f = if g.catalog.pool.mesh_count() > 0u32 { g.catalog.pool.mesh_count().to_f32() } else { 20.0f32 }
     g.uniforms = pora_rhi.FrameUniforms {
         vp_col0: vp.c0.to_simd4(),
         vp_col1: vp.c1.to_simd4(),
@@ -893,16 +1217,16 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         sun_vp_col2: sun_vp.c2.to_simd4(),
         sun_vp_col3: sun_vp.c3.to_simd4(),
         camera_pos_time: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, g.elapsed_s]),
-        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.25f32]),
-        sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.84f32, 0.64f32, 0.22f32]),
-        sky_zenith_fog: std.simd.f32x4.from_array([0.025f32, 0.045f32, 0.11f32, 0.009f32]),
-        sky_horizon_exp: std.simd.f32x4.from_array([0.14f32, 0.11f32, 0.20f32, 1.05f32]),
-        ground_color_mode: std.simd.f32x4.from_array([0.04f32, 0.045f32, 0.06f32, diag.to_f32()]),
+        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.35f32]),
+        sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.78f32, 0.56f32, 0.20f32]),
+        sky_zenith_fog: std.simd.f32x4.from_array([0.024f32, 0.038f32, 0.095f32, 0.011f32]),
+        sky_horizon_exp: std.simd.f32x4.from_array([0.18f32, 0.11f32, 0.15f32, 1.08f32]),
+        ground_color_mode: std.simd.f32x4.from_array([0.035f32, 0.040f32, 0.052f32, diag.to_f32()]),
         viewport_counts: std.simd.f32x4.from_array([w.to_f32(), h.to_f32(), g.lights.len().to_f32(), g.instances.len().to_f32()]),
-        player_pos_aura: std.simd.f32x4.from_array([g.hero_x, 0.95f32, g.hero_z, 3.2f32]),
-        post_params: std.simd.f32x4.from_array([1.05f32, 1.15f32, 0.32f32, 0.14f32]),
-        gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.85f32]),
-        svt_params: std.simd.f32x4.from_array([svt_mip_blend, 256.0f32, g.tick.to_f32(), 0.0f32]),
-        reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32 / 60.0f32, 6.0f32]),
+        player_pos_aura: std.simd.f32x4.from_array([g.hero_x, 0.98f32, g.hero_z, 3.6f32]),
+        post_params: std.simd.f32x4.from_array([1.08f32, 1.12f32, 0.34f32, 0.16f32]),
+        gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.90f32]),
+        svt_params: std.simd.f32x4.from_array([g.svt_atlas.avg_mip_blend, g.svt_atlas.cfg.tile_px.to_f32(), g.tick.to_f32(), 0.0f32]),
+        reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32 / 60.0f32, mesh_cnt_f]),
     }
 }

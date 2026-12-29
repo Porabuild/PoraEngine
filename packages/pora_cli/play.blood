@@ -16,6 +16,26 @@ pub fn run_play_json(
     run_play_json_mode(width, height, max_frames, "beauty")
 }
 
+priv fn build_courtyard_acoustics(g: pora_game_survivors.ArenaGame) -> pora_audio.AcousticScene {
+    let reverb = pora_audio.FdnReverbParams.stone_courtyard(48.0f32, 1.55f32, 0.28f32)
+    let scene = pora_audio.AcousticScene.new(g.static_props.len(), reverb)
+    for i in 0..g.static_props.len() {
+        let p = g.static_props[i]
+        if p.collider_radius <= 0.0f32 || p.is_skyline { continue }
+        if p.mesh_id == 1.0f32 {
+            scene.add_pillar(p.cx, p.cz, p.collider_radius, p.sy, 0.78f32)
+        } else {
+            let abs_f = if p.mesh_id == 11.0f32 { 0.55f32 } else { 0.80f32 }
+            scene.add_wall_box(
+                pora_math.Vec3.new(p.cx, p.cy, p.cz),
+                pora_math.Vec3.new(p.sx * 0.5f32, p.sy * 0.5f32, p.sz * 0.5f32),
+                abs_f,
+            )
+        }
+    }
+    scene
+}
+
 pub fn run_play_json_mode(
     width: u32,
     height: u32,
@@ -34,6 +54,8 @@ pub fn run_play_json_mode(
                 .Err(err) => "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
                 .Ok(win) => {
                     defer pora_metal.MetalWindow.close(move win)
+                    let acoustic_scene = build_courtyard_acoustics(g)
+                    let _ = sync_gpu_assets_metal(g, true)
                     let state_box = std.hot.box_new<pora_game_survivors.ArenaGame>(move g)
                     let hot = McpHotSession.new("out/pora_hot_tick.dylib")
                     hot.state_box = state_box
@@ -48,7 +70,6 @@ pub fn run_play_json_mode(
                     defer {
                         if move audio_opt is .Some(a) { a.destroy() }
                     }
-                    let acoustic_scene = pora_audio.AcousticScene.for_courtyard_arena()
                     if audio_opt is .Some(ref_a) {
                         ref_a.set_courtyard_reverb(acoustic_scene.reverb)
                     }
@@ -147,6 +168,7 @@ pub fn run_play_json_mode(
                                     }
                                 }
                                 game.extract_frame(win_inp.width, win_inp.height, mode)
+                                let _ = sync_gpu_assets_metal(game, game.svt_atlas.atlas_dirty || game.svt_atlas.indirection_dirty)
                                 let pr = try win.present(
                                     game.uniforms,
                                     game.instances.view_of(),
