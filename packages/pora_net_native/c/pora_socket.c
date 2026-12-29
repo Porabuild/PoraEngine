@@ -1,6 +1,9 @@
 // Pora Engine — Thin MIT Cross-Platform Non-Blocking TCP Socket Shim (`pora_net_native`).
 // Strictly isolated from Pure-Blood `pora_net` so WASM32 and VM fuzzing stay 100% FFI-free.
 // Compiles cleanly under `clang -std=c23 -Wall -Wextra` on macOS, Linux, and Windows (WinSock2).
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,6 +16,7 @@
 #    define WIN32_LEAN_AND_MEAN
 #    include <winsock2.h>
 #    include <ws2tcpip.h>
+#    include <windows.h>
 #    define PORA_HAS_WINSOCK_HEADERS 1
 #  else
      // Minimal cross-OS syntax-check declarations when verifying `-D_WIN32` on macOS/Linux hosts.
@@ -61,6 +65,7 @@
      int WSAGetLastError(void);
      int getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
      void freeaddrinfo(struct addrinfo *);
+     uint64_t GetTickCount64(void);
 #    ifndef htons
      uint16_t htons(uint16_t);
 #    endif
@@ -372,11 +377,15 @@ uint64_t pora_sock_accept(uint64_t listener_handle, uint32_t timeout_ms) {
 }
 
 uint64_t pora_sock_now_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
     struct timespec ts;
-    if (timespec_get(&ts, TIME_UTC) != 0) {
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
         return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
     }
-    return 0;
+    return 0u;
+#endif
 }
 
 uint32_t pora_sock_live_lobby_port(void) {

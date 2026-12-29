@@ -617,14 +617,18 @@ priv fn parse_json_u32_field(json: [u8], key_pattern: [u8], default_v: u32) -> u
     if ix == std.u64.MAX { return default_v }
     let p = ix + key_pattern.len()
     while p < json.len() && (json[p] == 32u8 || json[p] == 58u8) { p += 1u64 }
-    let acc: u32 = 0u32
+    let max_u32 = std.u32.MAX.to_u64()
+    let acc: u64 = 0u64
     let any = false
     while p < json.len() && json[p] >= 48u8 && json[p] <= 57u8 {
-        acc = acc * 10u32 + (json[p] - 48u8).to_u32()
+        if acc < max_u32 {
+            let next = acc * 10u64 + (json[p] - 48u8).to_u64()
+            acc = if next > max_u32 { max_u32 } else { next }
+        }
         any = true
         p += 1u64
     }
-    if any { acc } else { default_v }
+    if any { acc.to_u32() } else { default_v }
 }
 
 /// Parses a `web/lobby_server.mjs` JSON control text payload with zero heap allocations.
@@ -642,8 +646,8 @@ pub fn ws_parse_lobby_event(json: [u8]) -> LobbyWireEvent {
     } else {
         .Unknown
     }
-    let slot = parse_json_u32_field(json, "\"slot\"", 0u32).to_u8()
-    let peers = parse_json_u32_field(json, "\"peers\"", 1u32).to_u8()
+    let slot = std.num.min(parse_json_u32_field(json, "\"slot\"", 0u32), 255u32).to_u8()
+    let peers = std.num.min(parse_json_u32_field(json, "\"peers\"", 1u32), 255u32).to_u8()
     let seed = parse_json_u32_field(json, "\"seed\"", 2026u32)
     LobbyWireEvent { kind, slot, peers, seed }
 }

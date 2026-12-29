@@ -472,4 +472,9 @@ test "rfc6455_ws_codec_handshake_test_vector_zero_alloc_and_fuzz_hardening" {
     let srv_msg: [u8] = "{\"type\":\"room_joined\",\"room\":\"PRAB-2345\",\"slot\":1,\"seed\":2026,\"peers\":2}"
     let ev = ws_parse_lobby_event(srv_msg)
     assert(ev.kind == .RoomJoined && ev.slot == 1u8 && ev.peers == 2u8 && ev.seed == 2026u32)
+
+    // Untrusted huge integer (> u32::MAX and > u64::MAX) must saturate safely without trapping
+    let huge_msg: [u8] = "{\"type\":\"start_match\",\"seed\":999999999999999999999999999999,\"slot\":99999999999,\"peers\":99999999999}"
+    let ev_huge = ws_parse_lobby_event(huge_msg)
+    assert(ev_huge.kind == .StartMatch && ev_huge.seed == std.u32.MAX && ev_huge.slot == 255u8 && ev_huge.peers == 255u8)
 }

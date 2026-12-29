@@ -106,7 +106,8 @@ pub fn NativeWsClient.connect(
                 fail NetNativeError { message: "WebSocket upgrade rejected by server" }
             }
             .Incomplete => {
-                let elapsed = monotonic_now_ms() - start_ms
+                let now = monotonic_now_ms()
+                let elapsed = if now > start_ms { now - start_ms } else { 0u64 }
                 if elapsed >= max_wait {
                     sock.close()
                     fail NetNativeError { message: "WebSocket upgrade timed out" }
