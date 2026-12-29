@@ -2,6 +2,7 @@ namespace pora_dx12
 
 test "dx12_c_abi_geom_png_pool_svt_and_probe" {
     assert(std.mem.size_of<Dx12RenderStats>() == 112u64)
+    assert(std.mem.size_of<Dx12WindowInput>() == 32u64)
     provide { NativeDx12 } {
         assert(verify_c_abi())
         assert(selftest_geometry_and_png(""))
@@ -45,6 +46,15 @@ test "dx12_c_abi_geom_png_pool_svt_and_probe" {
         assert(!name.is_empty())
         if info.available == 1u32 {
             assert(info.warp_fallback == 0u32 || info.warp_fallback == 1u32)
+        } else {
+            let win_res = try Dx12Window.open(320u32, 240u32, "Pora DX12 ABI Probe", false)
+            match move win_res {
+                .Ok(w) => {
+                    w.close()
+                    assert(false)
+                }
+                .Err(e) => assert(e == .Unavailable)
+            }
         }
     }
 }

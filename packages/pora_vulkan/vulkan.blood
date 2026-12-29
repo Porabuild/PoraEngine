@@ -80,6 +80,42 @@ pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
     }
 }
 
+pub const VK_WIN_FLAG_ACTIVATE: u32 = 1u32
+pub const VK_WIN_FLAG_HEADLESS_OK: u32 = 2u32
+pub const VK_WIN_FLAG_VRR_TEARING: u32 = 4u32
+
+pub const VK_WIN_BACKEND_NONE: u32 = 0u32
+pub const VK_WIN_BACKEND_WAYLAND: u32 = 2u32
+pub const VK_WIN_BACKEND_X11: u32 = 3u32
+pub const VK_WIN_BACKEND_HEADLESS: u32 = 4u32
+
+/// Cross-OS interactive window input packet (32 bytes, C-aligned, byte-identical to `pora_metal.WindowInput`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct VulkanWindowInput {
+    pub move_x: f32
+    pub move_z: f32
+    pub dash: u32
+    pub diag_mode: u32
+    pub reload_requested: u32
+    pub quit_requested: u32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn VulkanWindowInput.zeroed(width: u32, height: u32) -> VulkanWindowInput {
+    VulkanWindowInput {
+        move_x: 0.0f32,
+        move_z: 0.0f32,
+        dash: 0u32,
+        diag_mode: 0u32,
+        reload_requested: 0u32,
+        quit_requested: 0u32,
+        width,
+        height,
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub enum VulkanError {
     Unavailable
@@ -134,6 +170,23 @@ pub extern service NativeVulkan {
         mut out_stats: VulkanRenderStats,
     ) -> i32 = "pora_vulkan_render_png"
     fn device_name(mut dst: [u8]) -> u64 = "pora_vulkan_device_name"
+    fn win_open(
+        width: u32,
+        height: u32,
+        title: std.ffi.CStr,
+        shader_dir: std.ffi.CStr,
+        flags: u32,
+    ) -> u64 = "pora_vulkan_win_open"
+    fn win_poll(handle: u64, mut out_input: VulkanWindowInput) -> i32 = "pora_vulkan_win_poll"
+    fn win_present(
+        handle: u64,
+        uniforms: pora_rhi.FrameUniforms,
+        instances: [pora_rhi.DrawInstance],
+        lights: [pora_rhi.PointLightGpu],
+        mut out_stats: VulkanRenderStats,
+    ) -> i32 = "pora_vulkan_win_present"
+    fn win_close(handle: u64) = "pora_vulkan_win_close"
+    fn win_backend_kind(handle: u64) -> u32 = "pora_vulkan_win_backend_kind"
 }
 
 pub fn probe_vulkan() -> VulkanProbeInfo needs { NativeVulkan } {
@@ -268,4 +321,72 @@ pub fn gpu_device_name() -> str needs { NativeVulkan } {
     let clamped = if n > 256u64 { 256u64 } else { n }
     let slice = buf.view_of()[0u64..clamped]
     try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "Vulkan GPU" }
+}
+
+/// Linear resource handle for a live Linux Wayland / X11 (`dlopen`) or headless-CI Vulkan 1.4 swapchain window.
+/// Matches `pora_metal.MetalWindow` 1:1 so `pora play` drives all native OSes through one uniform session loop.
+pub linear struct VulkanWindow {
+    priv handle: u64
+}
+
+pub fn VulkanWindow.open_with_shaders(
+    width: u32,
+    height: u32,
+    title: str,
+    shader_dir: str,
+    flags: u32,
+) -> VulkanWindow needs { NativeVulkan } fails { VulkanError } {
+    provide { std.mem.Arena } {
+        let ctitle = try { std.ffi.CStr.from_str(title)? } catch { std.Malformed { .. } => fail .InvalidPath }
+        let csdir = try { std.ffi.CStr.from_str(shader_dir)? } catch { std.Malformed { .. } => fail .InvalidPath }
+        let h = NativeVulkan.win_open(width, height, ctitle, csdir, flags)
+        if h == 0u64 { fail .Unavailable }
+        VulkanWindow { handle: h }
+    }
+}
+
+pub fn VulkanWindow.open(
+    width: u32,
+    height: u32,
+    title: str,
+    activate_app: bool,
+) -> VulkanWindow needs { NativeVulkan } fails { VulkanError } {
+    let flags = (if activate_app { VK_WIN_FLAG_ACTIVATE } else { 0u32 }) | VK_WIN_FLAG_HEADLESS_OK | VK_WIN_FLAG_VRR_TEARING
+    VulkanWindow.open_with_shaders(width, height, title, "out/shaders", flags)?
+}
+
+pub fn VulkanWindow.poll(w: VulkanWindow) -> VulkanWindowInput needs { NativeVulkan } {
+    let inp = VulkanWindowInput.zeroed(1280u32, 720u32)
+    let _ = NativeVulkan.win_poll(w.handle, mut inp)
+    inp
+}
+
+pub fn VulkanWindow.present(
+    w: VulkanWindow,
+    uniforms: pora_rhi.FrameUniforms,
+    instances: [pora_rhi.DrawInstance],
+    lights: [pora_rhi.PointLightGpu],
+) -> VulkanRenderStats needs { NativeVulkan } fails { VulkanError } {
+    let stats = VulkanRenderStats.zeroed(0u32, 0u32)
+    let rc = NativeVulkan.win_present(w.handle, uniforms, instances, lights, mut stats)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+    stats
+}
+
+pub fn VulkanWindow.backend_kind(w: VulkanWindow) -> u32 needs { NativeVulkan } {
+    NativeVulkan.win_backend_kind(w.handle)
+}
+
+pub fn VulkanWindow.backend_name(w: VulkanWindow) -> str needs { NativeVulkan } {
+    let k = NativeVulkan.win_backend_kind(w.handle)
+    if k == VK_WIN_BACKEND_WAYLAND { "wayland" }
+    else if k == VK_WIN_BACKEND_X11 { "x11" }
+    else if k == VK_WIN_BACKEND_HEADLESS { "headless_fallback" }
+    else { "unavailable" }
+}
+
+pub fn VulkanWindow.close(move w: VulkanWindow) needs { NativeVulkan } {
+    let VulkanWindow { handle } = move w
+    NativeVulkan.win_close(handle)
 }

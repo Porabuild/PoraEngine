@@ -63,6 +63,28 @@ _Static_assert(sizeof(SvtFeedbackGpu) == 16, "Vulkan SvtFeedbackGpu ABI mismatch
 #define PORA_VK_RT_POLICY_FORCE_HW    2u
 #define PORA_VK_RT_POLICY_OFF         3u
 
+#define PORA_VK_WIN_FLAG_ACTIVATE     1u
+#define PORA_VK_WIN_FLAG_HEADLESS_OK  2u
+#define PORA_VK_WIN_FLAG_VRR_TEARING  4u
+
+#define PORA_VK_WIN_BACKEND_NONE      0u
+#define PORA_VK_WIN_BACKEND_WAYLAND   2u
+#define PORA_VK_WIN_BACKEND_X11       3u
+#define PORA_VK_WIN_BACKEND_HEADLESS  4u
+
+typedef struct {
+    float move_x;
+    float move_z;
+    uint32_t dash;
+    uint32_t diag_mode;
+    uint32_t reload_requested;
+    uint32_t quit_requested;
+    uint32_t width;
+    uint32_t height;
+} PoraVulkanWindowInput;
+
+_Static_assert(sizeof(PoraVulkanWindowInput) == 32, "Vulkan WindowInput v7 ABI mismatch");
+
 typedef struct {
     uint32_t available;
     uint32_t api_major;
@@ -2555,4 +2577,51 @@ uint64_t pora_vulkan_device_name(uint8_t *dst, size_t dst_len) {
     if (len > dst_len) len = dst_len;
     if (dst && len > 0) memcpy(dst, msg, len);
     return (uint64_t)len;
+}
+
+// Phase 7.0 Frozen Cross-OS Interactive Windowing FFI Stubs (implemented in WS-7A via dlopen Wayland/X11 + headless CI fallback).
+uint64_t pora_vulkan_win_open(
+    uint32_t width,
+    uint32_t height,
+    const char *title,
+    const char *shader_dir,
+    uint32_t flags
+) {
+    (void)width; (void)height; (void)title; (void)shader_dir; (void)flags;
+    return 0;
+}
+
+int32_t pora_vulkan_win_poll(uint64_t win_handle, PoraVulkanWindowInput *out_input) {
+    (void)win_handle;
+    if (!out_input) return -1;
+    memset(out_input, 0, sizeof(*out_input));
+    out_input->quit_requested = 1u;
+    return -99;
+}
+
+int32_t pora_vulkan_win_present(
+    uint64_t win_handle,
+    const FrameUniforms *uniforms,
+    const DrawInstance *instances,
+    size_t instance_count,
+    const PointLightGpu *lights,
+    size_t light_count,
+    PoraVulkanRenderStats *out_stats
+) {
+    (void)win_handle; (void)uniforms; (void)instances; (void)instance_count;
+    (void)lights; (void)light_count;
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->status = -99;
+    }
+    return -99;
+}
+
+void pora_vulkan_win_close(uint64_t win_handle) {
+    (void)win_handle;
+}
+
+uint32_t pora_vulkan_win_backend_kind(uint64_t win_handle) {
+    (void)win_handle;
+    return PORA_VK_WIN_BACKEND_NONE;
 }

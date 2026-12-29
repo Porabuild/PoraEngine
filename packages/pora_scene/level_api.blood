@@ -1,0 +1,821 @@
+/// Wave 7 Frozen Declarative Level, Biome & Prefab Contract (`packages/pora_scene/level_api.blood`).
+/// Pure Blood (`caps: []`), zero C FFI, zero JSON parser dependency — safe for compact `wasm32`
+/// (`<= 256 KB`) and deterministic Blood VM tape fuzzing (`--engine vm --fuzz 40`).
+///
+/// Frozen in Phase 7.0 so WS-7B (`level_loader.blood`, `sunken_crypt.blood`) and WS-7C
+/// (`pora_load_level`, `pora_spawn_prefab`, `pora_export_scene`, `--biome`, browser biome switch)
+/// build against one exact, collision-free API. See `docs/WAVE7_ABI_CONTRACT.md`.
+namespace pora_scene
+
+/// Declarative LevelSpec JSON schema version frozen in Wave 7.
+pub const LEVEL_SPEC_VERSION: u32 = 1u32
+
+/// Maximum declarative prefab placements per `LevelSpec` (keeps bounded zero-stall loading).
+pub const MAX_LEVEL_PREFABS: u32 = 256u32
+
+/// Canonical numeric `BiomeKind` identifiers (used by WASM32 & CLI/MCP ABI).
+pub const BIOME_ID_EDAY_COURTYARD: u32 = 0u32
+pub const BIOME_ID_SUNKEN_CRYPT: u32 = 1u32
+pub const BIOME_COUNT: u32 = 2u32
+
+/// Canonical numeric `RenderQualityPreset` identifiers (packed into `FrameUniforms.reserved0.z` bit 2).
+pub const QUALITY_ID_ULTRA_AAA: u32 = 0u32
+pub const QUALITY_ID_COMPETITIVE_ESPORTS: u32 = 1u32
+pub const QUALITY_COUNT: u32 = 2u32
+
+/// Additive telemetry bit (`bit 13`) set by native GPU backends when `CompetitiveEsports` fast path runs.
+/// Keeps `packages/pora_rhi/rhi.blood` (Wave 6 `render_flags` bits `0..12`) 100% unchanged.
+pub const PORA_FLAG_COMPETITIVE_ESPORTS: u32 = 8192u32
+
+/// Canonical count of frozen `PrefabKind` variants.
+pub const PREFAB_KIND_COUNT: u32 = 11u32
+
+/// Sentinel value in `PrefabPlacement.material_override` meaning "use `PrefabKind.default_material`".
+pub const PREFAB_MAT_DEFAULT: u8 = 255u8
+
+/// Bitflags for `PrefabPlacement.flags`.
+pub const PREFAB_FLAG_SOLID: u16 = 1u16
+pub const PREFAB_FLAG_DESTRUCTIBLE: u16 = 2u16
+pub const PREFAB_FLAG_SKYLINE: u16 = 4u16
+pub const PREFAB_FLAG_NO_LIGHT: u16 = 8u16
+pub const PREFAB_FLAG_SNAP_GROUND: u16 = 16u16
+pub const PREFAB_FLAG_EXACT_Y: u16 = 32u16
+pub const PREFAB_FLAG_MATERIAL_OVERRIDE: u16 = 64u16
+pub const PREFAB_FLAG_LIGHT_OVERRIDE: u16 = 128u16
+
+/// Supported playable arena biomes in Wave 7 (`0 = EdayCourtyard`, `1 = SunkenCrypt`).
+@derive(Copy, Eq, Show)
+pub enum BiomeKind {
+    /// Default Gears of War: E-Day ruined cathedral-fortress courtyard (canonical 4-backend parity arena).
+    EdayCourtyard
+    /// Subterranean flooded Gothic catacomb arena with bioluminescent crypt lanterns & mossy stone.
+    SunkenCrypt
+}
+
+pub fn BiomeKind.to_u32(b: BiomeKind) -> u32 {
+    match b {
+        .EdayCourtyard => BIOME_ID_EDAY_COURTYARD
+        .SunkenCrypt => BIOME_ID_SUNKEN_CRYPT
+    }
+}
+
+pub fn BiomeKind.from_u32(id: u32) -> BiomeKind {
+    if id == BIOME_ID_SUNKEN_CRYPT { .SunkenCrypt } else { .EdayCourtyard }
+}
+
+pub fn BiomeKind.name(b: BiomeKind) -> str {
+    match b {
+        .EdayCourtyard => "eday_courtyard"
+        .SunkenCrypt => "sunken_crypt"
+    }
+}
+
+pub fn BiomeKind.display_name(b: BiomeKind) -> str {
+    match b {
+        .EdayCourtyard => "E-Day Cathedral Courtyard"
+        .SunkenCrypt => "Sunken Crypt Catacombs"
+    }
+}
+
+pub fn BiomeKind.from_name(s: str) -> Option<BiomeKind> {
+    let t = s.trim()
+    if t == "eday_courtyard" || t == "eday" || t == "courtyard" || t == "default" || t == "0" {
+        .Some(.EdayCourtyard)
+    } else if t == "sunken_crypt" || t == "crypt" || t == "sunken" || t == "catacombs" || t == "1" {
+        .Some(.SunkenCrypt)
+    } else {
+        .None
+    }
+}
+
+pub fn BiomeKind.default_weather(b: BiomeKind) -> WeatherPreset {
+    match b {
+        .EdayCourtyard => .StormDusk
+        .SunkenCrypt => .OvercastRain
+    }
+}
+
+pub fn BiomeKind.default_arena_half_m(b: BiomeKind) -> f32 {
+    match b {
+        .EdayCourtyard => 19.4f32
+        .SunkenCrypt => 19.4f32
+    }
+}
+
+/// Wave 7 Render Quality Preset (`0 = UltraAAA` default 9-pass parity path; `1 = CompetitiveEsports`
+/// ultra-low-latency fast path skipping heavy non-competitive post bloat for `<= 2.0 ms` / `500+ FPS` 1080p).
+/// Packed cleanly into bit 2 (`+ 4.0f`) of `FrameUniforms.reserved0.z` with 100% Wave 6 backwards compatibility
+/// (zero change to 320B `FrameUniforms` or 4-backend `boxes=[]` when `UltraAAA` is active).
+@derive(Copy, Eq, Show)
+pub enum RenderQualityPreset {
+    /// Full 9-pass Wave 6/7 cinematic pipeline (VSM + ReSTIR + RC GI/GTAO + HW/SW RT + SSR + Bloom + AgX).
+    UltraAAA
+    /// Ultra-low-latency competitive fast path (Mega Cull + fast VSM + direct PBR + skinning + crisp AgX/RCAS, `<= 2.0 ms`).
+    CompetitiveEsports
+}
+
+pub fn RenderQualityPreset.to_u32(q: RenderQualityPreset) -> u32 {
+    match q {
+        .UltraAAA => QUALITY_ID_ULTRA_AAA
+        .CompetitiveEsports => QUALITY_ID_COMPETITIVE_ESPORTS
+    }
+}
+
+pub fn RenderQualityPreset.from_u32(id: u32) -> RenderQualityPreset {
+    if id == QUALITY_ID_COMPETITIVE_ESPORTS { .CompetitiveEsports } else { .UltraAAA }
+}
+
+pub fn RenderQualityPreset.name(q: RenderQualityPreset) -> str {
+    match q {
+        .UltraAAA => "ultra_aaa"
+        .CompetitiveEsports => "competitive_esports"
+    }
+}
+
+pub fn RenderQualityPreset.display_name(q: RenderQualityPreset) -> str {
+    match q {
+        .UltraAAA => "Ultra AAA (9-Pass Cinematic)"
+        .CompetitiveEsports => "Competitive Esports (500+ FPS)"
+    }
+}
+
+pub fn RenderQualityPreset.from_name(s: str) -> Option<RenderQualityPreset> {
+    let t = s.trim()
+    if t == "ultra_aaa" || t == "ultra" || t == "aaa" || t == "cinematic" || t == "0" {
+        .Some(.UltraAAA)
+    } else if t == "competitive_esports" || t == "esports" || t == "competitive" || t == "fast" || t == "1" {
+        .Some(.CompetitiveEsports)
+    } else {
+        .None
+    }
+}
+
+pub fn RenderQualityPreset.target_gpu_budget_us(q: RenderQualityPreset) -> u32 {
+    match q {
+        .UltraAAA => 5500u32
+        .CompetitiveEsports => 2000u32
+    }
+}
+
+/// Packs `(dt_s [0.0, 0.5], rt_policy [0..3], quality [0..1])` into `FrameUniforms.reserved0.z`.
+/// When `quality == .UltraAAA`, output is bit-for-bit identical to `pora_rhi.pack_dt_rt_policy(dt_s, rt_policy)`.
+pub fn pack_dt_rt_quality(dt_s: f32, rt_policy: u32, quality: RenderQualityPreset) -> f32 {
+    let dt = if dt_s < 0.0f32 { 0.0f32 } else if dt_s > 0.5f32 { 0.5f32 } else { dt_s }
+    let pol = if rt_policy > pora_rhi.RT_POLICY_OFF { pora_rhi.RT_POLICY_AUTO } else { rt_policy }
+    let qbit = quality.to_u32() << 2u32
+    (qbit | pol).to_f32() + dt
+}
+
+/// Unpacks Wave 7 `RenderQualityPreset` from bit 2 of `floor(max(reserved0.z, 0.0))`.
+pub fn unpack_quality_preset(reserved0_z: f32) -> RenderQualityPreset {
+    if reserved0_z < 0.0f32 { return .UltraAAA }
+    let z_int = std.f32.floor(reserved0_z).to_u32()
+    RenderQualityPreset.from_u32((z_int >> 2u32) & 1u32)
+}
+
+/// Unpacks Wave 6/7 `RT_POLICY_*` (`0..3`) from bits `0..1` of `floor(max(reserved0.z, 0.0))`.
+pub fn unpack_rt_policy_v7(reserved0_z: f32) -> u32 {
+    if reserved0_z < 0.0f32 { return pora_rhi.RT_POLICY_AUTO }
+    std.f32.floor(reserved0_z).to_u32() & 3u32
+}
+
+/// Zero-alloc helper applying `RenderQualityPreset` onto `FrameUniforms.reserved0.z` in-place
+/// while preserving existing `dt_s` and `rt_policy` bits.
+pub fn apply_quality_to_uniforms(mut u: pora_rhi.FrameUniforms, quality: RenderQualityPreset) {
+    let r0 = std.simd.f32x4.to_array(u.reserved0)
+    let dt = pora_rhi.unpack_dt_s(r0[2])
+    let pol = unpack_rt_policy_v7(r0[2])
+    let packed_z = pack_dt_rt_quality(dt, pol, quality)
+    u.reserved0 = std.simd.f32x4.from_array([r0[0], r0[1], packed_z, r0[3]])
+}
+
+/// Frozen 11-prefab declarative building block vocabulary for `LevelSpec v1` & `pora_spawn_prefab`.
+@derive(Copy, Eq, Show)
+pub enum PrefabKind {
+    FlutedColumn
+    GothicArch
+    OrnateBrazier
+    CoverWall
+    BannerStandard
+    RunicObelisk
+    CryptLantern
+    PerimeterBattlement
+    SkylineSpire
+    BlightSwarm
+    MagmaBrute
+}
+
+pub fn PrefabKind.to_u32(k: PrefabKind) -> u32 {
+    match k {
+        .FlutedColumn => 0u32
+        .GothicArch => 1u32
+        .OrnateBrazier => 2u32
+        .CoverWall => 3u32
+        .BannerStandard => 4u32
+        .RunicObelisk => 5u32
+        .CryptLantern => 6u32
+        .PerimeterBattlement => 7u32
+        .SkylineSpire => 8u32
+        .BlightSwarm => 9u32
+        .MagmaBrute => 10u32
+    }
+}
+
+pub fn PrefabKind.from_u32(v: u32) -> Option<PrefabKind> {
+    if v == 0u32 { .Some(.FlutedColumn) }
+    else if v == 1u32 { .Some(.GothicArch) }
+    else if v == 2u32 { .Some(.OrnateBrazier) }
+    else if v == 3u32 { .Some(.CoverWall) }
+    else if v == 4u32 { .Some(.BannerStandard) }
+    else if v == 5u32 { .Some(.RunicObelisk) }
+    else if v == 6u32 { .Some(.CryptLantern) }
+    else if v == 7u32 { .Some(.PerimeterBattlement) }
+    else if v == 8u32 { .Some(.SkylineSpire) }
+    else if v == 9u32 { .Some(.BlightSwarm) }
+    else if v == 10u32 { .Some(.MagmaBrute) }
+    else { .None }
+}
+
+pub fn PrefabKind.name(k: PrefabKind) -> str {
+    match k {
+        .FlutedColumn => "fluted_column"
+        .GothicArch => "gothic_arch"
+        .OrnateBrazier => "ornate_brazier"
+        .CoverWall => "cover_wall"
+        .BannerStandard => "banner_standard"
+        .RunicObelisk => "runic_obelisk"
+        .CryptLantern => "crypt_lantern"
+        .PerimeterBattlement => "perimeter_battlement"
+        .SkylineSpire => "skyline_spire"
+        .BlightSwarm => "blight_swarm"
+        .MagmaBrute => "magma_brute"
+    }
+}
+
+pub fn PrefabKind.from_name(s: str) -> Option<PrefabKind> {
+    let t = s.trim()
+    if t == "fluted_column" || t == "column" || t == "pillar" { .Some(.FlutedColumn) }
+    else if t == "gothic_arch" || t == "arch" || t == "portal_arch" { .Some(.GothicArch) }
+    else if t == "ornate_brazier" || t == "brazier" { .Some(.OrnateBrazier) }
+    else if t == "cover_wall" || t == "cover" || t == "cover_block" || t == "masonry_wall" { .Some(.CoverWall) }
+    else if t == "banner_standard" || t == "banner" { .Some(.BannerStandard) }
+    else if t == "runic_obelisk" || t == "obelisk" { .Some(.RunicObelisk) }
+    else if t == "crypt_lantern" || t == "lantern" { .Some(.CryptLantern) }
+    else if t == "perimeter_battlement" || t == "battlement" { .Some(.PerimeterBattlement) }
+    else if t == "skyline_spire" || t == "spire" { .Some(.SkylineSpire) }
+    else if t == "blight_swarm" || t == "swarm" { .Some(.BlightSwarm) }
+    else if t == "magma_brute" || t == "brute" { .Some(.MagmaBrute) }
+    else { .None }
+}
+
+pub fn PrefabKind.is_enemy(k: PrefabKind) -> bool {
+    match k {
+        .BlightSwarm | .MagmaBrute => true
+        .FlutedColumn | .GothicArch | .OrnateBrazier | .CoverWall | .BannerStandard
+            | .RunicObelisk | .CryptLantern | .PerimeterBattlement | .SkylineSpire => false
+    }
+}
+
+pub fn PrefabKind.is_destructible_cover(k: PrefabKind) -> bool {
+    k == .CoverWall
+}
+
+pub fn PrefabKind.is_skyline(k: PrefabKind) -> bool {
+    k == .SkylineSpire
+}
+
+pub fn PrefabKind.is_solid_prop(k: PrefabKind) -> bool {
+    match k {
+        .SkylineSpire | .BlightSwarm | .MagmaBrute => false
+        .FlutedColumn | .GothicArch | .OrnateBrazier | .CoverWall | .BannerStandard
+            | .RunicObelisk | .CryptLantern | .PerimeterBattlement => true
+    }
+}
+
+/// Maps each frozen `PrefabKind` to its canonical cooked `pora_assets.MESH_ID_*` (zero new GPU mesh slots).
+pub fn PrefabKind.default_mesh_id(k: PrefabKind) -> u32 {
+    match k {
+        .FlutedColumn => pora_assets.MESH_ID_FLUTED_COLUMN
+        .GothicArch => pora_assets.MESH_ID_GOTHIC_ARCH
+        .OrnateBrazier => pora_assets.MESH_ID_ORNATE_BRAZIER
+        .CoverWall => pora_assets.MESH_ID_MASONRY_RUIN_WALL
+        .BannerStandard => pora_assets.MESH_ID_BANNER_STANDARD
+        .RunicObelisk => pora_assets.MESH_ID_RUNIC_OBELISK
+        .CryptLantern => pora_assets.MESH_ID_ORNATE_BRAZIER
+        .PerimeterBattlement => pora_assets.MESH_ID_PERIMETER_BATTLEMENT
+        .SkylineSpire => pora_assets.MESH_ID_SKYLINE_SPIRE
+        .BlightSwarm => pora_assets.MESH_ID_BLIGHT_SWARM
+        .MagmaBrute => pora_assets.MESH_ID_MAGMA_BRUTE
+    }
+}
+
+pub fn PrefabKind.default_scene_mesh_kind(k: PrefabKind) -> MeshKind {
+    match k {
+        .FlutedColumn | .SkylineSpire => .Column
+        .RunicObelisk => .Crystal
+        .BlightSwarm | .MagmaBrute => .Capsule
+        .GothicArch | .OrnateBrazier | .CoverWall | .BannerStandard
+            | .CryptLantern | .PerimeterBattlement => .Box
+    }
+}
+
+/// Calibrated metric `(scale_x, scale_y, scale_z)` matching `arena_architecture.blood`.
+pub fn PrefabKind.default_scale(k: PrefabKind) -> pora_math.Vec3 {
+    match k {
+        .FlutedColumn => pora_math.Vec3.new(1.45f32, 5.60f32, 1.45f32)
+        .GothicArch => pora_math.Vec3.new(5.40f32, 6.40f32, 1.50f32)
+        .OrnateBrazier => pora_math.Vec3.new(1.15f32, 1.65f32, 1.15f32)
+        .CoverWall => pora_math.Vec3.new(3.10f32, 1.55f32, 0.88f32)
+        .BannerStandard => pora_math.Vec3.new(1.05f32, 3.60f32, 0.35f32)
+        .RunicObelisk => pora_math.Vec3.new(1.25f32, 4.20f32, 1.25f32)
+        .CryptLantern => pora_math.Vec3.new(0.85f32, 2.25f32, 0.85f32)
+        .PerimeterBattlement => pora_math.Vec3.new(5.60f32, 4.10f32, 1.65f32)
+        .SkylineSpire => pora_math.Vec3.new(5.80f32, 22.0f32, 5.80f32)
+        .BlightSwarm => pora_math.Vec3.new(0.95f32, 1.32f32, 0.95f32)
+        .MagmaBrute => pora_math.Vec3.new(1.55f32, 1.92f32, 1.55f32)
+    }
+}
+
+pub fn PrefabKind.default_material(k: PrefabKind) -> OpenPbrMaterial {
+    match k {
+        .FlutedColumn | .GothicArch | .CoverWall | .PerimeterBattlement => OPENPBR_WEATHERED_LIMESTONE
+        .OrnateBrazier => OPENPBR_TARNISHED_BRONZE
+        .BannerStandard => OPENPBR_FORGED_IRON
+        .RunicObelisk => OPENPBR_VANGUARD_VISOR_ARC
+        .CryptLantern => OPENPBR_AETHER_SHARD
+        .SkylineSpire => OPENPBR_OBSIDIAN_MONOLITH
+        .BlightSwarm => OPENPBR_BLIGHT_CHITIN
+        .MagmaBrute => OPENPBR_MOLTEN_MAGMA
+    }
+}
+
+/// Default attached point light `(r, g, b, intensity, radius_m)` for each prefab (`intensity == 0` = unlit).
+pub fn PrefabKind.default_light(k: PrefabKind) -> (f32, f32, f32, f32, f32) {
+    match k {
+        .OrnateBrazier => (1.0f32, 0.48f32, 0.14f32, 22.0f32, 16.0f32)
+        .CryptLantern => (0.14f32, 0.96f32, 0.72f32, 18.0f32, 14.0f32)
+        .RunicObelisk => (0.22f32, 0.86f32, 1.0f32, 26.0f32, 20.0f32)
+        .FlutedColumn => (0.96f32, 0.58f32, 0.24f32, 3.8f32, 8.0f32)
+        .GothicArch => (0.98f32, 0.52f32, 0.18f32, 7.5f32, 11.0f32)
+        .CoverWall | .BannerStandard | .PerimeterBattlement | .SkylineSpire
+            | .BlightSwarm | .MagmaBrute => (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+/// Resolves an `OpenPbrMaterialClass` numeric ID (`0..=18`) to its calibrated `OpenPbrMaterial`.
+pub fn openpbr_material_from_u8(id: u8) -> Option<OpenPbrMaterial> {
+    if id == 0u8 { .Some(OPENPBR_WET_BASALT_COBBLESTONE) }
+    else if id == 1u8 { .Some(OPENPBR_WEATHERED_LIMESTONE) }
+    else if id == 2u8 { .Some(OPENPBR_TARNISHED_BRONZE) }
+    else if id == 3u8 { .Some(OPENPBR_FORGED_IRON) }
+    else if id == 4u8 { .Some(OPENPBR_CERAMITE_ARMOR) }
+    else if id == 5u8 { .Some(OPENPBR_VANGUARD_VISOR_ARC) }
+    else if id == 6u8 { .Some(OPENPBR_BLIGHT_CHITIN) }
+    else if id == 7u8 { .Some(OPENPBR_MOLTEN_MAGMA) }
+    else if id == 8u8 { .Some(OPENPBR_OBSIDIAN_MONOLITH) }
+    else if id == 9u8 { .Some(OPENPBR_TATTERED_CRIMSON_CLOTH) }
+    else if id == 10u8 { .Some(OPENPBR_ROYAL_AZURE_CLOTH) }
+    else if id == 11u8 { .Some(OPENPBR_BRAZIER_EMBER) }
+    else if id == 12u8 { .Some(OPENPBR_AETHER_SHARD) }
+    else if id == 13u8 { .Some(OPENPBR_SENTINEL_CERAMITE_ARMOR) }
+    else if id == 14u8 { .Some(OPENPBR_SENTINEL_VISOR_GOLD) }
+    else if id == 15u8 { .Some(OPENPBR_MUZZLE_FLASH_CYAN) }
+    else if id == 16u8 { .Some(OPENPBR_MUZZLE_FLASH_GOLD) }
+    else if id == 17u8 { .Some(OPENPBR_PLASMA_TRAIL) }
+    else if id == 18u8 { .Some(OPENPBR_SCORCH_DECAL) }
+    else { .None }
+}
+
+/// Compact declarative prefab placement descriptor (`56 bytes <= 64B` `Copy` lint invariant).
+/// - `scale_x/y/z <= 0.0` falls back to `kind.default_scale()`.
+/// - `material_override == PREFAB_MAT_DEFAULT (255)` falls back to `kind.default_material()`.
+/// - `flags` controls ground snapping, solid collision, destructible cover, skyline, and light overrides.
+@derive(Copy, Eq, Show)
+pub struct PrefabPlacement {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw_deg: f32
+    pub scale_x: f32
+    pub scale_y: f32
+    pub scale_z: f32
+    pub light_r: f32
+    pub light_g: f32
+    pub light_b: f32
+    pub light_intensity: f32
+    pub light_radius: f32
+    pub tag_id: u32
+    pub flags: u16
+    pub material_override: u8
+    pub kind: PrefabKind
+}
+
+pub fn PrefabPlacement.at(kind: PrefabKind, x: f32, z: f32, yaw_deg: f32) -> PrefabPlacement {
+    let f: u16 = PREFAB_FLAG_SNAP_GROUND
+        | (if kind.is_solid_prop() { PREFAB_FLAG_SOLID } else { 0u16 })
+        | (if kind.is_destructible_cover() { PREFAB_FLAG_DESTRUCTIBLE } else { 0u16 })
+        | (if kind.is_skyline() { PREFAB_FLAG_SKYLINE } else { 0u16 })
+    PrefabPlacement {
+        x,
+        y: 0.0f32,
+        z,
+        yaw_deg,
+        scale_x: 0.0f32,
+        scale_y: 0.0f32,
+        scale_z: 0.0f32,
+        light_r: 0.0f32,
+        light_g: 0.0f32,
+        light_b: 0.0f32,
+        light_intensity: 0.0f32,
+        light_radius: 0.0f32,
+        tag_id: 0u32,
+        flags: f,
+        material_override: PREFAB_MAT_DEFAULT,
+        kind,
+    }
+}
+
+pub fn PrefabPlacement.at_world(kind: PrefabKind, x: f32, y: f32, z: f32, yaw_deg: f32) -> PrefabPlacement {
+    let p = PrefabPlacement.at(kind, x, z, yaw_deg)
+    p.y = y
+    p.flags = (p.flags & (~PREFAB_FLAG_SNAP_GROUND)) | PREFAB_FLAG_EXACT_Y
+    p
+}
+
+pub fn PrefabPlacement.with_scale(p: PrefabPlacement, sx: f32, sy: f32, sz: f32) -> PrefabPlacement {
+    let out = p
+    out.scale_x = sx
+    out.scale_y = sy
+    out.scale_z = sz
+    out
+}
+
+pub fn PrefabPlacement.with_material(p: PrefabPlacement, mat_class: OpenPbrMaterialClass) -> PrefabPlacement {
+    let out = p
+    out.material_override = mat_class.to_u32().to_u8()
+    out.flags = out.flags | PREFAB_FLAG_MATERIAL_OVERRIDE
+    out
+}
+
+pub fn PrefabPlacement.with_light(
+    p: PrefabPlacement,
+    r: f32, g: f32, b: f32, intensity: f32, radius: f32,
+) -> PrefabPlacement {
+    let out = p
+    out.light_r = r
+    out.light_g = g
+    out.light_b = b
+    out.light_intensity = intensity
+    out.light_radius = radius
+    out.flags = (out.flags & (~PREFAB_FLAG_NO_LIGHT)) | PREFAB_FLAG_LIGHT_OVERRIDE
+    out
+}
+
+pub fn PrefabPlacement.without_light(p: PrefabPlacement) -> PrefabPlacement {
+    let out = p
+    out.light_intensity = 0.0f32
+    out.light_radius = 0.0f32
+    out.flags = (out.flags & (~PREFAB_FLAG_LIGHT_OVERRIDE)) | PREFAB_FLAG_NO_LIGHT
+    out
+}
+
+pub fn PrefabPlacement.with_tag(p: PrefabPlacement, tag_id: u32) -> PrefabPlacement {
+    let out = p
+    out.tag_id = tag_id
+    out
+}
+
+pub fn PrefabPlacement.has_flag(p: PrefabPlacement, bit: u16) -> bool {
+    (p.flags & bit) != 0u16
+}
+
+pub fn PrefabPlacement.yaw_rad(p: PrefabPlacement) -> f32 {
+    p.yaw_deg * 0.0174532925f32
+}
+
+pub fn PrefabPlacement.resolved_scale(p: PrefabPlacement) -> pora_math.Vec3 {
+    let d = p.kind.default_scale()
+    pora_math.Vec3.new(
+        if p.scale_x > 0.01f32 { p.scale_x } else { d.x },
+        if p.scale_y > 0.01f32 { p.scale_y } else { d.y },
+        if p.scale_z > 0.01f32 { p.scale_z } else { d.z },
+    )
+}
+
+pub fn PrefabPlacement.resolved_material(p: PrefabPlacement) -> OpenPbrMaterial {
+    if p.has_flag(PREFAB_FLAG_MATERIAL_OVERRIDE) && p.material_override != PREFAB_MAT_DEFAULT {
+        match openpbr_material_from_u8(p.material_override) {
+            .Some(m) => return m
+            .None => {}
+        }
+    }
+    p.kind.default_material()
+}
+
+pub fn PrefabPlacement.resolved_light(p: PrefabPlacement) -> (f32, f32, f32, f32, f32) {
+    if p.has_flag(PREFAB_FLAG_NO_LIGHT) {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    if p.has_flag(PREFAB_FLAG_LIGHT_OVERRIDE) {
+        return (p.light_r, p.light_g, p.light_b, p.light_intensity, p.light_radius)
+    }
+    p.kind.default_light()
+}
+
+/// Declarative LevelSpec v1 in-memory IR shared by `level_loader.blood` (WS-7B) and MCP tools (WS-7C).
+pub struct LevelSpec {
+    pub version: u32
+    pub name: str
+    pub biome: BiomeKind
+    pub weather: WeatherPreset
+    pub seed: u64
+    pub arena_half_m: f32
+    pub hero_spawn_x: f32
+    pub hero_spawn_z: f32
+    pub initial_enemies: u32
+    pub placements: Vec<PrefabPlacement>
+}
+
+pub fn LevelSpec.default_for_biome(biome: BiomeKind, seed: u64) -> LevelSpec {
+    LevelSpec {
+        version: LEVEL_SPEC_VERSION,
+        name: biome.name(),
+        biome,
+        weather: biome.default_weather(),
+        seed,
+        arena_half_m: biome.default_arena_half_m(),
+        hero_spawn_x: 0.0f32,
+        hero_spawn_z: 5.4f32,
+        initial_enemies: 260u32,
+        placements: Vec.new(),
+    }
+}
+
+/// Outcome status returned by `pora_spawn_prefab` and declarative level placement validators.
+@derive(Copy, Eq, Show)
+pub enum LevelSpawnStatus {
+    Ok
+    OverlapRejected
+    OutOfBounds
+    LimitReached
+    InvalidPrefab
+}
+
+pub fn LevelSpawnStatus.name(s: LevelSpawnStatus) -> str {
+    match s {
+        .Ok => "ok"
+        .OverlapRejected => "overlap_rejected"
+        .OutOfBounds => "out_of_bounds"
+        .LimitReached => "limit_reached"
+        .InvalidPrefab => "invalid_prefab"
+    }
+}
+
+/// Compact deterministic result from spawning a single `PrefabPlacement` (`<= 64B` `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LevelSpawnResult {
+    pub world_x: f32
+    pub world_y: f32
+    pub world_z: f32
+    pub yaw_deg: f32
+    pub collider_radius: f32
+    pub overlap_depth_m: f32
+    pub placement_index: u32
+    pub entity_id: u32
+    pub ok: bool
+    pub is_enemy: bool
+    pub snapped_to_ground: bool
+    pub status: LevelSpawnStatus
+    pub kind: PrefabKind
+}
+
+pub fn LevelSpawnResult.spawned(
+    kind: PrefabKind,
+    placement_index: u32,
+    entity_id: u32,
+    world_x: f32,
+    world_y: f32,
+    world_z: f32,
+    yaw_deg: f32,
+    collider_radius: f32,
+    snapped_to_ground: bool,
+) -> LevelSpawnResult {
+    LevelSpawnResult {
+        world_x,
+        world_y,
+        world_z,
+        yaw_deg,
+        collider_radius,
+        overlap_depth_m: 0.0f32,
+        placement_index,
+        entity_id,
+        ok: true,
+        is_enemy: kind.is_enemy(),
+        snapped_to_ground,
+        status: .Ok,
+        kind,
+    }
+}
+
+pub fn LevelSpawnResult.rejected(
+    kind: PrefabKind,
+    status: LevelSpawnStatus,
+    world_x: f32,
+    world_y: f32,
+    world_z: f32,
+    yaw_deg: f32,
+    overlap_depth_m: f32,
+) -> LevelSpawnResult {
+    LevelSpawnResult {
+        world_x,
+        world_y,
+        world_z,
+        yaw_deg,
+        collider_radius: 0.0f32,
+        overlap_depth_m,
+        placement_index: 0u32,
+        entity_id: 0u32,
+        ok: false,
+        is_enemy: kind.is_enemy(),
+        snapped_to_ground: false,
+        status,
+        kind,
+    }
+}
+
+/// Compact deterministic summary of a loaded & linted level (`<= 64B` `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LevelSummary {
+    pub seed: u64
+    pub arena_half_m: f32
+    pub hero_spawn_x: f32
+    pub hero_spawn_z: f32
+    pub prop_count: u32
+    pub solid_prop_count: u32
+    pub cover_count: u32
+    pub light_count: u32
+    pub skyline_count: u32
+    pub enemy_spawn_count: u32
+    pub lint_finding_count: u16
+    pub reachable_landmarks: u16
+    pub total_landmarks: u16
+    pub biome: BiomeKind
+    pub weather: WeatherPreset
+    pub lint_passed: bool
+}
+
+pub fn LevelSummary.empty(biome: BiomeKind, seed: u64) -> LevelSummary {
+    LevelSummary {
+        seed,
+        arena_half_m: biome.default_arena_half_m(),
+        hero_spawn_x: 0.0f32,
+        hero_spawn_z: 5.4f32,
+        prop_count: 0u32,
+        solid_prop_count: 0u32,
+        cover_count: 0u32,
+        light_count: 0u32,
+        skyline_count: 0u32,
+        enemy_spawn_count: 0u32,
+        lint_finding_count: 0u16,
+        reachable_landmarks: 0u16,
+        total_landmarks: 0u16,
+        biome,
+        weather: biome.default_weather(),
+        lint_passed: true,
+    }
+}
+
+pub fn LevelSummary.from_courtyard_bundle(
+    biome: BiomeKind,
+    weather: WeatherPreset,
+    seed: u64,
+    bundle: EdayCourtyardBundle,
+    enemy_spawn_count: u32,
+) -> LevelSummary {
+    let solid_cnt: u32 = 0u32
+    let cover_cnt: u32 = 0u32
+    for i in 0..bundle.props.len() {
+        if bundle.props[i].is_solid { solid_cnt += 1u32 }
+        if bundle.props[i].is_destructible_cover { cover_cnt += 1u32 }
+    }
+    let find_u16 = std.num.min(bundle.lint.findings.len(), 65535u64).to_u16()
+    let reach_u16 = std.num.min(bundle.lint.reachable_landmarks, 65535u32).to_u16()
+    let total_u16 = std.num.min(bundle.lint.total_landmarks, 65535u32).to_u16()
+    LevelSummary {
+        seed,
+        arena_half_m: bundle.arena_half_m,
+        hero_spawn_x: bundle.hero_spawn.x,
+        hero_spawn_z: bundle.hero_spawn.z,
+        prop_count: bundle.props.len().to_u32(),
+        solid_prop_count: solid_cnt,
+        cover_count: cover_cnt,
+        light_count: bundle.lint.light_count,
+        skyline_count: bundle.skyline_count,
+        enemy_spawn_count,
+        lint_finding_count: find_u16,
+        reachable_landmarks: reach_u16,
+        total_landmarks: total_u16,
+        biome,
+        weather,
+        lint_passed: bundle.lint.passed(),
+    }
+}
+
+test "Phase 7.0 level_api ABI sizes, BiomeKind, PrefabKind, and LevelSummary round-trips" {
+    // 1. Strict <= 64B Copy POD lint budget on every frozen Wave 7 value struct
+    assert std.mem.size_of<PrefabPlacement>() <= 64u64
+    assert std.mem.size_of<LevelSpawnResult>() <= 64u64
+    assert std.mem.size_of<LevelSummary>() <= 64u64
+
+    // 2. BiomeKind numeric & string round-trips
+    assert BiomeKind.EdayCourtyard.to_u32() == 0u32
+    assert BiomeKind.SunkenCrypt.to_u32() == 1u32
+    assert BiomeKind.from_u32(0u32) == .EdayCourtyard
+    assert BiomeKind.from_u32(1u32) == .SunkenCrypt
+    assert BiomeKind.from_name("eday_courtyard") == .Some(.EdayCourtyard)
+    assert BiomeKind.from_name("sunken_crypt") == .Some(.SunkenCrypt)
+    assert BiomeKind.from_name("invalid_biome") == .None
+    assert BiomeKind.EdayCourtyard.name() == "eday_courtyard"
+    assert BiomeKind.SunkenCrypt.name() == "sunken_crypt"
+
+    // 3. All 11 PrefabKind variants round-trip cleanly via u32 & name with valid scales/meshes
+    for i in 0..PREFAB_KIND_COUNT {
+        let k: PrefabKind = match PrefabKind.from_u32(i) {
+            .Some(v) => v
+            .None => {
+                assert false
+                .FlutedColumn
+            }
+        }
+        assert k.to_u32() == i
+        assert PrefabKind.from_name(k.name()) == .Some(k)
+        assert k.default_mesh_id() < pora_assets.COOKED_MESH_ASSET_COUNT
+        let sc = k.default_scale()
+        assert sc.x > 0.1f32 && sc.y > 0.1f32 && sc.z > 0.1f32
+    }
+    assert PrefabKind.from_u32(PREFAB_KIND_COUNT) == .None
+    assert PrefabKind.from_name("unknown_prefab") == .None
+    assert PrefabKind.BlightSwarm.is_enemy() && PrefabKind.MagmaBrute.is_enemy()
+    assert !PrefabKind.CryptLantern.is_enemy() && PrefabKind.CryptLantern.is_solid_prop()
+    assert PrefabKind.CoverWall.is_destructible_cover()
+
+    // 4. PrefabPlacement builder & overrides
+    let lantern = PrefabPlacement.at(.CryptLantern, 4.0f32, -6.0f32, 90.0f32)
+        .with_scale(0.9f32, 2.4f32, 0.9f32)
+        .with_material(.AetherShard)
+        .with_tag(77u32)
+    assert lantern.tag_id == 77u32
+    assert std.f32.abs(lantern.yaw_rad() - 1.5707963f32) < 1.0e-4f32
+    assert lantern.resolved_scale().y == 2.4f32
+    assert lantern.resolved_material().class_id == .AetherShard
+    let (_, lg, lb, li, lr) = lantern.resolved_light()
+    assert lg > 0.9f32 && lb > 0.6f32 && li > 10.0f32 && lr > 10.0f32
+    let unlit = lantern.without_light()
+    let (_, _, _, uli, _) = unlit.resolved_light()
+    assert uli == 0.0f32
+
+    // 5. LevelSpawnResult & LevelSummary construction
+    let ok_res = LevelSpawnResult.spawned(.CryptLantern, 3u32, 77u32, 4.0f32, 1.2f32, -6.0f32, 90.0f32, 0.45f32, true)
+    assert ok_res.ok && ok_res.status == .Ok && ok_res.snapped_to_ground && !ok_res.is_enemy
+    let rej_res = LevelSpawnResult.rejected(.FlutedColumn, .OverlapRejected, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.85f32)
+    assert !rej_res.ok && rej_res.status == .OverlapRejected && rej_res.overlap_depth_m > 0.8f32
+
+    let bundle = load_eday_courtyard_default()?
+    let sum = LevelSummary.from_courtyard_bundle(.EdayCourtyard, .StormDusk, 0xED47_2026u64, bundle, 260u32)
+    assert sum.lint_passed && sum.biome == .EdayCourtyard && sum.cover_count == 8u32 && sum.skyline_count == 16u32
+    assert sum.reachable_landmarks == 4u16 && sum.total_landmarks == 4u16 && sum.enemy_spawn_count == 260u32
+
+    // 6. RenderQualityPreset round-trips & bit-exact Wave 6 reserved0.z backwards compatibility
+    assert RenderQualityPreset.UltraAAA.to_u32() == 0u32
+    assert RenderQualityPreset.CompetitiveEsports.to_u32() == 1u32
+    assert RenderQualityPreset.from_u32(0u32) == .UltraAAA
+    assert RenderQualityPreset.from_u32(1u32) == .CompetitiveEsports
+    assert RenderQualityPreset.from_name("ultra_aaa") == .Some(.UltraAAA)
+    assert RenderQualityPreset.from_name("competitive_esports") == .Some(.CompetitiveEsports)
+    assert RenderQualityPreset.from_name("esports") == .Some(.CompetitiveEsports)
+    assert RenderQualityPreset.from_name("bogus_quality") == .None
+    assert RenderQualityPreset.CompetitiveEsports.target_gpu_budget_us() == 2000u32
+
+    let dt = 1.0f32 / 60.0f32
+    for pol in 0..4u32 {
+        let p_ultra = pack_dt_rt_quality(dt, pol, .UltraAAA)
+        assert p_ultra == pora_rhi.pack_dt_rt_policy(dt, pol)
+        assert unpack_quality_preset(p_ultra) == .UltraAAA
+        assert unpack_rt_policy_v7(p_ultra) == pol
+
+        let p_esp = pack_dt_rt_quality(dt, pol, .CompetitiveEsports)
+        assert unpack_quality_preset(p_esp) == .CompetitiveEsports
+        assert unpack_rt_policy_v7(p_esp) == pol
+        assert std.f32.abs(pora_rhi.unpack_dt_s(p_esp) - dt) < 1.0e-5f32
+    }
+
+    let u = pora_rhi.FrameUniforms.zeroed()
+    u.reserved0 = std.simd.f32x4.from_array([0.65f32, 0.0f32, pora_rhi.pack_dt_rt_policy(dt, pora_rhi.RT_POLICY_FORCE_SW_SDF), 20.0f32])
+    apply_quality_to_uniforms(mut u, .CompetitiveEsports)
+    let r0_after = std.simd.f32x4.to_array(u.reserved0)
+    assert unpack_quality_preset(r0_after[2]) == .CompetitiveEsports
+    assert unpack_rt_policy_v7(r0_after[2]) == pora_rhi.RT_POLICY_FORCE_SW_SDF
+    assert std.f32.abs(pora_rhi.unpack_dt_s(r0_after[2]) - dt) < 1.0e-5f32
+    apply_quality_to_uniforms(mut u, .UltraAAA)
+    assert unpack_quality_preset(std.simd.f32x4.to_array(u.reserved0)[2]) == .UltraAAA
+}

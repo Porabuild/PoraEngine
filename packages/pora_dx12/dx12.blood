@@ -76,6 +76,41 @@ pub fn Dx12RenderStats.zeroed(width: u32, height: u32) -> Dx12RenderStats {
     }
 }
 
+pub const DX_WIN_FLAG_ACTIVATE: u32 = 1u32
+pub const DX_WIN_FLAG_HEADLESS_OK: u32 = 2u32
+pub const DX_WIN_FLAG_VRR_TEARING: u32 = 4u32
+
+pub const DX_WIN_BACKEND_NONE: u32 = 0u32
+pub const DX_WIN_BACKEND_WIN32_VRR: u32 = 5u32
+pub const DX_WIN_BACKEND_HEADLESS: u32 = 6u32
+
+/// Cross-OS interactive window input packet (32 bytes, C-aligned, byte-identical to `pora_metal.WindowInput`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Dx12WindowInput {
+    pub move_x: f32
+    pub move_z: f32
+    pub dash: u32
+    pub diag_mode: u32
+    pub reload_requested: u32
+    pub quit_requested: u32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn Dx12WindowInput.zeroed(width: u32, height: u32) -> Dx12WindowInput {
+    Dx12WindowInput {
+        move_x: 0.0f32,
+        move_z: 0.0f32,
+        dash: 0u32,
+        diag_mode: 0u32,
+        reload_requested: 0u32,
+        quit_requested: 0u32,
+        width,
+        height,
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub enum Dx12Error {
     Unavailable
@@ -130,6 +165,23 @@ pub extern service NativeDx12 {
         mut out_stats: Dx12RenderStats,
     ) -> i32 = "pora_dx12_render_png"
     fn device_name(mut dst: [u8]) -> u64 = "pora_dx12_device_name"
+    fn win_open(
+        width: u32,
+        height: u32,
+        title: std.ffi.CStr,
+        shader_dir: std.ffi.CStr,
+        flags: u32,
+    ) -> u64 = "pora_dx12_win_open"
+    fn win_poll(handle: u64, mut out_input: Dx12WindowInput) -> i32 = "pora_dx12_win_poll"
+    fn win_present(
+        handle: u64,
+        uniforms: pora_rhi.FrameUniforms,
+        instances: [pora_rhi.DrawInstance],
+        lights: [pora_rhi.PointLightGpu],
+        mut out_stats: Dx12RenderStats,
+    ) -> i32 = "pora_dx12_win_present"
+    fn win_close(handle: u64) = "pora_dx12_win_close"
+    fn win_backend_kind(handle: u64) -> u32 = "pora_dx12_win_backend_kind"
 }
 
 pub fn probe_dx12() -> Dx12ProbeInfo needs { NativeDx12 } {
@@ -262,4 +314,71 @@ pub fn gpu_device_name() -> str needs { NativeDx12 } {
     let clamped = if n > 256u64 { 256u64 } else { n }
     let slice = buf.view_of()[0u64..clamped]
     try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "DirectX 12 GPU" }
+}
+
+/// Linear resource handle for a live Windows Win32 + DXGI 1.5 (`ALLOW_TEARING` VRR) or headless-CI DX12 swapchain window.
+/// Matches `pora_metal.MetalWindow` 1:1 so `pora play` drives all native OSes through one uniform session loop.
+pub linear struct Dx12Window {
+    priv handle: u64
+}
+
+pub fn Dx12Window.open_with_shaders(
+    width: u32,
+    height: u32,
+    title: str,
+    shader_dir: str,
+    flags: u32,
+) -> Dx12Window needs { NativeDx12 } fails { Dx12Error } {
+    provide { std.mem.Arena } {
+        let ctitle = try { std.ffi.CStr.from_str(title)? } catch { std.Malformed { .. } => fail .InvalidPath }
+        let csdir = try { std.ffi.CStr.from_str(shader_dir)? } catch { std.Malformed { .. } => fail .InvalidPath }
+        let h = NativeDx12.win_open(width, height, ctitle, csdir, flags)
+        if h == 0u64 { fail .Unavailable }
+        Dx12Window { handle: h }
+    }
+}
+
+pub fn Dx12Window.open(
+    width: u32,
+    height: u32,
+    title: str,
+    activate_app: bool,
+) -> Dx12Window needs { NativeDx12 } fails { Dx12Error } {
+    let flags = (if activate_app { DX_WIN_FLAG_ACTIVATE } else { 0u32 }) | DX_WIN_FLAG_HEADLESS_OK | DX_WIN_FLAG_VRR_TEARING
+    Dx12Window.open_with_shaders(width, height, title, "out/shaders", flags)?
+}
+
+pub fn Dx12Window.poll(w: Dx12Window) -> Dx12WindowInput needs { NativeDx12 } {
+    let inp = Dx12WindowInput.zeroed(1280u32, 720u32)
+    let _ = NativeDx12.win_poll(w.handle, mut inp)
+    inp
+}
+
+pub fn Dx12Window.present(
+    w: Dx12Window,
+    uniforms: pora_rhi.FrameUniforms,
+    instances: [pora_rhi.DrawInstance],
+    lights: [pora_rhi.PointLightGpu],
+) -> Dx12RenderStats needs { NativeDx12 } fails { Dx12Error } {
+    let stats = Dx12RenderStats.zeroed(0u32, 0u32)
+    let rc = NativeDx12.win_present(w.handle, uniforms, instances, lights, mut stats)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+    stats
+}
+
+pub fn Dx12Window.backend_kind(w: Dx12Window) -> u32 needs { NativeDx12 } {
+    NativeDx12.win_backend_kind(w.handle)
+}
+
+pub fn Dx12Window.backend_name(w: Dx12Window) -> str needs { NativeDx12 } {
+    let k = NativeDx12.win_backend_kind(w.handle)
+    if k == DX_WIN_BACKEND_WIN32_VRR { "win32_dxgi_vrr" }
+    else if k == DX_WIN_BACKEND_HEADLESS { "headless_fallback" }
+    else { "unavailable" }
+}
+
+pub fn Dx12Window.close(move w: Dx12Window) needs { NativeDx12 } {
+    let Dx12Window { handle } = move w
+    NativeDx12.win_close(handle)
 }
