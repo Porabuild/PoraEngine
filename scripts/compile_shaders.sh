@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compiles ALL 6 single-source Khronos Slang Wave 4 GPU Pipeline shader modules (17 entry points)
+# Compiles ALL 6 single-source Khronos Slang Wave 4 GPU Pipeline shader modules (19 entry points)
 # to ALL 4 GPU targets:
 #   1. SPIR-V 1.6 (Linux / Windows Vulkan 1.4)
 #   2. Metal Shading Language + .metallib binary archive (macOS / iOS Metal 4)
@@ -45,8 +45,8 @@ compile_slang_module() {
     entry_args+=(-entry "$ep")
   done
 
-  # 1. Vulkan SPIR-V 1.6
-  "$SLANGC" "$src" -I shaders -target spirv -profile spirv_1_6 -emit-spirv-directly \
+  # 1. Vulkan SPIR-V 1.6 (preserve explicit entry-point names even for single-entry modules!)
+  "$SLANGC" "$src" -I shaders -target spirv -profile spirv_1_6 -emit-spirv-directly -fvk-use-entrypoint-name \
     "${entry_args[@]}" -o "$OUT_DIR/${stem}.spv"
 
   # 2. Metal MSL (+ offline .metallib when Xcode MetalToolchain is installed)
@@ -107,10 +107,10 @@ else
   echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib; runtime MTLBinaryArchive cache active)"
 fi
 if [ -n "$DXC_BIN" ]; then
-  echo "  -> offline DXIL SM 6.6 bytecode built for all 17 entry points ($DXC_BIN)"
+  echo "  -> offline DXIL SM 6.6 bytecode built for all 19 entry points ($DXC_BIN)"
 else
   echo "  -> HLSL SM 6.6 emitted (install DXC / Windows SDK for offline .dxil)"
 fi
 
 ls -lh "$OUT_DIR"
-echo "=== Slang 4-target compilation PASSED (6 modules, 17 entry points) ==="
+echo "=== Slang 4-target compilation PASSED (6 modules, 19 entry points) ==="
