@@ -13,7 +13,7 @@ Package {
             c_sources: ["linux/pora_vulkan.c"]
             include_dirs: ["linux"]
             c_flags: ["-std=c23", "-Wall", "-Wextra"]
-            libs: ["optional=vulkan"]
+            libs: ["vulkan", "m"]
         }
         macos: Link {
             c_sources: ["linux/pora_vulkan.c"]
