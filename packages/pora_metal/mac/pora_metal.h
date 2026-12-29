@@ -211,6 +211,8 @@ _Static_assert(sizeof(PoraNbSvtBlockGpu) == 16, "NbSvtBlockGpu size must match B
 _Static_assert(sizeof(PoraNbSvtWeightsGpu) == 64, "NbSvtWeightsGpu size must match Blood 64B v8 ABI");
 _Static_assert(sizeof(PoraRenderStats) == 152, "RenderStats size must match Blood 152B v10 ABI");
 
+void pora_metal_set_world_seed(uint32_t seed_lo, uint32_t seed_hi);
+
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,
     size_t vertex_count,

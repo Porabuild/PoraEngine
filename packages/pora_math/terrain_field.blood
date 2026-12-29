@@ -206,9 +206,11 @@ pub fn terrain_height_seeded(biome_id: u32, world_seed: u64, x_in: f32, z_in: f3
         let path_k = 1.0f32 - smoothstep_asc(7.5f32, 14.5f32, std.f32.min(dc_sw, std.f32.min(dc_wb, dc_sb)))
         let open_k = std.f32.clamp(std.f32.max(std.f32.max(room_spawn, room_boss), std.f32.max(room_wing, path_k)), 0.0f32, 1.0f32)
 
-        // Subtle sunken obsidian moat channels flanking the spawn sanctuary (`-0.78m` < `-0.35m` water level)
-        let moat = 1.0f32 - smoothstep_asc(2.0f32, 6.5f32, std.f32.abs(ds - 11.5f32))
-        let carved_floor = 0.25f32 + fbm4(x * 0.04f32 + ox, z * 0.04f32 + oz, 2003u32 ^ sd) * 0.24f32 - moat * 0.92f32
+        // Seed-warped sunken obsidian alcove basins outside the starting courtyard (`-0.60m` < `-0.35m` water level)
+        let pool_n = fbm4(x * 0.055f32 + ox, z * 0.055f32 + oz, 2089u32 ^ sd)
+        let moat_ring = 1.0f32 - smoothstep_asc(2.5f32, 7.5f32, std.f32.abs(ds - (17.5f32 + pool_n * 5.5f32)))
+        let moat = moat_ring * smoothstep_asc(-0.20f32, 0.35f32, -pool_n)
+        let carved_floor = 0.25f32 + fbm4(x * 0.04f32 + ox, z * 0.04f32 + oz, 2003u32 ^ sd) * 0.24f32 - moat * 0.85f32
         let basalt_wall = 9.5f32 + ridged3(x * 0.015f32 + ox * 0.2f32, z * 0.015f32 + oz * 0.2f32, 2333u32 ^ sd) * 14.0f32
         let outer_k = smoothstep_asc(180.0f32, 265.0f32, r)
         let h_cat = std.f32.lerp(basalt_wall, carved_floor, open_k)

@@ -146,13 +146,12 @@ test "web bridge exports ArpgRollbackPeer co-op FFI, packet packing, checksum au
     let cgear = Vec.filled<u32>(88u64, 0u32)
     assert pora_web.pora_web_copy_buf_u32(h0, 2u32, 14u32, mut cgear.slice_mut(0u64, 88u64)) == 22u32
 
-    // 4-player co-op slot 3 creation & seeded terrain reheight helper
-    // (uses BIOME_SUNKEN_MIRE until WS-10C lifts the 2-biome clamp in rpg_sim.blood:124)
-    let h4 = pora_web.pora_web_coop_create(2026u32, 3u32 | (4u32 << 2u32) | (1u32 << 5u32))
+    // 4-player co-op slot 3 creation on BIOME_OBSIDIAN_CATACOMBS (`2`) & seeded terrain reheight helper
+    let h4 = pora_web.pora_web_coop_create(2026u32, 3u32 | (4u32 << 2u32) | (2u32 << 5u32))
     assert h4 != 0u64
     let h4_hud = Vec.filled<u32>(40u64, 0u32)
     assert pora_web.pora_web_copy_buf_u32(h4, 2u32, 13u32, mut h4_hud.slice_mut(0u64, 40u64)) == 40u32
-    assert h4_hud[1] == pora_math.BIOME_SUNKEN_MIRE && h4_hud[2] == 3u32
+    assert h4_hud[1] == pora_math.BIOME_OBSIDIAN_CATACOMBS && h4_hud[2] == 3u32
     assert pora_web.pora_web_free(h4, 1u32) == 1u32
 
     let tverts = [0.0f32, 99.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 8.0f32, 99.0f32, -6.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32]

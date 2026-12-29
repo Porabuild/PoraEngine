@@ -460,3 +460,69 @@ test "VRR low-latency pacer stays below VSync ceiling, uses 1-frame queue when f
     assert adv_gpu.pre_input_sleep_us >= 9000u64 && adv_gpu.pre_input_sleep_us <= 9800u64
     assert !adv_gpu.in_lfc_zone
 }
+
+test "GpuMeshPool replace_mesh_from_pool splices partial mesh into target slot while preserving pool count" {
+    let dst = pora_rhi.GpuMeshPool.new(32u64, 32u64, 8u64)
+    let v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    }
+    let cl = pora_rhi.MeshletClusterGpu {
+        bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+        index_lod_err: std.simd.f32x4.from_array([0.0f32, 3.0f32, 0.0f32, 0.0f32]),
+    }
+    for _ in 0u32..pora_rhi.W9_MESH_ASSET_COUNT {
+        let _ = dst.register_mesh([v, v, v], [0u32, 1u32, 2u32], [cl], 0u32)
+    }
+    assert dst.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT
+    let sw = pora_rhi.SkinWeightGpu {
+        j0: 1u32, j1: 0u32, j2: 0u32, j3: 0u32,
+        weights: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    }
+    dst.set_mesh_skin_weights(4u32, [sw, sw, sw])
+
+    let src = pora_rhi.GpuMeshPool.new(8u64, 8u64, 4u64)
+    let sv0 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([2.0f32, 0.0f32, -1.0f32, 0.0f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    }
+    let sv1 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([6.0f32, 0.0f32, -1.0f32, 1.0f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    }
+    let sv2 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([4.0f32, 4.0f32, 3.0f32, 0.5f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+    }
+    let _ = src.register_mesh([sv0, sv1, sv2], [0u32, 1u32, 2u32], [cl], 0u32)
+    let ncl = pora_rhi.NaniteClusterGpu {
+        cull_sphere: std.simd.f32x4.from_array([4.0f32, 2.0f32, 1.0f32, 4.0f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_sphere_err: std.simd.f32x4.from_array([4.0f32, 2.0f32, 1.0f32, 0.5f32]),
+        parent_sphere_err: std.simd.f32x4.from_array([4.0f32, 2.0f32, 1.0f32, 1.0e9f32]),
+        first_vertex: 0u32, first_tri: 0u32,
+        counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(1u32, 3u32, 0u32, 0u32),
+        radii_f16_packed: pora_rhi.pack_f16_ceil_u16(4.0f32) | (pora_rhi.pack_f16_ceil_u16(4.0f32) << 16u32),
+        group_id: 0u32, material_slot_tag: 0u32, mesh_id: 0u32,
+        cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT | pora_rhi.NANITE_CLUSTER_SKINNED,
+    }
+    src.set_mesh_nanite_dag(0u32, [sv0, sv1, sv2], [pora_rhi.pack_nanite_tri(0u32, 1u32, 2u32)], [ncl])
+
+    let ok = dst.replace_mesh_from_pool(pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR, src, 0u32, pora_rhi.NB_MAT_MOSSY_RUIN_STONE)
+    assert ok
+    assert dst.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT
+    assert dst.total_skin_weights() == dst.total_vertices()
+    let desc = dst.meshes[pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR.to_u64()]
+    assert desc.material_flags == pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    assert pora_rhi.unpack_nanite_cluster_count(desc.pad0) == 1u32
+    let nc = dst.nanite_clusters[pora_rhi.unpack_nanite_first_cluster(desc.pad0).to_u64()]
+    assert nc.mesh_id == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR
+    assert nc.material_slot_tag == pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    assert (nc.cluster_flags & pora_rhi.NANITE_CLUSTER_SKINNED) == 0u32
+    let ps = std.simd.f32x4.to_array(nc.parent_sphere_err)
+    assert ps[3] >= 1.0e9f32
+    let v0_n = std.simd.f32x4.to_array(dst.vertices[desc.first_vertex.to_u64()].pos_u)
+    assert std.f32.abs(v0_n[0] + 0.5f32) < 1.0e-4f32 && std.f32.abs(v0_n[1] + 0.5f32) < 1.0e-4f32 && std.f32.abs(v0_n[2] + 0.5f32) < 1.0e-4f32
+}

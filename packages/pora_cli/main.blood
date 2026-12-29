@@ -401,6 +401,26 @@ pub fn run_render_json_v10(
     seed_override: Option<u64>,
     asset_pack: str,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
+    run_render_json_v10_bytes(out_path, width, height, mode_name, warmup_ticks, initial_enemies, backend, spec, mut_cfg, quality, use_custom_level, weapon_kind, seed_override, asset_pack, [])
+}
+
+pub fn run_render_json_v10_bytes(
+    out_path: str,
+    width: u32,
+    height: u32,
+    mode_name: str,
+    warmup_ticks: u64,
+    initial_enemies: u32,
+    backend: str,
+    spec: pora_scene.LevelSpec,
+    mut_cfg: pora_scene.SceneMutationConfig,
+    quality: pora_scene.RenderQualityPreset,
+    use_custom_level: bool,
+    weapon_kind: u8,
+    seed_override: Option<u64>,
+    asset_pack: str,
+    asset_pack_bytes: [u8],
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
     let mode = parse_diag_mode(mode_name)
     let canon_mode = diag_mode_canonical_name(mode)
     let mode_id = mode.to_f32().to_u32()
@@ -409,6 +429,11 @@ pub fn run_render_json_v10(
         .None => if use_custom_level { spec.seed } else { 2026u64 }
     }
     let g = pora_game_survivors.ArenaGame.new_for_biome(spec.biome, seed, initial_enemies)
+    if asset_pack_bytes.len() > 0u64 {
+        if g.load_asset_pack_bytes(asset_pack_bytes) is .Err(pe) {
+            return "{\"ok\":false,\"error\":\"asset_pack load failed: ${json_escape(pe)}\"}"
+        }
+    }
     g.set_weapon_zero_alloc(weapon_kind)
     let _ = g.set_mutation(mut_cfg)
     let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
@@ -446,7 +471,7 @@ pub fn run_render_json_v10(
             let m = mt.last_metrics
             let final_nb = if st.nb_svt_vram_kb > 0u32 { st.nb_svt_vram_kb } else { ((g.nb_svt_vram_bytes + 1023u64) / 1024u64).to_u32() }
             let final_blas = if st.rt_blas_count > 0u32 { st.rt_blas_count } else { g.catalog.pool.mesh_count() }
-            let ppak_hits = g.world_bank.highlands.ppak_live_hits + g.world_bank.mire.ppak_live_hits
+            let ppak_hits = g.world_bank.highlands.ppak_live_hits + g.world_bank.mire.ppak_live_hits + g.world_bank.catacombs.ppak_live_hits
             let arpg_enemies = count_active_arpg_enemies(g.arpg)
             let wk_name = weapon_canonical_name(g.arpg.heroes[0].weapon_kind())
             "{\"ok\":true,\"backend\":\"${json_escape(res.backend)}\",\"gpu\":\"${json_escape(res.gpu)}\",\"biome\":\"${spec.biome.name()}\",\"location\":\"${spec.biome.name()}\",\"seed\":$seed,\"asset_pack\":\"${json_escape(asset_pack)}\",\"weapon\":\"$wk_name\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"$canon_mode\",\"mode_id\":$mode_id,\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"pcg_instances_emitted\":${st.pcg_instances_emitted},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us},\"pso_compiles\":${st.pso_compiles},\"clusters_drawn\":${st.clusters_drawn},\"clusters_culled\":${st.clusters_culled},\"vsm_cache_hit_pct\":${st.vsm_cache_hit_pct},\"vram_used_kb\":${st.vram_used_kb},\"render_flags\":${st.render_flags},\"pass_cull_us\":${st.pass_cull_us},\"pass_vsm_us\":${st.pass_vsm_us},\"pass_hiz_us\":${st.pass_hiz_us},\"pass_restir_us\":${st.pass_restir_us},\"pass_gi_ao_us\":${st.pass_gi_ao_us},\"pass_pbr_us\":${st.pass_pbr_us},\"pass_particles_us\":${st.pass_particles_us},\"pass_post_us\":${st.pass_post_us},\"pass_rt_us\":${st.pass_rt_us},\"rt_mode\":${st.rt_mode},\"rt_blas_count\":$final_blas,\"rt_tlas_instances\":${st.rt_tlas_instances},\"pass_nanite_sw_us\":${st.pass_nanite_sw_us},\"pass_nanite_hw_us\":${st.pass_nanite_hw_us},\"pass_tsr_us\":${st.pass_tsr_us},\"nanite_sw_clusters\":${st.nanite_sw_clusters},\"nanite_hw_clusters\":${st.nanite_hw_clusters},\"nanite_tris_drawn\":${st.nanite_tris_drawn},\"nb_svt_vram_kb\":$final_nb,\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mt_worker_threads\":$mt_threads,\"mt_jobs_executed\":${m.jobs_executed},\"mt_dispatches\":${m.dispatches_total},\"mt_steals\":${m.steals},\"mt_parallel_eval_us\":${m.parallel_eval_us}}"
@@ -734,10 +759,20 @@ pub fn main() -> u8 {
             if rcfg.has_cam_yaw { mut_cfg.cam_yaw_offset_deg = rcfg.cam_yaw_deg }
             if rcfg.has_cam_pitch { mut_cfg.cam_pitch_offset_deg = rcfg.cam_pitch_deg }
             let seed_opt: Option<u64> = if rcfg.has_seed { .Some(rcfg.seed) } else { .None }
-            let out = run_render_json_v10(
+            let pack_bytes = Vec.new<u8>()
+            if !rcfg.asset_pack.is_empty() {
+                match move (try std.sys.Fs.read(rcfg.asset_pack)) {
+                    .Ok(b) => pack_bytes = move b
+                    .Err(_) => {
+                        let _ = write_line("{\"ok\":false,\"error\":\"asset pack not found: ${json_escape(rcfg.asset_pack)}\"}")
+                        return 1u8
+                    }
+                }
+            }
+            let out = run_render_json_v10_bytes(
                 rcfg.out_path, rcfg.width, rcfg.height, rcfg.mode, rcfg.ticks,
                 spec.initial_enemies, rcfg.backend, spec, mut_cfg, quality, use_custom, weapon_kind,
-                seed_opt, rcfg.asset_pack,
+                seed_opt, rcfg.asset_pack, pack_bytes.view_of(),
             )
             let _ = write_line(out)
             return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }

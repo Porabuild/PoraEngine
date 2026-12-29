@@ -505,8 +505,8 @@ pub fn run_arpg_action_json(
 }
 
 /// CLI `pora import-glb <in.glb> <out.ppak> [--tile-res 256|512]` & MCP #21 `pora_import_glb`.
-/// Phase 10.5 merge note (WS-10A): swap the cooker call site below directly into
-/// `pora_cook.cook_glb_bytes_to_ppak(glb_bytes, tile_res)` once WS-10A merges `glb_cooker.blood`.
+/// Cooks a GLB v2 asset (plus embedded PBR textures) into an 11-entry Wave 9/10 `.ppak` bundle
+/// via `pora_cook.cook_glb_bytes_to_ppak` and writes it atomically to `out_path`.
 pub fn run_import_glb_json(in_path: str, out_path: str, tile_res: u32) -> str needs { std.sys.Fs } {
     let in_p = in_path.trim()
     let out_p = out_path.trim()
@@ -528,8 +528,15 @@ pub fn run_import_glb_json(in_path: str, out_path: str, tile_res: u32) -> str ne
             if !is_glb {
                 return "{\"ok\":false,\"error\":\"invalid glb magic (expected glTF): ${json_escape(in_p)}\",\"cook_version\":$cook_v}"
             }
-            // Phase 10.5 WS-10A swap site: call `pora_cook.cook_glb_bytes_to_ppak(bytes.view_of(), tile_res)` here.
-            "{\"ok\":false,\"status\":\"pending_ws10a_cook_merge\",\"in\":\"${json_escape(in_p)}\",\"out\":\"${json_escape(out_p)}\",\"tile_res\":$tile_res,\"in_bytes\":${bytes.len()},\"cook_version\":$cook_v,\"error\":\"pora_cook.cook_glb_bytes_to_ppak not yet merged from WS-10A\"}"
+            match pora_cook.cook_glb_bytes_to_ppak(bytes.view_of(), tile_res) {
+                .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\",\"in\":\"${json_escape(in_p)}\",\"cook_version\":$cook_v}"
+                .Ok((ppak_bytes, rep)) => {
+                    if move (try std.sys.Fs.write_atomic(out_p, ppak_bytes.view_of())) is .Err(we) {
+                        return "{\"ok\":false,\"error\":\"failed to write ${json_escape(out_p)}\",\"cook_version\":$cook_v}"
+                    }
+                    "{\"ok\":true,\"in\":\"${json_escape(in_p)}\",\"out\":\"${json_escape(out_p)}\",\"tile_res\":$tile_res,\"cook_version\":$cook_v,\"in_bytes\":${bytes.len()},\"ppak_bytes\":${rep.ppak_bytes},\"mesh_count\":${rep.mesh_count},\"prim_count\":${rep.prim_count},\"material_count\":${rep.material_count},\"image_count\":${rep.image_count},\"vertex_count\":${rep.vertex_count},\"triangle_count\":${rep.triangle_count},\"nanite_cluster_count\":${rep.nanite_cluster_count},\"nanite_tri_count\":${rep.nanite_tri_count},\"max_lod\":${rep.max_lod},\"nb_svt_width\":${rep.nb_svt_width},\"nb_svt_height\":${rep.nb_svt_height},\"nb_svt_blocks\":${rep.nb_svt_blocks},\"nb_svt_vram_bytes\":${rep.nb_svt_vram_bytes},\"uncompressed_pbr_bytes\":${rep.uncompressed_pbr_bytes},\"compression_ratio\":${rep.compression_ratio},\"min_albedo_psnr_db\":${rep.min_albedo_psnr_db},\"avg_albedo_psnr_db\":${rep.avg_albedo_psnr_db}}"
+                }
+            }
         }
     }
 }

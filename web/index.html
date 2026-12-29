@@ -176,7 +176,7 @@
        ===================================================================== */
     #boss-hp-bar {
       display: none; position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
-      z-index: 22; width: min(500px, calc(100vw - 980px)); min-width: 340px;
+      z-index: 22; width: min(560px, calc(100vw - 920px)); min-width: 400px;
       pointer-events: none; flex-direction: column; align-items: center; gap: 4px;
     }
     #boss-hp-bar.active { display: flex; }
@@ -190,6 +190,7 @@
       background: linear-gradient(180deg, #fff1cf 0%, #d9a857 65%, #9d6a2b 100%);
       -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
       filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.95));
+      white-space: nowrap;
     }
     #boss-sub {
       font-family: var(--font-display); font-size: 9px; font-weight: 700;
@@ -220,6 +221,7 @@
       letter-spacing: 0.12em; padding: 1px 6px; border-radius: 3px;
       color: #fde68a; background: rgba(120, 53, 15, 0.55);
       border: 1px solid rgba(217, 168, 87, 0.65); text-transform: uppercase;
+      white-space: nowrap;
     }
     #boss-hp-txt {
       position: absolute; inset: 0; z-index: 4;
@@ -496,7 +498,7 @@
 
     #hotbar-deck {
       position: relative; margin: 0 -14px 8px; padding: 9px 24px 9px; border-radius: 6px; z-index: 2;
-      display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 472px;
+      display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 500px;
       background: linear-gradient(180deg, rgba(28, 24, 30, 0.95) 0%, rgba(12, 10, 15, 0.96) 52%, rgba(7, 6, 9, 0.98) 100%);
       border-top: 2px solid #b58947; border-bottom: 2px solid #593e1d;
       border-left: 1px solid rgba(139, 106, 59, 0.5); border-right: 1px solid rgba(139, 106, 59, 0.5);
@@ -552,7 +554,7 @@
       opacity: 0.72;
     }
     .skill-slot {
-      position: relative; width: 54px; height: 54px; border-radius: 4px;
+      position: relative; width: 58px; height: 54px; border-radius: 4px;
       background:
         radial-gradient(circle at 50% 28%, rgba(44, 36, 48, 0.95), rgba(10, 8, 14, 0.98) 78%);
       border: 2px solid #8a6939; color: #f1e6d2; cursor: pointer;
@@ -575,7 +577,7 @@
     .skill-slot.pressed { transform: scale(0.93); border-color: var(--amber); box-shadow: 0 0 16px var(--amber-glow); }
     .skill-slot.oom { border-color: #1e3a8a; filter: saturate(0.45) brightness(0.72); }
     .skill-slot svg { width: 32px; height: 32px; position: relative; z-index: 2; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.85)); }
-    .skill-slot-name { font-size: 7px; color: #d8ccb8; position: relative; z-index: 2; margin-top: 0; letter-spacing: 0.03em; max-width: 50px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: uppercase; }
+    .skill-slot-name { font-size: 6.5px; color: #d8ccb8; position: relative; z-index: 2; margin-top: 0; letter-spacing: 0.02em; max-width: 54px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: uppercase; }
     .skill-key {
       position: absolute; top: 2px; left: 3px; z-index: 4; padding: 0 2.5px; border-radius: 2px;
       background: rgba(5, 4, 8, 0.76); border: 1px solid rgba(200, 157, 86, 0.35);

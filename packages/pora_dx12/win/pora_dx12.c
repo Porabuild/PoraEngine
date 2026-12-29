@@ -213,6 +213,14 @@ _Static_assert(sizeof(PoraDxNaniteCullParams) == 64, "DX12 NaniteCullParams must
 _Static_assert(sizeof(PoraDxNbSvtWeightsUbo) == 1040, "DX12 NbSvtWeightsUbo must be 1040B");
 _Static_assert(sizeof(PcgScatterParams) == 64, "DX12 PcgScatterParams must be 64B");
 
+static uint32_t g_dx_pcg_world_seed_lo = 2026u;
+static uint32_t g_dx_pcg_world_seed_hi = 0u;
+
+void pora_dx12_set_world_seed(uint32_t seed_lo, uint32_t seed_hi) {
+    g_dx_pcg_world_seed_lo = (seed_lo == 0u && seed_hi == 0u) ? 2026u : seed_lo;
+    g_dx_pcg_world_seed_hi = seed_hi;
+}
+
 static void dx12_fill_pcg_scatter_params(
     PcgScatterParams *out,
     const FrameUniforms *u,
@@ -262,12 +270,12 @@ static void dx12_fill_pcg_scatter_params(
     uint32_t boulder_id = (mesh_count >= 27u) ? 17u : 0u;
     uint32_t pillar_id = (mesh_count >= 27u) ? 22u : (mesh_count > 1u ? 1u : 0u);
 
-    out->origin_cell_seed = (blood_f32x4){ snap_x, snap_z, cell_m, 2026.0f };
+    out->origin_cell_seed = (blood_f32x4){ snap_x, snap_z, cell_m, (float)(g_dx_pcg_world_seed_lo & 0xFFFFu) };
     out->biome_water_density = (blood_f32x4){ (float)biome_id, water_y, density, max_slope_ny };
     out->grid_dim = PORA_DX_PCG_GRID_DIM;
     out->base_inst_count = (uint32_t)inst_count;
-    out->world_seed_lo = 2026u;
-    out->world_seed_hi = 0u;
+    out->world_seed_lo = g_dx_pcg_world_seed_lo;
+    out->world_seed_hi = g_dx_pcg_world_seed_hi;
     out->reeds_mesh_id = reeds_id;
     out->boulder_mesh_id = boulder_id;
     out->pillar_mesh_id = pillar_id;

@@ -579,43 +579,41 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
 
             // Compute flag_k BEFORE decoding Grass/Rock/Mud so courtyard skips 3 NB-SVT decodes + finite-diff noise
             float dist_sanct = length(p_xz);
-            float sanct_k = 1.0 - smoothstep(14.5, 25.0, dist_sanct + (n_moss - 0.5) * 6.5);
-            float cause_k = smoothstep(0.25, 0.58, trail_k);
+            float sanct_k = 1.0 - smoothstep(3.2, 9.5, dist_sanct + (n_moss - 0.5) * 3.8);
+            float cause_k = smoothstep(0.30, 0.64, trail_k) * (is_mire ? 0.58 : 0.68);
             float flat_ok = 1.0 - smoothstep(0.18, 0.36, slope);
             float flag_k = saturate((is_catacombs ? (1.0 - smoothstep(0.14, 0.30, slope)) : max(sanct_k, cause_k)) * flat_ok);
             terrain_flag_k = flag_k;
 
             float stone_micro_mod = 1.0;
             if (is_catacombs) {
-                // Wave 10 Biome 2: Obsidian Catacombs — carved dark obsidian flagstones, columnar basalt strata,
-                // and subtle bioluminescent amethyst/amber vein glow tracing recessed floor mortar seams.
+                // Wave 10 Biome 2: Obsidian Catacombs — carved dark obsidian flagstones & columnar basalt strata
                 float3 obs_alb; float obs_ro; float3 obs_n; float obs_c; float obs_w;
                 float wall_k = saturate(smoothstep(0.12, 0.32, slope) + smoothstep(1.8, 5.8, world_pos.y) * 0.78);
                 float2 sample_uv = (wall_k > 0.45) ? (float2((abs(geom_N.x) >= abs(geom_N.z)) ? p_xz.y : p_xz.x, world_pos.y) * 0.24) : uv_detail;
                 sample_nb_svt_tile_1tap(sample_uv, (wall_k > 0.45) ? NB_MAT_VOLCANIC_CRUST : NB_MAT_BIOLUM_OBSIDIAN, bw, tile_w, tile_h, w_cnt, obs_alb, obs_ro, obs_n, obs_c, obs_w);
                 float strata = 1.0 - smoothstep(0.0, 0.14, abs(frac(world_pos.y * 0.72 + n_moss * 0.38) - 0.5));
-                float n_vein = ns_vnoise(p_xz * 0.42 + float2(3.7, -5.1));
-                float3 basalt_col = lerp(float3(0.028, 0.026, 0.036), float3(0.062, 0.056, 0.078), obs_c) * lerp(1.08, 0.56, strata);
-                float3 floor_col = lerp(float3(0.022, 0.020, 0.032), obs_alb * 0.62 + float3(0.018, 0.014, 0.028), 0.55);
+                float n_vein = ns_fbm2(p_xz * 0.28 + float2(3.7, -5.1));
+                float3 basalt_col = lerp(float3(0.020, 0.020, 0.028), float3(0.048, 0.046, 0.064), obs_c) * lerp(1.06, 0.52, strata);
+                float3 floor_col = lerp(float3(0.016, 0.016, 0.024), obs_alb * 0.52 + float3(0.012, 0.011, 0.018), 0.50);
                 nb_alb = lerp(floor_col, basalt_col, wall_k);
-                nb_rough = lerp(lerp(0.28, 0.46, obs_ro), clamp(lerp(0.68, 0.88, obs_ro) + strata * 0.08, 0.62, 0.94), wall_k);
-                nb_alb *= lerp(1.0, 0.58, wet_k);
+                nb_rough = lerp(lerp(0.24, 0.44, obs_ro), clamp(lerp(0.68, 0.88, obs_ro) + strata * 0.08, 0.62, 0.94), wall_k);
+                nb_alb *= lerp(1.0, 0.38, wet_k);
                 if (wet_k > 0.05) {
-                    nb_rough = lerp(nb_rough, 0.08, wet_k * 0.85);
+                    nb_rough = lerp(nb_rough, 0.06, wet_k * 0.88);
                 }
                 nb_ts_n = obs_n;
                 nb_cav = obs_c;
                 nb_wear = obs_w;
                 nb_mat_diag = (wall_k > 0.45) ? NB_MAT_VOLCANIC_CRUST : NB_MAT_BIOLUM_OBSIDIAN;
-                stone_micro_mod = lerp(0.84, 1.14, obs_c);
+                stone_micro_mod = lerp(0.82, 1.14, obs_c);
                 terrain_micro_grad = float2(0.0, 0.0);
 
-                // Subtle amethyst/amber bioluminescent cracks in recessed mortar & basalt fissures
-                float crack_v = abs(sin((p_xz.x * 0.95 + p_xz.y * 0.72) + n_vein * 3.8));
-                float seam_glow = (1.0 - smoothstep(0.0, 0.065, crack_v)) * (1.0 - wall_k * 0.65);
-                float pulse_cat = 0.78 + 0.22 * sin(u.camera_pos_time.w * 1.9 + p_xz.x * 0.35 - p_xz.y * 0.28);
-                float3 vein_tint = lerp(float3(0.56, 0.16, 0.96), float3(1.0, 0.54, 0.14), smoothstep(0.42, 0.76, n_moss));
-                fissure_emit += vein_tint * (seam_glow * (0.28 + 0.42 * smoothstep(0.35, 0.85, n_vein)) * pulse_cat);
+                // Subtle ember/obsidian mineral flecks only in recessed flat floor patches (no neon squiggles)
+                float mineral_mask = smoothstep(0.66, 0.90, n_vein) * (1.0 - wall_k) * (1.0 - wet_k * 0.75);
+                float pulse_cat = 0.82 + 0.18 * sin(u.camera_pos_time.w * 1.4 + p_xz.x * 0.25 - p_xz.y * 0.22);
+                float3 vein_tint = lerp(float3(0.28, 0.10, 0.56), float3(0.72, 0.32, 0.08), smoothstep(0.45, 0.78, n_moss));
+                fissure_emit += vein_tint * (mineral_mask * 0.08 * pulse_cat);
             } else if (flag_k > 0.92) {
                 float3 st_alb; float st_ro; float3 st_n; float st_c; float st_w;
                 sample_nb_svt_tile_1tap(uv_detail, NB_MAT_MOSSY_RUIN_STONE, bw, tile_w, tile_h, w_cnt, st_alb, st_ro, st_n, st_c, st_w);
@@ -659,9 +657,9 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
                 float3 g_alb = float3(0.0, 0.0, 0.0); float g_ro = 0.84; float3 g_n = float3(0.0, 0.0, 1.0); float g_c = 1.0; float g_w = 0.0;
                 if (grass_k > 0.0) {
                     sample_nb_svt_tile_1tap(uv_detail, NB_MAT_HIGHLAND_GRASS, bw, tile_w, tile_h, w_cnt, g_alb, g_ro, g_n, g_c, g_w);
-                    float3 moss_tint = is_mire ? float3(0.048, 0.095, 0.056) : float3(0.072, 0.118, 0.048);
-                    float3 dry_tint = is_mire ? float3(0.068, 0.078, 0.052) : float3(0.145, 0.112, 0.058);
-                    g_alb = lerp(g_alb * 0.72, lerp(moss_tint, dry_tint, smoothstep(0.35, 0.78, n_moss)), 0.56);
+                    float3 moss_tint = is_mire ? float3(0.042, 0.088, 0.050) : float3(0.056, 0.128, 0.044);
+                    float3 dry_tint = is_mire ? float3(0.058, 0.074, 0.048) : float3(0.148, 0.118, 0.052);
+                    g_alb = lerp(g_alb * 0.68, lerp(moss_tint, dry_tint, smoothstep(0.34, 0.78, n_moss)), 0.62);
                     g_alb *= lerp(0.76, 1.18, h_micro);
                     g_ro = max(g_ro, 0.78);
                 }
@@ -743,11 +741,11 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
                 );
                 float grain = ns_vnoise(p_xz * 3.8 + tile_id * 1.7);
                 float crack_w = abs(sin((p_xz.x * 2.1 + p_xz.y * 1.7) * 2.6 + grain * 5.2 + t_rnd * 6.2831853));
-                float crack = (1.0 - smoothstep(0.0, 0.055, crack_w)) * step(0.42, slab_v2) * (1.0 - mortar);
+                float crack = (1.0 - smoothstep(0.0, 0.045, crack_w)) * step(0.68, slab_v2) * (1.0 - mortar) * smoothstep(0.45, 0.85, grain);
                 float3 mortar_moss = lerp(float3(0.016, 0.018, 0.022), float3(0.024, 0.044, 0.028), smoothstep(0.32, 0.78, n_moss));
-                float3 flag_alb = lerp(slate_col * lerp(0.82, 1.14, grain) * stone_micro_mod * (1.0 - crack * 0.52), mortar_moss, mortar);
+                float3 flag_alb = lerp(slate_col * lerp(0.82, 1.14, grain) * stone_micro_mod * (1.0 - crack * 0.24), mortar_moss, mortar);
                 float flag_rough = lerp(lerp(0.44, 0.68, grain), 0.92, mortar);
-                float flag_cav = lerp(1.0 - crack * 0.45, 0.38, mortar);
+                float flag_cav = lerp(1.0 - crack * 0.25, 0.38, mortar);
 
                 nb_alb = lerp(nb_alb, flag_alb, flag_k);
                 nb_rough = lerp(nb_rough, flag_rough, flag_k);
@@ -947,10 +945,10 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
         float r2 = cos(p.x * 1.95 - p.y * 1.55 - t_now * 2.1);
         float r3 = sin(p.x * 3.40 + p.y * 2.80 + t_now * 2.9);
         float r4 = cos(p.x * 0.55 - p.y * 0.62 + t_now * 0.9);
-        N = normalize(float3(r1 * 0.022 + r2 * 0.016 + r3 * 0.010, 1.0, r2 * 0.020 - r1 * 0.014 + r4 * 0.018));
+        N = normalize(float3(r1 * 0.030 + r2 * 0.022 + r3 * 0.012, 1.0, r2 * 0.028 - r1 * 0.018 + r4 * 0.022));
         float f_water = 0.02 + 0.98 * nanite_pow5(1.0 - max(dot(N, V), 0.0));
-        albedo = lerp(float3(0.012, 0.036, 0.048), float3(0.038, 0.082, 0.105), saturate(f_water * 1.4));
-        roughness = 0.042;
+        albedo = lerp(float3(0.004, 0.012, 0.018), float3(0.018, 0.042, 0.056), saturate(f_water * 1.2));
+        roughness = 0.048;
         metallic = 0.0;
         puddle_ssr = 0.96;
     } else if (mid_u == W9_MESH_ID_HERO_BODY) {
@@ -1002,9 +1000,9 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
     } else if (mid_u == W9_MESH_ID_PROJECTILE_SPELL_ORB || is_loot_beam) {
         // MAT_SHADE_LOOT_BEAM: Fresnel-boosted vertical rarity beam / spell orb emissive + TSR reactive mask
         float fres = pow(1.0 - max(dot(N, V), 0.0), 1.65);
-        float pulse = 0.88 + 0.24 * sin(t_now * 3.5 + world_pos.y * 2.2);
+        float pulse = 0.88 + 0.20 * sin(t_now * 3.5 + world_pos.y * 2.2);
         albedo = inst.albedo_rough.rgb;
-        emissive = max(emissive, (0.80 + fres * 2.8) * pulse);
+        emissive = max(emissive, (0.50 + fres * 1.65) * pulse);
         if (want_motion) {
             motion_out.Store(tid.xy, float4(mv.x, mv.y, max(reactive_base, 0.88), 0.0));
         }
@@ -1239,8 +1237,8 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
                 float pulse_m = 0.86 + 0.14 * sin(t_now * 4.2 + d_xz * 1.4);
                 float fis = saturate(max(max(vein1, vein2 * 0.78), max(vein3 * 0.70, core_pool * 0.92))) * rad_fade * pulse_m;
                 float hot_core = smoothstep(0.55, 0.95, fis);
-                float3 fis_col = lerp(float3(1.0, 0.30, 0.03), float3(1.0, 0.88, 0.45), hot_core);
-                fissure_emit += fis_col * (fis * 5.8);
+                float3 fis_col = lerp(float3(1.0, 0.26, 0.02), float3(1.0, 0.78, 0.30), hot_core);
+                fissure_emit += fis_col * (fis * 3.4);
             }
         }
         float3 toL = l.pos_radius.xyz - world_pos;

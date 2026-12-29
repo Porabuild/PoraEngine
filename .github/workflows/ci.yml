@@ -40,37 +40,39 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Compile Wave 9 Slang shaders (12 core + isolated rt_hw_query -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6 + smoothstep lint & SPIR-V cap isolation)
+      - name: Compile Wave 10 Slang shaders (13 core + isolated rt_hw_query, 36 entry points -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6)
         shell: bash
         run: |
           mkdir -p out
           bash scripts/compile_shaders.sh
           for mod in \
             mega_geometry vsm_shadow hiz_downsample arena_pbr radiance_cascades_gi rt_sdf_trace gpu_particles post_agx_bloom \
-            nanite_cull nanite_raster nanite_shade nanite_tsr; do
+            nanite_cull nanite_raster nanite_shade nanite_tsr pcg_scatter; do
             test -s "out/shaders/${mod}.spv"
             test -s "out/shaders/${mod}.slang.metal"
             test -s "out/shaders/${mod}.slang.wgsl"
           done
           test -s "out/shaders/rt_hw_query.spv"
           test -s "out/shaders/rt_hw_query_cs.hlsl"
-      - name: Blood check, lint, guarded tests & TSan (27-mesh Organic Nanite DAG, 513 KiB 16-mat NB-SVT, Motion Matching + 2-Bone IK, ARPG, 4T MT Jobs, Metal/Vulkan/DX12, MCP)
+      - name: Blood check, strict 0-finding lint, guarded tests & TSan
         shell: bash
         run: |
           blood pkg lock
           blood check --all-errors
-          blood lint
+          LINT_OUT="$(blood lint)"
+          echo "$LINT_OUT"
+          echo "$LINT_OUT" | grep -q 'ok: 0 lint findings'
           blood test --guard --skip-tag vm_fuzz
           if [ "$(uname -s)" = "Linux" ] && command -v setarch >/dev/null 2>&1; then
             setarch "$(uname -m)" -R blood test pora_jobs --tsan
           else
             blood test pora_jobs --tsan
           fi
-      - name: Blood VM deterministic fuzz tests (20 suites x 40 cases = 800 VM runs)
+      - name: Blood VM deterministic fuzz tests (23 suites x 40 cases = 920 VM runs)
         shell: bash
         run: |
           blood test --tag vm_fuzz --engine vm --fuzz 40
-      - name: Wave 9 --export-rt build, cook-web-assets, 20-tool 38-check MCP streaming, Linux WASM32 (<=256KB), Nanite VisBuffer + 513 KiB NB-SVT + TSR 1080p render
+      - name: Wave 10 --export-rt build, cook-web-assets, 21-tool MCP streaming, Linux WASM32 (<=256KB), 3-biome Nanite+PCG 1080p render
         shell: bash
         run: |
           blood build pora_cli.main --export-rt --release -o out/pora
@@ -88,17 +90,23 @@ jobs:
             RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_metal.png 1920 1080 beauty 90 metal)"
             echo "$RENDER_OUT"
             echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
-            echo "$RENDER_OUT" | grep -q '"render_flags":118687'
+            echo "$RENDER_OUT" | grep -q '"render_flags":249759'
             echo "$RENDER_OUT" | grep -q '"rt_mode":1'
             echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
             echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
-            MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave9_sunken_mire_metal.png 1280 720 beauty 60 metal --location sunken_mire)"
+            MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave10_sunken_mire_metal.png 1280 720 beauty 60 metal --location sunken_mire)"
             echo "$MIRE_OUT"
             echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
-            echo "$MIRE_OUT" | grep -q '"render_flags":118687'
+            echo "$MIRE_OUT" | grep -q '"render_flags":249759'
             echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
             echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
-            COMP_OUT="$(./out/pora render out/wave9_competitive_metal.png 1280 720 beauty 60 metal --preset competitive)"
+            CAT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave10_catacombs_metal.png 1280 720 beauty 60 metal --location obsidian_catacombs --seed 2026)"
+            echo "$CAT_OUT"
+            echo "$CAT_OUT" | grep -q '"biome":"obsidian_catacombs"'
+            echo "$CAT_OUT" | grep -q '"render_flags":249759'
+            echo "$CAT_OUT" | grep -q '"rt_blas_count":27'
+            echo "$CAT_OUT" | grep -q '"nb_svt_vram_kb":513'
+            COMP_OUT="$(./out/pora render out/wave10_competitive_metal.png 1280 720 beauty 60 metal --preset competitive)"
             echo "$COMP_OUT"
             echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
             echo "$COMP_OUT" | grep -q '"rt_mode":0'
@@ -111,17 +119,23 @@ jobs:
             RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_vulkan.png 1920 1080 beauty 90 vulkan)"
             echo "$RENDER_OUT"
             echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
-            echo "$RENDER_OUT" | grep -q '"render_flags":118687'
+            echo "$RENDER_OUT" | grep -q '"render_flags":249759'
             echo "$RENDER_OUT" | grep -q '"rt_mode":1'
             echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
             echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
-            MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave9_sunken_mire_vulkan.png 1280 720 beauty 60 vulkan --location sunken_mire)"
+            MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave10_sunken_mire_vulkan.png 1280 720 beauty 60 vulkan --location sunken_mire)"
             echo "$MIRE_OUT"
             echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
-            echo "$MIRE_OUT" | grep -q '"render_flags":118687'
+            echo "$MIRE_OUT" | grep -q '"render_flags":249759'
             echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
             echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
-            COMP_OUT="$(./out/pora render out/wave9_competitive_vulkan.png 1280 720 beauty 60 vulkan --preset competitive)"
+            CAT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave10_catacombs_vulkan.png 1280 720 beauty 60 vulkan --location obsidian_catacombs --seed 2026)"
+            echo "$CAT_OUT"
+            echo "$CAT_OUT" | grep -q '"biome":"obsidian_catacombs"'
+            echo "$CAT_OUT" | grep -q '"render_flags":249759'
+            echo "$CAT_OUT" | grep -q '"rt_blas_count":27'
+            echo "$CAT_OUT" | grep -q '"nb_svt_vram_kb":513'
+            COMP_OUT="$(./out/pora render out/wave10_competitive_vulkan.png 1280 720 beauty 60 vulkan --preset competitive)"
             echo "$COMP_OUT"
             echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
             echo "$COMP_OUT" | grep -q '"rt_mode":0'
@@ -155,7 +169,7 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Compile all 35 Wave 9 Slang HLSL -> DXIL SM 6.6 entry points (incl. Nanite VisBuffer, 513 KiB NB-SVT, TSR & rt_hw_query_cs), run checks & render 1080p on DX12 WARP
+      - name: Compile all 36 Wave 10 Slang HLSL -> DXIL SM 6.6 entry points, run checks & render 3 biomes on DX12 WARP
         shell: bash
         run: |
           mkdir -p out/shaders
@@ -169,7 +183,7 @@ jobs:
             ssr_trace_cs bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs \
             nanite_cull_cs nanite_skin_verts_cs \
             nanite_hw_vis_vs nanite_hw_vis_fs nanite_sw_clear_cs nanite_sw_depth_cs nanite_sw_vis_cs nanite_vis_merge_cs \
-            nanite_material_shade_cs nanite_tsr_resolve_cs; do
+            nanite_material_shade_cs nanite_tsr_resolve_cs pcg_scatter_cs; do
             if [ ! -s "out/shaders/${ep}.dxil" ]; then
               echo "ERROR: missing compiled DXIL bytecode out/shaders/${ep}.dxil" >&2
               exit 1
@@ -177,23 +191,31 @@ jobs:
           done
           blood pkg lock
           blood check --all-errors
-          blood lint
+          LINT_OUT="$(blood lint)"
+          echo "$LINT_OUT"
+          echo "$LINT_OUT" | grep -q 'ok: 0 lint findings'
           blood test --guard --skip-tag vm_fuzz
           blood build pora_cli.main --export-rt --release -o out/pora.exe
           RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/arena_1080p_dx12.png 1920 1080 beauty 90 dx12)"
           echo "$RENDER_OUT"
           echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
-          echo "$RENDER_OUT" | grep -q '"render_flags":118687'
+          echo "$RENDER_OUT" | grep -q '"render_flags":249759'
           echo "$RENDER_OUT" | grep -q '"rt_mode":1'
           echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
           echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
-          MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/wave9_sunken_mire_dx12.png 1280 720 beauty 60 dx12 --location sunken_mire)"
+          MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/wave10_sunken_mire_dx12.png 1280 720 beauty 60 dx12 --location sunken_mire)"
           echo "$MIRE_OUT"
           echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
-          echo "$MIRE_OUT" | grep -q '"render_flags":118687'
+          echo "$MIRE_OUT" | grep -q '"render_flags":249759'
           echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
           echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
-          COMP_OUT="$(./out/pora.exe render out/wave9_competitive_dx12.png 1280 720 beauty 60 dx12 --preset competitive)"
+          CAT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/wave10_catacombs_dx12.png 1280 720 beauty 60 dx12 --location obsidian_catacombs --seed 2026)"
+          echo "$CAT_OUT"
+          echo "$CAT_OUT" | grep -q '"biome":"obsidian_catacombs"'
+          echo "$CAT_OUT" | grep -q '"render_flags":249759'
+          echo "$CAT_OUT" | grep -q '"rt_blas_count":27'
+          echo "$CAT_OUT" | grep -q '"nb_svt_vram_kb":513'
+          COMP_OUT="$(./out/pora.exe render out/wave10_competitive_dx12.png 1280 720 beauty 60 dx12 --preset competitive)"
           echo "$COMP_OUT"
           echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
           echo "$COMP_OUT" | grep -q '"rt_mode":0'

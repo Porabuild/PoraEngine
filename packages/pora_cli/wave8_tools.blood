@@ -492,7 +492,7 @@ pub fn run_zoom_audit_json(
         let max_jump_px = std.num.max(45u64, (w.to_u64() * 7u64 + 99u64) / 100u64)
         let cmd = std.sys.argv_command([
             "uidiff", "motion", out_dir.clone(),
-            "--fps", "60", "--max-jump", "$max_jump_px", "--no-images", "--format", "json",
+            "--fps", "60", "--fg-thresh", "1", "--max-jump", "$max_jump_px", "--no-images", "--format", "json",
         ])
         cmd.stdout = .Capture
         cmd.stderr = .Capture

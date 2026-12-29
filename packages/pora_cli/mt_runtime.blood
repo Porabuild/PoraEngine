@@ -138,10 +138,11 @@ pub fn MtArenaSession.extract_frame_mt(
     let n_actors = s.anim_inputs.len()
     ensure_mt_capacities(mut s, 0u64, 0u64, n_actors)
 
-    // 1. Parallel Wave 9 DualQuat FK + Rolling-Terrain 2-Bone Foot-Locking IK + BoneMatGpu packing
-    let (_, anim_st) = rt.parallel_eval_actor_poses_and_ik(
+    // 1. Parallel Wave 10 DualQuat FK + Rolling-Terrain 2-Bone Foot-Locking IK + BoneMatGpu packing (seeded)
+    let (_, anim_st) = rt.parallel_eval_actor_poses_and_ik_seeded(
         s.anim_inputs.view_of(),
         s.hero_cache,
+        g.arpg.world_seed,
         mut g.bone_palettes.slice_mut(0u64, g.bone_palettes.len()),
         16u32,
     )

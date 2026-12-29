@@ -170,6 +170,7 @@ pub fn count_active_arpg_enemies(s: pora_rpg.CoopArpgState) -> u32 {
 /// single-source 16-material `513 KiB` `g.nb_svt` atlas (`blocks_w=256, blocks_h=128`) to Metal.
 /// Returns bitmask: 1=mesh pool, 8=particles, 16=skin weights, 32=bones, 64=SDFs, 128=Nanite DAG, 256=NB-SVT atlas.
 pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_static: bool) -> u32 needs { pora_metal.NativeMetal } {
+    pora_metal.set_world_seed(g.arpg.world_seed)
     let mesh_ok: u32 = try {
         pora_metal.upload_mesh_pool(g.catalog.pool)?
         1u32
@@ -267,6 +268,7 @@ pub fn sync_prev_instances_metal(prev_instances: [pora_rhi.NanitePrevInstanceGpu
 }
 
 pub fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame, upload_static: bool) -> u32 needs { pora_vulkan.NativeVulkan } {
+    pora_vulkan.set_world_seed(g.arpg.world_seed)
     let mesh_ok: u32 = try {
         pora_vulkan.upload_mesh_pool(g.catalog.pool)?
         1u32
@@ -364,6 +366,7 @@ pub fn sync_prev_instances_vulkan(prev_instances: [pora_rhi.NanitePrevInstanceGp
 }
 
 pub fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame, upload_static: bool) -> u32 needs { pora_dx12.NativeDx12 } {
+    pora_dx12.set_world_seed(g.arpg.world_seed)
     let mesh_ok: u32 = try {
         pora_dx12.upload_mesh_pool(g.catalog.pool)?
         1u32

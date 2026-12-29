@@ -36,30 +36,6 @@ priv fn unpack_arpg_cmd_aim(cmd_btns: u32, aim_packed: u32) -> (u16, u8, u8, f32
     (buttons, cmd_op, cmd_arg, aim_yaw_rad, aim_dist_m)
 }
 
-@overflow(wrap)
-priv fn mix_reroll_seed(prev: u64, tick: u32, arg: u8) -> u64 {
-    let z = prev + 0x9E37_79B9_7F4A_7C15u64 + tick.to_u64() + (arg.to_u64() << 32u64)
-    let x = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
-    let y = (x ^ (x >> 27u64)) * 0x94D0_49BB_1331_11EBu64
-    let out = y ^ (y >> 31u64)
-    if out == 0u64 { 2026u64 } else { out }
-}
-
-/// Idempotent `RPG_CMD_REROLL_SEED` handler: only mixes if `rpg_sim.step_tick` did not already
-/// mutate `s.world_seed` (safe before and after WS-10C merges `RPG_CMD_REROLL_SEED`).
-priv fn apply_reroll_seed_if_needed(mut s: pora_rpg.CoopArpgState, prev_seed: u64, cmd_op: u8, cmd_arg: u8) {
-    if cmd_op != pora_net.RPG_CMD_REROLL_SEED || s.world_seed != prev_seed { return }
-    s.world_seed = mix_reroll_seed(prev_seed, s.tick, cmd_arg)
-    if cmd_arg <= 2u8 {
-        s.active_biome = cmd_arg.to_u32()
-    }
-    for hi in 0..4u64 {
-        if s.heroes[hi].active {
-            s.heroes[hi].y = pora_math.terrain_height_seeded(s.active_biome, s.world_seed, s.heroes[hi].x, s.heroes[hi].z)
-        }
-    }
-}
-
 priv fn write_simd4(mut out: [f32], base: u64, v: simd<f32, 4>) {
     let a = std.simd.f32x4.to_array(v)
     out[base] = a[0]
@@ -306,7 +282,6 @@ pub fn pora_web_step(
             if do_blast {
                 trigger_engine_lab_blast(mut g)
             }
-            let prev_seed = g.arpg.world_seed
             let inp = if full_arpg {
                 let (buttons, cmd_op, cmd_arg, aim_yaw, aim_dist) = unpack_arpg_cmd_aim(dash, (diag_mode >> 8u32) & 0xFFFFu32)
                 pora_game_survivors.PlayerInput {
@@ -333,7 +308,6 @@ pub fn pora_web_step(
             }
             g.step(dt, inp)
             if full_arpg {
-                apply_reroll_seed_if_needed(mut g.arpg, prev_seed, inp.rpg_cmd_op, inp.rpg_cmd_arg)
                 g.seed = g.arpg.world_seed
             }
             g.extract_frame(width, height, mode_from_u32(diag_mode))
@@ -605,7 +579,6 @@ pub fn pora_web_coop_step(
         .None => 0u32
         .Some(h) => {
             let (buttons, cmd_op, cmd_arg, aim_yaw, aim_dist) = unpack_arpg_cmd_aim(cmd_btns, aim_packed)
-            let prev_seed = h.peer.state.world_seed
             let inp = pora_net.NetInputFrame.from_arpg(
                 h.peer.current_tick,
                 move_x,
@@ -617,7 +590,6 @@ pub fn pora_web_coop_step(
                 cmd_arg,
             )
             let pkt = h.peer.advance_local_tick(inp)
-            apply_reroll_seed_if_needed(mut h.peer.state, prev_seed, cmd_op, cmd_arg)
             h.seed = h.peer.state.world_seed
             h.lobby.room_seed = h.peer.state.world_seed
             h.lobby.room_biome = h.peer.state.active_biome.to_u8()
@@ -1078,10 +1050,8 @@ priv fn arpg_step_impl(
                 let inputs: [pora_net.NetInputFrame; 4] = [z, z, z, z]
                 let op = if si == 0u32 { cmd_op } else { pora_net.RPG_CMD_NONE }
                 let arg = if si == 0u32 { cmd_arg } else { 0u8 }
-                let prev_seed = s.world_seed
                 inputs[pid] = pora_net.NetInputFrame.from_arpg(s.tick, move_x, move_z, aim_yaw_rad, aim_dist_m, buttons, op, arg)
                 s.step_tick(inputs)
-                apply_reroll_seed_if_needed(mut s, prev_seed, op, arg)
             }
             let t = s.tick
             std.hot.box_put<pora_rpg.CoopArpgState>(handle, move s)

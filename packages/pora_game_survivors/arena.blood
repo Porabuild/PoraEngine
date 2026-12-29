@@ -500,8 +500,18 @@ pub fn ArenaGame.copy_dynamic_mesh_vertices_f32(mut g: ArenaGame, mut out: [f32]
     out_v.to_u32()
 }
 
+priv fn normalize_biome_id(biome_id: u32) -> u32 {
+    if biome_id == pora_math.BIOME_SUNKEN_MIRE {
+        pora_math.BIOME_SUNKEN_MIRE
+    } else if biome_id == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+        pora_math.BIOME_OBSIDIAN_CATACOMBS
+    } else {
+        pora_math.BIOME_ASHEN_HIGHLANDS
+    }
+}
+
 priv fn sync_location_world_in_place(mut g: ArenaGame, biome_id: u32) -> (u32, u32) {
-    let bm = if biome_id == pora_math.BIOME_SUNKEN_MIRE { pora_math.BIOME_SUNKEN_MIRE } else { pora_math.BIOME_ASHEN_HIGHLANDS }
+    let bm = normalize_biome_id(biome_id)
     let next_biome = pora_scene.BiomeKind.from_u32(bm)
     g.active_biome = next_biome
     g.mutation_cfg = pora_scene.default_mutation_for_biome(next_biome)
@@ -525,34 +535,37 @@ priv fn sync_location_world_in_place(mut g: ArenaGame, biome_id: u32) -> (u32, u
         g.seed,
     )
     g.ragdolls.floor_y = g.destruction.floor_y
-    g.foliage.reground_for_biome(bm, 0.0f32, 0.0f32, 3.2f32, 24.0f32, g.seed ^ 0xF011_A6E0u64)
+    g.foliage.reground_for_biome_seeded(bm, g.seed, 0.0f32, 0.0f32, 3.2f32, 24.0f32, g.seed ^ 0xF011_A6E0u64)
 
     // Re-pose hero 0 at new terrain height and snap cape cleanly with zero stretch spike
     let h0 = g.arpg.heroes[0]
-    let _ = pora_anim.solve_terrain_foot_ik(
-        g.skels[0], mut g.hero_pose_cache, bm,
+    let _ = pora_anim.solve_terrain_foot_ik_seeded(
+        g.skels[0], mut g.hero_pose_cache, bm, g.seed,
         h0.x, h0.z, h0.yaw, h0.aim_yaw, 0.0f32, 0.0f32,
     )
     let (l_sh, r_sh, _, _) = hero_shoulder_capsule_world(g.hero_pose_cache, h0.x, h0.y, h0.z, h0.yaw)
     let (sy, cy) = pora_anim.det_sin_cos(h0.yaw)
     g.hero_cape.reset_to_shoulders(l_sh, r_sh, pora_math.Vec3.new(sy, 0.0f32, cy))
+    if g.catalog.pool.mesh_count() >= 3u32 {
+        pora_assets.reheight_terrain_pool_inplace(mut g.catalog.pool, bm, g.seed)
+    }
     sync_dynamic_pool_verts_in_place(mut g)
     sync_hero_mirrors(mut g)
-    let cam_cz = h0.z + 14.0f32
-    let cam_floor = std.f32.max(pora_math.terrain_height(bm, h0.x, cam_cz), pora_math.terrain_water_level(bm))
-    g.cam_x = h0.x
-    g.cam_y = std.f32.max(h0.y + 11.2f32, cam_floor + 3.0f32)
-    g.cam_z = cam_cz
+    let cam_floor = std.f32.max(pora_math.terrain_height_seeded(bm, g.seed, h0.x, h0.z + pora_rhi.W10_CAM_OFFSET_Z), pora_math.terrain_water_level(bm))
+    let cam_pose = pora_scene.compute_arpg_camera_pose(h0.x, h0.y, h0.z, cam_floor)
+    g.cam_x = cam_pose.eye.x
+    g.cam_y = cam_pose.eye.y
+    g.cam_z = cam_pose.eye.z
     g.sdf_occluder_count = n_sdf
     g.prev_hazard_active = active_hazard_mask(g.arpg)
     g.prev_loot_active = active_loot_mask(g.arpg)
     (n_sdf, n_emit)
 }
 
-/// Switches `ArenaGame` live between `AshenHighlands` (`0`) and `SunkenMire` (`1`) with strictly
-/// ZERO heap allocations and ZERO PSO compiles, re-grounding all heroes, enemies, boulders, foliage & cape.
+/// Switches `ArenaGame` live between `AshenHighlands` (`0`), `SunkenMire` (`1`), and `ObsidianCatacombs` (`2`)
+/// with strictly ZERO heap allocations and ZERO PSO compiles, re-grounding all heroes, enemies, boulders, foliage & cape.
 pub fn ArenaGame.set_location_zero_alloc(mut g: ArenaGame, biome_id: u32) -> (u32, u32) {
-    let bm = if biome_id == pora_math.BIOME_SUNKEN_MIRE { pora_math.BIOME_SUNKEN_MIRE } else { pora_math.BIOME_ASHEN_HIGHLANDS }
+    let bm = normalize_biome_id(biome_id)
     if g.arpg.active_biome != bm {
         g.arpg.active_biome = bm
         for hi in 0..4u64 {
@@ -560,7 +573,7 @@ pub fn ArenaGame.set_location_zero_alloc(mut g: ArenaGame, biome_id: u32) -> (u3
             let (ox, oz) = pora_rpg.hero_spawn_offset(hi.to_u8())
             g.arpg.heroes[hi].x = ox
             g.arpg.heroes[hi].z = oz
-            g.arpg.heroes[hi].y = pora_math.terrain_height(bm, ox, oz)
+            g.arpg.heroes[hi].y = pora_math.terrain_height_seeded(bm, g.seed, ox, oz)
             g.arpg.heroes[hi].vx = 0.0f32
             g.arpg.heroes[hi].vz = 0.0f32
             g.arpg.heroes[hi].downed = false
@@ -610,9 +623,10 @@ pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame {
     let arpg = pora_rpg.CoopArpgState.initial_seeded(s64, bm, 1u8)
     let h0 = arpg.heroes[0]
 
-    let floor0 = pora_math.terrain_height(bm, 0.0f32, 0.0f32)
+    let floor0 = pora_math.terrain_height_seeded(bm, s64, 0.0f32, 0.0f32)
     let destruction = pora_physics.DestructionWorld.new(-9.81f32, floor0, arena_half, 24u64, 96u64)
-    let prop_cap = std.num.max(locations.highlands_props.len(), locations.mire_props.len()) + 16u64
+    let max_hm = std.num.max(locations.highlands_props.len(), locations.mire_props.len())
+    let prop_cap = std.num.max(max_hm, locations.catacombs_props.len()) + 16u64
     let static_props = Vec.with_capacity<StaticProp>(prop_cap)
     rebuild_location_props_and_destruction_in_place(
         mut static_props,
@@ -623,7 +637,7 @@ pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame {
     )
 
     let foliage = pora_physics.FoliageField.new_for_biome(bm, pora_rhi.W9_FOLIAGE_TUFT_COUNT.to_u64())
-    foliage.spawn_terrain_tufts(bm, s64 ^ 0xF011_A6E0u64, pora_rhi.W9_FOLIAGE_TUFT_COUNT, 0.0f32, 0.0f32, 3.2f32, 24.0f32)
+    foliage.spawn_terrain_tufts_seeded(bm, s64, s64 ^ 0xF011_A6E0u64, pora_rhi.W9_FOLIAGE_TUFT_COUNT, 0.0f32, 0.0f32, 3.2f32, 24.0f32)
     let foliage_idx_scratch = Vec.filled<u32>(
         foliage.tufts.len() * pora_physics.FOLIAGE_INDICES_PER_TUFT.to_u64(),
         0u32,
@@ -680,9 +694,10 @@ pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame {
         mut sdf_occluders.slice_mut(0u64, sdf_occluders.len()),
     )
 
-    let init_cam_cz = h0.z + 14.0f32
-    let init_cam_floor = std.f32.max(pora_math.terrain_height(bm, h0.x, init_cam_cz), pora_math.terrain_water_level(bm))
-    let init_cam_cy = std.f32.max(h0.y + 11.2f32, init_cam_floor + 3.0f32)
+    let init_cam_floor = std.f32.max(pora_math.terrain_height_seeded(bm, s64, h0.x, h0.z + pora_rhi.W10_CAM_OFFSET_Z), pora_math.terrain_water_level(bm))
+    let init_cam_pose = pora_scene.compute_arpg_camera_pose(h0.x, h0.y, h0.z, init_cam_floor)
+    let init_cam_cy = init_cam_pose.eye.y
+    let init_cam_cz = init_cam_pose.eye.z
     let world_bank = pora_world.WorldLocationBank.new(s64)
     let prev_haz = active_hazard_mask(arpg)
     let prev_loot = active_loot_mask(arpg)
@@ -789,6 +804,9 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame {
     g.catalog = catalog
     g.cape_vert_offset = cape_off
     g.foliage_vert_offset = fol_off
+    if g.seed != pora_math.W10_DEFAULT_WORLD_SEED && g.catalog.pool.mesh_count() >= 3u32 {
+        pora_assets.reheight_terrain_pool_inplace(mut g.catalog.pool, g.arpg.active_biome, g.seed)
+    }
     sync_dynamic_pool_verts_in_place(mut g)
 
     let nb_svt = pora_assets.build_wave9_organic_nb_svt_atlas()
@@ -796,13 +814,13 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame {
     g.nb_svt_raw_bytes = nb_svt.uncompressed_dual_rgba8_bytes()
     g.nb_svt = nb_svt
 
-    // Pre-cook 3x3 center sectors (31..33, 31..33) for both biomes so `world_ppak_hits > 0` live!
+    // Pre-cook 3x3 center sectors (31..33, 31..33) for all 3 biomes so `world_ppak_hits > 0` live!
     let center_sids: [u32; 9] = [
         31u32 * 64u32 + 31u32, 31u32 * 64u32 + 32u32, 31u32 * 64u32 + 33u32,
         32u32 * 64u32 + 31u32, 32u32 * 64u32 + 32u32, 32u32 * 64u32 + 33u32,
         33u32 * 64u32 + 31u32, 33u32 * 64u32 + 32u32, 33u32 * 64u32 + 33u32,
     ]
-    match move (try g.world_bank.cook_shared_ppak(center_sids, center_sids, true)) {
+    match move (try g.world_bank.cook_shared_ppak_v10(center_sids, center_sids, center_sids, true)) {
         .Ok(ppak_bytes) => {
             if (try pora_io.PpakReader.open(ppak_bytes.view_of())) is .Ok(rdr) {
                 g.world_ppak_bytes = move ppak_bytes
@@ -975,6 +993,7 @@ pub fn step_arena_core(mut g: ArenaGame, dt_in: f32, input: PlayerInput, step_de
 
     // Snapshot pre-step Hero 0 state for exact procedural ARPG audio cues & destruction hooks
     let prev_biome = g.arpg.active_biome
+    let prev_seed = g.arpg.world_seed
     let prev_tag = g.arpg.heroes[0].action_tag
     let prev_hp = g.arpg.heroes[0].hp
     let prev_lvl = g.arpg.heroes[0].level
@@ -1004,8 +1023,12 @@ pub fn step_arena_core(mut g: ArenaGame, dt_in: f32, input: PlayerInput, step_de
     ]
     g.arpg.step_tick(inputs)
 
-    // Sync live location swap if triggered via `RPG_CMD_SWITCH_LOCATION`
-    if g.arpg.active_biome != prev_biome {
+    // Sync live location swap / seed reroll if triggered via `RPG_CMD_SWITCH_LOCATION` or `RPG_CMD_REROLL_SEED`
+    if g.arpg.world_seed != prev_seed {
+        g.seed = g.arpg.world_seed
+        g.locations.reseed_zero_alloc(g.seed)
+        let _ = sync_location_world_in_place(mut g, g.arpg.active_biome)
+    } else if g.arpg.active_biome != prev_biome {
         let _ = sync_location_world_in_place(mut g, g.arpg.active_biome)
     }
 
@@ -1099,8 +1122,8 @@ pub fn step_arena_core(mut g: ArenaGame, dt_in: f32, input: PlayerInput, step_de
     pora_anim.MotionMatcher.update(g.mm_db, mut g.hero_mm[0], q0, dt)
     pora_anim.MotionMatcher.sample_pose(g.mm_db, mut g.hero_mm[0], mut g.hero_pose_cache)
     let spd0 = std.f32.sqrt(h0.vx * h0.vx + h0.vz * h0.vz)
-    let ik_rep = pora_anim.solve_terrain_foot_ik(
-        g.skels[0], mut g.hero_pose_cache, bm,
+    let ik_rep = pora_anim.solve_terrain_foot_ik_seeded(
+        g.skels[0], mut g.hero_pose_cache, bm, g.arpg.world_seed,
         h0.x, h0.z, h0.yaw, h0.aim_yaw, spd0, g.hero_mm[0].stride_phase,
     )
     g.last_foot_ik_err_m = ik_rep.max_foot_ground_err_m
@@ -1108,7 +1131,7 @@ pub fn step_arena_core(mut g: ArenaGame, dt_in: f32, input: PlayerInput, step_de
     // Live double-sided XPBD Hero Cape anchored to animated shoulders with torso capsule collision
     let (l_sh, r_sh, torso, pelvis) = hero_shoulder_capsule_world(g.hero_pose_cache, h0.x, h0.y, h0.z, h0.yaw)
     let hero_vel3 = pora_math.Vec3.new(h0.vx, 0.0f32, h0.vz)
-    g.hero_cape.step(bm, l_sh, r_sh, torso, pelvis, hero_vel3, h0.yaw, g.elapsed_s, dt)
+    g.hero_cape.step_seeded(bm, g.arpg.world_seed, l_sh, r_sh, torso, pelvis, hero_vel3, h0.yaw, g.elapsed_s, dt)
 
     // Live `.ppak` Nanite Cluster Page Pool + `WorldPos64` origin tracking driven by Hero 0
     let hero_wp = pora_world.WorldPos64.from_f64(h0.x.to_f64(), h0.y.to_f64(), h0.z.to_f64())
@@ -1136,15 +1159,13 @@ pub fn step_arena_core(mut g: ArenaGame, dt_in: f32, input: PlayerInput, step_de
 
     sync_hero_mirrors(mut g)
 
-    // Terrain-safe tightened isometric dark-fantasy ARPG camera tracking Hero 0
+    // PoE2 ~55° top-down isometric ARPG camera tracking Hero 0
     let cam_t = std.f32.min(1.0f32, dt * 6.5f32)
-    let want_cx = h0.x
-    let want_cz = h0.z + 14.0f32
-    let cam_floor = std.f32.max(pora_math.terrain_height(bm, want_cx, want_cz), pora_math.terrain_water_level(bm))
-    let want_cy = std.f32.max(h0.y + 11.2f32, cam_floor + 3.0f32)
-    g.cam_x = std.f32.lerp(g.cam_x, want_cx, cam_t)
-    g.cam_y = std.f32.lerp(g.cam_y, want_cy, cam_t)
-    g.cam_z = std.f32.lerp(g.cam_z, want_cz, cam_t)
+    let cam_floor = std.f32.max(pora_math.terrain_height_seeded(bm, g.arpg.world_seed, h0.x, h0.z + pora_rhi.W10_CAM_OFFSET_Z), pora_math.terrain_water_level(bm))
+    let cam_pose = pora_scene.compute_arpg_camera_pose(h0.x, h0.y, h0.z, cam_floor)
+    g.cam_x = std.f32.lerp(g.cam_x, cam_pose.eye.x, cam_t)
+    g.cam_y = std.f32.lerp(g.cam_y, cam_pose.eye.y, cam_t)
+    g.cam_z = std.f32.lerp(g.cam_z, cam_pose.eye.z, cam_t)
 }
 
 // =============================================================================
@@ -1452,11 +1473,11 @@ priv fn finalize_frame_uniforms(
     let w = if width == 0u32 { 1920u32 } else { width }
     let h = if height == 0u32 { 1080u32 } else { height }
     let bm = g.active_biome.to_u32()
-    let target = pora_math.Vec3.new(focus_x, focus_y + 1.00f32, focus_z - 2.20f32)
-    let eye = pora_scene.apply_camera_mutation_on_terrain(eye_base, target, g.mutation_cfg, bm)
+    let target = pora_math.Vec3.new(focus_x, focus_y + pora_rhi.W10_CAM_TARGET_Y, focus_z)
+    let eye = pora_scene.apply_camera_mutation_on_terrain_seeded(eye_base, target, g.mutation_cfg, bm, g.arpg.world_seed)
     let aspect = w.to_f32() / h.to_f32()
     let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
-    let proj = pora_math.Mat4.perspective_rh_zo(0.76f32, aspect, 0.2f32, 1400.0f32)
+    let proj = pora_math.Mat4.perspective_rh_zo(pora_rhi.W10_CAM_FOV_RAD, aspect, 0.2f32, 1400.0f32)
     let vp = proj.mul(view)
 
     let mesh_cnt_u = if g.catalog.pool.mesh_count() > 0u32 {
@@ -1492,7 +1513,8 @@ priv fn finalize_frame_uniforms(
     let sd = std.simd.f32x4.to_array(g.uniforms.sun_dir_intensity)
     let sun_dir = pora_math.Vec3.new(sd[0], sd[1], sd[2]).normalize_or_zero()
     let sun_tgt = pora_math.Vec3.new(focus_x, focus_y, focus_z)
-    let sun_vp = pora_math.Mat4.ortho_rh_zo(-24.0f32, 24.0f32, -24.0f32, 24.0f32, 1.0f32, 160.0f32)
+    let sun_half = pora_rhi.W10_VSM_ORTHO_HALF
+    let sun_vp = pora_math.Mat4.ortho_rh_zo(-sun_half, sun_half, -sun_half, sun_half, 1.0f32, 160.0f32)
         .mul(pora_math.Mat4.look_at_rh(sun_tgt.add(sun_dir.scale(68.0f32)), sun_tgt, pora_math.VEC3_UP))
     g.uniforms.sun_vp_col0 = sun_vp.c0.to_simd4()
     g.uniforms.sun_vp_col1 = sun_vp.c1.to_simd4()
@@ -1741,8 +1763,9 @@ pub fn ArenaGame.extract_coop_arpg_frame(
     let fy = focus_y * inv_h
     let fz = focus_z * inv_h
     let eye_base = if active_h_cnt > 1u32 {
-        let eye_floor = std.f32.max(pora_math.terrain_height(bm, fx, fz + 16.5f32), pora_math.terrain_water_level(bm))
-        pora_math.Vec3.new(fx, std.f32.max(fy + 13.8f32, eye_floor + 4.5f32), fz + 16.5f32)
+        let eye_floor = std.f32.max(pora_math.terrain_height_seeded(bm, state.world_seed, fx, fz + pora_rhi.W10_CAM_OFFSET_Z + 2.5f32), pora_math.terrain_water_level(bm))
+        let cp = pora_scene.compute_arpg_camera_pose(fx, fy, fz, eye_floor)
+        pora_math.Vec3.new(cp.eye.x, cp.eye.y + 2.2f32, cp.eye.z + 1.6f32)
     } else {
         pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
     }
@@ -1772,9 +1795,73 @@ pub fn ArenaGame.step_dynamic_meshes_to_tick(
     while dyn_mesh_tick < target_tick && (max_steps == 0u32 || steps < max_steps) {
         dyn_mesh_tick += 1u32
         let step_t = dyn_mesh_tick.to_f32() * dt_fixed
-        g.hero_cape.step(bm, l_sh, r_sh, torso, pelvis, h_vel, h0.yaw, step_t, dt_fixed)
+        g.hero_cape.step_seeded(bm, g.arpg.world_seed, l_sh, r_sh, torso, pelvis, h_vel, h0.yaw, step_t, dt_fixed)
         g.foliage.step(dt_fixed)
         steps += 1u32
     }
     sync_dynamic_pool_verts_in_place(mut g)
+}
+
+/// Hydrates an optional Wave 10 cooked `.ppak` asset pack (`--asset-pack`).
+/// Full packs (`>= W9_MESH_ASSET_COUNT` meshes) replace the entire GPU mesh pool & NB-SVT atlas.
+/// Partial packs (single/multi-mesh `.glb` imports via `pora import-glb`) preserve the 27-mesh world
+/// and splice imported mesh `0` + NB-SVT tile `0` into `W9_MESH_ID_RUINED_SHRINE_PILLAR` / `NB_MAT_MOSSY_RUIN_STONE`.
+pub fn ArenaGame.load_asset_pack_bytes(mut g: ArenaGame, ppak_bytes: [u8]) -> Result<u32, str> {
+    match pora_io.hydrate_asset_pack(ppak_bytes) {
+        .Err(e) => .Err(e)
+        .Ok(pack) => {
+            let n_meshes = pack.pool.mesh_count()
+            if n_meshes >= pora_rhi.W9_MESH_ASSET_COUNT {
+                g.catalog.pool = pack.pool
+                g.nb_svt.blocks_w = pack.blocks_w
+                g.nb_svt.blocks_h = pack.blocks_h
+                g.nb_svt.blocks = pack.nb_blocks
+                g.nb_svt.weights = pack.nb_weights
+                g.nb_svt_vram_bytes = g.nb_svt.vram_bytes()
+                return .Ok(n_meshes)
+            }
+            if n_meshes == 0u32 {
+                return .Err("asset pack contains 0 meshes")
+            }
+            let target_slot = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+            if !g.catalog.pool.replace_mesh_from_pool(
+                pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR,
+                pack.pool,
+                0u32,
+                target_slot,
+            ) {
+                return .Err("failed to splice partial asset pack mesh into ruined shrine pillar slot")
+            }
+            let src_tbw = pack.blocks_w / 4u32
+            let src_tbh = pack.blocks_h / 4u32
+            let dst_tbw = g.nb_svt.blocks_w / 4u32
+            let dst_tbh = g.nb_svt.blocks_h / 4u32
+            if src_tbw > 0u32 && src_tbh > 0u32 && dst_tbw > 0u32 && dst_tbh > 0u32 && pack.nb_blocks.len() > 0u64 {
+                let dst_tr = target_slot / 4u32
+                let dst_tc = target_slot & 3u32
+                for lby in 0u32..dst_tbh {
+                    let sby = (lby * src_tbh) / dst_tbh
+                    for lbx in 0u32..dst_tbw {
+                        let sbx = (lbx * src_tbw) / dst_tbw
+                        let si = (sby * pack.blocks_w + sbx).to_u64()
+                        let di = ((dst_tr * dst_tbh + lby) * g.nb_svt.blocks_w + (dst_tc * dst_tbw + lbx)).to_u64()
+                        if si < pack.nb_blocks.len() && di < g.nb_svt.blocks.len() {
+                            let blk = pack.nb_blocks[si]
+                            g.nb_svt.blocks[di] = pora_rhi.NbSvtBlockGpu {
+                                albedo_ep0_ep1: blk.albedo_ep0_ep1,
+                                weights_2bpp: blk.weights_2bpp,
+                                normal_ep_i8x4: blk.normal_ep_i8x4,
+                                pbr_mlp_meta: (blk.pbr_mlp_meta & 0x00FF_FFFFu32) | (target_slot << 24u32),
+                            }
+                        }
+                    }
+                }
+                if pack.nb_weights.len() > 0u64 && target_slot.to_u64() < g.nb_svt.weights.len() {
+                    g.nb_svt.weights[target_slot.to_u64()] = pack.nb_weights[0]
+                }
+            }
+            g.nb_svt_vram_bytes = g.nb_svt.vram_bytes()
+            .Ok(g.catalog.pool.mesh_count())
+        }
+    }
 }

@@ -333,10 +333,10 @@ async function main() {
     }
     const expRtPolicy = process.env.PORA_RT_POLICY || "sw_sdf";
     const flagsOk = expRtPolicy === "sw_sdf"
-      ? nativeStats.render_flags === 118687
-      : (nativeStats.render_flags === 122783 || nativeStats.render_flags === 118687);
-    if (!flagsOk || nativeStats.rt_blas_count !== 27 || nativeStats.nb_svt_vram_kb !== 513) {
-      throw new Error(`Wave 9 native cross-play metadata gate failed (expected flags=122783/118687, blas=27, nb_svt=513): ${JSON.stringify(nativeStats)}`);
+      ? (nativeStats.render_flags === 249759 || nativeStats.render_flags === 118687)
+      : (nativeStats.render_flags === 253855 || nativeStats.render_flags === 249759 || nativeStats.render_flags === 122783 || nativeStats.render_flags === 118687);
+    if (!flagsOk || (nativeStats.pcg_instances_emitted || 0) <= 0 || nativeStats.rt_blas_count !== 27 || nativeStats.nb_svt_vram_kb !== 513) {
+      throw new Error(`Wave 10 native cross-play metadata gate failed (expected flags=253855/249759, pcg>0, blas=27, nb_svt=513): ${JSON.stringify(nativeStats)}`);
     }
 
     // 5. 1920x1080 Native Metal PNG vs 1920x1080 Browser WebGPU PNG visual parity via `uidiff --profile render-tolerant` (`fg_iou >= 0.99`)

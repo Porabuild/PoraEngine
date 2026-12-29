@@ -153,29 +153,29 @@ priv fn carve_manhattan_path(
     }
 }
 
-priv fn filter_domain_side(dom: u16, dir_bit: u8, must_open: bool, must_closed: bool) -> u16 {
+@inline priv fn open_mask_for_dir(dir_bit: u8) -> u16 {
+    if dir_bit == WFC_DOOR_N { 0xAAAAu16 }
+    else if dir_bit == WFC_DOOR_E { 0xCCCCu16 }
+    else if dir_bit == WFC_DOOR_S { 0xF0F0u16 }
+    else { 0xFF00u16 }
+}
+
+@inline priv fn filter_domain_side(dom: u16, dir_bit: u8, must_open: bool, must_closed: bool) -> u16 {
     if !must_open && !must_closed { return dom }
-    let out: u16 = 0u16
-    for proto in 0u32..16u32 {
-        let pbit = (1u32 << proto).to_u16()
-        if (dom & pbit) == 0u16 { continue }
-        let has = (proto.to_u8() & dir_bit) != 0u8
-        if must_open && !has { continue }
-        if must_closed && has { continue }
-        out = out | pbit
+    let om = open_mask_for_dir(dir_bit)
+    let out = if must_open && must_closed {
+        0u16
+    } else if must_open {
+        dom & om
+    } else {
+        dom & (om ^ 0xFFFFu16)
     }
     if out == 0u16 { dom } else { out }
 }
 
-priv fn domain_allows_bit(dom: u16, dir_bit: u8) -> (bool, bool) {
-    let can_open = false
-    let can_close = false
-    for proto in 0u32..16u32 {
-        if (dom & (1u32 << proto).to_u16()) != 0u16 {
-            if (proto.to_u8() & dir_bit) != 0u8 { can_open = true } else { can_close = true }
-        }
-    }
-    (can_open, can_close)
+@inline priv fn domain_allows_bit(dom: u16, dir_bit: u8) -> (bool, bool) {
+    let om = open_mask_for_dir(dir_bit)
+    ((dom & om) != 0u16, (dom & (om ^ 0xFFFFu16)) != 0u16)
 }
 
 priv fn pick_proto_from_domain(dom: u16, h: u64, prefer_open: bool) -> u8 {
@@ -275,17 +275,27 @@ pub fn DungeonWfcLayout.generate(world_seed: u64) -> DungeonWfcLayout {
         }
     }
 
-    // 3. Constraint propagation helper queue (bounded fixed array, 0 heap allocs).
+    // 3. Incremental AC-3 constraint propagation queue (bounded fixed array, 0 heap allocs).
+    // Seed queue ONCE with initially locked cells; each subsequent wave enqueues only `best_ci`.
     let q_cells: [u16; 512] = [0u16; 512]
+    let init_q_head = 0u64
+    let init_q_tail = 0u64
+    for ci in 0u32..256u32 {
+        if locked[ci.to_u64()] && init_q_tail < 512u64 {
+            q_cells[init_q_tail] = ci.to_u16()
+            init_q_tail += 1u64
+        }
+    }
+    let last_collapsed: u32 = 999u32
     for iter in 0u32..256u32 {
-        // Propagate neighbor door constraints once per collapse wave.
         let q_head = 0u64
         let q_tail = 0u64
-        for ci in 0u32..256u32 {
-            if locked[ci.to_u64()] && q_tail < 512u64 {
-                q_cells[q_tail] = ci.to_u16()
-                q_tail += 1u64
-            }
+        if iter == 0u32 {
+            q_head = init_q_head
+            q_tail = init_q_tail
+        } else if last_collapsed < 256u32 {
+            q_cells[0] = last_collapsed.to_u16()
+            q_tail = 1u64
         }
         while q_head < q_tail {
             let cur = q_cells[q_head & 511u64].to_u32()
@@ -341,6 +351,7 @@ pub fn DungeonWfcLayout.generate(world_seed: u64) -> DungeonWfcLayout {
         let chosen = pick_proto_from_domain(domains[bidx], best_h, near_core)
         domains[bidx] = (1u32 << chosen.to_u32()).to_u16()
         locked[bidx] = true
+        last_collapsed = best_ci
     }
 
     // 4. Finalize symmetric doorway masks & semantic tile kinds.
@@ -356,7 +367,18 @@ pub fn DungeonWfcLayout.generate(world_seed: u64) -> DungeonWfcLayout {
             doors[idx] = doors[idx] | proto
         }
     }
-    // Symmetrize opposite door bits so every doorway connects bidirectionally with zero dangling doors.
+    // Symmetrize opposite door bits bidirectionally and mask border exits so every doorway matches 1:1.
+    for gz in 0u32..WFC_GRID_DIM {
+        for gx in 0u32..WFC_GRID_DIM {
+            let idx = cell_idx(gx, gz)
+            let m = doors[idx] & 0x0Fu8
+            if gz == 0u32 { m = m & (WFC_DOOR_N ^ 0xFFu8) }
+            if gz == WFC_GRID_DIM - 1u32 { m = m & (WFC_DOOR_S ^ 0xFFu8) }
+            if gx == 0u32 { m = m & (WFC_DOOR_W ^ 0xFFu8) }
+            if gx == WFC_GRID_DIM - 1u32 { m = m & (WFC_DOOR_E ^ 0xFFu8) }
+            doors[idx] = m
+        }
+    }
     for gz in 0u32..WFC_GRID_DIM {
         for gx in 0u32..WFC_GRID_DIM {
             let idx = cell_idx(gx, gz)
@@ -364,9 +386,20 @@ pub fn DungeonWfcLayout.generate(world_seed: u64) -> DungeonWfcLayout {
             if gx + 1u32 < WFC_GRID_DIM && ((m & WFC_DOOR_E) != 0u8) {
                 doors[cell_idx(gx + 1u32, gz)] = doors[cell_idx(gx + 1u32, gz)] | WFC_DOOR_W
             }
+            if gx > 0u32 && ((m & WFC_DOOR_W) != 0u8) {
+                doors[cell_idx(gx - 1u32, gz)] = doors[cell_idx(gx - 1u32, gz)] | WFC_DOOR_E
+            }
             if gz + 1u32 < WFC_GRID_DIM && ((m & WFC_DOOR_S) != 0u8) {
                 doors[cell_idx(gx, gz + 1u32)] = doors[cell_idx(gx, gz + 1u32)] | WFC_DOOR_N
             }
+            if gz > 0u32 && ((m & WFC_DOOR_N) != 0u8) {
+                doors[cell_idx(gx, gz - 1u32)] = doors[cell_idx(gx, gz - 1u32)] | WFC_DOOR_S
+            }
+        }
+    }
+    for gz in 0u32..WFC_GRID_DIM {
+        for gx in 0u32..WFC_GRID_DIM {
+            let idx = cell_idx(gx, gz)
             if kinds[idx] == WFC_TILE_SOLID && doors[idx] != 0u8 {
                 let deg = popcount16((doors[idx] & 0xFu8).to_u16())
                 kinds[idx] = if deg >= 3u32 { WFC_TILE_CHAMBER } else { WFC_TILE_CORRIDOR }

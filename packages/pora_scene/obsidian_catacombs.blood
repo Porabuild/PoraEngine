@@ -76,26 +76,29 @@ pub fn build_obsidian_catacombs_props_into(
         0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
     ))
 
-    // 4. Spawn Sanctuary Courtyard (`(8,8) == (0,0)`): alternating dramatic warm amber & arcane violet
+    // 4. Spawn Sanctuary Courtyard (`(8,8) == (0,0)`): seed-varied warm amber & royal violet
     //    sanctuary braziers + 4 vaulted flanking shrine pillars (camera lane south +Z kept wide open).
+    let spawn_rng = pora_math.Rng.new(seed ^ 0x5A17_C0DEu64)
     let (scx, scz) = pora_math.wfc_cell_center_xz(wfc.spawn_gx.to_u32(), wfc.spawn_gz.to_u32())
     let sb_xs: [f32; 4] = [-6.6f32, 6.8f32, -7.4f32, 7.6f32]
     let sb_zs: [f32; 4] = [-5.8f32, -5.6f32, 3.6f32, 3.8f32]
     for bi in 0u64..4u64 {
-        let bx = scx + sb_xs[bi]
-        let bz = scz + sb_zs[bi]
+        let bx = scx + sb_xs[bi] + spawn_rng.range_f32(-1.6f32, 1.6f32)
+        let bz = scz + sb_zs[bi] + spawn_rng.range_f32(-1.4f32, 1.4f32)
         let by = pora_math.terrain_height_seeded(biome, seed, bx, bz)
         let sy = 1.25f32
         let is_violet = (bi == 1u64 || bi == 2u64)
-        let lr = if is_violet { 0.66f32 } else { 1.0f32 }
-        let lg = if is_violet { 0.24f32 } else { 0.46f32 }
-        let lb = if is_violet { 1.0f32 } else { 0.12f32 }
+        let lr = if is_violet { 0.44f32 } else { 1.0f32 }
+        let lg = if is_violet { 0.14f32 } else { 0.42f32 }
+        let lb = if is_violet { 0.92f32 } else { 0.08f32 }
+        let li = if is_violet { 22.0f32 } else { 40.0f32 }
+        let lrad = if is_violet { 15.0f32 } else { 18.0f32 }
         push_cat_prop(mut props, make_loc_prop(
             bx, by + sy * 0.42f32, bz,
-            2.2f32, sy, 2.2f32, bi.to_f32() * 0.85f32,
+            2.2f32, sy, 2.2f32, bi.to_f32() * 0.85f32 + spawn_rng.range_f32(-0.5f32, 0.5f32),
             pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH, pora_rhi.NB_MAT_CAMPFIRE_EMBER,
             0.95f32, true, false, false, false, true,
-            lr, lg, lb, 56.0f32, 20.0f32,
+            lr, lg, lb, li, lrad,
         ))
         push_cat_vec(mut emitters, CATACOMBS_MAX_EMITTERS, pora_math.Vec3.new(bx, by + 0.78f32, bz))
         push_cat_vec(mut landmarks, CATACOMBS_MAX_LANDMARKS, pora_math.Vec3.new(bx, by, bz))
@@ -104,13 +107,13 @@ pub fn build_obsidian_catacombs_props_into(
     let sp_xs: [f32; 4] = [-9.8f32, 10.0f32, -10.8f32, 11.0f32]
     let sp_zs: [f32; 4] = [-8.2f32, -8.0f32, 1.2f32, 1.4f32]
     for pi in 0u64..4u64 {
-        let px = scx + sp_xs[pi]
-        let pz = scz + sp_zs[pi]
+        let px = scx + sp_xs[pi] + spawn_rng.range_f32(-2.2f32, 2.2f32)
+        let pz = scz + sp_zs[pi] + spawn_rng.range_f32(-2.0f32, 2.0f32)
         let py = pora_math.terrain_height_seeded(biome, seed, px, pz)
-        let psy = 6.8f32 + (pi & 1u64).to_f32() * 1.4f32
+        let psy = 6.2f32 + spawn_rng.range_f32(0.0f32, 3.0f32)
         push_cat_prop(mut props, make_loc_prop(
             px, py + psy * 0.46f32 - 0.30f32, pz,
-            1.75f32, psy, 1.75f32, pi.to_f32() * 0.72f32,
+            1.75f32, psy, 1.75f32, pi.to_f32() * 0.72f32 + spawn_rng.range_f32(-0.8f32, 0.8f32),
             pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN,
             0.82f32, true, false, false, false, true,
             0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
@@ -372,9 +375,9 @@ pub fn load_obsidian_catacombs(seed: u64) -> LocationSceneBundle fails { Resolve
         let is_violet = (i == 1u64 || i == 2u64)
         sb.attach_light(
             nid,
-            if is_violet { pora_math.Vec3.new(0.66f32, 0.24f32, 1.0f32) } else { pora_math.Vec3.new(1.0f32, 0.46f32, 0.12f32) },
-            42.0f32,
-            20.0f32,
+            if is_violet { pora_math.Vec3.new(0.44f32, 0.14f32, 0.92f32) } else { pora_math.Vec3.new(1.0f32, 0.42f32, 0.08f32) },
+            if is_violet { 22.0f32 } else { 36.0f32 },
+            if is_violet { 15.0f32 } else { 18.0f32 },
         )
     }
     let scene = sb.resolve()?

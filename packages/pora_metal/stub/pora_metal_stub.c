@@ -1,6 +1,10 @@
 #include "pora_metal.h"
 #include <string.h>
 
+void pora_metal_set_world_seed(uint32_t seed_lo, uint32_t seed_hi) {
+    (void)seed_lo; (void)seed_hi;
+}
+
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,
     size_t vertex_count,

@@ -244,8 +244,10 @@ float pcg_terrain_height(uint biome_id, uint seed_lo, uint seed_hi, float x_in, 
         float path_k     = 1.0 - pcg_smoothstep_asc(7.5, 14.5, min(dc_sw, min(dc_wb, dc_sb)));
         float open_k     = clamp(max(max(room_spawn, room_boss), max(room_wing, path_k)), 0.0, 1.0);
 
-        float moat = 1.0 - pcg_smoothstep_asc(2.0, 6.5, abs(ds - 11.5));
-        float carved_floor = 0.25 + pcg_fbm4(x * 0.04 + ox, z * 0.04 + oz, 2003u ^ sd) * 0.24 - moat * 0.92;
+        float pool_n = pcg_fbm4(x * 0.055 + ox, z * 0.055 + oz, 2089u ^ sd);
+        float moat_ring = 1.0 - pcg_smoothstep_asc(2.5, 7.5, abs(ds - (17.5 + pool_n * 5.5)));
+        float moat = moat_ring * pcg_smoothstep_asc(-0.20, 0.35, -pool_n);
+        float carved_floor = 0.25 + pcg_fbm4(x * 0.04 + ox, z * 0.04 + oz, 2003u ^ sd) * 0.24 - moat * 0.85;
         float basalt_wall = 9.5 + pcg_ridged3(x * 0.015 + ox * 0.2, z * 0.015 + oz * 0.2, 2333u ^ sd) * 14.0;
         float outer_k = pcg_smoothstep_asc(180.0, 265.0, r);
         float h_cat = lerp(basalt_wall, carved_floor, open_k);

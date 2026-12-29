@@ -194,6 +194,7 @@ pub extern service NativeVulkan {
         packed_tris: [u32],
         prev_instances: [pora_rhi.NanitePrevInstanceGpu],
     ) -> i32 = "pora_vulkan_upload_nanite_dag"
+    fn set_world_seed(seed_lo: u32, seed_hi: u32) = "pora_vulkan_set_world_seed"
     fn upload_nb_svt_atlas(
         blocks: [pora_rhi.NbSvtBlockGpu],
         blocks_w: u32,
@@ -344,6 +345,12 @@ pub fn upload_nanite_dag(
     let rc = NativeVulkan.upload_nanite_dag(clusters, packed_tris, prev_instances)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn set_world_seed(seed: u64) needs { NativeVulkan } {
+    let lo = (seed & 0xFFFF_FFFFu64).to_u32()
+    let hi = ((seed >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    NativeVulkan.set_world_seed(lo, hi)
 }
 
 pub fn upload_nb_svt_atlas(

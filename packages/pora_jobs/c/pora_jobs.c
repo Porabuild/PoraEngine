@@ -1781,8 +1781,10 @@ static float det_terrain_height_seeded(uint32_t biome_id, uint64_t world_seed, f
         float path_k = 1.0f - tf_smoothstep_asc(7.5f, 14.5f, det_min(dc_sw, det_min(dc_wb, dc_sb)));
         float open_k = det_clamp(det_max(det_max(room_spawn, room_boss), det_max(room_wing, path_k)), 0.0f, 1.0f);
 
-        float moat = 1.0f - tf_smoothstep_asc(2.0f, 6.5f, fabsf(ds - 11.5f));
-        float carved_floor = 0.25f + tf_fbm4(x * 0.04f + ox, z * 0.04f + oz, 2003u ^ sd) * 0.24f - moat * 0.92f;
+        float pool_n = tf_fbm4(x * 0.055f + ox, z * 0.055f + oz, 2089u ^ sd);
+        float moat_ring = 1.0f - tf_smoothstep_asc(2.5f, 7.5f, fabsf(ds - (17.5f + pool_n * 5.5f)));
+        float moat = moat_ring * tf_smoothstep_asc(-0.20f, 0.35f, -pool_n);
+        float carved_floor = 0.25f + tf_fbm4(x * 0.04f + ox, z * 0.04f + oz, 2003u ^ sd) * 0.24f - moat * 0.85f;
         float basalt_wall = 9.5f + tf_ridged3(x * 0.015f + ox * 0.2f, z * 0.015f + oz * 0.2f, 2333u ^ sd) * 14.0f;
         float outer_k = tf_smoothstep_asc(180.0f, 265.0f, r);
         float h_cat = tf_lerp(basalt_wall, carved_floor, open_k);

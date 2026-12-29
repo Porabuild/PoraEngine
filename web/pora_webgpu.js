@@ -676,28 +676,57 @@ function uploadPpakAssets(device, ppakBuf) {
   const capeVertOff = nMeshes > W9_MESH_CAPE_ID ? descsU32[W9_MESH_CAPE_ID * 8] : 0;
   const folVertOff = nMeshes > W9_MESH_GRASS_ID ? descsU32[W9_MESH_GRASS_ID * 8] : 0;
 
-  const terrainBaseVerts = [];
-  for (let m = 0; m < Math.min(3, nMeshes); m++) {
+  const naniteClustersOrigU32 = new Uint32Array(naniteClustersBytes.slice().buffer);
+  const naniteClustersU32 = new Uint32Array(naniteClustersBytes.slice().buffer);
+  const naniteClustersF32 = new Float32Array(naniteClustersU32.buffer);
+  const terrainReheightMeshes = [];
+  for (const m of [0, 2]) {
+    if (m >= nMeshes) continue;
     const r = ranges[m];
-    const byteStart = r.firstVertex * 32;
-    const byteLen = r.vertexCount * 32;
-    terrainBaseVerts.push({
+    const baseByteStart = r.firstVertex * 32;
+    const baseByteLen = r.vertexCount * 32;
+    let vMin = nVerts;
+    let vMax = 0;
+    const clEnd = Math.min(nNaniteClusters, r.naniteFirstCluster + r.naniteClusterCount);
+    for (let ci = r.naniteFirstCluster; ci < clEnd; ci++) {
+      const b = ci * 24;
+      const fv = naniteClustersOrigU32[b + 16];
+      const vc = (naniteClustersOrigU32[b + 18] >>> 8) & 0xFF;
+      if (fv < vMin) vMin = fv;
+      if (fv + vc > vMax) vMax = fv + vc;
+    }
+    if (vMax > nVerts) vMax = nVerts;
+    const dagVerts = vMax > vMin ? (vMax - vMin) : 0;
+    terrainReheightMeshes.push({
       meshId: m,
-      byteStart,
-      vertexCount: r.vertexCount,
-      floats: new Float32Array(vertsBytes.slice(byteStart, byteStart + byteLen).buffer),
+      naniteFirstCluster: r.naniteFirstCluster,
+      naniteClusterCount: r.naniteClusterCount,
+      base: {
+        byteStart: baseByteStart,
+        vertexCount: r.vertexCount,
+        floats: new Float32Array(vertsBytes.slice(baseByteStart, baseByteStart + baseByteLen).buffer),
+      },
+      dag: dagVerts > 0 ? {
+        firstVertex: vMin,
+        byteStart: vMin * 32,
+        vertexCount: dagVerts,
+        floats: new Float32Array(vertsBytes.slice(vMin * 32, vMax * 32).buffer),
+      } : null,
     });
   }
 
   const meshPool = {
     vBuf, idxBuf, meshDescBuf, clusterBuf, skinWeightBuf, skinWeightCount: nVerts,
     naniteClusterBuf, nanitePackedTriBuf,
+    naniteClustersOrigU32,
+    naniteClustersU32,
+    naniteClustersF32,
     naniteClusterCount: nNaniteClusters,
     naniteTriCount: nNaniteTris,
     naniteClusterStride,
     capeVertOff,
     folVertOff,
-    terrainBaseVerts,
+    terrainReheightMeshes,
     ranges, meshCount: nMeshes, vertexCount: nVerts, indexCount: nIdxs, clusterCount: nClusters,
   };
 
@@ -1338,7 +1367,8 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             compute: { module: nCullMod, entryPoint: "nanite_cull_cs" },
           });
 
-          // Pass N-1: Optional Wave 10 GPU-driven procedural scatter (4/8 storage buffers, fixed 24x24 = 576 slots)
+          // Pass N-1: Wave 10 GPU-driven procedural scatter (3/8 storage buffers, fixed 24x24 = 576 slots)
+          // Matches emitted `out/shaders/pcg_scatter.slang.wgsl` exactly: 0=uniform, 1=inst_rw, 2=prev_inst_rw, 3=counters_rw
           if (v4Shaders.pcgScatterWgsl) {
             try {
               const pcgMod = device.createShaderModule({ code: v4Shaders.pcgScatterWgsl });
@@ -1349,8 +1379,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
                   { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
                   { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
                   { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-                  { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-                  { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+                  { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
                 ],
               });
               pcgScatterPso = device.createComputePipeline({
@@ -1363,13 +1392,12 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
                   { binding: 0, resource: { buffer: pcgScatterUniformBuf } },
                   { binding: 1, resource: { buffer: naniteInstBuf } },
                   { binding: 2, resource: { buffer: nanitePrevInstBuf } },
-                  { binding: 3, resource: { buffer: meshPool.meshDescBuf } },
-                  { binding: 4, resource: { buffer: countersAndArgsBuf } },
+                  { binding: 3, resource: { buffer: countersAndArgsBuf } },
                 ],
               });
               hasPcgScatterPipeline = true;
             } catch (pcgErr) {
-              console.warn("Wave 10 pcg_scatter pipeline disabled (ABI mismatch pending WS-10B merge):", pcgErr);
+              console.warn("Wave 10 pcg_scatter pipeline disabled:", pcgErr);
             }
           }
 
@@ -2286,20 +2314,29 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             enc.clearBuffer(naniteIndirectArgsBuf, 0, 40);
 
             // Pass N-1 (Wave 10): Fixed-slot 24x24 GPU PCG scatter (writes [nInst..nInst+576))
+            // Params match `packages/pora_metal/mac/pora_metal.m:fill_pcg_scatter_params` bit-for-bit!
             if (useGpuPcg && pcgScatterPso && pcgScatterBg && pcgScatterUniformBuf) {
-              const cellSize = 4.0;
-              const snapX = Math.floor(uCopy[32] / cellSize) * cellSize;
-              const snapZ = Math.floor(uCopy[34] / cellSize) * cellSize;
+              const cellSize = 4.5;
+              let pcgCx = uCopy[60];
+              let pcgCz = uCopy[62];
+              if (Math.abs(pcgCx) + Math.abs(pcgCz) < 1e-4) {
+                pcgCx = uCopy[32];
+                pcgCz = uCopy[34];
+              }
+              const snapX = Math.floor(pcgCx / cellSize) * cellSize;
+              const snapZ = Math.floor(pcgCz / cellSize) * cellSize;
               const pcgBiome = Number(globalThis.__PORA_ACTIVE_BIOME_ID || 0);
               const pcgSeedLo = (globalThis.__PORA_ACTIVE_SEED_LO || 2026) >>> 0;
               const pcgWater = pcgBiome === 1 ? 0.0 : pcgBiome === 2 ? -0.35 : -1.65;
+              const pcgDensity = pcgBiome === 1 ? 0.46 : pcgBiome === 2 ? 0.34 : 0.44;
+              const pcgMaxSlopeNy = pcgBiome === 1 ? 0.74 : pcgBiome === 2 ? 0.78 : 0.72;
               const pcgBuf = new ArrayBuffer(64);
               const pf = new Float32Array(pcgBuf);
               const pu = new Uint32Array(pcgBuf);
               pf[0] = snapX; pf[1] = snapZ; pf[2] = cellSize; pf[3] = pcgSeedLo & 0xFFFF;
-              pf[4] = pcgBiome; pf[5] = pcgWater; pf[6] = 0.72; pf[7] = 0.78;
+              pf[4] = pcgBiome; pf[5] = pcgWater; pf[6] = pcgDensity; pf[7] = pcgMaxSlopeNy;
               pu[8] = W10_PCG_GRID_DIM; pu[9] = nInst; pu[10] = pcgSeedLo; pu[11] = 0;
-              pu[12] = 20; pu[13] = 17; pu[14] = 22; pu[15] = 0;
+              pu[12] = 20; pu[13] = 17; pu[14] = 22; pu[15] = 1;
               device.queue.writeBuffer(pcgScatterUniformBuf, 0, pcgBuf);
 
               const cPcg = enc.beginComputePass();
@@ -2888,6 +2925,19 @@ async function boot() {
     pora_web_copy_uniforms: rawEx.pora_web_copy_uniforms || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 0, p, n)),
     pora_web_copy_instances: rawEx.pora_web_copy_instances || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 1, p, n)),
     pora_web_copy_lights: rawEx.pora_web_copy_lights || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 2, p, n)),
+    pora_web_copy_audio_events: rawEx.pora_web_copy_audio_events || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 3, p, n)),
+    pora_web_copy_dynamic_meshes: rawEx.pora_web_copy_dynamic_meshes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 4, p, n)),
+    pora_web_copy_particle_emitters: rawEx.pora_web_copy_particle_emitters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 5, p, n)),
+    pora_web_copy_bone_palettes: rawEx.pora_web_copy_bone_palettes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 6, p, n)),
+    pora_web_copy_sdf_occluders: rawEx.pora_web_copy_sdf_occluders || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 7, p, n)),
+    pora_web_coop_copy_uniforms: rawEx.pora_web_coop_copy_uniforms || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 0, p, n)),
+    pora_web_coop_copy_instances: rawEx.pora_web_coop_copy_instances || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 1, p, n)),
+    pora_web_coop_copy_lights: rawEx.pora_web_coop_copy_lights || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 2, p, n)),
+    pora_web_coop_copy_audio_events: rawEx.pora_web_coop_copy_audio_events || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 3, p, n)),
+    pora_web_coop_copy_dynamic_meshes: rawEx.pora_web_coop_copy_dynamic_meshes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 4, p, n)),
+    pora_web_coop_copy_particle_emitters: rawEx.pora_web_coop_copy_particle_emitters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 5, p, n)),
+    pora_web_coop_copy_bone_palettes: rawEx.pora_web_coop_copy_bone_palettes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 6, p, n)),
+    pora_web_coop_copy_sdf_occluders: rawEx.pora_web_coop_copy_sdf_occluders || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 7, p, n)),
     pora_web_destroy: rawEx.pora_web_destroy || ((h) => rawEx.pora_web_free(h, 0)),
     pora_web_hud_stats: rawEx.pora_web_hud_stats || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 3, 0, p, n)),
     pora_web_coop_checksum: rawEx.pora_web_coop_checksum || ((h, uc, p, n) => rawEx.pora_web_copy_buf_u32(h, 2, uc, p, n)),
@@ -2944,22 +2994,217 @@ async function boot() {
   const engineTelPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
 
   const { meshPool, svtAtlas } = uploadPpakAssets(device, ppakBuf);
-  const maxTerrainVerts = meshPool.terrainBaseVerts.reduce((acc, t) => Math.max(acc, t.vertexCount), 0);
-  const terrainReheightPtr = maxTerrainVerts > 0 ? (ex.blood_alloc(maxTerrainVerts * 8 * 4, 16) >>> 0) : 0;
+  const packF16CeilScratch = new Float32Array(1);
+  const packF16CeilU32 = new Uint32Array(packF16CeilScratch.buffer);
+  const packF16CeilU16 = (val) => {
+    if (val <= 0.0) return 0;
+    if (val >= 65504.0) return 0x7BFF;
+    packF16CeilScratch[0] = val;
+    const bits = packF16CeilU32[0];
+    const exp = ((bits >>> 23) & 0xFF) - 127;
+    const mant = bits & 0x007FFFFF;
+    if (exp < -24) return 1;
+    if (exp < -14) {
+      const shift = -14 - exp;
+      const full = 0x00800000 | mant;
+      const totalShift = shift + 13;
+      const mask = (1 << totalShift) - 1;
+      return ((full >>> totalShift) + ((full & mask) !== 0 ? 1 : 0)) & 0x7FFF;
+    }
+    let hExp = exp + 15;
+    let hMant = mant >>> 13;
+    if ((mant & 0x1FFF) !== 0) {
+      hMant += 1;
+      if (hMant >= 1024) {
+        hMant = 0;
+        hExp += 1;
+        if (hExp >= 31) return 0x7BFF;
+      }
+    }
+    return ((hExp << 10) | hMant) & 0x7FFF;
+  };
+  const unpackF16U16 = (hIn) => {
+    const h = hIn & 0xFFFF;
+    const sign = (h & 0x8000) << 16;
+    const exp = (h >>> 10) & 0x1F;
+    const mant = h & 0x03FF;
+    if (exp === 0) {
+      if (mant === 0) { packF16CeilU32[0] = sign >>> 0; return packF16CeilScratch[0]; }
+      let e = 127 - 14;
+      let m = mant;
+      while ((m & 0x0400) === 0) { m <<= 1; e -= 1; }
+      packF16CeilU32[0] = (sign | (e << 23) | ((m & 0x03FF) << 13)) >>> 0;
+      return packF16CeilScratch[0];
+    }
+    if (exp === 31) {
+      packF16CeilU32[0] = (sign | 0x7F800000 | (mant << 13)) >>> 0;
+      return packF16CeilScratch[0];
+    }
+    packF16CeilU32[0] = (sign | ((exp + 112) << 23) | (mant << 13)) >>> 0;
+    return packF16CeilScratch[0];
+  };
+
+  const TERRAIN_CHUNK_VERTS = 16384;
+  const maxTerrainChunk = meshPool.terrainReheightMeshes.reduce(
+    (acc, tm) => Math.max(acc, Math.min(TERRAIN_CHUNK_VERTS, tm.base.vertexCount), tm.dag ? Math.min(TERRAIN_CHUNK_VERTS, tm.dag.vertexCount) : 0),
+    0
+  );
+  const terrainReheightPtr = maxTerrainChunk > 0 ? (ex.blood_alloc(maxTerrainChunk * 8 * 4, 16) >>> 0) : 0;
   let lastTerrainSeedLo = seed >>> 0;
   let lastTerrainBiomeId = initialBiomeId;
+  const reheightSlice = (meshBiome, seedLo, seedHi, srcFloats, dstByteStart, keepOut) => {
+    const totalV = (srcFloats.length / 8) | 0;
+    const out = keepOut ? new Float32Array(srcFloats.length) : null;
+    for (let vOff = 0; vOff < totalV; vOff += TERRAIN_CHUNK_VERTS) {
+      const cnt = Math.min(TERRAIN_CHUNK_VERTS, totalV - vOff);
+      const fOff = vOff * 8;
+      const fLen = cnt * 8;
+      const dst = new Float32Array(ex.memory.buffer, terrainReheightPtr, fLen);
+      dst.set(srcFloats.subarray(fOff, fOff + fLen));
+      ex.pora_web_reheight_terrain_verts(meshBiome & 3, seedLo >>> 0, seedHi >>> 0, terrainReheightPtr, fLen);
+      const updated = new Float32Array(ex.memory.buffer, terrainReheightPtr, fLen);
+      device.queue.writeBuffer(meshPool.vBuf, dstByteStart + vOff * 32, updated);
+      if (out) out.set(updated, fOff);
+    }
+    return out;
+  };
   const reheightTerrainInPlace = (targetBiomeId, seedLo, seedHi = 0) => {
-    if (!ex.pora_web_reheight_terrain_verts || terrainReheightPtr === 0 || !meshPool.terrainBaseVerts.length) return;
-    for (const tb of meshPool.terrainBaseVerts) {
-      const dst = new Float32Array(ex.memory.buffer, terrainReheightPtr, tb.vertexCount * 8);
-      dst.set(tb.floats);
-      ex.pora_web_reheight_terrain_verts(targetBiomeId & 3, seedLo >>> 0, seedHi >>> 0, terrainReheightPtr, tb.vertexCount * 8);
-      const updated = new Float32Array(ex.memory.buffer, terrainReheightPtr, tb.vertexCount * 8);
-      device.queue.writeBuffer(meshPool.vBuf, tb.byteStart, updated);
+    if (!ex.pora_web_reheight_terrain_verts || terrainReheightPtr === 0 || !meshPool.terrainReheightMeshes.length) return;
+    const origU32 = meshPool.naniteClustersOrigU32;
+    const origF32 = new Float32Array(origU32.buffer);
+    const curU32 = meshPool.naniteClustersU32;
+    const curF32 = meshPool.naniteClustersF32;
+    for (const tm of meshPool.terrainReheightMeshes) {
+      const meshBiome = tm.meshId === 2 ? ((targetBiomeId & 3) === 2 ? 2 : 1) : 0;
+      const matTag = tm.meshId === 2 ? ((targetBiomeId & 3) === 2 ? 12 : 2) : null;
+      reheightSlice(meshBiome, seedLo, seedHi, tm.base.floats, tm.base.byteStart, false);
+      if (tm.dag && tm.naniteClusterCount > 0) {
+        const dagUp = reheightSlice(meshBiome, seedLo, seedHi, tm.dag.floats, tm.dag.byteStart, true);
+        const clFirst = tm.naniteFirstCluster;
+        const clCnt = tm.naniteClusterCount;
+        // Reset target cluster range from clean original snapshot so repeated re-seeding stays exact
+        curU32.set(origU32.subarray(clFirst * 24, (clFirst + clCnt) * 24), clFirst * 24);
+        let maxLod = 0;
+        for (let i = 0; i < clCnt; i++) {
+          const b = (clFirst + i) * 24;
+          const fv = origU32[b + 16];
+          const vc = (origU32[b + 18] >>> 8) & 0xFF;
+          const lod = (origU32[b + 18] >>> 16) & 0xF;
+          if (lod > maxLod) maxLod = lod;
+          let sx = 0, sy = 0, sz = 0;
+          const vBaseF = (fv - tm.dag.firstVertex) * 8;
+          for (let k = 0; k < vc; k++) {
+            const p = vBaseF + k * 8;
+            sx += dagUp[p]; sy += dagUp[p + 1]; sz += dagUp[p + 2];
+          }
+          const invVc = vc > 0 ? (1.0 / vc) : 0.0;
+          const ccx = sx * invVc, ccy = sy * invVc, ccz = sz * invVc;
+          let rSq = 0;
+          for (let k = 0; k < vc; k++) {
+            const p = vBaseF + k * 8;
+            const dx = dagUp[p] - ccx, dy = dagUp[p + 1] - ccy, dz = dagUp[p + 2] - ccz;
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > rSq) rSq = d2;
+          }
+          const cullR = Math.max(1e-4, Math.sqrt(rSq));
+          curF32[b + 0] = ccx; curF32[b + 1] = ccy; curF32[b + 2] = ccz; curF32[b + 3] = cullR;
+          if (lod === 0) {
+            curF32[b + 8] = ccx; curF32[b + 9] = ccy; curF32[b + 10] = ccz; curF32[b + 11] = 0.0;
+            const lodRF16 = packF16CeilU16(cullR);
+            curU32[b + 19] = (curU32[b + 19] & 0xFFFF0000) | lodRF16;
+          }
+          if (matTag !== null) curU32[b + 21] = matTag;
+        }
+        // Bottom-up strictly monotone shared-group LOD & parent sphere propagation (matching `organic_sculptor.blood`)
+        for (let lvl = 1; lvl <= maxLod; lvl++) {
+          const gIds = new Set();
+          for (let i = 0; i < clCnt; i++) {
+            const b = (clFirst + i) * 24;
+            if (((origU32[b + 18] >>> 16) & 0xF) === lvl) gIds.add(origU32[b + 20]);
+          }
+          for (const gid of gIds) {
+            let refIdx = -1;
+            let oldErr = 0.0;
+            for (let i = 0; i < clCnt; i++) {
+              const b = (clFirst + i) * 24;
+              if (((origU32[b + 18] >>> 16) & 0xF) === lvl && origU32[b + 20] === gid) {
+                if (refIdx < 0) refIdx = b;
+                if (origF32[b + 11] > oldErr) oldErr = origF32[b + 11];
+              }
+            }
+            if (refIdx < 0) continue;
+            const rxBits = origU32[refIdx + 8], ryBits = origU32[refIdx + 9], rzBits = origU32[refIdx + 10];
+            let sumX = 0, sumY = 0, sumZ = 0, chCnt = 0, maxChErr = 0.0;
+            for (let i = 0; i < clCnt; i++) {
+              const b = (clFirst + i) * 24;
+              if (((origU32[b + 18] >>> 16) & 0xF) === lvl - 1
+                && origU32[b + 12] === rxBits && origU32[b + 13] === ryBits && origU32[b + 14] === rzBits) {
+                sumX += curF32[b + 8]; sumY += curF32[b + 9]; sumZ += curF32[b + 10];
+                if (curF32[b + 11] > maxChErr) maxChErr = curF32[b + 11];
+                chCnt++;
+              }
+            }
+            let gcx = 0, gcy = 0, gcz = 0;
+            if (chCnt > 0) {
+              gcx = sumX / chCnt; gcy = sumY / chCnt; gcz = sumZ / chCnt;
+            } else {
+              let pCnt = 0;
+              for (let i = 0; i < clCnt; i++) {
+                const b = (clFirst + i) * 24;
+                if (((origU32[b + 18] >>> 16) & 0xF) === lvl && origU32[b + 20] === gid) {
+                  gcx += curF32[b + 0]; gcy += curF32[b + 1]; gcz += curF32[b + 2]; pCnt++;
+                }
+              }
+              if (pCnt > 0) { gcx /= pCnt; gcy /= pCnt; gcz /= pCnt; }
+            }
+            let gRad = 1e-4;
+            for (let i = 0; i < clCnt; i++) {
+              const b = (clFirst + i) * 24;
+              const clLvl = (origU32[b + 18] >>> 16) & 0xF;
+              if (clLvl === lvl - 1 && origU32[b + 12] === rxBits && origU32[b + 13] === ryBits && origU32[b + 14] === rzBits) {
+                const d = Math.hypot(curF32[b + 8] - gcx, curF32[b + 9] - gcy, curF32[b + 10] - gcz) + unpackF16U16(curU32[b + 19] & 0xFFFF);
+                if (d > gRad) gRad = d;
+              } else if (clLvl === lvl && origU32[b + 20] === gid) {
+                const d = Math.hypot(curF32[b + 0] - gcx, curF32[b + 1] - gcy, curF32[b + 2] - gcz) + curF32[b + 3];
+                if (d > gRad) gRad = d;
+              }
+            }
+            const gRadF16 = packF16CeilU16(gRad);
+            const gRadExact = unpackF16U16(gRadF16);
+            const monoEps = Math.max(1e-4, 0.002 * gRadExact);
+            const gErr = Math.max(maxChErr + monoEps, oldErr);
+            for (let i = 0; i < clCnt; i++) {
+              const b = (clFirst + i) * 24;
+              const clLvl = (origU32[b + 18] >>> 16) & 0xF;
+              if (clLvl === lvl - 1 && origU32[b + 12] === rxBits && origU32[b + 13] === ryBits && origU32[b + 14] === rzBits) {
+                curF32[b + 12] = gcx; curF32[b + 13] = gcy; curF32[b + 14] = gcz; curF32[b + 15] = gErr;
+                curU32[b + 19] = (curU32[b + 19] & 0x0000FFFF) | (gRadF16 << 16);
+              } else if (clLvl === lvl && origU32[b + 20] === gid) {
+                curF32[b + 8] = gcx; curF32[b + 9] = gcy; curF32[b + 10] = gcz; curF32[b + 11] = gErr;
+                curU32[b + 19] = (curU32[b + 19] & 0xFFFF0000) | gRadF16;
+              }
+            }
+          }
+        }
+        // Keep root cluster sentinel (`parent_sphere_err.w = 1e9`)
+        for (let i = 0; i < clCnt; i++) {
+          const b = (clFirst + i) * 24;
+          if ((origU32[b + 23] & 2) !== 0) {
+            curF32[b + 12] = curF32[b + 8];
+            curF32[b + 13] = curF32[b + 9];
+            curF32[b + 14] = curF32[b + 10];
+            curF32[b + 15] = 1e9;
+          }
+        }
+        device.queue.writeBuffer(meshPool.naniteClusterBuf, clFirst * 96, curU32.subarray(clFirst * 24, (clFirst + clCnt) * 24));
+      }
     }
     lastTerrainSeedLo = seedLo >>> 0;
     lastTerrainBiomeId = targetBiomeId & 3;
   };
+  if ((seed >>> 0) !== 2026 || initialBiomeId === 2) {
+    reheightTerrainInPlace(initialBiomeId, seed >>> 0, 0);
+  }
   const dynMaxVerts = meshPool.meshCount > W9_MESH_GRASS_ID
     ? (meshPool.ranges[W9_MESH_CAPE_ID].vertexCount + meshPool.ranges[W9_MESH_GRASS_ID].vertexCount)
     : W9_DYNAMIC_TOTAL_VERTS;

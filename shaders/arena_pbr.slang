@@ -539,9 +539,9 @@ float4 arena_fs(VSOut inp) : SV_Target {
         }
         float shore_mud = 1.0 - smoothstep(wl - 0.15, wl + 1.15, inp.world_pos.y);
         float wet_k = (1.0 - smoothstep(wl - 0.15, wl + (is_mire ? 0.85 : 1.30), inp.world_pos.y)) * (is_mire ? 0.90 : 0.72);
-        float3 grass_c = is_mire ? float3(0.036, 0.064, 0.040) : float3(0.048, 0.072, 0.038);
+        float3 grass_c = is_mire ? float3(0.032, 0.088, 0.048) : float3(0.048, 0.112, 0.040);
         float3 rock_c = float3(0.115, 0.122, 0.138);
-        float3 mud_c = is_mire ? float3(0.044, 0.048, 0.042) : float3(0.072, 0.064, 0.058);
+        float3 mud_c = is_mire ? float3(0.038, 0.044, 0.038) : float3(0.072, 0.064, 0.052);
         float micro = sky_vnoise(p_xz * 1.4);
         albedo = lerp(grass_c, mud_c, max(shore_mud, trail_k * 0.85) * 0.72);
         albedo = lerp(albedo, rock_c, rock_w) * lerp(0.84, 1.14, micro);
@@ -549,8 +549,8 @@ float4 arena_fs(VSOut inp) : SV_Target {
         metallic = lerp(0.0, 0.04, wet_k);
 
         float dist_sanct = length(p_xz);
-        float sanct_k = 1.0 - smoothstep(14.5, 25.0, dist_sanct + (n_moss - 0.5) * 6.5);
-        float cause_k = smoothstep(0.25, 0.58, trail_k);
+        float sanct_k = 1.0 - smoothstep(3.2, 9.5, dist_sanct + (n_moss - 0.5) * 3.8);
+        float cause_k = smoothstep(0.30, 0.64, trail_k) * (is_mire ? 0.58 : 0.68);
         float flat_ok = 1.0 - smoothstep(0.18, 0.36, slope);
         float flag_k = saturate(max(sanct_k, cause_k) * flat_ok);
         terrain_flag_k = flag_k;
@@ -585,9 +585,9 @@ float4 arena_fs(VSOut inp) : SV_Target {
             );
             float grain = sky_vnoise(p_xz * 3.8 + tile_id * 1.7);
             float crack_w = abs(sin((p_xz.x * 2.1 + p_xz.y * 1.7) * 2.6 + grain * 5.2 + t_rnd * 6.2831853));
-            float crack = (1.0 - smoothstep(0.0, 0.055, crack_w)) * step(0.42, slab_v2) * (1.0 - mortar);
+            float crack = (1.0 - smoothstep(0.0, 0.045, crack_w)) * step(0.68, slab_v2) * (1.0 - mortar) * smoothstep(0.45, 0.85, grain);
             float3 mortar_moss = lerp(float3(0.016, 0.018, 0.022), float3(0.024, 0.044, 0.028), smoothstep(0.32, 0.78, n_moss));
-            float3 flag_alb = lerp(slate_col * lerp(0.82, 1.14, grain) * (1.0 - crack * 0.52), mortar_moss, mortar);
+            float3 flag_alb = lerp(slate_col * lerp(0.82, 1.14, grain) * (1.0 - crack * 0.24), mortar_moss, mortar);
             float flag_rough = lerp(lerp(0.44, 0.68, grain), 0.92, mortar);
             albedo = lerp(albedo, flag_alb, flag_k);
             roughness = lerp(roughness, flag_rough, flag_k);
@@ -614,8 +614,8 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float rz = cos(inp.world_pos.z * 1.3 + wt * 1.6) * 0.035 + sin(inp.world_pos.x * 2.1 + wt * 1.2) * 0.02;
         N = normalize(float3(rx, 1.0, rz));
         float fres = pow(1.0 - max(dot(N, V), 0.0), 4.0);
-        albedo = lerp(float3(0.018, 0.055, 0.062), float3(0.09, 0.19, 0.24), fres);
-        roughness = 0.04;
+        albedo = lerp(float3(0.004, 0.012, 0.018), float3(0.018, 0.042, 0.056), fres);
+        roughness = 0.048;
         metallic = 0.18;
         puddle_ssr = 0.96;
     } else if (mesh_id_u == W9_MESH_ID_HERO_BODY || mesh_id_u == W9_MESH_ID_HERO_ARMOR_HEAVY_OVERLAY) {
@@ -665,7 +665,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
         }
     } else if (mesh_id_u == W9_MESH_ID_PROJECTILE_SPELL_ORB) {
         float edge = pow(1.0 - max(dot(N, V), 0.0), 1.6);
-        emissive = max(emissive, 1.85 + edge * 2.4);
+        emissive = max(emissive, 0.50 + edge * 1.65);
         roughness = 0.10;
     } else if (mesh_id_u == W9_MESH_ID_ENEMY_ASH_STALKER) {
         albedo = lerp(float3(0.032, 0.028, 0.030), float3(0.36, 0.32, 0.25), smoothstep(0.45, 0.85, N.y) * 0.35);

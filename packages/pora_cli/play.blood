@@ -778,6 +778,7 @@ priv fn run_coop_soak_headless(
         foot_ik_err = g.last_foot_ik_err_m
         world_ppak_hits = g.world_bank.highlands.ppak_live_hits + g.world_bank.mire.ppak_live_hits
 
+        pora_metal.set_world_seed(frozen_state.world_seed)
         let _ = upload_coop_gpu_assets_metal(g, g.combat_vfx.emitters.view_of(), g.active_bone_palettes(), g.active_sdf_occluders())
         match try pora_metal.render_frame_png(
             g.uniforms,
