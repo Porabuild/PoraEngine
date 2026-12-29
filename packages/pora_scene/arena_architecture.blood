@@ -568,19 +568,19 @@ pub struct SdfActorProxy {
 }
 
 pub fn SdfActorProxy.vanguard_hero(x: f32, y: f32, z: f32) -> SdfActorProxy {
-    SdfActorProxy { x, y: y + 0.98f32, z, radius: 0.44f32, half_height: 0.98f32, mat_hint: 0.65f32 }
+    SdfActorProxy { x, y: y + 0.98f32, z, radius: 0.44f32, half_height: 0.98f32, mat_hint: 0.48f32 }
 }
 
 pub fn SdfActorProxy.sentinel_p2(x: f32, y: f32, z: f32) -> SdfActorProxy {
-    SdfActorProxy { x, y: y + 0.98f32, z, radius: 0.44f32, half_height: 0.98f32, mat_hint: 0.72f32 }
+    SdfActorProxy { x, y: y + 0.98f32, z, radius: 0.44f32, half_height: 0.98f32, mat_hint: 0.50f32 }
 }
 
 pub fn SdfActorProxy.blight_swarm(x: f32, y: f32, z: f32) -> SdfActorProxy {
-    SdfActorProxy { x, y: y + 0.66f32, z, radius: 0.36f32, half_height: 0.66f32, mat_hint: 0.35f32 }
+    SdfActorProxy { x, y: y + 0.66f32, z, radius: 0.36f32, half_height: 0.66f32, mat_hint: 0.40f32 }
 }
 
 pub fn SdfActorProxy.magma_brute(x: f32, y: f32, z: f32) -> SdfActorProxy {
-    SdfActorProxy { x, y: y + 0.96f32, z, radius: 0.62f32, half_height: 0.96f32, mat_hint: 0.90f32 }
+    SdfActorProxy { x, y: y + 0.96f32, z, radius: 0.62f32, half_height: 0.96f32, mat_hint: 0.72f32 }
 }
 
 @inline priv fn make_sdf_box(
@@ -684,7 +684,7 @@ pub fn collect_courtyard_sdf_occluders(
             cover_idx += 1u32
             if (intact_cover_mask & bit) == 0u32 { continue }
             let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
-            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.34f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.24f32))
             continue
         }
 
@@ -696,12 +696,12 @@ pub fn collect_courtyard_sdf_occluders(
             push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.88f32))
         } else if p.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN {
             let r = std.f32.max(p.sx, p.sz) * 0.44f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.42f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.26f32))
         } else if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER {
             let r = std.f32.max(p.sx, p.sz) * 0.42f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.82f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.68f32))
         } else if p.mesh_id == pora_assets.MESH_ID_BANNER_STANDARD {
-            push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(p.cx, p.cy, p.cz, 0.14f32, p.sy * 0.5f32, 0.28f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(p.cx, p.cy, p.cz, 0.14f32, p.sy * 0.5f32, 0.30f32))
         } else if p.mesh_id == pora_assets.MESH_ID_GOTHIC_ARCH {
             // Decompose broken Gothic portal arch into 2 flanking piers + upper arch lintel so
             // directional sun rays and glossy reflections pass cleanly through the open archway!
@@ -712,22 +712,22 @@ pub fn collect_courtyard_sdf_occluders(
             let (phx, phz) = rotated_box_half_xz(p.sx * 0.22f32, p.sz * 0.90f32, p.yaw)
             push_sdf(
                 mut out, mut cursor, limit,
-                make_sdf_box(p.cx - cs * pier_off, pier_y, p.cz + sn * pier_off, phx, pier_h * 0.5f32, phz, 0.44f32),
+                make_sdf_box(p.cx - cs * pier_off, pier_y, p.cz + sn * pier_off, phx, pier_h * 0.5f32, phz, 0.28f32),
             )
             push_sdf(
                 mut out, mut cursor, limit,
-                make_sdf_box(p.cx + cs * pier_off, pier_y, p.cz - sn * pier_off, phx, pier_h * 0.5f32, phz, 0.44f32),
+                make_sdf_box(p.cx + cs * pier_off, pier_y, p.cz - sn * pier_off, phx, pier_h * 0.5f32, phz, 0.28f32),
             )
             let lintel_h = p.sy * 0.26f32
             let lintel_y = p.cy + p.sy * 0.5f32 - lintel_h * 0.5f32
             let (lhx, lhz) = rotated_box_half_xz(p.sx * 0.88f32, p.sz * 0.82f32, p.yaw)
             push_sdf(
                 mut out, mut cursor, limit,
-                make_sdf_box(p.cx, lintel_y, p.cz, lhx, lintel_h * 0.5f32, lhz, 0.44f32),
+                make_sdf_box(p.cx, lintel_y, p.cz, lhx, lintel_h * 0.5f32, lhz, 0.28f32),
             )
         } else if p.mesh_id == pora_assets.MESH_ID_PERIMETER_BATTLEMENT {
             let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
-            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.38f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.25f32))
         }
     }
 

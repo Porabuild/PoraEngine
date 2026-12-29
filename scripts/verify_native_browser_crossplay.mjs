@@ -175,7 +175,11 @@ async function main() {
         "--capture-out", nativePng,
         "--stats-out", nativeStatsPath,
       ],
-      { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] }
+      {
+        cwd: ROOT,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, PORA_RT_POLICY: process.env.PORA_RT_POLICY || "sw_sdf" },
+      }
     );
     nativeProc.stdout.on("data", (d) => { nativeStdout += d.toString("utf8"); });
     nativeProc.stderr.on("data", (d) => { nativeStderr += d.toString("utf8"); });

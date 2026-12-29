@@ -103,15 +103,16 @@ async function main() {
   const outDiffDir = path.join(ROOT, "out", `parity_diff_${modeName}`);
   fs.mkdirSync(path.join(ROOT, "out"), { recursive: true });
 
-  // 1. Render reference 1080p frame on native macOS Metal
+  // 1. Render reference 1080p frame on native macOS Metal (deterministic SW SDF policy for pixel-parity vs WebGPU)
   const poraBin = path.join(ROOT, "out", "pora");
   if (!fs.existsSync(poraBin)) {
     throw new Error(`Missing ${poraBin}; build with: blood build pora_cli.main --export-rt --release -o out/pora`);
   }
+  const rtPolicy = process.env.PORA_RT_POLICY || "sw_sdf";
   const metalRun = spawnSync(
     poraBin,
     ["render", outMetal, String(width), String(height), modeName, String(ticks)],
-    { cwd: ROOT, encoding: "utf-8" }
+    { cwd: ROOT, encoding: "utf-8", env: { ...process.env, PORA_RT_POLICY: rtPolicy } }
   );
   if (metalRun.status !== 0) {
     throw new Error(`Metal render failed: ${metalRun.stdout}\n${metalRun.stderr}`);
@@ -164,8 +165,8 @@ async function main() {
     }
     const meta = await page.evaluate(() => window.__PORA_CAPTURE_READY);
     console.log("WEBGPU:", JSON.stringify(meta));
-    if (!meta?.v5Pipeline) {
-      throw new Error(`Expected full 8-pass Wave 5 WebGPU pipeline (v5Pipeline=true), got: ${JSON.stringify(meta)}`);
+    if (!meta?.v6Pipeline) {
+      throw new Error(`Expected full Wave 6 WebGPU pipeline (v6Pipeline=true), got: ${JSON.stringify(meta)}`);
     }
     if (consoleErrors.length > 0) console.error("WEBGPU_CONSOLE:", consoleErrors.slice(0, 10).join(" || "));
 
@@ -201,6 +202,13 @@ async function main() {
   }
   if (diffRun.status !== 0) {
     process.exit(diffRun.status || 2);
+  }
+  if (process.env.PORA_PARITY_ASSERT_ZERO_BOXES === "1") {
+    const parsed = JSON.parse(diffRun.stdout.trim());
+    const boxes = parsed.boxes || [];
+    if (boxes.length !== 0) {
+      throw new Error(`Expected zero variance boxes=[] on ${modeName}, got ${boxes.length}: ${JSON.stringify(boxes)}`);
+    }
   }
   console.log(`=== Metal vs WebGPU 1080p (${modeName}) PARITY PASSED ===`);
 }

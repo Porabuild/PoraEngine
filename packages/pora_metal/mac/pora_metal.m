@@ -1417,10 +1417,22 @@ static int encode_wave5_frame(
         }
     }
 
-    // 2. Resolve Wave 6 RT policy (`reserved0.z`), GPU skinning buffers (`t11`/`t12`), and active `render_flags`
+    // 2. Resolve Wave 6 RT policy (`reserved0.z`, optional `PORA_RT_POLICY` override when AUTO), GPU skinning buffers (`t11`/`t12`), and active `render_flags`
     PoraFrameUniforms u_gpu = *uniforms;
     uint32_t rt_policy = (u_gpu.reserved0[2] >= 0.0f) ? (uint32_t)floorf(u_gpu.reserved0[2]) : PORA_RT_POLICY_AUTO;
     if (rt_policy > PORA_RT_POLICY_OFF) rt_policy = PORA_RT_POLICY_AUTO;
+    if (rt_policy == PORA_RT_POLICY_AUTO) {
+        const char *env_pol = getenv("PORA_RT_POLICY");
+        if (env_pol && env_pol[0] != '\0') {
+            if (strcmp(env_pol, "sw_sdf") == 0 || strcmp(env_pol, "sw") == 0 || strcmp(env_pol, "1") == 0) {
+                rt_policy = PORA_RT_POLICY_FORCE_SW_SDF;
+            } else if (strcmp(env_pol, "hw") == 0 || strcmp(env_pol, "hw_rt") == 0 || strcmp(env_pol, "2") == 0) {
+                rt_policy = PORA_RT_POLICY_FORCE_HW_RT;
+            } else if (strcmp(env_pol, "off") == 0 || strcmp(env_pol, "3") == 0) {
+                rt_policy = PORA_RT_POLICY_OFF;
+            }
+        }
+    }
 
     uint32_t orig_r0w = (u_gpu.reserved0[3] >= 0.0f) ? (uint32_t)llroundf(u_gpu.reserved0[3]) : 0u;
     uint32_t sdf_cnt_in = (orig_r0w >> 8u) & 0xFFu;

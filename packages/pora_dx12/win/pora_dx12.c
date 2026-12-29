@@ -1328,6 +1328,18 @@ int32_t pora_dx12_render_png(
 
     uint32_t rt_policy = (uniforms->reserved0[2] >= 0.0f) ? (uint32_t)floorf(uniforms->reserved0[2]) : PORA_DX_RT_POLICY_AUTO;
     if (rt_policy > PORA_DX_RT_POLICY_OFF) rt_policy = PORA_DX_RT_POLICY_AUTO;
+    if (rt_policy == PORA_DX_RT_POLICY_AUTO) {
+        const char *env_pol = getenv("PORA_RT_POLICY");
+        if (env_pol && env_pol[0] != '\0') {
+            if (strcmp(env_pol, "sw_sdf") == 0 || strcmp(env_pol, "sw") == 0 || strcmp(env_pol, "1") == 0) {
+                rt_policy = PORA_DX_RT_POLICY_FORCE_SW;
+            } else if (strcmp(env_pol, "hw") == 0 || strcmp(env_pol, "hw_rt") == 0 || strcmp(env_pol, "2") == 0) {
+                rt_policy = PORA_DX_RT_POLICY_FORCE_HW;
+            } else if (strcmp(env_pol, "off") == 0 || strcmp(env_pol, "3") == 0) {
+                rt_policy = PORA_DX_RT_POLICY_OFF;
+            }
+        }
+    }
     if (full_wave6 && rt_policy != PORA_DX_RT_POLICY_OFF) {
         rt_mode = PORA_DX_RT_MODE_SW_SDF;
     }

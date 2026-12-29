@@ -1129,7 +1129,9 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           }
           uCopy[75] = activeFlags;
           if (hasRtSdfPass) {
-            const rtReflQ = Math.round(0.72 * 255) & 0xFF;
+            const origR0w = uCopy[79] >= 0 ? (Math.round(uCopy[79]) >>> 0) : 0;
+            const reflQIn = (origR0w >>> 16) & 0xFF;
+            const rtReflQ = reflQIn > 0 ? reflQIn : (Math.round(0.72 * 255) & 0xFF);
             uCopy[79] = (meshPool.meshCount & 0xFF) | ((clampedSdf & 0xFF) << 8) | (rtReflQ << 16);
           } else {
             uCopy[79] = meshPool.meshCount;
