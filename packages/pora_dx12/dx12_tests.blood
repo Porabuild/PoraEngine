@@ -93,8 +93,8 @@ test "dx12_wave7_hlsl_dir_and_window_lifecycle" {
             let cp = try { std.ffi.CStr.from_str("out/shaders")? } catch { std.Malformed { .. } => return }
             NativeDx12.validate_hlsl_dir(cp)
         }
-        // When `out/shaders/` has been compiled (rc != -2 for missing sky_vs.hlsl), all 16 HLSL files
-        // including isolated DXR 1.2 `rt_hw_query_cs.hlsl` MUST validate cleanly.
+        // When `out/shaders/` has been compiled (rc != -2 for missing sky_vs.hlsl), all 26 HLSL files
+        // including isolated DXR 1.2 `rt_hw_query_cs.hlsl` and all 10 Wave 8 Nanite/NB-SVT/TSR shaders MUST validate cleanly.
         if rc != -2i32 {
             assert(rc == 0i32)
             assert(validate_hlsl_shaders("out/shaders"))
