@@ -439,6 +439,7 @@ typedef struct {
     uint32_t last_rt_mode;
     uint32_t last_rt_blas_count;
     uint32_t last_rt_tlas_instances;
+    bool rt_pass_sampled;
     bool vsm_was_cached;
 } PoraFrameRingSlot;
 
@@ -724,6 +725,9 @@ static void resolve_slot_timestamps(PoraMetalCtx *ctx, PoraFrameRingSlot *slot, 
     uint64_t deltas[9] = {0};
     uint64_t min_t = UINT64_MAX, max_t = 0;
     for (int i = 0; i < 9; i++) {
+        if (i == 8 && (!slot->rt_pass_sampled || slot->last_rt_mode == PORA_RT_MODE_OFF)) {
+            continue;
+        }
         uint64_t t0 = ts[i * 2].timestamp;
         uint64_t t1 = ts[i * 2 + 1].timestamp;
         if (t0 != MTLCounterErrorValue && t1 != MTLCounterErrorValue && t1 > t0) {
@@ -1542,6 +1546,7 @@ static int encode_wave5_frame(
     slot->last_rt_mode = rt_mode;
     slot->last_rt_blas_count = active_blas_count;
     slot->last_rt_tlas_instances = active_tlas_instances;
+    slot->rt_pass_sampled = false;
     ctx->last_rt_mode = rt_mode;
     ctx->last_rt_blas_count = active_blas_count;
     ctx->last_rt_tlas_instances = active_tlas_instances;
@@ -2025,6 +2030,7 @@ static int encode_wave5_frame(
     // PASS 4B: Wave 6 Hardware Metal RT BLAS/TLAS `intersection_query` OR Deterministic SW SDF RT
     // =========================================================================
     if (rt_mode == PORA_RT_MODE_HW_METAL && active_tlas_instances > 0u) {
+        slot->rt_pass_sampled = true;
         float inv_vp_cols[16];
         invert_mat4_cols_cpu(u_gpu.vp_col0, u_gpu.vp_col1, u_gpu.vp_col2, u_gpu.vp_col3, inv_vp_cols);
 
@@ -2054,6 +2060,7 @@ static int encode_wave5_frame(
         [ce dispatchThreadgroups:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [ce endEncoding];
     } else if (rt_mode == PORA_RT_MODE_SW_SDF && ctx->rt_sdf_pso) {
+        slot->rt_pass_sampled = true;
         NSUInteger rw = (ts->rt_shadow_refl_tex.width + 7u) / 8u;
         NSUInteger rh = (ts->rt_shadow_refl_tex.height + 7u) / 8u;
         MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];

@@ -138,13 +138,30 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
         assert st_sw.rt_tlas_instances == 0u32
         assert st_sw.render_flags == pora_rhi.PORA_FLAG_WAVE6_SW_ALL
 
-        // 5. Verify RT off policy (`RT_POLICY_OFF` -> `rt_mode=0`, `render_flags=2047`)
+        // 5. Verify RT off policy (`RT_POLICY_OFF` -> `rt_mode=0`, `pass_rt_us=0`, non-collapsed real pass timings!)
         let u_off = u
         u_off.reserved0 = std.simd.f32x4.from_array([0.0f32, 0.0f32, pora_rhi.pack_dt_rt_policy(0.016f32, pora_rhi.RT_POLICY_OFF), pora_rhi.pack_pool_rt_params(1u32, 1u32, 0.72f32)])
         let st_off = pora_metal.render_frame_png(u_off, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave6_rt_off.png")?
         assert st_off.status == 0i32
         assert st_off.rt_mode == pora_rhi.RT_MODE_OFF
+        assert st_off.rt_blas_count == 0u32
+        assert st_off.rt_tlas_instances == 0u32
+        assert st_off.pass_rt_us == 0u32
         assert st_off.render_flags == (pora_rhi.PORA_FLAG_WAVE5_ALL | pora_rhi.PORA_FLAG_GPU_SKINNING)
+        if !dev.contains("Paravirtual") {
+            let off_pass_sum = st_off.pass_cull_us + st_off.pass_vsm_us + st_off.pass_hiz_us
+                + st_off.pass_restir_us + st_off.pass_gi_ao_us + st_off.pass_pbr_us
+                + st_off.pass_particles_us + st_off.pass_post_us
+            assert off_pass_sum > 8u32
+        }
+
+        // 6. Verify odd half-res width (`130x74` -> `65x37` half-res) executes HW RT safely without SIMD lane UB!
+        let st_odd = pora_metal.render_frame_png(u, insts, lights, 130u32, 74u32, "/tmp/pora_metal_wave6_odd_rt.png")?
+        assert st_odd.status == 0i32
+        if !dev.contains("Paravirtual") {
+            assert st_odd.rt_mode == pora_rhi.RT_MODE_HW_METAL
+            assert st_odd.render_flags == pora_rhi.PORA_FLAG_WAVE6_HW_ALL
+        }
 
         // Reset mesh pool & Wave 6 state cleanly back to empty (built-in fallback)
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
@@ -264,6 +281,7 @@ test "Wave 6 Metal GPU skinning visibly deforms a skinned mesh" {
         let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_test2.png")
         let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_sw_sdf.png")
         let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_rt_off.png")
+        let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_odd_rt.png")
 
         // Reset mesh pool & Wave 6 skinning buffers cleanly
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
