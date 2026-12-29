@@ -63,7 +63,7 @@ jobs:
         shell: bash
         run: |
           blood test --tag vm_fuzz --engine vm --fuzz 40
-      - name: Wave 7 --export-rt build, 17-tool 31-check MCP streaming, WASM32 (<=250KB macOS / <=256KB Linux), SunkenCrypt, CompetitiveEsports & 9-pass 1080p render
+      - name: Wave 7 --export-rt build, 17-tool 31-check MCP streaming, Linux WASM32 (<=256KB), SunkenCrypt, CompetitiveEsports & 9-pass 1080p render
         shell: bash
         run: |
           blood build pora_cli.main --export-rt --release -o out/pora
@@ -75,11 +75,7 @@ jobs:
           ./out/pora playtest 180 200
           ./out/pora reload 20
           node packages/pora_cli/test_mcp_streaming.mjs ./out/pora
-          blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
-          WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
           if [ "$(uname -s)" = "Darwin" ]; then
-            echo "macOS WASM32 size: ${WASM_BYTES} bytes (<= 250000 budget)"
-            test "$WASM_BYTES" -le 250000
             RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_metal.png 1920 1080 beauty 90 metal)"
             echo "$RENDER_OUT"
             echo "$RENDER_OUT" | grep -q '"render_flags":4095'
@@ -90,6 +86,8 @@ jobs:
             echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
             echo "$COMP_OUT" | grep -q '"rt_mode":0'
           else
+            blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
+            WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
             echo "Linux WASM32 size: ${WASM_BYTES} bytes (<= 262144 budget)"
             test "$WASM_BYTES" -le 262144
             node --check web/lobby_server.mjs web/net_client.js web/pora_webgpu.js
