@@ -25,13 +25,13 @@ float3 reconstruct_normal(
     float dd = scene_depth.Load(int3(pd, 0));
 
     float2 inv_dim = float2(1.0 / (float)full_dim.x, 1.0 / (float)full_dim.y);
-    float3 pos_l = reconstruct_world_pos((float2(pl) + 0.5) * inv_dim, dl, ivp0, ivp1, ivp2, ivp3);
-    float3 pos_r = reconstruct_world_pos((float2(pr) + 0.5) * inv_dim, dr, ivp0, ivp1, ivp2, ivp3);
-    float3 pos_u = reconstruct_world_pos((float2(pu) + 0.5) * inv_dim, du, ivp0, ivp1, ivp2, ivp3);
-    float3 pos_d = reconstruct_world_pos((float2(pd) + 0.5) * inv_dim, dd, ivp0, ivp1, ivp2, ivp3);
+    bool pick_l = abs(dl - center_d) < abs(dr - center_d);
+    bool pick_u = abs(du - center_d) < abs(dd - center_d);
+    float3 pos_x = reconstruct_world_pos((float2(pick_l ? pl : pr) + 0.5) * inv_dim, pick_l ? dl : dr, ivp0, ivp1, ivp2, ivp3);
+    float3 pos_y = reconstruct_world_pos((float2(pick_u ? pu : pd) + 0.5) * inv_dim, pick_u ? du : dd, ivp0, ivp1, ivp2, ivp3);
 
-    float3 dx = (abs(dl - center_d) < abs(dr - center_d)) ? (center_p - pos_l) : (pos_r - center_p);
-    float3 dy = (abs(du - center_d) < abs(dd - center_d)) ? (center_p - pos_u) : (pos_d - center_p);
+    float3 dx = pick_l ? (center_p - pos_x) : (pos_x - center_p);
+    float3 dy = pick_u ? (center_p - pos_y) : (pos_y - center_p);
 
     float3 n = cross(dy, dx);
     float len_n = length(n);
@@ -85,8 +85,8 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
     prev_hdr.GetDimensions(prev_w, prev_h);
     bool has_prev_hdr = (prev_w > 4u && prev_h > 4u);
 
-    for (uint dir_i = 0u; dir_i < 3u; dir_i++) {
-        float phi = ((float)dir_i + noise_a) * (3.14159265 / 3.0);
+    for (uint dir_i = 0u; dir_i < 2u; dir_i++) {
+        float phi = ((float)dir_i + noise_a) * (3.14159265 * 0.5);
         float2 dir2 = float2(cos(phi), sin(phi));
 
         float max_h_pos = -1.0;
@@ -112,7 +112,7 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
                         if (has_prev_hdr && elev > 0.04) {
                             int2 hpx = clamp(int2(((float2(p_pos) + 0.5) * inv_full) * float2((float)prev_w, (float)prev_h)), int2(0, 0), int2((int)prev_w - 1, (int)prev_h - 1));
                             float3 prev_rad = prev_hdr.Load(int3(hpx, 0)).rgb;
-                            ss_bounce += min(prev_rad, float3(4.0, 4.0, 4.0)) * saturate(elev) * falloff * 0.14;
+                            ss_bounce += min(prev_rad, float3(4.0, 4.0, 4.0)) * saturate(elev) * falloff * 0.18;
                         }
                     }
                 }
@@ -134,7 +134,7 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
                         if (has_prev_hdr && elev > 0.04) {
                             int2 hpx = clamp(int2(((float2(p_neg) + 0.5) * inv_full) * float2((float)prev_w, (float)prev_h)), int2(0, 0), int2((int)prev_w - 1, (int)prev_h - 1));
                             float3 prev_rad = prev_hdr.Load(int3(hpx, 0)).rgb;
-                            ss_bounce += min(prev_rad, float3(4.0, 4.0, 4.0)) * saturate(elev) * falloff * 0.14;
+                            ss_bounce += min(prev_rad, float3(4.0, 4.0, 4.0)) * saturate(elev) * falloff * 0.18;
                         }
                     }
                 }
@@ -146,12 +146,12 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
     }
 
     float ao_strength = (u.gi_vsm_params.w > 0.01) ? u.gi_vsm_params.w : 0.85;
-    float gtao = saturate(1.0 - (occ_sum * (1.0 / 3.0)) * 1.85 * ao_strength);
+    float gtao = saturate(1.0 - (occ_sum * 0.5) * 1.85 * ao_strength);
     gtao = max(gtao, 0.12);
 
     // 2. Radiance Cascades 0..3 Analytical + Emitter-Seeded Multi-Bounce Colored GI
     uint light_count = min((uint)u.viewport_counts.z, 1024u);
-    uint sample_stride = max(1u, light_count / 16u);
+    uint sample_stride = max(1u, light_count / 12u);
     float3 emitter_gi = float3(0.0, 0.0, 0.0);
     for (uint li = 0u; li < light_count; li += sample_stride) {
         PointLightGpu l = lights[li];

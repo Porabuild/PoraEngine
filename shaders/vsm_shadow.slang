@@ -1,6 +1,6 @@
-// Pora Engine — Pass 2: Cached 2048x2048 Virtual Shadow Map (VSM) Atlas Depth & Page Feedback
+// Pora Engine — Pass 2: Cached 2048x2048 Virtual Shadow Map (VSM) Atlas Depth & Page Feedback (Wave 6 Skinned)
 // Compiles cleanly via `slangc` to SPIR-V 1.6, Metal MSL, WebGPU WGSL, and DX12 HLSL SM 6.6.
-// Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE4_ABI_CONTRACT.md` §4 Pass 2.
+// Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE6_ABI_CONTRACT.md` §2.1.
 #include "pora_common.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0);
@@ -8,6 +8,8 @@
 [[vk::binding(2, 0)]] StructuredBuffer<MeshDescriptorGpu> meshes : register(t2, space0);
 [[vk::binding(3, 0)]] Texture2D<float> scene_depth : register(t3, space0);
 [[vk::binding(4, 0)]] RWStructuredBuffer<Atomic<uint>> vsm_page_flags : register(u4, space0);
+[[vk::binding(11, 0)]] StructuredBuffer<SkinWeightGpu> skin_weights : register(t11, space0);
+[[vk::binding(12, 0)]] StructuredBuffer<BoneMatGpu> bone_palettes : register(t12, space0);
 
 struct VsmVertexIn {
     float4 pos_u : POSITION;
@@ -20,17 +22,34 @@ struct VsmVSOut {
 };
 
 [shader("vertex")]
-VsmVSOut vsm_depth_vs(VsmVertexIn v, uint iid : SV_InstanceID) {
+VsmVSOut vsm_depth_vs(VsmVertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     DrawInstance inst = instances[iid];
+    float3 local_pos = v.pos_u.xyz;
+    float3 local_norm = v.norm_v.xyz;
+
+    // Wave 6 GPU 4-bone skeletal skinning (lockstep with depth prepass & arena_vs via global SV_VertexID)
+    uint flags = (uint)u.svt_params.w;
+    uint bone_base = 0u;
+    if ((flags & PORA_FLAG_GPU_SKINNING) != 0u && unpack_instance_skin_base(inst.metal_emit_flash.w, bone_base)) {
+        SkinWeightGpu sw = skin_weights[vid];
+        BoneMatGpu b0 = bone_palettes[min(bone_base + sw.j0, MAX_SKIN_BONES - 1u)];
+        BoneMatGpu b1 = bone_palettes[min(bone_base + sw.j1, MAX_SKIN_BONES - 1u)];
+        BoneMatGpu b2 = bone_palettes[min(bone_base + sw.j2, MAX_SKIN_BONES - 1u)];
+        BoneMatGpu b3 = bone_palettes[min(bone_base + sw.j3, MAX_SKIN_BONES - 1u)];
+        apply_skin_4bones(local_pos, local_norm, sw.weights, b0, b1, b2, b3, local_pos, local_norm);
+    }
+
     float yaw = inst.pos_yaw.w;
     float s = sin(yaw);
     float c = cos(yaw);
-    float3 scaled = v.pos_u.xyz * inst.scale_mesh.xyz;
+    float3 scaled = local_pos * inst.scale_mesh.xyz;
     float3 rpos = float3(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
     float3 wpos = rpos + inst.pos_yaw.xyz;
 
     float3 inv_s = float3(1.0, 1.0, 1.0) / max(inst.scale_mesh.xyz, float3(1e-4, 1e-4, 1e-4));
-    float3 sn = normalize(v.norm_v.xyz * inv_s);
+    float3 sn_raw = local_norm * inv_s;
+    float sn_len = length(sn_raw);
+    float3 sn = (sn_len > 1e-5) ? (sn_raw / sn_len) : float3(0.0, 1.0, 0.0);
     float3 wnorm = normalize(float3(sn.x * c + sn.z * s, sn.y, -sn.x * s + sn.z * c));
     // Subtle normal-offset slope bias eliminates self-shadowing acne on fluted columns & angled faces
     float3 sunL = normalize(u.sun_dir_intensity.xyz);

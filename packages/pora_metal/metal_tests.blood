@@ -11,7 +11,7 @@ test "Metal v6 RenderStats ABI is 112 bytes and Wave 6 GPU PODs match" {
 }
 
 @target(os: "macos")
-test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atlas, and executes Wave 4 GPU pipeline" {
+test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atlas, and executes Wave 6 HW RT + SW SDF pipeline" {
     provide { pora_metal.NativeMetal } {
         let dev = pora_metal.gpu_device_name()
         assert dev.contains("Apple") || !dev.is_empty()
@@ -39,7 +39,7 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
         let _ = pool.register_mesh([v0, v1, v2], [0u32, 1u32, 2u32], [cl0], 1u32)
         pora_metal.upload_mesh_pool(pool)?
 
-        // 2. Upload real SVT physical atlas + indirection table (with 2 resident pages)
+        // 2. Upload real SVT physical atlas + indirection table (with 2 resident pages) + Wave 6 skinning/SDF buffers
         let px = Vec.filled<u8>(64u64, 210u8)
         let ind = Vec.filled<u8>(16u64, 0u8)
         ind[3] = 255u8
@@ -59,7 +59,7 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
         }]
         pora_metal.upload_sdf_occluders(occ)?
 
-        // 3. Render 2 consecutive frames -> verify zero runtime PSO compiles on frame 2 & valid Wave 4 telemetry!
+        // 3. Render 2 consecutive frames -> verify zero runtime PSO compiles & Wave 6 Hardware RT telemetry!
         let eye = pora_math.Vec3.new(0.0f32, 2.0f32, 5.0f32)
         let vp = pora_math.Mat4.perspective_rh_zo(0.86f32, 16.0f32 / 9.0f32, 0.2f32, 80.0f32)
             .mul(pora_math.Mat4.look_at_rh(eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP))
@@ -79,7 +79,7 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
             post_params: std.simd.f32x4.from_array([1.05f32, 1.15f32, 0.30f32, 0.14f32]),
             gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.85f32]),
             svt_params: std.simd.f32x4.from_array([0.85f32, 4.0f32, 1.0f32, 0.0f32]),
-            reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.016f32, 1.0f32]),
+            reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, pora_rhi.pack_dt_rt_policy(0.016f32, pora_rhi.RT_POLICY_AUTO), pora_rhi.pack_pool_rt_params(1u32, 1u32, 0.72f32)]),
         }
         let insts = [
             pora_rhi.DrawInstance {
@@ -104,26 +104,171 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
         // Verify live GPU XPBD cloth compute integration + pinned anchor readback
         pora_metal.verify_gpu_cloth(8u32)?
 
-        let st1 = pora_metal.render_frame_png(u, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave4_test1.png")?
-        let st2 = pora_metal.render_frame_png(u, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave4_test2.png")?
+        let st1 = pora_metal.render_frame_png(u, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave6_test1.png")?
+        let st2 = pora_metal.render_frame_png(u, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave6_test2.png")?
         assert st1.status == 0i32 && st2.status == 0i32
         assert st2.pso_compiles == 0u32
         assert st2.svt_resident_pages == 2u32
         assert st2.vram_used_kb > 0u32
-        assert st2.render_flags == 1023u32
         assert st2.clusters_drawn >= 1u32
         assert st2.clusters_culled >= 1u32
         assert st2.vsm_cache_hit_pct >= 95u32
         let pass_sum = st2.pass_cull_us + st2.pass_vsm_us + st2.pass_hiz_us + st2.pass_restir_us
-            + st2.pass_gi_ao_us + st2.pass_pbr_us + st2.pass_particles_us + st2.pass_post_us
+            + st2.pass_gi_ao_us + st2.pass_pbr_us + st2.pass_particles_us + st2.pass_post_us + st2.pass_rt_us
         if !dev.contains("Paravirtual") {
+            assert st2.render_flags == pora_rhi.PORA_FLAG_WAVE6_HW_ALL
+            assert st2.rt_mode == pora_rhi.RT_MODE_HW_METAL
+            assert st2.rt_blas_count > 0u32
+            assert st2.rt_tlas_instances > 0u32
+            assert st2.pass_rt_us > 0u32
             assert pass_sum > 0u32
         } else {
+            assert st2.render_flags == pora_rhi.PORA_FLAG_WAVE6_SW_ALL
+            assert st2.rt_mode == pora_rhi.RT_MODE_SW_SDF
             assert st2.gpu_time_us > 0u64 || st2.cpu_time_us > 0u64
         }
 
-        // Reset mesh pool cleanly back to empty (built-in fallback)
+        // 4. Verify deterministic Software SDF RT fallback (`RT_POLICY_FORCE_SW_SDF` -> `rt_mode=1`, `render_flags=4095`)
+        let u_sw = u
+        u_sw.reserved0 = std.simd.f32x4.from_array([0.0f32, 0.0f32, pora_rhi.pack_dt_rt_policy(0.016f32, pora_rhi.RT_POLICY_FORCE_SW_SDF), pora_rhi.pack_pool_rt_params(1u32, 1u32, 0.72f32)])
+        let st_sw = pora_metal.render_frame_png(u_sw, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave6_sw_sdf.png")?
+        assert st_sw.status == 0i32
+        assert st_sw.rt_mode == pora_rhi.RT_MODE_SW_SDF
+        assert st_sw.rt_blas_count == 0u32
+        assert st_sw.rt_tlas_instances == 0u32
+        assert st_sw.render_flags == pora_rhi.PORA_FLAG_WAVE6_SW_ALL
+
+        // 5. Verify RT off policy (`RT_POLICY_OFF` -> `rt_mode=0`, `render_flags=2047`)
+        let u_off = u
+        u_off.reserved0 = std.simd.f32x4.from_array([0.0f32, 0.0f32, pora_rhi.pack_dt_rt_policy(0.016f32, pora_rhi.RT_POLICY_OFF), pora_rhi.pack_pool_rt_params(1u32, 1u32, 0.72f32)])
+        let st_off = pora_metal.render_frame_png(u_off, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave6_rt_off.png")?
+        assert st_off.status == 0i32
+        assert st_off.rt_mode == pora_rhi.RT_MODE_OFF
+        assert st_off.render_flags == (pora_rhi.PORA_FLAG_WAVE5_ALL | pora_rhi.PORA_FLAG_GPU_SKINNING)
+
+        // Reset mesh pool & Wave 6 state cleanly back to empty (built-in fallback)
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
         pora_metal.upload_mesh_pool(empty_pool)?
+        pora_metal.upload_skin_weights([])?
+        pora_metal.upload_bone_palettes([])?
+        pora_metal.upload_sdf_occluders([])?
+    }
+}
+
+@target(os: "macos")
+test "Wave 6 Metal GPU skinning visibly deforms a skinned mesh" {
+    provide { std.sys.Host, pora_metal.NativeMetal } {
+        // Build a bright red skinned quad centered at the origin, bound 100% to bone 0
+        let pool = pora_rhi.GpuMeshPool.new(8u64, 8u64, 2u64)
+        let v0 = pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([-0.6f32, -0.6f32, 0.0f32, 0.0f32]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32]),
+        }
+        let v1 = pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([0.6f32, -0.6f32, 0.0f32, 1.0f32]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32]),
+        }
+        let v2 = pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([0.6f32, 0.6f32, 0.0f32, 1.0f32]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+        }
+        let v3 = pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([-0.6f32, 0.6f32, 0.0f32, 0.0f32]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+        }
+        let cl = pora_rhi.MeshletClusterGpu {
+            bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 2.5f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+            lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+            index_lod_err: std.simd.f32x4.from_array([0.0f32, 6.0f32, 0.0f32, 0.0f32]),
+        }
+        let _ = pool.register_mesh([v0, v1, v2, v3], [0u32, 1u32, 2u32, 0u32, 2u32, 3u32], [cl], 1u32)
+        pora_metal.upload_mesh_pool(pool)?
+
+        let sw = pora_rhi.SkinWeightGpu {
+            j0: 0u32, j1: 0u32, j2: 0u32, j3: 0u32,
+            weights: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        }
+        pora_metal.upload_skin_weights([sw, sw, sw, sw])?
+
+        let eye = pora_math.Vec3.new(0.0f32, 0.0f32, 4.5f32)
+        let vp = pora_math.Mat4.perspective_rh_zo(0.86f32, 16.0f32 / 9.0f32, 0.2f32, 50.0f32)
+            .mul(pora_math.Mat4.look_at_rh(eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP))
+        let sun_vp = pora_math.Mat4.ortho_rh_zo(-8.0f32, 8.0f32, -8.0f32, 8.0f32, 1.0f32, 30.0f32)
+            .mul(pora_math.Mat4.look_at_rh(pora_math.Vec3.new(3.0f32, 6.0f32, 5.0f32), pora_math.VEC3_ZERO, pora_math.VEC3_UP))
+        let u = pora_rhi.FrameUniforms {
+            vp_col0: vp.c0.to_simd4(), vp_col1: vp.c1.to_simd4(), vp_col2: vp.c2.to_simd4(), vp_col3: vp.c3.to_simd4(),
+            sun_vp_col0: sun_vp.c0.to_simd4(), sun_vp_col1: sun_vp.c1.to_simd4(), sun_vp_col2: sun_vp.c2.to_simd4(), sun_vp_col3: sun_vp.c3.to_simd4(),
+            camera_pos_time: std.simd.f32x4.from_array([0.0f32, 0.0f32, 4.5f32, 0.5f32]),
+            sun_dir_intensity: std.simd.f32x4.from_array([0.3f32, 0.7f32, 0.6f32, 2.0f32]),
+            sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.95f32, 0.9f32, 0.35f32]),
+            sky_zenith_fog: std.simd.f32x4.from_array([0.02f32, 0.03f32, 0.06f32, 0.0f32]),
+            sky_horizon_exp: std.simd.f32x4.from_array([0.05f32, 0.06f32, 0.09f32, 1.0f32]),
+            ground_color_mode: std.simd.f32x4.from_array([0.03f32, 0.03f32, 0.04f32, 1.0f32]),
+            viewport_counts: std.simd.f32x4.from_array([128.0f32, 72.0f32, 0.0f32, 1.0f32]),
+            player_pos_aura: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 2.0f32]),
+            post_params: std.simd.f32x4.from_array([1.0f32, 2.0f32, 0.0f32, 0.0f32]),
+            gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.0f32]),
+            svt_params: std.simd.f32x4.from_array([0.0f32, 4.0f32, 1.0f32, 0.0f32]),
+            reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, pora_rhi.pack_dt_rt_policy(0.016f32, pora_rhi.RT_POLICY_FORCE_SW_SDF), pora_rhi.pack_pool_rt_params(1u32, 0u32, 0.0f32)]),
+        }
+        let skinned_inst = [pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, 0.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.95f32, 0.15f32, 0.10f32, 0.4f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, pora_rhi.pack_instance_skin_tag(1u32, 0u32)]),
+        }]
+
+        let rest_path = "/tmp/pora_metal_wave6_skin_rest.png"
+        let moved_path = "/tmp/pora_metal_wave6_skin_deformed.png"
+
+        // Frame A: identity bone palette (rest pose)
+        pora_metal.upload_bone_palettes([pora_rhi.BoneMatGpu.identity()])?
+        let st_rest = pora_metal.render_frame_png(u, skinned_inst, [], 128u32, 72u32, rest_path)?
+        assert st_rest.status == 0i32
+        assert (st_rest.render_flags & pora_rhi.PORA_FLAG_GPU_SKINNING) != 0u32
+
+        // Frame B: translate bone 0 by (+1.5, +0.6, 0.0) -> skinned quad shifts visibly across viewport!
+        let moved_bone = pora_rhi.BoneMatGpu {
+            row0: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 1.5f32]),
+            row1: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.6f32]),
+            row2: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32]),
+        }
+        pora_metal.upload_bone_palettes([moved_bone])?
+        let st_moved = pora_metal.render_frame_png(u, skinned_inst, [], 128u32, 72u32, moved_path)?
+        assert st_moved.status == 0i32
+
+        let b_rest = match move (try std.sys.Fs.read(rest_path)) {
+            .Ok(v) => v
+            .Err(_) => Vec.new<u8>()
+        }
+        let b_moved = match move (try std.sys.Fs.read(moved_path)) {
+            .Ok(v) => v
+            .Err(_) => Vec.new<u8>()
+        }
+        assert b_rest.len() > 64u64 && b_moved.len() > 64u64
+        let differs = b_rest.len() != b_moved.len()
+        if !differs {
+            for i in 0..b_rest.len() {
+                if b_rest[i] != b_moved[i] {
+                    differs = true
+                    break
+                }
+            }
+        }
+        assert differs
+
+        let _ = try std.sys.Fs.remove(rest_path)
+        let _ = try std.sys.Fs.remove(moved_path)
+        let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_test1.png")
+        let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_test2.png")
+        let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_sw_sdf.png")
+        let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_rt_off.png")
+
+        // Reset mesh pool & Wave 6 skinning buffers cleanly
+        let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
+        pora_metal.upload_mesh_pool(empty_pool)?
+        pora_metal.upload_skin_weights([])?
+        pora_metal.upload_bone_palettes([])?
     }
 }

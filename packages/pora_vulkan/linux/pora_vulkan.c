@@ -55,6 +55,13 @@ _Static_assert(sizeof(SvtFeedbackGpu) == 16, "Vulkan SvtFeedbackGpu ABI mismatch
 #define PORA_VK_MAX_SDF_OCCLUDERS     128u
 #define PORA_VK_GPU_CLOTH_VERTS       64u
 #define PORA_VK_MAX_WORLD_CLUSTERS    4096u
+#define PORA_VK_RT_MODE_OFF           0u
+#define PORA_VK_RT_MODE_SW_SDF        1u
+#define PORA_VK_RT_MODE_HW_VULKAN     3u
+#define PORA_VK_RT_POLICY_AUTO        0u
+#define PORA_VK_RT_POLICY_FORCE_SW    1u
+#define PORA_VK_RT_POLICY_FORCE_HW    2u
+#define PORA_VK_RT_POLICY_OFF         3u
 
 typedef struct {
     uint32_t available;
@@ -737,6 +744,12 @@ static void vk_init_cloth_particles(PoraVkClothParticleGpu *dst, uint32_t count)
     }
 }
 
+static int vk_inst_is_skinned(const DrawInstance *inst) {
+    if (!inst || inst->metal_emit_flash[3] < 4096.0f) return 0;
+    uint32_t p = (uint32_t)llroundf(inst->metal_emit_flash[3]);
+    return (((p >> 12u) & 0xFFFu) != 0u) ? 1 : 0;
+}
+
 static uint32_t vk_build_world_clusters(
     const DrawInstance *instances,
     size_t instance_count,
@@ -757,11 +770,15 @@ static uint32_t vk_build_world_clusters(
         if ((size_t)fc >= pool_cluster_count) continue;
         if ((size_t)(fc + cc) > pool_cluster_count) cc = (uint32_t)(pool_cluster_count - fc);
 
+        int skinned = vk_inst_is_skinned(&instances[i]);
         float yaw = instances[i].pos_yaw[3];
         float sy = sinf(yaw), cy = cosf(yaw);
         float sx = instances[i].scale_mesh[0], sy_s = instances[i].scale_mesh[1], sz = instances[i].scale_mesh[2];
         float max_s = fmaxf(fabsf(sx), fmaxf(fabsf(sy_s), fabsf(sz)));
         if (max_s < 1e-3f) max_s = 1.0f;
+        float min_s = fminf(fabsf(sx), fminf(fabsf(sy_s), fabsf(sz)));
+        float aniso_pad = (min_s < max_s * 0.72f) ? ((1.0f - min_s / max_s) * 0.10f) : 0.0f;
+        int extreme_aniso = (min_s < max_s * 0.15f) ? 1 : 0;
 
         for (uint32_t ci = 0; ci < cc && w_cnt < cap; ci++) {
             MeshletClusterGpu lc = pool_clusters[fc + ci];
@@ -770,25 +787,31 @@ static uint32_t vk_build_world_clusters(
             float wy = by + instances[i].pos_yaw[1];
             float wz = -bx * sy + bz * cy + instances[i].pos_yaw[2];
             float wr = fmaxf(lc.bound_sphere[3] * max_s, 0.05f);
+            if (skinned) wr *= 1.35f;
 
             float px = lc.lod_parent_sphere[0] * sx, py = lc.lod_parent_sphere[1] * sy_s, pz = lc.lod_parent_sphere[2] * sz;
             float wpx = px * cy + pz * sy + instances[i].pos_yaw[0];
             float wpy = py + instances[i].pos_yaw[1];
             float wpz = -px * sy + pz * cy + instances[i].pos_yaw[2];
 
-            float ax = lc.cone_axis_cutoff[0], ay = lc.cone_axis_cutoff[1], az = lc.cone_axis_cutoff[2];
+            float ax = lc.cone_axis_cutoff[0] / fmaxf(fabsf(sx), 1e-3f);
+            float ay = lc.cone_axis_cutoff[1] / fmaxf(fabsf(sy_s), 1e-3f);
+            float az = lc.cone_axis_cutoff[2] / fmaxf(fabsf(sz), 1e-3f);
+            float alen = sqrtf(ax * ax + ay * ay + az * az);
+            if (alen > 1e-4f) { ax /= alen; ay /= alen; az /= alen; }
             float wax = ax * cy + az * sy;
             float waz = -ax * sy + az * cy;
+            float c_cutoff = (skinned || extreme_aniso) ? 1.0f : fminf(1.0f, lc.cone_axis_cutoff[3] + aniso_pad);
 
             uint32_t packed = (uint32_t)fmaxf(0.0f, floorf(lc.index_lod_err[2] + 0.5f));
             uint32_t lod = packed & 7u;
             float local_pr = (packed >= 8u) ? ((float)(packed >> 3u) / 256.0f) : lc.bound_sphere[3];
-            float world_pr = fminf(fmaxf(local_pr * max_s, wr), 8190.0f);
+            float world_pr = fminf(fmaxf(local_pr * max_s * (skinned ? 1.35f : 1.0f), wr), 8190.0f);
             float new_packed = (float)lod + floorf(world_pr * 256.0f + 0.5f) * 8.0f;
 
             out_world[w_cnt++] = (MeshletClusterGpu){
                 .bound_sphere = {wx, wy, wz, wr},
-                .cone_axis_cutoff = {wax, ay, waz, lc.cone_axis_cutoff[3]},
+                .cone_axis_cutoff = {wax, ay, waz, c_cutoff},
                 .lod_parent_sphere = {wpx, wpy, wpz, lc.lod_parent_sphere[3] * max_s},
                 .index_lod_err = {lc.index_lod_err[0], lc.index_lod_err[1], new_packed, lc.index_lod_err[3] * max_s},
             };
@@ -834,13 +857,17 @@ int32_t pora_vulkan_probe(PoraVulkanProbeInfo *out) {
                 VkExtensionProperties exts[512];
                 uint32_t cap = ext_count > 512 ? 512 : ext_count;
                 if (vkEnumerateDeviceExtensionProperties(pd, NULL, &cap, exts) == VK_SUCCESS) {
+                    int has_rq = 0, has_as = 0;
                     for (uint32_t i = 0; i < cap; i++) {
                         if (strcmp(exts[i].extensionName, "VK_EXT_mesh_shader") == 0) out->has_mesh_shader = 1;
                         if (strcmp(exts[i].extensionName, "VK_KHR_ray_tracing_pipeline") == 0) out->has_ray_tracing = 1;
+                        if (strcmp(exts[i].extensionName, "VK_KHR_ray_query") == 0) has_rq = 1;
+                        if (strcmp(exts[i].extensionName, "VK_KHR_acceleration_structure") == 0) has_as = 1;
                         if (strcmp(exts[i].extensionName, "VK_KHR_cooperative_matrix") == 0) out->has_cooperative_matrix = 1;
                         if (strcmp(exts[i].extensionName, "VK_EXT_graphics_pipeline_library") == 0) out->has_gpl_zero_stutter = 1;
                         if (strcmp(exts[i].extensionName, "VK_EXT_present_timing") == 0) out->has_present_timing_vrr = 1;
                     }
+                    if (has_rq && has_as) out->has_ray_tracing = 1;
                 }
             }
         }
@@ -877,7 +904,10 @@ int32_t pora_vulkan_render_png(
     uint64_t gpu_us = 0;
     uint32_t cl_drawn = 0u, cl_culled = 0u;
     uint32_t render_flags = 0u;
-    uint32_t pass_us[8] = {0};
+    uint32_t pass_us[9] = {0};
+    uint32_t rt_mode = PORA_VK_RT_MODE_OFF;
+    uint32_t rt_blas_count = 0u;
+    uint32_t rt_tlas_instances = 0u;
     uint32_t hw = (width + 1u) / 2u; if (hw < 1u) hw = 1u;
     uint32_t hh = (height + 1u) / 2u; if (hh < 1u) hh = 1u;
 
@@ -890,7 +920,7 @@ int32_t pora_vulkan_render_png(
 
     VkShaderModule sm_pbr = VK_NULL_HANDLE, sm_vsm = VK_NULL_HANDLE, sm_mega = VK_NULL_HANDLE;
     VkShaderModule sm_hiz = VK_NULL_HANDLE, sm_rc = VK_NULL_HANDLE, sm_post = VK_NULL_HANDLE;
-    VkShaderModule sm_particles = VK_NULL_HANDLE;
+    VkShaderModule sm_particles = VK_NULL_HANDLE, sm_rt = VK_NULL_HANDLE;
 
     int geom_built = 0;
     PoraGeomData builtin_geom;
@@ -899,18 +929,20 @@ int32_t pora_vulkan_render_png(
 
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE, mega_dsl = VK_NULL_HANDLE, vsm_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout vsm_fb_dsl = VK_NULL_HANDLE, hiz_dsl = VK_NULL_HANDLE, rc_dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout rt_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout post_cs_dsl = VK_NULL_HANDLE, post_gfx_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout part_cs_dsl = VK_NULL_HANDLE, part_gfx_dsl = VK_NULL_HANDLE;
 
     VkPipelineLayout playout = VK_NULL_HANDLE, mega_playout = VK_NULL_HANDLE, vsm_playout = VK_NULL_HANDLE;
     VkPipelineLayout vsm_fb_playout = VK_NULL_HANDLE, hiz_playout = VK_NULL_HANDLE, rc_playout = VK_NULL_HANDLE;
+    VkPipelineLayout rt_playout = VK_NULL_HANDLE;
     VkPipelineLayout post_cs_playout = VK_NULL_HANDLE, post_gfx_playout = VK_NULL_HANDLE;
     VkPipelineLayout part_cs_playout = VK_NULL_HANDLE, part_gfx_playout = VK_NULL_HANDLE;
 
     VkPipeline sky_pso = VK_NULL_HANDLE, mesh_pso = VK_NULL_HANDLE, depth_prepass_pso = VK_NULL_HANDLE;
     VkPipeline vsm_pso = VK_NULL_HANDLE, mega_cull_pso = VK_NULL_HANDLE, restir_pso = VK_NULL_HANDLE, xpbd_cloth_pso = VK_NULL_HANDLE;
     VkPipeline hiz_pso = VK_NULL_HANDLE, vsm_fb_pso = VK_NULL_HANDLE;
-    VkPipeline rc_gtao_pso = VK_NULL_HANDLE, rc_merge_pso = VK_NULL_HANDLE;
+    VkPipeline rc_gtao_pso = VK_NULL_HANDLE, rc_merge_pso = VK_NULL_HANDLE, rt_sdf_pso = VK_NULL_HANDLE;
     VkPipeline particle_sim_pso = VK_NULL_HANDLE, particle_hdr_pso = VK_NULL_HANDLE;
     VkPipeline ssr_trace_pso = VK_NULL_HANDLE, bloom_down_pso = VK_NULL_HANDLE, bloom_up_pso = VK_NULL_HANDLE, post_agx_pso = VK_NULL_HANDLE;
 
@@ -920,11 +952,12 @@ int32_t pora_vulkan_render_png(
     VkBufAlloc restir_prev_buf = {0}, restir_tmp_buf = {0}, restir_buf = {0}, cloth_buf = {0};
     VkBufAlloc svt_atlas_stg = {0}, svt_ind_stg = {0}, svt_normal_stg = {0};
     VkBufAlloc particles_buf = {0}, particle_sim_ubuf = {0}, emitter_buf = {0}, particle_alive_buf = {0};
+    VkBufAlloc skin_weights_buf = {0}, bone_palettes_buf = {0}, sdf_occluders_buf = {0};
 
     VkImgAlloc msaa_img = {0}, res_img = {0}, depth_img = {0}, scene_depth_img = {0};
-    VkImgAlloc vsm_img = {0}, fallback_img = {0}, fallback_normal_img = {0};
+    VkImgAlloc vsm_img = {0}, fallback_img = {0}, fallback_normal_img = {0}, fallback_rt_img = {0};
     VkImgAlloc svt_atlas_img = {0}, svt_ind_img = {0}, svt_normal_img = {0};
-    VkImgAlloc gi_ao_raw_img = {0}, gi_ao_merged_img = {0}, ssr_img = {0}, final_img = {0};
+    VkImgAlloc gi_ao_raw_img = {0}, gi_ao_merged_img = {0}, rt_shadow_refl_img = {0}, ssr_img = {0}, final_img = {0};
     VkImgAlloc bloom_down_img[PORA_VK_BLOOM_MIPS];
     VkImgAlloc bloom_up_img[PORA_VK_BLOOM_MIPS - 1u];
     memset(bloom_down_img, 0, sizeof(bloom_down_img));
@@ -1009,6 +1042,25 @@ int32_t pora_vulkan_render_png(
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
     };
+    // Probe runtime Vulkan HW RT extensions cleanly (Lavapipe-safe: never breaks software device creation)
+    int has_vk_hw_rt = 0;
+    {
+        uint32_t ext_cnt = 0;
+        if (vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_cnt, NULL) == VK_SUCCESS && ext_cnt > 0u && ext_cnt < 4096u) {
+            VkExtensionProperties exts[512];
+            uint32_t ecap = ext_cnt > 512u ? 512u : ext_cnt;
+            if (vkEnumerateDeviceExtensionProperties(pd, NULL, &ecap, exts) == VK_SUCCESS) {
+                int has_rq = 0, has_as = 0;
+                for (uint32_t i = 0; i < ecap; i++) {
+                    if (strcmp(exts[i].extensionName, "VK_KHR_ray_query") == 0) has_rq = 1;
+                    if (strcmp(exts[i].extensionName, "VK_KHR_acceleration_structure") == 0) has_as = 1;
+                }
+                has_vk_hw_rt = (has_rq && has_as) ? 1 : 0;
+            }
+        }
+    }
+    (void)has_vk_hw_rt;
+
     if (vkCreateDevice(pd, &dci, NULL, &dev) != VK_SUCCESS) { rc = -14; goto cleanup; }
     vkGetDeviceQueue(dev, gfx_q, 0, &queue);
 
@@ -1019,14 +1071,14 @@ int32_t pora_vulkan_render_png(
         VkQueryPoolCreateInfo qpci = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP,
-            .queryCount = 16u,
+            .queryCount = 18u,
         };
         if (vkCreateQueryPool(dev, &qpci, NULL, &qpool) != VK_SUCCESS) {
             qpool = VK_NULL_HANDLE;
         }
     }
 
-    // Load primary SPIR-V 1.6 module + Wave 5 sibling modules
+    // Load primary SPIR-V 1.6 module + Wave 6 sibling modules
     sm_pbr = vk_load_spv_module(dev, spv_path);
     if (!sm_pbr) { rc = -15; goto cleanup; }
     char sib_path[512];
@@ -1042,9 +1094,12 @@ int32_t pora_vulkan_render_png(
     sm_post = vk_load_spv_module(dev, sib_path);
     vk_sibling_spv_path(spv_path, "gpu_particles.spv", sib_path, sizeof(sib_path));
     sm_particles = vk_load_spv_module(dev, sib_path);
+    vk_sibling_spv_path(spv_path, "rt_sdf_trace.spv", sib_path, sizeof(sib_path));
+    sm_rt = vk_load_spv_module(dev, sib_path);
 
     const int full_wave4 = (sm_vsm && sm_mega && sm_hiz && sm_rc && sm_post);
     const int full_wave5 = (full_wave4 && sm_particles != VK_NULL_HANDLE);
+    const int full_wave6 = (full_wave5 && sm_rt != VK_NULL_HANDLE);
 
     // Build active geometry pool (uploaded GpuMeshPool up to 64 meshes, else built-in 6-mesh pool)
     pora_geom_build(&builtin_geom);
@@ -1062,10 +1117,12 @@ int32_t pora_vulkan_render_png(
     size_t clamped_lights = light_count > PORA_VK_MAX_LIGHTS ? PORA_VK_MAX_LIGHTS : light_count;
     size_t active_inst_count = instances ? instance_count : 0u;
     size_t counts[PORA_MAX_MESH_SLOTS] = {0};
+    int any_skinned = 0;
     for (size_t i = 0; i < active_inst_count; i++) {
         int mk = (int)lroundf(instances[i].scale_mesh[3]);
         if (mk < 0 || (uint32_t)mk >= mesh_count) mk = 0;
         counts[mk]++;
+        if (vk_inst_is_skinned(&instances[i])) any_skinned = 1;
     }
     VkDeviceSize align = pd_props.limits.minStorageBufferOffsetAlignment;
     if (align < 64u) align = 64u;
@@ -1077,12 +1134,18 @@ int32_t pora_vulkan_render_png(
         total_inst_bytes += ((bsz + align - 1u) / align) * align;
     }
 
+    uint32_t rt_policy = (uniforms->reserved0[2] >= 0.0f) ? (uint32_t)floorf(uniforms->reserved0[2]) : PORA_VK_RT_POLICY_AUTO;
+    if (rt_policy > PORA_VK_RT_POLICY_OFF) rt_policy = PORA_VK_RT_POLICY_AUTO;
+    if (full_wave6 && rt_policy != PORA_VK_RT_POLICY_OFF) {
+        rt_mode = PORA_VK_RT_MODE_SW_SDF;
+    }
+
     const int has_svt = (g_vk_svt.uploaded && g_vk_svt.atlas_rgba && g_vk_svt.ind_rgba && g_vk_svt.atlas_w > 0u && g_vk_svt.ind_w > 0u);
     const int has_svt_normal = (g_vk_svt.normal_uploaded && g_vk_svt.normal_rgba && g_vk_svt.normal_w > 0u && g_vk_svt.normal_h > 0u);
     if (full_wave4) {
         render_flags = PORA_VK_FLAG_MEGA_GEOM | PORA_VK_FLAG_VSM | PORA_VK_FLAG_RESTIR
                      | PORA_VK_FLAG_RC_GI_AO | PORA_VK_FLAG_HDR_POST | PORA_VK_FLAG_SSR
-                     | PORA_VK_FLAG_CLUSTER_INDIRECT;
+                     | PORA_VK_FLAG_CLUSTER_INDIRECT | PORA_VK_FLAG_GPU_SKINNING;
     } else {
         if (sm_mega) render_flags |= PORA_VK_FLAG_MEGA_GEOM;
         if (sm_vsm) render_flags |= PORA_VK_FLAG_VSM;
@@ -1090,6 +1153,7 @@ int32_t pora_vulkan_render_png(
     if (full_wave5) render_flags |= PORA_VK_FLAG_GPU_PARTICLES;
     if (has_svt) render_flags |= PORA_VK_FLAG_SVT_ATLAS;
     if (has_svt_normal) render_flags |= PORA_VK_FLAG_SVT_NORMAL;
+    if (rt_mode != PORA_VK_RT_MODE_OFF) render_flags |= PORA_VK_FLAG_RT_SHADOWS_REFL;
 
     // Expand world-space (instance, cluster) cull list matching Metal 1:1
     world_clusters_cpu = (MeshletClusterGpu *)malloc(PORA_VK_MAX_WORLD_CLUSTERS * sizeof(MeshletClusterGpu));
@@ -1103,26 +1167,34 @@ int32_t pora_vulkan_render_png(
     const uint32_t active_particles = (g_vk_emitter_count > 6u) ? PORA_VK_MAX_PARTICLES : 2048u;
 
     FrameUniforms u_gpu = *uniforms;
+    uint32_t orig_r0w = (u_gpu.reserved0[3] >= 0.0f) ? (uint32_t)llroundf(u_gpu.reserved0[3]) : 0u;
+    uint32_t sdf_cnt_in = (orig_r0w >> 8u) & 0xFFu;
+    uint32_t refl_q_in  = (orig_r0w >> 16u) & 0xFFu;
+    uint32_t eff_sdf_cnt = (sdf_cnt_in > 0u) ? sdf_cnt_in : g_vk_sdf_occluder_count;
+    if (eff_sdf_cnt > PORA_VK_MAX_SDF_OCCLUDERS) eff_sdf_cnt = PORA_VK_MAX_SDF_OCCLUDERS;
     u_gpu.svt_params[3] = (float)render_flags;
     u_gpu.viewport_counts[0] = (float)width;
     u_gpu.viewport_counts[1] = (float)height;
-    u_gpu.reserved0[3] = (float)mesh_count;
+    u_gpu.reserved0[3] = (float)((mesh_count & 0xFFu) | ((eff_sdf_cnt & 0xFFu) << 8u) | ((refl_q_in & 0xFFu) << 16u));
     const float diag_mode = u_gpu.ground_color_mode[3];
 
-    // Descriptor Set Layouts & Pipeline Layouts (Pass 3 adds Wave 5 t9 svt_normal_atlas!)
-    const VkDescriptorSetLayoutBinding pbr_bindings[10] = {
-        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 5, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 6, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 7, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 8, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
-        { .binding = 9, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+    // Descriptor Set Layouts & Pipeline Layouts (Pass 3 Wave 6 adds t10 RT, t11 skin_weights, t12 bone_palettes!)
+    const VkDescriptorSetLayoutBinding pbr_bindings[13] = {
+        { .binding = 0,  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 1,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 2,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 3,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 4,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 5,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 6,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 7,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 8,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 9,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 10, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 11, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+        { .binding = 12, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
     };
-    if (vk_make_dsl_and_layout(dev, pbr_bindings, 10, &dsl, &playout) != 0) { rc = -16; goto cleanup; }
+    if (vk_make_dsl_and_layout(dev, pbr_bindings, 13, &dsl, &playout) != 0) { rc = -16; goto cleanup; }
 
     VkVertexInputBindingDescription vb_desc = {
         .binding = 0,
@@ -1188,11 +1260,13 @@ int32_t pora_vulkan_render_png(
     };
 
     if (sm_vsm) {
-        const VkDescriptorSetLayoutBinding vb[2] = {
-            { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
-            { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+        const VkDescriptorSetLayoutBinding vb[4] = {
+            { .binding = 0,  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+            { .binding = 1,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+            { .binding = 11, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+            { .binding = 12, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
         };
-        if (vk_make_dsl_and_layout(dev, vb, 2, &vsm_dsl, &vsm_playout) != 0) { rc = -18; goto cleanup; }
+        if (vk_make_dsl_and_layout(dev, vb, 4, &vsm_dsl, &vsm_playout) != 0) { rc = -18; goto cleanup; }
         VkPipelineRenderingCreateInfo vprci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .depthAttachmentFormat = depth_fmt };
         VkViewport vvp = { 0.0f, (float)PORA_VK_VSM_DIM, (float)PORA_VK_VSM_DIM, -(float)PORA_VK_VSM_DIM, 0.0f, 1.0f };
         VkRect2D vsc = { {0, 0}, {PORA_VK_VSM_DIM, PORA_VK_VSM_DIM} };
@@ -1270,6 +1344,20 @@ int32_t pora_vulkan_render_png(
         if (vk_make_dsl_and_layout(dev, rcb, 5, &rc_dsl, &rc_playout) != 0) { rc = -20; goto cleanup; }
         if (vk_make_compute_pso(dev, pcache, rc_playout, sm_rc, "rc_gtao_cs", &rc_gtao_pso) != 0) { rc = -20; goto cleanup; }
         if (vk_make_compute_pso(dev, pcache, rc_playout, sm_rc, "rc_cascade_merge_cs", &rc_merge_pso) != 0) { rc = -20; goto cleanup; }
+
+        // Pass 4B: Deterministic Cross-Backend Software SDF RT Shadows & Reflections Compute PSO
+        if (full_wave6) {
+            const VkDescriptorSetLayoutBinding rtb[6] = {
+                { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 5, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            };
+            if (vk_make_dsl_and_layout(dev, rtb, 6, &rt_dsl, &rt_playout) != 0) { rc = -20; goto cleanup; }
+            if (vk_make_compute_pso(dev, pcache, rt_playout, sm_rt, "rt_sdf_trace_cs", &rt_sdf_pso) != 0) { rc = -20; goto cleanup; }
+        }
 
         // SSR + Bloom Compute PSOs + Post AgX Fullscreen Graphics PSO (with Wave 5 t7 ssr_tex)
         const VkDescriptorSetLayoutBinding pcsb[7] = {
@@ -1420,7 +1508,10 @@ int32_t pora_vulkan_render_png(
      || vk_create_buffer(dev, &mem_props, PORA_VK_MAX_PARTICLES * sizeof(ParticleGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &particles_buf) != 0
      || vk_create_buffer(dev, &mem_props, sizeof(PoraVkParticleSimUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &particle_sim_ubuf) != 0
      || vk_create_buffer(dev, &mem_props, PORA_VK_MAX_EMITTERS * sizeof(ParticleEmitterGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &emitter_buf) != 0
-     || vk_create_buffer(dev, &mem_props, 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &particle_alive_buf) != 0) {
+     || vk_create_buffer(dev, &mem_props, 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &particle_alive_buf) != 0
+     || vk_create_buffer(dev, &mem_props, ((any_skinned && v_count > g_vk_skin_weight_count) ? v_count : (g_vk_skin_weight_count > 0u ? g_vk_skin_weight_count : 1u)) * sizeof(SkinWeightGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &skin_weights_buf) != 0
+     || vk_create_buffer(dev, &mem_props, PORA_VK_MAX_SKIN_BONES * sizeof(BoneMatGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &bone_palettes_buf) != 0
+     || vk_create_buffer(dev, &mem_props, PORA_VK_MAX_SDF_OCCLUDERS * sizeof(SdfOccluderGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &sdf_occluders_buf) != 0) {
         rc = -23; goto cleanup;
     }
 
@@ -1447,8 +1538,31 @@ int32_t pora_vulkan_render_png(
      || vk_upload_buffer(dev, &particles_buf, NULL, particles_buf.size) != 0
      || vk_upload_buffer(dev, &particle_sim_ubuf, &psu, sizeof(psu)) != 0
      || vk_upload_buffer(dev, &emitter_buf, g_vk_emitter_count > 0u ? (const void *)g_vk_emitters : NULL, emitter_buf.size) != 0
-     || vk_upload_buffer(dev, &particle_alive_buf, NULL, 16u) != 0) {
+     || vk_upload_buffer(dev, &particle_alive_buf, NULL, 16u) != 0
+     || vk_upload_buffer(dev, &skin_weights_buf, NULL, skin_weights_buf.size) != 0
+     || vk_upload_buffer(dev, &sdf_occluders_buf, g_vk_sdf_occluder_count > 0u ? (const void *)g_vk_sdf_occluders : NULL, g_vk_sdf_occluder_count > 0u ? (VkDeviceSize)g_vk_sdf_occluder_count * sizeof(SdfOccluderGpu) : sdf_occluders_buf.size) != 0) {
         rc = -24; goto cleanup;
+    }
+    if (g_vk_skin_weights && g_vk_skin_weight_count > 0u) {
+        if (vk_upload_buffer(dev, &skin_weights_buf, g_vk_skin_weights, g_vk_skin_weight_count * sizeof(SkinWeightGpu)) != 0) {
+            rc = -24; goto cleanup;
+        }
+    }
+    {
+        void *bm_map = NULL;
+        if (vkMapMemory(dev, bone_palettes_buf.mem, 0, bone_palettes_buf.size, 0, &bm_map) != VK_SUCCESS || !bm_map) { rc = -24; goto cleanup; }
+        BoneMatGpu *bm_dst = (BoneMatGpu *)bm_map;
+        for (uint32_t bi = 0; bi < PORA_VK_MAX_SKIN_BONES; bi++) {
+            bm_dst[bi] = (BoneMatGpu){
+                .row0 = {1.0f, 0.0f, 0.0f, 0.0f},
+                .row1 = {0.0f, 1.0f, 0.0f, 0.0f},
+                .row2 = {0.0f, 0.0f, 1.0f, 0.0f},
+            };
+        }
+        if (g_vk_bone_palette_count > 0u) {
+            memcpy(bm_dst, g_vk_bone_palettes, (size_t)g_vk_bone_palette_count * sizeof(BoneMatGpu));
+        }
+        vkUnmapMemory(dev, bone_palettes_buf.mem);
     }
     {
         void *mapped = NULL;
@@ -1515,13 +1629,15 @@ int32_t pora_vulkan_render_png(
      || vk_create_image(dev, &mem_props, width, height, depth_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &depth_img) != 0
      || vk_create_image(dev, &mem_props, PORA_VK_VSM_DIM, PORA_VK_VSM_DIM, depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &vsm_img) != 0
      || vk_create_image(dev, &mem_props, 1u, 1u, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &fallback_img) != 0
-     || vk_create_image(dev, &mem_props, 1u, 1u, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &fallback_normal_img) != 0) {
+     || vk_create_image(dev, &mem_props, 1u, 1u, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &fallback_normal_img) != 0
+     || vk_create_image(dev, &mem_props, 1u, 1u, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &fallback_rt_img) != 0) {
         rc = -25; goto cleanup;
     }
     if (full_wave4) {
         if (vk_create_image(dev, &mem_props, width, height, depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &scene_depth_img) != 0
          || vk_create_image(dev, &mem_props, hw, hh, hdr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &gi_ao_raw_img) != 0
          || vk_create_image(dev, &mem_props, hw, hh, hdr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &gi_ao_merged_img) != 0
+         || vk_create_image(dev, &mem_props, hw, hh, hdr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &rt_shadow_refl_img) != 0
          || vk_create_image(dev, &mem_props, hw, hh, hdr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &ssr_img) != 0
          || vk_create_image(dev, &mem_props, width, height, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &final_img) != 0) {
             rc = -25; goto cleanup;
@@ -1573,13 +1689,13 @@ int32_t pora_vulkan_render_png(
     if (vkCreateSampler(dev, &sci, NULL, &linear_sampler) != VK_SUCCESS) { rc = -26; goto cleanup; }
 
     // Descriptor Pool + Descriptor Sets
-    uint32_t max_sets = mesh_count * 2u + 32u;
+    uint32_t max_sets = mesh_count * 2u + 40u;
     VkDescriptorPoolSize pool_sizes[5] = {
-        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = mesh_count * 2u + 48u },
-        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = mesh_count * 4u + 64u },
-        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = mesh_count * 5u + 80u },
+        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = mesh_count * 2u + 56u },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = mesh_count * 8u + 80u },
+        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = mesh_count * 6u + 96u },
         { .type = VK_DESCRIPTOR_TYPE_SAMPLER,        .descriptorCount = mesh_count + 24u },
-        { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 24u },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 32u },
     };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1603,25 +1719,31 @@ int32_t pora_vulkan_render_png(
     VkDescriptorImageInfo svt_a_ii = { .imageView = has_svt ? svt_atlas_img.view : fallback_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo svt_i_ii = { .imageView = has_svt ? svt_ind_img.view : fallback_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo svt_n_ii = { .imageView = has_svt_normal ? svt_normal_img.view : fallback_normal_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo rt_ro_ii = { .imageView = (rt_mode != PORA_VK_RT_MODE_OFF) ? rt_shadow_refl_img.view : fallback_rt_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorBufferInfo sw_bi   = { .buffer = skin_weights_buf.buf, .offset = 0, .range = skin_weights_buf.size };
+    VkDescriptorBufferInfo bm_bi   = { .buffer = bone_palettes_buf.buf, .offset = 0, .range = bone_palettes_buf.size };
 
     for (uint32_t m = 0; m < mesh_count; m++) {
         VkDescriptorBufferInfo u_bi = { .buffer = ubuf.buf, .offset = 0, .range = sizeof(FrameUniforms) };
         VkDescriptorBufferInfo i_bi = { .buffer = inst_buf.buf, .offset = bucket_offsets[m], .range = (counts[m] > 0 ? counts[m] : 1u) * sizeof(DrawInstance) };
         VkDescriptorBufferInfo l_bi = { .buffer = light_buf.buf, .offset = 0, .range = (clamped_lights > 0 ? clamped_lights : 1u) * sizeof(PointLightGpu) };
         VkDescriptorBufferInfo r_bi = { .buffer = restir_buf.buf, .offset = 0, .range = restir_buf.size };
-        VkWriteDescriptorSet wds[10] = {
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &i_bi },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &l_bi },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &vsm_ii },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,        .pImageInfo  = &smp_ii },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &gi_ii },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &svt_a_ii },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &svt_i_ii },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &r_bi },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &svt_n_ii },
+        VkWriteDescriptorSet wds[13] = {
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 0,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 1,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &i_bi },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 2,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &l_bi },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 3,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &vsm_ii },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 4,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,        .pImageInfo  = &smp_ii },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 5,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &gi_ii },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 6,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &svt_a_ii },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 7,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &svt_i_ii },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 8,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &r_bi },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 9,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &svt_n_ii },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &rt_ro_ii },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sw_bi },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[m], .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bm_bi },
         };
-        vkUpdateDescriptorSets(dev, 10, wds, 0, NULL);
+        vkUpdateDescriptorSets(dev, 13, wds, 0, NULL);
     }
 
     VkDescriptorSet vsm_dsets[PORA_MAX_MESH_SLOTS];
@@ -1634,11 +1756,13 @@ int32_t pora_vulkan_render_png(
         for (uint32_t m = 0; m < mesh_count; m++) {
             VkDescriptorBufferInfo u_bi = { .buffer = ubuf.buf, .offset = 0, .range = sizeof(FrameUniforms) };
             VkDescriptorBufferInfo i_bi = { .buffer = inst_buf.buf, .offset = bucket_offsets[m], .range = (counts[m] > 0 ? counts[m] : 1u) * sizeof(DrawInstance) };
-            VkWriteDescriptorSet vw[2] = {
-                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vsm_dsets[m], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
-                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vsm_dsets[m], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &i_bi },
+            VkWriteDescriptorSet vw[4] = {
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vsm_dsets[m], .dstBinding = 0,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vsm_dsets[m], .dstBinding = 1,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &i_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vsm_dsets[m], .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sw_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vsm_dsets[m], .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bm_bi },
             };
-            vkUpdateDescriptorSets(dev, 2, vw, 0, NULL);
+            vkUpdateDescriptorSets(dev, 4, vw, 0, NULL);
         }
     }
 
@@ -1718,7 +1842,7 @@ int32_t pora_vulkan_render_png(
     }
 
     VkDescriptorSet hiz_dset = VK_NULL_HANDLE, vsm_fb_dset = VK_NULL_HANDLE;
-    VkDescriptorSet rc_gtao_dset = VK_NULL_HANDLE, rc_merge_dset = VK_NULL_HANDLE;
+    VkDescriptorSet rc_gtao_dset = VK_NULL_HANDLE, rc_merge_dset = VK_NULL_HANDLE, rt_sdf_dset = VK_NULL_HANDLE;
     VkDescriptorSet ssr_dset = VK_NULL_HANDLE;
     VkDescriptorSet part_cs_dset = VK_NULL_HANDLE, part_gfx_dset = VK_NULL_HANDLE;
     VkDescriptorSet bloom_down_dset[PORA_VK_BLOOM_MIPS] = {0};
@@ -1783,6 +1907,23 @@ int32_t pora_vulkan_render_png(
             { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rc_merge_dset, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &gi_mrg_rw },
         };
         vkUpdateDescriptorSets(dev, 5, rcw1, 0, NULL);
+
+        // Pass 4B RT SDF Trace dset
+        if (full_wave6 && rt_dsl != VK_NULL_HANDLE) {
+            VkDescriptorSetAllocateInfo rtai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &rt_dsl };
+            if (vkAllocateDescriptorSets(dev, &rtai, &rt_sdf_dset) != VK_SUCCESS) { rc = -27; goto cleanup; }
+            VkDescriptorBufferInfo occ_bi = { sdf_occluders_buf.buf, 0, sdf_occluders_buf.size };
+            VkDescriptorImageInfo rt_rw = { .imageView = rt_shadow_refl_img.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet rtw[6] = {
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_sdf_dset, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_sdf_dset, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &sd_ii },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_sdf_dset, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &fb_ii },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_sdf_dset, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &occ_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_sdf_dset, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &l_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_sdf_dset, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &rt_rw },
+            };
+            vkUpdateDescriptorSets(dev, 6, rtw, 0, NULL);
+        }
 
         // Bloom Downsample (5) + Upsample (4) dsets
         VkDescriptorSetLayout b_dsls[9];
@@ -1892,18 +2033,22 @@ int32_t pora_vulkan_render_png(
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) { rc = -29; goto cleanup; }
-    if (qpool != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, qpool, 0, 16u);
+    if (qpool != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, qpool, 0, 18u);
 
-    // Clear 1x1 fallback textures (zero + neutral RGBA8(128,128,255,128) normal) & upload optional SVT atlases
+    // Clear 1x1 fallback textures (zero + neutral normal + neutral RT (0,0,0,1)) & upload optional SVT atlases
     vk_transition_image(cmd, fallback_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     vk_transition_image(cmd, fallback_normal_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vk_transition_image(cmd, fallback_rt_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkClearColorValue zero_col = { .float32 = {0.0f, 0.0f, 0.0f, 0.0f} };
     VkClearColorValue neutral_norm_col = { .float32 = {128.0f / 255.0f, 128.0f / 255.0f, 1.0f, 128.0f / 255.0f} };
+    VkClearColorValue neutral_rt_col = { .float32 = {0.0f, 0.0f, 0.0f, 1.0f} };
     VkImageSubresourceRange csr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     vkCmdClearColorImage(cmd, fallback_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_col, 1, &csr);
     vkCmdClearColorImage(cmd, fallback_normal_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &neutral_norm_col, 1, &csr);
+    vkCmdClearColorImage(cmd, fallback_rt_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &neutral_rt_col, 1, &csr);
     vk_transition_image(cmd, fallback_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     vk_transition_image(cmd, fallback_normal_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    vk_transition_image(cmd, fallback_rt_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     if (has_svt) {
         vk_transition_image(cmd, svt_atlas_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         vk_transition_image(cmd, svt_ind_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2037,6 +2182,17 @@ int32_t pora_vulkan_render_png(
         vkCmdDispatch(cmd, gw, gh, 1);
         vk_transition_image(cmd, gi_ao_merged_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 9u);
+
+        // PASS 4B: Deterministic Cross-Backend Software SDF RT Shadows & Reflections (`rt_sdf_trace_cs`)
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
+        if (rt_mode != PORA_VK_RT_MODE_OFF && rt_sdf_pso != VK_NULL_HANDLE) {
+            vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_sdf_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_playout, 0, 1, &rt_sdf_dset, 0, NULL);
+            vkCmdDispatch(cmd, gw, gh, 1);
+            vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 17u);
     } else {
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 4u);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 5u);
@@ -2044,6 +2200,8 @@ int32_t pora_vulkan_render_png(
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 7u);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 8u);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 9u);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 17u);
     }
 
     // PASS 5: Primary 4x MSAA PBR Shading Pass (FP16 HDR when full_wave4, else RGBA8 fallback)
@@ -2190,10 +2348,10 @@ int32_t pora_vulkan_render_png(
     gpu_us = vk_now_us() - t_gpu0;
 
     if (qpool != VK_NULL_HANDLE && pd_props.limits.timestampPeriod > 0.0f) {
-        uint64_t ts_vals[16] = {0};
-        if (vkGetQueryPoolResults(dev, qpool, 0, 16u, sizeof(ts_vals), ts_vals, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+        uint64_t ts_vals[18] = {0};
+        if (vkGetQueryPoolResults(dev, qpool, 0, 18u, sizeof(ts_vals), ts_vals, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
             double ns_per_tick = (double)pd_props.limits.timestampPeriod;
-            for (int p = 0; p < 8; p++) {
+            for (int p = 0; p < 9; p++) {
                 uint64_t t0 = ts_vals[p * 2];
                 uint64_t t1 = ts_vals[p * 2 + 1];
                 if (t1 > t0) {
@@ -2231,6 +2389,7 @@ cleanup:
         for (uint32_t m = 0; m < PORA_VK_BLOOM_MIPS; m++) vk_destroy_image(dev, &bloom_down_img[m]);
         vk_destroy_image(dev, &final_img);
         vk_destroy_image(dev, &ssr_img);
+        vk_destroy_image(dev, &rt_shadow_refl_img);
         vk_destroy_image(dev, &gi_ao_merged_img);
         vk_destroy_image(dev, &gi_ao_raw_img);
         vk_destroy_image(dev, &svt_normal_img);
@@ -2239,6 +2398,7 @@ cleanup:
         vk_destroy_buffer(dev, &svt_normal_stg);
         vk_destroy_buffer(dev, &svt_ind_stg);
         vk_destroy_buffer(dev, &svt_atlas_stg);
+        vk_destroy_image(dev, &fallback_rt_img);
         vk_destroy_image(dev, &fallback_normal_img);
         vk_destroy_image(dev, &fallback_img);
         vk_destroy_image(dev, &vsm_img);
@@ -2247,6 +2407,9 @@ cleanup:
         vk_destroy_image(dev, &res_img);
         vk_destroy_image(dev, &msaa_img);
         if (dpool) vkDestroyDescriptorPool(dev, dpool, NULL);
+        vk_destroy_buffer(dev, &sdf_occluders_buf);
+        vk_destroy_buffer(dev, &bone_palettes_buf);
+        vk_destroy_buffer(dev, &skin_weights_buf);
         vk_destroy_buffer(dev, &particle_alive_buf);
         vk_destroy_buffer(dev, &emitter_buf);
         vk_destroy_buffer(dev, &particle_sim_ubuf);
@@ -2277,6 +2440,7 @@ cleanup:
         if (ssr_trace_pso) vkDestroyPipeline(dev, ssr_trace_pso, NULL);
         if (particle_hdr_pso) vkDestroyPipeline(dev, particle_hdr_pso, NULL);
         if (particle_sim_pso) vkDestroyPipeline(dev, particle_sim_pso, NULL);
+        if (rt_sdf_pso) vkDestroyPipeline(dev, rt_sdf_pso, NULL);
         if (rc_merge_pso) vkDestroyPipeline(dev, rc_merge_pso, NULL);
         if (rc_gtao_pso) vkDestroyPipeline(dev, rc_gtao_pso, NULL);
         if (vsm_fb_pso) vkDestroyPipeline(dev, vsm_fb_pso, NULL);
@@ -2292,6 +2456,7 @@ cleanup:
         if (part_cs_playout) vkDestroyPipelineLayout(dev, part_cs_playout, NULL);
         if (post_gfx_playout) vkDestroyPipelineLayout(dev, post_gfx_playout, NULL);
         if (post_cs_playout) vkDestroyPipelineLayout(dev, post_cs_playout, NULL);
+        if (rt_playout) vkDestroyPipelineLayout(dev, rt_playout, NULL);
         if (rc_playout) vkDestroyPipelineLayout(dev, rc_playout, NULL);
         if (hiz_playout) vkDestroyPipelineLayout(dev, hiz_playout, NULL);
         if (vsm_fb_playout) vkDestroyPipelineLayout(dev, vsm_fb_playout, NULL);
@@ -2302,12 +2467,14 @@ cleanup:
         if (part_cs_dsl) vkDestroyDescriptorSetLayout(dev, part_cs_dsl, NULL);
         if (post_gfx_dsl) vkDestroyDescriptorSetLayout(dev, post_gfx_dsl, NULL);
         if (post_cs_dsl) vkDestroyDescriptorSetLayout(dev, post_cs_dsl, NULL);
+        if (rt_dsl) vkDestroyDescriptorSetLayout(dev, rt_dsl, NULL);
         if (rc_dsl) vkDestroyDescriptorSetLayout(dev, rc_dsl, NULL);
         if (hiz_dsl) vkDestroyDescriptorSetLayout(dev, hiz_dsl, NULL);
         if (vsm_fb_dsl) vkDestroyDescriptorSetLayout(dev, vsm_fb_dsl, NULL);
         if (vsm_dsl) vkDestroyDescriptorSetLayout(dev, vsm_dsl, NULL);
         if (mega_dsl) vkDestroyDescriptorSetLayout(dev, mega_dsl, NULL);
         if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+        if (sm_rt) vkDestroyShaderModule(dev, sm_rt, NULL);
         if (sm_particles) vkDestroyShaderModule(dev, sm_particles, NULL);
         if (sm_post) vkDestroyShaderModule(dev, sm_post, NULL);
         if (sm_rc) vkDestroyShaderModule(dev, sm_rc, NULL);
@@ -2343,6 +2510,10 @@ cleanup:
         out_stats->pass_pbr_us       = pass_us[5];
         out_stats->pass_particles_us = pass_us[6];
         out_stats->pass_post_us      = pass_us[7];
+        out_stats->pass_rt_us        = pass_us[8];
+        out_stats->rt_mode           = rt_mode;
+        out_stats->rt_blas_count     = rt_blas_count;
+        out_stats->rt_tlas_instances = rt_tlas_instances;
     }
     return rc;
 #endif

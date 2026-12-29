@@ -1,7 +1,7 @@
-// Pora Engine — Pass 3: Single-Source Khronos Slang Primary HDR PBR + VSM PCSS + Contact Shadows +
-//               ReSTIR DI MegaLights + Radiance Cascades GI + GTAO + SVT Albedo/Normal Detail + Specular IBL
+// Pora Engine — Pass 3: Single-Source Khronos Slang Primary HDR PBR + GPU Skinning + RT Shadows/Reflections +
+//               VSM PCSS + Contact Shadows + ReSTIR DI MegaLights + Radiance Cascades GI + GTAO + SVT Albedo/Normal + IBL
 // Compiles offline via `slangc` to SPIR-V 1.6, Metal MSL, WebGPU WGSL, and DX12 HLSL SM 6.6.
-// Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE5_ABI_CONTRACT.md` §2 Pass 3.
+// Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE6_ABI_CONTRACT.md` §2.1.
 #include "pora_common.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0);
@@ -14,6 +14,9 @@
 [[vk::binding(7, 0)]] Texture2D<float4> svt_indirection : register(t7, space0);
 [[vk::binding(8, 0)]] StructuredBuffer<LightReservoirGpu> restir_reservoirs : register(t8, space0);
 [[vk::binding(9, 0)]] Texture2D<float4> svt_normal_atlas : register(t9, space0);
+[[vk::binding(10, 0)]] Texture2D<float4> rt_shadow_refl_tex : register(t10, space0);
+[[vk::binding(11, 0)]] StructuredBuffer<SkinWeightGpu> skin_weights : register(t11, space0);
+[[vk::binding(12, 0)]] StructuredBuffer<BoneMatGpu> bone_palettes : register(t12, space0);
 
 // Unified 32-byte VertexGpu layout matching Blood `@repr(C, nopad)` `VertexGpu`
 struct VertexIn {
@@ -104,12 +107,47 @@ static const float2 kPoisson12[12] = {
     float2(-0.81409955,  0.91437590), float2( 0.19984126,  0.78641367)
 };
 
-float load_vsm_depth(float2 uv) {
+float load_vsm_depth_dim(float2 uv, int2 dim) {
+    int2 px = clamp(int2(uv * float2((float)dim.x, (float)dim.y)), int2(0, 0), dim - int2(1, 1));
+    return vsm_atlas.Load(int3(px, 0));
+}
+
+// Fast 4-tap rotated VSM PCF used alongside Hardware RT shadows (avoids redundant 22-tap PCSS + contact march)
+float eval_vsm_fast_pcf(
+    float3 world_pos, float3 N, float3 sunL, float2 screen_px,
+    out float2 out_sun_uv
+) {
+    float ndl = dot(N, sunL);
+    float3 biased_p = world_pos + N * (0.045 * (1.0 - saturate(ndl)) + 0.015);
+    float4 sclip = mul_cols(u.sun_vp_col0, u.sun_vp_col1, u.sun_vp_col2, u.sun_vp_col3, float4(biased_p, 1.0));
+    float3 sndc = sclip.xyz / max(abs(sclip.w), 1e-5);
+    float2 suv = float2(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+    out_sun_uv = suv;
+
+    if (ndl <= -0.02) return 0.0;
+    if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || sndc.z <= 0.0 || sndc.z >= 1.0) {
+        return 1.0;
+    }
+
     uint vw, vh;
     vsm_atlas.GetDimensions(vw, vh);
     int2 dim = int2(max((int)vw, 1), max((int)vh, 1));
-    int2 px = clamp(int2(uv * float2((float)dim.x, (float)dim.y)), int2(0, 0), dim - int2(1, 1));
-    return vsm_atlas.Load(int3(px, 0));
+    float inv_dim = 1.0 / max(u.gi_vsm_params.x, 512.0);
+    float base_bias = max(u.gi_vsm_params.y, 0.0008);
+    float receiver_z = sndc.z - base_bias * (1.0 + 2.2 * (1.0 - saturate(ndl)));
+
+    float ang = interleaved_gradient_noise(screen_px, u.svt_params.z) * 6.2831853;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float filter_r = 2.0 * inv_dim;
+    float lit = 0.0;
+    for (uint i = 0u; i < 4u; i++) {
+        float2 p = kPoisson12[i * 3u];
+        float2 rp = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+        float d = load_vsm_depth_dim(suv + rp * filter_r, dim);
+        lit += (receiver_z <= d) ? 1.0 : 0.0;
+    }
+    return lit * 0.25;
 }
 
 // Cached 2048x2048 VSM PCSS Soft Shadows + 4-Step Contact Shadows (optimized for 120+ FPS on Apple Silicon!)
@@ -132,6 +170,9 @@ float eval_vsm_pcss_and_contact(
         return 1.0;
     }
 
+    uint vw, vh;
+    vsm_atlas.GetDimensions(vw, vh);
+    int2 dim = int2(max((int)vw, 1), max((int)vh, 1));
     float vsm_dim = max(u.gi_vsm_params.x, 512.0);
     float inv_dim = 1.0 / vsm_dim;
     float base_bias = max(u.gi_vsm_params.y, 0.0008);
@@ -149,7 +190,7 @@ float eval_vsm_pcss_and_contact(
     for (uint i = 0u; i < 6u; i++) {
         float2 p = kPoisson12[i * 2u];
         float2 rp = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
-        float d = load_vsm_depth(suv + rp * search_r);
+        float d = load_vsm_depth_dim(suv + rp * search_r, dim);
         if (d < receiver_z) {
             blocker_sum += d;
             blocker_cnt += 1.0;
@@ -170,7 +211,7 @@ float eval_vsm_pcss_and_contact(
         for (uint i = 0u; i < 12u; i++) {
             float2 p = kPoisson12[i];
             float2 rp = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
-            float d = load_vsm_depth(suv + rp * filter_r);
+            float d = load_vsm_depth_dim(suv + rp * filter_r, dim);
             lit += (receiver_z <= d) ? 1.0 : 0.0;
         }
         vsm_vis = lit * (1.0 / 12.0);
@@ -187,7 +228,7 @@ float eval_vsm_pcss_and_contact(
             float3 mndc = mc.xyz / max(abs(mc.w), 1e-5);
             float2 muv = float2(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
             if (muv.x > 0.002 && muv.x < 0.998 && muv.y > 0.002 && muv.y < 0.998) {
-                float sd = load_vsm_depth(muv);
+                float sd = load_vsm_depth_dim(muv, dim);
                 float diff = (mndc.z - 0.0012) - sd;
                 if (diff > 0.0 && diff < 0.022) {
                     float fade = 1.0 - ((float)s / 5.0);
@@ -244,14 +285,29 @@ float4 sky_fs(SkyOut inp) : SV_Target {
 [shader("vertex")]
 VSOut arena_vs(VertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     DrawInstance inst = instances[iid];
+    float3 local_pos = v.pos_u.xyz;
+    float3 local_norm = v.norm_v.xyz;
+
+    // Wave 6 GPU 4-bone skeletal skinning (lockstep with vsm_depth_vs & depth prepass via global SV_VertexID)
+    uint flags = (uint)u.svt_params.w;
+    uint bone_base = 0u;
+    if ((flags & PORA_FLAG_GPU_SKINNING) != 0u && unpack_instance_skin_base(inst.metal_emit_flash.w, bone_base)) {
+        SkinWeightGpu sw = skin_weights[vid];
+        BoneMatGpu b0 = bone_palettes[min(bone_base + sw.j0, MAX_SKIN_BONES - 1u)];
+        BoneMatGpu b1 = bone_palettes[min(bone_base + sw.j1, MAX_SKIN_BONES - 1u)];
+        BoneMatGpu b2 = bone_palettes[min(bone_base + sw.j2, MAX_SKIN_BONES - 1u)];
+        BoneMatGpu b3 = bone_palettes[min(bone_base + sw.j3, MAX_SKIN_BONES - 1u)];
+        apply_skin_4bones(local_pos, local_norm, sw.weights, b0, b1, b2, b3, local_pos, local_norm);
+    }
+
     float yaw = inst.pos_yaw.w;
     float s = sin(yaw);
     float c = cos(yaw);
-    float3 scaled = v.pos_u.xyz * inst.scale_mesh.xyz;
+    float3 scaled = local_pos * inst.scale_mesh.xyz;
     float3 rpos = float3(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
     float3 wpos = rpos + inst.pos_yaw.xyz;
     float3 inv_s = float3(1.0, 1.0, 1.0) / max(inst.scale_mesh.xyz, float3(1e-4, 1e-4, 1e-4));
-    float3 sn_raw = v.norm_v.xyz * inv_s;
+    float3 sn_raw = local_norm * inv_s;
     float sn_len = length(sn_raw);
     float3 sn = (sn_len > 1e-5) ? (sn_raw / sn_len) : float3(0.0, 1.0, 0.0);
     float3 wnorm = normalize(float3(sn.x * c + sn.z * s, sn.y, -sn.x * s + sn.z * c));
@@ -325,16 +381,18 @@ float4 arena_fs(VSOut inp) : SV_Target {
             float2 page_idx = clamp(floor(ind.rg * grid_dim), float2(0.0, 0.0), grid_dim - float2(1.0, 1.0));
             float2 phys_uv = (page_idx + frac(v_uv * grid_dim)) / grid_dim;
             float4 hi_tex = svt_atlas.SampleLevel(linear_clamp, phys_uv, 0.0);
-            float4 lo_tex = svt_atlas.SampleLevel(linear_clamp, v_uv, 0.0);
-            float4 svt_rgba = lerp(lo_tex, hi_tex, svt_fade_diag);
+            float4 svt_rgba = (svt_fade_diag >= 0.99)
+                ? hi_tex
+                : lerp(svt_atlas.SampleLevel(linear_clamp, v_uv, 0.0), hi_tex, svt_fade_diag);
             albedo = albedo * lerp(float3(1.0, 1.0, 1.0), svt_rgba.rgb * 1.15, 0.38);
             roughness = clamp(lerp(roughness, clamp(svt_rgba.a, 0.08, 0.96), 0.35 * svt_fade_diag), 0.05, 0.99);
 
             // Wave 5 Locked t9 RGBA8 Channel Packing: R=Nx, G=Ny, B=cavity/soot, A=wear/moss/micro-roughness delta
             if ((flags & PORA_FLAG_SVT_NORMAL) != 0u) {
                 float4 n_hi = svt_normal_atlas.SampleLevel(linear_clamp, phys_uv, 0.0);
-                float4 n_lo = svt_normal_atlas.SampleLevel(linear_clamp, v_uv, 0.0);
-                float4 n_pack = lerp(n_lo, n_hi, svt_fade_diag);
+                float4 n_pack = (svt_fade_diag >= 0.99)
+                    ? n_hi
+                    : lerp(svt_normal_atlas.SampleLevel(linear_clamp, v_uv, 0.0), n_hi, svt_fade_diag);
                 float nx = (n_pack.r * 2.0 - 1.0) * 0.85;
                 float ny = (n_pack.g * 2.0 - 1.0) * 0.85;
                 float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.06));
@@ -500,12 +558,16 @@ float4 arena_fs(VSOut inp) : SV_Target {
         return float4(c * shade, 1.0);
     }
 
-    // 2. Cached Virtual Shadow Maps (VSM) PCSS + 4-Step Contact Shadows
+    // 2. Cached Virtual Shadow Maps (VSM) PCSS + Contact Shadows (fast 4-tap PCF in Beauty when Hardware RT shadows active!)
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float2 sun_uv = float2(0.0, 0.0);
     float shadow_vis = 1.0;
     if ((flags & PORA_FLAG_VSM) != 0u) {
-        shadow_vis = eval_vsm_pcss_and_contact(inp.world_pos, N, sunL, inp.clip_pos.xy, sun_uv);
+        if ((flags & PORA_FLAG_HW_RT_ACTIVE) != 0u && mode < 5.5) {
+            shadow_vis = eval_vsm_fast_pcf(inp.world_pos, N, sunL, inp.clip_pos.xy, sun_uv);
+        } else {
+            shadow_vis = eval_vsm_pcss_and_contact(inp.world_pos, N, sunL, inp.clip_pos.xy, sun_uv);
+        }
     }
     if (mode > 5.5 && mode < 6.5) {
         float2 pg = frac(sun_uv * 16.0);
@@ -546,19 +608,40 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float line_m = 1.0 - smoothstep(0.0, 0.025, min(min(pgrid.x, 1.0 - pgrid.x), min(pgrid.y, 1.0 - pgrid.y)));
         return float4(lerp(svt_vis, float3(1.0, 1.0, 1.0), line_m * 0.22), 1.0);
     }
-    if (mode > 9.5) {
-        // Mode 10 (DiagnosticMode.RtReflections): RT specular reflection radiance + RT shadow preview
-        // (WS-6A binds `t10 rt_shadow_refl_tex`; clean analytical IBL + shadow preview until Pass 4B is wired)
-        float3 rt_preview = eval_procedural_specular_ibl(N, V, albedo, roughness, metallic, sunL) * (0.45 + 0.55 * shadow_vis);
-        float gloss = saturate(max(puddle_ssr, (1.0 - roughness) * (0.4 + 0.6 * metallic)));
-        float3 vis = lerp(float3(0.03, 0.05, 0.09) * shadow_vis, rt_preview * 1.45, 0.35 + 0.65 * gloss);
-        return float4(agx_tonemap_srgb(vis * 1.35), 1.0);
+    // 3B. Wave 6 Hardware RT `ray_query` / Deterministic Software SDF Shadows & Specular Reflections (`t10`)
+    bool has_rt = ((flags & PORA_FLAG_RT_SHADOWS_REFL) != 0u);
+    float4 rt_sr = float4(0.0, 0.0, 0.0, 1.0);
+    if (has_rt) {
+        rt_sr = rt_shadow_refl_tex.SampleLevel(linear_clamp, screen_uv, 0.0);
     }
 
-    // 4. Direct Sun PBR + Radiance Cascades GI + Procedural Specular IBL
-    float3 direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w) * shadow_vis;
+    if (mode > 9.5) {
+        // Mode 10 (DiagnosticMode.RtReflections): RT specular reflection radiance + RT shadow visibility
+        float3 rt_rgb = has_rt
+            ? rt_sr.rgb
+            : eval_procedural_specular_ibl(N, V, albedo, roughness, metallic, sunL);
+        float rt_vis = has_rt ? saturate(rt_sr.a) : shadow_vis;
+        float gloss = saturate(max(puddle_ssr, (1.0 - roughness) * (0.45 + 0.55 * metallic)));
+        float3 vis = lerp(rt_rgb * (0.30 + 0.70 * rt_vis), rt_rgb * 1.38, 0.35 + 0.65 * gloss);
+        vis = lerp(vis * 0.32 + float3(0.015, 0.035, 0.075), vis, rt_vis);
+        return float4(agx_tonemap_srgb(vis * 1.28), 1.0);
+    }
+
+    // 4. Direct Sun PBR (VSM PCSS + RT Umbra) + Radiance Cascades GI + Procedural & RT Specular Reflections
+    float combined_shadow = has_rt ? min(shadow_vis, lerp(1.0, saturate(rt_sr.a), 0.85)) : shadow_vis;
+    float3 direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w) * combined_shadow;
     float3 ambient = indirect_gi * albedo * (1.0 - metallic * 0.65) * gtao;
     float3 spec_ibl = eval_procedural_specular_ibl(N, V, albedo, roughness, metallic, sunL) * (0.38 + 0.62 * gtao);
+    if (has_rt) {
+        float rt_refl_str = unpack_rt_refl_strength(u.reserved0.w);
+        float NdotV_rt = max(dot(N, V), 1e-4);
+        float3 F0_rt = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+        float3 F_rt = F0_rt + (max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), F0_rt) - F0_rt) * pow(1.0 - NdotV_rt, 5.0);
+        float smooth_rt = (1.0 - roughness) * (1.0 - roughness);
+        float rt_blend = saturate(max(puddle_ssr * 0.92, smooth_rt) * rt_refl_str);
+        float3 rt_spec = rt_sr.rgb * F_rt * (0.45 + 0.55 * gtao);
+        spec_ibl = lerp(spec_ibl, rt_spec, rt_blend);
+    }
     float fresnel_rim = pow(1.0 - max(dot(N, V), 0.0), 3.5) * (0.14 + metallic * 0.48);
     ambient += spec_ibl + lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * fresnel_rim * 0.36 * gtao;
 
