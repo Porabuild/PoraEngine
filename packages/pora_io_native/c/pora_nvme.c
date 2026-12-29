@@ -100,6 +100,7 @@ static_assert(sizeof(PoraNvmeBatchStats) == 32, "PoraNvmeBatchStats ABI size mus
 #    define FILE_ATTRIBUTE_NORMAL 0x00000080u
 #    define FILE_FLAG_OVERLAPPED 0x40000000u
 #    define FILE_FLAG_NO_BUFFERING 0x20000000u
+#    define ERROR_HANDLE_EOF 38u
 #    define ERROR_IO_PENDING 997u
 #    define CP_UTF8 65001u
 #    define MEM_COMMIT 0x00001000u
@@ -281,8 +282,12 @@ static int64_t nvme_win32_read_chunk(PoraNvmeHandle *nh, uint64_t off, uint8_t *
     BOOL ok = ReadFile(nh->file, buf, (DWORD)len, &got, &ov);
     if (!ok) {
         DWORD err = GetLastError();
+        if (err == ERROR_HANDLE_EOF) return (int64_t)got;
         if (err != ERROR_IO_PENDING) return -1;
-        if (!GetOverlappedResult(nh->file, &ov, &got, 1)) return -1;
+        if (!GetOverlappedResult(nh->file, &ov, &got, 1)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) return (int64_t)got;
+            return -1;
+        }
     }
     return (int64_t)got;
 }
@@ -296,7 +301,8 @@ static int64_t nvme_read_impl(PoraNvmeHandle *nh, uint64_t offset, uint8_t *dst,
 
     uint64_t aligned_off = offset & ~(uint64_t)(PORA_NVME_PAGE_SIZE - 1u);
     size_t head_skip = (size_t)(offset - aligned_off);
-    size_t aligned_len = ((head_skip + len + PORA_NVME_PAGE_SIZE - 1u) & ~(size_t)(PORA_NVME_PAGE_SIZE - 1u));
+    size_t need_bytes = head_skip + len;
+    size_t aligned_len = ((need_bytes + PORA_NVME_PAGE_SIZE - 1u) & ~(size_t)(PORA_NVME_PAGE_SIZE - 1u));
 
     int direct_fast = (head_skip == 0u)
         && ((len & (PORA_NVME_PAGE_SIZE - 1u)) == 0u)
@@ -314,13 +320,14 @@ static int64_t nvme_read_impl(PoraNvmeHandle *nh, uint64_t offset, uint8_t *dst,
     }
 
     size_t done = 0u;
-    while (done < aligned_len) {
+    while (done < aligned_len && done < need_bytes && (aligned_off + (uint64_t)done) < nh->file_size) {
         size_t step = aligned_len - done;
         if (step > (1u << 24)) step = (1u << 24);
         int64_t got = nvme_win32_read_chunk(nh, aligned_off + (uint64_t)done, nh->bounce + done, step);
         if (got < 0) return -3;
         if (got == 0) break;
         done += (size_t)got;
+        if ((size_t)got < step) break;
     }
     if (done <= head_skip) return 0;
     size_t usable = done - head_skip;
@@ -564,12 +571,20 @@ static int64_t pora_uring_read_once(PoraIoUring *u, int fd, uint64_t off, uint8_
     u->sq_array[idx] = idx;
     __atomic_store_n(u->sq_tail, tail + 1u, __ATOMIC_RELEASE);
 
-    long entered = pora_sys_io_uring_enter(u->ring_fd, 1u, 1u, IORING_ENTER_GETEVENTS);
-    if (entered < 0) return -1;
+    long entered = -1;
+    do {
+        entered = pora_sys_io_uring_enter(u->ring_fd, 1u, 1u, IORING_ENTER_GETEVENTS);
+    } while (entered < 0 && errno == EINTR);
+    if (entered <= 0) return -1;
 
     uint32_t head = __atomic_load_n(u->cq_head, __ATOMIC_RELAXED);
-    uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
-    if (head == ctail) return -1;
+    while (head == __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE)) {
+        long w = pora_sys_io_uring_enter(u->ring_fd, 0u, 1u, IORING_ENTER_GETEVENTS);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+    }
     struct io_uring_cqe *cqe = &u->cqes[head & (*u->cq_mask)];
     int32_t res = cqe->res;
     __atomic_store_n(u->cq_head, head + 1u, __ATOMIC_RELEASE);
@@ -752,9 +767,9 @@ uint64_t pora_nvme_open(const char *path, uint32_t flags) {
     return (uint64_t)(uintptr_t)nh;
 }
 
-static int64_t nvme_linux_pread_loop(int fd, uint64_t off, uint8_t *buf, size_t len) {
+static int64_t nvme_linux_pread_loop(int fd, uint64_t off, uint8_t *buf, size_t len, size_t need_bytes, uint64_t file_size) {
     size_t done = 0u;
-    while (done < len) {
+    while (done < len && done < need_bytes && (off + (uint64_t)done) < file_size) {
         ssize_t n = pread(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -779,7 +794,8 @@ static int64_t nvme_read_impl(PoraNvmeHandle *nh, uint64_t offset, uint8_t *dst,
 
     uint64_t aligned_off = offset & ~(uint64_t)(PORA_NVME_PAGE_SIZE - 1u);
     size_t head_skip = (size_t)(offset - aligned_off);
-    size_t aligned_len = (head_skip + len + PORA_NVME_PAGE_SIZE - 1u) & ~(size_t)(PORA_NVME_PAGE_SIZE - 1u);
+    size_t need_bytes = head_skip + len;
+    size_t aligned_len = (need_bytes + PORA_NVME_PAGE_SIZE - 1u) & ~(size_t)(PORA_NVME_PAGE_SIZE - 1u);
 
     int direct_fast = (head_skip == 0u)
         && ((len & (PORA_NVME_PAGE_SIZE - 1u)) == 0u)
@@ -804,7 +820,7 @@ static int64_t nvme_read_impl(PoraNvmeHandle *nh, uint64_t offset, uint8_t *dst,
         got = pora_uring_read_once(&nh->uring, nh->fd, aligned_off, target, (uint32_t)io_len);
     }
     if (got < 0) {
-        got = nvme_linux_pread_loop(nh->fd, aligned_off, target, io_len);
+        got = nvme_linux_pread_loop(nh->fd, aligned_off, target, io_len, need_bytes, nh->file_size);
     }
     if (got < 0) return -3;
     if ((size_t)got <= head_skip) return 0;
@@ -1019,7 +1035,8 @@ static int64_t nvme_read_impl(PoraNvmeHandle *nh, uint64_t offset, uint8_t *dst,
 
     uint64_t aligned_off = offset & ~(uint64_t)(PORA_NVME_PAGE_SIZE - 1u);
     size_t head_skip = (size_t)(offset - aligned_off);
-    size_t aligned_len = (head_skip + len + PORA_NVME_PAGE_SIZE - 1u) & ~(size_t)(PORA_NVME_PAGE_SIZE - 1u);
+    size_t need_bytes = head_skip + len;
+    size_t aligned_len = (need_bytes + PORA_NVME_PAGE_SIZE - 1u) & ~(size_t)(PORA_NVME_PAGE_SIZE - 1u);
 
     int direct_fast = (head_skip == 0u)
         && ((len & (PORA_NVME_PAGE_SIZE - 1u)) == 0u)
@@ -1040,7 +1057,7 @@ static int64_t nvme_read_impl(PoraNvmeHandle *nh, uint64_t offset, uint8_t *dst,
     }
 
     size_t done = 0u;
-    while (done < io_len) {
+    while (done < io_len && done < need_bytes && (aligned_off + (uint64_t)done) < nh->file_size) {
         ssize_t n = pread(nh->fd, target + done, io_len - done, (off_t)(aligned_off + (uint64_t)done));
         if (n < 0) {
             if (errno == EINTR) continue;

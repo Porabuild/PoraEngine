@@ -35,8 +35,10 @@
 #    ifndef WIN32_LEAN_AND_MEAN
 #      define WIN32_LEAN_AND_MEAN
 #    endif
+#    include <malloc.h>
 #    include <windows.h>
 #  else
+#    define WINAPI
      typedef void *HANDLE;
      typedef int BOOL;
      typedef uint32_t DWORD;
@@ -57,7 +59,7 @@
          uint16_t wProcessorLevel;
          uint16_t wProcessorRevision;
      } SYSTEM_INFO;
-     typedef DWORD (*LPTHREAD_START_ROUTINE)(void *);
+     typedef DWORD (WINAPI *LPTHREAD_START_ROUTINE)(void *);
 #    define INFINITE 0xFFFFFFFFu
      HANDLE CreateThread(void *, size_t, LPTHREAD_START_ROUTINE, void *, DWORD, DWORD *);
      DWORD WaitForSingleObject(HANDLE, DWORD);
@@ -72,6 +74,8 @@
      BOOL QueryPerformanceCounter(LARGE_INTEGER *);
      BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
      BOOL SwitchToThread(void);
+     void *_aligned_malloc(size_t, size_t);
+     void _aligned_free(void *);
 #  endif
    typedef HANDLE pora_thread_t;
    typedef SRWLOCK pora_mutex_t;
@@ -426,7 +430,7 @@ static void pora_worker_loop(PoraJobPool *pool, uint32_t wid) {
 }
 
 #if defined(_WIN32)
-static DWORD pora_worker_entry(void *arg) {
+static DWORD WINAPI pora_worker_entry(void *arg) {
     PoraWorkerArg *wa = (PoraWorkerArg *)arg;
     pora_worker_loop(wa->pool, wa->worker_id);
     return 0u;
@@ -438,6 +442,28 @@ static void *pora_worker_entry(void *arg) {
     return NULL;
 }
 #endif
+
+static PoraJobPool *pora_pool_alloc_aligned64(void) {
+    static_assert(_Alignof(PoraJobPool) == 64, "PoraJobPool must be 64-byte aligned");
+    void *raw = NULL;
+#if defined(_WIN32)
+    raw = _aligned_malloc(sizeof(PoraJobPool), 64u);
+#else
+    if (posix_memalign(&raw, 64u, sizeof(PoraJobPool)) != 0) raw = NULL;
+#endif
+    if (!raw) return NULL;
+    memset(raw, 0, sizeof(PoraJobPool));
+    return (PoraJobPool *)raw;
+}
+
+static void pora_pool_free_aligned64(PoraJobPool *pool) {
+    if (!pool) return;
+#if defined(_WIN32)
+    _aligned_free(pool);
+#else
+    free(pool);
+#endif
+}
 
 // ============================================================================
 // Core Hardware Topology & Pool Lifecycle FFI
@@ -475,7 +501,7 @@ uint64_t pora_jobs_pool_create(uint32_t requested_threads) {
     if (nt < 1u) nt = 1u;
     if (nt > PORA_JOBS_MAX_THREADS) nt = PORA_JOBS_MAX_THREADS;
 
-    PoraJobPool *pool = (PoraJobPool *)calloc(1u, sizeof(PoraJobPool));
+    PoraJobPool *pool = pora_pool_alloc_aligned64();
     if (!pool) return 0u;
 
     pool->num_threads = nt;
@@ -547,7 +573,7 @@ void pora_jobs_pool_destroy(uint64_t pool_handle) {
 #endif
     }
     pora_sync_destroy(&pool->sleep_lock, &pool->sleep_cv);
-    free(pool);
+    pora_pool_free_aligned64(pool);
 }
 
 // ============================================================================
@@ -818,7 +844,8 @@ uint32_t pora_jobs_parallel_transform_cull_ik(
     uint32_t grain_size,
     PoraJobDispatchStats *out_stats
 ) {
-    if (!in_entities || !out_instances || !params) return 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (pool_handle == 0u || !in_entities || !out_instances || !params) return 0u;
     size_t n = in_count < out_count ? in_count : out_count;
     if (n == 0u || n > 0xFFFFFFFFu) return 0u;
 
@@ -895,7 +922,8 @@ uint32_t pora_jobs_parallel_broadphase_cull(
     uint32_t grain_size,
     PoraJobDispatchStats *out_stats
 ) {
-    if (!pos_rad_xyzw || !out_visible || !out_dist_sq || !params) return 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (pool_handle == 0u || !pos_rad_xyzw || !out_visible || !out_dist_sq || !params) return 0u;
     size_t n = pos_floats_len / 4u;
     if (out_vis_len < n) n = out_vis_len;
     if (out_dist_len < n) n = out_dist_len;

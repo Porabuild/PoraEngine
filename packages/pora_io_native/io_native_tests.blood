@@ -147,5 +147,34 @@ test "nvme_direct_ppak_write_aligned_readback_checksum_and_throughput" {
         }
 
         assert pora_io_native.remove_ppak_file(path)
+
+        // 4. Regression test: non-4096B-multiple file size (5003 bytes) direct & unaligned EOF reads
+        let odd_len: u64 = 5003u64
+        let odd_src = Vec.filled<u8>(odd_len, 0u8)
+        for i in 0u64..odd_len {
+            odd_src[i] = ((i * 13u64 + 7u64) & 0xFFu64).to_u8()
+        }
+        let odd_path = pora_io_native.nvme_temp_path("wave7_non4k_eof_test.bin")
+        pora_io_native.write_ppak_file(odd_path, odd_src.view_of())?
+        {
+            let fo = pora_io_native.NvmeFile.open(odd_path)?
+            defer fo.close()
+            assert fo.size_bytes == odd_len
+
+            // Full read crossing the 4096B page boundary up to exact unaligned EOF
+            let full_dst = Vec.filled<u8>(odd_len + 128u64, 0u8)
+            let (got_all, _) = fo.read_aligned(0u64, mut full_dst.slice_mut(0u64, odd_len + 128u64))?
+            assert got_all == odd_len
+            assert pora_io.fnv1a_bytes(full_dst.view_of()[0u64..got_all]) == pora_io.fnv1a_bytes(odd_src.view_of())
+
+            // Unaligned tail read spanning across the 4096B boundary to EOF
+            let tail_off: u64 = 3900u64
+            let tail_len = odd_len - tail_off
+            let tail_dst = Vec.filled<u8>(2048u64, 0u8)
+            let (got_tail, _) = fo.read_aligned(tail_off, mut tail_dst.slice_mut(0u64, 2048u64))?
+            assert got_tail == tail_len
+            assert pora_io.fnv1a_bytes(tail_dst.view_of()[0u64..got_tail]) == pora_io.fnv1a_bytes(odd_src.view_of()[tail_off..odd_len])
+        }
+        assert pora_io_native.remove_ppak_file(odd_path)
     }
 }

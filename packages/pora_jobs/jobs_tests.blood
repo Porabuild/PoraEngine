@@ -64,12 +64,13 @@ test "jobs_parallel_16384_bit_identical_determinism_and_genuine_multicore_speedu
         let out1 = Vec.filled<pora_jobs.JobInstanceOut>(n, pora_jobs.JobInstanceOut.zeroed())
         let out4 = Vec.filled<pora_jobs.JobInstanceOut>(n, pora_jobs.JobInstanceOut.zeroed())
 
+        let mt_threads = if cores >= 2u32 { std.num.min(cores, 4u32) } else { 4u32 }
         let pool1 = pora_jobs.JobPool.create(1u32)?
         defer pool1.destroy()
-        let pool4 = pora_jobs.JobPool.create(4u32)?
+        let pool4 = pora_jobs.JobPool.create(mt_threads)?
         defer pool4.destroy()
         assert pool1.threads == 1u32
-        assert pool4.threads == 4u32
+        assert pool4.threads == mt_threads
 
         // Warmup both pools once so thread startup/caches are warm
         let _ = pool1.parallel_transform_cull_ik(entities.view_of(), mut out1.slice_mut(0u64, n), params, 64u32)
