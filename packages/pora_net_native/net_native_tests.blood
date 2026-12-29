@@ -1,0 +1,191 @@
+namespace pora_net_native.tests
+
+/// Hermetic cross-OS loopback RFC-6455 WebSocket handshake + binary 8-tick redundant input
+/// packet, ping/pong, and checksum audit round-trip test over real OS TCP sockets.
+test "native_ws_client_rfc6455_handshake_and_binary_coop_packet_roundtrip" {
+    provide { pora_net_native.NativeSocket } {
+    let listener = match try pora_net_native.TcpListener.bind_local(0u16) {
+        .Ok(l) => l
+        .Err(_) => { assert false; return }
+    }
+    let port = listener.port
+    assert port > 0u16
+
+    // 1. Connect client TCP socket & verify server-side accept on loopback
+    let client_sock = match try pora_net_native.TcpSocket.connect("127.0.0.1", port, 2000u32) {
+        .Ok(s) => s
+        .Err(_) => { listener.close(); assert false; return }
+    }
+    let server_sock = match listener.accept(2000u32) {
+        .Some(s) => s
+        .None => { client_sock.close(); listener.close(); assert false; return }
+    }
+
+    // 2. Drive RFC-6455 HTTP/1.1 Upgrade handshake across the real loopback socket pair
+    let key = Vec.filled<u8>(24u64, 0u8)
+    let expected = Vec.filled<u8>(28u64, 0u8)
+    assert pora_net.ws_make_client_key(0x2026_CAFEu64, mut key.slice_mut(0u64, 24u64)) == 24u32
+    assert pora_net.ws_compute_accept_key(key.view_of(), mut expected.slice_mut(0u64, 28u64)) == 28u32
+
+    let req = Vec.filled<u8>(512u64, 0u8)
+    let host_b: [u8] = "127.0.0.1"
+    let path_b: [u8] = "/ws"
+    let req_n = pora_net.ws_build_upgrade_request(host_b, port, path_b, key.view_of(), mut req.slice_mut(0u64, 512u64))
+    assert req_n > 80u32
+    assert client_sock.send_all(req.view_of()[0u64..req_n.to_u64()], 128u32)
+
+    assert server_sock.poll_read(1000u32) > 0
+    let srv_in = Vec.filled<u8>(512u64, 0u8)
+    let rn = server_sock.recv(mut srv_in.slice_mut(0u64, 512u64))
+    assert rn == req_n.to_i32()
+
+    let srv_key = Vec.filled<u8>(24u64, 0u8)
+    assert pora_net.ws_extract_request_key(srv_in.view_of()[0u64..rn.to_u64()], mut srv_key.slice_mut(0u64, 24u64)) == 24u32
+    let resp = Vec.filled<u8>(256u64, 0u8)
+    let resp_n = pora_net.ws_build_upgrade_response(srv_key.view_of(), mut resp.slice_mut(0u64, 256u64))
+    assert resp_n > 90u32
+    assert server_sock.send_all(resp.view_of()[0u64..resp_n.to_u64()], 128u32)
+
+    assert client_sock.poll_read(1000u32) > 0
+    let cli_in = Vec.filled<u8>(512u64, 0u8)
+    let cn = client_sock.recv(mut cli_in.slice_mut(0u64, 512u64))
+    assert cn == resp_n.to_i32()
+    assert pora_net.ws_parse_upgrade_response(cli_in.view_of()[0u64..cn.to_u64()], expected.view_of()) is .Accepted { .. }
+
+    // 3. Wrap client_sock in NativeWsClient and exchange a live 8-tick redundant binary input bundle!
+    let ws = pora_net_native.NativeWsClient.from_upgraded_socket(move client_sock, 0xDEAD_BEEFu32)
+
+    let peer0 = pora_net.RollbackPeer.new_seeded(0u8, 2026u64)
+    let peer1 = pora_net.RollbackPeer.new_seeded(1u8, 2026u64)
+    let wire_in = Vec.filled<u8>(64u64, 0u8)
+    let f0 = pora_net.NetInputFrame.from_analog(0u32, 0.75f32, -0.5f32, pora_net.BTN_FIRE, 0.0f32)
+    let pkt0 = peer0.advance_local_tick(f0)
+    let pkt_n = pora_net.encode_redundant_packet(pkt0, peer0.confirmed_tick, mut wire_in.slice_mut(0u64, 64u64))
+    assert pkt_n == 17u32
+
+    // Client sends masked RFC-6455 binary frame -> loopback server decodes & echoes unmasked back!
+    assert ws.send_binary(wire_in.view_of()[0u64..pkt_n.to_u64()])
+    assert server_sock.poll_read(1000u32) > 0
+    let sf_raw = Vec.filled<u8>(256u64, 0u8)
+    let sf_n = server_sock.recv(mut sf_raw.slice_mut(0u64, 256u64))
+    assert sf_n > pkt_n.to_i32()
+
+    let sf_pay = Vec.filled<u8>(128u64, 0u8)
+    match pora_net.ws_decode_frame(sf_raw.view_of()[0u64..sf_n.to_u64()], mut sf_pay.slice_mut(0u64, 128u64)) {
+        .Frame { opcode, payload_len, .. } => {
+            assert opcode == pora_net.WS_OP_BINARY && payload_len == pkt_n
+            // Verify server relay forwards exact binary packet to peer1!
+            let dec = pora_net.decode_redundant_packet(sf_pay.view_of()[0u64..payload_len.to_u64()])
+            assert dec is .Some(_)
+            if dec is .Some((rpkt, ack)) {
+                let f1 = pora_net.NetInputFrame.from_analog(0u32, 0.0f32, 0.0f32, 0u8, 0.0f32)
+                let _ = peer1.advance_local_tick(f1)
+                peer1.receive_remote_packet_with_ack(rpkt, ack)
+                assert peer1.confirmed_tick == 1u32
+            }
+            // Server sends a PING (verifying auto-PONG!) followed by unmasked binary echo!
+            let ping_txt: [u8] = "hi"
+            let ping_frame = Vec.filled<u8>(32u64, 0u8)
+            let pfn = pora_net.ws_encode_frame(pora_net.WS_OP_PING, ping_txt, false, 0u32, mut ping_frame.slice_mut(0u64, 32u64))
+            assert server_sock.send_all(ping_frame.view_of()[0u64..pfn.to_u64()], 64u32)
+
+            let echo_frame = Vec.filled<u8>(128u64, 0u8)
+            let efn = pora_net.ws_encode_frame(pora_net.WS_OP_BINARY, sf_pay.view_of()[0u64..payload_len.to_u64()], false, 0u32, mut echo_frame.slice_mut(0u64, 128u64))
+            assert server_sock.send_all(echo_frame.view_of()[0u64..efn.to_u64()], 64u32)
+        }
+        _ => assert false
+    }
+
+    let recv_pay = Vec.filled<u8>(128u64, 0u8)
+    let ev = ws.poll_frame(1000u32, mut recv_pay.slice_mut(0u64, 128u64))
+    assert ev is .Binary { len: 17u32 }
+    assert pora_net.decode_redundant_packet(recv_pay.view_of()[0u64..17u64]) is .Some(_)
+
+    // Server should have received automatic masked PONG from client!
+    assert server_sock.poll_read(1000u32) > 0
+    let pong_raw = Vec.filled<u8>(64u64, 0u8)
+    let prn = server_sock.recv(mut pong_raw.slice_mut(0u64, 64u64))
+    let pong_pay = Vec.filled<u8>(32u64, 0u8)
+    assert pora_net.ws_decode_frame(pong_raw.view_of()[0u64..prn.to_u64()], mut pong_pay.slice_mut(0u64, 32u64)) is .Frame { opcode: 0xAu8, payload_len: 2u32, .. }
+
+    ws.close()
+    server_sock.close()
+    listener.close()
+    }
+}
+
+/// Optional live integration check: when `PORA_LIVE_LOBBY_PORT` points at a running
+/// `web/lobby_server.mjs`, connects two real `NativeWsClient` sessions via full RFC-6455
+/// upgrade handshake, joins room `PRAB-2345`, and exchanges 8-tick binary packets, pings,
+/// and checksum audits through the live Node lobby server!
+test "native_ws_client_live_lobby_server_crossplay_probe" {
+    provide { pora_net_native.NativeSocket } {
+        let port = pora_net_native.live_lobby_port_env()
+        if port == 0u16 { return }
+
+        let c0 = match try pora_net_native.NativeWsClient.connect("127.0.0.1", port, "/ws", 0x1111_2222u64, 3000u32) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        let c1 = match try pora_net_native.NativeWsClient.connect("127.0.0.1", port, "/ws", 0x3333_4444u64, 3000u32) {
+            .Ok(c) => c
+            .Err(_) => { c0.close(); assert false; return }
+        }
+
+        assert c0.join_room("PRAB-2345", 2026u32)
+        let pay = Vec.filled<u8>(512u64, 0u8)
+        let ev0 = c0.poll_frame(2000u32, mut pay.slice_mut(0u64, 512u64))
+        assert ev0 is .Text { .. }
+        if ev0 is .Text { len } {
+            let le = pora_net.ws_parse_lobby_event(pay.view_of()[0u64..len.to_u64()])
+            assert le.kind == .RoomJoined && le.slot == 0u8
+        }
+
+        assert c1.join_room("PRAB-2345", 2026u32)
+        let ev1 = c1.poll_frame(2000u32, mut pay.slice_mut(0u64, 512u64))
+        assert ev1 is .Text { .. }
+        if ev1 is .Text { len } {
+            let le = pora_net.ws_parse_lobby_event(pay.view_of()[0u64..len.to_u64()])
+            assert le.kind == .RoomJoined && le.slot == 1u8 && le.peers == 2u8
+        }
+        // Drain peer_joined on c0
+        let _ = c0.poll_frame(1000u32, mut pay.slice_mut(0u64, 512u64))
+
+        // Exchange 16 ticks of real 8-tick redundant binary packets + checksum audit through live lobby_server.mjs!
+        let p0 = pora_net.RollbackPeer.new_seeded(0u8, 2026u64)
+        let p1 = pora_net.RollbackPeer.new_seeded(1u8, 2026u64)
+        let wbuf = Vec.filled<u8>(64u64, 0u8)
+        for t in 0..16u32 {
+            let in0 = pora_net.NetInputFrame.from_analog(t, 0.7f32, -0.3f32, pora_net.BTN_FIRE, 0.0f32)
+            let in1 = pora_net.NetInputFrame.from_analog(t, -0.5f32, 0.8f32, pora_net.BTN_FIRE, 0.0f32)
+            let pkt0 = p0.advance_local_tick(in0)
+            let pkt1 = p1.advance_local_tick(in1)
+            let n0 = pora_net.encode_redundant_packet(pkt0, p0.confirmed_tick, mut wbuf.slice_mut(0u64, 64u64))
+            assert c0.send_binary(wbuf.view_of()[0u64..n0.to_u64()])
+            let n1 = pora_net.encode_redundant_packet(pkt1, p1.confirmed_tick, mut wbuf.slice_mut(0u64, 64u64))
+            assert c1.send_binary(wbuf.view_of()[0u64..n1.to_u64()])
+
+            match c1.poll_frame(1000u32, mut pay.slice_mut(0u64, 512u64)) {
+                .Binary { len } => {
+                    if pora_net.decode_redundant_packet(pay.view_of()[0u64..len.to_u64()]) is .Some((rp, ack)) {
+                        p1.receive_remote_packet_with_ack(rp, ack)
+                    }
+                }
+                _ => assert false
+            }
+            match c0.poll_frame(1000u32, mut pay.slice_mut(0u64, 512u64)) {
+                .Binary { len } => {
+                    if pora_net.decode_redundant_packet(pay.view_of()[0u64..len.to_u64()]) is .Some((rp, ack)) {
+                        p0.receive_remote_packet_with_ack(rp, ack)
+                    }
+                }
+                _ => assert false
+            }
+        }
+        assert p0.confirmed_tick == 16u32 && p1.confirmed_tick == 16u32
+        assert p0.state.checksum() == p1.state.checksum()
+
+        c0.close()
+        c1.close()
+    }
+}

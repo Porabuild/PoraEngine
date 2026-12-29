@@ -30,7 +30,14 @@ test "web bridge exports step, extract POD buffers, and report HUD stats cleanly
     assert svt_info[3] == 16u32 && svt_info[4] == 16u32
     let ind_buf = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
     assert pora_web.pora_web_svt_copy_indirection(svt_h, mut ind_buf.slice_mut(0u64, ind_buf.len())) == 1024u32
+    let norm_buf = Vec.filled<u8>(512u64 * 512u64 * 4u64, 0u8)
+    assert pora_web.pora_web_svt_copy_normal(svt_h, mut norm_buf.slice_mut(0u64, norm_buf.len())) == 512u32 * 512u32 * 4u32
     assert pora_web.pora_web_svt_destroy(svt_h) == 1u32
+
+    let em_buf = Vec.filled<f32>(16u64 * 8u64, 0.0f32)
+    let em_h = pora_web.pora_web_create(2026u32, 16u32)
+    assert pora_web.pora_web_copy_particle_emitters(em_h, mut em_buf.slice_mut(0u64, em_buf.len())) == 6u32
+    assert pora_web.pora_web_destroy(em_h) == 1u32
 }
 
 test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI cleanly" {
@@ -70,11 +77,22 @@ test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI 
         assert n0 >= 17u32 && n0 <= 52u32
         assert n1 >= 17u32 && n1 <= 52u32
         // Deliver with simulated 1-tick delay on odd ticks -> exercises real rollback over WASM FFI!
+        // Also intentionally DROP h0's final tick-39 packet to h1 to verify tail-loss auto-reply recovery!
         if (t % 2u32) == 1u32 || t == 39u32 {
-            let _ = pora_web.pora_web_coop_recv(h1, pkt0[0..n0.to_u64()], t * 17u32, mut reply.slice_mut(0u64, 64u64))
+            if t < 39u32 {
+                let _ = pora_web.pora_web_coop_recv(h1, pkt0[0..n0.to_u64()], t * 17u32, mut reply.slice_mut(0u64, 64u64))
+            }
             let _ = pora_web.pora_web_coop_recv(h0, pkt1[0..n1.to_u64()], t * 17u32, mut reply.slice_mut(0u64, 64u64))
         }
     }
+
+    // h0 is confirmed at tick 40 while h1 missed h0's tick 39: h1 resends tail (ack=39) -> h0 auto-replies!
+    let tail_n = pora_web.pora_web_coop_pack_latest(h1, mut pkt1.slice_mut(0u64, 64u64))
+    assert tail_n >= 17u32
+    let rec_res = pora_web.pora_web_coop_recv(h0, pkt1[0..tail_n.to_u64()], 700u32, mut reply.slice_mut(0u64, 64u64))
+    let rec_len = rec_res >> 8u32
+    assert rec_len >= 17u32 && rec_len <= 52u32
+    let _ = pora_web.pora_web_coop_recv(h1, reply[0..rec_len.to_u64()], 740u32, mut pkt0.slice_mut(0u64, 64u64))
 
     // Ping/pong + checksum audit wire round-trip
     let pn = pora_web.pora_web_coop_make_ping(h1, 1000u32, mut pkt1.slice_mut(0u64, 64u64))
@@ -94,9 +112,13 @@ test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI 
     assert cs0[0] == 40u32 && cs1[0] == 40u32
     assert cs0[1] == cs1[1] && cs0[2] == cs1[2] && cs0[3] == 0u32
 
-    // Frame extract + metrics + delta snapshot round-trip
+    // Frame extract + dynamic cloth/foliage vertices + particle emitters + metrics + delta snapshot
     let inst_n = pora_web.pora_web_coop_extract_frame(h0, 1920u32, 1080u32, 0u32, 1u32)
-    assert inst_n >= 35u32
+    assert inst_n >= 75u32
+    let dyn_v = Vec.filled<f32>(752u64 * 8u64, 0.0f32)
+    assert pora_web.pora_web_coop_copy_dynamic_meshes(h0, mut dyn_v.slice_mut(0u64, dyn_v.len())) == 752u32
+    let cem = Vec.filled<f32>(16u64 * 8u64, 0.0f32)
+    assert pora_web.pora_web_coop_copy_particle_emitters(h0, mut cem.slice_mut(0u64, cem.len())) >= 6u32
     let metrics = Vec.filled<f32>(16u64, 0.0f32)
     assert pora_web.pora_web_coop_metrics(h0, -1.0f32, -1.0f32, -1.0f32, 2u32, 1u32, mut metrics.slice_mut(0u64, 16u64)) == 16u32
     assert metrics[1] == 40.0f32 && metrics[2] >= 1.0f32

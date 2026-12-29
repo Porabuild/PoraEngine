@@ -42,7 +42,35 @@ pub fn CoopDrone.empty() -> CoopDrone {
     CoopDrone { alive: false, kind: 0u8, x: 0.0f32, z: 0.0f32, yaw: 0.0f32, hp: 0.0f32, flash: 0.0f32 }
 }
 
-/// Full 2-player deterministic co-op combat state used by `RollbackPeer`
+/// Deterministic fractured masonry debris chunk inside `CoopState` (zero-alloc, Copy).
+@derive(Copy, Eq, Show)
+pub struct CoopDebris {
+    pub active: bool
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub yaw: f32
+    pub scale: f32
+}
+
+pub fn CoopDebris.empty() -> CoopDebris {
+    CoopDebris {
+        active: false, x: 0.0f32, y: 0.0f32, z: 0.0f32,
+        vx: 0.0f32, vy: 0.0f32, vz: 0.0f32, yaw: 0.0f32, scale: 0.35f32,
+    }
+}
+
+/// Canonical world `(x, z)` center of E-Day destructible cover wall `idx` (`0..7`), matching `arena_architecture.blood`.
+pub fn coop_cover_center(idx: u32) -> (f32, f32) {
+    let ang = (idx.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32)
+    let (sa, ca) = std.f32.sin_cos(ang)
+    (ca * 11.4f32, sa * 11.4f32)
+}
+
+/// Full 2-player deterministic E-Day co-op combat & destruction state used by `RollbackPeer`
 /// (zero-alloc, stack-copyable via `.duplicate()`, bit-deterministic across Native & Browser WASM32).
 @derive(Eq, Show)
 pub struct CoopState {
@@ -70,6 +98,9 @@ pub struct CoopState {
     pub rng_state: u64
     pub bolts: [CoopBolt; 8]
     pub drones: [CoopDrone; 16]
+    pub cover_hp: [f32; 8]
+    pub cover_fractured_mask: u8
+    pub debris: [CoopDebris; 12]
 }
 
 @overflow(wrap)
@@ -110,6 +141,7 @@ priv fn spawn_drone_on_ring(rng_in: u64, slot: u32) -> (u64, CoopDrone) {
 pub fn CoopState.initial_seeded(seed: u64) -> CoopState {
     let eb = CoopBolt.empty()
     let ed = CoopDrone.empty()
+    let ex = CoopDebris.empty()
     let drones: [CoopDrone; 16] = [ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed]
     let rs = if seed == 0u64 { 2026u64 } else { seed }
     for i in 0..16u32 {
@@ -128,6 +160,9 @@ pub fn CoopState.initial_seeded(seed: u64) -> CoopState {
         rng_state: rs,
         bolts: [eb, eb, eb, eb, eb, eb, eb, eb],
         drones,
+        cover_hp: [100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32],
+        cover_fractured_mask: 0u8,
+        debris: [ex, ex, ex, ex, ex, ex, ex, ex, ex, ex, ex, ex],
     }
 }
 
@@ -148,6 +183,9 @@ pub fn CoopState.duplicate(s: CoopState) -> CoopState {
         rng_state: s.rng_state,
         bolts: s.bolts,
         drones: s.drones,
+        cover_hp: s.cover_hp,
+        cover_fractured_mask: s.cover_fractured_mask,
+        debris: s.debris,
     }
 }
 
@@ -211,7 +249,44 @@ priv fn fire_coop_bolt(mut s: CoopState, owner: u8, px: f32, pz: f32, fallback_y
     }
 }
 
-/// Deterministic 60 Hz 2-player movement, combat & collision step (identical on all peers & server).
+priv fn damage_coop_cover(mut s: CoopState, ci: u32, dmg: f32, bx: f32, bz: f32) {
+    let bit = (1u32 << ci).to_u8()
+    if (s.cover_fractured_mask & bit) != 0u8 { return }
+    let idx = ci.to_u64()
+    s.cover_hp[idx] = s.cover_hp[idx] - dmg
+    if s.cover_hp[idx] <= 0.0f32 {
+        s.cover_hp[idx] = 0.0f32
+        s.cover_fractured_mask = s.cover_fractured_mask | bit
+        s.coop_score += 50u32
+        let (cx, cz) = coop_cover_center(ci)
+        let dir_x = cx - bx
+        let dir_z = cz - bz
+        let dlen = std.f32.sqrt(dir_x * dir_x + dir_z * dir_z)
+        let nx = if dlen > 1.0e-3f32 { dir_x / dlen } else { 1.0f32 }
+        let nz = if dlen > 1.0e-3f32 { dir_z / dlen } else { 0.0f32 }
+        for k in 0..3u32 {
+            let slot = ((ci * 3u32 + k) % 12u32).to_u64()
+            let (r1, u1) = rng_unit(s.rng_state)
+            let (r2, u2) = rng_unit(r1)
+            s.rng_state = r2
+            let spread = (u1 - 0.5f32) * 3.8f32
+            let sc = 0.34f32 + u2 * 0.28f32
+            s.debris[slot] = CoopDebris {
+                active: true,
+                x: cx + (k.to_f32() - 1.0f32) * 0.45f32,
+                y: 0.55f32 + u2 * 0.65f32,
+                z: cz + (u1 - 0.5f32) * 0.45f32,
+                vx: nx * (3.2f32 + u2 * 3.5f32) - nz * spread,
+                vy: 3.4f32 + u1 * 3.2f32,
+                vz: nz * (3.2f32 + u2 * 3.5f32) + nx * spread,
+                yaw: u1 * std.f32.TAU,
+                scale: sc,
+            }
+        }
+    }
+}
+
+/// Deterministic 60 Hz 2-player movement, combat, destruction & collision step (identical on all peers & server).
 pub fn CoopState.step(mut s: CoopState, in0: NetInputFrame, in1: NetInputFrame) {
     let dt = 1.0f32 / 60.0f32
     let blend = std.f32.min(1.0f32, dt * 14.0f32)
@@ -224,7 +299,17 @@ pub fn CoopState.step(mut s: CoopState, in0: NetInputFrame, in1: NetInputFrame) 
     s.p1_flash = std.f32.max(0.0f32, s.p1_flash - dt * 4.5f32)
 
     let dash0 = in0.dash() && s.p0_dash_cd <= 0.0f32
-    if dash0 { s.p0_dash_cd = 0.75f32 }
+    if dash0 {
+        s.p0_dash_cd = 0.75f32
+        for ci in 0..8u32 {
+            let (cx, cz) = coop_cover_center(ci)
+            let dx_c = cx - s.p0_x
+            let dz_c = cz - s.p0_z
+            if dx_c * dx_c + dz_c * dz_c < 22.0f32 {
+                damage_coop_cover(mut s, ci, 55.0f32, s.p0_x, s.p0_z)
+            }
+        }
+    }
     let spd0 = if in0.dash() { 16.0f32 } else { 7.2f32 }
     s.p0_vx = std.f32.lerp(s.p0_vx, in0.move_x() * spd0, blend)
     s.p0_vz = std.f32.lerp(s.p0_vz, in0.move_z() * spd0, blend)
@@ -240,7 +325,17 @@ pub fn CoopState.step(mut s: CoopState, in0: NetInputFrame, in1: NetInputFrame) 
     }
 
     let dash1 = in1.dash() && s.p1_dash_cd <= 0.0f32
-    if dash1 { s.p1_dash_cd = 0.75f32 }
+    if dash1 {
+        s.p1_dash_cd = 0.75f32
+        for ci in 0..8u32 {
+            let (cx, cz) = coop_cover_center(ci)
+            let dx_c = cx - s.p1_x
+            let dz_c = cz - s.p1_z
+            if dx_c * dx_c + dz_c * dz_c < 22.0f32 {
+                damage_coop_cover(mut s, ci, 55.0f32, s.p1_x, s.p1_z)
+            }
+        }
+    }
     let spd1 = if in1.dash() { 16.0f32 } else { 7.2f32 }
     s.p1_vx = std.f32.lerp(s.p1_vx, in1.move_x() * spd1, blend)
     s.p1_vz = std.f32.lerp(s.p1_vz, in1.move_z() * spd1, blend)
@@ -307,6 +402,37 @@ pub fn CoopState.step(mut s: CoopState, in0: NetInputFrame, in1: NetInputFrame) 
                 break
             }
         }
+        // Bolt impacts against intact E-Day tactical masonry cover walls
+        if s.bolts[bi].active {
+            for ci in 0..8u32 {
+                if (s.cover_fractured_mask & (1u32 << ci).to_u8()) != 0u8 { continue }
+                let (cx, cz) = coop_cover_center(ci)
+                let cdx = s.bolts[bi].x - cx
+                let cdz = s.bolts[bi].z - cz
+                if cdx * cdx + cdz * cdz < 1.55f32 * 1.55f32 {
+                    damage_coop_cover(mut s, ci, 38.0f32, s.bolts[bi].x, s.bolts[bi].z)
+                    s.bolts[bi].active = false
+                    break
+                }
+            }
+        }
+    }
+
+    // Advance deterministic fractured masonry debris chunks (gravity + floor bounce + friction)
+    for k in 0..12u64 {
+        if !s.debris[k].active { continue }
+        s.debris[k].vy = s.debris[k].vy - 18.0f32 * dt
+        s.debris[k].x = std.f32.clamp(s.debris[k].x + s.debris[k].vx * dt, -20.0f32, 20.0f32)
+        s.debris[k].y = s.debris[k].y + s.debris[k].vy * dt
+        s.debris[k].z = std.f32.clamp(s.debris[k].z + s.debris[k].vz * dt, -20.0f32, 20.0f32)
+        let floor_y = s.debris[k].scale * 0.5f32
+        if s.debris[k].y < floor_y {
+            s.debris[k].y = floor_y
+            s.debris[k].vy = -s.debris[k].vy * 0.28f32
+            s.debris[k].vx = s.debris[k].vx * 0.72f32
+            s.debris[k].vz = s.debris[k].vz * 0.72f32
+        }
+        s.debris[k].yaw = s.debris[k].yaw + (s.debris[k].vx * 0.35f32) * dt
     }
 
     // Advance co-op swarm drones toward nearest player
@@ -416,6 +542,19 @@ pub fn CoopState.checksum(s: CoopState) -> u64 {
             h = fnv1a_mix_u64(h, d.x.to_bits().to_u64())
             h = fnv1a_mix_u64(h, d.z.to_bits().to_u64())
             h = fnv1a_mix_u64(h, d.hp.to_bits().to_u64())
+        }
+    }
+    h = fnv1a_mix_u64(h, s.cover_fractured_mask.to_u64())
+    for ci in 0..8u64 {
+        h = fnv1a_mix_u64(h, s.cover_hp[ci].to_bits().to_u64())
+    }
+    for ki in 0..12u64 {
+        let db = s.debris[ki]
+        h = fnv1a_mix_u64(h, if db.active { 1u64 } else { 0u64 })
+        if db.active {
+            h = fnv1a_mix_u64(h, db.x.to_bits().to_u64())
+            h = fnv1a_mix_u64(h, db.y.to_bits().to_u64())
+            h = fnv1a_mix_u64(h, db.z.to_bits().to_u64())
         }
     }
     h

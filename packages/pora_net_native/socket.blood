@@ -1,0 +1,111 @@
+/// Pora Engine — Native Non-Blocking TCP Socket Wrapper (`pora_net_native`).
+/// Isolated FFI service (`allow_ffi: true` only for native consumers like `pora_cli`).
+namespace pora_net_native
+
+@derive(Show, Eq)
+pub struct NetNativeError {
+    pub message: str
+}
+
+pub extern service NativeSocket {
+    fn connect(host: [u8], port: u16, timeout_ms: u32) -> u64 = "pora_sock_connect"
+    fn send(handle: u64, data: [u8]) -> i32 = "pora_sock_send"
+    fn recv(handle: u64, mut out: [u8]) -> i32 = "pora_sock_recv"
+    fn poll_read(handle: u64, timeout_ms: u32) -> i32 = "pora_sock_poll_read"
+    fn close(handle: u64) -> u32 = "pora_sock_close"
+    fn listen_local(port: u16) -> u64 = "pora_sock_listen_local"
+    fn local_port(listener_handle: u64) -> u16 = "pora_sock_local_port"
+    fn accept(listener_handle: u64, timeout_ms: u32) -> u64 = "pora_sock_accept"
+    fn now_ms() -> u64 = "pora_sock_now_ms"
+    fn live_lobby_port() -> u32 = "pora_sock_live_lobby_port"
+}
+
+/// Linear non-blocking TCP connection handle (zero socket leaks).
+pub linear struct TcpSocket {
+    priv handle: u64
+}
+
+pub fn TcpSocket.connect(host: str, port: u16, timeout_ms: u32) -> TcpSocket needs { NativeSocket } fails { NetNativeError } {
+    let hb: [u8] = host
+    let h = NativeSocket.connect(hb, port, timeout_ms)
+    if h == 0u64 {
+        fail NetNativeError { message: "failed to connect TCP socket" }
+    }
+    TcpSocket { handle: h }
+}
+
+pub fn TcpSocket.from_raw(handle: u64) -> TcpSocket {
+    TcpSocket { handle }
+}
+
+/// Sends bytes non-blockingly (`>= 0` bytes sent, `< 0` error).
+pub fn TcpSocket.send(s: TcpSocket, data: [u8]) -> i32 needs { NativeSocket } {
+    NativeSocket.send(s.handle, data)
+}
+
+/// Sends all bytes in `data` with bounded retry polling; returns `true` iff every byte was sent.
+pub fn TcpSocket.send_all(s: TcpSocket, data: [u8], max_spins: u32) -> bool needs { NativeSocket } {
+    let sent: u64 = 0u64
+    let spins: u32 = 0u32
+    while sent < data.len() && spins < max_spins {
+        let rc = NativeSocket.send(s.handle, data[sent..data.len()])
+        if rc < 0 { return false }
+        if rc > 0 {
+            sent += rc.to_u64()
+        } else {
+            spins += 1u32
+        }
+    }
+    sent == data.len()
+}
+
+/// Non-blocking receive (`> 0` bytes read, `0` EAGAIN, `-1` EOF, `< -1` error).
+pub fn TcpSocket.recv(s: TcpSocket, mut out: [u8]) -> i32 needs { NativeSocket } {
+    NativeSocket.recv(s.handle, mut out)
+}
+
+pub fn TcpSocket.poll_read(s: TcpSocket, timeout_ms: u32) -> i32 needs { NativeSocket } {
+    NativeSocket.poll_read(s.handle, timeout_ms)
+}
+
+pub fn TcpSocket.close(move s: TcpSocket) needs { NativeSocket } {
+    let TcpSocket { handle } = move s
+    if handle != 0u64 {
+        let _ = NativeSocket.close(handle)
+    }
+}
+
+/// Loopback TCP listener used for hermetic cross-OS socket & RFC-6455 handshake tests.
+pub linear struct TcpListener {
+    priv handle: u64
+    pub port: u16
+}
+
+pub fn TcpListener.bind_local(port: u16) -> TcpListener needs { NativeSocket } fails { NetNativeError } {
+    let h = NativeSocket.listen_local(port)
+    if h == 0u64 {
+        fail NetNativeError { message: "failed to bind local loopback TCP listener" }
+    }
+    let p = NativeSocket.local_port(h)
+    TcpListener { handle: h, port: p }
+}
+
+pub fn TcpListener.accept(l: TcpListener, timeout_ms: u32) -> Option<TcpSocket> needs { NativeSocket } {
+    let ch = NativeSocket.accept(l.handle, timeout_ms)
+    if ch == 0u64 { .None } else { .Some(TcpSocket.from_raw(ch)) }
+}
+
+pub fn TcpListener.close(move l: TcpListener) needs { NativeSocket } {
+    let TcpListener { handle, .. } = move l
+    if handle != 0u64 {
+        let _ = NativeSocket.close(handle)
+    }
+}
+
+pub fn monotonic_now_ms() -> u64 needs { NativeSocket } {
+    NativeSocket.now_ms()
+}
+
+pub fn live_lobby_port_env() -> u16 needs { NativeSocket } {
+    NativeSocket.live_lobby_port().to_u16()
+}

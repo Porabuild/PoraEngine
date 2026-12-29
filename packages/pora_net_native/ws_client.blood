@@ -1,0 +1,296 @@
+/// Pora Engine — Native RFC-6455 WebSocket Cross-Play Client (`pora_net_native`).
+/// Connects native desktop players (`pora play --room XXXX-XXXX`) directly to `web/lobby_server.mjs`
+/// to exchange identical `pora_net` 8-tick redundant inputs, pings, and checksum audits with browsers.
+namespace pora_net_native
+
+@derive(Copy, Eq, Show)
+pub enum WsPollEvent {
+    None
+    Text { len: u32 }
+    Binary { len: u32 }
+    Closed
+}
+
+/// Linear native RFC-6455 WebSocket session over a non-blocking `TcpSocket`.
+pub linear struct NativeWsClient {
+    pub sock: TcpSocket
+    pub recv_buf: Vec<u8>
+    pub tx_buf: Vec<u8>
+    pub mask_rng: u32
+    pub open: bool
+}
+
+@overflow(wrap)
+priv fn next_mask_key(mut c: NativeWsClient) -> u32 {
+    let x = if c.mask_rng == 0u32 { 0x9E37_79B9u32 } else { c.mask_rng }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    c.mask_rng = x
+    if x == 0u32 { 0x504F_5241u32 } else { x }
+}
+
+priv fn shift_left_vec(mut buf: Vec<u8>, consumed: u64) {
+    if consumed == 0u64 { return }
+    let len = buf.len()
+    if consumed >= len {
+        buf.clear()
+        return
+    }
+    let rem = len - consumed
+    for i in 0..rem {
+        buf[i] = buf[consumed + i]
+    }
+    buf.truncate(rem)
+}
+
+/// Wraps an already-upgraded `TcpSocket` in a `NativeWsClient` (useful for loopback/custom dialers).
+pub fn NativeWsClient.from_upgraded_socket(move sock: TcpSocket, mask_seed: u32) -> NativeWsClient {
+    NativeWsClient {
+        sock,
+        recv_buf: Vec.with_capacity<u8>(4096u64),
+        tx_buf: Vec.filled<u8>(4096u64, 0u8),
+        mask_rng: if mask_seed == 0u32 { 0xDEAD_BEEFu32 } else { mask_seed },
+        open: true,
+    }
+}
+
+/// Connects to `ws://<host>:<port><path>` and performs strict RFC-6455 HTTP/1.1 upgrade handshake.
+pub fn NativeWsClient.connect(
+    host: str,
+    port: u16,
+    path: str,
+    nonce: u64,
+    timeout_ms: u32,
+) -> NativeWsClient needs { NativeSocket } fails { NetNativeError } {
+    let sock = TcpSocket.connect(host, port, timeout_ms)?
+    let key: [u8; 24] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let expected: [u8; 28] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let _ = pora_net.ws_make_client_key(nonce, mut key)
+    let _ = pora_net.ws_compute_accept_key(key, mut expected)
+
+    let tx_buf = Vec.filled<u8>(4096u64, 0u8)
+    let hb: [u8] = host
+    let pb: [u8] = path
+    let req_len = pora_net.ws_build_upgrade_request(hb, port, pb, key, mut tx_buf.slice_mut(0u64, 4096u64))
+    if req_len == 0u32 || !sock.send_all(tx_buf.view_of()[0u64..req_len.to_u64()], 256u32) {
+        sock.close()
+        fail NetNativeError { message: "failed to send WebSocket upgrade request" }
+    }
+
+    let recv_buf = Vec.with_capacity<u8>(8192u64)
+    let tmp = Vec.filled<u8>(1024u64, 0u8)
+    let start_ms = monotonic_now_ms()
+    let max_wait = if timeout_ms > 0u32 { timeout_ms.to_u64() } else { 3000u64 }
+
+    while true {
+        match pora_net.ws_parse_upgrade_response(recv_buf.view_of(), expected) {
+            .Accepted { header_bytes } => {
+                shift_left_vec(mut recv_buf, header_bytes)
+                return NativeWsClient {
+                    sock,
+                    recv_buf,
+                    tx_buf,
+                    mask_rng: (nonce & 0xFFFF_FFFFu64).to_u32() ^ 0xA5A5_5A5Au32,
+                    open: true,
+                }
+            }
+            .Rejected { .. } => {
+                sock.close()
+                fail NetNativeError { message: "WebSocket upgrade rejected by server" }
+            }
+            .Incomplete => {
+                let elapsed = monotonic_now_ms() - start_ms
+                if elapsed >= max_wait {
+                    sock.close()
+                    fail NetNativeError { message: "WebSocket upgrade timed out" }
+                }
+                let prc = sock.poll_read(50u32)
+                if prc < 0 {
+                    sock.close()
+                    fail NetNativeError { message: "socket error during WebSocket handshake" }
+                }
+                if prc > 0 {
+                    let n = sock.recv(mut tmp.slice_mut(0u64, 1024u64))
+                    if n < 0 {
+                        sock.close()
+                        fail NetNativeError { message: "peer closed during WebSocket handshake" }
+                    }
+                    if n > 0 {
+                        for i in 0..n.to_u64() { recv_buf.push(tmp[i]) }
+                    }
+                }
+            }
+        }
+    }
+    // Unreachable; satisfies exhaustiveness
+    sock.close()
+    fail NetNativeError { message: "WebSocket upgrade failed" }
+}
+
+pub fn NativeWsClient.send_text(mut c: NativeWsClient, text: str) -> bool needs { NativeSocket } {
+    if !c.open { return false }
+    let tb: [u8] = text
+    let mk = next_mask_key(mut c)
+    let n = pora_net.ws_encode_client_text(tb, mk, mut c.tx_buf.slice_mut(0u64, c.tx_buf.len()))
+    if n == 0u32 { return false }
+    c.sock.send_all(c.tx_buf.view_of()[0u64..n.to_u64()], 128u32)
+}
+
+pub fn NativeWsClient.send_binary(mut c: NativeWsClient, payload: [u8]) -> bool needs { NativeSocket } {
+    if !c.open { return false }
+    let mk = next_mask_key(mut c)
+    let n = pora_net.ws_encode_client_binary(payload, mk, mut c.tx_buf.slice_mut(0u64, c.tx_buf.len()))
+    if n == 0u32 { return false }
+    c.sock.send_all(c.tx_buf.view_of()[0u64..n.to_u64()], 128u32)
+}
+
+pub fn NativeWsClient.join_room(mut c: NativeWsClient, room_code: str, seed: u32) -> bool needs { NativeSocket } {
+    if !c.open { return false }
+    let rb: [u8] = room_code
+    let jbuf: [u8; 128] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let jlen = pora_net.ws_build_join_room_json(rb, seed, mut jbuf)
+    if jlen == 0u32 { return false }
+    let mk = next_mask_key(mut c)
+    let n = pora_net.ws_encode_client_text(jbuf[0u64..jlen.to_u64()], mk, mut c.tx_buf.slice_mut(0u64, c.tx_buf.len()))
+    if n == 0u32 { return false }
+    c.sock.send_all(c.tx_buf.view_of()[0u64..n.to_u64()], 128u32)
+}
+
+pub fn NativeWsClient.start_match(mut c: NativeWsClient, seed: u32) -> bool needs { NativeSocket } {
+    if !c.open { return false }
+    let jbuf: [u8; 64] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let jlen = pora_net.ws_build_start_match_json(seed, mut jbuf)
+    if jlen == 0u32 { return false }
+    let mk = next_mask_key(mut c)
+    let n = pora_net.ws_encode_client_text(jbuf[0u64..jlen.to_u64()], mk, mut c.tx_buf.slice_mut(0u64, c.tx_buf.len()))
+    if n == 0u32 { return false }
+    c.sock.send_all(c.tx_buf.view_of()[0u64..n.to_u64()], 128u32)
+}
+
+/// Polls for the next decoded WebSocket frame (auto-replies PONG on server PING).
+pub fn NativeWsClient.poll_frame(
+    mut c: NativeWsClient,
+    timeout_ms: u32,
+    mut out_payload: [u8],
+) -> WsPollEvent needs { NativeSocket } {
+    if !c.open { return .Closed }
+
+    let tmp: [u8; 512] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+
+    for attempt in 0..8u32 {
+        match pora_net.ws_decode_frame(c.recv_buf.view_of(), mut out_payload) {
+            .Frame { opcode, payload_len, consumed, .. } => {
+                shift_left_vec(mut c.recv_buf, consumed.to_u64())
+                if opcode == pora_net.WS_OP_TEXT {
+                    return .Text { len: payload_len }
+                } else if opcode == pora_net.WS_OP_BINARY {
+                    return .Binary { len: payload_len }
+                } else if opcode == pora_net.WS_OP_PING {
+                    let mk = next_mask_key(mut c)
+                    let pn = pora_net.ws_encode_client_pong(
+                        out_payload[0u64..payload_len.to_u64()],
+                        mk,
+                        mut c.tx_buf.slice_mut(0u64, c.tx_buf.len()),
+                    )
+                    if pn > 0u32 {
+                        let _ = c.sock.send_all(c.tx_buf.view_of()[0u64..pn.to_u64()], 64u32)
+                    }
+                    continue
+                } else if opcode == pora_net.WS_OP_CLOSE {
+                    c.open = false
+                    return .Closed
+                } else {
+                    continue
+                }
+            }
+            .Invalid => {
+                c.open = false
+                return .Closed
+            }
+            .NeedMore => {
+                let wait = if attempt == 0u32 { timeout_ms } else { 0u32 }
+                if wait > 0u32 {
+                    let prc = c.sock.poll_read(wait)
+                    if prc < 0 {
+                        c.open = false
+                        return .Closed
+                    }
+                    if prc == 0 { return .None }
+                }
+                let n = c.sock.recv(mut tmp)
+                if n < 0 {
+                    c.open = false
+                    return .Closed
+                }
+                if n == 0 { return .None }
+                for i in 0..n.to_u64() { c.recv_buf.push(tmp[i]) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn NativeWsClient.close(move c: NativeWsClient) needs { NativeSocket } {
+    let NativeWsClient { sock, tx_buf, mask_rng, open, .. } = move c
+    if open {
+        let n = pora_net.ws_encode_client_close(mask_rng ^ 0x1357_9BDFu32, mut tx_buf.slice_mut(0u64, tx_buf.len()))
+        if n > 0u32 {
+            let _ = sock.send_all(tx_buf.view_of()[0u64..n.to_u64()], 16u32)
+        }
+    }
+    sock.close()
+}
