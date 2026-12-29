@@ -1,0 +1,250 @@
+namespace pora_net
+
+@derive(Copy)
+priv struct InFlightPkt {
+    deliver_at_tick: u32
+    pkt: RedundantInputPacket
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_peer_zero_alloc(mut peer: RollbackPeer, inp: NetInputFrame) -> RedundantInputPacket {
+    peer.advance_local_tick(inp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_delta_zero_alloc(
+    tick: u32,
+    base: [NetEntityPose],
+    curr: [NetEntityPose],
+    mut w: BitWriter,
+) {
+    let cs = compute_poses_checksum(tick, curr)
+    encode_delta_snapshot(tick, tick - 1u32, cs, base, curr, mut w)
+}
+
+test "rollback_zero_desync_under_120ms_rtt_25ms_jitter_15pct_loss_and_ooo" {
+    let peer0 = RollbackPeer.new(0u8)
+    let peer1 = RollbackPeer.new(1u8)
+    let q_0_to_1 = Vec.with_capacity<InFlightPkt>(256u64)
+    let q_1_to_0 = Vec.with_capacity<InFlightPkt>(256u64)
+    let rng = pora_math.Rng.new(424242u64)
+
+    // Simulate 180 ticks (3 full seconds of 2-player co-op action) over harsh Wi-Fi:
+    //   - 120 ms RTT (~4 ticks one-way base latency)
+    //   - 25 ms jitter (+/- 2 ticks -> frequent out-of-order delivery!)
+    //   - 15% packet drop rate!
+    for t in 0..180u32 {
+        let a0 = t.to_f32() * 0.08f32
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let btn0: u8 = BTN_FIRE | (if (t % 40u32) == 10u32 { BTN_DASH } else { 0u8 })
+        let in0 = NetInputFrame.from_analog(t, c0, s0, btn0, 0.5f32)
+
+        let a1 = t.to_f32() * 0.11f32 + 1.2f32
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let btn1: u8 = if (t % 55u32) == 20u32 { BTN_DASH } else { 0u8 }
+        let in1 = NetInputFrame.from_analog(t, -s1, c1, btn1, 0.25f32)
+
+        // Both peers advance immediately with 0 ms local lag and 0 heap allocations!
+        let pkt0 = step_peer_zero_alloc(mut peer0, in0)
+        let pkt1 = step_peer_zero_alloc(mut peer1, in1)
+
+        // Enqueue with 15% packet loss + 4..6 tick jittered delay (causes out-of-order arrival!)
+        if rng.next_f32() > 0.15f32 {
+            let delay = 3u32 + (rng.next_u64() % 4u64).to_u32()
+            q_0_to_1.push(InFlightPkt { deliver_at_tick: t + delay, pkt: pkt0 })
+        }
+        if rng.next_f32() > 0.15f32 {
+            let delay = 3u32 + (rng.next_u64() % 4u64).to_u32()
+            q_1_to_0.push(InFlightPkt { deliver_at_tick: t + delay, pkt: pkt1 })
+        }
+
+        // Deliver arrived packets to peer1 & peer0
+        let i: u64 = 0u64
+        while i < q_0_to_1.len() {
+            if q_0_to_1[i].deliver_at_tick <= t {
+                peer1.receive_remote_packet(q_0_to_1[i].pkt)
+                let _ = try q_0_to_1.swap_remove(i)
+            } else {
+                i += 1u64
+            }
+        }
+        let j: u64 = 0u64
+        while j < q_1_to_0.len() {
+            if q_1_to_0[j].deliver_at_tick <= t {
+                peer0.receive_remote_packet(q_1_to_0[j].pkt)
+                let _ = try q_1_to_0.swap_remove(j)
+            } else {
+                j += 1u64
+            }
+        }
+    }
+
+    // Drain remaining in-flight packets (simulating final ack catch-up)
+    for i in 0..q_0_to_1.len() { peer1.receive_remote_packet(q_0_to_1[i].pkt) }
+    for j in 0..q_1_to_0.len() { peer0.receive_remote_packet(q_1_to_0[j].pkt) }
+
+    // ZERO DESYNC PROOF: both peers rolled back smoothly and converged to BIT-IDENTICAL state checksum!
+    assert(peer0.rollbacks_executed > 0u64 && peer1.rollbacks_executed > 0u64)
+    assert(peer0.confirmed_tick >= 170u32 && peer1.confirmed_tick >= 170u32)
+    let min_conf = std.num.min(peer0.confirmed_tick, peer1.confirmed_tick)
+    let s0 = peer0.state_ring[min_conf.to_u64() & 63u64]
+    let s1 = peer1.state_ring[min_conf.to_u64() & 63u64]
+    assert(s0.checksum() == s1.checksum())
+    assert(s0 == s1)
+}
+
+test "bit_packed_delta_snapshot_compression_lag_comp_jitter_and_room_code" {
+    // 1. 260 entities where 230 are unchanged & 30 moved -> massive delta compression (> 4x smaller than raw!)
+    let base = Vec.with_capacity<NetEntityPose>(260u64)
+    let curr = Vec.with_capacity<NetEntityPose>(260u64)
+    for i in 0..260u32 {
+        let p = NetEntityPose {
+            entity_id: i,
+            x: (i % 20u32).to_f32() - 10.0f32,
+            y: 0.5f32,
+            z: (i / 20u32).to_f32() - 6.0f32,
+            hp_q: 100u16,
+            flags: 1u16,
+        }
+        base.push(p)
+        if i < 30u32 {
+            curr.push(NetEntityPose { entity_id: i, x: p.x + 0.45f32, y: p.y, z: p.z - 0.30f32, hp_q: 88u16, flags: 3u16 })
+        } else {
+            curr.push(p)
+        }
+    }
+
+    let w = BitWriter.with_capacity(4096u64)
+    encode_delta_zero_alloc(42u32, base.view_of(), curr.view_of(), mut w)
+    let raw_bytes = 260u64 * 16u64 // 4,160 bytes raw
+    assert(w.bytes.len() < raw_bytes / 8u64) // < 520 bytes packed (~12x bandwidth reduction!)
+
+    let decoded = Vec.with_capacity<NetEntityPose>(260u64)
+    let (tick, btick, cs) = decode_delta_snapshot(w.bytes.view_of(), base.view_of(), mut decoded)
+    assert(tick == 42u32 && btick == 41u32)
+    assert(decoded.len() == 260u64)
+    assert(cs == compute_poses_checksum(42u32, decoded.view_of()))
+    assert(std.f32.abs(decoded[5].x - curr[5].x) < 0.003f32) // sub-3mm quantization error!
+    assert(decoded[200] == base[200])
+
+    // 2. Server-authoritative lag compensation (120 ms RTT = 7 ticks rewind) registers fair hit!
+    let lc = LagCompensator.new(12u32) // 200ms anti-cheat cap at 60Hz
+    for t in 10..25u32 {
+        // Enemy runs along +X at 0.5m/tick
+        lc.record(t, pora_math.Vec3.new((t - 10u32).to_f32() * 0.5f32, 1.0f32, -8.0f32), 0.6f32)
+    }
+    // At server tick 24 (enemy is now at x=7.0), client saw enemy at tick 17 (x=3.5) and fired straight at x=3.5!
+    let shot = pora_math.Ray {
+        origin: pora_math.Vec3.new(3.5f32, 1.0f32, 0.0f32),
+        dir: pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+    }
+    assert(lc.raycast_rewound(24u32, shot, 25.0f32) is .None)   // Without rewind: unfair miss!
+    assert(lc.raycast_rewound(17u32, shot, 25.0f32) is .Some(_)) // With lag-comp rewind: fair hit!
+
+    // 3. Adaptive jitter buffer + smooth ±2% clock dilation + Play-With-Friends room code
+    let jp = AdaptiveJitterPacer.new()
+    for _ in 0..20u64 {
+        jp.on_packet(85.0f32, 18.0f32, 48.0f32)
+    }
+    assert(jp.target_buffer_ms > 20.0f32 && jp.clock_rate_scale >= 0.98f32 && jp.clock_rate_scale <= 1.02f32)
+    let code = make_friend_room_code(2026u64)
+    assert(code.len() == 9u64) // "XXXX-XXXX" friend lobby code
+}
+
+test "ring_wrap_stops_confirmed_frontier_on_dropped_tick_and_hardens_malformed_packets" {
+    let peer0 = RollbackPeer.new(0u8)
+    let peer1 = RollbackPeer.new(1u8)
+    let held_pkt70 = RedundantInputPacket {
+        sender_player: 1u8,
+        count: 0u8,
+        frames: [
+            NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 },
+            NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 },
+            NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 },
+            NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 },
+            NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 },
+            NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 },
+        ],
+    }
+
+    // Run past the 64-slot ring wrap (ticks 0..78); withhold peer1's input for tick 70!
+    for t in 0..78u32 {
+        let in0 = NetInputFrame.from_analog(t, 0.5f32, -0.25f32, 0u8, 0.0f32)
+        let in1 = NetInputFrame.from_analog(t, -0.4f32, if t >= 70u32 { 0.9f32 } else { -0.3f32 }, 0u8, 0.0f32)
+        let pkt0 = step_peer_zero_alloc(mut peer0, in0)
+        let pkt1 = step_peer_zero_alloc(mut peer1, in1)
+        peer1.receive_remote_packet(pkt0)
+        if t < 70u32 {
+            peer0.receive_remote_packet(pkt1)
+        } else if t == 70u32 {
+            // Single-frame packet for tick 70 held back so ticks 71..77 arrive without tick 70
+            held_pkt70 = RedundantInputPacket {
+                sender_player: 1u8,
+                count: 1u8,
+                frames: [in1, in1, in1, in1, in1, in1],
+            }
+        } else {
+            // Deliver only the current tick `t` (not redundant tick 70) so tick 70 remains missing
+            let single = RedundantInputPacket {
+                sender_player: 1u8,
+                count: 1u8,
+                frames: [in1, in1, in1, in1, in1, in1],
+            }
+            peer0.receive_remote_packet(single)
+        }
+    }
+
+    // Tick 70 wraps to slot 6 (which WAS confirmed at tick 6!): confirmed_tick MUST stop at 70!
+    assert(peer0.confirmed_tick == 70u32)
+
+    // Spoofed sender, OOB count=255, and far-future tick aliasing must be ignored without panic!
+    let bad_spoof = RedundantInputPacket {
+        sender_player: 0u8,
+        count: 255u8,
+        frames: held_pkt70.frames,
+    }
+    let far_in = NetInputFrame.from_analog(peer0.current_tick + 30u32, 1.0f32, 1.0f32, BTN_DASH, 0.0f32)
+    let bad_future = RedundantInputPacket {
+        sender_player: 1u8,
+        count: 255u8,
+        frames: [
+            NetInputFrame.from_analog(peer0.current_tick + 64u32, 1.0f32, 1.0f32, BTN_DASH, 0.0f32),
+            NetInputFrame.from_analog(peer0.current_tick + 20u32, 1.0f32, 1.0f32, BTN_DASH, 0.0f32),
+            far_in, far_in, far_in, far_in,
+        ],
+    }
+    peer0.receive_remote_packet(bad_spoof)
+    peer0.receive_remote_packet(bad_future)
+    assert(peer0.confirmed_tick == 70u32)
+
+    // Deliver missing tick 70 -> peer0 rolls back cleanly and converges bit-identically with peer1!
+    peer0.receive_remote_packet(held_pkt70)
+    assert(peer0.confirmed_tick == 78u32)
+    assert(peer0.state == peer1.state)
+    assert(peer0.state.checksum() == peer1.state.checksum())
+
+    // Truncated delta snapshot, malformed unchanged-past-baseline, and unrecorded LagCompensator tick 0
+    let empty_base = Vec.with_capacity<NetEntityPose>(0u64)
+    let trunc_bytes = Vec.filled<u8>(8u64, 0xFFu8)
+    let out_dec = Vec.with_capacity<NetEntityPose>(16u64)
+    let (dtick, _, _) = decode_delta_snapshot(trunc_bytes.view_of(), empty_base.view_of(), mut out_dec)
+    assert(dtick == 0u32 && out_dec.len() == 0u64)
+
+    let bad_unchanged = BitWriter.with_capacity(64u64)
+    bad_unchanged.write_bits(5u32, 32u32)
+    bad_unchanged.write_bits(4u32, 32u32)
+    bad_unchanged.write_bits(0u32, 32u32)
+    bad_unchanged.write_bits(0u32, 32u32)
+    bad_unchanged.write_bits(2u32, 12u32)
+    bad_unchanged.write_bits(0u32, 1u32) // changed=0 with empty baseline -> must stop cleanly!
+    bad_unchanged.flush()
+    let (btick2, _, _) = decode_delta_snapshot(bad_unchanged.bytes.view_of(), empty_base.view_of(), mut out_dec)
+    assert(btick2 == 5u32 && out_dec.len() == 0u64)
+
+    let empty_lc = LagCompensator.new(12u32)
+    let origin_ray = pora_math.Ray {
+        origin: pora_math.Vec3.new(0.0f32, 0.0f32, 2.0f32),
+        dir: pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+    }
+    assert(empty_lc.raycast_rewound(0u32, origin_ray, 10.0f32) is .None)
+}
