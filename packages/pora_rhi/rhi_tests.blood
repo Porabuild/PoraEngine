@@ -256,6 +256,15 @@ test "Wave 6 9-pass GPU-driven render graph includes RT ray_query/SDF pass, infe
     assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
 }
 
+test "Wave 7 CompetitiveEsports 4-pass render graph prunes heavy passes and slashes transient VRAM" {
+    let g_ultra = pora_rhi.build_wave6_render_graph(1920u32, 1080u32).compile()
+    let g_esp = pora_rhi.build_wave7_esports_render_graph(1920u32, 1080u32).compile()
+    assert g_esp.culled_passes == 0u32
+    assert g_esp.ordered_passes.len() == 4u64
+    assert g_esp.barriers.len() >= 7u64
+    assert g_esp.peak_aliased_bytes < g_ultra.peak_aliased_bytes
+}
+
 test "Tier 0 Gpu.Sim executes linear handle pass lifecycle cleanly" {
     provide { gpu.Gpu.Sim } {
         let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {

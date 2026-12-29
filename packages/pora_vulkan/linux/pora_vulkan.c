@@ -39,10 +39,12 @@ _Static_assert(sizeof(SvtFeedbackGpu) == 16, "Vulkan SvtFeedbackGpu ABI mismatch
 #define PORA_VK_FLAG_GPU_PARTICLES    128u
 #define PORA_VK_FLAG_SSR              256u
 #define PORA_VK_FLAG_CLUSTER_INDIRECT 512u
-#define PORA_VK_FLAG_GPU_SKINNING     1024u
-#define PORA_VK_FLAG_RT_SHADOWS_REFL  2048u
-#define PORA_VK_FLAG_HW_RT_ACTIVE     4096u
-#define PORA_VK_VSM_DIM               2048u
+#define PORA_VK_FLAG_GPU_SKINNING        1024u
+#define PORA_VK_FLAG_RT_SHADOWS_REFL     2048u
+#define PORA_VK_FLAG_HW_RT_ACTIVE        4096u
+#define PORA_VK_FLAG_COMPETITIVE_ESPORTS 8192u
+#define PORA_VK_VSM_DIM                  2048u
+#define PORA_VK_VSM_ESPORTS_DIM          1024u
 #define PORA_VK_VSM_PAGES             256u
 #define PORA_VK_RESTIR_COLS           120u
 #define PORA_VK_RESTIR_ROWS           68u
@@ -202,12 +204,6 @@ static BoneMatGpu g_vk_bone_palettes[PORA_VK_MAX_SKIN_BONES] = {0};
 static uint32_t g_vk_bone_palette_count = 0u;
 static SdfOccluderGpu g_vk_sdf_occluders[PORA_VK_MAX_SDF_OCCLUDERS] = {0};
 static uint32_t g_vk_sdf_occluder_count = 0u;
-
-static uint64_t vk_now_us(void) {
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
-}
 
 static uint8_t *vk_read_file(const char *path, size_t *out_len) {
     if (!path || !out_len) return NULL;
@@ -464,7 +460,15 @@ int32_t pora_vulkan_selftest_geom_png(const char *tmp_png_path) {
 #if defined(__linux__) && defined(__has_include)
 #  if __has_include(<vulkan/vulkan.h>)
 #    define PORA_HAS_VULKAN_HEADERS 1
+#    include <dlfcn.h>
+#    include <poll.h>
+#    include <unistd.h>
 #    include <vulkan/vulkan.h>
+#    if defined(VK_KHR_acceleration_structure) && defined(VK_KHR_ray_query)
+#      define PORA_VK_HAS_RT_HEADERS 1
+#    else
+#      define PORA_VK_HAS_RT_HEADERS 0
+#    endif
 #  endif
 #endif
 
@@ -473,6 +477,17 @@ int32_t pora_vulkan_selftest_geom_png(const char *tmp_png_path) {
 #endif
 
 #if PORA_HAS_VULKAN_HEADERS
+
+static uint64_t vk_now_us(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static void vk_dlsym_assign(void *lib, const char *name, void *dst_fn) {
+    void *sym = lib ? dlsym(lib, name) : NULL;
+    memcpy(dst_fn, &sym, sizeof(void *));
+}
 
 static uint32_t vk_find_mem_type(
     const VkPhysicalDeviceMemoryProperties *mp,
@@ -493,12 +508,13 @@ typedef struct {
     VkDeviceSize size;
 } VkBufAlloc;
 
-static int vk_create_buffer(
+static int vk_create_buffer_ex(
     VkDevice dev,
     const VkPhysicalDeviceMemoryProperties *mp,
     VkDeviceSize size,
     VkBufferUsageFlags usage,
     VkMemoryPropertyFlags props,
+    int need_bda,
     VkBufAlloc *out
 ) {
     memset(out, 0, sizeof(*out));
@@ -513,9 +529,17 @@ static int vk_create_buffer(
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(dev, out->buf, &mr);
     uint32_t mt = vk_find_mem_type(mp, mr.memoryTypeBits, props);
+    if (mt == UINT32_MAX && props == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+        mt = vk_find_mem_type(mp, mr.memoryTypeBits, 0);
+    }
     if (mt == UINT32_MAX) { vkDestroyBuffer(dev, out->buf, NULL); out->buf = VK_NULL_HANDLE; return -2; }
+    VkMemoryAllocateFlagsInfo mafi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
     VkMemoryAllocateInfo mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = need_bda ? &mafi : NULL,
         .allocationSize = mr.size,
         .memoryTypeIndex = mt,
     };
@@ -532,6 +556,27 @@ static int vk_create_buffer(
     }
     return 0;
 }
+
+static int vk_create_buffer(
+    VkDevice dev,
+    const VkPhysicalDeviceMemoryProperties *mp,
+    VkDeviceSize size,
+    VkBufferUsageFlags usage,
+    VkMemoryPropertyFlags props,
+    VkBufAlloc *out
+) {
+    return vk_create_buffer_ex(dev, mp, size, usage, props, 0, out);
+}
+
+#if PORA_VK_HAS_RT_HEADERS
+static VkDeviceAddress vk_get_buf_bda(VkDevice dev, VkBuffer buf) {
+    VkBufferDeviceAddressInfo bdai = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buf,
+    };
+    return vkGetBufferDeviceAddress(dev, &bdai);
+}
+#endif
 
 static int vk_upload_buffer(VkDevice dev, const VkBufAlloc *b, const void *src, VkDeviceSize bytes) {
     if (!b || !b->mem) return -1;
@@ -901,7 +946,322 @@ int32_t pora_vulkan_probe(PoraVulkanProbeInfo *out) {
 #endif
 }
 
-int32_t pora_vulkan_render_png(
+#if PORA_HAS_VULKAN_HEADERS
+
+typedef struct {
+    VkInstance inst;
+    int owns_inst;
+    VkPhysicalDevice pd;
+    VkDevice dev;
+    VkQueue queue;
+    uint32_t gfx_q;
+    VkPhysicalDeviceProperties pd_props;
+    VkPhysicalDeviceMemoryProperties mem_props;
+    VkPipelineCache pcache;
+    VkQueryPool qpool;
+    VkShaderModule sm_pbr, sm_vsm, sm_mega, sm_hiz, sm_rc, sm_post, sm_particles, sm_rt, sm_rt_hw;
+    int has_vk_hw_rt;
+    uint32_t as_scratch_align;
+    int full_wave4;
+    int full_wave5;
+    int full_wave6;
+#if PORA_VK_HAS_RT_HEADERS
+    PFN_vkCreateAccelerationStructureKHR pfn_create_as;
+    PFN_vkDestroyAccelerationStructureKHR pfn_destroy_as;
+    PFN_vkGetAccelerationStructureBuildSizesKHR pfn_get_as_build_sizes;
+    PFN_vkCmdBuildAccelerationStructuresKHR pfn_cmd_build_as;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR pfn_get_as_bda;
+#endif
+} PoraVkRuntime;
+
+static void vk_runtime_destroy(PoraVkRuntime *rt) {
+    if (!rt) return;
+    if (rt->dev != VK_NULL_HANDLE) {
+        if (rt->qpool) vkDestroyQueryPool(rt->dev, rt->qpool, NULL);
+        if (rt->sm_rt_hw) vkDestroyShaderModule(rt->dev, rt->sm_rt_hw, NULL);
+        if (rt->sm_rt) vkDestroyShaderModule(rt->dev, rt->sm_rt, NULL);
+        if (rt->sm_particles) vkDestroyShaderModule(rt->dev, rt->sm_particles, NULL);
+        if (rt->sm_post) vkDestroyShaderModule(rt->dev, rt->sm_post, NULL);
+        if (rt->sm_rc) vkDestroyShaderModule(rt->dev, rt->sm_rc, NULL);
+        if (rt->sm_hiz) vkDestroyShaderModule(rt->dev, rt->sm_hiz, NULL);
+        if (rt->sm_mega) vkDestroyShaderModule(rt->dev, rt->sm_mega, NULL);
+        if (rt->sm_vsm) vkDestroyShaderModule(rt->dev, rt->sm_vsm, NULL);
+        if (rt->sm_pbr) vkDestroyShaderModule(rt->dev, rt->sm_pbr, NULL);
+        if (rt->pcache) vkDestroyPipelineCache(rt->dev, rt->pcache, NULL);
+        vkDestroyDevice(rt->dev, NULL);
+    }
+    if (rt->owns_inst && rt->inst != VK_NULL_HANDLE) {
+        vkDestroyInstance(rt->inst, NULL);
+    }
+    memset(rt, 0, sizeof(*rt));
+}
+
+static int vk_runtime_init(
+    PoraVkRuntime *rt,
+    const char *spv_path,
+    VkInstance external_inst,
+    VkSurfaceKHR opt_surface,
+    int want_swapchain
+) {
+    memset(rt, 0, sizeof(*rt));
+    rt->as_scratch_align = 256u;
+
+    if (external_inst != VK_NULL_HANDLE) {
+        rt->inst = external_inst;
+        rt->owns_inst = 0;
+    } else {
+        VkApplicationInfo app = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "PoraEngine",
+            .applicationVersion = VK_MAKE_VERSION(0, 7, 0),
+            .pEngineName = "PoraEngine",
+            .engineVersion = VK_MAKE_VERSION(0, 7, 0),
+            .apiVersion = VK_API_VERSION_1_3,
+        };
+        VkInstanceCreateInfo ici = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &app,
+        };
+        if (vkCreateInstance(&ici, NULL, &rt->inst) != VK_SUCCESS) return -11;
+        rt->owns_inst = 1;
+    }
+
+    uint32_t dev_count = 0;
+    if (vkEnumeratePhysicalDevices(rt->inst, &dev_count, NULL) != VK_SUCCESS || dev_count == 0) {
+        vk_runtime_destroy(rt);
+        return -12;
+    }
+    VkPhysicalDevice pds[16];
+    uint32_t pick_cap = dev_count > 16 ? 16 : dev_count;
+    if (vkEnumeratePhysicalDevices(rt->inst, &pick_cap, pds) != VK_SUCCESS || pick_cap == 0) {
+        vk_runtime_destroy(rt);
+        return -12;
+    }
+
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR pfn_surf_sup = NULL;
+    if (opt_surface != VK_NULL_HANDLE) {
+        pfn_surf_sup = (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)vkGetInstanceProcAddr(rt->inst, "vkGetPhysicalDeviceSurfaceSupportKHR");
+    }
+
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    uint32_t gfx_q = UINT32_MAX;
+    int best_score = -1;
+    for (uint32_t i = 0; i < pick_cap; i++) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(pds[i], &p);
+        if (VK_API_VERSION_MAJOR(p.apiVersion) < 1 || (VK_API_VERSION_MAJOR(p.apiVersion) == 1 && VK_API_VERSION_MINOR(p.apiVersion) < 3)) {
+            continue;
+        }
+        uint32_t qf_count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pds[i], &qf_count, NULL);
+        VkQueueFamilyProperties qfs[32];
+        uint32_t qf_cap = qf_count > 32 ? 32 : qf_count;
+        vkGetPhysicalDeviceQueueFamilyProperties(pds[i], &qf_cap, qfs);
+        uint32_t cand_q = UINT32_MAX;
+        for (uint32_t qi = 0; qi < qf_cap; qi++) {
+            if ((qfs[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qfs[qi].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+                if (opt_surface != VK_NULL_HANDLE && pfn_surf_sup) {
+                    VkBool32 sup = VK_FALSE;
+                    if (pfn_surf_sup(pds[i], qi, opt_surface, &sup) != VK_SUCCESS || !sup) continue;
+                }
+                cand_q = qi;
+                break;
+            }
+        }
+        if (cand_q == UINT32_MAX) continue;
+        int sc = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 4
+               : (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 3
+               : (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) ? 2 : 1;
+        if (sc > best_score) { best_score = sc; pd = pds[i]; gfx_q = cand_q; }
+    }
+    if (pd == VK_NULL_HANDLE || gfx_q == UINT32_MAX) {
+        vk_runtime_destroy(rt);
+        return -13;
+    }
+
+    rt->pd = pd;
+    rt->gfx_q = gfx_q;
+    vkGetPhysicalDeviceProperties(pd, &rt->pd_props);
+    vkGetPhysicalDeviceMemoryProperties(pd, &rt->mem_props);
+
+    uint32_t qf_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, NULL);
+    VkQueueFamilyProperties qfs[32];
+    uint32_t qf_cap = qf_count > 32 ? 32 : qf_count;
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_cap, qfs);
+
+    // Probe device extensions (Lavapipe-safe: HW RT extensions enabled ONLY when advertised + features supported!)
+    int has_swap_ext = 0;
+    int has_rt_exts = 0;
+    {
+        uint32_t ext_cnt = 0;
+        if (vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_cnt, NULL) == VK_SUCCESS && ext_cnt > 0u && ext_cnt < 4096u) {
+            VkExtensionProperties exts[512];
+            uint32_t ecap = ext_cnt > 512u ? 512u : ext_cnt;
+            if (vkEnumerateDeviceExtensionProperties(pd, NULL, &ecap, exts) == VK_SUCCESS) {
+                int has_rq = 0, has_as = 0, has_dho = 0;
+                for (uint32_t i = 0; i < ecap; i++) {
+                    if (strcmp(exts[i].extensionName, "VK_KHR_swapchain") == 0) has_swap_ext = 1;
+                    if (strcmp(exts[i].extensionName, "VK_KHR_ray_query") == 0) has_rq = 1;
+                    if (strcmp(exts[i].extensionName, "VK_KHR_acceleration_structure") == 0) has_as = 1;
+                    if (strcmp(exts[i].extensionName, "VK_KHR_deferred_host_operations") == 0) has_dho = 1;
+                }
+                has_rt_exts = (has_rq && has_as && has_dho) ? 1 : 0;
+            }
+        }
+    }
+    if (want_swapchain && !has_swap_ext) {
+        vk_runtime_destroy(rt);
+        return -13;
+    }
+
+    int enable_hw_rt = 0;
+#if PORA_VK_HAS_RT_HEADERS
+    if (has_rt_exts) {
+        VkPhysicalDeviceBufferDeviceAddressFeatures q_bda = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR q_as = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &q_bda };
+        VkPhysicalDeviceRayQueryFeaturesKHR q_rq = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .pNext = &q_as };
+        VkPhysicalDeviceFeatures2 q_f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &q_rq };
+        vkGetPhysicalDeviceFeatures2(pd, &q_f2);
+        if (q_bda.bufferDeviceAddress && q_as.accelerationStructure && q_rq.rayQuery) {
+            enable_hw_rt = 1;
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
+            };
+            VkPhysicalDeviceProperties2 p2 = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                .pNext = &as_props,
+            };
+            vkGetPhysicalDeviceProperties2(pd, &p2);
+            if (as_props.minAccelerationStructureScratchOffsetAlignment > 0u) {
+                rt->as_scratch_align = as_props.minAccelerationStructureScratchOffsetAlignment;
+            }
+        }
+    }
+#else
+    (void)has_rt_exts;
+#endif
+
+    const char *enabled_exts[8];
+    uint32_t enabled_ext_count = 0u;
+    if (want_swapchain) enabled_exts[enabled_ext_count++] = "VK_KHR_swapchain";
+
+    float q_prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = gfx_q,
+        .queueCount = 1,
+        .pQueuePriorities = &q_prio,
+    };
+    VkPhysicalDeviceDynamicRenderingFeatures dyn_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+        .dynamicRendering = VK_TRUE,
+    };
+    VkPhysicalDeviceShaderDrawParametersFeatures draw_params_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
+        .pNext = &dyn_feat,
+        .shaderDrawParameters = VK_TRUE,
+    };
+    void *feat_chain = &draw_params_feat;
+#if PORA_VK_HAS_RT_HEADERS
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+        .pNext = &draw_params_feat,
+        .bufferDeviceAddress = VK_TRUE,
+    };
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+        .pNext = &bda_feat,
+        .accelerationStructure = VK_TRUE,
+    };
+    VkPhysicalDeviceRayQueryFeaturesKHR rq_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+        .pNext = &as_feat,
+        .rayQuery = VK_TRUE,
+    };
+    if (enable_hw_rt) {
+        enabled_exts[enabled_ext_count++] = "VK_KHR_acceleration_structure";
+        enabled_exts[enabled_ext_count++] = "VK_KHR_ray_query";
+        enabled_exts[enabled_ext_count++] = "VK_KHR_deferred_host_operations";
+        feat_chain = &rq_feat;
+    }
+#endif
+
+    VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = feat_chain,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = enabled_ext_count,
+        .ppEnabledExtensionNames = enabled_ext_count > 0u ? enabled_exts : NULL,
+    };
+    if (vkCreateDevice(pd, &dci, NULL, &rt->dev) != VK_SUCCESS) {
+        vk_runtime_destroy(rt);
+        return -14;
+    }
+    vkGetDeviceQueue(rt->dev, gfx_q, 0, &rt->queue);
+
+#if PORA_VK_HAS_RT_HEADERS
+    if (enable_hw_rt) {
+        rt->pfn_create_as = (PFN_vkCreateAccelerationStructureKHR)vkGetDeviceProcAddr(rt->dev, "vkCreateAccelerationStructureKHR");
+        rt->pfn_destroy_as = (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(rt->dev, "vkDestroyAccelerationStructureKHR");
+        rt->pfn_get_as_build_sizes = (PFN_vkGetAccelerationStructureBuildSizesKHR)vkGetDeviceProcAddr(rt->dev, "vkGetAccelerationStructureBuildSizesKHR");
+        rt->pfn_cmd_build_as = (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(rt->dev, "vkCmdBuildAccelerationStructuresKHR");
+        rt->pfn_get_as_bda = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(rt->dev, "vkGetAccelerationStructureDeviceAddressKHR");
+        if (rt->pfn_create_as && rt->pfn_destroy_as && rt->pfn_get_as_build_sizes && rt->pfn_cmd_build_as && rt->pfn_get_as_bda) {
+            rt->has_vk_hw_rt = 1;
+        }
+    }
+#endif
+
+    VkPipelineCacheCreateInfo pcci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    if (vkCreatePipelineCache(rt->dev, &pcci, NULL, &rt->pcache) != VK_SUCCESS) {
+        vk_runtime_destroy(rt);
+        return -14;
+    }
+
+    if (rt->pd_props.limits.timestampPeriod > 0.0f && gfx_q < qf_cap && qfs[gfx_q].timestampValidBits > 0u) {
+        VkQueryPoolCreateInfo qpci = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = 18u,
+        };
+        if (vkCreateQueryPool(rt->dev, &qpci, NULL, &rt->qpool) != VK_SUCCESS) {
+            rt->qpool = VK_NULL_HANDLE;
+        }
+    }
+
+    // Load 8 core SPIR-V 1.6 modules (Lavapipe-safe {1,50,4427}) + isolated rt_hw_query.spv ONLY when HW RT enabled!
+    rt->sm_pbr = vk_load_spv_module(rt->dev, spv_path);
+    if (!rt->sm_pbr) { vk_runtime_destroy(rt); return -15; }
+    char sib_path[512];
+    vk_sibling_spv_path(spv_path, "vsm_shadow.spv", sib_path, sizeof(sib_path));
+    rt->sm_vsm = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "mega_geometry.spv", sib_path, sizeof(sib_path));
+    rt->sm_mega = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "hiz_downsample.spv", sib_path, sizeof(sib_path));
+    rt->sm_hiz = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "radiance_cascades_gi.spv", sib_path, sizeof(sib_path));
+    rt->sm_rc = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "post_agx_bloom.spv", sib_path, sizeof(sib_path));
+    rt->sm_post = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "gpu_particles.spv", sib_path, sizeof(sib_path));
+    rt->sm_particles = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "rt_sdf_trace.spv", sib_path, sizeof(sib_path));
+    rt->sm_rt = vk_load_spv_module(rt->dev, sib_path);
+    if (rt->has_vk_hw_rt) {
+        vk_sibling_spv_path(spv_path, "rt_hw_query.spv", sib_path, sizeof(sib_path));
+        rt->sm_rt_hw = vk_load_spv_module(rt->dev, sib_path);
+    }
+
+    rt->full_wave4 = (rt->sm_vsm && rt->sm_mega && rt->sm_hiz && rt->sm_rc && rt->sm_post) ? 1 : 0;
+    rt->full_wave5 = (rt->full_wave4 && rt->sm_particles != VK_NULL_HANDLE) ? 1 : 0;
+    rt->full_wave6 = (rt->full_wave5 && rt->sm_rt != VK_NULL_HANDLE) ? 1 : 0;
+    return 0;
+}
+
+static int32_t vk_render_frame_core(
+    PoraVkRuntime *rt,
     const FrameUniforms *uniforms,
     const DrawInstance *instances,
     size_t instance_count,
@@ -909,18 +1269,14 @@ int32_t pora_vulkan_render_png(
     size_t light_count,
     uint32_t width,
     uint32_t height,
-    const char *spv_path,
-    const char *out_path,
+    const char *out_png_path,
+    VkImage swapchain_img,
+    uint32_t sw_w,
+    uint32_t sw_h,
+    VkSemaphore wait_sem,
+    VkSemaphore sig_sem,
     PoraVulkanRenderStats *out_stats
 ) {
-    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
-    if (!uniforms || !spv_path || !out_path || width == 0 || height == 0) return -1;
-#if !PORA_HAS_VULKAN_HEADERS
-    (void)instances; (void)instance_count; (void)lights; (void)light_count;
-    (void)vk_now_us;
-    if (out_stats) out_stats->status = -99;
-    return -99;
-#else
     uint64_t t_cpu_start = vk_now_us();
     int32_t rc = -1;
     uint64_t gpu_us = 0;
@@ -933,16 +1289,35 @@ int32_t pora_vulkan_render_png(
     uint32_t hw = (width + 1u) / 2u; if (hw < 1u) hw = 1u;
     uint32_t hh = (height + 1u) / 2u; if (hh < 1u) hh = 1u;
 
-    // Declare all resources upfront for leak-free unified `goto cleanup;` teardown
-    VkInstance inst = VK_NULL_HANDLE;
-    VkDevice dev = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;
-    VkPipelineCache pcache = VK_NULL_HANDLE;
-    VkQueryPool qpool = VK_NULL_HANDLE;
+    VkDevice dev = rt->dev;
+    VkQueue queue = rt->queue;
+    uint32_t gfx_q = rt->gfx_q;
+    VkPhysicalDeviceProperties pd_props = rt->pd_props;
+    VkPhysicalDeviceMemoryProperties mem_props = rt->mem_props;
+    VkPipelineCache pcache = rt->pcache;
+    VkQueryPool qpool = rt->qpool;
+    VkShaderModule sm_pbr = rt->sm_pbr, sm_vsm = rt->sm_vsm, sm_mega = rt->sm_mega;
+    VkShaderModule sm_hiz = rt->sm_hiz, sm_rc = rt->sm_rc, sm_post = rt->sm_post;
+    VkShaderModule sm_particles = rt->sm_particles, sm_rt = rt->sm_rt;
 
-    VkShaderModule sm_pbr = VK_NULL_HANDLE, sm_vsm = VK_NULL_HANDLE, sm_mega = VK_NULL_HANDLE;
-    VkShaderModule sm_hiz = VK_NULL_HANDLE, sm_rc = VK_NULL_HANDLE, sm_post = VK_NULL_HANDLE;
-    VkShaderModule sm_particles = VK_NULL_HANDLE, sm_rt = VK_NULL_HANDLE;
+    // Resolve Wave 7 RT policy (`z_int & 3u`) + RenderQualityPreset (`(z_int >> 2u) & 1u`, optional `PORA_QUALITY` override)
+    uint32_t z_int = (uniforms->reserved0[2] >= 0.0f) ? (uint32_t)floorf(uniforms->reserved0[2]) : 0u;
+    uint32_t rt_policy = z_int & 3u;
+    uint32_t quality_preset = (z_int >> 2u) & 1u;
+    if (quality_preset == 0u) {
+        const char *env_q = getenv("PORA_QUALITY");
+        if (env_q && env_q[0] != '\0') {
+            if (strcmp(env_q, "esports") == 0 || strcmp(env_q, "competitive") == 0
+             || strcmp(env_q, "competitive_esports") == 0 || strcmp(env_q, "fast") == 0 || strcmp(env_q, "1") == 0) {
+                quality_preset = 1u;
+            }
+        }
+    }
+    const int is_esports = (quality_preset != 0u) ? 1 : 0;
+    const uint32_t vsm_dim = is_esports ? PORA_VK_VSM_ESPORTS_DIM : PORA_VK_VSM_DIM;
+    const int run_full_wave4 = (rt->full_wave4 && !is_esports) ? 1 : 0;
+    const int run_full_wave5 = (rt->full_wave5 && !is_esports) ? 1 : 0;
+    const int run_full_wave6 = (rt->full_wave6 && !is_esports) ? 1 : 0;
 
     int geom_built = 0;
     PoraGeomData builtin_geom;
@@ -976,6 +1351,30 @@ int32_t pora_vulkan_render_png(
     VkBufAlloc particles_buf = {0}, particle_sim_ubuf = {0}, emitter_buf = {0}, particle_alive_buf = {0};
     VkBufAlloc skin_weights_buf = {0}, bone_palettes_buf = {0}, sdf_occluders_buf = {0};
 
+#if PORA_VK_HAS_RT_HEADERS
+    VkDescriptorSetLayout rt_hw_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout rt_hw_playout = VK_NULL_HANDLE;
+    VkPipeline rt_hw_pso = VK_NULL_HANDLE;
+    VkDescriptorSet rt_hw_dset = VK_NULL_HANDLE;
+    VkBufAlloc rt_inst_buf = {0}, rt_meshes_buf = {0}, tlas_inst_map_buf = {0}, tlas_inst_desc_buf = {0};
+    VkBufAlloc rt_blas_buf[PORA_MAX_MESH_SLOTS];
+    VkBufAlloc rt_blas_scratch[PORA_MAX_MESH_SLOTS];
+    VkAccelerationStructureKHR rt_blas[PORA_MAX_MESH_SLOTS];
+    VkDeviceAddress rt_blas_addr[PORA_MAX_MESH_SLOTS];
+    VkDeviceAddress rt_blas_scratch_addr[PORA_MAX_MESH_SLOTS];
+    uint32_t rt_blas_tri_cnt[PORA_MAX_MESH_SLOTS];
+    memset(rt_blas_buf, 0, sizeof(rt_blas_buf));
+    memset(rt_blas_scratch, 0, sizeof(rt_blas_scratch));
+    memset(rt_blas, 0, sizeof(rt_blas));
+    memset(rt_blas_addr, 0, sizeof(rt_blas_addr));
+    memset(rt_blas_scratch_addr, 0, sizeof(rt_blas_scratch_addr));
+    memset(rt_blas_tri_cnt, 0, sizeof(rt_blas_tri_cnt));
+    VkBufAlloc rt_tlas_buf = {0}, rt_tlas_scratch = {0};
+    VkAccelerationStructureKHR rt_tlas = VK_NULL_HANDLE;
+    VkDeviceAddress rt_tlas_scratch_addr = 0;
+    VkDeviceAddress rt_vb_addr = 0, rt_ib_addr = 0, rt_tlas_desc_addr = 0;
+#endif
+
     VkImgAlloc msaa_img = {0}, res_img = {0}, depth_img = {0}, scene_depth_img = {0};
     VkImgAlloc vsm_img = {0}, fallback_img = {0}, fallback_normal_img = {0}, fallback_rt_img = {0};
     VkImgAlloc svt_atlas_img = {0}, svt_ind_img = {0}, svt_normal_img = {0};
@@ -988,140 +1387,6 @@ int32_t pora_vulkan_render_png(
     VkSampler linear_sampler = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     VkCommandPool cpool = VK_NULL_HANDLE;
-
-    VkApplicationInfo app = {
-        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "PoraEngine",
-        .applicationVersion = VK_MAKE_VERSION(0, 4, 0),
-        .pEngineName = "PoraEngine",
-        .engineVersion = VK_MAKE_VERSION(0, 4, 0),
-        .apiVersion = VK_API_VERSION_1_3,
-    };
-    VkInstanceCreateInfo ici = {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pApplicationInfo = &app,
-    };
-    if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS) { rc = -11; goto cleanup; }
-
-    uint32_t dev_count = 0;
-    if (vkEnumeratePhysicalDevices(inst, &dev_count, NULL) != VK_SUCCESS || dev_count == 0) { rc = -12; goto cleanup; }
-    VkPhysicalDevice pds[16];
-    uint32_t pick_cap = dev_count > 16 ? 16 : dev_count;
-    if (vkEnumeratePhysicalDevices(inst, &pick_cap, pds) != VK_SUCCESS || pick_cap == 0) { rc = -12; goto cleanup; }
-
-    VkPhysicalDevice pd = pds[0];
-    int best_score = -1;
-    for (uint32_t i = 0; i < pick_cap; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pds[i], &p);
-        if (VK_API_VERSION_MAJOR(p.apiVersion) < 1 || (VK_API_VERSION_MAJOR(p.apiVersion) == 1 && VK_API_VERSION_MINOR(p.apiVersion) < 3)) {
-            continue;
-        }
-        int sc = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 4
-               : (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 3
-               : (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) ? 2 : 1;
-        if (sc > best_score) { best_score = sc; pd = pds[i]; }
-    }
-
-    VkPhysicalDeviceProperties pd_props;
-    vkGetPhysicalDeviceProperties(pd, &pd_props);
-    VkPhysicalDeviceMemoryProperties mem_props;
-    vkGetPhysicalDeviceMemoryProperties(pd, &mem_props);
-
-    uint32_t qf_count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, NULL);
-    VkQueueFamilyProperties qfs[32];
-    uint32_t qf_cap = qf_count > 32 ? 32 : qf_count;
-    vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_cap, qfs);
-    uint32_t gfx_q = UINT32_MAX;
-    for (uint32_t i = 0; i < qf_cap; i++) {
-        if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
-            gfx_q = i;
-            break;
-        }
-    }
-    if (gfx_q == UINT32_MAX) { rc = -13; goto cleanup; }
-
-    float q_prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = gfx_q,
-        .queueCount = 1,
-        .pQueuePriorities = &q_prio,
-    };
-    VkPhysicalDeviceDynamicRenderingFeatures dyn_feat = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
-        .dynamicRendering = VK_TRUE,
-    };
-    VkPhysicalDeviceShaderDrawParametersFeatures draw_params_feat = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
-        .pNext = &dyn_feat,
-        .shaderDrawParameters = VK_TRUE,
-    };
-    VkDeviceCreateInfo dci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &draw_params_feat,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &qci,
-    };
-    // Probe runtime Vulkan HW RT extensions cleanly (Lavapipe-safe: never breaks software device creation)
-    int has_vk_hw_rt = 0;
-    {
-        uint32_t ext_cnt = 0;
-        if (vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_cnt, NULL) == VK_SUCCESS && ext_cnt > 0u && ext_cnt < 4096u) {
-            VkExtensionProperties exts[512];
-            uint32_t ecap = ext_cnt > 512u ? 512u : ext_cnt;
-            if (vkEnumerateDeviceExtensionProperties(pd, NULL, &ecap, exts) == VK_SUCCESS) {
-                int has_rq = 0, has_as = 0;
-                for (uint32_t i = 0; i < ecap; i++) {
-                    if (strcmp(exts[i].extensionName, "VK_KHR_ray_query") == 0) has_rq = 1;
-                    if (strcmp(exts[i].extensionName, "VK_KHR_acceleration_structure") == 0) has_as = 1;
-                }
-                has_vk_hw_rt = (has_rq && has_as) ? 1 : 0;
-            }
-        }
-    }
-    (void)has_vk_hw_rt;
-
-    if (vkCreateDevice(pd, &dci, NULL, &dev) != VK_SUCCESS) { rc = -14; goto cleanup; }
-    vkGetDeviceQueue(dev, gfx_q, 0, &queue);
-
-    VkPipelineCacheCreateInfo pcci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-    if (vkCreatePipelineCache(dev, &pcci, NULL, &pcache) != VK_SUCCESS) { rc = -14; goto cleanup; }
-
-    if (pd_props.limits.timestampPeriod > 0.0f && qfs[gfx_q].timestampValidBits > 0u) {
-        VkQueryPoolCreateInfo qpci = {
-            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            .queryType = VK_QUERY_TYPE_TIMESTAMP,
-            .queryCount = 18u,
-        };
-        if (vkCreateQueryPool(dev, &qpci, NULL, &qpool) != VK_SUCCESS) {
-            qpool = VK_NULL_HANDLE;
-        }
-    }
-
-    // Load primary SPIR-V 1.6 module + Wave 6 sibling modules
-    sm_pbr = vk_load_spv_module(dev, spv_path);
-    if (!sm_pbr) { rc = -15; goto cleanup; }
-    char sib_path[512];
-    vk_sibling_spv_path(spv_path, "vsm_shadow.spv", sib_path, sizeof(sib_path));
-    sm_vsm = vk_load_spv_module(dev, sib_path);
-    vk_sibling_spv_path(spv_path, "mega_geometry.spv", sib_path, sizeof(sib_path));
-    sm_mega = vk_load_spv_module(dev, sib_path);
-    vk_sibling_spv_path(spv_path, "hiz_downsample.spv", sib_path, sizeof(sib_path));
-    sm_hiz = vk_load_spv_module(dev, sib_path);
-    vk_sibling_spv_path(spv_path, "radiance_cascades_gi.spv", sib_path, sizeof(sib_path));
-    sm_rc = vk_load_spv_module(dev, sib_path);
-    vk_sibling_spv_path(spv_path, "post_agx_bloom.spv", sib_path, sizeof(sib_path));
-    sm_post = vk_load_spv_module(dev, sib_path);
-    vk_sibling_spv_path(spv_path, "gpu_particles.spv", sib_path, sizeof(sib_path));
-    sm_particles = vk_load_spv_module(dev, sib_path);
-    vk_sibling_spv_path(spv_path, "rt_sdf_trace.spv", sib_path, sizeof(sib_path));
-    sm_rt = vk_load_spv_module(dev, sib_path);
-
-    const int full_wave4 = (sm_vsm && sm_mega && sm_hiz && sm_rc && sm_post);
-    const int full_wave5 = (full_wave4 && sm_particles != VK_NULL_HANDLE);
-    const int full_wave6 = (full_wave5 && sm_rt != VK_NULL_HANDLE);
 
     // Build active geometry pool (uploaded GpuMeshPool up to 64 meshes, else built-in 6-mesh pool)
     pora_geom_build(&builtin_geom);
@@ -1156,9 +1421,7 @@ int32_t pora_vulkan_render_png(
         total_inst_bytes += ((bsz + align - 1u) / align) * align;
     }
 
-    uint32_t rt_policy = (uniforms->reserved0[2] >= 0.0f) ? (uint32_t)floorf(uniforms->reserved0[2]) : PORA_VK_RT_POLICY_AUTO;
-    if (rt_policy > PORA_VK_RT_POLICY_OFF) rt_policy = PORA_VK_RT_POLICY_AUTO;
-    if (rt_policy == PORA_VK_RT_POLICY_AUTO) {
+    if (rt_policy == PORA_VK_RT_POLICY_AUTO && !is_esports) {
         const char *env_pol = getenv("PORA_RT_POLICY");
         if (env_pol && env_pol[0] != '\0') {
             if (strcmp(env_pol, "sw_sdf") == 0 || strcmp(env_pol, "sw") == 0 || strcmp(env_pol, "1") == 0) {
@@ -1170,13 +1433,26 @@ int32_t pora_vulkan_render_png(
             }
         }
     }
-    if (full_wave6 && rt_policy != PORA_VK_RT_POLICY_OFF) {
+
+    int want_hw_rt = 0;
+#if PORA_VK_HAS_RT_HEADERS
+    if (run_full_wave6 && rt->has_vk_hw_rt && rt->sm_rt_hw != VK_NULL_HANDLE
+     && (rt_policy == PORA_VK_RT_POLICY_AUTO || rt_policy == PORA_VK_RT_POLICY_FORCE_HW)
+     && active_inst_count > 0u) {
+        want_hw_rt = 1;
+        rt_mode = PORA_VK_RT_MODE_HW_VULKAN;
+    }
+#endif
+    if (!want_hw_rt && run_full_wave6 && rt_policy != PORA_VK_RT_POLICY_OFF) {
         rt_mode = PORA_VK_RT_MODE_SW_SDF;
     }
 
     const int has_svt = (g_vk_svt.uploaded && g_vk_svt.atlas_rgba && g_vk_svt.ind_rgba && g_vk_svt.atlas_w > 0u && g_vk_svt.ind_w > 0u);
     const int has_svt_normal = (g_vk_svt.normal_uploaded && g_vk_svt.normal_rgba && g_vk_svt.normal_w > 0u && g_vk_svt.normal_h > 0u);
-    if (full_wave4) {
+    if (is_esports) {
+        render_flags = PORA_VK_FLAG_MEGA_GEOM | PORA_VK_FLAG_VSM | PORA_VK_FLAG_CLUSTER_INDIRECT
+                     | PORA_VK_FLAG_GPU_SKINNING | PORA_VK_FLAG_COMPETITIVE_ESPORTS;
+    } else if (run_full_wave4) {
         render_flags = PORA_VK_FLAG_MEGA_GEOM | PORA_VK_FLAG_VSM | PORA_VK_FLAG_RESTIR
                      | PORA_VK_FLAG_RC_GI_AO | PORA_VK_FLAG_HDR_POST | PORA_VK_FLAG_SSR
                      | PORA_VK_FLAG_CLUSTER_INDIRECT | PORA_VK_FLAG_GPU_SKINNING;
@@ -1184,10 +1460,11 @@ int32_t pora_vulkan_render_png(
         if (sm_mega) render_flags |= PORA_VK_FLAG_MEGA_GEOM;
         if (sm_vsm) render_flags |= PORA_VK_FLAG_VSM;
     }
-    if (full_wave5) render_flags |= PORA_VK_FLAG_GPU_PARTICLES;
+    if (run_full_wave5) render_flags |= PORA_VK_FLAG_GPU_PARTICLES;
     if (has_svt) render_flags |= PORA_VK_FLAG_SVT_ATLAS;
-    if (has_svt_normal) render_flags |= PORA_VK_FLAG_SVT_NORMAL;
+    if (!is_esports && has_svt_normal) render_flags |= PORA_VK_FLAG_SVT_NORMAL;
     if (rt_mode != PORA_VK_RT_MODE_OFF) render_flags |= PORA_VK_FLAG_RT_SHADOWS_REFL;
+    if (rt_mode == PORA_VK_RT_MODE_HW_VULKAN) render_flags |= PORA_VK_FLAG_HW_RT_ACTIVE;
 
     // Expand world-space (instance, cluster) cull list matching Metal 1:1
     world_clusters_cpu = (MeshletClusterGpu *)malloc(PORA_VK_MAX_WORLD_CLUSTERS * sizeof(MeshletClusterGpu));
@@ -1209,6 +1486,7 @@ int32_t pora_vulkan_render_png(
     u_gpu.svt_params[3] = (float)render_flags;
     u_gpu.viewport_counts[0] = (float)width;
     u_gpu.viewport_counts[1] = (float)height;
+    if (is_esports) u_gpu.gi_vsm_params[0] = (float)vsm_dim;
     u_gpu.reserved0[3] = (float)((mesh_count & 0xFFu) | ((eff_sdf_cnt & 0xFFu) << 8u) | ((refl_q_in & 0xFFu) << 16u));
     const float diag_mode = u_gpu.ground_color_mode[3];
 
@@ -1265,7 +1543,7 @@ int32_t pora_vulkan_render_png(
         };
         if (vk_make_dsl_and_layout(dev, mb, 10, &mega_dsl, &mega_playout) != 0) { rc = -17; goto cleanup; }
         if (vk_make_compute_pso(dev, pcache, mega_playout, sm_mega, "mega_cull_cs", &mega_cull_pso) != 0) { rc = -17; goto cleanup; }
-        if (full_wave4) {
+        if (run_full_wave4) {
             if (vk_make_compute_pso(dev, pcache, mega_playout, sm_mega, "megalights_restir_cs", &restir_pso) != 0) { rc = -17; goto cleanup; }
             if (vk_make_compute_pso(dev, pcache, mega_playout, sm_mega, "xpbd_cloth_cs", &xpbd_cloth_pso) != 0) { rc = -17; goto cleanup; }
         }
@@ -1302,8 +1580,8 @@ int32_t pora_vulkan_render_png(
         };
         if (vk_make_dsl_and_layout(dev, vb, 4, &vsm_dsl, &vsm_playout) != 0) { rc = -18; goto cleanup; }
         VkPipelineRenderingCreateInfo vprci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .depthAttachmentFormat = depth_fmt };
-        VkViewport vvp = { 0.0f, (float)PORA_VK_VSM_DIM, (float)PORA_VK_VSM_DIM, -(float)PORA_VK_VSM_DIM, 0.0f, 1.0f };
-        VkRect2D vsc = { {0, 0}, {PORA_VK_VSM_DIM, PORA_VK_VSM_DIM} };
+        VkViewport vvp = { 0.0f, (float)vsm_dim, (float)vsm_dim, -(float)vsm_dim, 0.0f, 1.0f };
+        VkRect2D vsc = { {0, 0}, {vsm_dim, vsm_dim} };
         VkPipelineViewportStateCreateInfo vvs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &vvp, .scissorCount = 1, .pScissors = &vsc };
         VkPipelineRasterizationStateCreateInfo vrs = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
@@ -1336,7 +1614,7 @@ int32_t pora_vulkan_render_png(
         .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_BACK_BIT, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f,
     };
 
-    if (full_wave4) {
+    if (run_full_wave4) {
         // Depth Prepass PSO (1x D32F, reuses vsm_playout & arena_vs!)
         VkPipelineRenderingCreateInfo dp_rci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .depthAttachmentFormat = depth_fmt };
         VkPipelineShaderStageCreateInfo dp_st = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = sm_pbr, .pName = "arena_vs" };
@@ -1379,8 +1657,8 @@ int32_t pora_vulkan_render_png(
         if (vk_make_compute_pso(dev, pcache, rc_playout, sm_rc, "rc_gtao_cs", &rc_gtao_pso) != 0) { rc = -20; goto cleanup; }
         if (vk_make_compute_pso(dev, pcache, rc_playout, sm_rc, "rc_cascade_merge_cs", &rc_merge_pso) != 0) { rc = -20; goto cleanup; }
 
-        // Pass 4B: Deterministic Cross-Backend Software SDF RT Shadows & Reflections Compute PSO
-        if (full_wave6) {
+        // Pass 4B: Deterministic Software SDF RT (`rt_sdf_trace_cs`) + Isolated Hardware VK_KHR_ray_query (`rt_hw_query_cs`)
+        if (run_full_wave6) {
             const VkDescriptorSetLayoutBinding rtb[6] = {
                 { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
                 { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
@@ -1391,6 +1669,28 @@ int32_t pora_vulkan_render_png(
             };
             if (vk_make_dsl_and_layout(dev, rtb, 6, &rt_dsl, &rt_playout) != 0) { rc = -20; goto cleanup; }
             if (vk_make_compute_pso(dev, pcache, rt_playout, sm_rt, "rt_sdf_trace_cs", &rt_sdf_pso) != 0) { rc = -20; goto cleanup; }
+
+#if PORA_VK_HAS_RT_HEADERS
+            if (want_hw_rt) {
+                const VkDescriptorSetLayoutBinding rthb[11] = {
+                    { .binding = 0,  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,             .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 1,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 2,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 3,  .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 4,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 5,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 6,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 7,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 8,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 9,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                    { .binding = 10, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                };
+                if (vk_make_dsl_and_layout(dev, rthb, 11, &rt_hw_dsl, &rt_hw_playout) != 0
+                 || vk_make_compute_pso(dev, pcache, rt_hw_playout, rt->sm_rt_hw, "rt_hw_query_cs", &rt_hw_pso) != 0) {
+                    rc = -20; goto cleanup;
+                }
+            }
+#endif
         }
 
         // SSR + Bloom Compute PSOs + Post AgX Fullscreen Graphics PSO (with Wave 5 t7 ssr_tex)
@@ -1435,7 +1735,7 @@ int32_t pora_vulkan_render_png(
         };
         if (vkCreateGraphicsPipelines(dev, pcache, 1, &post_pci, NULL, &post_agx_pso) != VK_SUCCESS) { rc = -21; goto cleanup; }
 
-        if (full_wave5) {
+        if (run_full_wave5) {
             // Pass 5B: GPU Particle Compute + Soft-Depth Additive HDR Billboards
             const VkDescriptorSetLayoutBinding part_cs_b[5] = {
                 { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
@@ -1487,8 +1787,9 @@ int32_t pora_vulkan_render_png(
         }
     }
 
-    // Primary 4x MSAA PBR PSOs (FP16 HDR when full_wave4, else RGBA8_UNORM fallback)
-    VkFormat primary_fmt = full_wave4 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+    // Primary PBR PSOs (4x MSAA FP16 HDR when run_full_wave4, 1x RGBA8_UNORM in CompetitiveEsports, 4x RGBA8 fallback)
+    VkFormat primary_fmt = run_full_wave4 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineMultisampleStateCreateInfo *primary_ms_st = is_esports ? &ms1_st : &ms4_st;
     VkPipelineRenderingCreateInfo prci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
         .colorAttachmentCount = 1, .pColorAttachmentFormats = &primary_fmt, .depthAttachmentFormat = depth_fmt,
@@ -1500,7 +1801,7 @@ int32_t pora_vulkan_render_png(
     VkGraphicsPipelineCreateInfo sky_pci = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &prci,
         .stageCount = 2, .pStages = sky_stages, .pVertexInputState = &empty_vi, .pInputAssemblyState = &ia_st,
-        .pViewportState = &vp_st, .pRasterizationState = &no_cull_rs, .pMultisampleState = &ms4_st,
+        .pViewportState = &vp_st, .pRasterizationState = &no_cull_rs, .pMultisampleState = primary_ms_st,
         .pDepthStencilState = &depth_off, .pColorBlendState = &cb_st, .layout = playout,
     };
     if (vkCreateGraphicsPipelines(dev, pcache, 1, &sky_pci, NULL, &sky_pso) != VK_SUCCESS) { rc = -22; goto cleanup; }
@@ -1512,19 +1813,29 @@ int32_t pora_vulkan_render_png(
     VkGraphicsPipelineCreateInfo mesh_pci = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &prci,
         .stageCount = 2, .pStages = mesh_stages, .pVertexInputState = &mesh_vi, .pInputAssemblyState = &ia_st,
-        .pViewportState = &vp_st, .pRasterizationState = &mesh_rs, .pMultisampleState = &ms4_st,
+        .pViewportState = &vp_st, .pRasterizationState = &mesh_rs, .pMultisampleState = primary_ms_st,
         .pDepthStencilState = &depth_rw, .pColorBlendState = &cb_st, .layout = playout,
     };
     if (vkCreateGraphicsPipelines(dev, pcache, 1, &mesh_pci, NULL, &mesh_pso) != VK_SUCCESS) { rc = -22; goto cleanup; }
 
-    // Allocate GPU buffers (all checked!)
+    // Allocate GPU buffers (all checked! BDA + AS build flags enabled ONLY when want_hw_rt!)
     VkMemoryPropertyFlags host_vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (vk_create_buffer(dev, &mem_props, v_count * sizeof(VertexGpu), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_vis, &vbuf) != 0
-     || vk_create_buffer(dev, &mem_props, i_count * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_vis, &ibuf) != 0
+    VkBufferUsageFlags vb_usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    VkBufferUsageFlags ib_usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+#if PORA_VK_HAS_RT_HEADERS
+    if (want_hw_rt) {
+        vb_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                  | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+        ib_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                  | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    }
+#endif
+    if (vk_create_buffer_ex(dev, &mem_props, v_count * sizeof(VertexGpu), vb_usage, host_vis, want_hw_rt, &vbuf) != 0
+     || vk_create_buffer_ex(dev, &mem_props, i_count * sizeof(uint32_t), ib_usage, host_vis, want_hw_rt, &ibuf) != 0
      || vk_create_buffer(dev, &mem_props, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &ubuf) != 0
      || vk_create_buffer(dev, &mem_props, total_inst_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &inst_buf) != 0
      || vk_create_buffer(dev, &mem_props, (clamped_lights > 0 ? clamped_lights : 1u) * sizeof(PointLightGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &light_buf) != 0
-     || vk_create_buffer(dev, &mem_props, (VkDeviceSize)width * (VkDeviceSize)height * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_vis, &readback_buf) != 0
+     || (out_png_path != NULL && vk_create_buffer(dev, &mem_props, (VkDeviceSize)width * (VkDeviceSize)height * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_vis, &readback_buf) != 0)
      || vk_create_buffer(dev, &mem_props, (VkDeviceSize)mesh_count * sizeof(VkDrawIndexedIndirectCommand), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &indirect_buf) != 0
      || vk_create_buffer(dev, &mem_props, (cull_c_count > 0 ? cull_c_count : 1u) * sizeof(MeshletClusterGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &cluster_buf) != 0
      || vk_create_buffer(dev, &mem_props, sizeof(PoraVkMegaCullUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &cull_ubuf) != 0
@@ -1655,19 +1966,192 @@ int32_t pora_vulkan_render_png(
         vkUnmapMemory(dev, tile_depth_buf.mem);
     }
 
+#if PORA_VK_HAS_RT_HEADERS
+    if (want_hw_rt) {
+        rt_vb_addr = vk_get_buf_bda(dev, vbuf.buf);
+        rt_ib_addr = vk_get_buf_bda(dev, ibuf.buf);
+        if (vk_create_buffer(dev, &mem_props, active_inst_count * sizeof(DrawInstance), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &rt_inst_buf) != 0
+         || vk_upload_buffer(dev, &rt_inst_buf, instances, active_inst_count * sizeof(DrawInstance)) != 0
+         || vk_create_buffer(dev, &mem_props, (VkDeviceSize)mesh_count * sizeof(MeshDescriptorGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &rt_meshes_buf) != 0
+         || vk_upload_buffer(dev, &rt_meshes_buf, meshes_ptr, (VkDeviceSize)mesh_count * sizeof(MeshDescriptorGpu)) != 0) {
+            rc = -24; goto cleanup;
+        }
+        VkDeviceSize s_align = (rt->as_scratch_align >= 16u) ? (VkDeviceSize)rt->as_scratch_align : 256u;
+        for (uint32_t m = 0; m < mesh_count; m++) {
+            uint32_t prim_count = meshes_ptr[m].index_count / 3u;
+            if (prim_count == 0u || v_count == 0u) continue;
+            VkAccelerationStructureGeometryKHR blas_geom = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+                .geometry = {
+                    .triangles = {
+                        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                        .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+                        .vertexData = { .deviceAddress = rt_vb_addr },
+                        .vertexStride = sizeof(VertexGpu),
+                        .maxVertex = (uint32_t)(v_count - 1u),
+                        .indexType = VK_INDEX_TYPE_UINT32,
+                        .indexData = { .deviceAddress = rt_ib_addr + (VkDeviceAddress)meshes_ptr[m].first_index * sizeof(uint32_t) },
+                    },
+                },
+            };
+            VkAccelerationStructureBuildGeometryInfoKHR bgi = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+                .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                .geometryCount = 1u,
+                .pGeometries = &blas_geom,
+            };
+            VkAccelerationStructureBuildSizesInfoKHR bsz = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+            };
+            rt->pfn_get_as_build_sizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &prim_count, &bsz);
+            if (vk_create_buffer_ex(dev, &mem_props, bsz.accelerationStructureSize,
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1, &rt_blas_buf[m]) != 0
+             || vk_create_buffer_ex(dev, &mem_props, bsz.buildScratchSize + s_align,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1, &rt_blas_scratch[m]) != 0) {
+                rc = -24; goto cleanup;
+            }
+            VkDeviceAddress raw_sa = vk_get_buf_bda(dev, rt_blas_scratch[m].buf);
+            rt_blas_scratch_addr[m] = (raw_sa + s_align - 1ull) & ~(s_align - 1ull);
+            VkAccelerationStructureCreateInfoKHR asci = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+                .buffer = rt_blas_buf[m].buf,
+                .offset = 0,
+                .size = bsz.accelerationStructureSize,
+                .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+            };
+            if (rt->pfn_create_as(dev, &asci, NULL, &rt_blas[m]) != VK_SUCCESS || rt_blas[m] == VK_NULL_HANDLE) {
+                rc = -24; goto cleanup;
+            }
+            VkAccelerationStructureDeviceAddressInfoKHR asdai = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+                .accelerationStructure = rt_blas[m],
+            };
+            rt_blas_addr[m] = rt->pfn_get_as_bda(dev, &asdai);
+            rt_blas_tri_cnt[m] = prim_count;
+            rt_blas_count++;
+        }
+
+        uint32_t *map_cpu = (uint32_t *)malloc(active_inst_count * sizeof(uint32_t));
+        VkAccelerationStructureInstanceKHR *descs_cpu = (VkAccelerationStructureInstanceKHR *)malloc(active_inst_count * sizeof(VkAccelerationStructureInstanceKHR));
+        if (!map_cpu || !descs_cpu) {
+            free(map_cpu);
+            free(descs_cpu);
+            rc = -24; goto cleanup;
+        }
+        for (size_t i = 0; i < active_inst_count; i++) {
+            int mk = (int)lroundf(instances[i].scale_mesh[3]);
+            if (mk < 0 || (uint32_t)mk >= mesh_count) mk = 0;
+            if (rt_blas[mk] == VK_NULL_HANDLE || rt_blas_addr[mk] == 0) continue;
+            float yaw = instances[i].pos_yaw[3];
+            float sy = sinf(yaw), cy = cosf(yaw);
+            float sx = instances[i].scale_mesh[0], sy_s = instances[i].scale_mesh[1], sz = instances[i].scale_mesh[2];
+            uint32_t ti = rt_tlas_instances;
+            map_cpu[ti] = (uint32_t)i;
+            VkAccelerationStructureInstanceKHR d;
+            memset(&d, 0, sizeof(d));
+            d.transform.matrix[0][0] = sx * cy;  d.transform.matrix[0][1] = 0.0f; d.transform.matrix[0][2] = sz * sy; d.transform.matrix[0][3] = instances[i].pos_yaw[0];
+            d.transform.matrix[1][0] = 0.0f;     d.transform.matrix[1][1] = sy_s; d.transform.matrix[1][2] = 0.0f;    d.transform.matrix[1][3] = instances[i].pos_yaw[1];
+            d.transform.matrix[2][0] = -sx * sy; d.transform.matrix[2][1] = 0.0f; d.transform.matrix[2][2] = sz * cy; d.transform.matrix[2][3] = instances[i].pos_yaw[2];
+            d.instanceCustomIndex = ti & 0xFFFFFFu;
+            d.mask = (mk == 5) ? 0x01u : 0x03u;
+            d.instanceShaderBindingTableRecordOffset = 0u;
+            d.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            d.accelerationStructureReference = rt_blas_addr[mk];
+            descs_cpu[ti] = d;
+            rt_tlas_instances++;
+        }
+
+        if (rt_tlas_instances > 0u) {
+            if (vk_create_buffer(dev, &mem_props, (VkDeviceSize)rt_tlas_instances * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &tlas_inst_map_buf) != 0
+             || vk_upload_buffer(dev, &tlas_inst_map_buf, map_cpu, (VkDeviceSize)rt_tlas_instances * sizeof(uint32_t)) != 0
+             || vk_create_buffer_ex(dev, &mem_props, (VkDeviceSize)rt_tlas_instances * sizeof(VkAccelerationStructureInstanceKHR),
+                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+                    host_vis, 1, &tlas_inst_desc_buf) != 0
+             || vk_upload_buffer(dev, &tlas_inst_desc_buf, descs_cpu, (VkDeviceSize)rt_tlas_instances * sizeof(VkAccelerationStructureInstanceKHR)) != 0) {
+                free(map_cpu);
+                free(descs_cpu);
+                rc = -24; goto cleanup;
+            }
+            free(map_cpu);
+            free(descs_cpu);
+
+            rt_tlas_desc_addr = vk_get_buf_bda(dev, tlas_inst_desc_buf.buf);
+            VkAccelerationStructureGeometryKHR tlas_geom = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                .geometry = {
+                    .instances = {
+                        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+                        .arrayOfPointers = VK_FALSE,
+                        .data = { .deviceAddress = rt_tlas_desc_addr },
+                    },
+                },
+            };
+            VkAccelerationStructureBuildGeometryInfoKHR tbgi = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+                .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                .geometryCount = 1u,
+                .pGeometries = &tlas_geom,
+            };
+            VkAccelerationStructureBuildSizesInfoKHR tbsz = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+            };
+            rt->pfn_get_as_build_sizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tbgi, &rt_tlas_instances, &tbsz);
+            if (vk_create_buffer_ex(dev, &mem_props, tbsz.accelerationStructureSize,
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1, &rt_tlas_buf) != 0
+             || vk_create_buffer_ex(dev, &mem_props, tbsz.buildScratchSize + s_align,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1, &rt_tlas_scratch) != 0) {
+                rc = -24; goto cleanup;
+            }
+            VkDeviceAddress raw_tsa = vk_get_buf_bda(dev, rt_tlas_scratch.buf);
+            rt_tlas_scratch_addr = (raw_tsa + s_align - 1ull) & ~(s_align - 1ull);
+            VkAccelerationStructureCreateInfoKHR tasci = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+                .buffer = rt_tlas_buf.buf,
+                .offset = 0,
+                .size = tbsz.accelerationStructureSize,
+                .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+            };
+            if (rt->pfn_create_as(dev, &tasci, NULL, &rt_tlas) != VK_SUCCESS || rt_tlas == VK_NULL_HANDLE) {
+                rc = -24; goto cleanup;
+            }
+        } else {
+            free(map_cpu);
+            free(descs_cpu);
+            want_hw_rt = 0;
+            rt_blas_count = 0u;
+            rt_mode = PORA_VK_RT_MODE_SW_SDF;
+            render_flags &= ~PORA_VK_FLAG_HW_RT_ACTIVE;
+            u_gpu.svt_params[3] = (float)render_flags;
+            if (vk_upload_buffer(dev, &ubuf, &u_gpu, sizeof(FrameUniforms)) != 0) { rc = -24; goto cleanup; }
+        }
+    }
+#endif
+
     // Create textures (all checked!)
     VkFormat ldr_fmt = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormat hdr_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
-    if (vk_create_image(dev, &mem_props, width, height, primary_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &msaa_img) != 0
-     || vk_create_image(dev, &mem_props, width, height, primary_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (full_wave4 ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT), VK_IMAGE_ASPECT_COLOR_BIT, &res_img) != 0
-     || vk_create_image(dev, &mem_props, width, height, depth_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &depth_img) != 0
-     || vk_create_image(dev, &mem_props, PORA_VK_VSM_DIM, PORA_VK_VSM_DIM, depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &vsm_img) != 0
+    VkSampleCountFlagBits primary_samples = is_esports ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT;
+    if ((!is_esports && vk_create_image(dev, &mem_props, width, height, primary_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &msaa_img) != 0)
+     || vk_create_image(dev, &mem_props, width, height, primary_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (run_full_wave4 ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT), VK_IMAGE_ASPECT_COLOR_BIT, &res_img) != 0
+     || vk_create_image(dev, &mem_props, width, height, depth_fmt, primary_samples, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &depth_img) != 0
+     || vk_create_image(dev, &mem_props, vsm_dim, vsm_dim, depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &vsm_img) != 0
      || vk_create_image(dev, &mem_props, 1u, 1u, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &fallback_img) != 0
      || vk_create_image(dev, &mem_props, 1u, 1u, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &fallback_normal_img) != 0
      || vk_create_image(dev, &mem_props, 1u, 1u, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &fallback_rt_img) != 0) {
         rc = -25; goto cleanup;
     }
-    if (full_wave4) {
+    if (run_full_wave4) {
         if (vk_create_image(dev, &mem_props, width, height, depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &scene_depth_img) != 0
          || vk_create_image(dev, &mem_props, hw, hh, hdr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &gi_ao_raw_img) != 0
          || vk_create_image(dev, &mem_props, hw, hh, hdr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &gi_ao_merged_img) != 0
@@ -1722,18 +2206,26 @@ int32_t pora_vulkan_render_png(
     };
     if (vkCreateSampler(dev, &sci, NULL, &linear_sampler) != VK_SUCCESS) { rc = -26; goto cleanup; }
 
-    // Descriptor Pool + Descriptor Sets
-    uint32_t max_sets = mesh_count * 2u + 40u;
-    VkDescriptorPoolSize pool_sizes[5] = {
-        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = mesh_count * 2u + 56u },
-        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = mesh_count * 8u + 80u },
-        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = mesh_count * 6u + 96u },
+    // Descriptor Pool + Descriptor Sets (ACCELERATION_STRUCTURE_KHR pool entry ONLY when want_hw_rt!)
+    uint32_t max_sets = mesh_count * 2u + 44u;
+    VkDescriptorPoolSize pool_sizes[6] = {
+        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = mesh_count * 2u + 60u },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = mesh_count * 8u + 96u },
+        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = mesh_count * 6u + 104u },
         { .type = VK_DESCRIPTOR_TYPE_SAMPLER,        .descriptorCount = mesh_count + 24u },
-        { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 32u },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 36u },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1u },
     };
+    uint32_t pool_size_count = 5u;
+#if PORA_VK_HAS_RT_HEADERS
+    if (want_hw_rt) {
+        pool_sizes[5] = (VkDescriptorPoolSize){ .type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, .descriptorCount = 2u };
+        pool_size_count = 6u;
+    }
+#endif
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = max_sets, .poolSizeCount = 5, .pPoolSizes = pool_sizes,
+        .maxSets = max_sets, .poolSizeCount = pool_size_count, .pPoolSizes = pool_sizes,
     };
     if (vkCreateDescriptorPool(dev, &dpci, NULL, &dpool) != VK_SUCCESS) { rc = -27; goto cleanup; }
 
@@ -1749,11 +2241,11 @@ int32_t pora_vulkan_render_png(
     VkDescriptorImageInfo vsm_ii = { .imageView = vsm_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo smp_ii = { .sampler = linear_sampler };
     VkDescriptorImageInfo fb_ii  = { .imageView = fallback_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorImageInfo gi_ii  = { .imageView = full_wave4 ? gi_ao_merged_img.view : fallback_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo gi_ii  = { .imageView = run_full_wave4 ? gi_ao_merged_img.view : fallback_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo svt_a_ii = { .imageView = has_svt ? svt_atlas_img.view : fallback_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo svt_i_ii = { .imageView = has_svt ? svt_ind_img.view : fallback_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorImageInfo svt_n_ii = { .imageView = has_svt_normal ? svt_normal_img.view : fallback_normal_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorImageInfo rt_ro_ii = { .imageView = (rt_mode != PORA_VK_RT_MODE_OFF) ? rt_shadow_refl_img.view : fallback_rt_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo svt_n_ii = { .imageView = (!is_esports && has_svt_normal) ? svt_normal_img.view : fallback_normal_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo rt_ro_ii = { .imageView = (run_full_wave4 && rt_mode != PORA_VK_RT_MODE_OFF) ? rt_shadow_refl_img.view : fallback_rt_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorBufferInfo sw_bi   = { .buffer = skin_weights_buf.buf, .offset = 0, .range = skin_weights_buf.size };
     VkDescriptorBufferInfo bm_bi   = { .buffer = bone_palettes_buf.buf, .offset = 0, .range = bone_palettes_buf.size };
 
@@ -1806,7 +2298,7 @@ int32_t pora_vulkan_render_png(
         VkDescriptorSet mdsets[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
         VkDescriptorSetAllocateInfo mdsai = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = dpool, .descriptorSetCount = full_wave4 ? 3u : 1u, .pSetLayouts = mdsls,
+            .descriptorPool = dpool, .descriptorSetCount = run_full_wave4 ? 3u : 1u, .pSetLayouts = mdsls,
         };
         if (vkAllocateDescriptorSets(dev, &mdsai, mdsets) != VK_SUCCESS) { rc = -27; goto cleanup; }
         mega_cull_dset = mdsets[0];
@@ -1839,7 +2331,7 @@ int32_t pora_vulkan_render_png(
         };
         vkUpdateDescriptorSets(dev, 10, mw0, 0, NULL);
 
-        if (full_wave4) {
+        if (run_full_wave4) {
             VkDescriptorBufferInfo ra_b1 = { restir_a_ubuf.buf, 0, sizeof(PoraVkMegaCullUniforms) };
             VkDescriptorBufferInfo rb_b1 = { restir_b_ubuf.buf, 0, sizeof(PoraVkMegaCullUniforms) };
             VkDescriptorBufferInfo td_b3 = { tile_depth_buf.buf, 0, tile_depth_buf.size };
@@ -1883,7 +2375,7 @@ int32_t pora_vulkan_render_png(
     VkDescriptorSet bloom_up_dset[PORA_VK_BLOOM_MIPS - 1u] = {0};
     VkDescriptorSet post_gfx_dset = VK_NULL_HANDLE;
 
-    if (full_wave4) {
+    if (run_full_wave4) {
         VkDescriptorBufferInfo u_bi = { ubuf.buf, 0, sizeof(FrameUniforms) };
         VkDescriptorBufferInfo l_bi = { light_buf.buf, 0, (clamped_lights > 0 ? clamped_lights : 1u) * sizeof(PointLightGpu) };
         VkDescriptorImageInfo sd_ii = { .imageView = scene_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -1942,8 +2434,8 @@ int32_t pora_vulkan_render_png(
         };
         vkUpdateDescriptorSets(dev, 5, rcw1, 0, NULL);
 
-        // Pass 4B RT SDF Trace dset
-        if (full_wave6 && rt_dsl != VK_NULL_HANDLE) {
+        // Pass 4B RT SDF Trace dset + Isolated Hardware VK_KHR_ray_query dset
+        if (run_full_wave6 && rt_dsl != VK_NULL_HANDLE) {
             VkDescriptorSetAllocateInfo rtai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &rt_dsl };
             if (vkAllocateDescriptorSets(dev, &rtai, &rt_sdf_dset) != VK_SUCCESS) { rc = -27; goto cleanup; }
             VkDescriptorBufferInfo occ_bi = { sdf_occluders_buf.buf, 0, sdf_occluders_buf.size };
@@ -1957,6 +2449,40 @@ int32_t pora_vulkan_render_png(
                 { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_sdf_dset, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &rt_rw },
             };
             vkUpdateDescriptorSets(dev, 6, rtw, 0, NULL);
+
+#if PORA_VK_HAS_RT_HEADERS
+            if (want_hw_rt && rt_hw_dsl != VK_NULL_HANDLE && rt_tlas != VK_NULL_HANDLE) {
+                VkDescriptorSetAllocateInfo rthai = {
+                    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &rt_hw_dsl,
+                };
+                if (vkAllocateDescriptorSets(dev, &rthai, &rt_hw_dset) != VK_SUCCESS) { rc = -27; goto cleanup; }
+                VkWriteDescriptorSetAccelerationStructureKHR as_write = {
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                    .accelerationStructureCount = 1u,
+                    .pAccelerationStructures = &rt_tlas,
+                };
+                VkDescriptorBufferInfo ri_bi = { rt_inst_buf.buf, 0, rt_inst_buf.size };
+                VkDescriptorBufferInfo rv_bi = { vbuf.buf, 0, vbuf.size };
+                VkDescriptorBufferInfo rx_bi = { ibuf.buf, 0, ibuf.size };
+                VkDescriptorBufferInfo rm_bi = { rt_meshes_buf.buf, 0, rt_meshes_buf.size };
+                VkDescriptorBufferInfo rtm_bi = { tlas_inst_map_buf.buf, 0, tlas_inst_map_buf.size };
+                VkWriteDescriptorSet rthw[11] = {
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 0,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,             .pBufferInfo = &u_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 1,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              .pImageInfo  = &sd_ii },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 2,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              .pImageInfo  = &fb_ii },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &as_write, .dstSet = rt_hw_dset, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 4,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .pBufferInfo = &l_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 5,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              .pImageInfo  = &rt_rw },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 6,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .pBufferInfo = &ri_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 7,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .pBufferInfo = &rv_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 8,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .pBufferInfo = &rx_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 9,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .pBufferInfo = &rm_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt_hw_dset, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             .pBufferInfo = &rtm_bi },
+                };
+                vkUpdateDescriptorSets(dev, 11, rthw, 0, NULL);
+            }
+#endif
         }
 
         // Bloom Downsample (5) + Upsample (4) dsets
@@ -2027,7 +2553,7 @@ int32_t pora_vulkan_render_png(
         };
         vkUpdateDescriptorSets(dev, 7, pgw, 0, NULL);
 
-        if (full_wave5) {
+        if (run_full_wave5) {
             VkDescriptorSetAllocateInfo pcs_ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &part_cs_dsl };
             VkDescriptorSetAllocateInfo pgx_ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &part_gfx_dsl };
             if (vkAllocateDescriptorSets(dev, &pcs_ai, &part_cs_dset) != VK_SUCCESS
@@ -2101,21 +2627,28 @@ int32_t pora_vulkan_render_png(
     }
 
     // PASS 0: World-Space GPU Mega Geometry Cluster Culling (`mega_cull_cs`) + GPU XPBD Cloth (`xpbd_cloth_cs`)
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u);
-    if (mega_cull_pso && cull_c_count > 0) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_cull_pso);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
-        vkCmdDispatch(cmd, (uint32_t)((cull_c_count + 63u) / 64u), 1, 1);
+    uint32_t sampled_pass_mask = 0u;
+    if ((mega_cull_pso && cull_c_count > 0) || xpbd_cloth_pso) {
+        sampled_pass_mask |= (1u << 0);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u);
+        if (mega_cull_pso && cull_c_count > 0) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_cull_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
+            vkCmdDispatch(cmd, (uint32_t)((cull_c_count + 63u) / 64u), 1, 1);
+        }
+        if (xpbd_cloth_pso) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xpbd_cloth_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
+            vkCmdDispatch(cmd, (PORA_VK_GPU_CLOTH_VERTS + 63u) / 64u, 1, 1);
+        }
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1u);
     }
-    if (xpbd_cloth_pso) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xpbd_cloth_pso);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
-        vkCmdDispatch(cmd, (PORA_VK_GPU_CLOTH_VERTS + 63u) / 64u, 1, 1);
-    }
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1u);
 
-    // PASS 1: 2048x2048 D32F VSM Shadow Atlas Depth Pass (skip floor mesh m == 5u matching Metal & DX12)
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 2u);
+    // PASS 1: D32F VSM Shadow Atlas Depth Pass (2048^2 UltraAAA, 1024^2 CompetitiveEsports; skip floor mesh m == 5u)
+    if (vsm_pso) {
+        sampled_pass_mask |= (1u << 1);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 2u);
+    }
     vk_transition_image(cmd, vsm_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
     if (vsm_pso) {
         VkRenderingAttachmentInfo vsm_att = {
@@ -2126,7 +2659,7 @@ int32_t pora_vulkan_render_png(
         };
         VkRenderingInfo vrinfo = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = { {0, 0}, {PORA_VK_VSM_DIM, PORA_VK_VSM_DIM} },
+            .renderArea = { {0, 0}, {vsm_dim, vsm_dim} },
             .layerCount = 1, .pDepthAttachment = &vsm_att,
         };
         vkCmdBeginRendering(cmd, &vrinfo);
@@ -2142,10 +2675,13 @@ int32_t pora_vulkan_render_png(
         vkCmdEndRendering(cmd);
     }
     vk_transition_image(cmd, vsm_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 3u);
+    if (vsm_pso) {
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 3u);
+    }
 
-    if (full_wave4) {
+    if (run_full_wave4) {
         // PASS 2A: 1x D32F Primary Depth Prepass
+        sampled_pass_mask |= (1u << 2);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 4u);
         vk_transition_image(cmd, scene_depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
         {
@@ -2188,6 +2724,7 @@ int32_t pora_vulkan_render_png(
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 5u);
 
         // PASS 3: 2-Pass GPU ReSTIR DI MegaLights (3A: 32-Cand RIS + Temporal -> 3B: 3x3 Spatial + Local Shadows)
+        sampled_pass_mask |= (1u << 3);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 6u);
         vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, restir_pso);
@@ -2201,6 +2738,7 @@ int32_t pora_vulkan_render_png(
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 7u);
 
         // PASS 4: 4-Cascade Radiance Cascades GI + Screen-Space GTAO (4A Evaluate -> 4B Bilateral Merge)
+        sampled_pass_mask |= (1u << 4);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 8u);
         uint32_t gw = (hw + 7u) / 8u;
         uint32_t gh = (hh + 7u) / 8u;
@@ -2217,38 +2755,124 @@ int32_t pora_vulkan_render_png(
         vk_transition_image(cmd, gi_ao_merged_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 9u);
 
-        // PASS 4B: Deterministic Cross-Backend Software SDF RT Shadows & Reflections (`rt_sdf_trace_cs`)
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
+        // PASS 4B: Hardware VK_KHR_ray_query BLAS+TLAS (`rt_hw_query_cs`, rt_mode=3) OR Software SDF RT (`rt_sdf_trace_cs`, rt_mode=1)
+        int ran_rt_pass = 0;
+#if PORA_VK_HAS_RT_HEADERS
+        if (want_hw_rt && rt_hw_pso != VK_NULL_HANDLE && rt_tlas != VK_NULL_HANDLE) {
+            ran_rt_pass = 1;
+            sampled_pass_mask |= (1u << 8);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
+            // 1) Build per-mesh BLASes
+            for (uint32_t m = 0; m < mesh_count; m++) {
+                if (rt_blas[m] == VK_NULL_HANDLE || rt_blas_tri_cnt[m] == 0u) continue;
+                VkAccelerationStructureGeometryKHR blas_geom = {
+                    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                    .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                    .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+                    .geometry = {
+                        .triangles = {
+                            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                            .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+                            .vertexData = { .deviceAddress = rt_vb_addr },
+                            .vertexStride = sizeof(VertexGpu),
+                            .maxVertex = (uint32_t)(v_count - 1u),
+                            .indexType = VK_INDEX_TYPE_UINT32,
+                            .indexData = { .deviceAddress = rt_ib_addr + (VkDeviceAddress)meshes_ptr[m].first_index * sizeof(uint32_t) },
+                        },
+                    },
+                };
+                VkAccelerationStructureBuildGeometryInfoKHR bgi = {
+                    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+                    .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                    .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                    .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                    .dstAccelerationStructure = rt_blas[m],
+                    .geometryCount = 1u,
+                    .pGeometries = &blas_geom,
+                    .scratchData = { .deviceAddress = rt_blas_scratch_addr[m] },
+                };
+                VkAccelerationStructureBuildRangeInfoKHR br = { .primitiveCount = rt_blas_tri_cnt[m] };
+                const VkAccelerationStructureBuildRangeInfoKHR *p_br = &br;
+                rt->pfn_cmd_build_as(cmd, 1u, &bgi, &p_br);
+            }
+            vk_memory_barrier(cmd,
+                VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+
+            // 2) Build scene TLAS
+            VkAccelerationStructureGeometryKHR tlas_geom = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                .geometry = {
+                    .instances = {
+                        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+                        .arrayOfPointers = VK_FALSE,
+                        .data = { .deviceAddress = rt_tlas_desc_addr },
+                    },
+                },
+            };
+            VkAccelerationStructureBuildGeometryInfoKHR tbgi = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+                .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                .dstAccelerationStructure = rt_tlas,
+                .geometryCount = 1u,
+                .pGeometries = &tlas_geom,
+                .scratchData = { .deviceAddress = rt_tlas_scratch_addr },
+            };
+            VkAccelerationStructureBuildRangeInfoKHR tbr = { .primitiveCount = rt_tlas_instances };
+            const VkAccelerationStructureBuildRangeInfoKHR *p_tbr = &tbr;
+            rt->pfn_cmd_build_as(cmd, 1u, &tbgi, &p_tbr);
+            vk_memory_barrier(cmd,
+                VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+            // 3) Dispatch isolated VK_KHR_ray_query compute shader (`rt_hw_query_cs`)
+            vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_hw_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_hw_playout, 0, 1, &rt_hw_dset, 0, NULL);
+            vkCmdDispatch(cmd, gw, gh, 1);
+            vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        } else
+#endif
         if (rt_mode != PORA_VK_RT_MODE_OFF && rt_sdf_pso != VK_NULL_HANDLE) {
+            ran_rt_pass = 1;
+            sampled_pass_mask |= (1u << 8);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
             vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_sdf_pso);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_playout, 0, 1, &rt_sdf_dset, 0, NULL);
             vkCmdDispatch(cmd, gw, gh, 1);
             vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         }
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 17u);
-    } else {
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 4u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 5u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 6u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 7u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 8u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 9u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 16u);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 17u);
+        if (ran_rt_pass) {
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 17u);
+        }
     }
 
-    // PASS 5: Primary 4x MSAA PBR Shading Pass (FP16 HDR when full_wave4, else RGBA8 fallback)
+    // PASS 5: Primary PBR Shading Pass (4x MSAA FP16 HDR when run_full_wave4, 1x direct-to-RGBA8 in CompetitiveEsports)
+    sampled_pass_mask |= (1u << 5);
     vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 10u);
-    vk_transition_image(cmd, msaa_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    if (!is_esports) {
+        vk_transition_image(cmd, msaa_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    }
     vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     vk_transition_image(cmd, depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
     {
         VkRenderingAttachmentInfo color_att = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = msaa_img.view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT, .resolveImageView = res_img.view, .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .imageView = is_esports ? res_img.view : msaa_img.view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .resolveMode = is_esports ? VK_RESOLVE_MODE_NONE : VK_RESOLVE_MODE_AVERAGE_BIT,
+            .resolveImageView = is_esports ? VK_NULL_HANDLE : res_img.view,
+            .resolveImageLayout = is_esports ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = is_esports ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .clearValue = { .color = { .float32 = {0.02f, 0.03f, 0.06f, 0.0f} } },
         };
         VkRenderingAttachmentInfo depth_att = {
@@ -2281,8 +2905,9 @@ int32_t pora_vulkan_render_png(
     vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 11u);
 
     // PASS 5B: GPU Particle Compute Sim + Soft-Depth Additive HDR Billboards
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 12u);
-    if (full_wave5) {
+    if (run_full_wave5) {
+        sampled_pass_mask |= (1u << 6);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 12u);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, particle_sim_pso);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, part_cs_playout, 0, 1, &part_cs_dset, 0, NULL);
         vkCmdDispatch(cmd, (active_particles + 63u) / 64u, 1, 1);
@@ -2312,11 +2937,12 @@ int32_t pora_vulkan_render_png(
             vkCmdDraw(cmd, active_particles * 6u, 1, 0, 0);
             vkCmdEndRendering(cmd);
         }
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 13u);
     }
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 13u);
 
-    vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 14u);
-    if (full_wave4) {
+    if (run_full_wave4) {
+        sampled_pass_mask |= (1u << 7);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 14u);
         vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 
         // PASS 6.0 (Half-Res Hi-Z SSR) + PASS 6A & 6B (5-Mip Dual-Kawase Bloom)
@@ -2362,34 +2988,55 @@ int32_t pora_vulkan_render_png(
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 15u);
+    }
 
-        vk_transition_image(cmd, final_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImage present_src = run_full_wave4 ? final_img.img : res_img.img;
+    if (swapchain_img != VK_NULL_HANDLE) {
+        vk_transition_image(cmd, present_src, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk_transition_image(cmd, swapchain_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageBlit blit = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .srcOffsets = { { 0, 0, 0 }, { (int32_t)width, (int32_t)height, 1 } },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstOffsets = { { 0, 0, 0 }, { (int32_t)sw_w, (int32_t)sw_h, 1 } },
+        };
+        vkCmdBlitImage(cmd, present_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchain_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, (width == sw_w && height == sw_h) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        vk_transition_image(cmd, swapchain_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    } else if (out_png_path != NULL) {
+        vk_transition_image(cmd, present_src, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { width, height, 1 } };
-        vkCmdCopyImageToBuffer(cmd, final_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf.buf, 1, &copy);
-    } else {
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 15u);
-        vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { width, height, 1 } };
-        vkCmdCopyImageToBuffer(cmd, res_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf.buf, 1, &copy);
+        vkCmdCopyImageToBuffer(cmd, present_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf.buf, 1, &copy);
     }
 
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) { rc = -29; goto cleanup; }
 
     uint64_t t_gpu0 = vk_now_us();
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = (wait_sem != VK_NULL_HANDLE) ? 1u : 0u,
+        .pWaitSemaphores = (wait_sem != VK_NULL_HANDLE) ? &wait_sem : NULL,
+        .pWaitDstStageMask = (wait_sem != VK_NULL_HANDLE) ? &wait_stage : NULL,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = (sig_sem != VK_NULL_HANDLE) ? 1u : 0u,
+        .pSignalSemaphores = (sig_sem != VK_NULL_HANDLE) ? &sig_sem : NULL,
+    };
     if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) { rc = -30; goto cleanup; }
     if (vkQueueWaitIdle(queue) != VK_SUCCESS) { rc = -30; goto cleanup; }
     gpu_us = vk_now_us() - t_gpu0;
 
-    if (qpool != VK_NULL_HANDLE && pd_props.limits.timestampPeriod > 0.0f) {
-        uint64_t ts_vals[18] = {0};
-        if (vkGetQueryPoolResults(dev, qpool, 0, 18u, sizeof(ts_vals), ts_vals, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            double ns_per_tick = (double)pd_props.limits.timestampPeriod;
-            for (int p = 0; p < 9; p++) {
-                uint64_t t0 = ts_vals[p * 2];
-                uint64_t t1 = ts_vals[p * 2 + 1];
-                if (t1 > t0) {
-                    uint64_t us = (uint64_t)llround(((double)(t1 - t0) * ns_per_tick) / 1000.0);
+    if (qpool != VK_NULL_HANDLE && pd_props.limits.timestampPeriod > 0.0f && sampled_pass_mask != 0u) {
+        double ns_per_tick = (double)pd_props.limits.timestampPeriod;
+        for (int p = 0; p < 9; p++) {
+            if ((sampled_pass_mask & (1u << p)) == 0u) continue;
+            uint64_t pair[2] = {0, 0};
+            if (vkGetQueryPoolResults(
+                    dev, qpool, (uint32_t)(p * 2), 2u,
+                    sizeof(pair), pair, sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                if (pair[1] > pair[0]) {
+                    uint64_t us = (uint64_t)llround(((double)(pair[1] - pair[0]) * ns_per_tick) / 1000.0);
                     if (us == 0u) us = 1u;
                     pass_us[p] = (uint32_t)(us > UINT32_MAX ? UINT32_MAX : us);
                 }
@@ -2404,19 +3051,22 @@ int32_t pora_vulkan_render_png(
             cl_culled = ((const uint32_t *)mapped)[1];
             vkUnmapMemory(dev, counter_buf.mem);
         }
-        mapped = NULL;
-        if (vkMapMemory(dev, readback_buf.mem, 0, readback_buf.size, 0, &mapped) != VK_SUCCESS || !mapped) {
-            rc = -31; goto cleanup;
+        if (out_png_path != NULL) {
+            mapped = NULL;
+            if (vkMapMemory(dev, readback_buf.mem, 0, readback_buf.size, 0, &mapped) != VK_SUCCESS || !mapped) {
+                rc = -31; goto cleanup;
+            }
+            rc = pora_write_rgba_png((const uint8_t *)mapped, width, height, out_png_path);
+            vkUnmapMemory(dev, readback_buf.mem);
+        } else {
+            rc = 0;
         }
-        rc = pora_write_rgba_png((const uint8_t *)mapped, width, height, out_path);
-        vkUnmapMemory(dev, readback_buf.mem);
     }
 
 cleanup:
     free(world_clusters_cpu);
     if (geom_built) pora_geom_free(&builtin_geom);
     if (dev != VK_NULL_HANDLE) {
-        if (qpool) vkDestroyQueryPool(dev, qpool, NULL);
         if (cpool) vkDestroyCommandPool(dev, cpool, NULL);
         if (linear_sampler) vkDestroySampler(dev, linear_sampler, NULL);
         for (uint32_t m = 0; m < PORA_VK_BLOOM_MIPS - 1u; m++) vk_destroy_image(dev, &bloom_up_img[m]);
@@ -2441,6 +3091,23 @@ cleanup:
         vk_destroy_image(dev, &res_img);
         vk_destroy_image(dev, &msaa_img);
         if (dpool) vkDestroyDescriptorPool(dev, dpool, NULL);
+#if PORA_VK_HAS_RT_HEADERS
+        if (rt_tlas != VK_NULL_HANDLE && rt->pfn_destroy_as) rt->pfn_destroy_as(dev, rt_tlas, NULL);
+        vk_destroy_buffer(dev, &rt_tlas_scratch);
+        vk_destroy_buffer(dev, &rt_tlas_buf);
+        for (uint32_t m = 0; m < PORA_MAX_MESH_SLOTS; m++) {
+            if (rt_blas[m] != VK_NULL_HANDLE && rt->pfn_destroy_as) rt->pfn_destroy_as(dev, rt_blas[m], NULL);
+            vk_destroy_buffer(dev, &rt_blas_scratch[m]);
+            vk_destroy_buffer(dev, &rt_blas_buf[m]);
+        }
+        vk_destroy_buffer(dev, &tlas_inst_desc_buf);
+        vk_destroy_buffer(dev, &tlas_inst_map_buf);
+        vk_destroy_buffer(dev, &rt_meshes_buf);
+        vk_destroy_buffer(dev, &rt_inst_buf);
+        if (rt_hw_pso) vkDestroyPipeline(dev, rt_hw_pso, NULL);
+        if (rt_hw_playout) vkDestroyPipelineLayout(dev, rt_hw_playout, NULL);
+        if (rt_hw_dsl) vkDestroyDescriptorSetLayout(dev, rt_hw_dsl, NULL);
+#endif
         vk_destroy_buffer(dev, &sdf_occluders_buf);
         vk_destroy_buffer(dev, &bone_palettes_buf);
         vk_destroy_buffer(dev, &skin_weights_buf);
@@ -2508,18 +3175,7 @@ cleanup:
         if (vsm_dsl) vkDestroyDescriptorSetLayout(dev, vsm_dsl, NULL);
         if (mega_dsl) vkDestroyDescriptorSetLayout(dev, mega_dsl, NULL);
         if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, NULL);
-        if (sm_rt) vkDestroyShaderModule(dev, sm_rt, NULL);
-        if (sm_particles) vkDestroyShaderModule(dev, sm_particles, NULL);
-        if (sm_post) vkDestroyShaderModule(dev, sm_post, NULL);
-        if (sm_rc) vkDestroyShaderModule(dev, sm_rc, NULL);
-        if (sm_hiz) vkDestroyShaderModule(dev, sm_hiz, NULL);
-        if (sm_mega) vkDestroyShaderModule(dev, sm_mega, NULL);
-        if (sm_vsm) vkDestroyShaderModule(dev, sm_vsm, NULL);
-        if (sm_pbr) vkDestroyShaderModule(dev, sm_pbr, NULL);
-        if (pcache) vkDestroyPipelineCache(dev, pcache, NULL);
-        vkDestroyDevice(dev, NULL);
     }
-    if (inst != VK_NULL_HANDLE) vkDestroyInstance(inst, NULL);
 
     uint64_t cpu_us = vk_now_us() - t_cpu_start;
     if (out_stats) {
@@ -2533,7 +3189,10 @@ cleanup:
         out_stats->status = rc;
         out_stats->clusters_drawn = cl_drawn;
         out_stats->clusters_culled = cl_culled;
-        out_stats->vram_used_kb = (uint32_t)(((uint64_t)PORA_VK_VSM_DIM * PORA_VK_VSM_DIM * 4ull + (uint64_t)width * height * 24ull + (uint64_t)hw * hh * 48ull) / 1024ull);
+        uint64_t vram_bytes = (uint64_t)vsm_dim * vsm_dim * 4ull
+            + (uint64_t)width * height * (is_esports ? 8ull : 24ull)
+            + (is_esports ? 0ull : (uint64_t)hw * hh * 48ull);
+        out_stats->vram_used_kb = (uint32_t)(vram_bytes / 1024ull);
         out_stats->svt_resident_pages = g_vk_svt.resident_pages;
         out_stats->render_flags = render_flags;
         out_stats->pass_cull_us      = pass_us[0];
@@ -2549,6 +3208,52 @@ cleanup:
         out_stats->rt_blas_count     = rt_blas_count;
         out_stats->rt_tlas_instances = rt_tlas_instances;
     }
+    return rc;
+}
+#endif
+
+int32_t pora_vulkan_render_png(
+    const FrameUniforms *uniforms,
+    const DrawInstance *instances,
+    size_t instance_count,
+    const PointLightGpu *lights,
+    size_t light_count,
+    uint32_t width,
+    uint32_t height,
+    const char *spv_path,
+    const char *out_path,
+    PoraVulkanRenderStats *out_stats
+) {
+    if (!uniforms || !spv_path || !out_path || width == 0 || height == 0 || width > 8192 || height > 8192) {
+        if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status = -1; }
+        return -1;
+    }
+#if !PORA_HAS_VULKAN_HEADERS
+    (void)instances; (void)instance_count; (void)lights; (void)light_count;
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->width = width;
+        out_stats->height = height;
+        out_stats->status = -99;
+    }
+    return -99;
+#else
+    PoraVkRuntime rt;
+    int init_rc = vk_runtime_init(&rt, spv_path, VK_NULL_HANDLE, VK_NULL_HANDLE, 0);
+    if (init_rc != 0) {
+        if (out_stats) {
+            memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->width = width;
+            out_stats->height = height;
+            out_stats->status = init_rc;
+        }
+        return init_rc;
+    }
+    int32_t rc = vk_render_frame_core(
+        &rt, uniforms, instances, instance_count, lights, light_count,
+        width, height, out_path, VK_NULL_HANDLE, 0u, 0u, VK_NULL_HANDLE, VK_NULL_HANDLE, out_stats
+    );
+    vk_runtime_destroy(&rt);
     return rc;
 #endif
 }
@@ -2579,7 +3284,751 @@ uint64_t pora_vulkan_device_name(uint8_t *dst, size_t dst_len) {
     return (uint64_t)len;
 }
 
-// Phase 7.0 Frozen Cross-OS Interactive Windowing FFI Stubs (implemented in WS-7A via dlopen Wayland/X11 + headless CI fallback).
+// =================================================================================================
+// Wave 7 Linux Native Interactive Windowing: zero-extra-link-dep `dlopen` Wayland / X11 + Vulkan
+// `VK_KHR_surface` / `VK_KHR_swapchain` (`MAILBOX` / `IMMEDIATE` / `FIFO_RELAXED` VRR) + seamless
+// Headless CI Fallback (`PORA_VK_WIN_BACKEND_HEADLESS = 4`).
+// =================================================================================================
+#if PORA_HAS_VULKAN_HEADERS
+
+// Minimal ABI-compatible Vulkan WSI surface structs (no <X11/Xlib.h> or <wayland-client.h> needed!)
+typedef struct {
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    void *dpy;
+    unsigned long window;
+} PoraVkXlibSurfaceCreateInfoKHR;
+
+typedef struct {
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    void *display;
+    void *surface;
+} PoraVkWaylandSurfaceCreateInfoKHR;
+
+typedef VkResult (*PoraPFN_vkCreateXlibSurfaceKHR)(
+    VkInstance, const PoraVkXlibSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *
+);
+typedef VkResult (*PoraPFN_vkCreateWaylandSurfaceKHR)(
+    VkInstance, const PoraVkWaylandSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *
+);
+
+// Minimal ABI-compatible X11 types & event union (LP64 Linux libX11.so.6)
+typedef unsigned long PoraXID;
+typedef unsigned long PoraAtom;
+typedef unsigned long PoraKeySym;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void *display;
+    PoraXID window;
+    PoraXID root;
+    PoraXID subwindow;
+    unsigned long time;
+    int x, y;
+    int x_root, y_root;
+    unsigned int state;
+    unsigned int keycode;
+    int same_screen;
+} PoraXKeyEvent;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void *display;
+    PoraXID event;
+    PoraXID window;
+    int x, y;
+    int width, height;
+    int border_width;
+    PoraXID above;
+    int override_redirect;
+} PoraXConfigureEvent;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void *display;
+    PoraXID window;
+    PoraAtom message_type;
+    int format;
+    union {
+        char b[20];
+        short s[10];
+        long l[5];
+    } data;
+} PoraXClientMessageEvent;
+
+typedef union {
+    int type;
+    PoraXKeyEvent xkey;
+    PoraXConfigureEvent xconfigure;
+    PoraXClientMessageEvent xclient;
+    long pad[24];
+} PoraXEvent;
+
+// Minimal ABI-compatible Wayland client structs (libwayland-client.so.0 + xdg-shell v1 wire spec)
+typedef struct PoraWlInterface PoraWlInterface;
+typedef struct {
+    const char *name;
+    const char *signature;
+    const PoraWlInterface **types;
+} PoraWlMessage;
+
+struct PoraWlInterface {
+    const char *name;
+    int version;
+    int method_count;
+    const PoraWlMessage *methods;
+    int event_count;
+    const PoraWlMessage *events;
+};
+
+typedef void *(*PoraPFN_wl_display_connect)(const char *);
+typedef void  (*PoraPFN_wl_display_disconnect)(void *);
+typedef int   (*PoraPFN_wl_display_get_fd)(void *);
+typedef int   (*PoraPFN_wl_display_roundtrip)(void *);
+typedef int   (*PoraPFN_wl_display_dispatch_pending)(void *);
+typedef int   (*PoraPFN_wl_display_flush)(void *);
+typedef int   (*PoraPFN_wl_display_prepare_read)(void *);
+typedef int   (*PoraPFN_wl_display_read_events)(void *);
+typedef void  (*PoraPFN_wl_display_cancel_read)(void *);
+typedef void *(*PoraPFN_wl_proxy_marshal_constructor)(void *, uint32_t, const PoraWlInterface *, ...);
+typedef void *(*PoraPFN_wl_proxy_marshal_constructor_versioned)(void *, uint32_t, const PoraWlInterface *, uint32_t, ...);
+typedef void  (*PoraPFN_wl_proxy_marshal)(void *, uint32_t, ...);
+typedef int   (*PoraPFN_wl_proxy_add_listener)(void *, void (**)(void), void *);
+typedef void  (*PoraPFN_wl_proxy_destroy)(void *);
+
+typedef void *(*PoraPFN_XOpenDisplay)(const char *);
+typedef int   (*PoraPFN_XCloseDisplay)(void *);
+typedef int   (*PoraPFN_XDefaultScreen)(void *);
+typedef PoraXID (*PoraPFN_XRootWindow)(void *, int);
+typedef PoraXID (*PoraPFN_XCreateSimpleWindow)(void *, PoraXID, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
+typedef int   (*PoraPFN_XDestroyWindow)(void *, PoraXID);
+typedef int   (*PoraPFN_XStoreName)(void *, PoraXID, const char *);
+typedef int   (*PoraPFN_XSelectInput)(void *, PoraXID, long);
+typedef PoraAtom (*PoraPFN_XInternAtom)(void *, const char *, int);
+typedef int   (*PoraPFN_XSetWMProtocols)(void *, PoraXID, PoraAtom *, int);
+typedef int   (*PoraPFN_XMapWindow)(void *, PoraXID);
+typedef int   (*PoraPFN_XMapRaised)(void *, PoraXID);
+typedef int   (*PoraPFN_XFlush)(void *);
+typedef int   (*PoraPFN_XPending)(void *);
+typedef int   (*PoraPFN_XNextEvent)(void *, PoraXEvent *);
+typedef PoraKeySym (*PoraPFN_XLookupKeysym)(PoraXKeyEvent *, int);
+
+static const PoraWlInterface *g_wl_null_types[4] = { NULL, NULL, NULL, NULL };
+static const PoraWlInterface *g_xdg_get_surface_types[2] = { NULL, NULL };
+static const PoraWlInterface *g_xdg_get_toplevel_types[1] = { NULL };
+
+static const PoraWlMessage g_xdg_wm_base_reqs[4] = {
+    { "destroy", "", g_wl_null_types },
+    { "create_positioner", "n", g_wl_null_types },
+    { "get_xdg_surface", "no", g_xdg_get_surface_types },
+    { "pong", "u", g_wl_null_types },
+};
+static const PoraWlMessage g_xdg_wm_base_evts[1] = {
+    { "ping", "u", g_wl_null_types },
+};
+static const PoraWlInterface g_xdg_wm_base_iface = {
+    "xdg_wm_base", 1, 4, g_xdg_wm_base_reqs, 1, g_xdg_wm_base_evts,
+};
+
+static const PoraWlMessage g_xdg_surface_reqs[5] = {
+    { "destroy", "", g_wl_null_types },
+    { "get_toplevel", "n", g_xdg_get_toplevel_types },
+    { "get_popup", "n?oo", g_wl_null_types },
+    { "set_window_geometry", "iiii", g_wl_null_types },
+    { "ack_configure", "u", g_wl_null_types },
+};
+static const PoraWlMessage g_xdg_surface_evts[1] = {
+    { "configure", "u", g_wl_null_types },
+};
+static const PoraWlInterface g_xdg_surface_iface = {
+    "xdg_surface", 1, 5, g_xdg_surface_reqs, 1, g_xdg_surface_evts,
+};
+
+static const PoraWlMessage g_xdg_toplevel_reqs[4] = {
+    { "destroy", "", g_wl_null_types },
+    { "set_parent", "?o", g_wl_null_types },
+    { "set_title", "s", g_wl_null_types },
+    { "set_app_id", "s", g_wl_null_types },
+};
+static const PoraWlMessage g_xdg_toplevel_evts[2] = {
+    { "configure", "iia", g_wl_null_types },
+    { "close", "", g_wl_null_types },
+};
+static const PoraWlInterface g_xdg_toplevel_iface = {
+    "xdg_toplevel", 1, 4, g_xdg_toplevel_reqs, 2, g_xdg_toplevel_evts,
+};
+
+typedef struct {
+    uint32_t backend_kind;
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;
+    int swapchain_dirty;
+
+    // Vulkan runtime + WSI swapchain
+    PoraVkRuntime rt;
+    VkInstance wsi_inst;
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swapchain;
+    VkImage sw_images[8];
+    uint32_t sw_image_count;
+    VkFormat sw_format;
+    uint32_t sw_w;
+    uint32_t sw_h;
+    VkSemaphore img_avail_sem;
+    VkSemaphore render_done_sem[8];
+
+    PFN_vkDestroySurfaceKHR pfn_destroy_surface;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR pfn_get_surf_caps;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR pfn_get_surf_fmts;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR pfn_get_surf_modes;
+    PFN_vkCreateSwapchainKHR pfn_create_swapchain;
+    PFN_vkDestroySwapchainKHR pfn_destroy_swapchain;
+    PFN_vkGetSwapchainImagesKHR pfn_get_sw_images;
+    PFN_vkAcquireNextImageKHR pfn_acquire_next;
+    PFN_vkQueuePresentKHR pfn_queue_present;
+
+    // Wayland dynamic state
+    void *wl_lib;
+    void *wl_display;
+    void *wl_registry;
+    void *wl_compositor;
+    void *wl_surface;
+    void *wl_seat;
+    void *wl_keyboard;
+    void *xdg_wm_base;
+    void *xdg_surface;
+    void *xdg_toplevel;
+    int wl_configured;
+    const PoraWlInterface *wl_registry_iface;
+    const PoraWlInterface *wl_compositor_iface;
+    const PoraWlInterface *wl_surface_iface;
+    const PoraWlInterface *wl_seat_iface;
+    const PoraWlInterface *wl_keyboard_iface;
+    PoraPFN_wl_display_connect wl_display_connect;
+    PoraPFN_wl_display_disconnect wl_display_disconnect;
+    PoraPFN_wl_display_get_fd wl_display_get_fd;
+    PoraPFN_wl_display_roundtrip wl_display_roundtrip;
+    PoraPFN_wl_display_dispatch_pending wl_display_dispatch_pending;
+    PoraPFN_wl_display_flush wl_display_flush;
+    PoraPFN_wl_display_prepare_read wl_display_prepare_read;
+    PoraPFN_wl_display_read_events wl_display_read_events;
+    PoraPFN_wl_display_cancel_read wl_display_cancel_read;
+    PoraPFN_wl_proxy_marshal_constructor wl_proxy_marshal_constructor;
+    PoraPFN_wl_proxy_marshal_constructor_versioned wl_proxy_marshal_constructor_versioned;
+    PoraPFN_wl_proxy_marshal wl_proxy_marshal;
+    PoraPFN_wl_proxy_add_listener wl_proxy_add_listener;
+    PoraPFN_wl_proxy_destroy wl_proxy_destroy;
+
+    // X11 dynamic state
+    void *x11_lib;
+    void *x11_dpy;
+    PoraXID x11_win;
+    PoraAtom x11_wm_delete;
+    PoraPFN_XOpenDisplay x_open_display;
+    PoraPFN_XCloseDisplay x_close_display;
+    PoraPFN_XDefaultScreen x_default_screen;
+    PoraPFN_XRootWindow x_root_window;
+    PoraPFN_XCreateSimpleWindow x_create_simple_window;
+    PoraPFN_XDestroyWindow x_destroy_window;
+    PoraPFN_XStoreName x_store_name;
+    PoraPFN_XSelectInput x_select_input;
+    PoraPFN_XInternAtom x_intern_atom;
+    PoraPFN_XSetWMProtocols x_set_wm_protocols;
+    PoraPFN_XMapWindow x_map_window;
+    PoraPFN_XMapRaised x_map_raised;
+    PoraPFN_XFlush x_flush;
+    PoraPFN_XPending x_pending;
+    PoraPFN_XNextEvent x_next_event;
+    PoraPFN_XLookupKeysym x_lookup_keysym;
+
+    // Live keyboard / window input state
+    uint8_t key_w, key_s, key_a, key_d, key_dash;
+    uint32_t diag_mode;
+    uint32_t reload_pending;
+    uint32_t quit_requested;
+} PoraVkWindow;
+
+// Wayland protocol listener callbacks
+static void wl_kb_keymap_cb(void *data, void *kb, uint32_t fmt, int32_t fd, uint32_t size) {
+    (void)data; (void)kb; (void)fmt; (void)size;
+    if (fd >= 0) close(fd);
+}
+static void wl_kb_enter_cb(void *data, void *kb, uint32_t serial, void *surf, void *keys) {
+    (void)data; (void)kb; (void)serial; (void)surf; (void)keys;
+}
+static void wl_kb_leave_cb(void *data, void *kb, uint32_t serial, void *surf) {
+    (void)kb; (void)serial; (void)surf;
+    PoraVkWindow *w = (PoraVkWindow *)data;
+    w->key_w = w->key_s = w->key_a = w->key_d = w->key_dash = 0u;
+}
+static void wl_kb_key_cb(void *data, void *kb, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state) {
+    (void)kb; (void)serial; (void)time_ms;
+    PoraVkWindow *w = (PoraVkWindow *)data;
+    uint8_t down = (state != 0u) ? 1u : 0u;
+    switch (key) {
+        case 17u: case 103u: w->key_w = down; break;
+        case 31u: case 108u: w->key_s = down; break;
+        case 30u: case 105u: w->key_a = down; break;
+        case 32u: case 106u: w->key_d = down; break;
+        case 57u: w->key_dash = down; break;
+        case 19u: if (down) w->reload_pending = 1u; break;
+        case 1u:  if (down) w->quit_requested = 1u; break;
+        default:
+            if (down) {
+                if (key >= 2u && key <= 10u) w->diag_mode = key - 1u;
+                else if (key == 11u) w->diag_mode = 0u;
+                else if (key == 12u) w->diag_mode = 10u;
+            }
+            break;
+    }
+}
+static void wl_kb_mods_cb(void *data, void *kb, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t loc, uint32_t grp) {
+    (void)data; (void)kb; (void)serial; (void)dep; (void)lat; (void)loc; (void)grp;
+}
+static void wl_kb_repeat_cb(void *data, void *kb, int32_t rate, int32_t delay) {
+    (void)data; (void)kb; (void)rate; (void)delay;
+}
+static struct {
+    void (*keymap)(void *, void *, uint32_t, int32_t, uint32_t);
+    void (*enter)(void *, void *, uint32_t, void *, void *);
+    void (*leave)(void *, void *, uint32_t, void *);
+    void (*key)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*modifiers)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*repeat_info)(void *, void *, int32_t, int32_t);
+} g_wl_kb_listener = {
+    wl_kb_keymap_cb, wl_kb_enter_cb, wl_kb_leave_cb, wl_kb_key_cb, wl_kb_mods_cb, wl_kb_repeat_cb
+};
+
+static void wl_seat_caps_cb(void *data, void *seat, uint32_t caps) {
+    PoraVkWindow *w = (PoraVkWindow *)data;
+    if ((caps & 2u) && !w->wl_keyboard && w->wl_keyboard_iface) {
+        w->wl_keyboard = w->wl_proxy_marshal_constructor(seat, 1u, w->wl_keyboard_iface, NULL);
+        if (w->wl_keyboard) {
+            w->wl_proxy_add_listener(w->wl_keyboard, (void (**)(void))(void *)&g_wl_kb_listener, w);
+        }
+    }
+}
+static void wl_seat_name_cb(void *data, void *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+static struct {
+    void (*capabilities)(void *, void *, uint32_t);
+    void (*name)(void *, void *, const char *);
+} g_wl_seat_listener = { wl_seat_caps_cb, wl_seat_name_cb };
+
+static void xdg_wm_base_ping_cb(void *data, void *wm_base, uint32_t serial) {
+    PoraVkWindow *w = (PoraVkWindow *)data;
+    w->wl_proxy_marshal(wm_base, 3u, serial);
+}
+static struct {
+    void (*ping)(void *, void *, uint32_t);
+} g_xdg_wm_base_listener = { xdg_wm_base_ping_cb };
+
+static void xdg_surface_configure_cb(void *data, void *xdg_surf, uint32_t serial) {
+    PoraVkWindow *w = (PoraVkWindow *)data;
+    w->wl_proxy_marshal(xdg_surf, 4u, serial);
+    w->wl_configured = 1;
+}
+static struct {
+    void (*configure)(void *, void *, uint32_t);
+} g_xdg_surface_listener = { xdg_surface_configure_cb };
+
+static void xdg_toplevel_configure_cb(void *data, void *tl, int32_t width, int32_t height, void *states) {
+    (void)tl; (void)states;
+    PoraVkWindow *w = (PoraVkWindow *)data;
+    if (width > 0 && height > 0) {
+        uint32_t nw = (uint32_t)width, nh = (uint32_t)height;
+        if (nw != w->width || nh != w->height) {
+            w->width = nw;
+            w->height = nh;
+            w->swapchain_dirty = 1;
+        }
+    }
+}
+static void xdg_toplevel_close_cb(void *data, void *tl) {
+    (void)tl;
+    PoraVkWindow *w = (PoraVkWindow *)data;
+    w->quit_requested = 1u;
+}
+static struct {
+    void (*configure)(void *, void *, int32_t, int32_t, void *);
+    void (*close)(void *, void *);
+} g_xdg_toplevel_listener = { xdg_toplevel_configure_cb, xdg_toplevel_close_cb };
+
+static void wl_reg_global_cb(void *data, void *reg, uint32_t name, const char *iface, uint32_t ver) {
+    PoraVkWindow *w = (PoraVkWindow *)data;
+    if (strcmp(iface, "wl_compositor") == 0 && w->wl_compositor_iface && !w->wl_compositor) {
+        uint32_t v = ver < 4u ? ver : 4u;
+        w->wl_compositor = w->wl_proxy_marshal_constructor_versioned(reg, 0u, w->wl_compositor_iface, v, name, iface, v, NULL);
+    } else if (strcmp(iface, "xdg_wm_base") == 0 && !w->xdg_wm_base) {
+        w->xdg_wm_base = w->wl_proxy_marshal_constructor_versioned(reg, 0u, &g_xdg_wm_base_iface, 1u, name, iface, 1u, NULL);
+        if (w->xdg_wm_base) {
+            w->wl_proxy_add_listener(w->xdg_wm_base, (void (**)(void))(void *)&g_xdg_wm_base_listener, w);
+        }
+    } else if (strcmp(iface, "wl_seat") == 0 && w->wl_seat_iface && !w->wl_seat) {
+        w->wl_seat = w->wl_proxy_marshal_constructor_versioned(reg, 0u, w->wl_seat_iface, 1u, name, iface, 1u, NULL);
+        if (w->wl_seat) {
+            w->wl_proxy_add_listener(w->wl_seat, (void (**)(void))(void *)&g_wl_seat_listener, w);
+        }
+    }
+}
+static void wl_reg_remove_cb(void *data, void *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+static struct {
+    void (*global)(void *, void *, uint32_t, const char *, uint32_t);
+    void (*global_remove)(void *, void *, uint32_t);
+} g_wl_reg_listener = { wl_reg_global_cb, wl_reg_remove_cb };
+
+static int vk_win_recreate_swapchain(PoraVkWindow *w) {
+    if (!w || w->rt.dev == VK_NULL_HANDLE || w->surface == VK_NULL_HANDLE) return -1;
+    vkDeviceWaitIdle(w->rt.dev);
+
+    VkSurfaceCapabilitiesKHR caps;
+    if (w->pfn_get_surf_caps(w->rt.pd, w->surface, &caps) != VK_SUCCESS) return -2;
+    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u) return -3;
+
+    uint32_t fmt_cnt = 0;
+    if (w->pfn_get_surf_fmts(w->rt.pd, w->surface, &fmt_cnt, NULL) != VK_SUCCESS || fmt_cnt == 0u) return -4;
+    VkSurfaceFormatKHR fmts[32];
+    uint32_t fcap = fmt_cnt > 32u ? 32u : fmt_cnt;
+    w->pfn_get_surf_fmts(w->rt.pd, w->surface, &fcap, fmts);
+    VkSurfaceFormatKHR chosen_fmt = fmts[0];
+    for (uint32_t i = 0; i < fcap; i++) {
+        if ((fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM || fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM)
+         && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            chosen_fmt = fmts[i];
+            break;
+        }
+    }
+
+    uint32_t pm_cnt = 0;
+    VkPresentModeKHR pms[16];
+    VkPresentModeKHR chosen_pm = VK_PRESENT_MODE_FIFO_KHR;
+    if (w->pfn_get_surf_modes(w->rt.pd, w->surface, &pm_cnt, NULL) == VK_SUCCESS && pm_cnt > 0u) {
+        uint32_t pcap = pm_cnt > 16u ? 16u : pm_cnt;
+        w->pfn_get_surf_modes(w->rt.pd, w->surface, &pcap, pms);
+        int has_mailbox = 0, has_immed = 0, has_relaxed = 0;
+        for (uint32_t i = 0; i < pcap; i++) {
+            if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) has_mailbox = 1;
+            if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_immed = 1;
+            if (pms[i] == VK_PRESENT_MODE_FIFO_RELAXED_KHR) has_relaxed = 1;
+        }
+        if (has_mailbox) chosen_pm = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if ((w->flags & PORA_VK_WIN_FLAG_VRR_TEARING) && has_immed) chosen_pm = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if ((w->flags & PORA_VK_WIN_FLAG_VRR_TEARING) && has_relaxed) chosen_pm = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    }
+
+    uint32_t ew = (caps.currentExtent.width != UINT32_MAX) ? caps.currentExtent.width : w->width;
+    uint32_t eh = (caps.currentExtent.height != UINT32_MAX) ? caps.currentExtent.height : w->height;
+    if (ew < caps.minImageExtent.width) ew = caps.minImageExtent.width;
+    if (ew > caps.maxImageExtent.width) ew = caps.maxImageExtent.width;
+    if (eh < caps.minImageExtent.height) eh = caps.minImageExtent.height;
+    if (eh > caps.maxImageExtent.height) eh = caps.maxImageExtent.height;
+    if (ew == 0u) ew = 1u;
+    if (eh == 0u) eh = 1u;
+
+    uint32_t img_cnt = caps.minImageCount + 1u;
+    if (img_cnt < 3u) img_cnt = 3u;
+    if (caps.maxImageCount > 0u && img_cnt > caps.maxImageCount) img_cnt = caps.maxImageCount;
+    if (img_cnt > 8u) img_cnt = 8u;
+
+    VkImageUsageFlags sw_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) {
+        sw_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+
+    VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0u) {
+        comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    } else if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0u) {
+        comp_alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+    } else if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0u) {
+        comp_alpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+    } else if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0u) {
+        comp_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    } else {
+        return -5;
+    }
+
+    VkSwapchainKHR old_sw = w->swapchain;
+    VkSwapchainCreateInfoKHR sci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .surface = w->surface,
+        .minImageCount = img_cnt,
+        .imageFormat = chosen_fmt.format,
+        .imageColorSpace = chosen_fmt.colorSpace,
+        .imageExtent = { ew, eh },
+        .imageArrayLayers = 1u,
+        .imageUsage = sw_usage,
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .preTransform = caps.currentTransform,
+        .compositeAlpha = comp_alpha,
+        .presentMode = chosen_pm,
+        .clipped = VK_TRUE,
+        .oldSwapchain = old_sw,
+    };
+    VkSwapchainKHR new_sw = VK_NULL_HANDLE;
+    if (w->pfn_create_swapchain(w->rt.dev, &sci, NULL, &new_sw) != VK_SUCCESS || new_sw == VK_NULL_HANDLE) {
+        return -5;
+    }
+    if (old_sw != VK_NULL_HANDLE) {
+        w->pfn_destroy_swapchain(w->rt.dev, old_sw, NULL);
+    }
+    w->swapchain = new_sw;
+    w->sw_format = chosen_fmt.format;
+    w->sw_w = ew;
+    w->sw_h = eh;
+    uint32_t actual = 0u;
+    if (w->pfn_get_sw_images(w->rt.dev, w->swapchain, &actual, NULL) != VK_SUCCESS || actual == 0u) {
+        return -6;
+    }
+    uint32_t got = actual > 8u ? 8u : actual;
+    VkResult gr = w->pfn_get_sw_images(w->rt.dev, w->swapchain, &got, w->sw_images);
+    if ((gr != VK_SUCCESS && gr != VK_INCOMPLETE) || got == 0u) {
+        return -6;
+    }
+    w->sw_image_count = got;
+    w->swapchain_dirty = 0;
+    return 0;
+}
+
+static void vk_win_cleanup_wsi_and_os(PoraVkWindow *w) {
+    if (!w) return;
+    if (w->rt.dev != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(w->rt.dev);
+        if (w->img_avail_sem) vkDestroySemaphore(w->rt.dev, w->img_avail_sem, NULL);
+        for (uint32_t i = 0; i < 8u; i++) {
+            if (w->render_done_sem[i]) vkDestroySemaphore(w->rt.dev, w->render_done_sem[i], NULL);
+        }
+        if (w->swapchain && w->pfn_destroy_swapchain) w->pfn_destroy_swapchain(w->rt.dev, w->swapchain, NULL);
+    }
+    vk_runtime_destroy(&w->rt);
+    if (w->surface && w->wsi_inst && w->pfn_destroy_surface) {
+        w->pfn_destroy_surface(w->wsi_inst, w->surface, NULL);
+    }
+    if (w->wsi_inst) {
+        vkDestroyInstance(w->wsi_inst, NULL);
+    }
+    if (w->wl_lib) {
+        if (w->wl_keyboard && w->wl_proxy_destroy) w->wl_proxy_destroy(w->wl_keyboard);
+        if (w->xdg_toplevel && w->wl_proxy_destroy) w->wl_proxy_destroy(w->xdg_toplevel);
+        if (w->xdg_surface && w->wl_proxy_destroy) w->wl_proxy_destroy(w->xdg_surface);
+        if (w->wl_surface && w->wl_proxy_destroy) w->wl_proxy_destroy(w->wl_surface);
+        if (w->xdg_wm_base && w->wl_proxy_destroy) w->wl_proxy_destroy(w->xdg_wm_base);
+        if (w->wl_seat && w->wl_proxy_destroy) w->wl_proxy_destroy(w->wl_seat);
+        if (w->wl_compositor && w->wl_proxy_destroy) w->wl_proxy_destroy(w->wl_compositor);
+        if (w->wl_registry && w->wl_proxy_destroy) w->wl_proxy_destroy(w->wl_registry);
+        if (w->wl_display && w->wl_display_disconnect) w->wl_display_disconnect(w->wl_display);
+        dlclose(w->wl_lib);
+    }
+    if (w->x11_lib) {
+        if (w->x11_dpy) {
+            if (w->x11_win && w->x_destroy_window) w->x_destroy_window(w->x11_dpy, w->x11_win);
+            if (w->x_close_display) w->x_close_display(w->x11_dpy);
+        }
+        dlclose(w->x11_lib);
+    }
+    memset(w, 0, sizeof(*w));
+}
+
+static int vk_win_init_wsi_common(PoraVkWindow *w, const char *spv_path) {
+    if (vk_runtime_init(&w->rt, spv_path, w->wsi_inst, w->surface, 1) != 0) return -1;
+    w->pfn_get_surf_caps = (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)vkGetInstanceProcAddr(w->wsi_inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    w->pfn_get_surf_fmts = (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)vkGetInstanceProcAddr(w->wsi_inst, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    w->pfn_get_surf_modes = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)vkGetInstanceProcAddr(w->wsi_inst, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+    w->pfn_create_swapchain = (PFN_vkCreateSwapchainKHR)vkGetDeviceProcAddr(w->rt.dev, "vkCreateSwapchainKHR");
+    w->pfn_destroy_swapchain = (PFN_vkDestroySwapchainKHR)vkGetDeviceProcAddr(w->rt.dev, "vkDestroySwapchainKHR");
+    w->pfn_get_sw_images = (PFN_vkGetSwapchainImagesKHR)vkGetDeviceProcAddr(w->rt.dev, "vkGetSwapchainImagesKHR");
+    w->pfn_acquire_next = (PFN_vkAcquireNextImageKHR)vkGetDeviceProcAddr(w->rt.dev, "vkAcquireNextImageKHR");
+    w->pfn_queue_present = (PFN_vkQueuePresentKHR)vkGetDeviceProcAddr(w->rt.dev, "vkQueuePresentKHR");
+    if (!w->pfn_get_surf_caps || !w->pfn_get_surf_fmts || !w->pfn_get_surf_modes
+     || !w->pfn_create_swapchain || !w->pfn_destroy_swapchain || !w->pfn_get_sw_images
+     || !w->pfn_acquire_next || !w->pfn_queue_present) {
+        return -2;
+    }
+    VkSemaphoreCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    if (vkCreateSemaphore(w->rt.dev, &smci, NULL, &w->img_avail_sem) != VK_SUCCESS) return -3;
+    for (uint32_t i = 0; i < 8u; i++) {
+        if (vkCreateSemaphore(w->rt.dev, &smci, NULL, &w->render_done_sem[i]) != VK_SUCCESS) return -3;
+    }
+    if (vk_win_recreate_swapchain(w) != 0) return -4;
+    return 0;
+}
+
+static int vk_win_try_wayland(PoraVkWindow *w, uint32_t width, uint32_t height, const char *title, const char *spv_path) {
+    w->wl_lib = dlopen("libwayland-client.so.0", RTLD_LAZY);
+    if (!w->wl_lib) return -1;
+    vk_dlsym_assign(w->wl_lib, "wl_display_connect", &w->wl_display_connect);
+    vk_dlsym_assign(w->wl_lib, "wl_display_disconnect", &w->wl_display_disconnect);
+    vk_dlsym_assign(w->wl_lib, "wl_display_get_fd", &w->wl_display_get_fd);
+    vk_dlsym_assign(w->wl_lib, "wl_display_roundtrip", &w->wl_display_roundtrip);
+    vk_dlsym_assign(w->wl_lib, "wl_display_dispatch_pending", &w->wl_display_dispatch_pending);
+    vk_dlsym_assign(w->wl_lib, "wl_display_flush", &w->wl_display_flush);
+    vk_dlsym_assign(w->wl_lib, "wl_display_prepare_read", &w->wl_display_prepare_read);
+    vk_dlsym_assign(w->wl_lib, "wl_display_read_events", &w->wl_display_read_events);
+    vk_dlsym_assign(w->wl_lib, "wl_display_cancel_read", &w->wl_display_cancel_read);
+    vk_dlsym_assign(w->wl_lib, "wl_proxy_marshal_constructor", &w->wl_proxy_marshal_constructor);
+    vk_dlsym_assign(w->wl_lib, "wl_proxy_marshal_constructor_versioned", &w->wl_proxy_marshal_constructor_versioned);
+    vk_dlsym_assign(w->wl_lib, "wl_proxy_marshal", &w->wl_proxy_marshal);
+    vk_dlsym_assign(w->wl_lib, "wl_proxy_add_listener", &w->wl_proxy_add_listener);
+    vk_dlsym_assign(w->wl_lib, "wl_proxy_destroy", &w->wl_proxy_destroy);
+    w->wl_registry_iface = (const PoraWlInterface *)dlsym(w->wl_lib, "wl_registry_interface");
+    w->wl_compositor_iface = (const PoraWlInterface *)dlsym(w->wl_lib, "wl_compositor_interface");
+    w->wl_surface_iface = (const PoraWlInterface *)dlsym(w->wl_lib, "wl_surface_interface");
+    w->wl_seat_iface = (const PoraWlInterface *)dlsym(w->wl_lib, "wl_seat_interface");
+    w->wl_keyboard_iface = (const PoraWlInterface *)dlsym(w->wl_lib, "wl_keyboard_interface");
+    if (!w->wl_display_connect || !w->wl_display_disconnect || !w->wl_display_roundtrip
+     || !w->wl_display_dispatch_pending || !w->wl_display_flush || !w->wl_proxy_marshal_constructor
+     || !w->wl_proxy_marshal_constructor_versioned || !w->wl_proxy_marshal || !w->wl_proxy_add_listener
+     || !w->wl_proxy_destroy || !w->wl_registry_iface || !w->wl_compositor_iface || !w->wl_surface_iface) {
+        return -2;
+    }
+    g_xdg_get_surface_types[0] = &g_xdg_surface_iface;
+    g_xdg_get_surface_types[1] = w->wl_surface_iface;
+    g_xdg_get_toplevel_types[0] = &g_xdg_toplevel_iface;
+
+    w->wl_display = w->wl_display_connect(NULL);
+    if (!w->wl_display) return -3;
+    w->wl_registry = w->wl_proxy_marshal_constructor(w->wl_display, 1u, w->wl_registry_iface, NULL);
+    if (!w->wl_registry) return -4;
+    w->wl_proxy_add_listener(w->wl_registry, (void (**)(void))(void *)&g_wl_reg_listener, w);
+    w->wl_display_roundtrip(w->wl_display);
+    w->wl_display_roundtrip(w->wl_display);
+    if (!w->wl_compositor || !w->xdg_wm_base) return -5;
+
+    w->wl_surface = w->wl_proxy_marshal_constructor(w->wl_compositor, 0u, w->wl_surface_iface, NULL);
+    if (!w->wl_surface) return -6;
+    w->xdg_surface = w->wl_proxy_marshal_constructor(w->xdg_wm_base, 2u, &g_xdg_surface_iface, NULL, w->wl_surface);
+    if (!w->xdg_surface) return -7;
+    w->wl_proxy_add_listener(w->xdg_surface, (void (**)(void))(void *)&g_xdg_surface_listener, w);
+    w->xdg_toplevel = w->wl_proxy_marshal_constructor(w->xdg_surface, 1u, &g_xdg_toplevel_iface, NULL);
+    if (!w->xdg_toplevel) return -8;
+    w->wl_proxy_add_listener(w->xdg_toplevel, (void (**)(void))(void *)&g_xdg_toplevel_listener, w);
+    w->wl_proxy_marshal(w->xdg_toplevel, 2u, title ? title : "Pora Engine");
+    w->wl_proxy_marshal(w->xdg_toplevel, 3u, "dev.pora.engine");
+    w->wl_proxy_marshal(w->wl_surface, 6u);
+    w->wl_display_roundtrip(w->wl_display);
+
+    const char *inst_exts[2] = { "VK_KHR_surface", "VK_KHR_wayland_surface" };
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "PoraEngine",
+        .applicationVersion = VK_MAKE_VERSION(0, 7, 0),
+        .pEngineName = "PoraEngine",
+        .engineVersion = VK_MAKE_VERSION(0, 7, 0),
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+        .enabledExtensionCount = 2u,
+        .ppEnabledExtensionNames = inst_exts,
+    };
+    if (vkCreateInstance(&ici, NULL, &w->wsi_inst) != VK_SUCCESS) return -9;
+    w->pfn_destroy_surface = (PFN_vkDestroySurfaceKHR)vkGetInstanceProcAddr(w->wsi_inst, "vkDestroySurfaceKHR");
+    PoraPFN_vkCreateWaylandSurfaceKHR pfn_wl_surf = (PoraPFN_vkCreateWaylandSurfaceKHR)vkGetInstanceProcAddr(w->wsi_inst, "vkCreateWaylandSurfaceKHR");
+    if (!pfn_wl_surf || !w->pfn_destroy_surface) return -10;
+
+    PoraVkWaylandSurfaceCreateInfoKHR wsci = {
+        .sType = (VkStructureType)1000006000, // VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR
+        .display = w->wl_display,
+        .surface = w->wl_surface,
+    };
+    if (pfn_wl_surf(w->wsi_inst, &wsci, NULL, &w->surface) != VK_SUCCESS) return -11;
+    w->width = width;
+    w->height = height;
+    if (vk_win_init_wsi_common(w, spv_path) != 0) return -12;
+    w->backend_kind = PORA_VK_WIN_BACKEND_WAYLAND;
+    return 0;
+}
+
+static int vk_win_try_x11(PoraVkWindow *w, uint32_t width, uint32_t height, const char *title, const char *spv_path, uint32_t flags) {
+    w->x11_lib = dlopen("libX11.so.6", RTLD_LAZY);
+    if (!w->x11_lib) return -1;
+    vk_dlsym_assign(w->x11_lib, "XOpenDisplay", &w->x_open_display);
+    vk_dlsym_assign(w->x11_lib, "XCloseDisplay", &w->x_close_display);
+    vk_dlsym_assign(w->x11_lib, "XDefaultScreen", &w->x_default_screen);
+    vk_dlsym_assign(w->x11_lib, "XRootWindow", &w->x_root_window);
+    vk_dlsym_assign(w->x11_lib, "XCreateSimpleWindow", &w->x_create_simple_window);
+    vk_dlsym_assign(w->x11_lib, "XDestroyWindow", &w->x_destroy_window);
+    vk_dlsym_assign(w->x11_lib, "XStoreName", &w->x_store_name);
+    vk_dlsym_assign(w->x11_lib, "XSelectInput", &w->x_select_input);
+    vk_dlsym_assign(w->x11_lib, "XInternAtom", &w->x_intern_atom);
+    vk_dlsym_assign(w->x11_lib, "XSetWMProtocols", &w->x_set_wm_protocols);
+    vk_dlsym_assign(w->x11_lib, "XMapWindow", &w->x_map_window);
+    vk_dlsym_assign(w->x11_lib, "XMapRaised", &w->x_map_raised);
+    vk_dlsym_assign(w->x11_lib, "XFlush", &w->x_flush);
+    vk_dlsym_assign(w->x11_lib, "XPending", &w->x_pending);
+    vk_dlsym_assign(w->x11_lib, "XNextEvent", &w->x_next_event);
+    vk_dlsym_assign(w->x11_lib, "XLookupKeysym", &w->x_lookup_keysym);
+    if (!w->x_open_display || !w->x_close_display || !w->x_default_screen || !w->x_root_window
+     || !w->x_create_simple_window || !w->x_destroy_window || !w->x_select_input
+     || !w->x_map_window || !w->x_flush || !w->x_pending || !w->x_next_event || !w->x_lookup_keysym) {
+        return -2;
+    }
+
+    w->x11_dpy = w->x_open_display(NULL);
+    if (!w->x11_dpy) return -3;
+    int scr = w->x_default_screen(w->x11_dpy);
+    PoraXID root = w->x_root_window(w->x11_dpy, scr);
+    w->x11_win = w->x_create_simple_window(w->x11_dpy, root, 0, 0, width, height, 0, 0ul, 0ul);
+    if (!w->x11_win) return -4;
+    if (w->x_store_name) w->x_store_name(w->x11_dpy, w->x11_win, title ? title : "Pora Engine");
+    w->x_select_input(w->x11_dpy, w->x11_win, (1L << 0) | (1L << 1) | (1L << 17));
+    if (w->x_intern_atom && w->x_set_wm_protocols) {
+        w->x11_wm_delete = w->x_intern_atom(w->x11_dpy, "WM_DELETE_WINDOW", 0);
+        if (w->x11_wm_delete) w->x_set_wm_protocols(w->x11_dpy, w->x11_win, &w->x11_wm_delete, 1);
+    }
+    if ((flags & PORA_VK_WIN_FLAG_ACTIVATE) && w->x_map_raised) w->x_map_raised(w->x11_dpy, w->x11_win);
+    else w->x_map_window(w->x11_dpy, w->x11_win);
+    w->x_flush(w->x11_dpy);
+
+    const char *inst_exts[2] = { "VK_KHR_surface", "VK_KHR_xlib_surface" };
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "PoraEngine",
+        .applicationVersion = VK_MAKE_VERSION(0, 7, 0),
+        .pEngineName = "PoraEngine",
+        .engineVersion = VK_MAKE_VERSION(0, 7, 0),
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+        .enabledExtensionCount = 2u,
+        .ppEnabledExtensionNames = inst_exts,
+    };
+    if (vkCreateInstance(&ici, NULL, &w->wsi_inst) != VK_SUCCESS) return -5;
+    w->pfn_destroy_surface = (PFN_vkDestroySurfaceKHR)vkGetInstanceProcAddr(w->wsi_inst, "vkDestroySurfaceKHR");
+    PoraPFN_vkCreateXlibSurfaceKHR pfn_x11_surf = (PoraPFN_vkCreateXlibSurfaceKHR)vkGetInstanceProcAddr(w->wsi_inst, "vkCreateXlibSurfaceKHR");
+    if (!pfn_x11_surf || !w->pfn_destroy_surface) return -6;
+
+    PoraVkXlibSurfaceCreateInfoKHR xsci = {
+        .sType = (VkStructureType)1000004000, // VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR
+        .dpy = w->x11_dpy,
+        .window = w->x11_win,
+    };
+    if (pfn_x11_surf(w->wsi_inst, &xsci, NULL, &w->surface) != VK_SUCCESS) return -7;
+    w->width = width;
+    w->height = height;
+    if (vk_win_init_wsi_common(w, spv_path) != 0) return -8;
+    w->backend_kind = PORA_VK_WIN_BACKEND_X11;
+    return 0;
+}
+
+#endif
+
 uint64_t pora_vulkan_win_open(
     uint32_t width,
     uint32_t height,
@@ -2587,16 +4036,138 @@ uint64_t pora_vulkan_win_open(
     const char *shader_dir,
     uint32_t flags
 ) {
+#if !PORA_HAS_VULKAN_HEADERS
     (void)width; (void)height; (void)title; (void)shader_dir; (void)flags;
     return 0;
+#else
+    if (width == 0u || height == 0u || width > 8192u || height > 8192u) return 0;
+    const char *sdir = (shader_dir && shader_dir[0] != '\0') ? shader_dir : getenv("PORA_SHADER_DIR");
+    if (!sdir || sdir[0] == '\0') sdir = "out/shaders";
+    char spv_path[512];
+    snprintf(spv_path, sizeof(spv_path), "%s/arena_pbr.spv", sdir);
+
+    PoraVkWindow *w = (PoraVkWindow *)calloc(1, sizeof(PoraVkWindow));
+    if (!w) return 0;
+    w->width = width;
+    w->height = height;
+    w->flags = flags;
+
+    const char *env_hl = getenv("PORA_HEADLESS");
+    int force_headless = (env_hl && env_hl[0] != '\0' && strcmp(env_hl, "0") != 0) ? 1 : 0;
+    const char *wl_dpy = getenv("WAYLAND_DISPLAY");
+    const char *x11_dpy = getenv("DISPLAY");
+
+    int opened = 0;
+    if (!force_headless && wl_dpy && wl_dpy[0] != '\0') {
+        if (vk_win_try_wayland(w, width, height, title, spv_path) == 0) {
+            opened = 1;
+        } else {
+            vk_win_cleanup_wsi_and_os(w);
+            w->width = width; w->height = height; w->flags = flags;
+        }
+    }
+    if (!opened && !force_headless && x11_dpy && x11_dpy[0] != '\0') {
+        if (vk_win_try_x11(w, width, height, title, spv_path, flags) == 0) {
+            opened = 1;
+        } else {
+            vk_win_cleanup_wsi_and_os(w);
+            w->width = width; w->height = height; w->flags = flags;
+        }
+    }
+    if (!opened && (flags & PORA_VK_WIN_FLAG_HEADLESS_OK) != 0u) {
+        if (vk_runtime_init(&w->rt, spv_path, VK_NULL_HANDLE, VK_NULL_HANDLE, 0) == 0) {
+            w->backend_kind = PORA_VK_WIN_BACKEND_HEADLESS;
+            opened = 1;
+        }
+    }
+    if (!opened) {
+        vk_win_cleanup_wsi_and_os(w);
+        free(w);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)w;
+#endif
 }
 
 int32_t pora_vulkan_win_poll(uint64_t win_handle, PoraVulkanWindowInput *out_input) {
-    (void)win_handle;
     if (!out_input) return -1;
     memset(out_input, 0, sizeof(*out_input));
+#if !PORA_HAS_VULKAN_HEADERS
+    (void)win_handle;
     out_input->quit_requested = 1u;
     return -99;
+#else
+    if (win_handle == 0u) { out_input->quit_requested = 1u; return -1; }
+    PoraVkWindow *w = (PoraVkWindow *)(uintptr_t)win_handle;
+
+    if (w->backend_kind == PORA_VK_WIN_BACKEND_WAYLAND && w->wl_display) {
+        w->wl_display_dispatch_pending(w->wl_display);
+        w->wl_display_flush(w->wl_display);
+        if (w->wl_display_prepare_read && w->wl_display_read_events && w->wl_display_cancel_read && w->wl_display_get_fd) {
+            if (w->wl_display_prepare_read(w->wl_display) == 0) {
+                struct pollfd pfd = { .fd = w->wl_display_get_fd(w->wl_display), .events = POLLIN };
+                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                    w->wl_display_read_events(w->wl_display);
+                    w->wl_display_dispatch_pending(w->wl_display);
+                } else {
+                    w->wl_display_cancel_read(w->wl_display);
+                }
+            } else {
+                w->wl_display_dispatch_pending(w->wl_display);
+            }
+        }
+    } else if (w->backend_kind == PORA_VK_WIN_BACKEND_X11 && w->x11_dpy) {
+        while (w->x_pending(w->x11_dpy) > 0) {
+            PoraXEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            w->x_next_event(w->x11_dpy, &ev);
+            if (ev.type == 2 || ev.type == 3) { // KeyPress / KeyRelease
+                uint8_t down = (ev.type == 2) ? 1u : 0u;
+                PoraKeySym ks = w->x_lookup_keysym(&ev.xkey, 0);
+                switch (ks) {
+                    case 0x0077ul: case 0x0057ul: case 0xff52ul: w->key_w = down; break;
+                    case 0x0073ul: case 0x0053ul: case 0xff54ul: w->key_s = down; break;
+                    case 0x0061ul: case 0x0041ul: case 0xff51ul: w->key_a = down; break;
+                    case 0x0064ul: case 0x0044ul: case 0xff53ul: w->key_d = down; break;
+                    case 0x0020ul: w->key_dash = down; break;
+                    case 0x0072ul: case 0x0052ul: if (down) w->reload_pending = 1u; break;
+                    case 0xff1bul: if (down) w->quit_requested = 1u; break;
+                    default:
+                        if (down) {
+                            if (ks >= 0x0031ul && ks <= 0x0039ul) w->diag_mode = (uint32_t)(ks - 0x0030ul);
+                            else if (ks == 0x0030ul) w->diag_mode = 0u;
+                            else if (ks == 0x002dul) w->diag_mode = 10u;
+                        }
+                        break;
+                }
+            } else if (ev.type == 22) { // ConfigureNotify
+                if (ev.xconfigure.width > 0 && ev.xconfigure.height > 0) {
+                    uint32_t nw = (uint32_t)ev.xconfigure.width, nh = (uint32_t)ev.xconfigure.height;
+                    if (nw != w->width || nh != w->height) {
+                        w->width = nw;
+                        w->height = nh;
+                        w->swapchain_dirty = 1;
+                    }
+                }
+            } else if (ev.type == 33) { // ClientMessage
+                if (w->x11_wm_delete && (PoraAtom)ev.xclient.data.l[0] == w->x11_wm_delete) {
+                    w->quit_requested = 1u;
+                }
+            }
+        }
+    }
+
+    out_input->move_x = (float)w->key_d - (float)w->key_a;
+    out_input->move_z = (float)w->key_w - (float)w->key_s;
+    out_input->dash = w->key_dash;
+    out_input->diag_mode = w->diag_mode;
+    out_input->reload_requested = w->reload_pending;
+    w->reload_pending = 0u;
+    out_input->quit_requested = w->quit_requested;
+    out_input->width = (w->sw_w > 0u) ? w->sw_w : w->width;
+    out_input->height = (w->sw_h > 0u) ? w->sw_h : w->height;
+    return 0;
+#endif
 }
 
 int32_t pora_vulkan_win_present(
@@ -2608,6 +4179,7 @@ int32_t pora_vulkan_win_present(
     size_t light_count,
     PoraVulkanRenderStats *out_stats
 ) {
+#if !PORA_HAS_VULKAN_HEADERS
     (void)win_handle; (void)uniforms; (void)instances; (void)instance_count;
     (void)lights; (void)light_count;
     if (out_stats) {
@@ -2615,13 +4187,80 @@ int32_t pora_vulkan_win_present(
         out_stats->status = -99;
     }
     return -99;
+#else
+    if (win_handle == 0u || !uniforms) {
+        if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status = -1; }
+        return -1;
+    }
+    PoraVkWindow *w = (PoraVkWindow *)(uintptr_t)win_handle;
+
+    if (w->backend_kind == PORA_VK_WIN_BACKEND_HEADLESS) {
+        return vk_render_frame_core(
+            &w->rt, uniforms, instances, instance_count, lights, light_count,
+            w->width, w->height, NULL, VK_NULL_HANDLE, 0u, 0u, VK_NULL_HANDLE, VK_NULL_HANDLE, out_stats
+        );
+    }
+
+    if (w->swapchain_dirty || w->swapchain == VK_NULL_HANDLE) {
+        if (vk_win_recreate_swapchain(w) != 0) {
+            if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status = -32; }
+            return -32;
+        }
+    }
+
+    uint32_t img_idx = 0u;
+    VkResult ar = w->pfn_acquire_next(w->rt.dev, w->swapchain, UINT64_MAX, w->img_avail_sem, VK_NULL_HANDLE, &img_idx);
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+        if (vk_win_recreate_swapchain(w) != 0) return -33;
+        ar = w->pfn_acquire_next(w->rt.dev, w->swapchain, UINT64_MAX, w->img_avail_sem, VK_NULL_HANDLE, &img_idx);
+    }
+    if ((ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) || img_idx >= w->sw_image_count) {
+        if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status = -33; }
+        return -33;
+    }
+
+    VkSemaphore sig_sem = w->render_done_sem[img_idx];
+    int32_t rc = vk_render_frame_core(
+        &w->rt, uniforms, instances, instance_count, lights, light_count,
+        w->sw_w, w->sw_h, NULL, w->sw_images[img_idx], w->sw_w, w->sw_h,
+        w->img_avail_sem, sig_sem, out_stats
+    );
+    if (rc != 0) return rc;
+
+    VkPresentInfoKHR pi = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1u,
+        .pWaitSemaphores = &sig_sem,
+        .swapchainCount = 1u,
+        .pSwapchains = &w->swapchain,
+        .pImageIndices = &img_idx,
+    };
+    VkResult pr = w->pfn_queue_present(w->rt.queue, &pi);
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+        w->swapchain_dirty = 1;
+    }
+    return 0;
+#endif
 }
 
 void pora_vulkan_win_close(uint64_t win_handle) {
+#if !PORA_HAS_VULKAN_HEADERS
     (void)win_handle;
+#else
+    if (win_handle == 0u) return;
+    PoraVkWindow *w = (PoraVkWindow *)(uintptr_t)win_handle;
+    vk_win_cleanup_wsi_and_os(w);
+    free(w);
+#endif
 }
 
 uint32_t pora_vulkan_win_backend_kind(uint64_t win_handle) {
+#if !PORA_HAS_VULKAN_HEADERS
     (void)win_handle;
     return PORA_VK_WIN_BACKEND_NONE;
+#else
+    if (win_handle == 0u) return PORA_VK_WIN_BACKEND_NONE;
+    PoraVkWindow *w = (PoraVkWindow *)(uintptr_t)win_handle;
+    return w->backend_kind;
+#endif
 }

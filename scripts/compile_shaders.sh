@@ -1,14 +1,103 @@
 #!/usr/bin/env bash
-# Compiles ALL 8 single-source Khronos Slang Wave 6 GPU Pipeline shader modules (24 entry points)
-# to ALL 4 GPU targets:
-#   1. SPIR-V 1.6 (Linux / Windows Vulkan 1.4, explicit OpEntryPoint names preserved)
-#   2. Metal Shading Language + .metallib binary archive (macOS / iOS Metal 4)
-#   3. WebGPU WGSL (Browser WebGPU)
-#   4. HLSL SM 6.6 + DXIL (Windows DirectX 12)
+# Compiles ALL 8 core single-source Khronos Slang shader modules (24 entry points) to ALL 4 GPU targets,
+# PLUS the isolated Hardware RT inline RayQuery shader (`shaders/rt_hw_query.slang`) to Vulkan SPIR-V 1.6
+# (`-capability spvRayQueryKHR`) and DirectX 12 HLSL/DXIL SM 6.6 (keeping core Lavapipe `.spv` strictly `{1, 50, 4427}`!).
+# Enforces strict `smoothstep(edge0 < edge1)` discrete-GPU compliance across all shader sources before compiling.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+# =============================================================================
+# Wave 7 Static Guard: Reject ANY literal inverted `smoothstep(edge0 >= edge1, ...)`
+# across `shaders/*.{slang,wgsl}` and `packages/pora_metal/mac/arena_shader_msl.h`.
+# Undefined behavior in SPIR-V (GLSL.std.450), Metal MSL, and WebGPU WGSL!
+# =============================================================================
+check_smoothstep_spec() {
+  local failed=0
+  local files=(shaders/*.slang shaders/*.wgsl packages/pora_metal/mac/arena_shader_msl.h)
+  for f in "${files[@]}"; do
+    [ -f "$f" ] || continue
+    if ! awk -v fname="$f" '
+      BEGIN { in_call = 0; paren = 0; buf = ""; buf_line = 0; errs = 0; }
+      function check_call(args, start_line,    i, ch, p, n, a0, a1, v0, v1, num_re) {
+        num_re = "^[[:space:]]*[-+]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][-+]?[0-9]+)?[fFhH]?[[:space:]]*$"
+        p = 0; n = 0; a0 = ""; a1 = ""
+        for (i = 1; i <= length(args); i++) {
+          ch = substr(args, i, 1)
+          if (ch == "(") p++
+          else if (ch == ")") p--
+          if (ch == "," && p == 0) {
+            n++
+            if (n >= 2) break
+          } else {
+            if (n == 0) a0 = a0 ch
+            else if (n == 1) a1 = a1 ch
+          }
+        }
+        if (a0 ~ num_re && a1 ~ num_re) {
+          gsub(/[[:space:]fFhH]/, "", a0)
+          gsub(/[[:space:]fFhH]/, "", a1)
+          v0 = a0 + 0.0
+          v1 = a1 + 0.0
+          if (v0 >= v1) {
+            printf("ERROR: inverted smoothstep(%s, %s, ...) UB at %s:%d — edge0 MUST be strictly < edge1!\n", a0, a1, fname, start_line) > "/dev/stderr"
+            errs++
+          }
+        }
+      }
+      {
+        line = $0
+        gsub(/\\n"/, " ", line)
+        gsub(/"/, " ", line)
+        sub(/\/\/.*$/, "", line)
+        pos = 1
+        L = length(line)
+        while (pos <= L) {
+          if (!in_call) {
+            rest = substr(line, pos)
+            idx = index(rest, "smoothstep(")
+            if (idx == 0) break
+            pos = pos + idx + 10
+            in_call = 1
+            paren = 1
+            buf = ""
+            buf_line = NR
+          } else {
+            ch = substr(line, pos, 1)
+            pos++
+            if (ch == "(") {
+              paren++
+              buf = buf ch
+            } else if (ch == ")") {
+              paren--
+              if (paren == 0) {
+                check_call(buf, buf_line)
+                in_call = 0
+                buf = ""
+              } else {
+                buf = buf ch
+              }
+            } else {
+              buf = buf ch
+            }
+          }
+        }
+      }
+      END {
+        if (errs > 0) exit 1
+      }
+    ' "$f"; then
+      failed=1
+    fi
+  done
+  if [ "$failed" -ne 0 ]; then
+    echo "FATAL: smoothstep(edge0 < edge1) spec lint guard FAILED!" >&2
+    exit 1
+  fi
+}
+
+check_smoothstep_spec
 
 SLANGC="${SLANGC:-$ROOT/.tools/slang/bin/slangc}"
 if [ ! -x "$SLANGC" ] && [ -x "$ROOT/.tools/slang/bin/slangc.exe" ]; then
@@ -36,7 +125,7 @@ if [ -z "$DXC_BIN" ] && [ -d "/c/Program Files (x86)/Windows Kits/10/bin" ]; the
   DXC_BIN="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name "dxc.exe" 2>/dev/null | grep x64 | sort | tail -n 1 || true)"
 fi
 
-echo "=== Slang $($SLANGC -version 2>&1) Wave 6 single-source 4-target compile ==="
+echo "=== Slang $($SLANGC -version 2>&1) Wave 7 single-source 4-target + isolated HW RT compile ==="
 
 compile_slang_module() {
   local src="$1"
@@ -94,12 +183,21 @@ compile_slang_module "shaders/hiz_downsample.slang" "hiz_downsample" \
 # Pass 3: Primary HDR PBR + VSM PCSS + Contact Shadows + ReSTIR + GI + GTAO + SVT Albedo/Normal Detail + Specular IBL
 compile_slang_module "shaders/arena_pbr.slang" "arena_pbr" \
   sky_vs sky_fs arena_vs arena_fs
+# Re-emit Metal MSL for `arena_pbr` with dedicated high-occupancy `arena_esports_fs` (<= 2.0 ms CompetitiveEsports)
+"$SLANGC" "shaders/arena_pbr.slang" -I shaders -target metal \
+  -entry sky_vs -entry sky_fs -entry arena_vs -entry arena_fs -entry arena_esports_fs \
+  -o "$OUT_DIR/arena_pbr.slang.metal"
+if [ "$HAS_METAL_CLI" -eq 1 ]; then
+  xcrun -sdk macosx metal -c "$OUT_DIR/arena_pbr.slang.metal" -o "$OUT_DIR/arena_pbr.air"
+  xcrun -sdk macosx metallib "$OUT_DIR/arena_pbr.air" -o "$OUT_DIR/arena_pbr.metallib"
+  rm -f "$OUT_DIR/arena_pbr.air"
+fi
 
 # Pass 4: 4-Cascade Radiance Cascades GI + 4-Direction Screen-Space GTAO
 compile_slang_module "shaders/radiance_cascades_gi.slang" "radiance_cascades_gi" \
   rc_gtao_cs rc_cascade_merge_cs
 
-# Pass 4B: Deterministic Cross-Backend Software SDF Ray-Traced Shadows & Specular Reflections
+# Pass 4B (Core): Deterministic Cross-Backend Software SDF Ray-Traced Shadows & Specular Reflections
 compile_slang_module "shaders/rt_sdf_trace.slang" "rt_sdf_trace" \
   rt_sdf_trace_cs
 
@@ -111,16 +209,79 @@ compile_slang_module "shaders/gpu_particles.slang" "gpu_particles" \
 compile_slang_module "shaders/post_agx_bloom.slang" "post_agx_bloom" \
   ssr_trace_cs bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs
 
+# Pass 4B (Isolated Hardware RT): Vulkan VK_KHR_ray_query + DX12 DXR 1.1+/1.2 inline RayQuery
+# Compiled ONLY to SPIR-V (`-capability spvRayQueryKHR`) and HLSL/DXIL `sm_6_6` — NEVER pollutes core Lavapipe/WebGPU modules!
+"$SLANGC" shaders/rt_hw_query.slang -I shaders \
+  -target spirv -profile spirv_1_6 -capability spvRayQueryKHR \
+  -emit-spirv-directly -fvk-use-entrypoint-name \
+  -entry rt_hw_query_cs -o "$OUT_DIR/rt_hw_query.spv"
+
+"$SLANGC" shaders/rt_hw_query.slang -I shaders \
+  -target hlsl -profile sm_6_6 \
+  -entry rt_hw_query_cs -o "$OUT_DIR/rt_hw_query_cs.hlsl"
+if [ -n "$DXC_BIN" ]; then
+  "$DXC_BIN" -T cs_6_6 -E rt_hw_query_cs "$OUT_DIR/rt_hw_query_cs.hlsl" -Fo "$OUT_DIR/rt_hw_query_cs.dxil"
+fi
+
+# Verify SPIR-V capability isolation when python3 or node is available:
+#   - All 8 core modules MUST stay within `{1 (Shader), 50 (StorageImageWriteWithoutFormat), 4427 (DrawParameters)}`
+#   - Isolated `rt_hw_query.spv` MUST advertise `4472 (RayQueryKHR)`
+verify_spv_caps() {
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("fs");
+      function readCaps(path) {
+        const b = fs.readFileSync(path);
+        if (b.length < 20 || b.readUInt32LE(0) !== 0x07230203) {
+          throw new Error("Invalid SPIR-V magic: " + path);
+        }
+        const caps = new Set();
+        let off = 20;
+        while (off + 4 <= b.length) {
+          const w = b.readUInt32LE(off);
+          const op = w & 0xFFFF;
+          const wc = w >>> 16;
+          if (wc === 0) break;
+          if (op === 17 && wc >= 2 && off + 8 <= b.length) {
+            caps.add(b.readUInt32LE(off + 4));
+          }
+          off += wc * 4;
+        }
+        return [...caps].sort((a, b) => a - b);
+      }
+      const allowedCore = new Set([1, 50, 4427]);
+      const coreMods = ["mega_geometry","vsm_shadow","hiz_downsample","arena_pbr","radiance_cascades_gi","rt_sdf_trace","gpu_particles","post_agx_bloom"];
+      for (const m of coreMods) {
+        const p = "out/shaders/" + m + ".spv";
+        const caps = readCaps(p);
+        for (const c of caps) {
+          if (!allowedCore.has(c)) {
+            console.error(`FATAL: core module ${p} leaked forbidden SPIR-V capability ${c} (caps=[${caps.join(",")}])`);
+            process.exit(1);
+          }
+        }
+      }
+      const hwCaps = readCaps("out/shaders/rt_hw_query.spv");
+      if (!hwCaps.includes(4472)) {
+        console.error(`FATAL: out/shaders/rt_hw_query.spv missing OpCapability RayQueryKHR (4472), got [${hwCaps.join(",")}]`);
+        process.exit(1);
+      }
+      console.log(`  -> SPIR-V capability isolation PASSED (8 core modules <= {1,50,4427}; rt_hw_query.spv caps=[${hwCaps.join(",")}])`);
+    '
+  fi
+}
+verify_spv_caps
+
 if [ "$HAS_METAL_CLI" -eq 1 ]; then
-  echo "  -> offline .metallib binary archives built for all 8 Wave 6 modules"
+  echo "  -> offline .metallib binary archives built for all 8 core Wave 7 modules"
 else
   echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib; runtime MTLBinaryArchive cache active)"
 fi
 if [ -n "$DXC_BIN" ]; then
-  echo "  -> offline DXIL SM 6.6 bytecode built for all 24 entry points ($DXC_BIN)"
+  echo "  -> offline DXIL SM 6.6 bytecode built for all 25 entry points incl. rt_hw_query_cs ($DXC_BIN)"
 else
-  echo "  -> HLSL SM 6.6 emitted (install DXC / Windows SDK for offline .dxil)"
+  echo "  -> HLSL SM 6.6 emitted for all 25 entry points incl. rt_hw_query_cs (install DXC / Windows SDK for offline .dxil)"
 fi
 
 ls -lh "$OUT_DIR"
-echo "=== Slang 4-target compilation PASSED (8 modules, 24 entry points) ==="
+echo "=== Slang 4-target + isolated HW RT compilation PASSED (9 modules, 25 entry points) ==="

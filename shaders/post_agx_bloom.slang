@@ -305,10 +305,12 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
     }
 
     uint flags = (uint)u.svt_params.w;
+    bool is_esports = ((flags & 8192u) != 0u);
     float3 hdr = max(scene_col.rgb, float3(0.0, 0.0, 0.0));
 
-    // 0. Clean-room 5-tap RCAS contrast-adaptive sharpening (zero halos/ringing, crisp AAA masonry!)
+    // 0. Clean-room 5-tap RCAS contrast-adaptive sharpening (zero halos/ringing, crisp AAA masonry & esports silhouettes!)
     float sharpen_str = (u.reserved0.y > 0.0001) ? unpack_sharpen_strength(u.reserved0.y) : 0.38;
+    if (is_esports) sharpen_str = max(sharpen_str, 0.58);
     if (sharpen_str > 0.01) {
         uint sw, sh;
         hdr_scene.GetDimensions(sw, sh);
@@ -327,6 +329,13 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
         float3 min5 = min(hdr, min(min(n_c, s_c), min(e_c, w_c)));
         float3 max5 = max(hdr, max(max(n_c, s_c), max(e_c, w_c)));
         hdr = clamp((hdr + w_rcas * (n_c + s_c + e_c + w_c)) / max(1.0 + 4.0 * w_rcas, 0.25), min5 * 0.90, max5 * 1.10);
+    }
+
+    // Wave 7 CompetitiveEsports fast path: skip SSR, 8-step volumetric fog/god-rays, Dual-Kawase bloom & vignette!
+    if (is_esports) {
+        float exposure = (u.post_params.x > 0.01) ? u.post_params.x : max(u.sky_horizon_exp.w, 1.0);
+        float3 srgb = agx_tonemap_srgb(hdr * (exposure * 1.24));
+        return float4(srgb, 1.0);
     }
 
     // 1. Composite Half-Res Hi-Z Screen-Space Reflections on Wet Cobblestone Puddles & Ceramite Armor
