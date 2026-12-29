@@ -37,6 +37,11 @@ test "web bridge exports step, extract POD buffers, and report HUD stats cleanly
     let em_buf = Vec.filled<f32>(16u64 * 8u64, 0.0f32)
     let em_h = pora_web.pora_web_create(2026u32, 16u32)
     assert pora_web.pora_web_copy_particle_emitters(em_h, mut em_buf.slice_mut(0u64, em_buf.len())) == 7u32
+    let bone_buf = Vec.filled<f32>(12u64, 0.0f32)
+    assert pora_web.pora_web_copy_bone_palettes(em_h, mut bone_buf.slice_mut(0u64, 12u64)) == 1u32
+    assert bone_buf[0] == 1.0f32 && bone_buf[5] == 1.0f32 && bone_buf[10] == 1.0f32
+    let sdf_buf = Vec.filled<f32>(128u64 * 8u64, 0.0f32)
+    assert pora_web.pora_web_copy_sdf_occluders(em_h, mut sdf_buf.slice_mut(0u64, sdf_buf.len())) >= 16u32
     assert pora_web.pora_web_destroy(em_h) == 1u32
 }
 
@@ -56,7 +61,14 @@ test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI 
     assert pora_web.pora_web_copy_mesh_pool_indices(mp, mut idxs.slice_mut(0u64, idxs.len())) == counts[1]
     assert pora_web.pora_web_copy_mesh_pool_descriptors(mp, mut descs.slice_mut(0u64, descs.len())) == counts[3]
     assert pora_web.pora_web_copy_mesh_pool_clusters(mp, mut clusts.slice_mut(0u64, clusts.len())) == counts[2]
+    let sw_buf = Vec.filled<u32>(counts[0].to_u64() * 8u64, 0u32)
+    let sw_cnt = pora_web.pora_web_copy_skin_weights(mp, mut sw_buf.slice_mut(0u64, sw_buf.len()))
+    assert sw_cnt == 0u32 || sw_cnt == counts[0]
     assert pora_web.pora_web_mesh_pool_destroy(mp) == 1u32
+
+    let sc_buf = Vec.filled<f32>(3u64, 0.0f32)
+    assert pora_web.pora_web_coop_script_input(1u32, 0u32, 10u32, mut sc_buf.slice_mut(0u64, 3u64)) == 3u32
+    assert sc_buf[2] == 3.0f32 // BTN_FIRE | BTN_DASH on tick 10 for slot 0
 
     // 2. Room code + 2-player co-op rollback + wire packet exchange + checksum parity + delta snapshot
     let rc = Vec.filled<u8>(9u64, 0u8)
@@ -119,6 +131,8 @@ test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI 
     assert pora_web.pora_web_coop_copy_dynamic_meshes(h0, mut dyn_v.slice_mut(0u64, dyn_v.len())) == 752u32
     let cem = Vec.filled<f32>(16u64 * 8u64, 0.0f32)
     assert pora_web.pora_web_coop_copy_particle_emitters(h0, mut cem.slice_mut(0u64, cem.len())) >= 6u32
+    let csdf = Vec.filled<f32>(128u64 * 8u64, 0.0f32)
+    assert pora_web.pora_web_coop_copy_sdf_occluders(h0, mut csdf.slice_mut(0u64, csdf.len())) >= 16u32
     let metrics = Vec.filled<f32>(16u64, 0.0f32)
     assert pora_web.pora_web_coop_metrics(h0, -1.0f32, -1.0f32, -1.0f32, 2u32, 1u32, mut metrics.slice_mut(0u64, 16u64)) == 16u32
     assert metrics[1] == 40.0f32 && metrics[2] >= 1.0f32

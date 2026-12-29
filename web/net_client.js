@@ -10,7 +10,8 @@ export const TRANSPORT_WS_RELAY = 3;
 
 export class PoraNetClient {
   constructor(opts = {}) {
-    this.wsUrl = opts.wsUrl || `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+    const rawWsUrl = typeof opts.wsUrl === "string" ? opts.wsUrl.trim() : "";
+    this.wsUrl = rawWsUrl || `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
     this.transportPref = opts.transportPref || "auto"; // "auto" | "webrtc" | "relay"
     this.onStateChange = opts.onStateChange || (() => {});
     this.onBinaryPacket = opts.onBinaryPacket || (() => {});

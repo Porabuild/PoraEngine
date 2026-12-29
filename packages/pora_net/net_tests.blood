@@ -478,3 +478,28 @@ test "rfc6455_ws_codec_handshake_test_vector_zero_alloc_and_fuzz_hardening" {
     let ev_huge = ws_parse_lobby_event(huge_msg)
     assert(ev_huge.kind == .StartMatch && ev_huge.seed == std.u32.MAX && ev_huge.slot == 255u8 && ev_huge.peers == 255u8)
 }
+
+test "shared_coop_script_soak_v1_determinism_and_aliases" {
+    assert(CoopScriptKind.from_name("soak_v1") == .SoakV1)
+    assert(CoopScriptKind.from_name("soak") == .SoakV1)
+    assert(CoopScriptKind.from_name("combat") == .SoakV1)
+    assert(CoopScriptKind.from_name("circle") == .Circle)
+    assert(CoopScriptKind.from_name("none") == .None)
+    assert(CoopScriptKind.SoakV1.to_name() == "soak_v1")
+
+    let p0 = RollbackPeer.new_seeded(0u8, 2026u64)
+    let p1 = RollbackPeer.new_seeded(1u8, 2026u64)
+    for t in 0..300u32 {
+        let f0 = coop_script_input(.SoakV1, 0u8, t)
+        let f1 = coop_script_input(.SoakV1, 1u8, t)
+        if (t % 40u32) == 10u32 { assert(f0.dash()) }
+        if (t % 55u32) == 20u32 { assert(f1.dash()) }
+        let pkt0 = p0.advance_local_tick(f0)
+        let pkt1 = p1.advance_local_tick(f1)
+        p1.receive_remote_packet_with_ack(pkt0, p0.confirmed_tick)
+        p0.receive_remote_packet_with_ack(pkt1, p1.confirmed_tick)
+    }
+    assert(p0.confirmed_tick == 300u32 && p1.confirmed_tick == 300u32)
+    assert(p0.state.checksum() == p1.state.checksum())
+    assert(p0.state.coop_kills > 0u32 && p0.state.coop_score > 0u32)
+}

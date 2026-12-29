@@ -29,6 +29,8 @@ const PORA_FLAG_RT_SHADOWS_REFL = 2048;
 const PORA_FLAG_HW_RT_ACTIVE = 4096;
 const MAX_GPU_PARTICLES = 4096;
 const MAX_PARTICLE_EMITTERS = 16;
+const MAX_SKIN_BONES = 4096;
+const MAX_SDF_OCCLUDERS = 128;
 const RESTIR_COLS = 120;
 const RESTIR_ROWS = 68;
 const RESTIR_TILES = RESTIR_COLS * RESTIR_ROWS;
@@ -189,11 +191,17 @@ function uploadWasmMeshPool(device, ex) {
   const ixPtr = ex.blood_alloc(Math.max(1, nIdxs) * 4, 16) >>> 0;
   const dPtr = ex.blood_alloc(Math.max(1, nMeshes) * 8 * 4, 16) >>> 0;
   const cPtr = ex.blood_alloc(Math.max(1, nClusters) * 16 * 4, 16) >>> 0;
+  const swPtr = typeof ex.pora_web_copy_skin_weights === "function"
+    ? (ex.blood_alloc(Math.max(1, nVerts) * 8 * 4, 16) >>> 0)
+    : 0;
 
   ex.pora_web_copy_mesh_pool_vertices(poolH, vPtr, nVerts * 8);
   ex.pora_web_copy_mesh_pool_indices(poolH, ixPtr, nIdxs);
   ex.pora_web_copy_mesh_pool_descriptors(poolH, dPtr, nMeshes * 8);
   ex.pora_web_copy_mesh_pool_clusters(poolH, cPtr, nClusters * 16);
+  const skinWeightCount = swPtr !== 0
+    ? (ex.pora_web_copy_skin_weights(poolH, swPtr, nVerts * 8) >>> 0)
+    : 0;
 
   const mem = ex.memory.buffer;
   const vertsF32 = new Float32Array(mem, vPtr, nVerts * 8);
@@ -219,6 +227,15 @@ function uploadWasmMeshPool(device, ex) {
   });
   device.queue.writeBuffer(clusterBuf, 0, clustersF32);
 
+  const skinWeightBuf = device.createBuffer({
+    size: Math.max(32, nVerts * 32),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  if (skinWeightCount > 0) {
+    const swU32 = new Uint32Array(mem, swPtr, skinWeightCount * 8);
+    device.queue.writeBuffer(skinWeightBuf, 0, swU32);
+  }
+
   const ranges = [];
   for (let m = 0; m < nMeshes; m++) {
     ranges.push({
@@ -233,7 +250,10 @@ function uploadWasmMeshPool(device, ex) {
   }
 
   ex.pora_web_mesh_pool_destroy(poolH);
-  return { vBuf, idxBuf, clusterBuf, ranges, meshCount: nMeshes, vertexCount: nVerts, indexCount: nIdxs, clusterCount: nClusters };
+  return {
+    vBuf, idxBuf, clusterBuf, skinWeightBuf, skinWeightCount,
+    ranges, meshCount: nMeshes, vertexCount: nVerts, indexCount: nIdxs, clusterCount: nClusters,
+  };
 }
 
 // =============================================================================
@@ -324,21 +344,23 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
   const instBuf = device.createBuffer({ size: instBufBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const lightBuf = device.createBuffer({ size: MAX_LIGHTS * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 
-  // Check `/api/shaders` (200 JSON, zero 404 console noise) to detect Wave 4 (6-mod) / Wave 5 (7-mod) Slang WGSL
+  // Check `/api/shaders` (200 JSON, zero 404 console noise) to detect Wave 4 / Wave 5 / Wave 6 Slang WGSL
   let v4Shaders = null;
   if (wantV4) {
     let v4Ready = false;
     let hasParticlesShader = false;
+    let hasRtSdfShader = false;
     try {
       const probe = await fetch("/api/shaders");
       if (probe.ok) {
         const info = await probe.json();
         v4Ready = Boolean(info && info.v4Ready);
         hasParticlesShader = Boolean(info && info.hasParticles);
+        hasRtSdfShader = Boolean(info && info.hasRtSdf);
       }
     } catch {}
     if (v4Ready) {
-      const [megaWgsl, vsmWgsl, hizWgsl, arenaWgsl, giWgsl, postWgsl, particleWgsl] = await Promise.all([
+      const [megaWgsl, vsmWgsl, hizWgsl, arenaWgsl, giWgsl, postWgsl, particleWgsl, rtSdfWgsl] = await Promise.all([
         fetchTextIfOk("../out/shaders/mega_geometry.slang.wgsl"),
         fetchTextIfOk("../out/shaders/vsm_shadow.slang.wgsl"),
         fetchTextIfOk("../out/shaders/hiz_downsample.slang.wgsl"),
@@ -346,21 +368,22 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
         fetchTextIfOk("../out/shaders/radiance_cascades_gi.slang.wgsl"),
         fetchTextIfOk("../out/shaders/post_agx_bloom.slang.wgsl"),
         hasParticlesShader ? fetchTextIfOk("../out/shaders/gpu_particles.slang.wgsl") : Promise.resolve(null),
+        hasRtSdfShader ? fetchTextIfOk("../out/shaders/rt_sdf_trace.slang.wgsl") : Promise.resolve(null),
       ]);
       if (megaWgsl && vsmWgsl && hizWgsl && arenaWgsl && giWgsl && postWgsl) {
-        v4Shaders = { megaWgsl, vsmWgsl, hizWgsl, arenaWgsl, giWgsl, postWgsl, particleWgsl };
+        v4Shaders = { megaWgsl, vsmWgsl, hizWgsl, arenaWgsl, giWgsl, postWgsl, particleWgsl, rtSdfWgsl };
       }
     }
   }
 
   const linearClamp = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
-  const make1x1Rgba16f = () => {
+  const make1x1Rgba16f = (r = 0, g = 0, b = 0, a = 0) => {
     const t = device.createTexture({
       size: [1, 1],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    device.queue.writeTexture({ texture: t }, new Uint16Array([0, 0, 0, 0]), { bytesPerRow: 256 }, [1, 1]);
+    device.queue.writeTexture({ texture: t }, new Uint16Array([r, g, b, a]), { bytesPerRow: 256 }, [1, 1]);
     return t;
   };
   const make1x1Rgba8 = (r, g, b, a) => {
@@ -368,7 +391,9 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
     device.queue.writeTexture({ texture: t }, new Uint8Array([r, g, b, a]), { bytesPerRow: 256 }, [1, 1]);
     return t;
   };
-  const fallbackBlack16f = make1x1Rgba16f();
+  const fallbackBlack16f = make1x1Rgba16f(0, 0, 0, 0);
+  // Locked Wave 6 t10 neutral RT fallback: RGBA16F(0.0, 0.0, 0.0, 1.0) -> 0x3C00 = f16(1.0)
+  const fallbackRt16f = make1x1Rgba16f(0, 0, 0, 0x3C00);
   const activeSvtAtlasTex = svtAtlas ? svtAtlas.atlasTex : make1x1Rgba8(200, 200, 200, 255);
   const activeSvtIndirTex = svtAtlas ? svtAtlas.indirTex : make1x1Rgba8(0, 0, 0, 0);
   // Locked Wave 5 t9 neutral fallback: RGBA8(128, 128, 255, 128) -> N=(0,0,1), cavity=1.0, wear=0.0
@@ -386,6 +411,30 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       const hasSsrPass = v4Shaders.postWgsl.includes("fn ssr_trace_cs");
       const hasParticlesPass = Boolean(v4Shaders.particleWgsl);
       const partMod = hasParticlesPass ? device.createShaderModule({ code: v4Shaders.particleWgsl }) : null;
+
+      // Wave 6 GPU Skinning (`t11` skin_weights, `t12` bone_palettes) & Pass 4B SW SDF RT (`t10`)
+      const hasVsmSkinSlots = v4Shaders.vsmWgsl.includes("skin_weights") && v4Shaders.vsmWgsl.includes("bone_palettes");
+      const hasArenaSkinSlots = v4Shaders.arenaWgsl.includes("skin_weights") && v4Shaders.arenaWgsl.includes("bone_palettes");
+      const hasArenaRtSlot = v4Shaders.arenaWgsl.includes("rt_shadow_refl_tex");
+      const hasRtSdfPass = Boolean(v4Shaders.rtSdfWgsl) && v4Shaders.rtSdfWgsl.includes("fn rt_sdf_trace_cs") && hasArenaRtSlot;
+      const rtSdfMod = hasRtSdfPass ? device.createShaderModule({ code: v4Shaders.rtSdfWgsl }) : null;
+
+      const bonePaletteBuf = device.createBuffer({
+        size: MAX_SKIN_BONES * 48,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const initBones = new Float32Array(MAX_SKIN_BONES * 12);
+      for (let bi = 0; bi < MAX_SKIN_BONES; bi++) {
+        initBones[bi * 12 + 0] = 1.0;
+        initBones[bi * 12 + 5] = 1.0;
+        initBones[bi * 12 + 10] = 1.0;
+      }
+      device.queue.writeBuffer(bonePaletteBuf, 0, initBones);
+
+      const sdfOccluderBuf = device.createBuffer({
+        size: MAX_SDF_OCCLUDERS * 32,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
 
       // Wave 5 GPU Particle System buffers (4,096 x 48B particles + 16 x 32B emitters + 32B sim uniform)
       const partSimUniformBuf = hasParticlesPass ? device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }) : null;
@@ -453,20 +502,27 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
         ],
       });
 
-      // Pass 1: 2048^2 VSM Depth Atlas (dynamic offset on binding 1 so iid == 0..counts[m]-1!)
-      const vsmBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
-          { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
-        ],
-      });
-      const vsmBg = device.createBindGroup({
-        layout: vsmBgl,
-        entries: [
-          { binding: 0, resource: { buffer: uniformBuf } },
-          { binding: 1, resource: { buffer: instBuf, offset: 0, size: instSliceBytes } },
-        ],
-      });
+      // Pass 1: 2048^2 VSM Depth Atlas (dynamic offset on binding 1; optional Wave 6 t11/t12 skinning)
+      const vsmBglEntries = [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
+      ];
+      const vsmBgEntries = [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 1, resource: { buffer: instBuf, offset: 0, size: instSliceBytes } },
+      ];
+      if (hasVsmSkinSlots) {
+        vsmBglEntries.push(
+          { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+          { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+        );
+        vsmBgEntries.push(
+          { binding: 11, resource: { buffer: meshPool.skinWeightBuf } },
+          { binding: 12, resource: { buffer: bonePaletteBuf } },
+        );
+      }
+      const vsmBgl = device.createBindGroupLayout({ entries: vsmBglEntries });
+      const vsmBg = device.createBindGroup({ layout: vsmBgl, entries: vsmBgEntries });
       const vsmPso = device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [vsmBgl] }),
         vertex: { module: vsmMod, entryPoint: "vsm_depth_vs", buffers: vtxBufLayout },
@@ -482,8 +538,28 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       });
 
       // Pass 2: 1x D32F Depth Prepass (reusing arena_vs with fragment omitted!) + Hi-Z + VSM Feedback
+      const dpBglEntries = [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
+      ];
+      const dpBgEntries = [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 1, resource: { buffer: instBuf, offset: 0, size: instSliceBytes } },
+      ];
+      if (hasArenaSkinSlots) {
+        dpBglEntries.push(
+          { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+          { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+        );
+        dpBgEntries.push(
+          { binding: 11, resource: { buffer: meshPool.skinWeightBuf } },
+          { binding: 12, resource: { buffer: bonePaletteBuf } },
+        );
+      }
+      const dpBgl = device.createBindGroupLayout({ entries: dpBglEntries });
+      const dpBg = device.createBindGroup({ layout: dpBgl, entries: dpBgEntries });
       const dpPso = device.createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [vsmBgl] }),
+        layout: device.createPipelineLayout({ bindGroupLayouts: [dpBgl] }),
         vertex: { module: arenaMod, entryPoint: "arena_vs", buffers: vtxBufLayout },
         primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
         depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less-equal" },
@@ -578,7 +654,26 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
         compute: { module: giMod, entryPoint: "rc_cascade_merge_cs" },
       });
 
-      // Pass 5: 4x MSAA FP16 HDR Primary PBR Shading Pass (VSM + ReSTIR + GI + GTAO + SVT Albedo & t9 Normal)
+      // Pass 4B (Wave 6): Deterministic Software SDF RT Shadows & Glossy Reflections (half-res RGBA16F)
+      let rtSdfBgl = null, rtSdfPso = null;
+      if (hasRtSdfPass && rtSdfMod) {
+        rtSdfBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+            { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+            { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+          ],
+        });
+        rtSdfPso = device.createComputePipeline({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [rtSdfBgl] }),
+          compute: { module: rtSdfMod, entryPoint: "rt_sdf_trace_cs" },
+        });
+      }
+
+      // Pass 5: 4x MSAA FP16 HDR Primary PBR Shading Pass (VSM + ReSTIR + GI + GTAO + SVT Albedo & t9 Normal + W6 t10 RT + t11/t12 Skinning)
       const pbrEntries = [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
@@ -592,6 +687,15 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       ];
       if (hasSvtNormalSlot) {
         pbrEntries.push({ binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } });
+      }
+      if (hasArenaRtSlot) {
+        pbrEntries.push({ binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } });
+      }
+      if (hasArenaSkinSlots) {
+        pbrEntries.push(
+          { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+          { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+        );
       }
       const pbrBgl = device.createBindGroupLayout({ entries: pbrEntries });
       const pbrPl = device.createPipelineLayout({ bindGroupLayouts: [pbrBgl] });
@@ -718,10 +822,10 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       let rtW = 0, rtH = 0;
       let hdrMsaaTex = null, depthMsaaTex = null, sceneDepthTex = null;
       let hdrTex = [null, null];
-      let giAoRawTex = null, giAoMergedTex = null, ssrTex = null;
+      let giAoRawTex = null, giAoMergedTex = null, rtShadowReflTex = null, ssrTex = null;
       let bloomDown = [], bloomUp = [];
       let hizBg = null, vsmFbBg = null, partSimBg = null, partDrawBg = null;
-      let rcGtaoBg = [null, null], rcMergeBg = null, pbrBg = null;
+      let rcGtaoBg = [null, null, null], rcMergeBg = null, rtSdfBg = [null, null, null], pbrBg = null;
       let ssrBgs = [null, null], bloomDownBgs = [[], []], bloomUpBgs = [], postBgs = [null, null];
       let hdrSlot = 0, hasPrevFrame = false, frameSeq = 0;
 
@@ -731,7 +835,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       const destroySized = () => {
         hdrMsaaTex?.destroy(); depthMsaaTex?.destroy(); sceneDepthTex?.destroy();
         hdrTex[0]?.destroy(); hdrTex[1]?.destroy();
-        giAoRawTex?.destroy(); giAoMergedTex?.destroy(); ssrTex?.destroy();
+        giAoRawTex?.destroy(); giAoMergedTex?.destroy(); rtShadowReflTex?.destroy(); ssrTex?.destroy();
         for (const t of bloomDown) t?.destroy();
         for (const t of bloomUp) t?.destroy();
         bloomDown = []; bloomUp = [];
@@ -740,6 +844,10 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       return {
         isV4: true,
         isV5: hasSvtNormalSlot || hasParticlesPass || hasSsrPass,
+        isV6: hasArenaSkinSlots && hasRtSdfPass,
+        hasGpuSkinning: hasArenaSkinSlots,
+        hasRtSdfPass,
+        rtMode: hasRtSdfPass ? 1 : 0,
         uniformBuf,
         instBuf,
         lightBuf,
@@ -787,6 +895,13 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             size: [hw, hh], format: hdrFormat,
             usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
           });
+          if (hasRtSdfPass) {
+            rtShadowReflTex = device.createTexture({
+              size: [Math.max(1, (w + 1) >> 1), Math.max(1, (h + 1) >> 1)],
+              format: hdrFormat,
+              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+            });
+          }
           if (hasSsrPass) {
             ssrTex = device.createTexture({
               size: [hw, hh], format: hdrFormat,
@@ -868,6 +983,19 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
               { binding: 4, resource: giAoMergedTex.createView() },
             ],
           });
+          if (hasRtSdfPass && rtSdfBgl && rtShadowReflTex) {
+            rtSdfBg = [fallbackBlack16f, hdrTex[0], hdrTex[1]].map((prevT) => device.createBindGroup({
+              layout: rtSdfBgl,
+              entries: [
+                { binding: 0, resource: { buffer: uniformBuf } },
+                { binding: 1, resource: sceneDepthTex.createView() },
+                { binding: 2, resource: prevT.createView() },
+                { binding: 3, resource: { buffer: sdfOccluderBuf } },
+                { binding: 4, resource: { buffer: lightBuf } },
+                { binding: 5, resource: rtShadowReflTex.createView() },
+              ],
+            }));
+          }
           const pbrBgEntries = [
             { binding: 0, resource: { buffer: uniformBuf } },
             { binding: 1, resource: { buffer: instBuf, offset: 0, size: instSliceBytes } },
@@ -881,6 +1009,15 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           ];
           if (hasSvtNormalSlot) {
             pbrBgEntries.push({ binding: 9, resource: activeSvtNormalTex.createView() });
+          }
+          if (hasArenaRtSlot) {
+            pbrBgEntries.push({ binding: 10, resource: (rtShadowReflTex || fallbackRt16f).createView() });
+          }
+          if (hasArenaSkinSlots) {
+            pbrBgEntries.push(
+              { binding: 11, resource: { buffer: meshPool.skinWeightBuf } },
+              { binding: 12, resource: { buffer: bonePaletteBuf } },
+            );
           }
           pbrBg = device.createBindGroup({ layout: pbrBgl, entries: pbrBgEntries });
 
@@ -964,14 +1101,25 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             postBgs[s] = device.createBindGroup({ layout: postBgl, entries: pEntries });
           }
         },
-        render(ctx, uView, sortedScratch, copiedInst, lView, counts, offsets, emitterView = null, emitterCount = 0) {
-          // Stamp exact active Wave 4/5 render_flags matching Metal 4 / Vulkan 1.4 / DX12
+        render(ctx, uView, sortedScratch, copiedInst, lView, counts, offsets, emitterView = null, emitterCount = 0, boneView = null, boneCount = 0, sdfView = null, sdfCount = 0) {
+          // Stamp exact active Wave 4/5/6 render_flags matching Metal 4 / Vulkan 1.4 / DX12
           const activeFlags = PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR
             | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST
             | (svtAtlas ? PORA_FLAG_SVT_ATLAS : 0)
             | (hasSvtNormalSlot && svtAtlas?.normalTex ? PORA_FLAG_SVT_NORMAL : 0)
             | (hasParticlesPass ? PORA_FLAG_GPU_PARTICLES : 0)
-            | (hasSsrPass ? PORA_FLAG_SSR : 0);
+            | (hasSsrPass ? PORA_FLAG_SSR : 0)
+            | (hasArenaSkinSlots ? PORA_FLAG_GPU_SKINNING : 0)
+            | (hasRtSdfPass ? PORA_FLAG_RT_SHADOWS_REFL : 0);
+          const clampedBones = Math.min(boneCount, MAX_SKIN_BONES);
+          if (boneView && clampedBones > 0) {
+            device.queue.writeBuffer(bonePaletteBuf, 0, boneView, 0, clampedBones * 12);
+          }
+          const clampedSdf = Math.min(sdfCount, MAX_SDF_OCCLUDERS);
+          if (sdfView && clampedSdf > 0) {
+            device.queue.writeBuffer(sdfOccluderBuf, 0, sdfView, 0, clampedSdf * 8);
+          }
+
           const uCopy = new Float32Array(uView);
           uCopy[56] = rtW;
           uCopy[57] = rtH;
@@ -980,7 +1128,12 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             uCopy[73] = svtAtlas.tilePx;
           }
           uCopy[75] = activeFlags;
-          uCopy[79] = meshPool.meshCount;
+          if (hasRtSdfPass) {
+            const rtReflQ = Math.round(0.72 * 255) & 0xFF;
+            uCopy[79] = (meshPool.meshCount & 0xFF) | ((clampedSdf & 0xFF) << 8) | (rtReflQ << 16);
+          } else {
+            uCopy[79] = meshPool.meshCount;
+          }
           device.queue.writeBuffer(uniformBuf, 0, uCopy);
 
           const clampedEmitters = Math.min(emitterCount, MAX_PARTICLE_EMITTERS);
@@ -1084,7 +1237,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           dpPass.setIndexBuffer(meshPool.idxBuf, "uint32");
           for (let m = 0; m < meshPool.meshCount; m++) {
             if (counts[m] === 0) continue;
-            dpPass.setBindGroup(0, vsmBg, [bucketByteOffsets[m]]);
+            dpPass.setBindGroup(0, dpBg, [bucketByteOffsets[m]]);
             dpPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
           }
           dpPass.end();
@@ -1116,6 +1269,17 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           c2.setPipeline(rcMergePso);
           c2.setBindGroup(0, rcMergeBg);
           c2.dispatchWorkgroups(gw, gh, 1);
+
+          // Pass 4B (Wave 6): Deterministic Software SDF RT Shadows & Glossy Reflections (half-res)
+          if (hasRtSdfPass && rtSdfPso && rtSdfBg[prevHdrIdx] && rtShadowReflTex) {
+            c2.setPipeline(rtSdfPso);
+            c2.setBindGroup(0, rtSdfBg[prevHdrIdx]);
+            c2.dispatchWorkgroups(
+              Math.ceil(rtShadowReflTex.width / 8),
+              Math.ceil(rtShadowReflTex.height / 8),
+              1,
+            );
+          }
           c2.end();
 
           // Pass 5: 4x MSAA FP16 HDR Primary PBR Pass
@@ -1327,8 +1491,18 @@ async function boot() {
   const captureMode = params.get("capture") === "1";
   const hideHudParam = params.get("hud") === "0";
   const roomParam = params.get("room");
+  const lobbyParam = params.get("lobby") || "";
   const transportPref = params.get("transport") || "auto";
-  const scriptTicksParam = Math.max(0, Number(params.get("script_ticks") ?? 0) | 0);
+  const coopScriptParam = (params.get("coopScript") || params.get("coop_script") || "").trim().toLowerCase();
+  const scriptTicksParam = Math.max(
+    0,
+    Number(params.get("coopTicks") ?? params.get("coop_ticks") ?? params.get("script_ticks") ?? 0) | 0,
+  );
+  const COOP_SCRIPT_IDS = { none: 0, soak_v1: 1, soak: 1, combat: 1, circle: 2 };
+  const resolvedCoopScriptId = coopScriptParam
+    ? (COOP_SCRIPT_IDS[coopScriptParam] ?? 0)
+    : (scriptTicksParam > 0 ? 1 : 0);
+  const resolvedCoopScriptName = resolvedCoopScriptId === 1 ? "soak_v1" : resolvedCoopScriptId === 2 ? "circle" : "none";
   const wantV4 = params.get("v4") !== "0";
   const seed = Number(params.get("seed") ?? 2026);
   const initialEnemies = Number(params.get("enemies") ?? 260);
@@ -1395,6 +1569,9 @@ async function boot() {
   const csPtr = ex.blood_alloc(4 * 4, 16) >>> 0;
   const dynVPtr = ex.blood_alloc(DYN_MESH_VERTS * 8 * 4, 16) >>> 0;
   const emPtr = ex.blood_alloc(MAX_PARTICLE_EMITTERS * 8 * 4, 16) >>> 0;
+  const bonePtr = ex.blood_alloc(MAX_SKIN_BONES * 12 * 4, 16) >>> 0;
+  const sdfPtr = ex.blood_alloc(MAX_SDF_OCCLUDERS * 8 * 4, 16) >>> 0;
+  const scriptInPtr = ex.blood_alloc(4 * 4, 16) >>> 0;
 
   const meshPool = uploadWasmMeshPool(device, ex);
   const svtAtlas = uploadWasmSvtAtlas(device, ex);
@@ -1442,12 +1619,14 @@ async function boot() {
   const offsets = new Uint32Array(MAX_MESH_ASSETS);
   const cursor = new Uint32Array(MAX_MESH_ASSETS);
 
-  const renderCopiedBuffers = (copiedInst, copiedLights, copiedEmitters = 0) => {
+  const renderCopiedBuffers = (copiedInst, copiedLights, copiedEmitters = 0, copiedBones = 0, copiedSdfs = 0) => {
     const memBuf = ex.memory.buffer;
     const uView = new Float32Array(memBuf, uPtr, UNIFORM_FLOATS);
     const iView = new Float32Array(memBuf, iPtr, copiedInst * 16);
     const lView = new Float32Array(memBuf, lPtr, Math.max(1, copiedLights) * 8);
     const emView = copiedEmitters > 0 ? new Float32Array(memBuf, emPtr, copiedEmitters * 8) : null;
+    const boneView = copiedBones > 0 ? new Float32Array(memBuf, bonePtr, copiedBones * 12) : null;
+    const sdfView = copiedSdfs > 0 ? new Float32Array(memBuf, sdfPtr, copiedSdfs * 8) : null;
 
     counts.fill(0, 0, meshPool.meshCount);
     for (let i = 0; i < copiedInst; i++) {
@@ -1468,7 +1647,10 @@ async function boot() {
       sortedScratch.set(iView.subarray(i * 16, i * 16 + 16), dst);
     }
 
-    backend.render(ctx, uView, sortedScratch, copiedInst, lView, counts, offsets, emView, copiedEmitters);
+    backend.render(
+      ctx, uView, sortedScratch, copiedInst, lView, counts, offsets,
+      emView, copiedEmitters, boneView, copiedBones, sdfView, copiedSdfs,
+    );
   };
 
   const syncDynamicMeshes = (gameHandle, isCoop = false) => {
@@ -1491,8 +1673,14 @@ async function boot() {
     const copiedEmitters = typeof ex.pora_web_copy_particle_emitters === "function"
       ? (ex.pora_web_copy_particle_emitters(game, emPtr, MAX_PARTICLE_EMITTERS * 8) >>> 0)
       : 0;
+    const copiedBones = typeof ex.pora_web_copy_bone_palettes === "function"
+      ? (ex.pora_web_copy_bone_palettes(game, bonePtr, MAX_SKIN_BONES * 12) >>> 0)
+      : 0;
+    const copiedSdfs = typeof ex.pora_web_copy_sdf_occluders === "function"
+      ? (ex.pora_web_copy_sdf_occluders(game, sdfPtr, MAX_SDF_OCCLUDERS * 8) >>> 0)
+      : 0;
     ex.pora_web_hud_stats(game, sPtr, 8);
-    renderCopiedBuffers(copiedInst, copiedLights, copiedEmitters);
+    renderCopiedBuffers(copiedInst, copiedLights, copiedEmitters, copiedBones, copiedSdfs);
     const sView = new Uint32Array(ex.memory.buffer, sPtr, 8);
     return { copiedInst, copiedLights, sView };
   };
@@ -1527,6 +1715,10 @@ async function boot() {
       meshPoolMeshes: meshPool.meshCount,
       v4Pipeline: backend.isV4,
       v5Pipeline: Boolean(backend.isV5),
+      v6Pipeline: Boolean(backend.isV6),
+      hasGpuSkinning: Boolean(backend.hasGpuSkinning),
+      hasRtSdfPass: Boolean(backend.hasRtSdfPass),
+      rtMode: backend.rtMode || 0,
     };
     return;
   }
@@ -1538,11 +1730,13 @@ async function boot() {
   let coopActive = false;
   let coopMatchRunning = false;
   let coopTargetTicks = scriptTicksParam; // 0 = unlimited live play; >0 = scripted deterministic test run
-  let coopScriptMode = scriptTicksParam > 0;
+  let coopScriptMode = resolvedCoopScriptId > 0 || scriptTicksParam > 0;
+  let coopScriptId = resolvedCoopScriptId > 0 ? resolvedCoopScriptId : 1;
   let coopAccum = 0;
   let coopLastPingMs = 0;
   let coopLastAuditTick = 0;
   let coopRenderConfirmed = false;
+  let coopFinalAckBursts = 0;
   let netState = null;
 
   const elIdle = document.getElementById("coop-idle");
@@ -1578,6 +1772,7 @@ async function boot() {
     coopLastAuditTick = 0;
     coopLastPingMs = performance.now();
     coopRenderConfirmed = false;
+    coopFinalAckBursts = 0;
   };
 
   const sendWasmPacket = (ptr, byteLen) => {
@@ -1588,6 +1783,7 @@ async function boot() {
   };
 
   const netClient = new PoraNetClient({
+    wsUrl: lobbyParam || undefined,
     transportPref,
     onStateChange: (st) => {
       netState = st;
@@ -1669,8 +1865,17 @@ async function boot() {
     netClient.joinRoom(roomParam, seed).catch((e) => setCoopMsg(String(e)));
   }
 
-  // Deterministic scripted input generator for automated 2-browser harsh-network verification
+  // Deterministic scripted input generator (shares exact Pure-Blood `pora_net.coop_script_analog` with Native `pora play`!)
   const getScriptedInput = (slot, tick) => {
+    if (typeof ex.pora_web_coop_script_input === "function") {
+      ex.pora_web_coop_script_input(coopScriptId, slot >>> 0, tick >>> 0, scriptInPtr, 3);
+      const v = new Float32Array(ex.memory.buffer, scriptInPtr, 3);
+      return { mx: v[0], mz: v[1], buttons: Math.round(v[2]) };
+    }
+    if (coopScriptId === 2) {
+      const a = tick * 0.06 + (slot === 0 ? 0 : Math.PI);
+      return { mx: Math.cos(a), mz: Math.sin(a), buttons: 2 };
+    }
     if (slot === 0) {
       const a = tick * 0.08;
       const dash = (tick % 40) === 10 ? 1 : 0;
@@ -1710,6 +1915,7 @@ async function boot() {
       transportName: netClient.transportName(),
       dcOpen: netClient.dcOpen,
       localTick: Math.round(m[0]),
+      tick: c[0],
       confirmedTick: Math.round(m[1]),
       rollbacks: Math.round(m[2]),
       maxRollbackDepth: Math.round(m[3]),
@@ -1727,13 +1933,21 @@ async function boot() {
       checksumTick: c[0],
       checksumLo: c[1],
       checksumHi: c[2],
+      checksum: formatHex64(c[1], c[2]),
       checksumHex: formatHex64(c[1], c[2]),
       packetsSent: netClient.packetsSent,
       packetsReceived: netClient.packetsReceived,
+      txPackets: netClient.packetsSent,
+      rxPackets: netClient.packetsReceived,
       disconnectCount: netClient.disconnectCount,
       impairment: imp,
+      coopScript: resolvedCoopScriptName,
       v4Pipeline: backend.isV4,
       v5Pipeline: Boolean(backend.isV5),
+      v6Pipeline: Boolean(backend.isV6),
+      hasGpuSkinning: Boolean(backend.hasGpuSkinning),
+      hasRtSdfPass: Boolean(backend.hasRtSdfPass),
+      rtMode: backend.rtMode || 0,
       meshPoolMeshes: meshPool.meshCount,
       instanceCount: lastCoopInstanceCount,
     };
@@ -1752,7 +1966,13 @@ async function boot() {
     const copiedEmitters = typeof ex.pora_web_coop_copy_particle_emitters === "function"
       ? (ex.pora_web_coop_copy_particle_emitters(coopHandle, emPtr, MAX_PARTICLE_EMITTERS * 8) >>> 0)
       : 0;
-    renderCopiedBuffers(copiedInst, copiedLights, copiedEmitters);
+    const copiedBones = typeof ex.pora_web_copy_bone_palettes === "function"
+      ? (ex.pora_web_copy_bone_palettes(game, bonePtr, MAX_SKIN_BONES * 12) >>> 0)
+      : 0;
+    const copiedSdfs = typeof ex.pora_web_coop_copy_sdf_occluders === "function"
+      ? (ex.pora_web_coop_copy_sdf_occluders(coopHandle, sdfPtr, MAX_SDF_OCCLUDERS * 8) >>> 0)
+      : 0;
+    renderCopiedBuffers(copiedInst, copiedLights, copiedEmitters, copiedBones, copiedSdfs);
   };
 
   const updateCoopHud = () => {
@@ -1793,8 +2013,8 @@ async function boot() {
     },
     renderConfirmedFrame: async () => {
       coopRenderConfirmed = true;
-      const snap = updateCoopHud();
-      backend.resetHistory?.(snap?.confirmedTick || 0);
+      updateCoopHud();
+      backend.resetHistory?.(0);
       renderCoopNow(true);
       await device.queue.onSubmittedWorkDone();
       return getCoopSnapshot();
@@ -1819,12 +2039,22 @@ async function boot() {
     const snap = getCoopSnapshot();
     const reachedTarget = coopTargetTicks > 0 && snap.localTick >= coopTargetTicks;
     if (reachedTarget) {
-      // Keep retransmitting redundant tail / recovery bundle (~20 Hz) until confirmed_tick reaches target!
+      // Keep retransmitting redundant tail / recovery bundle (~20 Hz) until confirmed_tick reaches target,
+      // then send a short 3-packet ACK + final checksum audit burst so remote peers converge cleanly under 15% loss!
       if (snap.confirmedTick < coopTargetTicks) {
         coopTailRetryTick++;
         if (coopTailRetryTick === 1 || (coopTailRetryTick % 3) === 0) {
           const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 64) >>> 0;
           sendWasmPacket(pktOutPtr, n);
+        }
+      } else if (coopFinalAckBursts < 3) {
+        coopTailRetryTick++;
+        if (coopFinalAckBursts === 0 || (coopTailRetryTick % 3) === 0) {
+          const n = ex.pora_web_coop_pack_latest(coopHandle, pktOutPtr, 64) >>> 0;
+          sendWasmPacket(pktOutPtr, n);
+          const an = ex.pora_web_coop_make_audit(coopHandle, pktOutPtr, 64) >>> 0;
+          sendWasmPacket(pktOutPtr, an);
+          coopFinalAckBursts++;
         }
       }
       return;

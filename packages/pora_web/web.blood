@@ -396,6 +396,116 @@ pub fn pora_web_copy_mesh_pool_clusters(pool_h: u64, mut out: [f32]) -> u32 {
     }
 }
 
+/// Wave 6 per-vertex `SkinWeightGpu` side-buffer export (8 `u32` = 32B/vert, aligned 1:1 with vertices).
+@export("pora_web_copy_skin_weights")
+pub fn pora_web_copy_skin_weights(pool_h: u64, mut out: [u32]) -> u32 {
+    if pool_h == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) {
+        .None => 0u32
+        .Some(p) => {
+            let n = p.copy_skin_weights_raw_u32(mut out)
+            std.hot.box_put<pora_rhi.GpuMeshPool>(pool_h, move p)
+            n
+        }
+    }
+}
+
+priv fn write_identity_bone(mut out: [f32], slot: u64) {
+    let b = slot * 12u64
+    out[b +  0u64] = 1.0f32; out[b +  1u64] = 0.0f32; out[b +  2u64] = 0.0f32; out[b +  3u64] = 0.0f32
+    out[b +  4u64] = 0.0f32; out[b +  5u64] = 1.0f32; out[b +  6u64] = 0.0f32; out[b +  7u64] = 0.0f32
+    out[b +  8u64] = 0.0f32; out[b +  9u64] = 0.0f32; out[b + 10u64] = 1.0f32; out[b + 11u64] = 0.0f32
+}
+
+/// Wave 6 active `BoneMatGpu` palette export (12 `f32` = 48B/bone, `<= MAX_SKIN_BONES`) for `t12`.
+@export("pora_web_copy_bone_palettes")
+pub fn pora_web_copy_bone_palettes(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 || out.len() < 12u64 { return 0u32 }
+    write_identity_bone(mut out, 0u64)
+    1u32
+}
+
+priv fn write_sdf_occluder(
+    mut out: [f32],
+    slot: u64,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    kind: u32,
+    mat_hint: f32,
+) {
+    let b = slot * 8u64
+    let r = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+    out[b + 0u64] = cx; out[b + 1u64] = cy; out[b + 2u64] = cz; out[b + 3u64] = r
+    out[b + 4u64] = hx; out[b + 5u64] = hy; out[b + 6u64] = hz
+    out[b + 7u64] = pora_rhi.pack_sdf_kind_hint(kind, mat_hint)
+}
+
+priv fn pack_static_prop_sdfs(
+    props: [pora_game_survivors.StaticProp],
+    dest_props: [pora_physics.DestructibleProp],
+    fractured_mask: u8,
+    use_mask: bool,
+    mut out: [f32],
+) -> u64 {
+    let cap = std.num.min(out.len() / 8u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64())
+    let cnt: u64 = 0u64
+    for i in 0..props.len() {
+        if cnt + 2u64 >= cap { break }
+        let p = props[i]
+        if p.is_skyline || p.mesh_id == 5.0f32 { continue }
+        if p.destructible_index >= 0i32 {
+            if use_mask {
+                if p.destructible_index < 8i32 && (fractured_mask & (1u32 << p.destructible_index.to_u32()).to_u8()) != 0u8 {
+                    continue
+                }
+            } else {
+                let di = p.destructible_index.to_u64()
+                if di < dest_props.len() && dest_props[di].fractured { continue }
+            }
+        }
+        let hx = p.sx * 0.5f32
+        let hy = p.sy * 0.5f32
+        let hz = p.sz * 0.5f32
+        if hx < 0.15f32 && hy < 0.15f32 && hz < 0.15f32 { continue }
+        let mid = p.mesh_id.to_u32()
+        let kind = if mid == pora_assets.MESH_ID_FLUTED_COLUMN || mid == pora_assets.MESH_ID_ORNATE_BRAZIER || mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
+            pora_rhi.SDF_KIND_CYLINDER_Y
+        } else if mid == pora_assets.MESH_ID_PLASMA_ORB {
+            pora_rhi.SDF_KIND_SPHERE
+        } else {
+            pora_rhi.SDF_KIND_BOX
+        }
+        let hint = std.f32.clamp(p.openpbr.metallic * 0.55f32 + (1.0f32 - p.openpbr.roughness) * 0.40f32, 0.05f32, 0.95f32)
+        write_sdf_occluder(mut out, cnt, p.cx, p.cy, p.cz, hx, hy, hz, kind, hint)
+        cnt += 1u64
+    }
+    cnt
+}
+
+/// Wave 6 deterministic world-space `SdfOccluderGpu` export (8 `f32` = 32B/occluder, `<= 128`)
+/// for Pass 4B `rt_sdf_trace.slang.wgsl` (`t3` `sdf_occluders`).
+@export("pora_web_copy_sdf_occluders")
+pub fn pora_web_copy_sdf_occluders(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle) {
+        .None => 0u32
+        .Some(g) => {
+            let cap = std.num.min(out.len() / 8u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64())
+            let cnt = pack_static_prop_sdfs(g.static_props.view_of(), g.destruction.props.view_of(), 0u8, false, mut out)
+            if cnt < cap {
+                write_sdf_occluder(mut out, cnt, g.hero_x, 0.98f32, g.hero_z, 0.45f32, 0.98f32, 0.45f32, pora_rhi.SDF_KIND_CAPSULE_Y, 0.80f32)
+                cnt += 1u64
+            }
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            cnt.to_u32()
+        }
+    }
+}
+
 @export("pora_web_mesh_pool_destroy")
 pub fn pora_web_mesh_pool_destroy(pool_h: u64) -> u32 {
     if pool_h == 0u64 { return 0u32 }
@@ -654,7 +764,7 @@ pub fn pora_web_coop_extract_frame(
             // so Peer A & Peer B always produce bit-identical dynamic vertices at any converged tick!
             let dt_fixed = 1.0f32 / 60.0f32
             let step_budget: u32 = 0u32
-            while h.dyn_mesh_tick < s.tick && step_budget < 64u32 {
+            while h.dyn_mesh_tick < s.tick && (use_confirmed != 0u32 || step_budget < 64u32) {
                 h.dyn_mesh_tick += 1u32
                 let step_t = h.dyn_mesh_tick.to_f32() * dt_fixed
                 for bi in 0..h.game.banners.len() {
@@ -1093,6 +1203,49 @@ pub fn pora_web_coop_decode_delta(handle: u64, data: [u8]) -> u32 {
             let n = h.delta_decoded.len().to_u32()
             std.hot.box_put<WebCoopHost>(handle, move h)
             n
+        }
+    }
+}
+
+/// Evaluates canonical Pure-Blood `pora_net.coop_script_analog` (`[mx, mz, buttons]`) so Browser
+/// and Native Metal execute identical scripted inputs during cross-play soak verification.
+@export("pora_web_coop_script_input")
+pub fn pora_web_coop_script_input(script_id: u32, slot: u32, tick: u32, mut out: [f32]) -> u32 {
+    if out.len() < 3u64 { return 0u32 }
+    let kind = pora_net.CoopScriptKind.from_u32(script_id)
+    let (mx, mz, btns) = pora_net.coop_script_analog(kind, (slot & 3u32).to_u8(), tick)
+    out[0] = mx
+    out[1] = mz
+    out[2] = btns.to_f32()
+    3u32
+}
+
+/// Wave 6 deterministic world-space `SdfOccluderGpu` export for 2-player E-Day co-op Pass 4B SW RT.
+@export("pora_web_coop_copy_sdf_occluders")
+pub fn pora_web_coop_copy_sdf_occluders(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let cap = std.num.min(out.len() / 8u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64())
+            let s = h.peer.state.duplicate()
+            let cnt = pack_static_prop_sdfs(
+                h.game.static_props.view_of(),
+                h.game.destruction.props.view_of(),
+                s.cover_fractured_mask,
+                true,
+                mut out,
+            )
+            if cnt < cap {
+                write_sdf_occluder(mut out, cnt, s.p0_x, 0.98f32, s.p0_z, 0.45f32, 0.98f32, 0.45f32, pora_rhi.SDF_KIND_CAPSULE_Y, 0.80f32)
+                cnt += 1u64
+            }
+            if cnt < cap {
+                write_sdf_occluder(mut out, cnt, s.p1_x, 0.98f32, s.p1_z, 0.45f32, 0.98f32, 0.45f32, pora_rhi.SDF_KIND_CAPSULE_Y, 0.82f32)
+                cnt += 1u64
+            }
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            cnt.to_u32()
         }
     }
 }

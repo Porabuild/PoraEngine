@@ -1,26 +1,46 @@
-/// Live macOS Interactive Metal Window (`pora play [w] [h] [max_frames] [mode] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787]`).
-/// Drives AppKit + CAMetalLayer (4x MSAA, BGRA8Unorm, ProMotion VRR) using `pora_ecs.FixedClock`,
-/// `pora_rhi.LowLatencyVrrPacer`, all 11 `DiagnosticMode` passes (`0..10`), live state-preserving
-/// hot-reload on pressing `R`, and native cross-play `pora_net` session hooks.
+/// Live macOS Interactive Metal Window & Deterministic Native-vs-Browser Cross-Play Soak Engine
+/// (`pora play [w] [h] [max_frames] [mode] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787/ws]
+///  [--coop-script soak_v1] [--coop-ticks 300] [--capture-out out.png] [--stats-out stats.json]`).
+///
+/// Interactive mode drives AppKit + CAMetalLayer (4x MSAA, BGRA8Unorm, ProMotion VRR) using
+/// `pora_ecs.FixedClock`, `pora_rhi.LowLatencyVrrPacer`, all 11 `DiagnosticMode` passes (`0..10`),
+/// live state-preserving hot-reload (`R`), and native cross-play `pora_net` hooks.
+///
+/// Cross-play soak mode (`--room` + `--coop-ticks` / `--coop-script` / `--capture-out`) executes
+/// the exact same `CoopState` + `RollbackPeer` + 20-mesh E-Day extraction as `web/pora_web.wasm`
+/// over real RFC-6455 `NativeWsClient` 8-tick redundant packets, pings, tail-loss recovery, and
+/// checksum audits, then renders the frozen converged tick via native Metal 4 and writes JSON stats.
 namespace pora_cli
 
 pub struct PlaySessionConfig {
     pub width: u32
     pub height: u32
+    pub has_explicit_size: bool
     pub max_frames: u64
     pub initial_mode: str
     pub room_code: str
     pub lobby_url: str
+    pub coop_script: str
+    pub coop_ticks: u32
+    pub capture_out: str
+    pub stats_out: str
+    pub seed_override: u32
 }
 
 pub fn PlaySessionConfig.default_local() -> PlaySessionConfig {
     PlaySessionConfig {
         width: 1280u32,
         height: 720u32,
+        has_explicit_size: false,
         max_frames: 0u64,
         initial_mode: "beauty",
         room_code: "",
         lobby_url: "",
+        coop_script: "none",
+        coop_ticks: 0u32,
+        capture_out: "",
+        stats_out: "",
+        seed_override: 0u32,
     }
 }
 
@@ -35,7 +55,7 @@ priv fn strip_prefix_ascii(s: str, prefix: str) -> Option<str> {
     tail_opt
 }
 
-/// Parses `pora play` positional arguments and `--room` / `--lobby` / `--mode` / `--frames` / `--width` / `--height` flags.
+/// Parses `pora play` positional arguments and all frozen Wave 6 cross-play & soak flags.
 pub fn parse_play_args(args: [str]) -> PlaySessionConfig {
     let cfg = PlaySessionConfig.default_local()
     let pos_idx: u64 = 0u64
@@ -59,6 +79,56 @@ pub fn parse_play_args(args: [str]) -> PlaySessionConfig {
         }
         if strip_prefix_ascii(tok, "--lobby=") is .Some(v) {
             cfg.lobby_url = v
+            i += 1u64
+            continue
+        }
+        if tok == "--coop-script" && i + 1u64 < args.len() {
+            cfg.coop_script = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--coop-script=") is .Some(v) {
+            cfg.coop_script = v
+            i += 1u64
+            continue
+        }
+        if tok == "--coop-ticks" && i + 1u64 < args.len() {
+            cfg.coop_ticks = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.coop_ticks.to_u64()).to_u32()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--coop-ticks=") is .Some(v) {
+            cfg.coop_ticks = ((try std.num.parse_u64(v)).ok() ?? cfg.coop_ticks.to_u64()).to_u32()
+            i += 1u64
+            continue
+        }
+        if tok == "--capture-out" && i + 1u64 < args.len() {
+            cfg.capture_out = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--capture-out=") is .Some(v) {
+            cfg.capture_out = v
+            i += 1u64
+            continue
+        }
+        if tok == "--stats-out" && i + 1u64 < args.len() {
+            cfg.stats_out = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--stats-out=") is .Some(v) {
+            cfg.stats_out = v
+            i += 1u64
+            continue
+        }
+        if tok == "--seed" && i + 1u64 < args.len() {
+            cfg.seed_override = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64).to_u32()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--seed=") is .Some(v) {
+            cfg.seed_override = ((try std.num.parse_u64(v)).ok() ?? 0u64).to_u32()
             i += 1u64
             continue
         }
@@ -89,29 +159,35 @@ pub fn parse_play_args(args: [str]) -> PlaySessionConfig {
         }
         if tok == "--width" && i + 1u64 < args.len() {
             cfg.width = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.width.to_u64()).to_u32()
+            cfg.has_explicit_size = true
             i += 2u64
             continue
         }
         if strip_prefix_ascii(tok, "--width=") is .Some(v) {
             cfg.width = ((try std.num.parse_u64(v)).ok() ?? cfg.width.to_u64()).to_u32()
+            cfg.has_explicit_size = true
             i += 1u64
             continue
         }
         if tok == "--height" && i + 1u64 < args.len() {
             cfg.height = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.height.to_u64()).to_u32()
+            cfg.has_explicit_size = true
             i += 2u64
             continue
         }
         if strip_prefix_ascii(tok, "--height=") is .Some(v) {
             cfg.height = ((try std.num.parse_u64(v)).ok() ?? cfg.height.to_u64()).to_u32()
+            cfg.has_explicit_size = true
             i += 1u64
             continue
         }
         if strip_prefix_ascii(tok, "--") is .None {
             if pos_idx == 0u64 {
                 cfg.width = ((try std.num.parse_u64(tok)).ok() ?? 1280u64).to_u32()
+                cfg.has_explicit_size = true
             } else if pos_idx == 1u64 {
                 cfg.height = ((try std.num.parse_u64(tok)).ok() ?? 720u64).to_u32()
+                cfg.has_explicit_size = true
             } else if pos_idx == 2u64 {
                 cfg.max_frames = (try std.num.parse_u64(tok)).ok() ?? 0u64
             } else if pos_idx == 3u64 {
@@ -179,6 +255,756 @@ priv fn diag_mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
     pora_rhi.DiagnosticMode.from_u32(m)
 }
 
+priv fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let pdir_opt: Option<str> = try std.path.parent(path)
+    if pdir_opt is .Some(pdir) {
+        if !pdir.is_empty() {
+            return (try std.sys.Fs.make_dir_all(pdir)).is_ok()
+        }
+    }
+    true
+}
+
+priv fn write_stats_file_if_requested(stats_out: str, payload: str) -> bool needs { std.sys.Fs } {
+    let p = stats_out.trim()
+    if p.is_empty() { return true }
+    if !ensure_parent_dir(p) { return false }
+    (try std.sys.write_text(p, payload)).is_ok()
+}
+
+priv fn upload_coop_gpu_assets_metal(
+    g: pora_game_survivors.ArenaGame,
+    svt_atlas: pora_assets.SvtGpuAtlas,
+    emitters: [pora_rhi.ParticleEmitterGpu],
+    bones: [pora_rhi.BoneMatGpu],
+    sdfs: [pora_rhi.SdfOccluderGpu],
+) -> u32 needs { pora_metal.NativeMetal } {
+    let mask: u32 = 0u32
+    if (try pora_metal.upload_mesh_pool(g.catalog.pool)).is_ok() { mask = mask | 1u32 }
+    if (try pora_metal.upload_svt_atlas(
+        svt_atlas.physical_rgba.view_of(),
+        svt_atlas.cfg.atlas_width,
+        svt_atlas.cfg.atlas_height,
+        svt_atlas.indirection_rgba.view_of(),
+        svt_atlas.cfg.indirection_width,
+        svt_atlas.cfg.indirection_height,
+    )).is_ok() { mask = mask | 2u32 }
+    if (try pora_metal.upload_svt_normal_atlas(
+        svt_atlas.normal_cavity_rgba.view_of(),
+        svt_atlas.cfg.atlas_width,
+        svt_atlas.cfg.atlas_height,
+    )).is_ok() { mask = mask | 4u32 }
+    if (try pora_metal.upload_particle_emitters(emitters)).is_ok() { mask = mask | 8u32 }
+    if (try pora_metal.upload_bone_palettes(bones)).is_ok() { mask = mask | 16u32 }
+    if (try pora_metal.upload_sdf_occluders(sdfs)).is_ok() { mask = mask | 32u32 }
+    mask
+}
+
+/// Builds the exact same 2-player E-Day co-op `ParticleEmitterGpu` list as `pora_web_coop_copy_particle_emitters`.
+priv fn build_coop_eday_emitters(s: pora_net.CoopState) -> Vec<pora_rhi.ParticleEmitterGpu> {
+    let out = Vec.with_capacity<pora_rhi.ParticleEmitterGpu>(pora_rhi.MAX_PARTICLE_EMITTERS.to_u64())
+    for i in 0..4u32 {
+        let ang = (i.to_f32() * 0.25f32 + 0.125f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        out.push(pora_rhi.ParticleEmitterGpu {
+            pos_radius: std.simd.f32x4.from_array([ca * 8.4f32, 1.65f32, sa * 8.4f32, 0.42f32]),
+            rate_kind_vel: std.simd.f32x4.from_array([28.0f32, 0.0f32, 2.2f32, 0.45f32]),
+        })
+    }
+    out.push(pora_rhi.ParticleEmitterGpu {
+        pos_radius: std.simd.f32x4.from_array([0.0f32, 3.20f32, 0.0f32, 0.85f32]),
+        rate_kind_vel: std.simd.f32x4.from_array([18.0f32, 3.0f32, 1.6f32, 1.2f32]),
+    })
+    out.push(pora_rhi.ParticleEmitterGpu {
+        pos_radius: std.simd.f32x4.from_array([0.0f32, 8.50f32, 0.0f32, 18.0f32]),
+        rate_kind_vel: std.simd.f32x4.from_array([24.0f32, 2.0f32, 0.85f32, 1.5f32]),
+    })
+    for ci in 0..8u32 {
+        if out.len() >= pora_rhi.MAX_PARTICLE_EMITTERS.to_u64() { break }
+        if (s.cover_fractured_mask & (1u32 << ci).to_u8()) != 0u8 {
+            let (cx, cz) = pora_net.coop_cover_center(ci)
+            out.push(pora_rhi.ParticleEmitterGpu {
+                pos_radius: std.simd.f32x4.from_array([cx, 0.85f32, cz, 1.2f32]),
+                rate_kind_vel: std.simd.f32x4.from_array([16.0f32, 2.0f32, 1.4f32, 0.9f32]),
+            })
+        }
+    }
+    out
+}
+
+/// Builds the exact same Wave 6 `SdfOccluderGpu` list for 2-player E-Day co-op Pass 4B RT.
+priv fn build_coop_eday_sdf_occluders(
+    g: pora_game_survivors.ArenaGame,
+    s: pora_net.CoopState,
+) -> Vec<pora_rhi.SdfOccluderGpu> {
+    let cap = pora_rhi.MAX_SDF_OCCLUDERS.to_u64()
+    let out = Vec.with_capacity<pora_rhi.SdfOccluderGpu>(cap)
+    for i in 0..g.static_props.len() {
+        if out.len() + 2u64 >= cap { break }
+        let p = g.static_props[i]
+        if p.is_skyline || p.mesh_id == 5.0f32 { continue }
+        if p.destructible_index >= 0i32 && p.destructible_index < 8i32 {
+            let bit = (1u32 << p.destructible_index.to_u32()).to_u8()
+            if (s.cover_fractured_mask & bit) != 0u8 { continue }
+        }
+        let hx = p.sx * 0.5f32
+        let hy = p.sy * 0.5f32
+        let hz = p.sz * 0.5f32
+        if hx < 0.15f32 && hy < 0.15f32 && hz < 0.15f32 { continue }
+        let mid = p.mesh_id.to_u32()
+        let kind = if mid == pora_assets.MESH_ID_FLUTED_COLUMN || mid == pora_assets.MESH_ID_ORNATE_BRAZIER || mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
+            pora_rhi.SDF_KIND_CYLINDER_Y
+        } else if mid == pora_assets.MESH_ID_PLASMA_ORB {
+            pora_rhi.SDF_KIND_SPHERE
+        } else {
+            pora_rhi.SDF_KIND_BOX
+        }
+        let hint = std.f32.clamp(p.openpbr.metallic * 0.55f32 + (1.0f32 - p.openpbr.roughness) * 0.40f32, 0.05f32, 0.95f32)
+        let r = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+        out.push(pora_rhi.SdfOccluderGpu {
+            center_radius: std.simd.f32x4.from_array([p.cx, p.cy, p.cz, r]),
+            half_extents_kind: std.simd.f32x4.from_array([hx, hy, hz, pora_rhi.pack_sdf_kind_hint(kind, hint)]),
+        })
+    }
+    if out.len() < cap {
+        let r0 = std.f32.sqrt(0.45f32 * 0.45f32 + 0.98f32 * 0.98f32 + 0.45f32 * 0.45f32)
+        out.push(pora_rhi.SdfOccluderGpu {
+            center_radius: std.simd.f32x4.from_array([s.p0_x, 0.98f32, s.p0_z, r0]),
+            half_extents_kind: std.simd.f32x4.from_array([0.45f32, 0.98f32, 0.45f32, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_CAPSULE_Y, 0.80f32)]),
+        })
+    }
+    if out.len() < cap {
+        let r1 = std.f32.sqrt(0.45f32 * 0.45f32 + 0.98f32 * 0.98f32 + 0.45f32 * 0.45f32)
+        out.push(pora_rhi.SdfOccluderGpu {
+            center_radius: std.simd.f32x4.from_array([s.p1_x, 0.98f32, s.p1_z, r1]),
+            half_extents_kind: std.simd.f32x4.from_array([0.45f32, 0.98f32, 0.45f32, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_CAPSULE_Y, 0.82f32)]),
+        })
+    }
+    out
+}
+
+/// Extracts the exact 20-mesh E-Day Ruined Cathedral-Fortress 2-player co-op frame from `CoopState`,
+/// bit-for-bit identical to `pora_web_coop_extract_frame` in `web/pora_web.wasm`, and writes live
+/// deformed cloth & ash-reed foliage vertices directly into `g.catalog.pool.vertices` for Metal 4.
+pub fn extract_coop_eday_frame_native(
+    mut g: pora_game_survivors.ArenaGame,
+    s: pora_net.CoopState,
+    mut dyn_mesh_tick: u32,
+    width: u32,
+    height: u32,
+    mode: pora_rhi.DiagnosticMode,
+) {
+    let t_s = s.tick.to_f32() / 60.0f32
+    let dt_fixed = 1.0f32 / 60.0f32
+
+    while dyn_mesh_tick < s.tick {
+        dyn_mesh_tick += 1u32
+        let step_t = dyn_mesh_tick.to_f32() * dt_fixed
+        for bi in 0..g.banners.len() {
+            g.banners[bi].step(dt_fixed, step_t)
+        }
+        g.foliage.step(dt_fixed)
+    }
+
+    // Write deformed continuous cloth & foliage vertices in-place into `g.catalog.pool.vertices`
+    for bi in 0..g.banners.len() {
+        if bi < g.cloth_vert_offsets.len() {
+            let v_start = g.cloth_vert_offsets[bi].to_u64()
+            let v_cnt = g.banners[bi].mesh_vertex_count(true).to_u64()
+            if v_start + v_cnt <= g.catalog.pool.vertices.len() {
+                let _ = g.banners[bi].write_mesh_vertices(
+                    mut g.catalog.pool.vertices.slice_mut(v_start, v_start + v_cnt),
+                    mut g.cloth_norm_scratch.slice_mut(0u64, g.cloth_norm_scratch.len()),
+                    true,
+                )
+            }
+        }
+    }
+    let f_vstart = g.foliage_vert_offset.to_u64()
+    let f_vcnt = g.foliage.tufts.len() * pora_physics.FOLIAGE_VERTS_PER_TUFT.to_u64()
+    if f_vstart + f_vcnt <= g.catalog.pool.vertices.len() {
+        let _ = g.foliage.write_ribbon_mesh(
+            mut g.catalog.pool.vertices.slice_mut(f_vstart, f_vstart + f_vcnt),
+            mut g.foliage_idx_scratch.slice_mut(0u64, g.foliage_idx_scratch.len()),
+        )
+    }
+    g.catalog.pool.version += 1u64
+
+    g.instances.clear()
+    g.lights.clear()
+    let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
+    let max_lights = pora_rhi.MAX_POINT_LIGHTS.to_u64()
+    let wetness = 0.62f32
+
+    // 1. E-Day Ruined Cathedral-Fortress architecture, 360° skyline, & synchronized destructible cover
+    for i in 0..g.static_props.len() {
+        if g.instances.len() >= max_inst { break }
+        let p = g.static_props[i]
+        if p.destructible_index >= 0i32 && p.destructible_index < 8i32 {
+            let bit = (1u32 << p.destructible_index.to_u32()).to_u8()
+            if (s.cover_fractured_mask & bit) != 0u8 { continue }
+        }
+        let is_crown = p.mesh_id == pora_assets.MESH_ID_RUNIC_CROWN.to_f32()
+        let bob_y = if p.mat.emissive > 2.0f32 || is_crown {
+            std.f32.sin(t_s * 2.8f32 + i.to_f32()) * 0.08f32
+        } else { 0.0f32 }
+        let rot = if p.mat.emissive > 2.0f32 {
+            p.yaw + t_s * 0.85f32
+        } else if is_crown {
+            p.yaw + t_s * 0.35f32
+        } else { p.yaw }
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([p.cx, p.cy + bob_y, p.cz, rot]),
+            scale_mesh: std.simd.f32x4.from_array([p.sx, p.sy, p.sz, p.mesh_id]),
+            albedo_rough: p.openpbr.pack_albedo_rough(wetness),
+            metal_emit_flash: p.openpbr.pack_metal_emit_tag(0.0f32, (i + 1u64).to_u32()),
+        })
+        if p.light_intensity > 0.0f32 && g.lights.len() < max_lights {
+            let flick = 0.90f32 + 0.10f32 * std.f32.sin(t_s * 9.0f32 + i.to_f32() * 1.7f32)
+            let ly = if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER.to_f32() {
+                p.cy + p.sy * 0.52f32
+            } else if p.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN.to_f32() {
+                1.15f32
+            } else {
+                p.cy + 1.15f32
+            }
+            g.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([p.cx, ly, p.cz, p.light_radius]),
+                color_intensity: std.simd.f32x4.from_array([p.light_r, p.light_g, p.light_b, p.light_intensity * flick]),
+            })
+        }
+    }
+
+    // 2. Player 1 (Dark-Ceramite Cyan-Visor Vanguard Warden) & Player 2 (Amber-Gold Sentinel)
+    let rx0 = s.p0_x
+    let rz0 = s.p0_z
+    let rx1 = s.p1_x
+    let rz1 = s.p1_z
+
+    g.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([rx0, 0.98f32, rz0, s.p0_yaw]),
+        scale_mesh: std.simd.f32x4.from_array([1.14f32, 1.98f32, 1.06f32, pora_assets.MESH_ID_VANGUARD_HERO.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([0.095f32, 0.115f32, 0.150f32, 0.26f32]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.78f32, 0.08f32, s.p0_flash, (100u32 * 16u32 + 3u32).to_f32()]),
+    })
+    g.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([rx0, 2.26f32, rz0, s.p0_yaw + t_s * 1.8f32]),
+        scale_mesh: std.simd.f32x4.from_array([0.30f32, 0.42f32, 0.30f32, pora_assets.MESH_ID_XP_SHARD.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([0.14f32, 0.88f32, 1.0f32, 0.14f32]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.20f32, 4.2f32, 0.0f32, (101u32 * 16u32 + 3u32).to_f32()]),
+    })
+    if g.lights.len() < max_lights {
+        g.lights.push(pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([rx0, 1.65f32, rz0, 11.5f32]),
+            color_intensity: std.simd.f32x4.from_array([0.20f32, 0.78f32, 1.0f32, 11.5f32]),
+        })
+    }
+
+    g.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([rx1, 0.98f32, rz1, s.p1_yaw]),
+        scale_mesh: std.simd.f32x4.from_array([1.14f32, 1.98f32, 1.06f32, pora_assets.MESH_ID_VANGUARD_HERO.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([0.19f32, 0.14f32, 0.095f32, 0.25f32]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.82f32, 0.10f32, s.p1_flash, (102u32 * 16u32 + 2u32).to_f32()]),
+    })
+    g.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([rx1, 2.26f32, rz1, s.p1_yaw - t_s * 1.8f32]),
+        scale_mesh: std.simd.f32x4.from_array([0.30f32, 0.42f32, 0.30f32, pora_assets.MESH_ID_XP_SHARD.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([1.0f32, 0.72f32, 0.16f32, 0.14f32]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.22f32, 4.4f32, 0.0f32, (103u32 * 16u32 + 2u32).to_f32()]),
+    })
+    if g.lights.len() < max_lights {
+        g.lights.push(pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([rx1, 1.65f32, rz1, 11.5f32]),
+            color_intensity: std.simd.f32x4.from_array([1.0f32, 0.66f32, 0.18f32, 11.5f32]),
+        })
+    }
+
+    // 3. Synchronized Blight Swarm (`6`) & Magma Brutes (`7`)
+    for di in 0..16u64 {
+        let d = s.drones[di]
+        if !d.alive { continue }
+        let elite = d.kind == 1u8
+        let sc = if elite { 1.35f32 } else { 0.88f32 }
+        let ht = if elite { 1.92f32 } else { 1.32f32 }
+        let bob = std.f32.abs(std.f32.sin(t_s * 6.5f32 + di.to_f32() * 0.7f32)) * 0.12f32
+        let mesh_id = if elite { pora_assets.MESH_ID_MAGMA_BRUTE.to_f32() } else { pora_assets.MESH_ID_BLIGHT_SWARM.to_f32() }
+        let ar = if elite {
+            std.simd.f32x4.from_array([0.14f32, 0.07f32, 0.05f32, 0.44f32])
+        } else {
+            std.simd.f32x4.from_array([0.52f32, 0.09f32, 0.14f32, 0.36f32])
+        }
+        let mef = if elite {
+            std.simd.f32x4.from_array([0.18f32, 1.65f32, d.flash, ((120u64 + di) * 16u64 + 4u64).to_f32()])
+        } else {
+            std.simd.f32x4.from_array([0.22f32, 0.24f32, d.flash, ((120u64 + di) * 16u64 + 5u64).to_f32()])
+        }
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([d.x, ht * 0.5f32 + bob, d.z, d.yaw]),
+            scale_mesh: std.simd.f32x4.from_array([sc, ht, sc, mesh_id]),
+            albedo_rough: ar,
+            metal_emit_flash: mef,
+        })
+        if elite && g.lights.len() < max_lights {
+            g.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([d.x, 1.25f32, d.z, 5.4f32]),
+                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.34f32, 0.08f32, 2.4f32]),
+            })
+        }
+    }
+
+    // 4. Synchronized Co-op Plasma Bolts (`MESH_ID_PLASMA_ORB=2`)
+    for bi in 0..8u64 {
+        let b = s.bolts[bi]
+        if !b.active { continue }
+        let is_p1 = b.owner == 1u8
+        let br = if is_p1 { 1.0f32 } else { 0.22f32 }
+        let bg = if is_p1 { 0.68f32 } else { 0.88f32 }
+        let bb = if is_p1 { 0.18f32 } else { 1.0f32 }
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([b.x, 0.98f32, b.z, t_s * 9.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([0.38f32, 0.38f32, 0.38f32, pora_assets.MESH_ID_PLASMA_ORB.to_f32()]),
+            albedo_rough: std.simd.f32x4.from_array([br, bg, bb, 0.16f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 4.2f32, 0.0f32, ((200u64 + bi) * 16u64 + 3u64).to_f32()]),
+        })
+        if g.lights.len() < max_lights {
+            g.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([b.x, 1.0f32, b.z, 7.2f32]),
+                color_intensity: std.simd.f32x4.from_array([br, bg, bb, 7.0f32]),
+            })
+        }
+    }
+
+    // 5. Synchronized Fractured Masonry Debris Chunks (`MESH_ID_COVER_BLOCK=0`)
+    for ki in 0..12u64 {
+        let db = s.debris[ki]
+        if !db.active || g.instances.len() >= max_inst - 4u64 { continue }
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([db.x, db.y, db.z, db.yaw]),
+            scale_mesh: std.simd.f32x4.from_array([db.scale * 1.25f32, db.scale * 0.85f32, db.scale, pora_assets.MESH_ID_COVER_BLOCK.to_f32()]),
+            albedo_rough: std.simd.f32x4.from_array([0.28f32, 0.26f32, 0.24f32, 0.84f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.02f32, 0.0f32, 0.0f32, ((220u64 + ki) * 16u64 + 1u64).to_f32()]),
+        })
+    }
+
+    // 6. Live Continuous Deformed Cloth Banners (`17`, `18`) & Wind-Swept Ash-Reed Foliage (`19`)
+    g.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.cloth_royal_mesh_id.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([0.11f32, 0.30f32, 0.62f32, 0.84f32]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.04f32, 0.12f32, 0.0f32, (240u32 * 16u32 + 5u32).to_f32()]),
+    })
+    g.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.cloth_crimson_mesh_id.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([0.52f32, 0.10f32, 0.12f32, 0.86f32]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.04f32, 0.06f32, 0.0f32, (241u32 * 16u32 + 5u32).to_f32()]),
+    })
+    g.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, g.foliage_mesh_id.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([0.22f32, 0.25f32, 0.17f32, 0.78f32]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.02f32, 0.0f32, 0.0f32, (242u32 * 16u32 + 1u32).to_f32()]),
+    })
+
+    // 7. Shared deterministic co-op camera framing BOTH P1 & P2 inside the E-Day cathedral courtyard
+    let w = if width == 0u32 { 1920u32 } else { width }
+    let ht_px = if height == 0u32 { 1080u32 } else { height }
+    let aspect = w.to_f32() / ht_px.to_f32()
+    let mid_x = (rx0 + rx1) * 0.5f32
+    let mid_z = (rz0 + rz1) * 0.5f32
+    let sep = std.f32.sqrt((rx1 - rx0) * (rx1 - rx0) + (rz1 - rz0) * (rz1 - rz0))
+    let zoom_y = std.f32.clamp(sep * 0.32f32, 0.0f32, 5.0f32)
+    let zoom_z = std.f32.clamp(sep * 0.42f32, 0.0f32, 6.0f32)
+    let eye = pora_math.Vec3.new(mid_x * 0.55f32, 13.8f32 + zoom_y, mid_z * 0.55f32 + 15.8f32 + zoom_z)
+    let target = pora_math.Vec3.new(mid_x * 0.55f32, 1.05f32, mid_z * 0.55f32)
+    let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
+    let proj = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 180.0f32)
+    let vp = proj.mul(view)
+
+    let sun_dir = pora_math.Vec3.new(0.58f32, 0.62f32, 0.44f32).normalize_or_zero()
+    let sun_view = pora_math.Mat4.look_at_rh(sun_dir.scale(42.0f32), pora_math.VEC3_ZERO, pora_math.VEC3_UP)
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
+    let sun_vp = sun_proj.mul(sun_view)
+
+    g.uniforms = pora_rhi.FrameUniforms {
+        vp_col0: vp.c0.to_simd4(),
+        vp_col1: vp.c1.to_simd4(),
+        vp_col2: vp.c2.to_simd4(),
+        vp_col3: vp.c3.to_simd4(),
+        sun_vp_col0: sun_vp.c0.to_simd4(),
+        sun_vp_col1: sun_vp.c1.to_simd4(),
+        sun_vp_col2: sun_vp.c2.to_simd4(),
+        sun_vp_col3: sun_vp.c3.to_simd4(),
+        camera_pos_time: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, t_s]),
+        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.55f32]),
+        sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.74f32, 0.50f32, 0.16f32]),
+        sky_zenith_fog: std.simd.f32x4.from_array([0.012f32, 0.020f32, 0.044f32, 0.013f32]),
+        sky_horizon_exp: std.simd.f32x4.from_array([0.16f32, 0.078f32, 0.062f32, 1.06f32]),
+        ground_color_mode: std.simd.f32x4.from_array([0.028f32, 0.032f32, 0.042f32, mode.to_f32()]),
+        viewport_counts: std.simd.f32x4.from_array([w.to_f32(), ht_px.to_f32(), g.lights.len().to_f32(), g.instances.len().to_f32()]),
+        player_pos_aura: std.simd.f32x4.from_array([rx0, 0.98f32, rz0, 3.6f32]),
+        post_params: std.simd.f32x4.from_array([1.04f32, 1.18f32, 0.28f32, 0.16f32]),
+        gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.90f32]),
+        svt_params: std.simd.f32x4.from_array([1.0f32, 64.0f32, s.tick.to_f32(), 0.0f32]),
+        reserved0: std.simd.f32x4.from_array([0.65f32, pora_rhi.pack_godray_sharpen(0.85f32, 0.35f32), dt_fixed, 20.0f32]),
+    }
+}
+
+priv fn send_coop_latest_pkt(
+    mut ws: pora_net_native.NativeWsClient,
+    peer: pora_net.RollbackPeer,
+    mut buf: Vec<u8>,
+    mut tx_count: u64,
+) needs { pora_net_native.NativeSocket } {
+    let pkt = peer.pack_latest_packet()
+    let n = pora_net.encode_redundant_packet(pkt, peer.confirmed_tick, mut buf.slice_mut(0u64, buf.len()))
+    if n > 0u32 && ws.send_binary(buf.view_of()[0u64..n.to_u64()]) {
+        tx_count += 1u64
+    }
+}
+
+/// Deterministic headless Native Metal <-> Browser WebGPU live cross-play soak runner.
+/// Drives real RFC-6455 `NativeWsClient` 8-tick redundant packets, pings, tail-loss ack-guided
+/// recovery, and checksum audits at 60 Hz, then renders the converged tick through native Metal 4.
+priv fn run_coop_soak_headless(
+    cfg: PlaySessionConfig,
+) -> str needs { pora_metal.NativeMetal, pora_net_native.NativeSocket, std.sys.Fs } {
+    let room_trimmed = cfg.room_code.trim()
+    let room_val = match pora_net.RoomCode.parse(room_trimmed) {
+        .Some(rc) => rc
+        .None => {
+            let err_j = "{\"ok\":false,\"error\":\"invalid --room code (expected XXXX-XXXX)\"}"
+            write_stats_file_if_requested(cfg.stats_out, err_j)
+            return err_j
+        }
+    }
+    let room_canon = room_val.to_str()
+    let lobby_s = if cfg.lobby_url.trim().is_empty() { "ws://127.0.0.1:8787/ws" } else { cfg.lobby_url.trim() }
+    let initial_seed: u32 = if cfg.seed_override > 0u32 { cfg.seed_override } else { (room_val.seed() & 0xFFFF_FFFFu64).to_u32() }
+    let target_ticks: u32 = if cfg.coop_ticks > 0u32 { cfg.coop_ticks } else { 300u32 }
+    let parsed_script = pora_net.CoopScriptKind.from_name(cfg.coop_script)
+    let script_kind = if parsed_script == .None { pora_net.CoopScriptKind.SoakV1 } else { parsed_script }
+    let capture_out = cfg.capture_out.trim()
+    let width = if !cfg.has_explicit_size && !capture_out.is_empty() { 1920u32 } else if cfg.width > 0u32 { cfg.width } else { 1920u32 }
+    let height = if !cfg.has_explicit_size && !capture_out.is_empty() { 1080u32 } else if cfg.height > 0u32 { cfg.height } else { 1080u32 }
+    let mode = parse_diag_mode_any(cfg.initial_mode)
+
+    let (ws_host, ws_port, ws_path) = parse_ws_url(lobby_s)
+    let ws_res = try pora_net_native.NativeWsClient.connect(
+        ws_host,
+        ws_port,
+        ws_path,
+        room_val.seed() ^ 0x504F_5241u64,
+        4000u32,
+    )
+    let ws = match move ws_res {
+        .Ok(c) => move c
+        .Err(e) => {
+            let err_j = "{\"ok\":false,\"error\":\"failed to connect to lobby ${json_escape(lobby_s)}: ${json_escape(e.message)}\"}"
+            write_stats_file_if_requested(cfg.stats_out, err_j)
+            return err_j
+        }
+    }
+    defer ws.close()
+
+    if !ws.join_room(room_canon, initial_seed) {
+        let err_j = "{\"ok\":false,\"error\":\"failed to send join_room for $room_canon\"}"
+        write_stats_file_if_requested(cfg.stats_out, err_j)
+        return err_j
+    }
+
+    let ws_tx_buf = Vec.filled<u8>(256u64, 0u8)
+    let ws_rx_buf = Vec.filled<u8>(2048u64, 0u8)
+    let local_slot: u8 = 0u8
+    let match_seed: u32 = initial_seed
+    let peers_in_room: u8 = 1u8
+    let sent_start_match = false
+    let match_started = false
+    let disconnects: u32 = 0u32
+
+    // 1. Wait for room_joined + peer_joined -> start_match handshake (works whether native is Slot 0 or Slot 1)
+    let handshake_start_ms = pora_net_native.monotonic_now_ms()
+    while !match_started {
+        let now_ms = pora_net_native.monotonic_now_ms()
+        if now_ms > handshake_start_ms + 25_000u64 {
+            let err_j = "{\"ok\":false,\"error\":\"timed out waiting for peer to join room $room_canon and start match\"}"
+            write_stats_file_if_requested(cfg.stats_out, err_j)
+            return err_j
+        }
+        match ws.poll_frame(50u32, mut ws_rx_buf.slice_mut(0u64, 2048u64)) {
+            .Text { len } => {
+                let le = pora_net.ws_parse_lobby_event(ws_rx_buf.view_of()[0u64..len.to_u64()])
+                if le.kind == .RoomJoined {
+                    local_slot = le.slot
+                    if le.seed > 0u32 { match_seed = le.seed }
+                    peers_in_room = le.peers
+                    if local_slot == 0u8 && peers_in_room >= 2u8 && !sent_start_match {
+                        let _ = ws.start_match(match_seed)
+                        sent_start_match = true
+                    }
+                } else if le.kind == .PeerJoined {
+                    peers_in_room = le.peers
+                    if local_slot == 0u8 && peers_in_room >= 2u8 && !sent_start_match {
+                        let _ = ws.start_match(match_seed)
+                        sent_start_match = true
+                    }
+                } else if le.kind == .StartMatch {
+                    if le.seed > 0u32 { match_seed = le.seed }
+                    peers_in_room = if le.peers >= 2u8 { le.peers } else { 2u8 }
+                    match_started = true
+                } else if le.kind == .Error {
+                    let err_j = "{\"ok\":false,\"error\":\"lobby server returned error for room $room_canon\"}"
+                    write_stats_file_if_requested(cfg.stats_out, err_j)
+                    return err_j
+                }
+            }
+            .Closed => {
+                disconnects += 1u32
+                let err_j = "{\"ok\":false,\"error\":\"WebSocket closed during lobby handshake\"}"
+                write_stats_file_if_requested(cfg.stats_out, err_j)
+                return err_j
+            }
+            .Binary { .. } | .None => {}
+        }
+    }
+
+    // 2. Initialize deterministic RollbackPeer + LobbySession with the exact agreed match_seed & slot
+    let sim_seed64 = if match_seed == 0u32 { 2026u64 } else { match_seed.to_u64() }
+    let net_peer = pora_net.RollbackPeer.new_seeded(local_slot, sim_seed64)
+    let net_lobby = if local_slot == 0u8 {
+        pora_net.LobbySession.new_host(room_val, .WebSocketRelay)
+    } else {
+        pora_net.LobbySession.new_joiner(room_val, local_slot, .WebSocketRelay)
+    }
+    net_lobby.room_seed = sim_seed64
+    net_lobby.connected_peers = 2u32
+    net_lobby.phase = .Connected
+
+    let tx_packets: u64 = 0u64
+    let rx_packets: u64 = 0u64
+    let dt_fixed = 1.0f32 / 60.0f32
+    let accum_s: f32 = 0.0f32
+    let last_ns = std.perf.now_ns()
+    let loop_start_ms = pora_net_native.monotonic_now_ms()
+    let last_ping_ms = loop_start_ms
+    let last_audit_tick: u32 = 0u32
+    let tail_ticks: u32 = 0u32
+    let final_audit_sent = false
+    let local_converged_ms: u64 = 0u64
+    let soak_done = false
+
+    // 3. Real-time 60 Hz rollback soak loop over impaired RFC-6455 WebSocket
+    while !soak_done {
+        let now_ms = pora_net_native.monotonic_now_ms()
+        if now_ms > loop_start_ms + 45_000u64 { break }
+        let now_ms_u32 = (now_ms & 0xFFFF_FFFFu64).to_u32()
+
+        // Sleep up to 4 ms waiting for network packets (zero busy-spin, instant wakeup on RX)
+        let wait_ms: u32 = if accum_s >= dt_fixed { 0u32 } else { 4u32 }
+        for rx_i in 0..32u32 {
+            let poll_tmo = if rx_i == 0u32 { wait_ms } else { 0u32 }
+            match ws.poll_frame(poll_tmo, mut ws_rx_buf.slice_mut(0u64, 2048u64)) {
+                .Binary { len } => {
+                    rx_packets += 1u64
+                    if len == 0u32 { continue }
+                    let slice = ws_rx_buf.view_of()[0u64..len.to_u64()]
+                    let msg_type = slice[0]
+                    if msg_type == pora_net.WIRE_MSG_INPUT_BUNDLE {
+                        if pora_net.decode_redundant_packet(slice) is .Some((rpkt, rack)) {
+                            net_peer.receive_remote_packet_with_ack(rpkt, rack)
+                            // Tail-loss auto-reply matching `pora_web_coop_recv`
+                            if rack < net_peer.current_tick && net_peer.confirmed_tick >= net_peer.current_tick {
+                                send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets)
+                            }
+                        }
+                    } else if msg_type == pora_net.WIRE_MSG_PING {
+                        if pora_net.decode_ping(slice) is .Some(ping) {
+                            let pong = net_lobby.on_ping(ping, now_ms_u32, net_peer.current_tick)
+                            let pn = pora_net.encode_pong(pong, mut ws_tx_buf.slice_mut(0u64, 256u64))
+                            if pn > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..pn.to_u64()]) {
+                                tx_packets += 1u64
+                            }
+                        }
+                    } else if msg_type == pora_net.WIRE_MSG_PONG {
+                        if pora_net.decode_pong(slice) is .Some(pong) {
+                            let _ = net_lobby.on_pong(pong, now_ms_u32, net_peer.current_tick)
+                        }
+                    } else if msg_type == pora_net.WIRE_MSG_CHECKSUM_AUDIT {
+                        if pora_net.decode_checksum_audit(slice) is .Some(audit) {
+                            let _ = net_lobby.verify_remote_checksum(net_peer, audit)
+                        }
+                    } else if msg_type == pora_net.WIRE_MSG_HELLO {
+                        if pora_net.decode_hello(slice) is .Some(h) {
+                            let ack = net_lobby.on_hello(h, net_peer.current_tick)
+                            let an = pora_net.encode_hello_ack(ack, mut ws_tx_buf.slice_mut(0u64, 256u64))
+                            if an > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..an.to_u64()]) {
+                                tx_packets += 1u64
+                            }
+                        }
+                    } else if msg_type == pora_net.WIRE_MSG_LEAVE {
+                        if pora_net.decode_leave(slice) is .Some(lv) {
+                            net_lobby.on_leave(lv)
+                        }
+                    }
+                }
+                .Text { len } => {
+                    let le = pora_net.ws_parse_lobby_event(ws_rx_buf.view_of()[0u64..len.to_u64()])
+                    if le.kind == .PeerLeft && net_peer.confirmed_tick >= target_ticks {
+                        soak_done = true
+                        break
+                    }
+                }
+                .Closed => {
+                    if net_peer.confirmed_tick < target_ticks {
+                        disconnects += 1u32
+                    }
+                    soak_done = true
+                    break
+                }
+                .None => break
+            }
+        }
+        if soak_done { break }
+
+        let now_ns = std.perf.now_ns()
+        let wall_dt = std.f32.clamp(((now_ns - last_ns).to_f64() / 1_000_000_000.0f64).to_f32(), 0.0f32, 0.05f32)
+        last_ns = now_ns
+        let pace = std.f32.clamp(net_lobby.pacer.clock_rate_scale, 0.98f32, 1.02f32)
+        accum_s = accum_s + wall_dt * pace
+
+        let substeps: u32 = 0u32
+        while accum_s >= dt_fixed && substeps < 3u32 {
+            accum_s = accum_s - dt_fixed
+            substeps += 1u32
+            if net_peer.current_tick < target_ticks {
+                if !net_peer.can_predict() {
+                    send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets)
+                    break
+                }
+                let inp = pora_net.coop_script_input(script_kind, local_slot, net_peer.current_tick)
+                let pkt = net_peer.advance_local_tick(inp)
+                let n = pora_net.encode_redundant_packet(pkt, net_peer.confirmed_tick, mut ws_tx_buf.slice_mut(0u64, 256u64))
+                if n > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..n.to_u64()]) {
+                    tx_packets += 1u64
+                }
+            } else if net_peer.confirmed_tick < target_ticks || net_peer.remote_ack_tick < target_ticks {
+                // Keep sending redundant recovery / ACK tail packets (~20 Hz) until BOTH peers confirm tick N
+                if (tail_ticks % 3u32) == 0u32 {
+                    send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets)
+                }
+                tail_ticks += 1u32
+            }
+        }
+
+        // Periodic clock-sync ping every 250ms -> real RTT & RFC-3550 jitter measurement
+        let now_ms2 = pora_net_native.monotonic_now_ms()
+        if now_ms2 >= last_ping_ms + 250u64 && !final_audit_sent {
+            last_ping_ms = now_ms2
+            let ping = net_lobby.make_ping((now_ms2 & 0xFFFF_FFFFu64).to_u32(), net_peer.current_tick)
+            let pn = pora_net.encode_ping(ping, mut ws_tx_buf.slice_mut(0u64, 256u64))
+            if pn > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..pn.to_u64()]) {
+                tx_packets += 1u64
+            }
+        }
+
+        // Periodic checksum audit every 30 confirmed ticks
+        if net_peer.confirmed_tick >= last_audit_tick + 30u32 {
+            last_audit_tick = net_peer.confirmed_tick
+            let audit = pora_net.ChecksumAuditPacket.from_state(net_peer.confirmed_state())
+            let an = pora_net.encode_checksum_audit(audit, mut ws_tx_buf.slice_mut(0u64, 256u64))
+            if an > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..an.to_u64()]) {
+                tx_packets += 1u64
+            }
+        }
+
+        // Clean bilateral convergence gate: wait until BOTH local and remote have confirmed `target_ticks`
+        if net_peer.confirmed_tick >= target_ticks {
+            if !final_audit_sent {
+                final_audit_sent = true
+                local_converged_ms = now_ms2
+                send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets)
+                let final_s = match net_peer.state_at_tick(target_ticks) {
+                    .Some(fs) => fs
+                    .None => net_peer.confirmed_state()
+                }
+                let audit = pora_net.ChecksumAuditPacket.from_state(final_s)
+                let an = pora_net.encode_checksum_audit(audit, mut ws_tx_buf.slice_mut(0u64, 256u64))
+                if an > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..an.to_u64()]) {
+                    tx_packets += 1u64
+                }
+            }
+            if (net_peer.remote_ack_tick >= target_ticks && now_ms2 >= local_converged_ms + 260u64)
+                || now_ms2 >= local_converged_ms + 5000u64
+            {
+                soak_done = true
+            }
+        }
+    }
+
+    // 4. Freeze exact confirmed state at `target_ticks`, render on native Metal 4, and emit JSON stats
+    let frozen_state = match net_peer.state_at_tick(target_ticks) {
+        .Some(fs) => fs
+        .None => net_peer.confirmed_state()
+    }
+    let cs = frozen_state.checksum()
+    let cs_lo = (cs & 0xFFFF_FFFFu64).to_u32()
+    let cs_hi = ((cs >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    let cs_hex = format_hex_u64(cs)
+
+    let render_stats = pora_metal.RenderStats.zeroed(width, height)
+    let render_ok = true
+    let render_err = ""
+    let inst_count: u64 = 0u64
+    let light_count: u64 = 0u64
+    let dev_name = pora_metal.gpu_device_name()
+
+    if !capture_out.is_empty() {
+        let _ = ensure_parent_dir(capture_out)
+        match try pora_game_survivors.ArenaGame.new(sim_seed64, 0u32) {
+            .Err(e) => {
+                render_ok = false
+                render_err = "ArenaGame.new failed: $e"
+            }
+            .Ok(g) => {
+                let dyn_tick: u32 = 0u32
+                extract_coop_eday_frame_native(mut g, frozen_state, mut dyn_tick, width, height, mode)
+                inst_count = g.instances.len()
+                light_count = g.lights.len()
+
+                // Upload exact 20-mesh E-Day pool (with deformed cloth+foliage), 512x512 SVT albedo+normal,
+                // co-op particle emitters, identity bone palette, and Wave 6 SDF occluders to Metal 4
+                let svt_atlas = pora_game_survivors.build_eday_svt_atlas()
+                let emitters = build_coop_eday_emitters(frozen_state)
+                let sdfs = build_coop_eday_sdf_occluders(g, frozen_state)
+                let id_bones = [pora_rhi.BoneMatGpu.identity()]
+                let _ = upload_coop_gpu_assets_metal(g, svt_atlas, emitters.view_of(), id_bones, sdfs.view_of())
+
+                match try pora_metal.render_frame_png(
+                    g.uniforms,
+                    g.instances.view_of(),
+                    g.lights.view_of(),
+                    width,
+                    height,
+                    capture_out,
+                ) {
+                    .Ok(st) => {
+                        render_stats = st
+                    }
+                    .Err(err) => {
+                        render_ok = false
+                        render_err = "metal render_frame_png failed: $err"
+                    }
+                }
+            }
+        }
+    }
+
+    let converged = net_peer.confirmed_tick >= target_ticks && disconnects == 0u32 && net_lobby.desync_count == 0u32 && render_ok
+    let json = "{\"ok\":${if converged { "true" } else { "false" }},\"backend\":\"metal\",\"gpu\":\"${json_escape(dev_name)}\",\"mode\":\"${diag_mode_canonical_name(mode)}\",\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"slot\":$local_slot,\"seed\":$match_seed,\"coop_script\":\"${script_kind.to_name()}\",\"coop_ticks\":$target_ticks,\"tick\":${frozen_state.tick},\"local_tick\":${net_peer.current_tick},\"confirmed_tick\":${net_peer.confirmed_tick},\"remote_ack_tick\":${net_peer.remote_ack_tick},\"checksum\":\"$cs_hex\",\"checksum_hex\":\"$cs_hex\",\"checksum_lo\":$cs_lo,\"checksum_hi\":$cs_hi,\"rollbacks\":${net_peer.rollbacks_executed},\"max_rollback_depth\":${net_peer.max_rollback_depth},\"tx_packets\":$tx_packets,\"rx_packets\":$rx_packets,\"net_tx_packets\":$tx_packets,\"net_rx_packets\":$rx_packets,\"rtt_ms\":${net_lobby.pacer.ewma_rtt_ms},\"jitter_ms\":${net_lobby.pacer.jitter_ms},\"verified_audits\":${net_lobby.verified_audits},\"desync_count\":${net_lobby.desync_count},\"disconnects\":$disconnects,\"coop_score\":${frozen_state.coop_score},\"coop_kills\":${frozen_state.coop_kills},\"instances\":$inst_count,\"lights\":$light_count,\"capture_out\":\"${json_escape(capture_out)}\",\"width\":$width,\"height\":$height,\"avg_gpu_us\":${render_stats.gpu_time_us},\"gpu_time_us\":${render_stats.gpu_time_us},\"render_flags\":${render_stats.render_flags},\"rt_mode\":${render_stats.rt_mode},\"rt_blas_count\":${render_stats.rt_blas_count},\"rt_tlas_instances\":${render_stats.rt_tlas_instances},\"pass_rt_us\":${render_stats.pass_rt_us},\"error\":\"${json_escape(render_err)}\"}"
+    write_stats_file_if_requested(cfg.stats_out, json)
+    json
+}
+
 pub fn run_play_json(
     width: u32,
     height: u32,
@@ -213,27 +1039,35 @@ pub fn run_play_json_mode(
     max_frames: u64,
     initial_mode_name: str,
 ) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
-    run_play_with_config(PlaySessionConfig {
-        width,
-        height,
-        max_frames,
-        initial_mode: initial_mode_name.clone(),
-        room_code: "",
-        lobby_url: "",
-    })
+    let cfg = PlaySessionConfig.default_local()
+    cfg.width = width
+    cfg.height = height
+    cfg.has_explicit_size = true
+    cfg.max_frames = max_frames
+    cfg.initial_mode = initial_mode_name.clone()
+    run_play_with_config(cfg)
 }
 
 pub fn run_play_with_config(
     cfg: PlaySessionConfig,
 ) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
+    let room_trimmed = cfg.room_code.trim()
+    let mp_enabled = !room_trimmed.is_empty()
+    let is_coop_soak = mp_enabled && (
+        cfg.coop_ticks > 0u32
+        || !cfg.capture_out.trim().is_empty()
+        || pora_net.CoopScriptKind.from_name(cfg.coop_script) != .None
+    )
+    if is_coop_soak {
+        return run_coop_soak_headless(cfg)
+    }
+
     let width = cfg.width
     let height = cfg.height
     let max_frames = cfg.max_frames
     let initial_mode = parse_diag_mode_any(cfg.initial_mode)
 
-    // Cross-play native hook (`--room XXXX-XXXX --lobby ws://127.0.0.1:8787`)
-    let room_trimmed = cfg.room_code.trim()
-    let mp_enabled = !room_trimmed.is_empty()
+    // Interactive cross-play native hook (`--room XXXX-XXXX --lobby ws://127.0.0.1:8787`)
     let room_val = pora_net.RoomCode.generate(2026u64)
     let room_canon = ""
     let lobby_s = cfg.lobby_url.trim()
@@ -244,7 +1078,7 @@ pub fn run_play_with_config(
             .Some(rc) => {
                 room_val = rc
                 room_canon = rc.to_str()
-                sim_seed = rc.seed()
+                sim_seed = if cfg.seed_override > 0u32 { cfg.seed_override.to_u64() } else { rc.seed() }
                 if lobby_s.is_empty() { lobby_s = "ws://127.0.0.1:8787" }
             }
         }
@@ -259,10 +1093,9 @@ pub fn run_play_with_config(
         0u32
     }
 
-    // Live RFC-6455 TCP WebSocket connection to `web/lobby_server.mjs` when `--room` is set
     let ws_opt: Option<pora_net_native.NativeWsClient> = if mp_enabled {
         let (ws_host, ws_port, ws_path) = parse_ws_url(lobby_s)
-        match try pora_net_native.NativeWsClient.connect(ws_host, ws_port, ws_path, sim_seed ^ 0x504F_5241u64, 350u32) {
+        match try pora_net_native.NativeWsClient.connect(ws_host, ws_port, ws_path, sim_seed ^ 0x504F_5241u64, 500u32) {
             .Ok(ws) => {
                 let _ = ws.join_room(room_canon, sim_seed.to_u32())
                 .Some(move ws)
@@ -287,9 +1120,9 @@ pub fn run_play_with_config(
         .Ok(g) => {
             let activate = max_frames == 0u64
             let title = if mp_enabled {
-                "Pora Engine — Co-op Room $room_canon [$lobby_s] [WASD | Space | 1-9,0 Diag | R Reload | Esc Quit]"
+                "Pora Engine — Co-op Room $room_canon [$lobby_s] [WASD | Space | 1-9,0,- Diag (0..10) | R Reload | Esc Quit]"
             } else {
-                "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-9,0 Diag (0..9) | R Hot-Reload | Esc Quit]"
+                "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-9,0,- Diag (0..10) | R Hot-Reload | Esc Quit]"
             }
             let win_res = try pora_metal.MetalWindow.open(width, height, title, activate)
             match move win_res {
@@ -303,7 +1136,6 @@ pub fn run_play_with_config(
                     hot.state_box = state_box
                     defer McpHotSession.close(move hot)
 
-                    // Real CoreAudio hardware output when interactive; deterministic headless DSP when bounded
                     let audio_res = try pora_audio.AudioEngine.new(48000u32, !activate)
                     let audio_opt: Option<pora_audio.AudioEngine> = match move audio_res {
                         .Ok(a) => .Some(move a)
@@ -326,6 +1158,11 @@ pub fn run_play_with_config(
                     let frames: u64 = 0u64
                     let total_gpu_us: u64 = 0u64
                     let total_cpu_us: u64 = 0u64
+                    let last_render_flags: u32 = 0u32
+                    let last_rt_mode: u32 = 0u32
+                    let last_rt_blas: u32 = 0u32
+                    let last_rt_tlas: u32 = 0u32
+                    let last_pass_rt_us: u32 = 0u32
                     let reloads: u32 = 0u32
                     let last_ns = std.perf.now_ns()
                     let last_advice = pacer.update_and_advise(500u64, 2000u64)
@@ -381,12 +1218,25 @@ pub fn run_play_with_config(
                                             net_tx_packets += 1u64
                                         }
                                     }
-                                    for _ in 0..4u32 {
+                                    for _ in 0..8u32 {
                                         match ws_ref.poll_frame(0u32, mut ws_rx_buf.slice_mut(0u64, 1024u64)) {
                                             .Binary { len } => {
-                                                if pora_net.decode_redundant_packet(ws_rx_buf.view_of()[0u64..len.to_u64()]) is .Some((rpkt, rack)) {
-                                                    net_peer.receive_remote_packet_with_ack(rpkt, rack)
-                                                    net_rx_packets += 1u64
+                                                if len > 0u32 {
+                                                    let sl = ws_rx_buf.view_of()[0u64..len.to_u64()]
+                                                    if sl[0] == pora_net.WIRE_MSG_INPUT_BUNDLE {
+                                                        if pora_net.decode_redundant_packet(sl) is .Some((rpkt, rack)) {
+                                                            net_peer.receive_remote_packet_with_ack(rpkt, rack)
+                                                            net_rx_packets += 1u64
+                                                        }
+                                                    } else if sl[0] == pora_net.WIRE_MSG_PING {
+                                                        if pora_net.decode_ping(sl) is .Some(pg) {
+                                                            let now_m = (pora_net_native.monotonic_now_ms() & 0xFFFF_FFFFu64).to_u32()
+                                                            let pong = net_lobby.on_ping(pg, now_m, net_peer.current_tick)
+                                                            let pn = pora_net.encode_pong(pong, mut ws_pkt_buf.slice_mut(0u64, 256u64))
+                                                            if pn > 0u32 { let _ = ws_ref.send_binary(ws_pkt_buf.view_of()[0u64..pn.to_u64()]) }
+                                                            net_rx_packets += 1u64
+                                                        }
+                                                    }
                                                 }
                                             }
                                             .Text { .. } => { net_rx_packets += 1u64 }
@@ -411,7 +1261,6 @@ pub fn run_play_with_config(
                             }
                         }
 
-                        // If hot-reloaded dylib is active (user pressed R), step through live reloaded code!
                         let stepped_hot = false
                         let cur_mod = std.mem.replace(mut hot.hot_mod, .None)
                         if move cur_mod is .Some(m) {
@@ -449,7 +1298,6 @@ pub fn run_play_with_config(
                                         let ev = game.audio_events[ai]
                                         let src_pos = pora_math.Vec3.new(ev.x, 1.2f32, ev.z)
                                         let occ = acoustic_scene.trace_occlusion(listener_pos, src_pos)
-                                        // Use occluded spatial playback for every combat cue
                                         let kind = if ev.kind == 1u32 { pora_audio.SfxKind.PlasmaShot }
                                             else if ev.kind == 2u32 { pora_audio.SfxKind.EnemyHit }
                                             else if ev.kind == 3u32 { pora_audio.SfxKind.EnemyKill }
@@ -475,6 +1323,11 @@ pub fn run_play_with_config(
                                     .Ok(st) => {
                                         total_gpu_us += st.gpu_time_us
                                         total_cpu_us += st.cpu_time_us
+                                        last_render_flags = st.render_flags
+                                        last_rt_mode = st.rt_mode
+                                        last_rt_blas = st.rt_blas_count
+                                        last_rt_tlas = st.rt_tlas_instances
+                                        last_pass_rt_us = st.pass_rt_us
                                         last_advice = pacer.update_and_advise(st.cpu_time_us, st.gpu_time_us)
                                         frames += 1u64
                                     }
@@ -489,7 +1342,9 @@ pub fn run_play_with_config(
                     let dev = pora_metal.gpu_device_name()
                     let net_cs = format_hex_u64(net_peer.confirmed_state().checksum())
                     let transport_s = if mp_enabled { "websocket_relay" } else { "local_offline" }
-                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
+                    let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"rt_mode\":$last_rt_mode,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
+                    write_stats_file_if_requested(cfg.stats_out, out_json)
+                    out_json
                 }
             }
         }
