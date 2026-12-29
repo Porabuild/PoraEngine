@@ -32,9 +32,9 @@ jobs:
             *) echo "unsupported $platform"; exit 1 ;;
           esac
           mkdir -p "$HOME/.local/blood" .tools/slang
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${ver}/blood-${ver}-${host}.tar.gz" | tar -xz -C "$HOME/.local/blood"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/releases/download/v${ver}/blood-${ver}-${host}.tar.gz" | tar -xz -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          curl -fsSL "https://github.com/shader-slang/slang/releases/download/v2026.24.2/slang-2026.24.2-${slang_plat}.tar.gz" | tar -xz -C .tools/slang
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/shader-slang/slang/releases/download/v2026.24.2/slang-2026.24.2-${slang_plat}.tar.gz" | tar -xz -C .tools/slang
       - name: Build static deterministic JoltC (MIT) & fetch miniaudio (MIT-0)
         shell: bash
         run: |
@@ -131,7 +131,7 @@ jobs:
       - name: Compare macOS Metal 1080p vs Linux Vulkan 1.4 Lavapipe & Windows DX12 WARP via uidiff
         shell: bash
         run: |
-          curl -fsSL "https://github.com/Porabuild/uidiff/releases/download/v1.0.4/uidiff-linux-x64" -o /tmp/uidiff
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/Porabuild/uidiff/releases/download/v1.0.4/uidiff-linux-x64" -o /tmp/uidiff
           chmod +x /tmp/uidiff
           /tmp/uidiff \
             artifacts/render-macos-15/arena_1080p_metal.png \
