@@ -1,0 +1,338 @@
+/// Pora Engine — Pure-Blood FNV-1a 64-Bit Checksums & LZ4 Block Codec (`pora_io`).
+/// 100% Pure Blood (`caps: []`), zero C FFI, WASM32 & VM-fuzz safe, zero-alloc hot paths.
+namespace pora_io
+
+pub const FNV1A_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64
+pub const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3u64
+pub const LZ4_HASH_TABLE_LEN: u64 = 4096u64
+pub const LZ4_MIN_MATCH: u64 = 4u64
+pub const LZ4_MAX_DISTANCE: u64 = 65535u64
+
+@derive(Copy, Eq, Show)
+pub enum PpakError {
+    TruncatedHeader
+    BadMagic
+    UnsupportedVersion
+    BadPageSize
+    HeaderChecksumMismatch
+    DirectoryOutOfBounds
+    InvalidDirectorySlots
+    DirectoryChecksumMismatch
+    AssetNotFound
+    AssetBoundsInvalid
+    UnsupportedCodec
+    StoredChecksumMismatch
+    PayloadChecksumMismatch
+    OutputBufferTooSmall
+    Lz4CorruptStream
+    Lz4OffsetOutOfRange
+    Lz4LengthMismatch
+}
+
+/// Wrapping 64-bit FNV-1a step over a single byte.
+@inline
+@overflow(wrap)
+pub fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * FNV1A_PRIME
+}
+
+/// Wrapping 64-bit FNV-1a step over a 64-bit integer word.
+@inline
+@overflow(wrap)
+pub fn fnv1a_mix_u64(h: u64, val: u64) -> u64 {
+    (h ^ val) * FNV1A_PRIME
+}
+
+/// Computes deterministic 64-bit FNV-1a checksum over a byte slice (zero heap allocations).
+@overflow(wrap)
+pub fn fnv1a_bytes(data: [u8]) -> u64 {
+    let h = FNV1A_OFFSET_BASIS
+    let n = data.len()
+    for i in 0u64..n {
+        h = (h ^ data[i].to_u64()) * FNV1A_PRIME
+    }
+    h
+}
+
+/// Computes a non-zero deterministic 64-bit FNV-1a asset ID from a UTF-8 asset name.
+/// Guarantees non-zero result so `0` cleanly serves as the empty hash-table sentinel in `.ppak`.
+pub fn asset_id_from_name(name: str) -> u64 {
+    let bytes: [u8] = name
+    let h = fnv1a_bytes(bytes)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Little-endian integer readers & writers (zero-alloc slice helpers).
+@inline
+pub fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+@inline
+pub fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+@inline
+pub fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(buf, off).to_u64()
+    let hi = read_u32_le(buf, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+@inline
+pub fn write_u16_le(mut buf: [u8], off: u64, val: u16) {
+    buf[off] = (val & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((val >> 8u16) & 0xFFu16).to_u8()
+}
+
+@inline
+pub fn write_u32_le(mut buf: [u8], off: u64, val: u32) {
+    buf[off] = (val & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline
+pub fn write_u64_le(mut buf: [u8], off: u64, val: u64) {
+    write_u32_le(mut buf, off, (val & 0xFFFF_FFFFu64).to_u32())
+    write_u32_le(mut buf, off + 4u64, ((val >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+@inline
+pub fn write_f32_le(mut buf: [u8], off: u64, val: f32) {
+    write_u32_le(mut buf, off, std.f32.to_bits(val))
+}
+
+@inline
+pub fn read_f32_le(buf: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(buf, off))
+}
+
+/// Safe worst-case upper bound for LZ4 block encoding of `raw_len` bytes.
+pub fn lz4_compress_bound(raw_len: u64) -> u64 {
+    raw_len + (raw_len / 255u64) + 16u64
+}
+
+@inline
+@overflow(wrap)
+priv fn lz4_hash4(v: u32) -> u64 {
+    ((v * 2654435761u32) >> 20u32).to_u64() & 4095u64
+}
+
+priv fn write_lz4_ext_len(mut dst: [u8], pos: u64, extra: u64) -> u64 fails { PpakError } {
+    let rem = extra
+    let p = pos
+    while rem >= 255u64 {
+        if p >= dst.len() { fail .OutputBufferTooSmall }
+        dst[p] = 255u8
+        p += 1u64
+        rem -= 255u64
+    }
+    if p >= dst.len() { fail .OutputBufferTooSmall }
+    dst[p] = rem.to_u8()
+    p + 1u64
+}
+
+/// Pure-Blood LZ4-compatible block compressor writing into caller-owned `dst` using a
+/// caller-owned `hash_table` (`>= 4096` entries). Zero heap allocations on hot path.
+pub fn lz4_compress_into(
+    src: [u8],
+    mut dst: [u8],
+    mut hash_table: [u32],
+) -> u64 fails { PpakError } {
+    let src_len = src.len()
+    if src_len == 0u64 { return 0u64 }
+    if src_len > 0x7FFF_FFFFu64 { fail .OutputBufferTooSmall }
+    if hash_table.len() < LZ4_HASH_TABLE_LEN { fail .OutputBufferTooSmall }
+
+    for i in 0u64..LZ4_HASH_TABLE_LEN {
+        hash_table[i] = 0u32
+    }
+
+    let op: u64 = 0u64
+    let anchor: u64 = 0u64
+    let ip: u64 = 0u64
+
+    // Standard LZ4 leaves the final 5 bytes as literals and needs >= 12 bytes to emit matches.
+    if src_len >= 13u64 {
+        let mflimit = src_len - 12u64
+        let match_limit = src_len - 5u64
+
+        while ip <= mflimit {
+            let cur_u32 = read_u32_le(src, ip)
+            let h = lz4_hash4(cur_u32)
+            let prev_plus1 = hash_table[h]
+            hash_table[h] = (ip + 1u64).to_u32()
+
+            let found_match = false
+            let cand: u64 = 0u64
+            if prev_plus1 > 0u32 {
+                cand = (prev_plus1 - 1u32).to_u64()
+                if cand < ip && (ip - cand) <= LZ4_MAX_DISTANCE {
+                    if read_u32_le(src, cand) == cur_u32 {
+                        found_match = true
+                    }
+                }
+            }
+
+            if !found_match {
+                ip += 1u64
+                continue
+            }
+
+            // Emit literals [anchor .. ip) + match starting at (cand, ip)
+            let lit_len = ip - anchor
+            if op >= dst.len() { fail .OutputBufferTooSmall }
+            let token_pos = op
+            op += 1u64
+
+            let lit_nib = if lit_len >= 15u64 { 15u64 } else { lit_len }
+            if lit_len >= 15u64 {
+                op = write_lz4_ext_len(mut dst, op, lit_len - 15u64)?
+            }
+            if op + lit_len > dst.len() { fail .OutputBufferTooSmall }
+            for k in 0u64..lit_len {
+                dst[op + k] = src[anchor + k]
+            }
+            op += lit_len
+
+            // Write 16-bit little-endian match offset
+            let offset = (ip - cand).to_u16()
+            if op + 2u64 > dst.len() { fail .OutputBufferTooSmall }
+            write_u16_le(mut dst, op, offset)
+            op += 2u64
+
+            // Extend match length as far as possible up to match_limit
+            let ml = LZ4_MIN_MATCH
+            while ip + ml < match_limit && src[cand + ml] == src[ip + ml] {
+                ml += 1u64
+            }
+            let ml_code = ml - LZ4_MIN_MATCH
+            let ml_nib = if ml_code >= 15u64 { 15u64 } else { ml_code }
+            dst[token_pos] = ((lit_nib << 4u64) | ml_nib).to_u8()
+
+            if ml_code >= 15u64 {
+                op = write_lz4_ext_len(mut dst, op, ml_code - 15u64)?
+            }
+
+            ip += ml
+            anchor = ip
+        }
+    }
+
+    // Emit final literal sequence [anchor .. src_len)
+    let tail_lit = src_len - anchor
+    if op >= dst.len() { fail .OutputBufferTooSmall }
+    let tail_nib = if tail_lit >= 15u64 { 15u64 } else { tail_lit }
+    dst[op] = (tail_nib << 4u64).to_u8()
+    op += 1u64
+    if tail_lit >= 15u64 {
+        op = write_lz4_ext_len(mut dst, op, tail_lit - 15u64)?
+    }
+    if op + tail_lit > dst.len() { fail .OutputBufferTooSmall }
+    for k in 0u64..tail_lit {
+        dst[op + k] = src[anchor + k]
+    }
+    op + tail_lit
+}
+
+/// Convenience allocating LZ4 block encoder (used offline when authoring `.ppak` bundles).
+pub fn lz4_compress(src: [u8]) -> Vec<u8> fails { PpakError } {
+    if src.is_empty() { return Vec.new<u8>() }
+    let cap = lz4_compress_bound(src.len())
+    let out = Vec.filled<u8>(cap, 0u8)
+    let ht = Vec.filled<u32>(LZ4_HASH_TABLE_LEN, 0u32)
+    let n = lz4_compress_into(src, mut out.slice_mut(0u64, cap), mut ht.slice_mut(0u64, LZ4_HASH_TABLE_LEN))?
+    out.truncate(n)
+    out
+}
+
+/// Zero-alloc, strictly bounds-guarded Pure-Blood LZ4 block decoder.
+/// Rejects truncated streams, zero/out-of-range offsets, integer overflows, and length mismatches
+/// with structured `PpakError` values rather than trapping.
+pub fn lz4_decompress_into(
+    src: [u8],
+    mut dst: [u8],
+    expected_raw_len: u64,
+) -> u64 fails { PpakError } {
+    if expected_raw_len > dst.len() { fail .OutputBufferTooSmall }
+    if expected_raw_len == 0u64 {
+        if src.is_empty() { return 0u64 }
+        fail .Lz4LengthMismatch
+    }
+    if src.is_empty() { fail .Lz4CorruptStream }
+
+    let ip: u64 = 0u64
+    let op: u64 = 0u64
+    let src_len = src.len()
+
+    while ip < src_len {
+        let token = src[ip]
+        ip += 1u64
+
+        // 1. Decode literal length
+        let lit_len = (token >> 4u8).to_u64()
+        if lit_len == 15u64 {
+            while true {
+                if ip >= src_len { fail .Lz4CorruptStream }
+                let ext = src[ip].to_u64()
+                ip += 1u64
+                if ext > expected_raw_len || lit_len > expected_raw_len - ext {
+                    fail .Lz4CorruptStream
+                }
+                lit_len += ext
+                if ext < 255u64 { break }
+            }
+        }
+
+        // 2. Bounds-checked literal copy
+        if lit_len > src_len - ip { fail .Lz4CorruptStream }
+        if lit_len > expected_raw_len - op { fail .Lz4LengthMismatch }
+        for k in 0u64..lit_len {
+            dst[op + k] = src[ip + k]
+        }
+        ip += lit_len
+        op += lit_len
+
+        // End of block (LZ4 final sequence has no match part)
+        if ip == src_len { break }
+
+        // 3. Decode 16-bit little-endian match offset
+        if src_len - ip < 2u64 { fail .Lz4CorruptStream }
+        let offset = read_u16_le(src, ip).to_u64()
+        ip += 2u64
+        if offset == 0u64 || offset > op { fail .Lz4OffsetOutOfRange }
+
+        // 4. Decode match length (min match = 4)
+        let match_len = (token & 0x0Fu8).to_u64() + LZ4_MIN_MATCH
+        if (token & 0x0Fu8) == 15u8 {
+            while true {
+                if ip >= src_len { fail .Lz4CorruptStream }
+                let ext = src[ip].to_u64()
+                ip += 1u64
+                if ext > expected_raw_len || match_len > expected_raw_len - ext {
+                    fail .Lz4CorruptStream
+                }
+                match_len += ext
+                if ext < 255u64 { break }
+            }
+        }
+
+        if match_len > expected_raw_len - op { fail .Lz4LengthMismatch }
+
+        // Byte-by-byte copy preserves overlapping RLE matches (e.g. offset == 1)
+        let match_src = op - offset
+        for k in 0u64..match_len {
+            dst[op + k] = dst[match_src + k]
+        }
+        op += match_len
+    }
+
+    if op != expected_raw_len { fail .Lz4LengthMismatch }
+    op
+}

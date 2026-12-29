@@ -1,0 +1,325 @@
+namespace pora_io.tests
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_read_asset(
+    reader: pora_io.PpakReader,
+    pack_bytes: [u8],
+    asset_id: u64,
+    mut out: [u8],
+) -> u64 fails { pora_io.PpakError } {
+    reader.read_asset_into(pack_bytes, asset_id, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_queue_pump(
+    mut q: pora_io.AsyncIoQueue,
+    reader: pora_io.PpakReader,
+    pack_bytes: [u8],
+    entry: pora_io.PpakEntry,
+    mut dst: [u8],
+) -> bool {
+    let rid_opt = q.submit_entry(entry, 0u32, pora_io.IO_PRIO_CRITICAL)
+    let rid = match rid_opt {
+        .Some(id) => id
+        .None => return false
+    }
+    let pumped = q.pump_from_pack(reader, pack_bytes, mut dst, 4u32)
+    if pumped != 1u32 { return false }
+    match q.poll_completed() {
+        .Some(done) => done.req_id == rid && done.state == pora_io.IO_STATE_READY && done.bytes_completed == entry.raw_bytes
+        .None => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_capture_and_respawn(
+    mut ring: pora_io.RespawnSnapshotRing,
+    live: pora_io.RespawnWorldState,
+    mut restored: pora_io.RespawnWorldState,
+) -> (u64, bool) {
+    let gen = ring.capture(live)
+    let ok = ring.restore_latest(mut restored)
+    (gen, ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_respawn_only(
+    mut ring: pora_io.RespawnSnapshotRing,
+    mut restored: pora_io.RespawnWorldState,
+) -> bool {
+    ring.restore_latest(mut restored)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_switch_biome(
+    mut ring: pora_io.RespawnSnapshotRing,
+    biome_id: u32,
+    mut out_state: pora_io.RespawnWorldState,
+) -> bool {
+    ring.restore_biome(biome_id, mut out_state)
+}
+
+test "ppak_4096b_lba_alignment_lz4_roundtrip_and_o1_zero_alloc_lookup" {
+    // 1. Repetitive texture-like payload (compresses strongly with LZ4)
+    let tex_raw = Vec.filled<u8>(16384u64, 0u8)
+    for i in 0u64..tex_raw.len() {
+        tex_raw[i] = ((i / 16u64) & 0x1Fu64).to_u8()
+    }
+
+    // 2. RLE-heavy overlapping-match payload (tests offset == 1 LZ4 match extension)
+    let rle_raw = Vec.filled<u8>(4096u64, 0xA5u8)
+    rle_raw[0] = 0x5Au8
+    rle_raw[4095] = 0x3Cu8
+
+    // 3. Incompressible pseudo-random payload (auto-falls back to PPAK_CODEC_RAW)
+    let rng = pora_math.Rng.new(0x2026_7D01u64)
+    let rnd_raw = Vec.filled<u8>(5000u64, 0u8)
+    for i in 0u64..rnd_raw.len() {
+        rnd_raw[i] = (rng.next_u64() & 0xFFu64).to_u8()
+    }
+
+    // 4. Tiny payload (< 13 bytes) + 5. Empty 0-byte asset
+    let tiny_raw: [u8] = "PORA-W7"
+    let empty_raw: [u8] = ""
+
+    let builder = pora_io.PpakBuilder.new()
+    builder.add_asset("textures/crypt_albedo.ktx2", tex_raw.view_of(), true)?
+    builder.add_asset("meshes/cathedral_rle.bin", rle_raw.view_of(), true)?
+    builder.add_asset("audio/storm_noise.pcm", rnd_raw.view_of(), true)?
+    builder.add_asset("meta/version.txt", tiny_raw, true)?
+    builder.add_asset("meta/empty.marker", empty_raw, true)?
+    // Deduplicating update of existing asset name preserves exact entry_count == 5
+    builder.add_asset("meta/version.txt", tiny_raw, true)?
+    assert builder.asset_count() == 5u32
+
+    let pack = builder.build()?
+    // Entire pack MUST be 4096-byte NVMe page-aligned!
+    assert (pack.len() & 4095u64) == 0u64
+
+    let reader = pora_io.PpakReader.open(pack.view_of())?
+    assert reader.header.magic == pora_io.PPAK_MAGIC
+    assert reader.header.version == pora_io.PPAK_VERSION
+    assert reader.header.page_size == 4096u32
+    assert reader.header.entry_count == 5u32
+    assert (reader.header.dir_offset & 4095u64) == 0u64
+    assert (reader.header.data_offset & 4095u64) == 0u64
+
+    // Verify LZ4 actually compressed repetitive & RLE payloads and fell back to RAW on random noise
+    let e_tex = match reader.lookup_name(pack.view_of(), "textures/crypt_albedo.ktx2")? {
+        .Some(e) => e
+        .None => { assert false; return }
+    }
+    assert (e_tex.aligned_offset & 4095u64) == 0u64
+    assert e_tex.codec == pora_io.PPAK_CODEC_LZ4
+    assert e_tex.stored_bytes < e_tex.raw_bytes / 4u32
+
+    let e_rle = match reader.lookup_name(pack.view_of(), "meshes/cathedral_rle.bin")? {
+        .Some(e) => e
+        .None => { assert false; return }
+    }
+    assert (e_rle.aligned_offset & 4095u64) == 0u64
+    assert e_rle.codec == pora_io.PPAK_CODEC_LZ4
+    assert e_rle.stored_bytes < 128u32
+
+    let e_rnd = match reader.lookup_name(pack.view_of(), "audio/storm_noise.pcm")? {
+        .Some(e) => e
+        .None => { assert false; return }
+    }
+    assert (e_rnd.aligned_offset & 4095u64) == 0u64
+    assert e_rnd.codec == pora_io.PPAK_CODEC_RAW
+    assert e_rnd.stored_bytes == 5000u32
+
+    // Zero-alloc O(1) readback & byte-exact verification for all 4 assets!
+    let scratch = Vec.filled<u8>(20000u64, 0u8)
+    let id_tex = pora_io.asset_id_from_name("textures/crypt_albedo.ktx2")
+    let n_tex = zero_alloc_read_asset(reader, pack.view_of(), id_tex, mut scratch.slice_mut(0u64, 20000u64))?
+    assert n_tex == tex_raw.len()
+    for i in 0u64..tex_raw.len() { assert scratch[i] == tex_raw[i] }
+
+    let id_rle = pora_io.asset_id_from_name("meshes/cathedral_rle.bin")
+    let n_rle = zero_alloc_read_asset(reader, pack.view_of(), id_rle, mut scratch.slice_mut(0u64, 20000u64))?
+    assert n_rle == rle_raw.len()
+    for i in 0u64..rle_raw.len() { assert scratch[i] == rle_raw[i] }
+
+    let id_rnd = pora_io.asset_id_from_name("audio/storm_noise.pcm")
+    let n_rnd = zero_alloc_read_asset(reader, pack.view_of(), id_rnd, mut scratch.slice_mut(0u64, 20000u64))?
+    assert n_rnd == rnd_raw.len()
+    for i in 0u64..rnd_raw.len() { assert scratch[i] == rnd_raw[i] }
+
+    let id_tiny = pora_io.asset_id_from_name("meta/version.txt")
+    let n_tiny = zero_alloc_read_asset(reader, pack.view_of(), id_tiny, mut scratch.slice_mut(0u64, 20000u64))?
+    assert n_tiny == tiny_raw.len()
+    for i in 0u64..tiny_raw.len() { assert scratch[i] == tiny_raw[i] }
+
+    let id_empty = pora_io.asset_id_from_name("meta/empty.marker")
+    let n_empty = zero_alloc_read_asset(reader, pack.view_of(), id_empty, mut scratch.slice_mut(0u64, 20000u64))?
+    assert n_empty == 0u64
+
+    // Missing asset cleanly returns .None
+    assert reader.lookup_name(pack.view_of(), "does/not/exist")? is .None
+
+    // Drive zero-alloc AsyncIoQueue pump over the `.ppak`
+    let q = pora_io.AsyncIoQueue.with_capacity(16u64)
+    assert zero_alloc_queue_pump(mut q, reader, pack.view_of(), e_tex, mut scratch.slice_mut(0u64, 20000u64))
+    assert q.completed_total == 1u64
+    assert q.bytes_streamed_total == 16384u64
+}
+
+test "ppak_and_lz4_strict_bounds_guards_reject_malformed_inputs" {
+    let builder = pora_io.PpakBuilder.new()
+    let sample = Vec.filled<u8>(512u64, 0x42u8)
+    builder.add_asset("level/main.bin", sample.view_of(), true)?
+    let valid_pack = builder.build()?
+
+    // 1. Truncated header
+    assert (try pora_io.PpakReader.open(valid_pack.view_of()[0u64..32u64])) is .Err(.TruncatedHeader)
+
+    // 2. Corrupted magic
+    let bad_magic = valid_pack.clone()
+    bad_magic[0] = 0xFFu8
+    assert (try pora_io.PpakReader.open(bad_magic.view_of())) is .Err(.BadMagic)
+
+    // 3. Corrupted header checksum
+    let bad_hdr = valid_pack.clone()
+    bad_hdr[44] = 0x99u8
+    assert (try pora_io.PpakReader.open(bad_hdr.view_of())) is .Err(.HeaderChecksumMismatch)
+
+    // 4. Corrupted directory TOC checksum
+    let bad_toc = valid_pack.clone()
+    bad_toc[4096] = bad_toc[4096] ^ 0xFFu8
+    assert (try pora_io.PpakReader.open(bad_toc.view_of())) is .Err(.DirectoryChecksumMismatch)
+
+    // 5. Corrupted payload byte caught before/during decode
+    let bad_pay = valid_pack.clone()
+    let reader = pora_io.PpakReader.open(bad_pay.view_of())?
+    let entry = match reader.lookup_name(bad_pay.view_of(), "level/main.bin")? {
+        .Some(e) => e
+        .None => { assert false; return }
+    }
+    bad_pay[entry.aligned_offset] = bad_pay[entry.aligned_offset] ^ 0x55u8
+    let out = Vec.filled<u8>(1024u64, 0u8)
+    assert (try reader.read_asset_into(bad_pay.view_of(), entry.asset_hash, mut out.slice_mut(0u64, 1024u64))) is .Err(.StoredChecksumMismatch)
+
+    // 6. Malformed LZ4 streams: offset == 0, offset > op, truncated literal extension
+    let bad_lz_off0 = [0x10u8, 0x41u8, 0x00u8, 0x00u8]
+    assert (try pora_io.lz4_decompress_into(bad_lz_off0, mut out.slice_mut(0u64, 64u64), 16u64)) is .Err(.Lz4OffsetOutOfRange)
+
+    let bad_lz_oob = [0x10u8, 0x41u8, 0x50u8, 0x00u8]
+    assert (try pora_io.lz4_decompress_into(bad_lz_oob, mut out.slice_mut(0u64, 64u64), 16u64)) is .Err(.Lz4OffsetOutOfRange)
+
+    let bad_lz_trunc = [0xF0u8, 0xFFu8, 0xFFu8]
+    assert (try pora_io.lz4_decompress_into(bad_lz_trunc, mut out.slice_mut(0u64, 64u64), 64u64)) is .Err(.Lz4CorruptStream)
+}
+
+test "respawn_snapshot_ring_proves_sub_100us_zero_alloc_instant_respawn_and_biome_switch" {
+    let ring = pora_io.RespawnSnapshotRing.new(4u64)
+
+    // Populate a rich 260-enemy, 8-cover, 32-projectile arena state (E-Day Courtyard biome 0)
+    let eday = pora_io.RespawnWorldState.new_preallocated(0u32, 0xED47_2026u64)
+    eday.tick = 1842u32
+    eday.wave_index = 4u32
+    eday.score = 19450u32
+    eday.kills = 187u32
+    eday.elapsed_s = 30.7f32
+    eday.hero_x = 3.25f32
+    eday.hero_z = -4.50f32
+    eday.hero_hp = 82.5f32
+    eday.enemy_count = 260u32
+    for i in 0u64..260u64 {
+        let fi = i.to_f32()
+        eday.enemies[i] = pora_io.RespawnEnemyState {
+            x: (fi * 0.37f32) - 18.0f32,
+            y: 0.0f32,
+            z: (fi * 0.29f32) - 15.0f32,
+            vx: 1.5f32,
+            vz: -1.25f32,
+            hp: 40.0f32 + (i & 7u64).to_f32(),
+            kind_flags: (i & 3u64).to_u32(),
+            entity_id: 1000u32 + i.to_u32(),
+        }
+    }
+    eday.cover_count = 8u32
+    for i in 0u64..8u64 {
+        eday.covers[i] = pora_io.RespawnCoverState {
+            x: i.to_f32() * 2.5f32 - 8.75f32,
+            y: 0.0f32,
+            z: -3.0f32,
+            hp: 100.0f32,
+            intact_mask: 0xFFFFu32,
+        }
+    }
+    eday.projectile_count = 32u32
+    for i in 0u64..32u64 {
+        eday.projectiles[i] = pora_io.RespawnProjectileState {
+            x: i.to_f32() * 0.4f32,
+            y: 1.2f32,
+            z: -2.0f32,
+            vx: 0.0f32,
+            vy: 0.0f32,
+            vz: -24.0f32,
+            ttl: 0.85f32,
+        }
+    }
+    let eday_hash = eday.checksum()
+
+    // Also pre-warm a Sunken Crypt biome (biome_id = 1) checkpoint in the same ring
+    let crypt = pora_io.RespawnWorldState.new_preallocated(1u32, 0xC477_9001u64)
+    crypt.tick = 120u32
+    crypt.weather_id = 2u32
+    crypt.wave_index = 1u32
+    crypt.hero_hp = 100.0f32
+    crypt.enemy_count = 180u32
+    for i in 0u64..180u64 {
+        crypt.enemies[i] = pora_io.RespawnEnemyState {
+            x: -10.0f32 + i.to_f32() * 0.11f32,
+            y: 0.0f32,
+            z: 8.0f32 - i.to_f32() * 0.09f32,
+            vx: -0.75f32,
+            vz: 0.9f32,
+            hp: 65.0f32,
+            kind_flags: 2u32,
+            entity_id: 2000u32 + i.to_u32(),
+        }
+    }
+    let crypt_hash = crypt.checksum()
+
+    let live = pora_io.RespawnWorldState.new_preallocated(0u32, 0u64)
+    let _ = ring.capture(crypt)
+    let (gen, ok0) = zero_alloc_capture_and_respawn(mut ring, eday, mut live)
+    assert gen == 2u64 && ok0
+    assert live.checksum() == eday_hash
+
+    // Simulate player death (zero HP, wiped entities) -> instant zero-alloc respawn benchmark!
+    live.hero_hp = 0.0f32
+    live.enemy_count = 0u32
+    live.score = 0u32
+
+    // Warmup + measure 100 consecutive zero-alloc death-to-respawn restores
+    for _ in 0u32..5u32 {
+        assert zero_alloc_respawn_only(mut ring, mut live)
+    }
+    let iters: u64 = 100u64
+    let t0 = std.perf.now_ns()
+    for _ in 0u64..iters {
+        live.hero_hp = 0.0f32
+        assert zero_alloc_respawn_only(mut ring, mut live)
+    }
+    let dt_ns = std.perf.now_ns() - t0
+    let avg_us = (dt_ns / iters) / 1000u64
+
+    assert live.checksum() == eday_hash
+    assert live.hero_hp == 82.5f32
+    assert live.enemy_count == 260u32
+    // Hard Wave 7 SLA: instant death-to-respawn MUST complete in < 100 us (< 0.1 ms)!
+    assert avg_us < 100u64
+
+    // Verify instant zero-alloc biome switch (`EdayCourtyard` -> `SunkenCrypt` -> `EdayCourtyard`)
+    assert zero_alloc_switch_biome(mut ring, 1u32, mut live)
+    assert live.biome_id == 1u32 && live.checksum() == crypt_hash
+    assert zero_alloc_switch_biome(mut ring, 0u32, mut live)
+    assert live.biome_id == 0u32 && live.checksum() == eday_hash
+
+    // Verify FNV-1a integrity guard catches a corrupted byte inside a stored respawn slot!
+    ring.storage[ring.slot_stride + 24u64] = ring.storage[ring.slot_stride + 24u64] ^ 0xFFu8
+    assert !zero_alloc_respawn_only(mut ring, mut live)
+}

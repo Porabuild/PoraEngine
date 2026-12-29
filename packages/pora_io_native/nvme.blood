@@ -1,0 +1,225 @@
+/// Pora Engine — Native OS Direct-Drive NVMe Async I/O Wrapper (`pora_io_native`).
+/// Strictly native-only (`allow_ffi: true` for native consumers; NEVER imported by `pora_web`).
+namespace pora_io_native
+
+pub const NVME_BACKEND_POSIX_PREAD: u32 = 0u32
+pub const NVME_BACKEND_MACOS_FNOCACHE: u32 = 1u32
+pub const NVME_BACKEND_MACOS_METAL_IO: u32 = 2u32
+pub const NVME_BACKEND_LINUX_ODIRECT: u32 = 3u32
+pub const NVME_BACKEND_LINUX_IO_URING: u32 = 4u32
+pub const NVME_BACKEND_WIN32_OVERLAPPED: u32 = 5u32
+pub const NVME_BACKEND_WIN32_DSTORAGE: u32 = 6u32
+
+pub const NVME_FLAG_DIRECT: u32 = 1u32
+pub const NVME_FLAG_MMAP: u32 = 2u32
+pub const NVME_FLAG_IO_URING: u32 = 4u32
+pub const NVME_FLAG_METAL_IO: u32 = 8u32
+pub const NVME_FLAG_DSTORAGE: u32 = 16u32
+
+@derive(Show, Eq)
+pub struct NvmeError {
+    pub code: i32
+    pub message: str
+}
+
+/// 24-byte C-aligned batch read request descriptor (matches `PoraNvmeReadReq`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct NvmeReadReq {
+    pub file_offset: u64
+    pub dst_offset: u64
+    pub byte_len: u32
+    pub reserved: u32
+}
+
+/// 32-byte C-aligned batch read telemetry (matches `PoraNvmeBatchStats`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct NvmeBatchStats {
+    pub bytes_read: u64
+    pub elapsed_us: u64
+    pub ops_completed: u32
+    pub backend_kind: u32
+    pub active_flags: u32
+    pub status: i32
+}
+
+pub fn NvmeBatchStats.zeroed() -> NvmeBatchStats {
+    NvmeBatchStats {
+        bytes_read: 0u64,
+        elapsed_us: 0u64,
+        ops_completed: 0u32,
+        backend_kind: 0u32,
+        active_flags: 0u32,
+        status: 0i32,
+    }
+}
+
+pub extern service NativeNvme {
+    fn backend_kind() -> u32 = "pora_nvme_backend_kind"
+    fn backend_name(mut dst: [u8]) -> u64 = "pora_nvme_backend_name"
+    fn temp_path(name: [u8], mut dst: [u8]) -> u64 = "pora_nvme_temp_path"
+    fn page_size() -> u32 = "pora_nvme_page_size"
+    fn write_file_aligned(path: std.ffi.CStr, data: [u8]) -> i32 = "pora_nvme_write_file_aligned"
+    fn remove_file(path: std.ffi.CStr) -> i32 = "pora_nvme_remove_file"
+    fn open(path: std.ffi.CStr, flags: u32) -> u64 = "pora_nvme_open"
+    fn file_size(handle: u64) -> u64 = "pora_nvme_file_size"
+    fn handle_flags(handle: u64) -> u32 = "pora_nvme_handle_flags"
+    fn read_aligned(handle: u64, offset: u64, mut dst: [u8], mut out_latency_us: u64) -> i64 = "pora_nvme_read_aligned"
+    fn read_batch(
+        handle: u64,
+        reqs: [NvmeReadReq],
+        mut dst_pool: [u8],
+        mut out_stats: NvmeBatchStats,
+    ) -> i32 = "pora_nvme_read_batch"
+    fn close(handle: u64) = "pora_nvme_close"
+}
+
+pub fn nvme_backend_kind() -> u32 needs { NativeNvme } {
+    NativeNvme.backend_kind()
+}
+
+pub fn nvme_page_size() -> u32 needs { NativeNvme } {
+    NativeNvme.page_size()
+}
+
+pub fn nvme_backend_name() -> str needs { NativeNvme } {
+    let buf = Vec.filled<u8>(64u64, 0u8)
+    let n = NativeNvme.backend_name(mut buf.slice_mut(0u64, 64u64))
+    let clamped = if n > 64u64 { 64u64 } else { n }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..clamped])? } catch { std.Malformed { .. } => "unknown" }
+}
+
+/// Builds a cross-OS PID-scoped temp file path (`GetTempPathA` on Windows, `TMPDIR`/`/tmp` on POSIX).
+pub fn nvme_temp_path(filename: str) -> str needs { NativeNvme } {
+    let nb: [u8] = filename
+    let buf = Vec.filled<u8>(512u64, 0u8)
+    let n = NativeNvme.temp_path(nb, mut buf.slice_mut(0u64, 512u64))
+    let clamped = if n > 512u64 { 512u64 } else { n }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..clamped])? } catch { std.Malformed { .. } => filename }
+}
+
+pub fn write_ppak_file(path: str, data: [u8]) needs { NativeNvme } fails { NvmeError } {
+    provide { std.mem.Arena } {
+        let cp = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => fail NvmeError { code: -1i32, message: "invalid path" } }
+        let rc = NativeNvme.write_file_aligned(cp, data)
+        if rc != 0i32 {
+            fail NvmeError { code: rc, message: "failed to write aligned ppak file" }
+        }
+    }
+}
+
+pub fn remove_ppak_file(path: str) -> bool needs { NativeNvme } {
+    provide { std.mem.Arena } {
+        let cp = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        NativeNvme.remove_file(cp) == 0i32
+    }
+}
+
+/// Linear direct-drive NVMe file handle (guarantees deterministic `close()` with zero fd/ring leaks).
+pub linear struct NvmeFile {
+    priv handle: u64
+    pub size_bytes: u64
+    pub active_flags: u32
+}
+
+/// Opens a file with OS-native direct NVMe flags (`F_NOCACHE` / `O_DIRECT` + `io_uring` / `NO_BUFFERING | OVERLAPPED`).
+pub fn NvmeFile.open(path: str) -> NvmeFile needs { NativeNvme } fails { NvmeError } {
+    NvmeFile.open_with_flags(path, NVME_FLAG_DIRECT | NVME_FLAG_IO_URING)?
+}
+
+pub fn NvmeFile.open_with_flags(path: str, flags: u32) -> NvmeFile needs { NativeNvme } fails { NvmeError } {
+    provide { std.mem.Arena } {
+        let cp = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => fail NvmeError { code: -1i32, message: "invalid path" } }
+        let h = NativeNvme.open(cp, flags)
+        if h == 0u64 {
+            fail NvmeError { code: -2i32, message: "failed to open file for direct NVMe read" }
+        }
+        let sz = NativeNvme.file_size(h)
+        let af = NativeNvme.handle_flags(h)
+        NvmeFile { handle: h, size_bytes: sz, active_flags: af }
+    }
+}
+
+/// Executes a direct NVMe read starting at `offset` into `dst`, returning `(bytes_read, latency_us)`.
+pub fn NvmeFile.read_aligned(
+    f: NvmeFile,
+    offset: u64,
+    mut dst: [u8],
+) -> (u64, u64) needs { NativeNvme } fails { NvmeError } {
+    let lat_us: u64 = 0u64
+    let n = NativeNvme.read_aligned(f.handle, offset, mut dst, mut lat_us)
+    if n < 0i64 {
+        fail NvmeError { code: n.to_i32(), message: "NVMe direct read failed" }
+    }
+    (n.to_u64(), lat_us)
+}
+
+/// Executes a batched direct NVMe read into `dst_pool`, returning `NvmeBatchStats`.
+pub fn NvmeFile.read_batch(
+    f: NvmeFile,
+    reqs: [NvmeReadReq],
+    mut dst_pool: [u8],
+) -> NvmeBatchStats needs { NativeNvme } fails { NvmeError } {
+    let stats = NvmeBatchStats.zeroed()
+    let rc = NativeNvme.read_batch(f.handle, reqs, mut dst_pool, mut stats)
+    if rc != 0i32 || stats.status != 0i32 {
+        fail NvmeError { code: rc, message: "NVMe batched read failed" }
+    }
+    stats
+}
+
+/// Reads and verifies ONLY the `.ppak` header (page 0) and O(1) directory pages directly from NVMe.
+pub fn NvmeFile.load_ppak_toc(
+    f: NvmeFile,
+) -> (pora_io.PpakHeader, Vec<u8>) needs { NativeNvme } fails { NvmeError, pora_io.PpakError } {
+    let page0 = Vec.filled<u8>(pora_io.PPAK_PAGE_SIZE, 0u8)
+    let (n0, _) = f.read_aligned(0u64, mut page0.slice_mut(0u64, pora_io.PPAK_PAGE_SIZE))?
+    if n0 < pora_io.PPAK_HEADER_BYTES {
+        fail NvmeError { code: -10i32, message: "short header page read" }
+    }
+    let header = pora_io.parse_ppak_header(page0.view_of())?
+    let dir_bytes = header.dir_slots.to_u64() * pora_io.PPAK_ENTRY_BYTES
+    let dir_aligned = pora_io.align_up_u64(dir_bytes, pora_io.PPAK_PAGE_SIZE)
+    let toc = Vec.filled<u8>(dir_aligned, 0u8)
+    let (nd, _) = f.read_aligned(header.dir_offset, mut toc.slice_mut(0u64, dir_aligned))?
+    if nd < dir_bytes {
+        fail NvmeError { code: -11i32, message: "short TOC page read" }
+    }
+    pora_io.verify_ppak_directory(header, toc.view_of()[0u64..dir_bytes])?
+    (header, move toc)
+}
+
+/// Zero-seek single-asset direct NVMe read + FNV-1a verification + LZ4 decode into caller buffers.
+/// Returns `(decoded_raw_bytes, nvme_read_latency_us)`.
+pub fn NvmeFile.stream_ppak_asset_into(
+    f: NvmeFile,
+    header: pora_io.PpakHeader,
+    toc_bytes: [u8],
+    asset_id: u64,
+    mut page_scratch: [u8],
+    mut out_raw: [u8],
+) -> (u64, u64) needs { NativeNvme } fails { NvmeError, pora_io.PpakError } {
+    let entry_opt = pora_io.lookup_entry_in_dir(header, toc_bytes, asset_id)?
+    let entry = match entry_opt {
+        .Some(e) => e
+        .None => fail pora_io.PpakError.AssetNotFound
+    }
+    let disk_len = entry.aligned_disk_bytes.to_u64()
+    if page_scratch.len() < disk_len {
+        fail pora_io.PpakError.OutputBufferTooSmall
+    }
+    let (got, lat_us) = f.read_aligned(entry.aligned_offset, mut page_scratch[0u64..disk_len])?
+    if got < entry.stored_bytes.to_u64() {
+        fail NvmeError { code: -12i32, message: "short NVMe asset read" }
+    }
+    let raw_n = pora_io.decode_entry_payload_into(entry, page_scratch[0u64..got], mut out_raw)?
+    (raw_n, lat_us)
+}
+
+pub fn NvmeFile.close(move f: NvmeFile) needs { NativeNvme } {
+    let NvmeFile { handle, .. } = move f
+    if handle != 0u64 {
+        NativeNvme.close(handle)
+    }
+}

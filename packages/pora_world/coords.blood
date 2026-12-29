@@ -1,0 +1,210 @@
+/// Pora Engine — 64-Bit Large World Coordinates & Camera-Relative Origin Rebasing (`pora_world`).
+/// 100% Pure Blood (`caps: []`), WASM32 & VM-fuzz safe, zero heap allocations.
+///
+/// Represents absolute world positions as integer 64-meter sector indices (`i32`) plus local
+/// `[0.0, 64.0)` meter `f32` offsets (`ULP <= 3.8e-6 m` anywhere within ±137 million km!),
+/// and rebases GPU render coordinates relative to `WorldOrigin` so shader `f32` values never
+/// suffer floating-point precision jitter even 50+ km from world origin.
+namespace pora_world
+
+pub const COORD_SECTOR_SIZE_M: f32 = 64.0f32
+pub const COORD_SECTOR_SIZE_F64: f64 = 64.0f64
+pub const DEFAULT_REBASE_THRESHOLD_SECTORS: i32 = 2i32 // 128.0 m
+
+/// 64-bit Large World Coordinate: `abs_pos = sector * 64.0 + local`, with `local in [0, 64)`.
+@derive(Copy, Eq, Show)
+pub struct WorldPos64 {
+    pub sector_x: i32
+    pub sector_y: i32
+    pub sector_z: i32
+    pub local_x: f32
+    pub local_y: f32
+    pub local_z: f32
+}
+
+pub fn WorldPos64.zero() -> WorldPos64 {
+    WorldPos64 {
+        sector_x: 0i32,
+        sector_y: 0i32,
+        sector_z: 0i32,
+        local_x: 0.0f32,
+        local_y: 0.0f32,
+        local_z: 0.0f32,
+    }
+}
+
+/// Constructs a normalized `WorldPos64` from exact double-precision meters.
+pub fn WorldPos64.from_f64(x: f64, y: f64, z: f64) -> WorldPos64 {
+    let sx = std.f64.floor(x / COORD_SECTOR_SIZE_F64).to_i32()
+    let sy = std.f64.floor(y / COORD_SECTOR_SIZE_F64).to_i32()
+    let sz = std.f64.floor(z / COORD_SECTOR_SIZE_F64).to_i32()
+    let lx = (x - sx.to_f64() * COORD_SECTOR_SIZE_F64).to_f32()
+    let ly = (y - sy.to_f64() * COORD_SECTOR_SIZE_F64).to_f32()
+    let lz = (z - sz.to_f64() * COORD_SECTOR_SIZE_F64).to_f32()
+    WorldPos64 {
+        sector_x: sx,
+        sector_y: sy,
+        sector_z: sz,
+        local_x: lx,
+        local_y: ly,
+        local_z: lz,
+    }.normalize()
+}
+
+/// Converts `WorldPos64` to double-precision absolute world coordinates `(x, y, z)` in meters.
+@inline
+pub fn WorldPos64.to_f64(p: WorldPos64) -> (f64, f64, f64) {
+    (
+        p.sector_x.to_f64() * COORD_SECTOR_SIZE_F64 + p.local_x.to_f64(),
+        p.sector_y.to_f64() * COORD_SECTOR_SIZE_F64 + p.local_y.to_f64(),
+        p.sector_z.to_f64() * COORD_SECTOR_SIZE_F64 + p.local_z.to_f64(),
+    )
+}
+
+/// Folds any `local` component outside `[0, 64)` cleanly back into `sector`.
+@inline
+pub fn WorldPos64.normalize(p: WorldPos64) -> WorldPos64 {
+    let sx = p.sector_x
+    let sy = p.sector_y
+    let sz = p.sector_z
+    let lx = p.local_x
+    let ly = p.local_y
+    let lz = p.local_z
+
+    if lx < 0.0f32 || lx >= COORD_SECTOR_SIZE_M {
+        let shift = std.f32.floor(lx / COORD_SECTOR_SIZE_M).to_i32()
+        sx += shift
+        lx -= shift.to_f32() * COORD_SECTOR_SIZE_M
+    }
+    if ly < 0.0f32 || ly >= COORD_SECTOR_SIZE_M {
+        let shift = std.f32.floor(ly / COORD_SECTOR_SIZE_M).to_i32()
+        sy += shift
+        ly -= shift.to_f32() * COORD_SECTOR_SIZE_M
+    }
+    if lz < 0.0f32 || lz >= COORD_SECTOR_SIZE_M {
+        let shift = std.f32.floor(lz / COORD_SECTOR_SIZE_M).to_i32()
+        sz += shift
+        lz -= shift.to_f32() * COORD_SECTOR_SIZE_M
+    }
+    WorldPos64 {
+        sector_x: sx,
+        sector_y: sy,
+        sector_z: sz,
+        local_x: lx,
+        local_y: ly,
+        local_z: lz,
+    }
+}
+
+/// Displaces a `WorldPos64` by a local `f32` meter offset and normalizes sector boundaries.
+@inline
+pub fn WorldPos64.offset_m(p: WorldPos64, dx: f32, dy: f32, dz: f32) -> WorldPos64 {
+    WorldPos64 {
+        sector_x: p.sector_x,
+        sector_y: p.sector_y,
+        sector_z: p.sector_z,
+        local_x: p.local_x + dx,
+        local_y: p.local_y + dy,
+        local_z: p.local_z + dz,
+    }.normalize()
+}
+
+/// Computes exact `to - from` displacement in `f32` meters without large-coordinate cancellation.
+@inline
+pub fn WorldPos64.delta_to_f32(from: WorldPos64, to: WorldPos64) -> pora_math.Vec3 {
+    let dsx = (to.sector_x.to_i64() - from.sector_x.to_i64()).to_f64() * COORD_SECTOR_SIZE_F64
+    let dsy = (to.sector_y.to_i64() - from.sector_y.to_i64()).to_f64() * COORD_SECTOR_SIZE_F64
+    let dsz = (to.sector_z.to_i64() - from.sector_z.to_i64()).to_f64() * COORD_SECTOR_SIZE_F64
+    let dx = dsx + (to.local_x.to_f64() - from.local_x.to_f64())
+    let dy = dsy + (to.local_y.to_f64() - from.local_y.to_f64())
+    let dz = dsz + (to.local_z.to_f64() - from.local_z.to_f64())
+    pora_math.Vec3.new(dx.to_f32(), dy.to_f32(), dz.to_f32())
+}
+
+/// Exact horizontal XZ Euclidean distance in meters (`f64`).
+@inline
+pub fn WorldPos64.dist_xz_f64(a: WorldPos64, b: WorldPos64) -> f64 {
+    let dx = (b.sector_x.to_i64() - a.sector_x.to_i64()).to_f64() * COORD_SECTOR_SIZE_F64
+        + (b.local_x.to_f64() - a.local_x.to_f64())
+    let dz = (b.sector_z.to_i64() - a.sector_z.to_i64()).to_f64() * COORD_SECTOR_SIZE_F64
+        + (b.local_z.to_f64() - a.local_z.to_f64())
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+/// Camera-relative Floating Origin manager that automatically shifts the active GPU origin
+/// whenever the camera drifts `>= rebase_threshold_sectors` (default 128 m) from origin.
+@derive(Copy, Eq, Show)
+pub struct WorldOrigin {
+    pub sector_x: i32
+    pub sector_y: i32
+    pub sector_z: i32
+    pub rebase_threshold_sectors: i32
+    pub rebase_count: u64
+}
+
+pub fn WorldOrigin.new() -> WorldOrigin {
+    WorldOrigin {
+        sector_x: 0i32,
+        sector_y: 0i32,
+        sector_z: 0i32,
+        rebase_threshold_sectors: DEFAULT_REBASE_THRESHOLD_SECTORS,
+        rebase_count: 0u64,
+    }
+}
+
+pub fn WorldOrigin.with_threshold_sectors(sectors: i32) -> WorldOrigin {
+    let t = if sectors < 1i32 { 1i32 } else { sectors }
+    WorldOrigin {
+        sector_x: 0i32,
+        sector_y: 0i32,
+        sector_z: 0i32,
+        rebase_threshold_sectors: t,
+        rebase_count: 0u64,
+    }
+}
+
+@inline
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+/// Updates floating origin if `cam` has drifted beyond `rebase_threshold_sectors`.
+/// Returns `true` iff a rebase occurred this tick (0 heap allocations).
+pub fn WorldOrigin.update_for_camera(mut o: WorldOrigin, cam: WorldPos64) -> bool {
+    let ncam = cam.normalize()
+    let dx = abs_i64(ncam.sector_x.to_i64() - o.sector_x.to_i64())
+    let dy = abs_i64(ncam.sector_y.to_i64() - o.sector_y.to_i64())
+    let dz = abs_i64(ncam.sector_z.to_i64() - o.sector_z.to_i64())
+    let thresh = o.rebase_threshold_sectors.to_i64()
+    if dx >= thresh || dy >= thresh || dz >= thresh {
+        o.sector_x = ncam.sector_x
+        o.sector_y = ncam.sector_y
+        o.sector_z = ncam.sector_z
+        o.rebase_count += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Converts an absolute `WorldPos64` into high-precision camera-relative GPU `f32` space.
+@inline
+pub fn WorldOrigin.to_render_pos(o: WorldOrigin, pos: WorldPos64) -> pora_math.Vec3 {
+    let rx = (pos.sector_x.to_i64() - o.sector_x.to_i64()).to_f64() * COORD_SECTOR_SIZE_F64 + pos.local_x.to_f64()
+    let ry = (pos.sector_y.to_i64() - o.sector_y.to_i64()).to_f64() * COORD_SECTOR_SIZE_F64 + pos.local_y.to_f64()
+    let rz = (pos.sector_z.to_i64() - o.sector_z.to_i64()).to_f64() * COORD_SECTOR_SIZE_F64 + pos.local_z.to_f64()
+    pora_math.Vec3.new(rx.to_f32(), ry.to_f32(), rz.to_f32())
+}
+
+/// Inverse conversion from camera-relative GPU `f32` space back to absolute `WorldPos64`.
+@inline
+pub fn WorldOrigin.from_render_pos(o: WorldOrigin, rel: pora_math.Vec3) -> WorldPos64 {
+    WorldPos64 {
+        sector_x: o.sector_x,
+        sector_y: o.sector_y,
+        sector_z: o.sector_z,
+        local_x: rel.x,
+        local_y: rel.y,
+        local_z: rel.z,
+    }.normalize()
+}

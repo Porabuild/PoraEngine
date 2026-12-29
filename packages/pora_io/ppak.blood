@@ -1,0 +1,446 @@
+/// Pora Engine — 4096-Byte NVMe LBA-Aligned Zero-Seek `.ppak` Asset Pack Format (`pora_io`).
+///
+/// Binary Layout (little-endian, 4096-byte page aligned for Direct-Drive NVMe / `O_DIRECT` /
+/// `F_NOCACHE` / `FILE_FLAG_NO_BUFFERING`):
+///   - Page 0 (`offset 0..64`, padded to `4096`): `PpakHeader` (64 bytes, FNV-1a protected)
+///   - Page 1+ (`offset dir_offset`, 4096B aligned): Open-addressed power-of-two FNV-1a hash
+///     table of `dir_slots` x 64-byte `PpakEntry` records (O(1) lookup, FNV-1a TOC checksum)
+///   - Data Pages (`offset data_offset`, 4096B aligned): Each asset payload starts on an exact
+///     4096-byte NVMe page boundary and the total pack length is padded to a 4096-byte multiple.
+namespace pora_io
+
+/// ASCII `"PPAK"` little-endian magic (`0x4B415050`).
+pub const PPAK_MAGIC: u32 = 0x4B41_5050u32
+pub const PPAK_VERSION: u32 = 1u32
+pub const PPAK_PAGE_SIZE: u64 = 4096u64
+pub const PPAK_HEADER_BYTES: u64 = 64u64
+pub const PPAK_ENTRY_BYTES: u64 = 64u64
+pub const PPAK_MAX_DIR_SLOTS: u32 = 65536u32
+
+pub const PPAK_CODEC_RAW: u16 = 0u16
+pub const PPAK_CODEC_LZ4: u16 = 1u16
+
+pub const PPAK_ENTRY_FLAG_OCCUPIED: u16 = 1u16
+
+/// Rounds `n` up to the next `align` boundary (power-of-two `align`).
+@inline
+pub fn align_up_u64(n: u64, align: u64) -> u64 {
+    if align <= 1u64 { return n }
+    let mask = align - 1u64
+    let rem = n & mask
+    if rem == 0u64 { n } else { n + (align - rem) }
+}
+
+priv fn next_pow2_u32(v: u32) -> u32 {
+    let p: u32 = 8u32
+    while p < v && p < PPAK_MAX_DIR_SLOTS {
+        p = p << 1u32
+    }
+    p
+}
+
+/// Decoded 64-byte `.ppak` header.
+@derive(Copy, Eq, Show)
+pub struct PpakHeader {
+    pub magic: u32
+    pub version: u32
+    pub page_size: u32
+    pub entry_count: u32
+    pub dir_offset: u64
+    pub data_offset: u64
+    pub toc_fnv64: u64
+    pub dir_slots: u32
+    pub flags: u32
+    pub total_bytes: u64
+    pub header_fnv64: u64
+}
+
+/// Decoded 64-byte `.ppak` O(1) directory entry.
+@derive(Copy, Eq, Show)
+pub struct PpakEntry {
+    pub asset_hash: u64
+    pub aligned_offset: u64
+    pub stored_bytes: u32
+    pub raw_bytes: u32
+    pub codec: u16
+    pub flags: u16
+    pub aligned_disk_bytes: u32
+    pub payload_fnv64: u64
+    pub stored_fnv64: u64
+}
+
+/// Parses and strictly validates a 64-byte `.ppak` header from any byte slice (`>= 64` bytes).
+/// Safe for direct NVMe streaming where only page 0 is read first!
+pub fn parse_ppak_header(header_bytes: [u8]) -> PpakHeader fails { PpakError } {
+    if header_bytes.len() < PPAK_HEADER_BYTES { fail .TruncatedHeader }
+    let magic = read_u32_le(header_bytes, 0u64)
+    if magic != PPAK_MAGIC { fail .BadMagic }
+    let version = read_u32_le(header_bytes, 4u64)
+    if version != PPAK_VERSION { fail .UnsupportedVersion }
+    let page_size = read_u32_le(header_bytes, 8u64)
+    if page_size.to_u64() != PPAK_PAGE_SIZE { fail .BadPageSize }
+
+    let entry_count = read_u32_le(header_bytes, 12u64)
+    let dir_offset = read_u64_le(header_bytes, 16u64)
+    let data_offset = read_u64_le(header_bytes, 24u64)
+    let toc_fnv64 = read_u64_le(header_bytes, 32u64)
+    let dir_slots = read_u32_le(header_bytes, 40u64)
+    let flags = read_u32_le(header_bytes, 44u64)
+    let total_bytes = read_u64_le(header_bytes, 48u64)
+    let header_fnv64 = read_u64_le(header_bytes, 56u64)
+
+    let calc_hdr = fnv1a_bytes(header_bytes[0u64..56u64])
+    if calc_hdr != header_fnv64 { fail .HeaderChecksumMismatch }
+
+    // Validate power-of-two directory slots and overflow-free bounds
+    if dir_slots == 0u32 || dir_slots > PPAK_MAX_DIR_SLOTS || (dir_slots & (dir_slots - 1u32)) != 0u32 {
+        fail .InvalidDirectorySlots
+    }
+    if entry_count > dir_slots { fail .InvalidDirectorySlots }
+    let dir_bytes = dir_slots.to_u64() * PPAK_ENTRY_BYTES
+    if dir_offset < PPAK_HEADER_BYTES || (dir_offset & 63u64) != 0u64 { fail .DirectoryOutOfBounds }
+    if total_bytes < PPAK_PAGE_SIZE || (total_bytes & (PPAK_PAGE_SIZE - 1u64)) != 0u64 {
+        fail .DirectoryOutOfBounds
+    }
+    if dir_offset > total_bytes || dir_bytes > total_bytes - dir_offset {
+        fail .DirectoryOutOfBounds
+    }
+    if data_offset < dir_offset + dir_bytes || data_offset > total_bytes {
+        fail .DirectoryOutOfBounds
+    }
+    if (data_offset & (PPAK_PAGE_SIZE - 1u64)) != 0u64 {
+        fail .DirectoryOutOfBounds
+    }
+
+    PpakHeader {
+        magic,
+        version,
+        page_size,
+        entry_count,
+        dir_offset,
+        data_offset,
+        toc_fnv64,
+        dir_slots,
+        flags,
+        total_bytes,
+        header_fnv64,
+    }
+}
+
+/// Validates a directory slice against `header.toc_fnv64` (zero heap allocations).
+pub fn verify_ppak_directory(header: PpakHeader, dir_bytes: [u8]) fails { PpakError } {
+    let expected_len = header.dir_slots.to_u64() * PPAK_ENTRY_BYTES
+    if dir_bytes.len() < expected_len { fail .DirectoryOutOfBounds }
+    let calc_toc = fnv1a_bytes(dir_bytes[0u64..expected_len])
+    if calc_toc != header.toc_fnv64 { fail .DirectoryChecksumMismatch }
+}
+
+/// Parses one 64-byte `PpakEntry` at slot `slot_idx` inside `dir_bytes`.
+priv fn parse_entry_at(dir_bytes: [u8], slot_idx: u64) -> PpakEntry {
+    let off = slot_idx * PPAK_ENTRY_BYTES
+    PpakEntry {
+        asset_hash: read_u64_le(dir_bytes, off + 0u64),
+        aligned_offset: read_u64_le(dir_bytes, off + 8u64),
+        stored_bytes: read_u32_le(dir_bytes, off + 16u64),
+        raw_bytes: read_u32_le(dir_bytes, off + 20u64),
+        codec: read_u16_le(dir_bytes, off + 24u64),
+        flags: read_u16_le(dir_bytes, off + 26u64),
+        aligned_disk_bytes: read_u32_le(dir_bytes, off + 28u64),
+        payload_fnv64: read_u64_le(dir_bytes, off + 32u64),
+        stored_fnv64: read_u64_le(dir_bytes, off + 40u64),
+    }
+}
+
+/// O(1) open-addressed FNV-1a lookup directly over the raw directory bytes (zero heap allocs!).
+/// Works identically for both in-memory `.ppak` buffers and native NVMe directory-only reads.
+pub fn lookup_entry_in_dir(
+    header: PpakHeader,
+    dir_bytes: [u8],
+    asset_id: u64,
+) -> Option<PpakEntry> fails { PpakError } {
+    if asset_id == 0u64 { return .None }
+    let slots = header.dir_slots.to_u64()
+    if dir_bytes.len() < slots * PPAK_ENTRY_BYTES { fail .DirectoryOutOfBounds }
+    let mask = slots - 1u64
+    let start = asset_id & mask
+
+    for probe in 0u64..slots {
+        let idx = (start + probe) & mask
+        let e = parse_entry_at(dir_bytes, idx)
+        if e.asset_hash == 0u64 && (e.flags & PPAK_ENTRY_FLAG_OCCUPIED) == 0u16 {
+            return .None
+        }
+        if e.asset_hash == asset_id && (e.flags & PPAK_ENTRY_FLAG_OCCUPIED) != 0u16 {
+            // Strict per-entry bounds & codec verification
+            if e.codec != PPAK_CODEC_RAW && e.codec != PPAK_CODEC_LZ4 {
+                fail .UnsupportedCodec
+            }
+            if (e.aligned_offset & (PPAK_PAGE_SIZE - 1u64)) != 0u64 {
+                fail .AssetBoundsInvalid
+            }
+            if e.aligned_offset < header.data_offset || e.aligned_offset > header.total_bytes {
+                fail .AssetBoundsInvalid
+            }
+            let stored = e.stored_bytes.to_u64()
+            let aligned_disk = e.aligned_disk_bytes.to_u64()
+            if stored > header.total_bytes - e.aligned_offset {
+                fail .AssetBoundsInvalid
+            }
+            if aligned_disk < stored || (aligned_disk & (PPAK_PAGE_SIZE - 1u64)) != 0u64 {
+                fail .AssetBoundsInvalid
+            }
+            if aligned_disk > header.total_bytes - e.aligned_offset {
+                fail .AssetBoundsInvalid
+            }
+            if e.codec == PPAK_CODEC_RAW && e.stored_bytes != e.raw_bytes {
+                fail .AssetBoundsInvalid
+            }
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Zero-alloc decode + dual FNV-1a integrity verification of a single `.ppak` entry from its
+/// stored bytes (e.g. a 4096B-aligned NVMe direct-read slice!).
+pub fn decode_entry_payload_into(
+    entry: PpakEntry,
+    stored_page_slice: [u8],
+    mut out: [u8],
+) -> u64 fails { PpakError } {
+    let stored_n = entry.stored_bytes.to_u64()
+    let raw_n = entry.raw_bytes.to_u64()
+    if stored_page_slice.len() < stored_n { fail .AssetBoundsInvalid }
+    if out.len() < raw_n { fail .OutputBufferTooSmall }
+
+    let stored_slice = stored_page_slice[0u64..stored_n]
+    let calc_stored = fnv1a_bytes(stored_slice)
+    if calc_stored != entry.stored_fnv64 { fail .StoredChecksumMismatch }
+
+    if entry.codec == PPAK_CODEC_RAW {
+        if stored_n != raw_n { fail .AssetBoundsInvalid }
+        for i in 0u64..raw_n {
+            out[i] = stored_slice[i]
+        }
+    } else if entry.codec == PPAK_CODEC_LZ4 {
+        let dec_n = lz4_decompress_into(stored_slice, mut out, raw_n)?
+        if dec_n != raw_n { fail .Lz4LengthMismatch }
+    } else {
+        fail .UnsupportedCodec
+    }
+
+    let calc_raw = fnv1a_bytes(out[0u64..raw_n])
+    if calc_raw != entry.payload_fnv64 { fail .PayloadChecksumMismatch }
+    raw_n
+}
+
+/// Validated zero-seek reader view over an in-memory `.ppak` buffer (`Copy`, 0 heap allocs).
+@derive(Copy, Eq, Show)
+pub struct PpakReader {
+    pub header: PpakHeader
+}
+
+/// Opens and strictly verifies header + TOC integrity of a `.ppak` byte buffer.
+pub fn PpakReader.open(pack_bytes: [u8]) -> PpakReader fails { PpakError } {
+    let hdr = parse_ppak_header(pack_bytes)?
+    if pack_bytes.len() < hdr.total_bytes { fail .DirectoryOutOfBounds }
+    let dir_end = hdr.dir_offset + hdr.dir_slots.to_u64() * PPAK_ENTRY_BYTES
+    verify_ppak_directory(hdr, pack_bytes[hdr.dir_offset..dir_end])?
+    PpakReader { header: hdr }
+}
+
+/// O(1) lookup of an asset entry by its 64-bit FNV-1a ID.
+pub fn PpakReader.lookup(r: PpakReader, pack_bytes: [u8], asset_id: u64) -> Option<PpakEntry> fails { PpakError } {
+    let dir_end = r.header.dir_offset + r.header.dir_slots.to_u64() * PPAK_ENTRY_BYTES
+    if pack_bytes.len() < dir_end { fail .DirectoryOutOfBounds }
+    lookup_entry_in_dir(r.header, pack_bytes[r.header.dir_offset..dir_end], asset_id)?
+}
+
+/// O(1) lookup of an asset entry by name.
+pub fn PpakReader.lookup_name(r: PpakReader, pack_bytes: [u8], name: str) -> Option<PpakEntry> fails { PpakError } {
+    r.lookup(pack_bytes, asset_id_from_name(name))?
+}
+
+/// Zero-alloc O(1) asset extraction into caller-owned `out` buffer with full FNV-1a verification.
+pub fn PpakReader.read_asset_into(
+    r: PpakReader,
+    pack_bytes: [u8],
+    asset_id: u64,
+    mut out: [u8],
+) -> u64 fails { PpakError } {
+    let entry_opt = r.lookup(pack_bytes, asset_id)?
+    let entry = match entry_opt {
+        .Some(e) => e
+        .None => fail .AssetNotFound
+    }
+    let start = entry.aligned_offset
+    let end = start + entry.stored_bytes.to_u64()
+    if end > pack_bytes.len() { fail .AssetBoundsInvalid }
+    decode_entry_payload_into(entry, pack_bytes[start..end], mut out)?
+}
+
+/// Internal pending asset record for `PpakBuilder`.
+priv struct PpakDraftAsset {
+    pub asset_hash: u64
+    pub raw_bytes: u32
+    pub codec: u16
+    pub kind_flags: u16
+    pub payload_fnv64: u64
+    pub stored_fnv64: u64
+    pub stored_data: Vec<u8>
+}
+
+/// Offline / tool-time `.ppak` binary pack builder enforcing strict 4096-byte NVMe LBA alignment.
+pub struct PpakBuilder {
+    priv assets: Vec<PpakDraftAsset>
+}
+
+pub fn PpakBuilder.new() -> PpakBuilder {
+    PpakBuilder { assets: Vec.new<PpakDraftAsset>() }
+}
+
+pub fn PpakBuilder.asset_count(b: PpakBuilder) -> u32 {
+    b.assets.len().to_u32()
+}
+
+/// Adds an asset by explicit 64-bit ID. When `compress` is true, automatically falls back to
+/// `PPAK_CODEC_RAW` if LZ4 does not save bytes (zero negative compression bloat).
+pub fn PpakBuilder.add_asset_id(
+    mut b: PpakBuilder,
+    asset_id: u64,
+    raw_data: [u8],
+    compress: bool,
+    kind_tag: u16,
+) fails { PpakError } {
+    let id = if asset_id == 0u64 { 1u64 } else { asset_id }
+    let raw_hash = fnv1a_bytes(raw_data)
+
+    let codec = PPAK_CODEC_RAW
+    let stored = Vec.new<u8>()
+    if compress && raw_data.len() >= 16u64 {
+        let lz = lz4_compress(raw_data)?
+        if lz.len() < raw_data.len() {
+            codec = PPAK_CODEC_LZ4
+            stored = move lz
+        } else {
+            stored = Vec.with_capacity<u8>(raw_data.len())
+            for i in 0u64..raw_data.len() {
+                stored.push(raw_data[i])
+            }
+        }
+    } else {
+        stored = Vec.with_capacity<u8>(raw_data.len())
+        for i in 0u64..raw_data.len() {
+            stored.push(raw_data[i])
+        }
+    }
+
+    let stored_hash = fnv1a_bytes(stored.view_of())
+    let flags = PPAK_ENTRY_FLAG_OCCUPIED | ((kind_tag & 0x7FFFu16) << 1u16)
+    let draft = PpakDraftAsset {
+        asset_hash: id,
+        raw_bytes: raw_data.len().to_u32(),
+        codec,
+        kind_flags: flags,
+        payload_fnv64: raw_hash,
+        stored_fnv64: stored_hash,
+        stored_data: move stored,
+    }
+    for i in 0u64..b.assets.len() {
+        if b.assets[i].asset_hash == id {
+            b.assets[i] = move draft
+            return
+        }
+    }
+    b.assets.push(move draft)
+}
+
+/// Adds a named asset (hashed via `asset_id_from_name`).
+pub fn PpakBuilder.add_asset(
+    mut b: PpakBuilder,
+    name: str,
+    raw_data: [u8],
+    compress: bool,
+) fails { PpakError } {
+    b.add_asset_id(asset_id_from_name(name), raw_data, compress, 0u16)?
+}
+
+/// Finalizes and emits a complete 4096-byte NVMe page-aligned `.ppak` binary image.
+pub fn PpakBuilder.build(b: PpakBuilder) -> Vec<u8> fails { PpakError } {
+    if b.assets.len() > (PPAK_MAX_DIR_SLOTS / 2u32).to_u64() {
+        fail .InvalidDirectorySlots
+    }
+    let count = b.assets.len().to_u32()
+    // Keep open-addressed hash table load factor <= 0.5 for O(1) lookup (~1.2 avg probes)
+    let min_slots = if count == 0u32 { 8u32 } else { count * 2u32 }
+    let dir_slots = next_pow2_u32(min_slots)
+    let dir_offset = PPAK_PAGE_SIZE
+    let dir_bytes = dir_slots.to_u64() * PPAK_ENTRY_BYTES
+    let data_offset = align_up_u64(dir_offset + dir_bytes, PPAK_PAGE_SIZE)
+
+    // Precompute exact 4096-byte aligned page offsets for every asset
+    let offsets = Vec.with_capacity<u64>(b.assets.len())
+    let disk_lens = Vec.with_capacity<u32>(b.assets.len())
+    let cursor = data_offset
+    for i in 0u64..b.assets.len() {
+        offsets.push(cursor)
+        let slen = b.assets[i].stored_data.len()
+        let aligned_len = if slen == 0u64 { PPAK_PAGE_SIZE } else { align_up_u64(slen, PPAK_PAGE_SIZE) }
+        disk_lens.push(aligned_len.to_u32())
+        cursor += aligned_len
+    }
+    let total_bytes = align_up_u64(cursor, PPAK_PAGE_SIZE)
+
+    let out = Vec.filled<u8>(total_bytes, 0u8)
+    let mask = (dir_slots - 1u32).to_u64()
+
+    // Populate open-addressed directory entries & 4096B-aligned payload pages
+    for i in 0u64..b.assets.len() {
+        let aid = b.assets[i].asset_hash
+        let start_slot = aid & mask
+        let placed = for probe in 0u64..dir_slots.to_u64() {
+            let slot = (start_slot + probe) & mask
+            let e_off = dir_offset + slot * PPAK_ENTRY_BYTES
+            let existing_id = read_u64_le(out.view_of(), e_off)
+            if existing_id == 0u64 || existing_id == aid {
+                write_u64_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 0u64, aid)
+                write_u64_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 8u64, offsets[i])
+                write_u32_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 16u64, b.assets[i].stored_data.len().to_u32())
+                write_u32_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 20u64, b.assets[i].raw_bytes)
+                write_u16_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 24u64, b.assets[i].codec)
+                write_u16_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 26u64, b.assets[i].kind_flags)
+                write_u32_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 28u64, disk_lens[i])
+                write_u64_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 32u64, b.assets[i].payload_fnv64)
+                write_u64_le(mut out.slice_mut(e_off, e_off + PPAK_ENTRY_BYTES), 40u64, b.assets[i].stored_fnv64)
+                break true
+            }
+        } else {
+            false
+        }
+        if !placed { fail .InvalidDirectorySlots }
+
+        let p_off = offsets[i]
+        let slen = b.assets[i].stored_data.len()
+        for k in 0u64..slen {
+            out[p_off + k] = b.assets[i].stored_data[k]
+        }
+    }
+
+    let toc_fnv64 = fnv1a_bytes(out.view_of()[dir_offset..(dir_offset + dir_bytes)])
+
+    // Write 64-byte header + header checksum
+    write_u32_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 0u64, PPAK_MAGIC)
+    write_u32_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 4u64, PPAK_VERSION)
+    write_u32_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 8u64, PPAK_PAGE_SIZE.to_u32())
+    write_u32_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 12u64, count)
+    write_u64_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 16u64, dir_offset)
+    write_u64_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 24u64, data_offset)
+    write_u64_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 32u64, toc_fnv64)
+    write_u32_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 40u64, dir_slots)
+    write_u32_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 44u64, 0u32)
+    write_u64_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 48u64, total_bytes)
+    let hdr_fnv64 = fnv1a_bytes(out.view_of()[0u64..56u64])
+    write_u64_le(mut out.slice_mut(0u64, PPAK_HEADER_BYTES), 56u64, hdr_fnv64)
+
+    out
+}
