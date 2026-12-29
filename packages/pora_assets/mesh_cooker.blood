@@ -87,7 +87,319 @@ pub fn CourtyardMeshIds.canonical() -> CourtyardMeshIds {
     }
 }
 
-/// Complete cooked Wave 4 E-Day courtyard asset bundle ready for 1-call GPU upload.
+/// Canonical skeletal joint counts for the 3 cooked character archetypes (matches `pora_anim` 1:1).
+pub const SKIN_JOINT_COUNT_HERO: u32 = 12u32
+pub const SKIN_JOINT_COUNT_SWARM: u32 = 11u32
+pub const SKIN_JOINT_COUNT_BRUTE: u32 = 11u32
+
+/// Returns the skeletal joint count for a cooked mesh asset (`0` for static architectural props).
+pub fn cooked_mesh_joint_count(mesh_id: u32) -> u32 {
+    if mesh_id == MESH_ID_VANGUARD_HERO { SKIN_JOINT_COUNT_HERO }
+    else if mesh_id == MESH_ID_BLIGHT_SWARM { SKIN_JOINT_COUNT_SWARM }
+    else if mesh_id == MESH_ID_MAGMA_BRUTE { SKIN_JOINT_COUNT_BRUTE }
+    else { 0u32 }
+}
+
+// Anatomical region tags used during procedural character sculpting -> exact per-vertex SkinWeightGpu
+priv const REG_NONE: u32 = 0u32
+priv const REG_PELVIS: u32 = 1u32
+priv const REG_TORSO: u32 = 2u32
+priv const REG_HEAD: u32 = 3u32
+priv const REG_L_ARM: u32 = 4u32
+priv const REG_R_ARM: u32 = 5u32
+priv const REG_L_LEG: u32 = 6u32
+priv const REG_R_LEG: u32 = 7u32
+priv const REG_WEAPON: u32 = 8u32
+priv const REG_L_DISTAL: u32 = 9u32
+priv const REG_R_DISTAL: u32 = 10u32
+priv const REG_L_FOOT: u32 = 11u32
+priv const REG_R_FOOT: u32 = 12u32
+
+// Canonical joint indices mirrored 1:1 from `pora_anim` (`skeleton.blood`)
+priv const SJ_PELVIS: u32 = 0u32
+priv const SJ_SPINE: u32 = 1u32
+priv const SJ_HEAD: u32 = 2u32
+priv const SJ_L_ARM: u32 = 3u32
+priv const SJ_R_ARM: u32 = 4u32
+priv const SJ_L_THIGH: u32 = 5u32
+priv const SJ_L_SHIN: u32 = 6u32
+priv const SJ_R_THIGH: u32 = 7u32
+priv const SJ_R_SHIN: u32 = 8u32
+priv const SJ_HERO_WEAPON: u32 = 9u32
+priv const SJ_HERO_L_FOOT: u32 = 10u32
+priv const SJ_HERO_R_FOOT: u32 = 11u32
+priv const SJ_DISTAL_L: u32 = 9u32
+priv const SJ_DISTAL_R: u32 = 10u32
+
+@inline priv fn skin_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - e0) / std.f32.max(e1 - e0, 1.0e-5f32), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@inline priv fn make_skin_1(j0: u32) -> pora_rhi.SkinWeightGpu {
+    pora_rhi.SkinWeightGpu {
+        j0, j1: 0u32, j2: 0u32, j3: 0u32,
+        weights: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    }
+}
+
+@inline priv fn make_skin_2(j0: u32, w0_in: f32, j1: u32, w1_in: f32) -> pora_rhi.SkinWeightGpu {
+    let a = std.f32.max(0.0f32, w0_in)
+    let b = std.f32.max(0.0f32, w1_in)
+    let s = a + b
+    if s <= 1.0e-5f32 { return make_skin_1(j0) }
+    let wa = a / s
+    let wb = 1.0f32 - wa
+    if wb < 1.0e-4f32 { return make_skin_1(j0) }
+    if wa < 1.0e-4f32 { return make_skin_1(j1) }
+    pora_rhi.SkinWeightGpu {
+        j0, j1, j2: 0u32, j3: 0u32,
+        weights: std.simd.f32x4.from_array([wa, wb, 0.0f32, 0.0f32]),
+    }
+}
+
+priv fn compute_hero_vertex_skin(p: pora_math.Vec3, reg: u32) -> pora_rhi.SkinWeightGpu {
+    if reg == REG_WEAPON {
+        return make_skin_1(SJ_HERO_WEAPON)
+    }
+    if reg == REG_L_FOOT {
+        let t = skin_smoothstep(0.14f32, 0.20f32, p.y)
+        return make_skin_2(SJ_HERO_L_FOOT, 1.0f32 - t, SJ_L_SHIN, t)
+    }
+    if reg == REG_R_FOOT {
+        let t = skin_smoothstep(0.14f32, 0.20f32, p.y)
+        return make_skin_2(SJ_HERO_R_FOOT, 1.0f32 - t, SJ_R_SHIN, t)
+    }
+    if reg == REG_L_LEG {
+        if p.y < 0.22f32 {
+            let t = skin_smoothstep(0.14f32, 0.22f32, p.y)
+            return make_skin_2(SJ_HERO_L_FOOT, 1.0f32 - t, SJ_L_SHIN, t)
+        }
+        if p.y < 0.45f32 { return make_skin_1(SJ_L_SHIN) }
+        if p.y < 0.63f32 {
+            let t = skin_smoothstep(0.45f32, 0.63f32, p.y)
+            return make_skin_2(SJ_L_SHIN, 1.0f32 - t, SJ_L_THIGH, t)
+        }
+        if p.y < 0.85f32 { return make_skin_1(SJ_L_THIGH) }
+        let t = skin_smoothstep(0.85f32, 0.98f32, p.y)
+        return make_skin_2(SJ_L_THIGH, 1.0f32 - t, SJ_PELVIS, t)
+    }
+    if reg == REG_R_LEG {
+        if p.y < 0.22f32 {
+            let t = skin_smoothstep(0.14f32, 0.22f32, p.y)
+            return make_skin_2(SJ_HERO_R_FOOT, 1.0f32 - t, SJ_R_SHIN, t)
+        }
+        if p.y < 0.45f32 { return make_skin_1(SJ_R_SHIN) }
+        if p.y < 0.63f32 {
+            let t = skin_smoothstep(0.45f32, 0.63f32, p.y)
+            return make_skin_2(SJ_R_SHIN, 1.0f32 - t, SJ_R_THIGH, t)
+        }
+        if p.y < 0.85f32 { return make_skin_1(SJ_R_THIGH) }
+        let t = skin_smoothstep(0.85f32, 0.98f32, p.y)
+        return make_skin_2(SJ_R_THIGH, 1.0f32 - t, SJ_PELVIS, t)
+    }
+    if reg == REG_PELVIS {
+        if std.f32.abs(p.x) > 0.20f32 && p.y < 0.94f32 {
+            let thigh_j = if p.x < 0.0f32 { SJ_L_THIGH } else { SJ_R_THIGH }
+            return make_skin_2(SJ_PELVIS, 0.70f32, thigh_j, 0.30f32)
+        }
+        if p.y > 1.00f32 {
+            let t = skin_smoothstep(1.00f32, 1.12f32, p.y) * 0.40f32
+            return make_skin_2(SJ_PELVIS, 1.0f32 - t, SJ_SPINE, t)
+        }
+        return make_skin_1(SJ_PELVIS)
+    }
+    if reg == REG_HEAD {
+        if p.y < 1.66f32 {
+            return make_skin_2(SJ_HEAD, 0.85f32, SJ_SPINE, 0.15f32)
+        }
+        return make_skin_1(SJ_HEAD)
+    }
+    if reg == REG_L_ARM {
+        if -p.x < 0.36f32 && p.y > 1.32f32 {
+            let t = skin_smoothstep(0.24f32, 0.38f32, -p.x)
+            return make_skin_2(SJ_SPINE, 1.0f32 - t, SJ_L_ARM, t)
+        }
+        return make_skin_1(SJ_L_ARM)
+    }
+    if reg == REG_R_ARM {
+        if p.x < 0.36f32 && p.y > 1.32f32 {
+            let t = skin_smoothstep(0.24f32, 0.38f32, p.x)
+            return make_skin_2(SJ_SPINE, 1.0f32 - t, SJ_R_ARM, t)
+        }
+        return make_skin_1(SJ_R_ARM)
+    }
+    // REG_TORSO (default upper torso / dorsal pack)
+    if p.y < 1.18f32 {
+        let t = skin_smoothstep(1.02f32, 1.18f32, p.y)
+        return make_skin_2(SJ_PELVIS, (1.0f32 - t) * 0.45f32, SJ_SPINE, 1.0f32 - (1.0f32 - t) * 0.45f32)
+    }
+    if p.y > 1.58f32 && std.f32.abs(p.x) < 0.22f32 && p.z < 0.16f32 {
+        let t = skin_smoothstep(1.58f32, 1.68f32, p.y) * 0.25f32
+        return make_skin_2(SJ_SPINE, 1.0f32 - t, SJ_HEAD, t)
+    }
+    make_skin_1(SJ_SPINE)
+}
+
+priv fn compute_swarm_vertex_skin(p: pora_math.Vec3, reg: u32) -> pora_rhi.SkinWeightGpu {
+    if reg == REG_L_LEG {
+        if p.y < 0.30f32 { return make_skin_1(SJ_L_SHIN) }
+        if p.y < 0.44f32 {
+            let t = skin_smoothstep(0.30f32, 0.44f32, p.y)
+            return make_skin_2(SJ_L_SHIN, 1.0f32 - t, SJ_L_THIGH, t)
+        }
+        if p.y < 0.58f32 { return make_skin_1(SJ_L_THIGH) }
+        let t = skin_smoothstep(0.58f32, 0.70f32, p.y)
+        return make_skin_2(SJ_L_THIGH, 1.0f32 - t, SJ_PELVIS, t)
+    }
+    if reg == REG_R_LEG {
+        if p.y < 0.30f32 { return make_skin_1(SJ_R_SHIN) }
+        if p.y < 0.44f32 {
+            let t = skin_smoothstep(0.30f32, 0.44f32, p.y)
+            return make_skin_2(SJ_R_SHIN, 1.0f32 - t, SJ_R_THIGH, t)
+        }
+        if p.y < 0.58f32 { return make_skin_1(SJ_R_THIGH) }
+        let t = skin_smoothstep(0.58f32, 0.70f32, p.y)
+        return make_skin_2(SJ_R_THIGH, 1.0f32 - t, SJ_PELVIS, t)
+    }
+    if reg == REG_PELVIS {
+        let t = skin_smoothstep(0.76f32, 0.92f32, p.y) * 0.40f32
+        return make_skin_2(SJ_PELVIS, 1.0f32 - t, SJ_SPINE, t)
+    }
+    if reg == REG_HEAD {
+        if p.z > -0.26f32 {
+            return make_skin_2(SJ_HEAD, 0.80f32, SJ_SPINE, 0.20f32)
+        }
+        return make_skin_1(SJ_HEAD)
+    }
+    if reg == REG_L_ARM {
+        if -p.x < 0.34f32 {
+            let t = skin_smoothstep(0.22f32, 0.36f32, -p.x)
+            return make_skin_2(SJ_SPINE, 1.0f32 - t, SJ_L_ARM, t)
+        }
+        return make_skin_1(SJ_L_ARM)
+    }
+    if reg == REG_R_ARM {
+        if p.x < 0.34f32 {
+            let t = skin_smoothstep(0.22f32, 0.36f32, p.x)
+            return make_skin_2(SJ_SPINE, 1.0f32 - t, SJ_R_ARM, t)
+        }
+        return make_skin_1(SJ_R_ARM)
+    }
+    if reg == REG_L_DISTAL {
+        if p.z > -0.42f32 {
+            return make_skin_2(SJ_DISTAL_L, 0.65f32, SJ_L_ARM, 0.35f32)
+        }
+        return make_skin_1(SJ_DISTAL_L)
+    }
+    if reg == REG_R_DISTAL {
+        if p.z > -0.42f32 {
+            return make_skin_2(SJ_DISTAL_R, 0.65f32, SJ_R_ARM, 0.35f32)
+        }
+        return make_skin_1(SJ_DISTAL_R)
+    }
+    if p.y < 0.88f32 && p.z > -0.10f32 {
+        let t = skin_smoothstep(0.74f32, 0.88f32, p.y)
+        return make_skin_2(SJ_PELVIS, (1.0f32 - t) * 0.45f32, SJ_SPINE, 1.0f32 - (1.0f32 - t) * 0.45f32)
+    }
+    make_skin_1(SJ_SPINE)
+}
+
+priv fn compute_brute_vertex_skin(p: pora_math.Vec3, reg: u32) -> pora_rhi.SkinWeightGpu {
+    if reg == REG_L_LEG {
+        if p.y < 0.44f32 { return make_skin_1(SJ_L_SHIN) }
+        if p.y < 0.64f32 {
+            let t = skin_smoothstep(0.44f32, 0.64f32, p.y)
+            return make_skin_2(SJ_L_SHIN, 1.0f32 - t, SJ_L_THIGH, t)
+        }
+        if p.y < 0.84f32 { return make_skin_1(SJ_L_THIGH) }
+        let t = skin_smoothstep(0.84f32, 0.98f32, p.y)
+        return make_skin_2(SJ_L_THIGH, 1.0f32 - t, SJ_PELVIS, t)
+    }
+    if reg == REG_R_LEG {
+        if p.y < 0.44f32 { return make_skin_1(SJ_R_SHIN) }
+        if p.y < 0.64f32 {
+            let t = skin_smoothstep(0.44f32, 0.64f32, p.y)
+            return make_skin_2(SJ_R_SHIN, 1.0f32 - t, SJ_R_THIGH, t)
+        }
+        if p.y < 0.84f32 { return make_skin_1(SJ_R_THIGH) }
+        let t = skin_smoothstep(0.84f32, 0.98f32, p.y)
+        return make_skin_2(SJ_R_THIGH, 1.0f32 - t, SJ_PELVIS, t)
+    }
+    if reg == REG_PELVIS {
+        let t = skin_smoothstep(1.22f32, 1.50f32, p.y) * 0.55f32
+        return make_skin_2(SJ_PELVIS, 1.0f32 - t, SJ_SPINE, t)
+    }
+    if reg == REG_HEAD {
+        if p.z > -0.32f32 {
+            return make_skin_2(SJ_HEAD, 0.80f32, SJ_SPINE, 0.20f32)
+        }
+        return make_skin_1(SJ_HEAD)
+    }
+    if reg == REG_L_ARM {
+        if -p.x < 0.64f32 && p.y > 1.38f32 {
+            let t = skin_smoothstep(0.48f32, 0.66f32, -p.x)
+            return make_skin_2(SJ_SPINE, 1.0f32 - t, SJ_L_ARM, t)
+        }
+        return make_skin_1(SJ_L_ARM)
+    }
+    if reg == REG_R_ARM {
+        if p.x < 0.64f32 && p.y > 1.38f32 {
+            let t = skin_smoothstep(0.48f32, 0.66f32, p.x)
+            return make_skin_2(SJ_SPINE, 1.0f32 - t, SJ_R_ARM, t)
+        }
+        return make_skin_1(SJ_R_ARM)
+    }
+    if reg == REG_L_DISTAL {
+        if p.y > 1.06f32 {
+            return make_skin_2(SJ_DISTAL_L, 0.70f32, SJ_L_ARM, 0.30f32)
+        }
+        return make_skin_1(SJ_DISTAL_L)
+    }
+    if reg == REG_R_DISTAL {
+        if p.y > 1.06f32 {
+            return make_skin_2(SJ_DISTAL_R, 0.70f32, SJ_R_ARM, 0.30f32)
+        }
+        return make_skin_1(SJ_DISTAL_R)
+    }
+    if p.y < 1.42f32 {
+        let t = skin_smoothstep(1.20f32, 1.42f32, p.y)
+        return make_skin_2(SJ_PELVIS, (1.0f32 - t) * 0.40f32, SJ_SPINE, 1.0f32 - (1.0f32 - t) * 0.40f32)
+    }
+    make_skin_1(SJ_SPINE)
+}
+
+priv fn build_character_skin_weights(
+    parts: Vec<SculptPart>,
+    mesh_id: u32,
+) -> Vec<pora_rhi.SkinWeightGpu> {
+    let total_v: u64 = 0u64
+    for pi in 0..parts.len() {
+        let pr = parts[pi]
+        if pr.positions.len() == 0u64 || pr.indices.len() < 3u64 { continue }
+        total_v += pr.positions.len()
+    }
+    let out = Vec.with_capacity<pora_rhi.SkinWeightGpu>(total_v)
+    for pi in 0..parts.len() {
+        let pr = parts[pi]
+        if pr.positions.len() == 0u64 || pr.indices.len() < 3u64 { continue }
+        for vi in 0..pr.positions.len() {
+            let p = pr.positions[vi]
+            let reg = if vi < pr.vertex_regions.len() { pr.vertex_regions[vi] } else { REG_NONE }
+            let sw = if mesh_id == MESH_ID_VANGUARD_HERO {
+                compute_hero_vertex_skin(p, reg)
+            } else if mesh_id == MESH_ID_BLIGHT_SWARM {
+                compute_swarm_vertex_skin(p, reg)
+            } else {
+                compute_brute_vertex_skin(p, reg)
+            }
+            out.push(sw)
+        }
+    }
+    out
+}
+
+/// Complete cooked Wave 4/6 E-Day courtyard asset bundle ready for 1-call GPU upload.
 pub struct CookedAssetCatalog {
     pub pool: pora_rhi.GpuMeshPool
     pub mesh_ids: CourtyardMeshIds
@@ -105,10 +417,12 @@ priv struct SculptPart {
     pub name: str
     pub material_index: u32
     pub material_slot_tag: u32
+    pub active_region: u32
     pub positions: Vec<pora_math.Vec3>
     pub normals: Vec<pora_math.Vec3>
     pub uvs: Vec<pora_math.Vec2>
     pub vertex_ao: Vec<f32>
+    pub vertex_regions: Vec<u32>
     pub indices: Vec<u32>
 }
 
@@ -117,10 +431,12 @@ priv fn SculptPart.new(name: str, material_index: u32, material_slot_tag: u32) -
         name: name.clone(),
         material_index,
         material_slot_tag,
+        active_region: REG_NONE,
         positions: Vec.with_capacity<pora_math.Vec3>(128u64),
         normals: Vec.with_capacity<pora_math.Vec3>(128u64),
         uvs: Vec.with_capacity<pora_math.Vec2>(128u64),
         vertex_ao: Vec.with_capacity<f32>(128u64),
+        vertex_regions: Vec.with_capacity<u32>(128u64),
         indices: Vec.with_capacity<u32>(256u64),
     }
 }
@@ -138,6 +454,7 @@ priv fn SculptPart.push_v(
     p.normals.push(if n.dot(n) < 1.0e-5f32 { pora_math.VEC3_UP } else { n })
     p.uvs.push(uv)
     p.vertex_ao.push(std.f32.clamp(ao, 0.15f32, 1.0f32))
+    p.vertex_regions.push(p.active_region)
     id
 }
 
@@ -892,30 +1209,43 @@ priv fn cook_plasma_orb() -> (GlbScene, pora_math.Vec3) {
 
 /// Asset 3: Vanguard Warden Hero (multi-part layered cuirass, beveled shoulder pauldrons,
 /// armored helm + glowing visor slit, greaves, tactical backpack, and pulse rifle with energy barrel!)
-priv fn cook_vanguard_hero() -> (GlbScene, pora_math.Vec3) {
+priv fn cook_vanguard_hero_skinned() -> (GlbScene, pora_math.Vec3, Vec<pora_rhi.SkinWeightGpu>) {
     let armor = SculptPart.new("vanguard_ceramite", 0u32, MAT_TAG_CERAMITE_ARMOR)
     let metal = SculptPart.new("vanguard_rifle_steel", 1u32, MAT_TAG_BRONZE_IRON)
     let visor = SculptPart.new("vanguard_visor_barrel", 2u32, MAT_TAG_EMISSIVE_ARC)
 
     // 1. Armored sabatons & boots (grounded hero combat stance, facing -Z)
+    armor.active_region = REG_L_FOOT
     add_beveled_box(mut armor, pora_math.Vec3.new(-0.18f32, 0.09f32,  0.04f32), pora_math.Vec3.new(0.20f32, 0.18f32, 0.34f32), 0.20f32, 0.0f32,  0.10f32, 0.0f32, 0.40f32, 0.75f32, 1.2f32)
+    armor.active_region = REG_R_FOOT
     add_beveled_box(mut armor, pora_math.Vec3.new( 0.19f32, 0.09f32, -0.06f32), pora_math.Vec3.new(0.20f32, 0.18f32, 0.34f32), 0.20f32, 0.0f32, -0.12f32, 0.0f32, 0.40f32, 0.75f32, 1.2f32)
 
     // 2. Plated greaves & knee cops + armored thighs
+    armor.active_region = REG_L_LEG
     add_tapered_limb(mut armor, pora_math.Vec3.new(-0.18f32, 0.16f32,  0.06f32), pora_math.Vec3.new(-0.17f32, 0.56f32,  0.02f32), 0.11f32, 0.12f32, 0.13f32, 0.14f32, 8u32, 0.52f32, 0.78f32, 1.0f32)
+    armor.active_region = REG_R_LEG
     add_tapered_limb(mut armor, pora_math.Vec3.new( 0.19f32, 0.16f32, -0.04f32), pora_math.Vec3.new( 0.18f32, 0.56f32, -0.05f32), 0.11f32, 0.12f32, 0.13f32, 0.14f32, 8u32, 0.52f32, 0.78f32, 1.0f32)
+    armor.active_region = REG_L_LEG
     add_beveled_box(mut armor, pora_math.Vec3.new(-0.17f32, 0.54f32, -0.11f32), pora_math.Vec3.new(0.15f32, 0.16f32, 0.10f32), 0.24f32, 0.0f32, 0.08f32, 0.0f32, 0.72f32, 0.92f32, 1.2f32)
+    armor.active_region = REG_R_LEG
     add_beveled_box(mut armor, pora_math.Vec3.new( 0.18f32, 0.54f32, -0.18f32), pora_math.Vec3.new(0.15f32, 0.16f32, 0.10f32), 0.24f32, 0.0f32, -0.10f32, 0.0f32, 0.72f32, 0.92f32, 1.2f32)
+    armor.active_region = REG_L_LEG
     add_tapered_limb(mut armor, pora_math.Vec3.new(-0.17f32, 0.54f32,  0.02f32), pora_math.Vec3.new(-0.14f32, 0.96f32,  0.0f32), 0.13f32, 0.13f32, 0.14f32, 0.15f32, 8u32, 0.68f32, 0.80f32, 1.0f32)
+    armor.active_region = REG_R_LEG
     add_tapered_limb(mut armor, pora_math.Vec3.new( 0.18f32, 0.54f32, -0.05f32), pora_math.Vec3.new( 0.14f32, 0.96f32,  0.0f32), 0.13f32, 0.13f32, 0.14f32, 0.15f32, 8u32, 0.68f32, 0.80f32, 1.0f32)
 
     // 3. Armored pelvis, tactical belt & layered hip tassets
+    armor.active_region = REG_PELVIS
+    metal.active_region = REG_PELVIS
     add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 0.98f32, 0.0f32), pora_math.Vec3.new(0.46f32, 0.20f32, 0.34f32), 0.20f32, 0.0f32, 0.0f32, 0.0f32, 0.64f32, 0.86f32, 1.1f32)
     add_beveled_box(mut metal, pora_math.Vec3.new(0.0f32, 1.00f32, -0.18f32), pora_math.Vec3.new(0.18f32, 0.11f32, 0.06f32), 0.22f32, 0.0f32, 0.0f32, 0.0f32, 0.78f32, 0.96f32, 1.0f32)
     add_beveled_box(mut armor, pora_math.Vec3.new(-0.26f32, 0.88f32, 0.0f32), pora_math.Vec3.new(0.10f32, 0.28f32, 0.28f32), 0.22f32, 0.0f32, 0.0f32, 0.14f32, 0.68f32, 0.88f32, 1.0f32)
     add_beveled_box(mut armor, pora_math.Vec3.new( 0.26f32, 0.88f32, 0.0f32), pora_math.Vec3.new(0.10f32, 0.28f32, 0.28f32), 0.22f32, 0.0f32, 0.0f32, -0.14f32, 0.68f32, 0.88f32, 1.0f32)
 
     // 4. Layered V-tapered Torso Cuirass (core chest + angled pectoral armor + sternum crest + dorsal reactor)
+    armor.active_region = REG_TORSO
+    metal.active_region = REG_TORSO
+    visor.active_region = REG_TORSO
     add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.24f32, 0.01f32), pora_math.Vec3.new(0.50f32, 0.36f32, 0.36f32), 0.18f32, 0.04f32, 0.0f32, 0.0f32, 0.70f32, 0.94f32, 1.0f32)
     add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.44f32, -0.02f32), pora_math.Vec3.new(0.62f32, 0.30f32, 0.42f32), 0.20f32, 0.08f32, 0.0f32, 0.0f32, 0.80f32, 0.98f32, 1.0f32)
     // Sculpted sternum breastplate ridge
@@ -930,18 +1260,24 @@ priv fn cook_vanguard_hero() -> (GlbScene, pora_math.Vec3) {
     add_beveled_box(mut visor, pora_math.Vec3.new(0.0f32, 1.42f32, 0.36f32), pora_math.Vec3.new(0.10f32, 0.22f32, 0.05f32), 0.20f32, 0.0f32, 0.0f32, 0.0f32, 0.95f32, 1.0f32, 1.0f32)
 
     // 5. Massive Layered Beveled Shoulder Pauldrons (iconic heavy Gears/Warden silhouette!)
+    armor.active_region = REG_L_ARM
     add_beveled_box(mut armor, pora_math.Vec3.new(-0.42f32, 1.50f32, 0.0f32), pora_math.Vec3.new(0.28f32, 0.28f32, 0.38f32), 0.24f32, 0.0f32, 0.0f32,  0.24f32, 0.78f32, 1.0f32, 1.0f32)
     add_beveled_box(mut armor, pora_math.Vec3.new(-0.48f32, 1.42f32, 0.0f32), pora_math.Vec3.new(0.18f32, 0.20f32, 0.32f32), 0.22f32, 0.0f32, 0.0f32,  0.34f32, 0.72f32, 0.95f32, 1.0f32)
+    armor.active_region = REG_R_ARM
     add_beveled_box(mut armor, pora_math.Vec3.new( 0.42f32, 1.50f32, 0.0f32), pora_math.Vec3.new(0.28f32, 0.28f32, 0.38f32), 0.24f32, 0.0f32, 0.0f32, -0.24f32, 0.78f32, 1.0f32, 1.0f32)
     add_beveled_box(mut armor, pora_math.Vec3.new( 0.48f32, 1.42f32, 0.0f32), pora_math.Vec3.new(0.18f32, 0.20f32, 0.32f32), 0.22f32, 0.0f32, 0.0f32, -0.34f32, 0.72f32, 0.95f32, 1.0f32)
 
     // 6. Armored Arms & Gauntlets gripping pulse rifle forward
+    armor.active_region = REG_L_ARM
     add_tapered_limb(mut armor, pora_math.Vec3.new(-0.38f32, 1.40f32, 0.0f32), pora_math.Vec3.new(-0.30f32, 1.18f32, -0.18f32), 0.095f32, 0.095f32, 0.085f32, 0.085f32, 7u32, 0.72f32, 0.86f32, 1.0f32)
     add_tapered_limb(mut armor, pora_math.Vec3.new(-0.30f32, 1.18f32, -0.18f32), pora_math.Vec3.new(-0.04f32, 1.16f32, -0.44f32), 0.085f32, 0.085f32, 0.080f32, 0.080f32, 7u32, 0.76f32, 0.90f32, 1.0f32)
+    armor.active_region = REG_R_ARM
     add_tapered_limb(mut armor, pora_math.Vec3.new( 0.38f32, 1.40f32, 0.0f32), pora_math.Vec3.new( 0.34f32, 1.16f32, -0.12f32), 0.095f32, 0.095f32, 0.085f32, 0.085f32, 7u32, 0.72f32, 0.86f32, 1.0f32)
     add_tapered_limb(mut armor, pora_math.Vec3.new( 0.34f32, 1.16f32, -0.12f32), pora_math.Vec3.new( 0.22f32, 1.14f32, -0.32f32), 0.085f32, 0.085f32, 0.080f32, 0.080f32, 7u32, 0.76f32, 0.90f32, 1.0f32)
 
     // 7. Armored Warden Helm + Brow Crest + Cheek Guards + Glowing Visor Slit!
+    armor.active_region = REG_HEAD
+    visor.active_region = REG_HEAD
     add_curved_shell(mut armor, pora_math.Vec3.new(0.0f32, 1.78f32, -0.02f32), 0.16f32, 0.18f32, 0.19f32, 6u32, 10u32, 0.0f32, 0.0f32, 0.0f32, 0.80f32, 1.0f32)
     add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.92f32, 0.0f32), pora_math.Vec3.new(0.07f32, 0.10f32, 0.28f32), 0.22f32, 0.08f32, 0.0f32, 0.0f32, 0.86f32, 1.0f32, 1.0f32)
     add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.70f32, -0.15f32), pora_math.Vec3.new(0.22f32, 0.11f32, 0.12f32), 0.22f32, 0.12f32, 0.0f32, 0.0f32, 0.78f32, 0.94f32, 1.0f32)
@@ -949,6 +1285,8 @@ priv fn cook_vanguard_hero() -> (GlbScene, pora_math.Vec3) {
     add_beveled_box(mut visor, pora_math.Vec3.new(0.0f32, 1.78f32, -0.195f32), pora_math.Vec3.new(0.22f32, 0.055f32, 0.05f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
 
     // 8. Heavy Pulse Rifle with Shrouded Receiver, Stock & Twin Glowing Energy Coil Rails
+    metal.active_region = REG_WEAPON
+    visor.active_region = REG_WEAPON
     add_beveled_box(mut metal, pora_math.Vec3.new(0.18f32, 1.18f32, -0.44f32), pora_math.Vec3.new(0.13f32, 0.20f32, 0.74f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.62f32, 0.94f32, 1.2f32)
     add_beveled_box(mut metal, pora_math.Vec3.new(0.24f32, 1.15f32, -0.06f32), pora_math.Vec3.new(0.09f32, 0.16f32, 0.26f32), 0.18f32, 0.0f32, -0.12f32, 0.0f32, 0.60f32, 0.90f32, 1.0f32)
     add_tapered_limb(mut metal, pora_math.Vec3.new(0.14f32, 1.22f32, -0.76f32), pora_math.Vec3.new(0.10f32, 1.24f32, -1.04f32), 0.042f32, 0.042f32, 0.036f32, 0.036f32, 6u32, 0.72f32, 0.98f32, 1.0f32)
@@ -956,16 +1294,24 @@ priv fn cook_vanguard_hero() -> (GlbScene, pora_math.Vec3) {
     add_beveled_box(mut visor, pora_math.Vec3.new(0.14f32, 1.26f32, -0.58f32), pora_math.Vec3.new(0.055f32, 0.055f32, 0.56f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
     add_beveled_box(mut visor, pora_math.Vec3.new(0.09f32, 1.20f32, -0.66f32), pora_math.Vec3.new(0.032f32, 0.040f32, 0.34f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
     add_beveled_box(mut visor, pora_math.Vec3.new(0.22f32, 1.20f32, -0.64f32), pora_math.Vec3.new(0.032f32, 0.040f32, 0.34f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
+    visor.active_region = REG_TORSO
     add_beveled_box(mut visor, pora_math.Vec3.new(0.0f32, 1.44f32, -0.285f32), pora_math.Vec3.new(0.14f32, 0.045f32, 0.035f32), 0.18f32, -0.10f32, 0.0f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
 
     let parts = Vec.with_capacity<SculptPart>(3u64)
     parts.push(armor); parts.push(metal); parts.push(visor)
+    let skin_w = build_character_skin_weights(parts, MESH_ID_VANGUARD_HERO)
     let mats = Vec.with_capacity<GlbMaterial>(3u64)
     // Wave 5 dark gunmetal-slate ceramite separation (eliminates Wave 4 pale baby-blue wash!)
     mats.push(make_mat("dark_ceramite_armor", 0.095f32, 0.115f32, 0.150f32, 0.26f32, 0.78f32, 0.005f32, 0.015f32, 0.025f32, MAT_TAG_CERAMITE_ARMOR))
     mats.push(make_mat("gunmetal_steel", 0.15f32, 0.16f32, 0.185f32, 0.34f32, 0.90f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
     mats.push(make_mat("vanguard_visor_arc", 0.12f32, 0.92f32, 1.0f32, 0.08f32, 0.10f32, 0.12f32, 0.92f32, 1.0f32, MAT_TAG_EMISSIVE_ARC))
-    finalize_cooked_scene("vanguard_warden_hero", parts, mats)
+    let (sc, nat) = finalize_cooked_scene("vanguard_warden_hero", parts, mats)
+    (sc, nat, skin_w)
+}
+
+priv fn cook_vanguard_hero() -> (GlbScene, pora_math.Vec3) {
+    let (sc, nat, _) = cook_vanguard_hero_skinned()
+    (sc, nat)
 }
 
 /// Asset 4: Central Runic Conduit Obelisk (carved obsidian monolith + bronze collars + split crystal apex)
@@ -1070,94 +1416,135 @@ priv fn cook_cobblestone_floor() -> (GlbScene, pora_math.Vec3) {
 }
 
 /// Asset 6: Armored Blight Swarm (hunched chitinous carapace, horned brow crests, spiked gauntlets, glowing core)
-priv fn cook_blight_swarm() -> (GlbScene, pora_math.Vec3) {
+priv fn cook_blight_swarm_skinned() -> (GlbScene, pora_math.Vec3, Vec<pora_rhi.SkinWeightGpu>) {
     let chitin = SculptPart.new("blight_carapace", 0u32, MAT_TAG_CRIMSON_CLOTH)
     let spikes = SculptPart.new("blight_horns_claws", 1u32, MAT_TAG_BRONZE_IRON)
     let core = SculptPart.new("blight_molten_core", 2u32, MAT_TAG_MOLTEN_MAGMA)
 
     // Digitigrade hunched legs
+    chitin.active_region = REG_L_LEG
     add_tapered_limb(mut chitin, pora_math.Vec3.new(-0.22f32, 0.0f32, 0.14f32), pora_math.Vec3.new(-0.24f32, 0.36f32, 0.28f32), 0.085f32, 0.095f32, 0.095f32, 0.105f32, 6u32, 0.45f32, 0.72f32, 1.0f32)
     add_tapered_limb(mut chitin, pora_math.Vec3.new(-0.24f32, 0.36f32, 0.28f32), pora_math.Vec3.new(-0.18f32, 0.68f32, 0.06f32), 0.095f32, 0.105f32, 0.12f32, 0.13f32, 6u32, 0.65f32, 0.82f32, 1.0f32)
+    chitin.active_region = REG_R_LEG
     add_tapered_limb(mut chitin, pora_math.Vec3.new( 0.22f32, 0.0f32, 0.14f32), pora_math.Vec3.new( 0.24f32, 0.36f32, 0.28f32), 0.085f32, 0.095f32, 0.095f32, 0.105f32, 6u32, 0.45f32, 0.72f32, 1.0f32)
     add_tapered_limb(mut chitin, pora_math.Vec3.new( 0.24f32, 0.36f32, 0.28f32), pora_math.Vec3.new( 0.18f32, 0.68f32, 0.06f32), 0.095f32, 0.105f32, 0.12f32, 0.13f32, 6u32, 0.65f32, 0.82f32, 1.0f32)
 
     // Hunched segmented 3-plate dorsal carapace leaning aggressively toward -Z
+    chitin.active_region = REG_PELVIS
     add_beveled_box(mut chitin, pora_math.Vec3.new(0.0f32, 0.78f32,  0.14f32), pora_math.Vec3.new(0.46f32, 0.26f32, 0.42f32), 0.26f32, 0.36f32, 0.0f32, 0.0f32, 0.62f32, 0.90f32, 1.0f32)
+    chitin.active_region = REG_TORSO
     add_beveled_box(mut chitin, pora_math.Vec3.new(0.0f32, 0.96f32, -0.04f32), pora_math.Vec3.new(0.56f32, 0.30f32, 0.46f32), 0.26f32, 0.44f32, 0.0f32, 0.0f32, 0.70f32, 0.96f32, 1.0f32)
     add_beveled_box(mut chitin, pora_math.Vec3.new(0.0f32, 1.12f32, -0.18f32), pora_math.Vec3.new(0.44f32, 0.24f32, 0.36f32), 0.28f32, 0.50f32, 0.0f32, 0.0f32, 0.78f32, 1.0f32, 1.0f32)
 
     // Serrated dorsal spine spikes
+    spikes.active_region = REG_TORSO
     add_tapered_limb(mut spikes, pora_math.Vec3.new(0.0f32, 1.06f32,  0.10f32), pora_math.Vec3.new(0.0f32, 1.36f32,  0.24f32), 0.065f32, 0.095f32, 0.012f32, 0.012f32, 5u32, 0.80f32, 1.0f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new(0.0f32, 1.18f32, -0.06f32), pora_math.Vec3.new(0.0f32, 1.44f32,  0.04f32), 0.060f32, 0.085f32, 0.012f32, 0.012f32, 5u32, 0.84f32, 1.0f32, 1.0f32)
 
     // Forward-thrust armored skull + twin swept horned crests
+    chitin.active_region = REG_HEAD
+    spikes.active_region = REG_HEAD
     add_beveled_box(mut chitin, pora_math.Vec3.new(0.0f32, 1.02f32, -0.38f32), pora_math.Vec3.new(0.28f32, 0.22f32, 0.32f32), 0.26f32, 0.18f32, 0.0f32, 0.0f32, 0.76f32, 0.98f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new(-0.12f32, 1.10f32, -0.38f32), pora_math.Vec3.new(-0.28f32, 1.36f32, -0.18f32), 0.052f32, 0.052f32, 0.010f32, 0.010f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new( 0.12f32, 1.10f32, -0.38f32), pora_math.Vec3.new( 0.28f32, 1.36f32, -0.18f32), 0.052f32, 0.052f32, 0.010f32, 0.010f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
 
     // Spiked lunging forelimb gauntlets + twin blade claws
+    chitin.active_region = REG_L_ARM
+    spikes.active_region = REG_L_DISTAL
     add_tapered_limb(mut chitin, pora_math.Vec3.new(-0.32f32, 0.94f32, -0.10f32), pora_math.Vec3.new(-0.42f32, 0.68f32, -0.36f32), 0.095f32, 0.095f32, 0.115f32, 0.125f32, 6u32, 0.70f32, 0.90f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new(-0.42f32, 0.68f32, -0.36f32), pora_math.Vec3.new(-0.44f32, 0.56f32, -0.64f32), 0.055f32, 0.065f32, 0.010f32, 0.010f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
+    chitin.active_region = REG_R_ARM
+    spikes.active_region = REG_R_DISTAL
     add_tapered_limb(mut chitin, pora_math.Vec3.new( 0.32f32, 0.94f32, -0.10f32), pora_math.Vec3.new( 0.42f32, 0.68f32, -0.36f32), 0.095f32, 0.095f32, 0.115f32, 0.125f32, 6u32, 0.70f32, 0.90f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new( 0.42f32, 0.68f32, -0.36f32), pora_math.Vec3.new( 0.44f32, 0.56f32, -0.64f32), 0.055f32, 0.065f32, 0.010f32, 0.010f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
 
     // Glowing volcanic chest core crack & eye slit
+    core.active_region = REG_TORSO
     add_beveled_box(mut core, pora_math.Vec3.new(0.0f32, 0.82f32, -0.28f32), pora_math.Vec3.new(0.18f32, 0.14f32, 0.10f32), 0.22f32, 0.20f32, 0.0f32, 0.0f32, 0.92f32, 1.0f32, 1.0f32)
+    core.active_region = REG_HEAD
     add_beveled_box(mut core, pora_math.Vec3.new(0.0f32, 1.04f32, -0.53f32), pora_math.Vec3.new(0.18f32, 0.045f32, 0.05f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.95f32, 1.0f32, 1.0f32)
 
     let parts = Vec.with_capacity<SculptPart>(3u64)
     parts.push(chitin); parts.push(spikes); parts.push(core)
+    let skin_w = build_character_skin_weights(parts, MESH_ID_BLIGHT_SWARM)
     let mats = Vec.with_capacity<GlbMaterial>(3u64)
     mats.push(make_mat("blight_chitin", 0.42f32, 0.11f32, 0.13f32, 0.36f32, 0.24f32, 0.06f32, 0.01f32, 0.01f32, MAT_TAG_CRIMSON_CLOTH))
     mats.push(make_mat("chitin_horns", 0.16f32, 0.14f32, 0.15f32, 0.42f32, 0.55f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
     mats.push(make_mat("blight_core", 1.0f32, 0.36f32, 0.08f32, 0.20f32, 0.05f32, 1.0f32, 0.36f32, 0.08f32, MAT_TAG_MOLTEN_MAGMA))
-    finalize_cooked_scene("armored_blight_swarm", parts, mats)
+    let (sc, nat) = finalize_cooked_scene("armored_blight_swarm", parts, mats)
+    (sc, nat, skin_w)
+}
+
+priv fn cook_blight_swarm() -> (GlbScene, pora_math.Vec3) {
+    let (sc, nat, _) = cook_blight_swarm_skinned()
+    (sc, nat)
 }
 
 /// Asset 7: Magma Brute (massive obsidian juggernaut, curved shoulder horns, spiked siege gauntlets, molten core cracks)
-priv fn cook_magma_brute() -> (GlbScene, pora_math.Vec3) {
+priv fn cook_magma_brute_skinned() -> (GlbScene, pora_math.Vec3, Vec<pora_rhi.SkinWeightGpu>) {
     let crust = SculptPart.new("brute_obsidian_carapace", 0u32, MAT_TAG_BASALT_STONE)
     let spikes = SculptPart.new("brute_horns_gauntlets", 1u32, MAT_TAG_BRONZE_IRON)
     let magma = SculptPart.new("brute_molten_cracks", 2u32, MAT_TAG_MOLTEN_MAGMA)
 
     // Heavy armored stomper legs
+    crust.active_region = REG_L_LEG
     add_beveled_box(mut crust, pora_math.Vec3.new(-0.34f32, 0.14f32,  0.04f32), pora_math.Vec3.new(0.36f32, 0.28f32, 0.48f32), 0.18f32, 0.0f32,  0.08f32, 0.0f32, 0.40f32, 0.72f32, 1.0f32)
+    crust.active_region = REG_R_LEG
     add_beveled_box(mut crust, pora_math.Vec3.new( 0.34f32, 0.14f32, -0.04f32), pora_math.Vec3.new(0.36f32, 0.28f32, 0.48f32), 0.18f32, 0.0f32, -0.08f32, 0.0f32, 0.40f32, 0.72f32, 1.0f32)
+    crust.active_region = REG_L_LEG
     add_tapered_limb(mut crust, pora_math.Vec3.new(-0.34f32, 0.24f32, 0.04f32), pora_math.Vec3.new(-0.30f32, 0.96f32, 0.02f32), 0.18f32, 0.20f32, 0.22f32, 0.22f32, 8u32, 0.55f32, 0.80f32, 0.9f32)
+    crust.active_region = REG_R_LEG
     add_tapered_limb(mut crust, pora_math.Vec3.new( 0.34f32, 0.24f32, -0.04f32), pora_math.Vec3.new( 0.30f32, 0.96f32, 0.02f32), 0.18f32, 0.20f32, 0.22f32, 0.22f32, 8u32, 0.55f32, 0.80f32, 0.9f32)
 
     // Colossal hunched obsidian torso & fractured back ridge
+    crust.active_region = REG_PELVIS
     add_beveled_box(mut crust, pora_math.Vec3.new(0.0f32, 1.24f32, 0.0f32), pora_math.Vec3.new(0.96f32, 0.64f32, 0.72f32), 0.22f32, 0.14f32, 0.0f32, 0.0f32, 0.64f32, 0.94f32, 0.9f32)
+    crust.active_region = REG_TORSO
     add_beveled_box(mut crust, pora_math.Vec3.new(0.0f32, 1.66f32, -0.04f32), pora_math.Vec3.new(1.22f32, 0.52f32, 0.82f32), 0.24f32, 0.22f32, 0.0f32, 0.0f32, 0.76f32, 0.98f32, 0.9f32)
 
     // Glowing molten core fissures splitting chest & dorsal spine!
+    magma.active_region = REG_TORSO
     add_beveled_box(mut magma, pora_math.Vec3.new(0.0f32, 1.44f32, -0.41f32), pora_math.Vec3.new(0.56f32, 0.32f32, 0.12f32), 0.20f32, 0.10f32, 0.0f32, 0.0f32, 0.95f32, 1.0f32, 1.0f32)
     add_beveled_box(mut magma, pora_math.Vec3.new(0.0f32, 1.72f32,  0.38f32), pora_math.Vec3.new(0.42f32, 0.36f32, 0.14f32), 0.20f32, -0.18f32, 0.0f32, 0.0f32, 0.95f32, 1.0f32, 1.0f32)
     add_beveled_box(mut magma, pora_math.Vec3.new(-0.34f32, 1.68f32, -0.26f32), pora_math.Vec3.new(0.14f32, 0.30f32, 0.22f32), 0.18f32, 0.0f32, 0.28f32, 0.22f32, 0.95f32, 1.0f32, 1.0f32)
     add_beveled_box(mut magma, pora_math.Vec3.new( 0.34f32, 1.68f32, -0.26f32), pora_math.Vec3.new(0.14f32, 0.30f32, 0.22f32), 0.18f32, 0.0f32, -0.28f32, -0.22f32, 0.95f32, 1.0f32, 1.0f32)
 
     // Low armored bull-helm + towering curved twin war-horns
+    crust.active_region = REG_HEAD
+    magma.active_region = REG_HEAD
+    spikes.active_region = REG_TORSO
     add_beveled_box(mut crust, pora_math.Vec3.new(0.0f32, 1.76f32, -0.44f32), pora_math.Vec3.new(0.40f32, 0.34f32, 0.38f32), 0.24f32, 0.10f32, 0.0f32, 0.0f32, 0.80f32, 1.0f32, 1.0f32)
     add_beveled_box(mut magma, pora_math.Vec3.new(0.0f32, 1.78f32, -0.63f32), pora_math.Vec3.new(0.28f32, 0.08f32, 0.06f32), 0.16f32, 0.0f32, 0.0f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new(-0.46f32, 1.84f32, -0.10f32), pora_math.Vec3.new(-0.78f32, 2.30f32, -0.34f32), 0.12f32, 0.12f32, 0.020f32, 0.020f32, 6u32, 0.82f32, 1.0f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new( 0.46f32, 1.84f32, -0.10f32), pora_math.Vec3.new( 0.78f32, 2.30f32, -0.34f32), 0.12f32, 0.12f32, 0.020f32, 0.020f32, 6u32, 0.82f32, 1.0f32, 1.0f32)
 
     // Oversized Spiked Siege Gauntlets
+    crust.active_region = REG_L_ARM
+    spikes.active_region = REG_L_DISTAL
     add_tapered_limb(mut crust, pora_math.Vec3.new(-0.62f32, 1.56f32, -0.06f32), pora_math.Vec3.new(-0.72f32, 1.06f32, -0.32f32), 0.18f32, 0.18f32, 0.22f32, 0.22f32, 7u32, 0.68f32, 0.90f32, 0.9f32)
     add_beveled_box(mut spikes, pora_math.Vec3.new(-0.74f32, 0.92f32, -0.44f32), pora_math.Vec3.new(0.42f32, 0.44f32, 0.46f32), 0.24f32, 0.12f32, 0.18f32, 0.0f32, 0.74f32, 0.96f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new(-0.88f32, 0.98f32, -0.52f32), pora_math.Vec3.new(-1.08f32, 1.06f32, -0.74f32), 0.075f32, 0.075f32, 0.014f32, 0.014f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
 
+    crust.active_region = REG_R_ARM
+    spikes.active_region = REG_R_DISTAL
     add_tapered_limb(mut crust, pora_math.Vec3.new( 0.62f32, 1.56f32, -0.06f32), pora_math.Vec3.new( 0.72f32, 1.06f32, -0.32f32), 0.18f32, 0.18f32, 0.22f32, 0.22f32, 7u32, 0.68f32, 0.90f32, 0.9f32)
     add_beveled_box(mut spikes, pora_math.Vec3.new( 0.74f32, 0.92f32, -0.44f32), pora_math.Vec3.new(0.42f32, 0.44f32, 0.46f32), 0.24f32, 0.12f32, -0.18f32, 0.0f32, 0.74f32, 0.96f32, 1.0f32)
     add_tapered_limb(mut spikes, pora_math.Vec3.new( 0.88f32, 0.98f32, -0.52f32), pora_math.Vec3.new( 1.08f32, 1.06f32, -0.74f32), 0.075f32, 0.075f32, 0.014f32, 0.014f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
 
     let parts = Vec.with_capacity<SculptPart>(3u64)
     parts.push(crust); parts.push(spikes); parts.push(magma)
+    let skin_w = build_character_skin_weights(parts, MESH_ID_MAGMA_BRUTE)
     let mats = Vec.with_capacity<GlbMaterial>(3u64)
     mats.push(make_mat("volcanic_crust", 0.14f32, 0.11f32, 0.12f32, 0.64f32, 0.18f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BASALT_STONE))
     mats.push(make_mat("brute_iron_horns", 0.26f32, 0.20f32, 0.18f32, 0.42f32, 0.75f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
     mats.push(make_mat("molten_magma", 1.0f32, 0.36f32, 0.06f32, 0.22f32, 0.05f32, 1.0f32, 0.38f32, 0.06f32, MAT_TAG_MOLTEN_MAGMA))
-    finalize_cooked_scene("magma_brute", parts, mats)
+    let (sc, nat) = finalize_cooked_scene("magma_brute", parts, mats)
+    (sc, nat, skin_w)
+}
+
+priv fn cook_magma_brute() -> (GlbScene, pora_math.Vec3) {
+    let (sc, nat, _) = cook_magma_brute_skinned()
+    (sc, nat)
 }
 
 /// Asset 8: Broken Gothic Stone Arch (twin buttressed piers + pointed ogival ribs + carved keystone + jagged ruin break)
@@ -1735,9 +2122,26 @@ pub fn register_glb_scene_in_pool(
     (id, (raw_idxs.len() / 3u64).to_u32(), max_lod)
 }
 
-/// One-call deterministic Wave 4 E-Day Asset Cooker: cooks all 17 multi-part `.glb` silhouettes,
-/// partitions every mesh into real `MeshletClusterGpu` LOD DAGs, and uploads them into a unified
-/// `pora_rhi.GpuMeshPool` ready for Metal, Vulkan, DX12, and WebGPU!
+/// Builds the cooked multi-primitive `GlbScene`, natural meter scale, and optional per-vertex
+/// `SkinWeightGpu` side buffer (populated for `MESH_ID_VANGUARD_HERO`, `MESH_ID_BLIGHT_SWARM`,
+/// and `MESH_ID_MAGMA_BRUTE`; empty for static architectural props).
+pub fn cook_asset_with_scale_and_skin(mesh_id: u32) -> (GlbScene, pora_math.Vec3, Vec<pora_rhi.SkinWeightGpu>) {
+    if mesh_id == MESH_ID_VANGUARD_HERO {
+        cook_vanguard_hero_skinned()
+    } else if mesh_id == MESH_ID_BLIGHT_SWARM {
+        cook_blight_swarm_skinned()
+    } else if mesh_id == MESH_ID_MAGMA_BRUTE {
+        cook_magma_brute_skinned()
+    } else {
+        let (sc, nat) = cook_asset_with_scale(mesh_id)
+        (sc, nat, Vec.with_capacity<pora_rhi.SkinWeightGpu>(0u64))
+    }
+}
+
+/// One-call deterministic Wave 6 E-Day Asset Cooker: cooks all 17 multi-part `.glb` silhouettes,
+/// partitions every mesh into real `MeshletClusterGpu` LOD DAGs, populates 1:1 per-vertex
+/// `SkinWeightGpu` weights for Hero/Swarm/Brute (and unskinned entries for static props so
+/// `pool.skin_weights.len() == pool.vertices.len()` holds 100%), and uploads into `GpuMeshPool`!
 pub fn cook_eday_courtyard_pool() -> CookedAssetCatalog {
     let pool = pora_rhi.GpuMeshPool.new(16384u64, 49152u64, 512u64)
     let natural_scales = Vec.with_capacity<pora_math.Vec3>(COOKED_MESH_ASSET_COUNT.to_u64())
@@ -1745,9 +2149,12 @@ pub fn cook_eday_courtyard_pool() -> CookedAssetCatalog {
     let max_lod: u8 = 0u8
 
     for mid in 0..COOKED_MESH_ASSET_COUNT {
-        let (sc, nat_s) = cook_asset_with_scale(mid)
+        let (sc, nat_s, skin_w) = cook_asset_with_scale_and_skin(mid)
         natural_scales.push(nat_s)
-        let (_, tris, lod) = register_glb_scene_in_pool(mut pool, sc)
+        let (id, tris, lod) = register_glb_scene_in_pool(mut pool, sc)
+        if skin_w.len() > 0u64 {
+            pool.set_mesh_skin_weights(id, skin_w.view_of())
+        }
         total_tris += tris
         if lod > max_lod { max_lod = lod }
     }

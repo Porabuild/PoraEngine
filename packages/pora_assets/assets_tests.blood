@@ -596,3 +596,56 @@ test "svt_paired_normal_cavity_soot_moss_atlas_vram_and_zero_alloc" {
     assert(hero.materials[0].metallic >= 0.75f32)
     assert(hero.materials[2].emissive.y >= 0.85f32 && hero.materials[2].emissive.z >= 0.95f32)
 }
+
+test "wave6_cooked_character_skin_weights_aligned_normalized_and_anatomical" {
+    let cat = cook_eday_courtyard_pool()
+    // 1:1 vertex <-> SkinWeightGpu alignment invariant across the entire 17-mesh GpuMeshPool!
+    assert(cat.pool.total_skin_weights() == cat.pool.total_vertices())
+    assert(cat.pool.total_skin_weights() > 0u32)
+
+    for mid in 0..COOKED_MESH_ASSET_COUNT {
+        let desc = cat.pool.meshes[mid.to_u64()]
+        let jc = cooked_mesh_joint_count(mid)
+        let fv = desc.first_vertex.to_u64()
+        let vc = desc.vertex_count.to_u64()
+
+        if jc == 0u32 {
+            // Static architectural meshes (0..2, 4..5, 8..16) carry clean zero-weight unskinned entries
+            for i in 0..vc {
+                let sw = cat.pool.skin_weights[fv + i]
+                let w = std.simd.f32x4.to_array(sw.weights)
+                assert(sw.j0 == 0u32 && sw.j1 == 0u32 && sw.j2 == 0u32 && sw.j3 == 0u32)
+                assert(w[0] == 0.0f32 && w[1] == 0.0f32 && w[2] == 0.0f32 && w[3] == 0.0f32)
+            }
+        } else {
+            // Skinned character meshes (Hero=3, Swarm=6, Brute=7): normalized weights, valid indices,
+            // smooth multi-bone joint blending, and 100% joint coverage (zero dead joints!)
+            let used = Vec.filled<bool>(jc.to_u64(), false)
+            let blended_verts: u32 = 0u32
+            for i in 0..vc {
+                let sw = cat.pool.skin_weights[fv + i]
+                let w = std.simd.f32x4.to_array(sw.weights)
+                assert(sw.j0 < jc && sw.j1 < jc && sw.j2 < jc && sw.j3 < jc)
+                assert(w[0] >= 0.0f32 && w[1] >= 0.0f32 && w[2] >= 0.0f32 && w[3] >= 0.0f32)
+                let sum = w[0] + w[1] + w[2] + w[3]
+                assert(std.f32.abs(sum - 1.0f32) < 1.0e-4f32)
+                if w[0] > 0.0f32 { used[sw.j0.to_u64()] = true }
+                if w[1] > 0.0f32 { used[sw.j1.to_u64()] = true }
+                if w[2] > 0.0f32 { used[sw.j2.to_u64()] = true }
+                if w[3] > 0.0f32 { used[sw.j3.to_u64()] = true }
+                if w[0] > 0.05f32 && w[1] > 0.05f32 {
+                    blended_verts += 1u32
+                }
+            }
+            for j in 0..jc.to_u64() {
+                assert(used[j])
+            }
+            assert(blended_verts >= 24u32)
+        }
+    }
+
+    // Verify raw u32 WASM->WebGPU export matches total_skin_weights cleanly
+    let raw_words = Vec.filled<u32>(cat.pool.total_skin_weights().to_u64() * 8u64, 0u32)
+    let copied = cat.pool.copy_skin_weights_raw_u32(mut raw_words.slice_mut(0u64, raw_words.len()))
+    assert(copied == cat.pool.total_vertices())
+}

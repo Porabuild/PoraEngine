@@ -278,3 +278,92 @@ test "wave5_combat_vfx_gpu_emitters_trails_scorches_zero_alloc" {
     assert mf_rem == 0u32
     assert sc_rem == 1u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pack_sdf_occluders_zero_alloc(
+    props: [pora_scene.CourtyardPropPlacement],
+    intact_cover_mask: u32,
+    actors: [pora_scene.SdfActorProxy],
+    mut out: [pora_rhi.SdfOccluderGpu],
+) -> u32 {
+    pora_scene.collect_courtyard_sdf_occluders(props, intact_cover_mask, actors, mut out)
+}
+
+priv fn min_sdf_distance(p: pora_math.Vec3, occs: [pora_rhi.SdfOccluderGpu], count: u32) -> f32 {
+    let best = 1.0e9f32
+    for i in 0..count.to_u64() {
+        let d = pora_scene.eval_sdf_occluder_cpu(p, occs[i])
+        if d < best { best = d }
+    }
+    best
+}
+
+test "wave6_courtyard_sdf_occluder_builder_zero_alloc_exact_geometry_and_destructible_cover" {
+    let b = pora_scene.load_eday_courtyard_default()?
+    let zero_sdf = pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.splat(0.0f32),
+        half_extents_kind: std.simd.f32x4.splat(0.0f32),
+    }
+    let buf = Vec.filled<pora_rhi.SdfOccluderGpu>(pora_rhi.MAX_SDF_OCCLUDERS.to_u64(), zero_sdf)
+    let actors: [pora_scene.SdfActorProxy; 3] = [
+        pora_scene.SdfActorProxy.vanguard_hero(0.0f32, 0.0f32, 5.4f32),
+        pora_scene.SdfActorProxy.blight_swarm(-4.0f32, 0.0f32, 2.0f32),
+        pora_scene.SdfActorProxy.magma_brute(4.5f32, 0.0f32, -3.5f32),
+    ]
+
+    // 1. All 8 cover walls intact (`mask = 0xFF`) + 3 active actors -> 0 heap allocs!
+    let n_all = pack_sdf_occluders_zero_alloc(
+        b.props.view_of(),
+        0xFFu32,
+        actors,
+        mut buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    // Expect: 1 dais + 1 obelisk + 4 braziers + 4 banner standards + 8 covers + 12 columns + 12 arch parts + 12 battlements + 3 actors = 57
+    assert n_all == 57u32
+    assert n_all <= pora_rhi.MAX_SDF_OCCLUDERS
+
+    // Validate finite bounds & primitive kinds across every packed SdfOccluderGpu
+    let n_cyl: u32 = 0u32
+    let n_box: u32 = 0u32
+    let n_cap: u32 = 0u32
+    for i in 0..n_all.to_u64() {
+        let cr = std.simd.f32x4.to_array(buf[i].center_radius)
+        let hk = std.simd.f32x4.to_array(buf[i].half_extents_kind)
+        assert std.f32.is_finite(cr[0]) && std.f32.is_finite(cr[1]) && std.f32.is_finite(cr[2])
+        assert std.f32.is_finite(cr[3]) && cr[3] > 0.05f32
+        assert hk[0] > 0.04f32 && hk[1] > 0.04f32 && hk[2] > 0.04f32
+        let k = std.f32.floor(hk[3]).to_u32() & 3u32
+        if k == pora_rhi.SDF_KIND_CYLINDER_Y { n_cyl += 1u32 }
+        else if k == pora_rhi.SDF_KIND_BOX { n_box += 1u32 }
+        else if k == pora_rhi.SDF_KIND_CAPSULE_Y { n_cap += 1u32 }
+    }
+    assert n_cyl >= 18u32 // dais + obelisk + 4 braziers + 12 fluted columns
+    assert n_box >= 32u32 // 8 cover walls + 12 arch piers/lintels + 12 battlements
+    assert n_cap >= 7u32  // 4 banner standards + 3 active actors
+
+    // 2. Exact SDF signed-distance probes:
+    //    - Inside central obsidian dais, Runic Obelisk, hero, brute -> strictly negative (< 0)
+    //    - Inside open Gothic north portal archway (0, 1.5, -19.2) -> strictly positive (> +1.0m) so sun shines through!
+    //    - Open walkway at (0, 1.0, 9.0) -> strictly positive (> +1.0m)
+    assert min_sdf_distance(pora_math.Vec3.new(0.0f32, 0.40f32, 0.0f32), buf.view_of(), n_all) < -0.25f32
+    assert min_sdf_distance(pora_math.Vec3.new(0.0f32, 2.50f32, 0.0f32), buf.view_of(), n_all) < -0.25f32
+    assert min_sdf_distance(pora_math.Vec3.new(0.0f32, 1.00f32, 5.4f32), buf.view_of(), n_all) < -0.25f32
+    assert min_sdf_distance(pora_math.Vec3.new(4.5f32, 1.00f32, -3.5f32), buf.view_of(), n_all) < -0.25f32
+    assert min_sdf_distance(pora_math.Vec3.new(0.0f32, 1.50f32, -19.2f32), buf.view_of(), n_all) > 1.0f32
+    assert min_sdf_distance(pora_math.Vec3.new(0.0f32, 1.00f32, 9.0f32), buf.view_of(), n_all) > 1.0f32
+
+    // 3. Fracturing cover wall 0 (clearing bit 0 -> mask 0xFE) removes exactly 1 SDF occluder & opens space!
+    let cov0 = b.cover_positions[0]
+    let d_intact = min_sdf_distance(pora_math.Vec3.new(cov0.x, 0.55f32, cov0.z), buf.view_of(), n_all)
+    assert d_intact < -0.15f32
+
+    let n_broken = pack_sdf_occluders_zero_alloc(
+        b.props.view_of(),
+        0xFEu32,
+        actors,
+        mut buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    assert n_broken == n_all - 1u32
+    let d_broken = min_sdf_distance(pora_math.Vec3.new(cov0.x, 0.55f32, cov0.z), buf.view_of(), n_broken)
+    assert d_broken > 0.5f32
+}

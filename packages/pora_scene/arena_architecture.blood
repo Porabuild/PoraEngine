@@ -552,6 +552,229 @@ pub fn count_skyline_overlaps(props: [CourtyardPropPlacement]) -> u32 {
     overlaps
 }
 
+// =============================================================================
+// Wave 6: Deterministic Courtyard SDF Occluder Packer (32B `SdfOccluderGpu`, 0 allocs)
+// =============================================================================
+
+/// Lightweight world-space actor capsule proxy for deterministic SW SDF RT shadows & reflections (24B, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SdfActorProxy {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub radius: f32
+    pub half_height: f32
+    pub mat_hint: f32
+}
+
+pub fn SdfActorProxy.vanguard_hero(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 0.98f32, z, radius: 0.44f32, half_height: 0.98f32, mat_hint: 0.65f32 }
+}
+
+pub fn SdfActorProxy.sentinel_p2(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 0.98f32, z, radius: 0.44f32, half_height: 0.98f32, mat_hint: 0.72f32 }
+}
+
+pub fn SdfActorProxy.blight_swarm(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 0.66f32, z, radius: 0.36f32, half_height: 0.66f32, mat_hint: 0.35f32 }
+}
+
+pub fn SdfActorProxy.magma_brute(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 0.96f32, z, radius: 0.62f32, half_height: 0.96f32, mat_hint: 0.90f32 }
+}
+
+@inline priv fn make_sdf_box(
+    cx: f32, cy: f32, cz: f32,
+    hx_in: f32, hy_in: f32, hz_in: f32,
+    mat_hint: f32,
+) -> pora_rhi.SdfOccluderGpu {
+    let hx = std.f32.max(hx_in, 0.05f32)
+    let hy = std.f32.max(hy_in, 0.05f32)
+    let hz = std.f32.max(hz_in, 0.05f32)
+    let bound_r = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+    pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.from_array([cx, cy, cz, bound_r]),
+        half_extents_kind: std.simd.f32x4.from_array([hx, hy, hz, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_BOX, mat_hint)]),
+    }
+}
+
+@inline priv fn make_sdf_cyl_y(
+    cx: f32, cy: f32, cz: f32,
+    rad_in: f32, hy_in: f32,
+    mat_hint: f32,
+) -> pora_rhi.SdfOccluderGpu {
+    let r = std.f32.max(rad_in, 0.05f32)
+    let hy = std.f32.max(hy_in, 0.05f32)
+    let bound_r = std.f32.sqrt(r * r + hy * hy)
+    pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.from_array([cx, cy, cz, bound_r]),
+        half_extents_kind: std.simd.f32x4.from_array([r, hy, r, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_CYLINDER_Y, mat_hint)]),
+    }
+}
+
+@inline priv fn make_sdf_capsule_y(
+    cx: f32, cy: f32, cz: f32,
+    rad_in: f32, hy_in: f32,
+    mat_hint: f32,
+) -> pora_rhi.SdfOccluderGpu {
+    let r = std.f32.max(rad_in, 0.05f32)
+    let hy = std.f32.max(hy_in, r)
+    let bound_r = std.f32.max(r, hy)
+    pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.from_array([cx, cy, cz, bound_r]),
+        half_extents_kind: std.simd.f32x4.from_array([r, hy, r, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_CAPSULE_Y, mat_hint)]),
+    }
+}
+
+@inline priv fn push_sdf(
+    mut out: [pora_rhi.SdfOccluderGpu],
+    mut cursor: u32,
+    limit: u32,
+    occ: pora_rhi.SdfOccluderGpu,
+) {
+    if cursor < limit {
+        out[cursor.to_u64()] = occ
+        cursor += 1u32
+    }
+}
+
+/// Computes tight world-aligned XZ half-extents for a yaw-rotated rectangular wall/cover block
+/// (exact on cardinal axes `0°/90°`, area-matched on `45°` diagonals so SDF shadows stay crisp).
+@inline priv fn rotated_box_half_xz(sx: f32, sz: f32, yaw: f32) -> (f32, f32) {
+    let (sn, cs) = std.f32.sin_cos(yaw)
+    let ac = std.f32.abs(cs)
+    let asn = std.f32.abs(sn)
+    let diag = std.f32.abs(2.0f32 * sn * cs)
+    let shrink = 1.0f32 - 0.16f32 * diag
+    let hx = (sx * 0.5f32 * ac + sz * 0.5f32 * asn) * shrink
+    let hz = (sx * 0.5f32 * asn + sz * 0.5f32 * ac) * shrink
+    (std.f32.max(hx, 0.20f32), std.f32.max(hz, 0.20f32))
+}
+
+/// Zero-alloc deterministic courtyard SDF occluder packer writing up to `min(out.len(), MAX_SDF_OCCLUDERS)`
+/// `SdfOccluderGpu` (32B) primitives aligned 1:1 with `docs/WAVE6_ABI_CONTRACT.md` & `shaders/pora_common.slang`:
+/// - Fluted cathedral columns (`SDF_KIND_CYLINDER_Y`)
+/// - Central 3-tier obsidian dais + Runic Conduit Obelisk (`SDF_KIND_CYLINDER_Y`)
+/// - Ornate iron & bronze braziers (`SDF_KIND_CYLINDER_Y`) & war banner standards (`SDF_KIND_CAPSULE_Y`)
+/// - Broken Gothic portal arches decomposed into twin piers + upper lintel (`SDF_KIND_BOX`, preserving open portal light!)
+/// - Perimeter battlements (`SDF_KIND_BOX`)
+/// - Intact destructible tactical cover walls (`SDF_KIND_BOX`, filtered live by `intact_cover_mask` bit `i`)
+/// - Active combat actors (`SDF_KIND_CAPSULE_Y`: Hero, P2 Sentinel, Blight Swarm, Magma Brute)
+pub fn collect_courtyard_sdf_occluders(
+    props: [CourtyardPropPlacement],
+    intact_cover_mask: u32,
+    actors: [SdfActorProxy],
+    mut out: [pora_rhi.SdfOccluderGpu],
+) -> u32 {
+    let limit = std.num.min(out.len().to_u32(), pora_rhi.MAX_SDF_OCCLUDERS)
+    if limit == 0u32 { return 0u32 }
+    let cursor: u32 = 0u32
+    let cover_idx: u32 = 0u32
+
+    for i in 0..props.len() {
+        if cursor >= limit { break }
+        let p = props[i]
+        if p.is_skyline { continue }
+        if p.mesh_id == pora_assets.MESH_ID_COBBLESTONE_FLOOR || p.mesh_id == pora_assets.MESH_ID_RUNIC_CROWN {
+            continue
+        }
+
+        if p.is_destructible_cover {
+            let bit = if cover_idx < 32u32 { 1u32 << cover_idx } else { 0u32 }
+            cover_idx += 1u32
+            if (intact_cover_mask & bit) == 0u32 { continue }
+            let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
+            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.34f32))
+            continue
+        }
+
+        if p.mesh_id == pora_assets.MESH_ID_OBSIDIAN_DAIS {
+            let r = std.f32.max(p.sx, p.sz) * 0.48f32
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.15f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_RUNIC_OBELISK {
+            let r = std.f32.max(p.sx, p.sz) * 0.44f32
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.88f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN {
+            let r = std.f32.max(p.sx, p.sz) * 0.44f32
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.42f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            let r = std.f32.max(p.sx, p.sz) * 0.42f32
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.82f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_BANNER_STANDARD {
+            push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(p.cx, p.cy, p.cz, 0.14f32, p.sy * 0.5f32, 0.28f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_GOTHIC_ARCH {
+            // Decompose broken Gothic portal arch into 2 flanking piers + upper arch lintel so
+            // directional sun rays and glossy reflections pass cleanly through the open archway!
+            let (sn, cs) = std.f32.sin_cos(p.yaw)
+            let pier_off = p.sx * 0.375f32
+            let pier_h = p.sy * 0.64f32
+            let pier_y = p.cy - p.sy * 0.5f32 + pier_h * 0.5f32
+            let (phx, phz) = rotated_box_half_xz(p.sx * 0.22f32, p.sz * 0.90f32, p.yaw)
+            push_sdf(
+                mut out, mut cursor, limit,
+                make_sdf_box(p.cx - cs * pier_off, pier_y, p.cz + sn * pier_off, phx, pier_h * 0.5f32, phz, 0.44f32),
+            )
+            push_sdf(
+                mut out, mut cursor, limit,
+                make_sdf_box(p.cx + cs * pier_off, pier_y, p.cz - sn * pier_off, phx, pier_h * 0.5f32, phz, 0.44f32),
+            )
+            let lintel_h = p.sy * 0.26f32
+            let lintel_y = p.cy + p.sy * 0.5f32 - lintel_h * 0.5f32
+            let (lhx, lhz) = rotated_box_half_xz(p.sx * 0.88f32, p.sz * 0.82f32, p.yaw)
+            push_sdf(
+                mut out, mut cursor, limit,
+                make_sdf_box(p.cx, lintel_y, p.cz, lhx, lintel_h * 0.5f32, lhz, 0.44f32),
+            )
+        } else if p.mesh_id == pora_assets.MESH_ID_PERIMETER_BATTLEMENT {
+            let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
+            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.38f32))
+        }
+    }
+
+    for ai in 0..actors.len() {
+        if cursor >= limit { break }
+        let a = actors[ai]
+        if a.radius <= 0.0f32 || a.half_height <= 0.0f32 { continue }
+        push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(a.x, a.y, a.z, a.radius, a.half_height, a.mat_hint))
+    }
+
+    cursor
+}
+
+/// CPU mirror of `shaders/pora_common.slang`'s `eval_sdf_occluder` for exact deterministic tests.
+pub fn eval_sdf_occluder_cpu(p: pora_math.Vec3, occ: pora_rhi.SdfOccluderGpu) -> f32 {
+    let cr = std.simd.f32x4.to_array(occ.center_radius)
+    let hk = std.simd.f32x4.to_array(occ.half_extents_kind)
+    let dx = p.x - cr[0]; let dy = p.y - cr[1]; let dz = p.z - cr[2]
+    let hx = std.f32.max(hk[0], 0.01f32)
+    let hy = std.f32.max(hk[1], 0.01f32)
+    let hz = std.f32.max(hk[2], 0.01f32)
+    let kind = if hk[3] < 0.0f32 { 0u32 } else { std.f32.floor(hk[3]).to_u32() & 3u32 }
+
+    if kind == pora_rhi.SDF_KIND_CYLINDER_Y {
+        let qx = std.f32.sqrt(dx * dx + dz * dz) - hx
+        let qy = std.f32.abs(dy) - hy
+        let ox = std.f32.max(qx, 0.0f32)
+        let oy = std.f32.max(qy, 0.0f32)
+        return std.f32.min(std.f32.max(qx, qy), 0.0f32) + std.f32.sqrt(ox * ox + oy * oy)
+    }
+    if kind == pora_rhi.SDF_KIND_SPHERE {
+        return std.f32.sqrt(dx * dx + dy * dy + dz * dz) - hx
+    }
+    if kind == pora_rhi.SDF_KIND_CAPSULE_Y {
+        let seg = std.f32.max(hy - hx, 0.0f32)
+        let cy = dy - std.f32.clamp(dy, -seg, seg)
+        return std.f32.sqrt(dx * dx + cy * cy + dz * dz) - hx
+    }
+    let qbx = std.f32.abs(dx) - hx
+    let qby = std.f32.abs(dy) - hy
+    let qbz = std.f32.abs(dz) - hz
+    let ox = std.f32.max(qbx, 0.0f32)
+    let oy = std.f32.max(qby, 0.0f32)
+    let oz = std.f32.max(qbz, 0.0f32)
+    std.f32.sqrt(ox * ox + oy * oy + oz * oz) + std.f32.min(std.f32.max(qbx, std.f32.max(qby, qbz)), 0.0f32)
+}
+
 /// One-function-call Wave 4 E-Day Cathedral-Fortress loader for Phase 4.5 (`arena.blood`).
 /// Deterministically resolves and lints the entire courtyard scene, cooks all 17 multi-part `.glb`
 /// meshes into `GpuMeshPool` with `MeshletClusterGpu` LOD DAGs, and pre-warms the GPU KTX2 SVT

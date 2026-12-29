@@ -1,0 +1,307 @@
+/// Analytical 2-Bone Foot-Locking IK & Deterministic E-Day Courtyard Ground Query (`pora_anim`).
+/// - Exact Law of Cosines + pole-vector knee alignment + C1 soft reach clamping (no NaN / no knee popping!)
+/// - Deterministic `courtyard_ground_height(x, z)` covering wet cobblestone flagstones, the central
+///   3-tier stepped obsidian dais, and outer courtyard bounds.
+/// - 100% Pure Blood (`caps: []`), zero heap allocations.
+namespace pora_anim
+
+pub const COURTYARD_HALF_EXTENT_M: f32 = 24.0f32
+pub const OUTER_GROUND_Y_M: f32 = -0.35f32
+pub const DAIS_STEP1_RADIUS_M: f32 = 2.20f32
+pub const DAIS_STEP2_RADIUS_M: f32 = 1.78f32
+pub const DAIS_STEP3_RADIUS_M: f32 = 1.38f32
+pub const DAIS_STEP1_Y_M: f32 = 0.27f32
+pub const DAIS_STEP2_Y_M: f32 = 0.55f32
+pub const DAIS_STEP3_Y_M: f32 = 0.85f32
+
+/// Exact octagonal apothem distance matching `cook_obsidian_dais` (8-sided plinth rotated by pi/8).
+@inline priv fn dais_oct_distance(x: f32, z: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    let az = std.f32.abs(z)
+    let diag = (ax + az) * 0.70710678f32
+    std.f32.max(std.f32.max(ax, az), diag)
+}
+
+/// Deterministic E-Day courtyard ground height query (meters, Y-up):
+/// - Central 3-tier stepped obsidian dais (`0.27m / 0.55m / 0.85m`, octagonal rings at `2.20m / 1.78m / 1.38m`)
+/// - Flat wet basalt cobblestone courtyard flagstones (`|x| <= 24m && |z| <= 24m` -> `0.0m`)
+/// - Outer ruined city wasteland skirt (`|x| > 24m || |z| > 24m` -> `-0.35m`)
+pub fn courtyard_ground_height(x: f32, z: f32) -> f32 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) {
+        return 0.0f32
+    }
+    if std.f32.abs(x) > COURTYARD_HALF_EXTENT_M || std.f32.abs(z) > COURTYARD_HALF_EXTENT_M {
+        return OUTER_GROUND_Y_M
+    }
+    let d_oct = dais_oct_distance(x, z)
+    if d_oct <= DAIS_STEP3_RADIUS_M {
+        return DAIS_STEP3_Y_M
+    }
+    if d_oct <= DAIS_STEP2_RADIUS_M {
+        return DAIS_STEP2_Y_M
+    }
+    if d_oct <= DAIS_STEP1_RADIUS_M {
+        return DAIS_STEP1_Y_M
+    }
+    0.0f32
+}
+
+pub fn courtyard_is_in_bounds(x: f32, z: f32) -> bool {
+    std.f32.is_finite(x) && std.f32.is_finite(z)
+        && std.f32.abs(x) <= COURTYARD_HALF_EXTENT_M
+        && std.f32.abs(z) <= COURTYARD_HALF_EXTENT_M
+}
+
+/// Analytical 2-bone IK solution (56 bytes, `Copy <= 64B`).
+@derive(Copy, Eq, Show)
+pub struct TwoBoneIkResult {
+    pub knee_pos: pora_math.Vec3
+    pub end_pos: pora_math.Vec3
+    pub upper_dir: pora_math.Vec3
+    pub lower_dir: pora_math.Vec3
+    pub knee_bend_rad: f32
+    pub clamped: bool
+}
+
+/// Solves exact analytical 2-bone IK (`hip -> knee -> end`) using Law of Cosines, pole-vector
+/// bend-plane alignment, and smooth C1 soft reach clamping to prevent knee popping & NaN/hyperextension.
+/// - `soft_margin`: fraction of max reach (`[0.0, 0.15]`, e.g. `0.03f32`) where soft saturation begins.
+pub fn solve_two_bone_ik(
+    hip: pora_math.Vec3,
+    target: pora_math.Vec3,
+    pole: pora_math.Vec3,
+    len_upper_in: f32,
+    len_lower_in: f32,
+    soft_margin_in: f32,
+) -> TwoBoneIkResult {
+    let l1 = if std.f32.is_finite(len_upper_in) { std.f32.max(len_upper_in, 1.0e-3f32) } else { 0.4f32 }
+    let l2 = if std.f32.is_finite(len_lower_in) { std.f32.max(len_lower_in, 1.0e-3f32) } else { 0.4f32 }
+    let safe_hip = if hip.is_finite() { hip } else { pora_math.VEC3_ZERO }
+    let safe_tgt = if target.is_finite() { target } else { safe_hip.add(pora_math.Vec3.new(0.0f32, -(l1 + l2) * 0.85f32, 0.0f32)) }
+    let safe_pole = if pole.is_finite() { pole } else { safe_hip.add(pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)) }
+
+    let to_target = safe_tgt.sub(safe_hip)
+    let raw_dist = to_target.len()
+    let dir = if raw_dist > 1.0e-6f32 {
+        to_target.scale(1.0f32 / raw_dist)
+    } else {
+        pora_math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+    }
+
+    let max_sum = l1 + l2
+    let d_max_hard = max_sum * 0.998f32
+    let d_min = std.f32.min(
+        d_max_hard * 0.98f32,
+        std.f32.max(std.f32.abs(l1 - l2) + 1.0e-3f32, max_sum * 0.06f32),
+    )
+    let margin = if std.f32.is_finite(soft_margin_in) { std.f32.clamp(soft_margin_in, 0.0f32, 0.15f32) } else { 0.03f32 }
+    let d_soft = std.f32.max(d_min, d_max_hard * (1.0f32 - margin))
+
+    let dist = raw_dist
+    let clamped = false
+    if raw_dist > d_soft {
+        let span = std.f32.max(d_max_hard - d_soft, 1.0e-5f32)
+        let excess = raw_dist - d_soft
+        // C1-smooth hyperbolic ramp monotonically approaching d_max_hard (zero knee snap!)
+        dist = d_soft + span * (1.0f32 - 1.0f32 / (1.0f32 + excess / span))
+        if dist > d_max_hard { dist = d_max_hard }
+        clamped = true
+    } else if raw_dist < d_min {
+        dist = d_min
+        clamped = true
+    }
+
+    let end_pos = safe_hip.add(dir.scale(dist))
+
+    // Exact Law of Cosines for hip interior angle & knee flexion angle
+    let cos_hip = std.f32.clamp((l1 * l1 + dist * dist - l2 * l2) / (2.0f32 * l1 * dist), -1.0f32, 1.0f32)
+    let sin_hip = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - cos_hip * cos_hip))
+    let cos_knee = std.f32.clamp((l1 * l1 + l2 * l2 - dist * dist) / (2.0f32 * l1 * l2), -1.0f32, 1.0f32)
+    let knee_bend_rad = std.f32.PI - std.f32.acos(cos_knee)
+
+    // Orthogonalize pole vector against `dir` with deterministic fallback when collinear
+    let pole_rel = safe_pole.sub(safe_hip)
+    let bend_raw = pole_rel.sub(dir.scale(pole_rel.dot(dir)))
+    let bend_dir = if bend_raw.len_sq() > 1.0e-8f32 {
+        bend_raw.normalize_or_zero()
+    } else {
+        let pref = if std.f32.abs(dir.z) < 0.9f32 {
+            pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+        } else {
+            pora_math.VEC3_RIGHT
+        }
+        let fb = pref.sub(dir.scale(pref.dot(dir)))
+        fb.normalize_or_zero()
+    }
+
+    let knee_pos = safe_hip.add(dir.scale(l1 * cos_hip)).add(bend_dir.scale(l1 * sin_hip))
+    let upper_dir = knee_pos.sub(safe_hip).normalize_or_zero()
+    let lower_dir = end_pos.sub(knee_pos).normalize_or_zero()
+
+    TwoBoneIkResult {
+        knee_pos,
+        end_pos,
+        upper_dir,
+        lower_dir,
+        knee_bend_rad,
+        clamped,
+    }
+}
+
+/// Converts a character-local meter point `(x, y, z)` to world XZ coordinates via `(world_pos, world_yaw)`.
+@inline priv fn local_to_world_xz(
+    local_p: pora_math.Vec3,
+    world_pos: pora_math.Vec3,
+    world_yaw: f32,
+) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(world_yaw)
+    let wx = local_p.x * c + local_p.z * s + world_pos.x
+    let wz = -local_p.x * s + local_p.z * c + world_pos.z
+    (wx, wz)
+}
+
+/// Applies analytical 2-bone IK to a single leg chain `(hip_idx -> knee_idx -> optional foot_idx)`
+/// in-place on `pose` (zero heap allocations).
+priv fn apply_leg_ik(
+    skel: Skeleton,
+    mut pose: SkeletonPose,
+    hip_idx: u32,
+    knee_idx: u32,
+    foot_idx: i32,
+    shin_tip_local: pora_math.Vec3,
+    target_end: pora_math.Vec3,
+    pole_x_sign: f32,
+    lock_weight: f32,
+) -> TwoBoneIkResult {
+    let hi = hip_idx.to_u64()
+    let ki = knee_idx.to_u64()
+    let pelvis_dq = pose.model_dq[JOINT_PELVIS.to_u64()]
+    let pelvis_rot = pelvis_dq.real
+
+    let hip_pos = pose.model_dq[hi].translation()
+    let pole = hip_pos.add(pora_math.Vec3.new(pole_x_sign * 0.08f32, -0.05f32, skel.knee_pole_z * 0.65f32))
+    let ik = solve_two_bone_ik(hip_pos, target_end, pole, skel.thigh_len, skel.shin_len, 0.025f32)
+
+    // 1. Align thigh (`hip_idx`) from current FK direction onto `ik.upper_dir`
+    let bind_upper_local = skel.joints[ki].rest_local_pos.normalize_or_zero()
+    let cur_hip_model_rot = pose.model_dq[hi].real
+    let cur_upper_model = quat_rotate_vec3(cur_hip_model_rot, bind_upper_local)
+    let delta_hip = quat_from_to(cur_upper_model, ik.upper_dir)
+    let new_hip_model_rot = quat_normalize(quat_mul(delta_hip, cur_hip_model_rot))
+    let new_hip_local_rot = quat_normalize(quat_mul(quat_conjugate(pelvis_rot), new_hip_model_rot))
+    pose.local[hi].rot = new_hip_local_rot
+
+    // 2. Align shin (`knee_idx`) from current direction under updated hip onto `ik.lower_dir`
+    let bind_lower_local = if foot_idx >= 0i32 {
+        skel.joints[foot_idx.to_u64()].rest_local_pos.normalize_or_zero()
+    } else {
+        shin_tip_local.normalize_or_zero()
+    }
+    let cur_knee_model_rot = quat_normalize(quat_mul(new_hip_model_rot, pose.local[ki].rot))
+    let cur_lower_model = quat_rotate_vec3(cur_knee_model_rot, bind_lower_local)
+    let delta_knee = quat_from_to(cur_lower_model, ik.lower_dir)
+    let new_knee_model_rot = quat_normalize(quat_mul(delta_knee, cur_knee_model_rot))
+    pose.local[ki].rot = quat_normalize(quat_mul(quat_conjugate(new_hip_model_rot), new_knee_model_rot))
+
+    // 3. Keep articulated ankle/boot flat on courtyard flagstones during stance lock
+    if foot_idx >= 0i32 {
+        let fi = foot_idx.to_u64()
+        let flat_local = quat_conjugate(new_knee_model_rot)
+        pose.local[fi].rot = quat_nlerp(pose.local[fi].rot, flat_local, std.f32.clamp(lock_weight, 0.0f32, 1.0f32))
+    }
+
+    ik
+}
+
+/// Computes the world-ground-aware foot position of a leg in character-local meter space.
+pub fn current_foot_model_pos(skel: Skeleton, pose: SkeletonPose, is_left: bool) -> pora_math.Vec3 {
+    if is_left {
+        if skel.l_foot_joint >= 0i32 {
+            pose.model_dq[skel.l_foot_joint.to_u64()].translation()
+        } else {
+            pose.model_dq[JOINT_L_SHIN.to_u64()].transform_point(skel.l_shin_tip_local)
+        }
+    } else {
+        if skel.r_foot_joint >= 0i32 {
+            pose.model_dq[skel.r_foot_joint.to_u64()].translation()
+        } else {
+            pose.model_dq[JOINT_R_SHIN.to_u64()].transform_point(skel.r_shin_tip_local)
+        }
+    }
+}
+
+/// Applies deterministic 2-bone foot-locking IK against `courtyard_ground_height(x, z)` so
+/// Vanguard Warden, Blight Swarm, and Magma Brute feet plant cleanly on flat flagstones and
+/// stepped obsidian dais ledges with zero ground penetration and zero knee popping (0 heap allocs!).
+/// Returns `(left_ik, right_ik)`.
+pub fn apply_foot_locking_ik(
+    skel: Skeleton,
+    mut pose: SkeletonPose,
+    world_pos: pora_math.Vec3,
+    world_yaw: f32,
+    left_lock_weight: f32,
+    right_lock_weight: f32,
+    skin_mode: SkinMode,
+) -> (TwoBoneIkResult, TwoBoneIkResult) {
+    let lw = std.f32.clamp(left_lock_weight, 0.0f32, 1.0f32)
+    let rw = std.f32.clamp(right_lock_weight, 0.0f32, 1.0f32)
+
+    let l_fk_foot = current_foot_model_pos(skel, pose, true)
+    let r_fk_foot = current_foot_model_pos(skel, pose, false)
+
+    let (lwx, lwz) = local_to_world_xz(l_fk_foot, world_pos, world_yaw)
+    let (rwx, rwz) = local_to_world_xz(r_fk_foot, world_pos, world_yaw)
+    let l_ground_local = courtyard_ground_height(lwx, lwz) - world_pos.y
+    let r_ground_local = courtyard_ground_height(rwx, rwz) - world_pos.y
+
+    let l_planted_y = l_ground_local + skel.foot_sole_offset_y
+    let r_planted_y = r_ground_local + skel.foot_sole_offset_y
+
+    // Never allow foot sole to penetrate ground even during swing phase; smoothly plant during stance lock
+    let l_target_y = std.f32.max(l_planted_y, std.f32.lerp(l_fk_foot.y, l_planted_y, lw))
+    let r_target_y = std.f32.max(r_planted_y, std.f32.lerp(r_fk_foot.y, r_planted_y, rw))
+
+    let l_target = pora_math.Vec3.new(l_fk_foot.x, l_target_y, l_fk_foot.z)
+    let r_target = pora_math.Vec3.new(r_fk_foot.x, r_target_y, r_fk_foot.z)
+
+    // Pelvis height compensation: if either foot target exceeds comfortable leg reach (e.g. dais step),
+    // drop the pelvis smoothly so both legs stay softly bent and planted!
+    let max_reach = (skel.thigh_len + skel.shin_len) * 0.96f32
+    let l_hip_pos = pose.model_dq[JOINT_L_THIGH.to_u64()].translation()
+    let r_hip_pos = pose.model_dq[JOINT_R_THIGH.to_u64()].translation()
+    let l_over = l_hip_pos.dist(l_target) - max_reach
+    let r_over = r_hip_pos.dist(r_target) - max_reach
+    let drop = std.f32.max(0.0f32, std.f32.max(l_over, r_over))
+    if drop > 1.0e-4f32 {
+        let clamped_drop = std.f32.min(drop, skel.thigh_len * 0.65f32)
+        pose.local[JOINT_PELVIS.to_u64()].trans.y = pose.local[JOINT_PELVIS.to_u64()].trans.y - clamped_drop
+        skel.eval_fk(mut pose, skin_mode)
+    }
+
+    let l_ik = apply_leg_ik(
+        skel,
+        mut pose,
+        JOINT_L_THIGH,
+        JOINT_L_SHIN,
+        skel.l_foot_joint,
+        skel.l_shin_tip_local,
+        l_target,
+        -1.0f32,
+        lw,
+    )
+    let r_ik = apply_leg_ik(
+        skel,
+        mut pose,
+        JOINT_R_THIGH,
+        JOINT_R_SHIN,
+        skel.r_foot_joint,
+        skel.r_shin_tip_local,
+        r_target,
+        1.0f32,
+        rw,
+    )
+
+    // Re-evaluate final FK so `model_dq`, `skin_dq`, and `skin_mats` reflect exact IK joint angles
+    skel.eval_fk(mut pose, skin_mode)
+    (l_ik, r_ik)
+}

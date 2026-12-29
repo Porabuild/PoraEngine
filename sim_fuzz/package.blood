@@ -7,6 +7,8 @@ Package {
         Dep { name: "pora_ecs" }
         Dep { name: "pora_scene" }
         Dep { name: "pora_rhi" }
+        Dep { name: "pora_anim" }
+        Dep { name: "pora_assets" }
         Dep { name: "pora_physics" }
         Dep { name: "pora_game_survivors" }
     ]
