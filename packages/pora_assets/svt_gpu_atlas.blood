@@ -1,15 +1,24 @@
 /// Pure-Blood Real GPU KTX2 Sparse Virtual Texture (SVT) Physical Page Atlas,
-/// Indirection Page Table & Zero-Alloc Smooth `mip_blend` Streaming Pager.
+/// Paired Normal/Cavity/Soot/Moss Detail Atlas (`t9`), Indirection Page Table (`t7`),
+/// & Zero-Alloc Smooth `mip_blend` Streaming Pager.
 ///
-/// Architectural guarantees (`docs/WAVE4_ABI_CONTRACT.md` & `docs/ZERO_STUTTER_AND_TEXTURE_ARCHITECTURE.md`):
-/// - Physical Page Atlas (`RGBA8_UNORM`, Pass 3 slot `t6`): RGB = linear-calibrated weathered surface
-///   albedo + baked micro-cavity normal shading; A = packed surface roughness / wet puddle gloss mask.
-/// - Indirection Page Table (`RGBA8_UNORM`, Pass 3 slot `t7`): `r = phys_page_x`, `g = phys_page_y`,
-///   `b = resident_mip_level`, `a = smooth_fade_alpha_u8` (`0..255` -> `[0.0, 1.0]` zero pop-in!).
-/// - Strict VRAM ceiling `<= 16 MiB` (`SVT_MAX_ATLAS_VRAM_BYTES`), strict per-frame DMA upload cap
+/// Architectural guarantees (`docs/WAVE5_ABI_CONTRACT.md` & `docs/ZERO_STUTTER_AND_TEXTURE_ARCHITECTURE.md`):
+/// - Physical Albedo/Roughness Atlas (`RGBA8_UNORM`, Pass 3 slot `t6`):
+///     `R,G,B` = linear-calibrated weathered surface albedo + micro-cavity shading
+///     `A`     = packed surface roughness / wet puddle gloss mask
+/// - Paired Physical Normal/Cavity/Soot/Moss Atlas (`RGBA8_UNORM`, Pass 3 slot `t9`):
+///     `R` = tangent-space `Nx` (`nx = r * 2.0 - 1.0`, neutral `128`)
+///     `G` = tangent-space `Ny` (`ny = g * 2.0 - 1.0`, neutral `128`; `nz = sqrt(max(1 - nx^2 - ny^2, 0.01))`)
+///     `B` = cavity / soot occlusion (`0` = deep crevice/soot, `255` = clean surface, neutral `255`)
+///     `A` = edge-wear / moss & micro-roughness delta (`128` = neutral; `< 128` = damp moss/rougher;
+///           `> 128` = burnished chamfer edge-wear / wet specular polish)
+///     Neutral unmapped fallback texel: `RGBA8(128, 128, 255, 128)`.
+/// - Indirection Page Table (`RGBA8_UNORM`, Pass 3 slot `t7`):
+///     `r = (phys_x + 0.5) / grid_cols`, `g = (phys_y + 0.5) / grid_rows`,
+///     `b = min(mip_level, 4) / 4.0`, `a = smooth_fade_alpha_u8` (`0..255` -> `[0.0, 1.0]` zero pop-in!).
+/// - Total paired 512x512 SVT VRAM = `2.001 MiB` (`<= 4 MiB`), strict per-frame combined DMA cap
 ///   (`<= 2 MiB/frame` native desktop, `<= 512 KiB/frame` browser WebGPU), and strictly **0 heap
 ///   allocations** on the hot per-frame streaming path (`@budget(max_heap_allocs: 0)`).
-/// - Deterministic pure-Blood KTX 2.0 mip-chain generator & parser bridge for all 6 E-Day materials.
 namespace pora_assets
 
 /// Canonical procedural SVT material asset IDs (`0..5`, shared with `pora_scene.materials_openpbr`).
@@ -20,6 +29,15 @@ pub const SVT_ASSET_CERAMITE_ARMOR: u32 = 3u32
 pub const SVT_ASSET_MOLTEN_MAGMA: u32 = 4u32
 pub const SVT_ASSET_CRIMSON_CLOTH: u32 = 5u32
 pub const SVT_MATERIAL_COUNT: u32 = 6u32
+
+/// Locked neutral `t9` fallback texel (`N=(0,0,1)`, `cavity=1.0`, `wear_delta=0.0`).
+pub const SVT_NORMAL_NEUTRAL_R: u8 = 128u8
+pub const SVT_NORMAL_NEUTRAL_G: u8 = 128u8
+pub const SVT_NORMAL_NEUTRAL_B: u8 = 255u8
+pub const SVT_NORMAL_NEUTRAL_A: u8 = 128u8
+
+/// Wave 5 target total paired SVT VRAM budget for the default 512x512 E-Day atlas (`<= 4 MiB`).
+pub const SVT_WAVE5_PAIRED_VRAM_BUDGET_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
 @derive(Copy, Eq, Show)
 pub struct SvtAtlasConfig {
@@ -33,7 +51,7 @@ pub struct SvtAtlasConfig {
     pub fade_duration_s: f32
 }
 
-/// Compact 512x512 physical atlas (64 physical 64x64 pages = 1 MiB VRAM, <= 512 KiB/frame WebGPU DMA).
+/// Compact 512x512 paired albedo + normal/cavity atlas (`2.001 MiB` total VRAM <= 4 MiB, <= 512 KiB/frame WebGPU DMA).
 pub fn SvtAtlasConfig.webgpu_512() -> SvtAtlasConfig {
     SvtAtlasConfig {
         atlas_width: 512u32,
@@ -47,7 +65,7 @@ pub fn SvtAtlasConfig.webgpu_512() -> SvtAtlasConfig {
     }
 }
 
-/// High-detail 1024x1024 physical atlas (64 physical 128x128 pages = 4 MiB VRAM, <= 2 MiB/frame native DMA).
+/// High-detail 1024x1024 paired atlas (64 physical 128x128 pages = 4 MiB albedo + 4 MiB normal, <= 2 MiB/frame native DMA).
 pub fn SvtAtlasConfig.native_1024() -> SvtAtlasConfig {
     SvtAtlasConfig {
         atlas_width: 1024u32,
@@ -61,7 +79,7 @@ pub fn SvtAtlasConfig.native_1024() -> SvtAtlasConfig {
     }
 }
 
-/// Maximum-budget 2048x2048 physical atlas (256 physical 128x128 pages = exact 16 MiB VRAM ceiling).
+/// Maximum-budget 2048x2048 physical atlas (256 physical 128x128 pages = exact 16 MiB single-atlas ceiling).
 pub fn SvtAtlasConfig.native_2048_max() -> SvtAtlasConfig {
     SvtAtlasConfig {
         atlas_width: 2048u32,
@@ -77,6 +95,11 @@ pub fn SvtAtlasConfig.native_2048_max() -> SvtAtlasConfig {
 
 pub fn SvtAtlasConfig.physical_vram_bytes(c: SvtAtlasConfig) -> u64 {
     c.atlas_width.to_u64() * c.atlas_height.to_u64() * 4u64
+}
+
+pub fn SvtAtlasConfig.paired_vram_bytes(c: SvtAtlasConfig) -> u64 {
+    c.physical_vram_bytes() * 2u64
+        + c.indirection_width.to_u64() * c.indirection_height.to_u64() * 4u64
 }
 
 pub fn SvtAtlasConfig.tile_rgba_bytes(c: SvtAtlasConfig) -> u32 {
@@ -111,6 +134,8 @@ pub struct SvtAtlasMetrics {
     pub indirection_width: u32
     pub indirection_height: u32
     pub physical_vram_bytes: u64
+    pub normal_vram_bytes: u64
+    pub total_svt_vram_bytes: u64
     pub resident_pages: u32
     pub total_slots: u32
     pub last_dma_bytes: u64
@@ -119,16 +144,18 @@ pub struct SvtAtlasMetrics {
     pub total_pages_evicted: u64
     pub avg_mip_blend: f32
     pub atlas_dirty: bool
+    pub normal_atlas_dirty: bool
     pub indirection_dirty: bool
 }
 
-/// Complete CPU-resident GPU staging mirror for the Sparse Virtual Texture Physical Page Atlas
-/// and Indirection Page Table. After `SvtGpuAtlas.new(...)`, `step_streaming(...)` performs
-/// strictly 0 heap allocations.
+/// Complete CPU-resident GPU staging mirror for the Sparse Virtual Texture Physical Albedo Atlas (`t6`),
+/// Paired Normal/Cavity/Soot/Moss Atlas (`t9`), and Indirection Page Table (`t7`).
+/// After `SvtGpuAtlas.new(...)`, `step_streaming(...)` performs strictly 0 heap allocations.
 pub struct SvtGpuAtlas {
     pub cfg: SvtAtlasConfig
     pub pager: pora_rhi.VirtualTexturePager
     pub physical_rgba: Vec<u8>
+    pub normal_cavity_rgba: Vec<u8>
     pub indirection_rgba: Vec<u8>
     pub slots: Vec<SvtPhysicalSlot>
     pub frame_index: u64
@@ -137,11 +164,12 @@ pub struct SvtGpuAtlas {
     pub total_pages_evicted: u64
     pub avg_mip_blend: f32
     pub atlas_dirty: bool
+    pub normal_atlas_dirty: bool
     pub indirection_dirty: bool
 }
 
 // =============================================================================
-// Deterministic Pure-Blood Procedural Noise & OpenPBR Surface Tile Synthesizer
+// Deterministic Pure-Blood Procedural Noise & OpenPBR Surface/Normal Synthesizer
 // =============================================================================
 
 @overflow(wrap)
@@ -188,15 +216,159 @@ priv fn float_to_u8(v: f32) -> u8 {
     (c * 255.0f32 + 0.5f32).to_u8()
 }
 
+/// Evaluates deterministic high-detail procedural height + surface masks for any E-Day material.
+/// Returns `(height, cavity_soot [0..1], wear_moss_delta [0..1, 0.5=neutral], puddle_flatness [0..1])`.
+priv fn sample_material_height_masks(
+    asset_id: u32,
+    mip_atten: f32,
+    u: f32,
+    v: f32,
+) -> (f32, f32, f32, f32) {
+    if asset_id == SVT_ASSET_WET_BASALT {
+        // Carved staggered basalt flagstones with steep beveled mortar grooves + flat mirror puddles
+        let gy = v * 6.0f32
+        let row_i = floor_i32(gy)
+        let row_off = if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 }
+        let gx = u * 3.0f32 + row_off
+        let col_i = floor_i32(gx)
+        let fx = gx - col_i.to_f32()
+        let fy = gy - row_i.to_f32()
+
+        let edge_x = std.f32.min(fx, 1.0f32 - fx)
+        let edge_y = std.f32.min(fy, 1.0f32 - fy)
+        let edge_d = std.f32.min(edge_x * 1.45f32, edge_y)
+        // Steep flagstone bevel profile (0 in deep mortar trench, ramping cleanly up to 0.85 crown)
+        let bevel = std.f32.clamp((edge_d - 0.032f32) / 0.085f32, 0.0f32, 1.0f32)
+        let crown = bevel * bevel * (3.0f32 - 2.0f32 * bevel)
+        let block_h = 0.78f32 + 0.16f32 * hash2_f32(col_i, row_i, 101u32)
+        let grain = fbm_2d(u * 18.0f32, v * 18.0f32, 211u32)
+        let puddle_n = fbm_2d(u * 2.6f32 + 3.1f32, v * 2.6f32 + 7.4f32, 307u32)
+        let puddle = std.f32.clamp((puddle_n - 0.52f32) * 4.4f32, 0.0f32, 1.0f32)
+
+        // Damp moss clings along mortar joints outside flooded puddles
+        let moss_n = fbm_2d(u * 9.5f32 + 2.7f32, v * 9.5f32 + 5.1f32, 349u32)
+        let crevice = 1.0f32 - crown
+        let moss = std.f32.clamp(crevice * (0.45f32 + moss_n * 0.85f32) * (1.0f32 - puddle * 0.7f32), 0.0f32, 1.0f32)
+        // Burnished stone bevel highlight on raised flagstone shoulders
+        let edge_wear = std.f32.clamp((1.0f32 - std.f32.abs(bevel - 0.72f32) * 4.5f32), 0.0f32, 1.0f32) * 0.25f32
+
+        let raw_h = crown * block_h + (grain - 0.5f32) * 0.16f32 * mip_atten * crown
+        // Water fills puddles flat so SSR reflections stay crisp and mirror-like!
+        let h = std.f32.lerp(raw_h, 0.82f32, puddle)
+        let cavity = std.f32.clamp(std.f32.lerp(0.20f32, 0.96f32, crown) * std.f32.lerp(1.0f32, 0.84f32, puddle), 0.15f32, 1.0f32)
+        // wear_delta: < 0.5 = rough damp moss, 0.5 = neutral, > 0.5 = smooth wet puddle / burnished bevel
+        let wear_delta = std.f32.clamp(0.50f32 - moss * 0.34f32 + edge_wear * 0.24f32 + puddle * 0.44f32, 0.04f32, 0.98f32)
+        (h, cavity, wear_delta, puddle)
+    } else if asset_id == SVT_ASSET_WEATHERED_LIMESTONE {
+        // War-scarred fluted Gothic ashlar blocks with deep mortar grooves, spalling pits, soot streaks & moss
+        let gy = v * 4.0f32
+        let row_i = floor_i32(gy)
+        let gx = u * 2.0f32 + (if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 })
+        let col_i = floor_i32(gx)
+        let fx = gx - col_i.to_f32()
+        let fy = gy - row_i.to_f32()
+
+        let edge_x = std.f32.min(fx, 1.0f32 - fx)
+        let edge_y = std.f32.min(fy, 1.0f32 - fy)
+        let edge_d = std.f32.min(edge_x, edge_y * 1.25f32)
+        let bevel = std.f32.clamp((edge_d - 0.024f32) / 0.068f32, 0.0f32, 1.0f32)
+        let ashlar = bevel * bevel * (3.0f32 - 2.0f32 * bevel)
+
+        // Vertical architectural fluting + chipped stone spalling pits
+        let flute = (0.5f32 + 0.5f32 * std.f32.cos(u * std.f32.TAU * 8.0f32)) * 0.14f32
+        let grain = fbm_2d(u * 16.0f32, v * 16.0f32, 419u32)
+        let pit_n = fbm_2d(u * 11.0f32 + 6.2f32, v * 11.0f32 + 1.8f32, 443u32)
+        let pit = std.f32.clamp((0.36f32 - pit_n) * 3.8f32, 0.0f32, 1.0f32)
+
+        // Anisotropic vertical charcoal soot streaks & rain-runoff stains
+        let soot_n = fbm_2d(u * 8.5f32 + 1.3f32, v * 2.1f32 + 4.9f32, 431u32)
+        let soot_streak = std.f32.clamp((0.54f32 - soot_n) * 2.4f32, 0.0f32, 0.72f32)
+
+        // Damp olive-charcoal cathedral moss tucked into mortar ledges & pitted cavities
+        let moss_n = fbm_2d(u * 7.0f32 + 9.1f32, v * 7.0f32 + 3.4f32, 467u32)
+        let moss = std.f32.clamp(((1.0f32 - ashlar) * 0.90f32 + pit * 0.55f32) * (0.40f32 + moss_n * 0.90f32), 0.0f32, 1.0f32)
+        // Chipped pale chamfer edge-wear along ashlar corners
+        let corner_wear = std.f32.clamp(1.0f32 - std.f32.abs(bevel - 0.78f32) * 5.0f32, 0.0f32, 1.0f32)
+
+        let blk_h = 0.80f32 + 0.14f32 * hash2_f32(col_i, row_i, 409u32)
+        let h = ashlar * (blk_h + flute - pit * 0.34f32) + (grain - 0.5f32) * 0.22f32 * mip_atten
+        let cavity = std.f32.clamp(
+            std.f32.lerp(0.16f32, 0.96f32, ashlar) * (1.0f32 - soot_streak * 0.58f32) * (1.0f32 - pit * 0.42f32),
+            0.12f32,
+            1.0f32,
+        )
+        let wear_delta = std.f32.clamp(0.50f32 - moss * 0.38f32 + corner_wear * 0.30f32, 0.06f32, 0.92f32)
+        (h, cavity, wear_delta, 0.0f32)
+    } else if asset_id == SVT_ASSET_TARNISHED_BRONZE {
+        // Hammered forged bronze & iron with embossed gothic ridge bands + directional brush grooves
+        let brush = fbm_2d(u * 26.0f32, v * 5.5f32, 503u32)
+        let hammer = value_noise_2d(u * 14.0f32, v * 14.0f32, 541u32)
+        let band_v = v * 3.0f32
+        let bfv = band_v - floor_i32(band_v).to_f32()
+        let emboss = std.f32.clamp(1.0f32 - std.f32.abs(bfv - 0.5f32) * 7.5f32, 0.0f32, 1.0f32)
+        let patina = fbm_2d(u * 5.5f32, v * 5.5f32, 521u32)
+        let verdigris = std.f32.clamp((patina - 0.60f32) * 3.4f32, 0.0f32, 0.72f32)
+
+        let h = 0.48f32 + emboss * 0.34f32 + (hammer - 0.5f32) * 0.22f32 * mip_atten + (brush - 0.5f32) * 0.14f32 * mip_atten
+        let cavity = std.f32.clamp(0.52f32 + emboss * 0.44f32 - verdigris * 0.36f32 + (hammer - 0.5f32) * 0.20f32, 0.22f32, 1.0f32)
+        let wear_delta = std.f32.clamp(0.54f32 + emboss * 0.36f32 - verdigris * 0.42f32, 0.08f32, 0.96f32)
+        (h, cavity, wear_delta, 0.0f32)
+    } else if asset_id == SVT_ASSET_CERAMITE_ARMOR {
+        // Dark gunmetal-slate tactical ceramite armor plates: crisp panel seams, rivets, battle scratches
+        let px = u * 2.0f32
+        let py = v * 2.0f32
+        let fx = px - floor_i32(px).to_f32()
+        let fy = py - floor_i32(py).to_f32()
+        let edge = std.f32.min(std.f32.min(fx, 1.0f32 - fx), std.f32.min(fy, 1.0f32 - fy))
+        let seam = std.f32.clamp((edge - 0.022f32) / 0.036f32, 0.0f32, 1.0f32)
+        let panel = seam * seam * (3.0f32 - 2.0f32 * seam)
+        // Corner rivets inset at (0.12, 0.12) of each panel corner
+        let rx = std.f32.min(std.f32.abs(fx - 0.12f32), std.f32.abs(fx - 0.88f32))
+        let ry = std.f32.min(std.f32.abs(fy - 0.12f32), std.f32.abs(fy - 0.88f32))
+        let rd = std.f32.sqrt(rx * rx + ry * ry)
+        let rivet = std.f32.clamp((0.048f32 - rd) / 0.032f32, 0.0f32, 1.0f32)
+        // Diagonal micro-scratches & carbon scorch
+        let scratch = fbm_2d((u + v) * 24.0f32, (u - v) * 6.0f32, 607u32)
+        let edge_wear = std.f32.clamp((0.095f32 - edge) / 0.065f32, 0.0f32, 1.0f32) * panel
+
+        let h = panel * 0.78f32 + rivet * 0.22f32 + (scratch - 0.5f32) * 0.10f32 * mip_atten
+        let cavity = std.f32.clamp(std.f32.lerp(0.20f32, 0.96f32, panel) * (1.0f32 - (1.0f32 - scratch) * 0.14f32), 0.18f32, 1.0f32)
+        let wear_delta = std.f32.clamp(0.56f32 + edge_wear * 0.38f32 + rivet * 0.24f32 - (1.0f32 - panel) * 0.28f32, 0.14f32, 0.98f32)
+        (h, cavity, wear_delta, 0.0f32)
+    } else if asset_id == SVT_ASSET_MOLTEN_MAGMA {
+        // Jagged volcanic obsidian crust ridges bordering deep incandescent magma fissures
+        let n1 = fbm_2d(u * 6.0f32, v * 6.0f32, 701u32)
+        let n2 = fbm_2d(u * 14.0f32 + 4.3f32, v * 14.0f32 + 9.1f32, 719u32)
+        let ridge = 1.0f32 - std.f32.abs(n1 * 2.0f32 - 1.0f32)
+        let crack = std.f32.clamp((ridge - 0.70f32) * 4.2f32, 0.0f32, 1.0f32)
+        let crust = 1.0f32 - crack
+        let h = crust * (0.68f32 + n2 * 0.32f32 * mip_atten) + crack * 0.12f32
+        let cavity = std.f32.clamp(std.f32.lerp(0.32f32 + n2 * 0.56f32, 1.0f32, crack), 0.24f32, 1.0f32)
+        let wear_delta = std.f32.clamp(std.f32.lerp(0.34f32 + n2 * 0.44f32, 0.88f32, crack), 0.14f32, 0.96f32)
+        (h, cavity, wear_delta, 0.0f32)
+    } else {
+        // Tattered crimson cathedral banner cloth: crisp warp/weft thread weave + embroidered hem
+        let warp = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 32.0f32)
+        let weft = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 32.0f32)
+        let fold = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 3.0f32 + v * 4.2f32)
+        let grime = fbm_2d(u * 5.0f32, v * 5.0f32, 809u32)
+        let border = if u < 0.10f32 || u > 0.90f32 { 1.0f32 } else { 0.0f32 }
+
+        let h = 0.40f32 + fold * 0.26f32 + (warp * 0.5f32 + weft * 0.5f32) * 0.22f32 * mip_atten + border * 0.14f32
+        let cavity = std.f32.clamp((0.46f32 + fold * 0.36f32 + warp * 0.14f32) * std.f32.lerp(0.68f32, 1.0f32, grime), 0.28f32, 1.0f32)
+        let wear_delta = std.f32.clamp(std.f32.lerp(0.28f32 + grime * 0.12f32, 0.72f32, border), 0.18f32, 0.85f32)
+        (h, cavity, wear_delta, 0.0f32)
+    }
+}
+
 /// Evaluates deterministic high-detail procedural RGBA8 texel (`R,G,B = albedo*cavity`,
-/// `A = packed roughness/puddle mask`) for any material asset, mip level, and world-tiled UV.
+/// `A = packed roughness/puddle mask`) for Pass 3 `t6` (`svt_atlas`).
 pub fn sample_procedural_svt_rgba(
     asset_id: u32,
     mip_level: u8,
     u: f32,
     v: f32,
 ) -> (u8, u8, u8, u8) {
-    // Mip-aware frequency softening eliminates aliasing shimmer on coarse tail mips
     let mip_atten = 1.0f32 / (1.0f32 + mip_level.to_f32() * 0.35f32)
     let r = 0.20f32
     let g = 0.20f32
@@ -204,93 +376,96 @@ pub fn sample_procedural_svt_rgba(
     let rough = 0.65f32
 
     if asset_id == SVT_ASSET_WET_BASALT {
-        // Staggered weathered dark basalt cobblestones with dark mortar seams & rain-slick puddles
-        let rows = 6.0f32
-        let cols = 3.0f32
-        let gy = v * rows
+        // Staggered weathered dark basalt cobblestones with dark mortar seams, crevice moss & glossy puddles
+        let gy = v * 6.0f32
         let row_i = floor_i32(gy)
         let row_off = if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 }
-        let gx = u * cols + row_off
+        let gx = u * 3.0f32 + row_off
         let col_i = floor_i32(gx)
         let fx = gx - col_i.to_f32()
         let fy = gy - row_i.to_f32()
 
         let edge_x = std.f32.min(fx, 1.0f32 - fx)
         let edge_y = std.f32.min(fy, 1.0f32 - fy)
-        let edge_d = std.f32.min(edge_x * 1.4f32, edge_y)
-        let seam = std.f32.clamp((edge_d - 0.045f32) / 0.065f32, 0.0f32, 1.0f32)
+        let edge_d = std.f32.min(edge_x * 1.45f32, edge_y)
+        let seam = std.f32.clamp((edge_d - 0.036f32) / 0.068f32, 0.0f32, 1.0f32)
 
         let block_var = hash2_f32(col_i, row_i, 101u32)
-        let grain = fbm_2d(u * 14.0f32, v * 14.0f32, 211u32)
+        let grain = fbm_2d(u * 16.0f32, v * 16.0f32, 211u32)
         let puddle_n = fbm_2d(u * 2.6f32 + 3.1f32, v * 2.6f32 + 7.4f32, 307u32)
-        let puddle = std.f32.clamp((puddle_n - 0.54f32) * 4.2f32, 0.0f32, 1.0f32)
+        let puddle = std.f32.clamp((puddle_n - 0.52f32) * 4.4f32, 0.0f32, 1.0f32)
+        let moss = std.f32.clamp((1.0f32 - seam) * fbm_2d(u * 9.5f32 + 2.7f32, v * 9.5f32 + 5.1f32, 349u32) * (1.0f32 - puddle * 0.7f32), 0.0f32, 0.75f32)
 
-        let base_v = (0.14f32 + 0.09f32 * block_var + (grain - 0.5f32) * 0.08f32 * mip_atten) * std.f32.lerp(0.38f32, 1.0f32, seam)
-        // Wet basalt darkens slightly inside glossy puddle basins
-        let wet_darken = std.f32.lerp(1.0f32, 0.68f32, puddle)
-        r = base_v * 0.90f32 * wet_darken
-        g = base_v * 0.96f32 * wet_darken
-        b = base_v * 1.12f32 * wet_darken
-        let dry_rough = std.f32.lerp(0.90f32, 0.56f32 + grain * 0.18f32, seam)
-        rough = std.f32.lerp(dry_rough, 0.07f32, puddle)
+        let base_v = (0.125f32 + 0.085f32 * block_var + (grain - 0.5f32) * 0.085f32 * mip_atten) * std.f32.lerp(0.32f32, 1.0f32, seam)
+        let wet_darken = std.f32.lerp(1.0f32, 0.64f32, puddle)
+        r = std.f32.lerp(base_v * 0.90f32 * wet_darken, 0.075f32, moss * 0.55f32)
+        g = std.f32.lerp(base_v * 0.96f32 * wet_darken, 0.125f32, moss * 0.55f32)
+        b = std.f32.lerp(base_v * 1.14f32 * wet_darken, 0.070f32, moss * 0.55f32)
+        let dry_rough = std.f32.lerp(0.92f32, 0.54f32 + grain * 0.18f32, seam)
+        rough = std.f32.lerp(dry_rough, 0.06f32, puddle)
     } else if asset_id == SVT_ASSET_WEATHERED_LIMESTONE {
-        // War-scarred Gothic ashlar cathedral blocks with soot streaks & micro-pitting
+        // War-scarred Gothic ashlar masonry: deep mortar, vertical charcoal soot, chipped wear & damp olive moss
         let gy = v * 4.0f32
         let row_i = floor_i32(gy)
         let gx = u * 2.0f32 + (if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 })
         let col_i = floor_i32(gx)
         let fx = gx - col_i.to_f32()
         let fy = gy - row_i.to_f32()
-        let seam = std.f32.clamp((std.f32.min(std.f32.min(fx, 1.0f32 - fx), std.f32.min(fy, 1.0f32 - fy)) - 0.03f32) / 0.05f32, 0.0f32, 1.0f32)
+        let edge_d = std.f32.min(std.f32.min(fx, 1.0f32 - fx), std.f32.min(fy, 1.0f32 - fy) * 1.25f32)
+        let seam = std.f32.clamp((edge_d - 0.026f32) / 0.056f32, 0.0f32, 1.0f32)
         let blk = hash2_f32(col_i, row_i, 409u32)
-        let grain = fbm_2d(u * 12.0f32, v * 12.0f32, 419u32)
-        let soot = fbm_2d(u * 3.0f32, v * 1.2f32, 431u32)
-        let tone = (0.34f32 + 0.12f32 * blk + (grain - 0.5f32) * 0.10f32 * mip_atten)
-            * std.f32.lerp(0.42f32, 1.0f32, seam)
-            * std.f32.lerp(0.76f32, 1.0f32, soot)
-        r = tone * 1.04f32
-        g = tone * 0.99f32
-        b = tone * 0.91f32
-        rough = std.f32.lerp(0.94f32, 0.74f32 + grain * 0.16f32, seam)
+        let grain = fbm_2d(u * 15.0f32, v * 15.0f32, 419u32)
+        let soot = fbm_2d(u * 8.5f32 + 1.3f32, v * 2.1f32 + 4.9f32, 431u32)
+        let moss_n = fbm_2d(u * 7.0f32 + 9.1f32, v * 7.0f32 + 3.4f32, 467u32)
+        let moss = std.f32.clamp((1.0f32 - seam) * (0.45f32 + moss_n * 0.85f32), 0.0f32, 0.72f32)
+        let wear = std.f32.clamp(1.0f32 - std.f32.abs(seam - 0.80f32) * 5.0f32, 0.0f32, 1.0f32)
+
+        let tone = (0.27f32 + 0.11f32 * blk + (grain - 0.5f32) * 0.11f32 * mip_atten + wear * 0.06f32)
+            * std.f32.lerp(0.32f32, 1.0f32, seam)
+            * std.f32.lerp(0.58f32, 1.0f32, soot)
+        r = std.f32.lerp(tone * 1.01f32, 0.105f32, moss * 0.50f32)
+        g = std.f32.lerp(tone * 0.98f32, 0.155f32, moss * 0.50f32)
+        b = std.f32.lerp(tone * 0.94f32, 0.095f32, moss * 0.50f32)
+        rough = std.f32.lerp(0.95f32, 0.72f32 + grain * 0.18f32 - wear * 0.12f32, seam)
     } else if asset_id == SVT_ASSET_TARNISHED_BRONZE {
         // Hammered forged bronze/iron with directional brush grain & aged verdigris recesses
-        let brush = fbm_2d(u * 22.0f32, v * 4.5f32, 503u32)
-        let patina = fbm_2d(u * 5.0f32, v * 5.0f32, 521u32)
-        let verdigris = std.f32.clamp((patina - 0.64f32) * 3.5f32, 0.0f32, 0.55f32)
-        let br_r = 0.62f32 + (brush - 0.5f32) * 0.16f32 * mip_atten
-        let br_g = 0.45f32 + (brush - 0.5f32) * 0.12f32 * mip_atten
-        let br_b = 0.21f32 + (brush - 0.5f32) * 0.07f32 * mip_atten
-        r = std.f32.lerp(br_r, 0.18f32, verdigris)
-        g = std.f32.lerp(br_g, 0.36f32, verdigris)
-        b = std.f32.lerp(br_b, 0.30f32, verdigris)
-        rough = std.f32.lerp(0.28f32 + brush * 0.16f32, 0.76f32, verdigris)
+        let brush = fbm_2d(u * 24.0f32, v * 5.0f32, 503u32)
+        let patina = fbm_2d(u * 5.5f32, v * 5.5f32, 521u32)
+        let verdigris = std.f32.clamp((patina - 0.60f32) * 3.4f32, 0.0f32, 0.58f32)
+        let br_r = 0.60f32 + (brush - 0.5f32) * 0.18f32 * mip_atten
+        let br_g = 0.43f32 + (brush - 0.5f32) * 0.14f32 * mip_atten
+        let br_b = 0.20f32 + (brush - 0.5f32) * 0.08f32 * mip_atten
+        r = std.f32.lerp(br_r, 0.16f32, verdigris)
+        g = std.f32.lerp(br_g, 0.34f32, verdigris)
+        b = std.f32.lerp(br_b, 0.28f32, verdigris)
+        rough = std.f32.lerp(0.26f32 + brush * 0.16f32, 0.78f32, verdigris)
     } else if asset_id == SVT_ASSET_CERAMITE_ARMOR {
-        // Vanguard tactical ceramite armor plate with panel seams, rivets & brushed edge wear
+        // Dark gunmetal-slate tactical ceramite armor plate with panel seams & bright metallic edge wear
         let px = u * 2.0f32
         let py = v * 2.0f32
         let fx = px - floor_i32(px).to_f32()
         let fy = py - floor_i32(py).to_f32()
         let edge = std.f32.min(std.f32.min(fx, 1.0f32 - fx), std.f32.min(fy, 1.0f32 - fy))
-        let seam = std.f32.clamp((edge - 0.025f32) / 0.03f32, 0.0f32, 1.0f32)
-        let wear = std.f32.clamp((0.08f32 - edge) / 0.06f32, 0.0f32, 1.0f32) * seam
-        let micro = fbm_2d(u * 18.0f32, v * 18.0f32, 607u32)
-        let c = std.f32.lerp(0.35f32, 1.0f32, seam)
-        r = (0.20f32 + wear * 0.24f32 + (micro - 0.5f32) * 0.05f32 * mip_atten) * c
-        g = (0.33f32 + wear * 0.26f32 + (micro - 0.5f32) * 0.06f32 * mip_atten) * c
-        b = (0.48f32 + wear * 0.24f32 + (micro - 0.5f32) * 0.06f32 * mip_atten) * c
-        rough = std.f32.lerp(0.68f32, 0.30f32 - wear * 0.12f32 + micro * 0.08f32, seam)
+        let seam = std.f32.clamp((edge - 0.022f32) / 0.036f32, 0.0f32, 1.0f32)
+        let wear = std.f32.clamp((0.090f32 - edge) / 0.062f32, 0.0f32, 1.0f32) * seam
+        let micro = fbm_2d(u * 20.0f32, v * 20.0f32, 607u32)
+        let c = std.f32.lerp(0.26f32, 1.0f32, seam)
+        r = (0.095f32 + wear * 0.22f32 + (micro - 0.5f32) * 0.045f32 * mip_atten) * c
+        g = (0.115f32 + wear * 0.24f32 + (micro - 0.5f32) * 0.050f32 * mip_atten) * c
+        b = (0.150f32 + wear * 0.25f32 + (micro - 0.5f32) * 0.055f32 * mip_atten) * c
+        rough = std.f32.lerp(0.70f32, 0.26f32 - wear * 0.12f32 + micro * 0.08f32, seam)
     } else if asset_id == SVT_ASSET_MOLTEN_MAGMA {
         // Cracked volcanic obsidian crust with incandescent molten magma fissures
         let n1 = fbm_2d(u * 6.0f32, v * 6.0f32, 701u32)
-        let n2 = fbm_2d(u * 12.0f32 + 4.3f32, v * 12.0f32 + 9.1f32, 719u32)
+        let n2 = fbm_2d(u * 14.0f32 + 4.3f32, v * 14.0f32 + 9.1f32, 719u32)
         let ridge = 1.0f32 - std.f32.abs(n1 * 2.0f32 - 1.0f32)
-        let crack = std.f32.clamp((ridge - 0.72f32) * 4.5f32, 0.0f32, 1.0f32)
+        let crack = std.f32.clamp((ridge - 0.70f32) * 4.2f32, 0.0f32, 1.0f32)
         let hot = crack * crack
-        let crust = 0.09f32 + n2 * 0.07f32
+        let crust = 0.08f32 + n2 * 0.07f32
         r = std.f32.lerp(crust * 1.1f32, 1.0f32, hot)
-        g = std.f32.lerp(crust * 0.85f32, 0.48f32 * crack + 0.32f32 * hot, hot)
+        g = std.f32.lerp(crust * 0.85f32, 0.48f32 * crack + 0.34f32 * hot, hot)
         b = std.f32.lerp(crust * 0.90f32, 0.08f32, hot)
-        rough = std.f32.lerp(0.72f32, 0.16f32, hot)
+        rough = std.f32.lerp(0.72f32, 0.14f32, hot)
     } else {
         // Tattered crimson cathedral banner cloth: woven warp/weft micro-threads + gold heraldic border
         let warp = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 32.0f32)
@@ -308,6 +483,56 @@ pub fn sample_procedural_svt_rgba(
     }
 
     (float_to_u8(r), float_to_u8(g), float_to_u8(b), float_to_u8(rough))
+}
+
+/// Evaluates locked Pass 3 `t9` (`svt_normal_atlas`) `RGBA8Unorm` texel:
+/// - `R`: tangent-space `Nx` (`0..255` -> `[-1, 1]`, neutral `128`)
+/// - `G`: tangent-space `Ny` (`0..255` -> `[-1, 1]`, neutral `128`)
+/// - `B`: cavity / soot occlusion (`0` = deep crevice/soot, `255` = clean surface)
+/// - `A`: edge-wear / moss & micro-roughness delta (`128` = neutral; `< 128` = rough moss; `> 128` = wear/wet polish)
+pub fn sample_procedural_svt_normal_cavity(
+    asset_id: u32,
+    mip_level: u8,
+    u: f32,
+    v: f32,
+) -> (u8, u8, u8, u8) {
+    let mip_atten = 1.0f32 / (1.0f32 + mip_level.to_f32() * 0.42f32)
+    let eps = 0.0045f32 * (1.0f32 + mip_level.to_f32() * 0.65f32)
+
+    let (_, cavity, wear_delta, puddle_flat) = sample_material_height_masks(asset_id, mip_atten, u, v)
+    let (h_xp, _, _, _) = sample_material_height_masks(asset_id, mip_atten, u + eps, v)
+    let (h_xm, _, _, _) = sample_material_height_masks(asset_id, mip_atten, u - eps, v)
+    let (h_yp, _, _, _) = sample_material_height_masks(asset_id, mip_atten, u, v + eps)
+    let (h_ym, _, _, _) = sample_material_height_masks(asset_id, mip_atten, u, v - eps)
+
+    let relief = if asset_id == SVT_ASSET_WET_BASALT {
+        0.042f32
+    } else if asset_id == SVT_ASSET_WEATHERED_LIMESTONE {
+        0.048f32
+    } else if asset_id == SVT_ASSET_MOLTEN_MAGMA {
+        0.052f32
+    } else if asset_id == SVT_ASSET_TARNISHED_BRONZE {
+        0.036f32
+    } else if asset_id == SVT_ASSET_CERAMITE_ARMOR {
+        0.034f32
+    } else {
+        0.028f32
+    }
+
+    // Flatten micro-normals smoothly inside water puddles for mirror-clean SSR puddle reflections
+    let flat_scale = (1.0f32 - puddle_flat * 0.96f32) * mip_atten
+    let gx = ((h_xm - h_xp) / (2.0f32 * eps)) * relief * flat_scale
+    let gy = ((h_ym - h_yp) / (2.0f32 * eps)) * relief * flat_scale
+    let inv_len = 1.0f32 / std.f32.sqrt(gx * gx + gy * gy + 1.0f32)
+    let nx = std.f32.clamp(gx * inv_len, -0.96f32, 0.96f32)
+    let ny = std.f32.clamp(gy * inv_len, -0.96f32, 0.96f32)
+
+    (
+        float_to_u8(nx * 0.5f32 + 0.5f32),
+        float_to_u8(ny * 0.5f32 + 0.5f32),
+        float_to_u8(cavity),
+        float_to_u8(wear_delta),
+    )
 }
 
 /// Encodes a genuine Khronos KTX 2.0 RGBA8 (`vkFormat = 37`) mip-chained procedural material texture
@@ -376,13 +601,14 @@ pub fn encode_procedural_ktx2_material(asset_id: u32, base_dim: u32, level_count
 }
 
 // =============================================================================
-// Zero-Alloc GPU Physical Page Atlas & Indirection Table Management
+// Zero-Alloc GPU Paired Physical Page Atlas & Indirection Table Management
 // =============================================================================
 
-/// Blits one procedural material page directly into physical atlas slot `(phys_x, phys_y)`
-/// completely in-place (zero heap allocations!).
-priv fn blit_tile_into_atlas(
+/// Blits one paired procedural material page (both `t6` albedo/roughness AND `t9` normal/cavity/soot/moss)
+/// directly into physical atlas slot `(phys_x, phys_y)` completely in-place (zero heap allocations!).
+priv fn blit_paired_tile_into_atlases(
     mut physical_rgba: Vec<u8>,
+    mut normal_cavity_rgba: Vec<u8>,
     atlas_width: u32,
     tile_px: u32,
     phys_x: u16,
@@ -405,12 +631,19 @@ priv fn blit_tile_into_atlas(
         for tx in 0..tile_px {
             let u = u_base + (tx.to_f32() + 0.5f32) * inv_t * tile_span
             let (r, g, b, a) = sample_procedural_svt_rgba(asset_id, mip_level, u, v)
+            let (nr, ng, nb, na) = sample_procedural_svt_normal_cavity(asset_id, mip_level, u, v)
             let p = row_base + tx.to_u64() * 4u64
             if p + 3u64 < physical_rgba.len() {
                 physical_rgba[p] = r
                 physical_rgba[p + 1u64] = g
                 physical_rgba[p + 2u64] = b
                 physical_rgba[p + 3u64] = a
+            }
+            if p + 3u64 < normal_cavity_rgba.len() {
+                normal_cavity_rgba[p] = nr
+                normal_cavity_rgba[p + 1u64] = ng
+                normal_cavity_rgba[p + 2u64] = nb
+                normal_cavity_rgba[p + 3u64] = na
             }
         }
     }
@@ -424,7 +657,6 @@ priv fn indirection_pixel_index(
     page_x: u16,
     page_y: u16,
 ) -> u64 {
-    // Allocate a clean 4x4 virtual page quadrant per material asset inside the indirection table
     let cols_per_asset: u32 = 4u32
     let assets_per_row = std.num.max(1u32, ind_w / cols_per_asset)
     let ax = (asset_id % assets_per_row) * cols_per_asset
@@ -434,11 +666,11 @@ priv fn indirection_pixel_index(
     (py * ind_w + px).to_u64() * 4u64
 }
 
-/// Creates a pre-allocated `SvtGpuAtlas` strictly enforcing `<= 16 MiB` physical VRAM and
-/// `<= cfg.max_dma_bytes_per_frame` per-frame DMA upload budget.
+/// Creates a pre-allocated paired `SvtGpuAtlas` (`t6` albedo/roughness + `t9` normal/cavity/soot/moss +
+/// `t7` indirection) strictly enforcing hard VRAM ceilings and combined per-frame DMA budgets.
 pub fn SvtGpuAtlas.new(cfg_in: SvtAtlasConfig) -> SvtGpuAtlas {
     let cfg = cfg_in
-    // Hard VRAM safety clamp: never exceed 16 MiB physical atlas
+    // Hard VRAM safety clamp: never exceed 16 MiB per physical atlas
     if cfg.physical_vram_bytes() > pora_rhi.SVT_MAX_ATLAS_VRAM_BYTES {
         cfg.atlas_width = 2048u32
         cfg.atlas_height = 2048u32
@@ -470,14 +702,26 @@ pub fn SvtGpuAtlas.new(cfg_in: SvtAtlasConfig) -> SvtGpuAtlas {
         }
     }
 
-    let pager = pora_rhi.VirtualTexturePager.new(vram_bytes, cfg.max_dma_bytes_per_frame, cfg.max_tracked_tiles)
+    // Divide per-frame DMA cap evenly across paired (albedo t6 + normal/cavity t9) atlases
+    // so total combined DMA uploaded per frame is strictly <= `cfg.max_dma_bytes_per_frame`!
+    let per_atlas_dma = cfg.max_dma_bytes_per_frame / 2u64
+    let pager = pora_rhi.VirtualTexturePager.new(vram_bytes, per_atlas_dma, cfg.max_tracked_tiles)
+
     let physical_rgba = Vec.filled<u8>(vram_bytes, 0u8)
+    // Initialize `t9` normal/cavity atlas to locked neutral `(128, 128, 255, 128)` so unmapped pages stay neutral!
+    let normal_cavity_rgba = Vec.filled<u8>(vram_bytes, SVT_NORMAL_NEUTRAL_R)
+    let n_px = vram_bytes / 4u64
+    for i in 0..n_px {
+        let b = i * 4u64
+        normal_cavity_rgba[b + 2u64] = SVT_NORMAL_NEUTRAL_B
+    }
     let indirection_rgba = Vec.filled<u8>(ind_bytes, 0u8)
 
     SvtGpuAtlas {
         cfg,
         pager,
         physical_rgba,
+        normal_cavity_rgba,
         indirection_rgba,
         slots,
         frame_index: 0u64,
@@ -486,18 +730,17 @@ pub fn SvtGpuAtlas.new(cfg_in: SvtAtlasConfig) -> SvtGpuAtlas {
         total_pages_evicted: 0u64,
         avg_mip_blend: 0.0f32,
         atlas_dirty: true,
+        normal_atlas_dirty: true,
         indirection_dirty: true,
     }
 }
 
-/// Seeds tail-mip base pages for all 6 E-Day courtyard OpenPBR materials and pre-warms them
-/// over `warmup_frames` bounded-DMA frames so frame 0 renders with rich textured detail and 0 pop-in.
+/// Seeds tail-mip base pages for all 6 E-Day courtyard OpenPBR materials and pre-warms both
+/// `t6` albedo and `t9` normal/cavity atlases over `warmup_frames` bounded-DMA frames.
 pub fn SvtGpuAtlas.seed_courtyard_materials(mut a: SvtGpuAtlas, warmup_frames: u32) {
     let tile_bytes = a.cfg.tile_rgba_bytes()
     for asset_id in 0..SVT_MATERIAL_COUNT {
-        // Tail mip (mip 2) highest priority for instant full coverage
         let _ = a.pager.request_tile_bounded(asset_id, 2u8, 0u16, 0u16, tile_bytes, 600u32, a.cfg.max_tracked_tiles)
-        // Mid mip (mip 1) 2x2 tiles
         for py in 0..2u16 {
             for px in 0..2u16 {
                 let _ = a.pager.request_tile_bounded(asset_id, 1u8, px, py, tile_bytes, 350u32, a.cfg.max_tracked_tiles)
@@ -512,10 +755,11 @@ pub fn SvtGpuAtlas.seed_courtyard_materials(mut a: SvtGpuAtlas, warmup_frames: u
 
 /// Hot per-frame SVT streaming tick — strictly ZERO heap allocations (`@budget(max_heap_allocs: 0)`):
 /// 1. Ingests GPU `SvtFeedbackGpu` requests into `VirtualTexturePager`
-/// 2. Advances bounded-DMA paging (`<= max_dma_bytes_per_frame`, `<= 16 MiB` VRAM) + smooth `fade_alpha`
-/// 3. Evicts replaced physical slots and blits newly resident procedural RGBA8 tiles into `physical_rgba`
-/// 4. Refreshes `indirection_rgba` `(r=phys_x, g=phys_y, b=mip, a=fade_alpha_u8)` in-place.
-/// Returns DMA bytes uploaded this frame.
+/// 2. Advances bounded-DMA paging (`<= max_dma_bytes_per_frame` combined across `t6` + `t9`) + smooth `fade_alpha`
+/// 3. Evicts replaced physical slots and blits newly resident paired RGBA8 tiles into BOTH `physical_rgba` (`t6`)
+///    and `normal_cavity_rgba` (`t9`) completely in-place
+/// 4. Refreshes `indirection_rgba` (`t7`) in-place.
+/// Returns total combined paired DMA bytes uploaded this frame (guaranteed `<= max_dma_bytes_per_frame`).
 pub fn SvtGpuAtlas.step_streaming(
     mut a: SvtGpuAtlas,
     feedback: [pora_rhi.SvtFeedbackGpu],
@@ -523,6 +767,7 @@ pub fn SvtGpuAtlas.step_streaming(
 ) -> u64 {
     a.frame_index += 1u64
     a.atlas_dirty = false
+    a.normal_atlas_dirty = false
     a.indirection_dirty = false
 
     let tile_bytes = a.cfg.tile_rgba_bytes()
@@ -530,8 +775,9 @@ pub fn SvtGpuAtlas.step_streaming(
         let _ = a.pager.ingest_gpu_feedback(feedback, tile_bytes, 200u32, a.cfg.max_tracked_tiles)
     }
 
-    let dma_bytes = a.pager.step_frame(dt_s, a.cfg.fade_duration_s)
-    a.last_dma_bytes = dma_bytes
+    let single_atlas_dma = a.pager.step_frame(dt_s, a.cfg.fade_duration_s)
+    let combined_dma = single_atlas_dma * 2u64
+    a.last_dma_bytes = combined_dma
 
     // Step 1: Release any physical atlas slot whose pager tile was evicted
     for si in 0..a.slots.len() {
@@ -563,7 +809,7 @@ pub fn SvtGpuAtlas.step_streaming(
         }
     }
 
-    // Step 2: Assign physical atlas slots & synthesize RGBA8 texels for newly resident tiles
+    // Step 2: Assign physical atlas slots & synthesize paired RGBA8 texels (`t6` + `t9`) for newly resident tiles
     for ti in 0..a.pager.tiles.len() {
         let t = a.pager.tiles[ti]
         if !t.resident { continue }
@@ -580,7 +826,6 @@ pub fn SvtGpuAtlas.step_streaming(
         } else { false }
         if mapped { continue }
 
-        // Find first free physical slot (or LRU slot if saturated)
         let target_slot = std.u64.MAX
         let oldest_frame = std.u64.MAX
         for si in 0..a.slots.len() {
@@ -607,8 +852,9 @@ pub fn SvtGpuAtlas.step_streaming(
             a.slots[target_slot].fade_alpha = t.fade_alpha
             a.slots[target_slot].last_frame = a.frame_index
 
-            blit_tile_into_atlas(
+            blit_paired_tile_into_atlases(
                 mut a.physical_rgba,
+                mut a.normal_cavity_rgba,
                 a.cfg.atlas_width,
                 a.cfg.tile_px,
                 px,
@@ -620,20 +866,16 @@ pub fn SvtGpuAtlas.step_streaming(
             )
             a.total_pages_uploaded += 1u64
             a.atlas_dirty = true
+            a.normal_atlas_dirty = true
             a.indirection_dirty = true
         }
     }
 
-    // Step 3: Refresh Indirection Page Table matching `shaders/arena_pbr.slang` (`RGBA8_UNORM`):
-    //   r = (phys_x + 0.5) / grid_cols  -> normalized physical atlas X page origin
-    //   g = (phys_y + 0.5) / grid_rows  -> normalized physical atlas Y page origin
-    //   b = min(mip_level, 4) / 4.0     -> decoded in shader via `ind.b * 4.0`
-    //   a = fade_alpha                  -> smooth zero-pop `mip_blend` alpha in [0, 1]
+    // Step 3: Refresh Indirection Page Table matching `shaders/arena_pbr.slang` (`RGBA8_UNORM`)
     if a.indirection_dirty {
         let g_cols_f = a.cfg.grid_cols().to_f32()
         let g_rows_f = a.cfg.grid_rows().to_f32()
 
-        // Find a resident fallback tail page so no virtual texel ever samples dead black (0,0,0,0)
         let fb_r: u8 = 0u8
         let fb_g: u8 = 0u8
         let fb_b: u8 = 0u8
@@ -660,7 +902,6 @@ pub fn SvtGpuAtlas.step_streaming(
             a.indirection_rgba[b + 3u64] = fb_a
         }
 
-        // Overlay coarse mips first, then finer mips so highest-res resident tile wins smoothly!
         for pass_mip in 0u32..4u32 {
             let target_mip = (3u32 - pass_mip).to_u8()
             for si in 0..a.slots.len() {
@@ -684,7 +925,16 @@ pub fn SvtGpuAtlas.step_streaming(
     }
 
     a.avg_mip_blend = a.pager.compute_mip_blend()
-    dma_bytes
+    combined_dma
+}
+
+/// Zero-alloc flat byte copy of `normal_cavity_rgba` (`t9`) for WASM32 -> WebGPU upload.
+pub fn SvtGpuAtlas.copy_normal_rgba(a: SvtGpuAtlas, mut out: [u8]) -> u64 {
+    let n = std.num.min(a.normal_cavity_rgba.len(), out.len())
+    for i in 0..n {
+        out[i] = a.normal_cavity_rgba[i]
+    }
+    n
 }
 
 pub fn SvtGpuAtlas.metrics(a: SvtGpuAtlas) -> SvtAtlasMetrics {
@@ -692,12 +942,17 @@ pub fn SvtGpuAtlas.metrics(a: SvtGpuAtlas) -> SvtAtlasMetrics {
     for si in 0..a.slots.len() {
         if a.slots[si].occupied { res += 1u32 }
     }
+    let phys_b = a.physical_rgba.len()
+    let norm_b = a.normal_cavity_rgba.len()
+    let ind_b = a.indirection_rgba.len()
     SvtAtlasMetrics {
         atlas_width: a.cfg.atlas_width,
         atlas_height: a.cfg.atlas_height,
         indirection_width: a.cfg.indirection_width,
         indirection_height: a.cfg.indirection_height,
-        physical_vram_bytes: a.physical_rgba.len(),
+        physical_vram_bytes: phys_b,
+        normal_vram_bytes: norm_b,
+        total_svt_vram_bytes: phys_b + norm_b + ind_b,
         resident_pages: res,
         total_slots: a.slots.len().to_u32(),
         last_dma_bytes: a.last_dma_bytes,
@@ -706,6 +961,7 @@ pub fn SvtGpuAtlas.metrics(a: SvtGpuAtlas) -> SvtAtlasMetrics {
         total_pages_evicted: a.total_pages_evicted,
         avg_mip_blend: a.avg_mip_blend,
         atlas_dirty: a.atlas_dirty,
+        normal_atlas_dirty: a.normal_atlas_dirty,
         indirection_dirty: a.indirection_dirty,
     }
 }

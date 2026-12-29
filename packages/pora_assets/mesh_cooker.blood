@@ -948,19 +948,23 @@ priv fn cook_vanguard_hero() -> (GlbScene, pora_math.Vec3) {
     // Glowing azure T-visor slit!
     add_beveled_box(mut visor, pora_math.Vec3.new(0.0f32, 1.78f32, -0.195f32), pora_math.Vec3.new(0.22f32, 0.055f32, 0.05f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
 
-    // 8. Heavy Pulse Rifle with Shrouded Receiver, Stock & Glowing Energy Barrel Core
-    add_beveled_box(mut metal, pora_math.Vec3.new(0.18f32, 1.18f32, -0.44f32), pora_math.Vec3.new(0.13f32, 0.20f32, 0.74f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.72f32, 0.96f32, 1.2f32)
-    add_beveled_box(mut metal, pora_math.Vec3.new(0.24f32, 1.15f32, -0.06f32), pora_math.Vec3.new(0.09f32, 0.16f32, 0.26f32), 0.18f32, 0.0f32, -0.12f32, 0.0f32, 0.70f32, 0.92f32, 1.0f32)
-    add_tapered_limb(mut metal, pora_math.Vec3.new(0.14f32, 1.22f32, -0.76f32), pora_math.Vec3.new(0.10f32, 1.24f32, -1.04f32), 0.042f32, 0.042f32, 0.036f32, 0.036f32, 6u32, 0.80f32, 1.0f32, 1.0f32)
-    // Glowing pulse energy rail + muzzle core
+    // 8. Heavy Pulse Rifle with Shrouded Receiver, Stock & Twin Glowing Energy Coil Rails
+    add_beveled_box(mut metal, pora_math.Vec3.new(0.18f32, 1.18f32, -0.44f32), pora_math.Vec3.new(0.13f32, 0.20f32, 0.74f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.62f32, 0.94f32, 1.2f32)
+    add_beveled_box(mut metal, pora_math.Vec3.new(0.24f32, 1.15f32, -0.06f32), pora_math.Vec3.new(0.09f32, 0.16f32, 0.26f32), 0.18f32, 0.0f32, -0.12f32, 0.0f32, 0.60f32, 0.90f32, 1.0f32)
+    add_tapered_limb(mut metal, pora_math.Vec3.new(0.14f32, 1.22f32, -0.76f32), pora_math.Vec3.new(0.10f32, 1.24f32, -1.04f32), 0.042f32, 0.042f32, 0.036f32, 0.036f32, 6u32, 0.72f32, 0.98f32, 1.0f32)
+    // Glowing pulse energy barrel rail + twin side plasma coils + chest reactor slit for crisp hero separation
     add_beveled_box(mut visor, pora_math.Vec3.new(0.14f32, 1.26f32, -0.58f32), pora_math.Vec3.new(0.055f32, 0.055f32, 0.56f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut visor, pora_math.Vec3.new(0.09f32, 1.20f32, -0.66f32), pora_math.Vec3.new(0.032f32, 0.040f32, 0.34f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut visor, pora_math.Vec3.new(0.22f32, 1.20f32, -0.64f32), pora_math.Vec3.new(0.032f32, 0.040f32, 0.34f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut visor, pora_math.Vec3.new(0.0f32, 1.44f32, -0.285f32), pora_math.Vec3.new(0.14f32, 0.045f32, 0.035f32), 0.18f32, -0.10f32, 0.0f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
 
     let parts = Vec.with_capacity<SculptPart>(3u64)
     parts.push(armor); parts.push(metal); parts.push(visor)
     let mats = Vec.with_capacity<GlbMaterial>(3u64)
-    mats.push(make_mat("ceramite_armor", 0.22f32, 0.36f32, 0.52f32, 0.30f32, 0.62f32, 0.02f32, 0.06f32, 0.10f32, MAT_TAG_CERAMITE_ARMOR))
-    mats.push(make_mat("gunmetal_steel", 0.18f32, 0.19f32, 0.22f32, 0.38f32, 0.88f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
-    mats.push(make_mat("vanguard_visor_arc", 0.18f32, 0.88f32, 1.0f32, 0.10f32, 0.10f32, 0.18f32, 0.88f32, 1.0f32, MAT_TAG_EMISSIVE_ARC))
+    // Wave 5 dark gunmetal-slate ceramite separation (eliminates Wave 4 pale baby-blue wash!)
+    mats.push(make_mat("dark_ceramite_armor", 0.095f32, 0.115f32, 0.150f32, 0.26f32, 0.78f32, 0.005f32, 0.015f32, 0.025f32, MAT_TAG_CERAMITE_ARMOR))
+    mats.push(make_mat("gunmetal_steel", 0.15f32, 0.16f32, 0.185f32, 0.34f32, 0.90f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    mats.push(make_mat("vanguard_visor_arc", 0.12f32, 0.92f32, 1.0f32, 0.08f32, 0.10f32, 0.12f32, 0.92f32, 1.0f32, MAT_TAG_EMISSIVE_ARC))
     finalize_cooked_scene("vanguard_warden_hero", parts, mats)
 }
 

@@ -1,7 +1,7 @@
-/// OpenPBR Physically-Based Material Recipes for Pora Engine Wave 4 (Gears of War: E-Day Look-Dev).
-/// Zero magic numbers: every architectural, armor, swarm, magma, and cloth surface is defined as a
-/// statically typed linear-light OpenPBR recipe wired directly to KTX2 SVT material asset IDs and
-/// `DrawInstance` GPU buffers (`albedo_rough`, `metal_emit_flash`).
+/// OpenPBR Physically-Based Material Recipes for Pora Engine Wave 5 (Gears of War: E-Day Look-Dev).
+/// Zero magic numbers: every architectural, armor, co-op Sentinel, swarm, magma, cloth, and combat VFX
+/// surface is defined as a statically typed linear-light OpenPBR recipe wired directly to paired KTX2 SVT
+/// albedo (`t6`) + normal/cavity/soot/moss (`t9`) material asset IDs and GPU `DrawInstance` buffers.
 namespace pora_scene
 
 /// Canonical SVT material asset IDs matching `pora_assets.svt_gpu_atlas`.
@@ -27,6 +27,12 @@ pub enum OpenPbrMaterialClass {
     RoyalAzureCloth
     BrazierEmber
     AetherShard
+    SentinelCeramiteArmor
+    SentinelVisorGold
+    MuzzleFlashCyan
+    MuzzleFlashGold
+    PlasmaTrail
+    ScorchDecal
 }
 
 pub fn OpenPbrMaterialClass.to_u32(c: OpenPbrMaterialClass) -> u32 {
@@ -44,6 +50,12 @@ pub fn OpenPbrMaterialClass.to_u32(c: OpenPbrMaterialClass) -> u32 {
         .RoyalAzureCloth => 10u32
         .BrazierEmber => 11u32
         .AetherShard => 12u32
+        .SentinelCeramiteArmor => 13u32
+        .SentinelVisorGold => 14u32
+        .MuzzleFlashCyan => 15u32
+        .MuzzleFlashGold => 16u32
+        .PlasmaTrail => 17u32
+        .ScorchDecal => 18u32
     }
 }
 
@@ -65,106 +77,141 @@ pub struct OpenPbrMaterial {
     pub svt_asset_id: u8
 }
 
-/// Wet weathered dark basalt cobblestone with rain-slick puddle gloss regions.
+/// Wet weathered dark basalt cobblestone with rain-slick SSR puddle gloss regions.
 pub const OPENPBR_WET_BASALT_COBBLESTONE: OpenPbrMaterial = OpenPbrMaterial {
     class_id: .WetBasaltCobblestone,
     svt_asset_id: SVT_MAT_WET_BASALT,
-    albedo: pora_math.Vec3 { x: 0.11f32, y: 0.12f32, z: 0.145f32 },
+    albedo: pora_math.Vec3 { x: 0.105f32, y: 0.115f32, z: 0.140f32 },
     roughness: 0.56f32,
     metallic: 0.04f32,
     emissive_color: pora_math.VEC3_ZERO,
     emissive_strength: 0.0f32,
-    coat_weight: 0.55f32,
-    coat_roughness: 0.08f32,
-    puddle_mask: 0.42f32,
-    puddle_roughness: 0.07f32,
+    coat_weight: 0.62f32,
+    coat_roughness: 0.06f32,
+    puddle_mask: 0.48f32,
+    puddle_roughness: 0.06f32,
     sheen_weight: 0.0f32,
-    ao_cavity_strength: 0.85f32,
+    ao_cavity_strength: 0.88f32,
 }
 
-/// War-scarred Gothic cathedral ashlar masonry & damaged fluted columns.
+/// War-scarred Gothic cathedral ashlar masonry & damaged fluted columns (deep soot/moss ash contrast).
 pub const OPENPBR_WEATHERED_LIMESTONE: OpenPbrMaterial = OpenPbrMaterial {
     class_id: .WeatheredLimestone,
     svt_asset_id: SVT_MAT_WEATHERED_LIMESTONE,
-    albedo: pora_math.Vec3 { x: 0.34f32, y: 0.32f32, z: 0.295f32 },
-    roughness: 0.82f32,
+    albedo: pora_math.Vec3 { x: 0.275f32, y: 0.262f32, z: 0.248f32 },
+    roughness: 0.78f32,
     metallic: 0.0f32,
     emissive_color: pora_math.VEC3_ZERO,
     emissive_strength: 0.0f32,
-    coat_weight: 0.08f32,
-    coat_roughness: 0.35f32,
-    puddle_mask: 0.10f32,
+    coat_weight: 0.10f32,
+    coat_roughness: 0.32f32,
+    puddle_mask: 0.16f32,
     puddle_roughness: 0.18f32,
     sheen_weight: 0.04f32,
-    ao_cavity_strength: 0.90f32,
+    ao_cavity_strength: 0.94f32,
 }
 
 /// Aged cathedral bronze for brazier fire bowls, runic crown halo, and inlaid filigree.
 pub const OPENPBR_TARNISHED_BRONZE: OpenPbrMaterial = OpenPbrMaterial {
     class_id: .TarnishedBronze,
     svt_asset_id: SVT_MAT_TARNISHED_BRONZE,
-    albedo: pora_math.Vec3 { x: 0.68f32, y: 0.50f32, z: 0.24f32 },
-    roughness: 0.34f32,
-    metallic: 0.88f32,
+    albedo: pora_math.Vec3 { x: 0.66f32, y: 0.48f32, z: 0.22f32 },
+    roughness: 0.32f32,
+    metallic: 0.90f32,
     emissive_color: pora_math.VEC3_ZERO,
     emissive_strength: 0.0f32,
-    coat_weight: 0.12f32,
-    coat_roughness: 0.22f32,
+    coat_weight: 0.14f32,
+    coat_roughness: 0.20f32,
     puddle_mask: 0.0f32,
-    puddle_roughness: 0.20f32,
+    puddle_roughness: 0.18f32,
     sheen_weight: 0.0f32,
-    ao_cavity_strength: 0.75f32,
+    ao_cavity_strength: 0.78f32,
 }
 
 /// Dark hammered wrought iron for chains, rebar, battlements, and weapon chassis.
 pub const OPENPBR_FORGED_IRON: OpenPbrMaterial = OpenPbrMaterial {
     class_id: .ForgedIron,
     svt_asset_id: SVT_MAT_TARNISHED_BRONZE,
-    albedo: pora_math.Vec3 { x: 0.20f32, y: 0.21f32, z: 0.23f32 },
-    roughness: 0.44f32,
-    metallic: 0.86f32,
+    albedo: pora_math.Vec3 { x: 0.17f32, y: 0.18f32, z: 0.20f32 },
+    roughness: 0.40f32,
+    metallic: 0.88f32,
     emissive_color: pora_math.VEC3_ZERO,
     emissive_strength: 0.0f32,
-    coat_weight: 0.05f32,
-    coat_roughness: 0.30f32,
+    coat_weight: 0.08f32,
+    coat_roughness: 0.26f32,
     puddle_mask: 0.0f32,
-    puddle_roughness: 0.24f32,
+    puddle_roughness: 0.22f32,
     sheen_weight: 0.0f32,
-    ao_cavity_strength: 0.80f32,
+    ao_cavity_strength: 0.82f32,
 }
 
-/// Vanguard Warden slate-cobalt ceramite combat armor plate.
+/// Player 1 Vanguard Warden dark gunmetal-slate ceramite armor plate: high metallic rim sheen &
+/// tight controlled self-emissive (eliminates Wave 4's pale baby-blue hero wash!).
 pub const OPENPBR_CERAMITE_ARMOR: OpenPbrMaterial = OpenPbrMaterial {
     class_id: .CeramiteArmor,
     svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
-    albedo: pora_math.Vec3 { x: 0.22f32, y: 0.34f32, z: 0.48f32 },
-    roughness: 0.30f32,
-    metallic: 0.62f32,
-    emissive_color: pora_math.Vec3 { x: 0.14f32, y: 0.65f32, z: 1.0f32 },
-    emissive_strength: 0.24f32,
-    coat_weight: 0.28f32,
-    coat_roughness: 0.14f32,
+    albedo: pora_math.Vec3 { x: 0.095f32, y: 0.115f32, z: 0.150f32 },
+    roughness: 0.26f32,
+    metallic: 0.78f32,
+    emissive_color: pora_math.Vec3 { x: 0.10f32, y: 0.78f32, z: 1.0f32 },
+    emissive_strength: 0.06f32,
+    coat_weight: 0.38f32,
+    coat_roughness: 0.11f32,
     puddle_mask: 0.0f32,
-    puddle_roughness: 0.16f32,
-    sheen_weight: 0.05f32,
-    ao_cavity_strength: 0.72f32,
+    puddle_roughness: 0.12f32,
+    sheen_weight: 0.04f32,
+    ao_cavity_strength: 0.84f32,
 }
 
-/// Glowing Vanguard visor slit & pulse rifle energy barrel arc.
+/// Player 1 sharp electric-cyan visor slit & pulse-rifle energy barrel coils.
 pub const OPENPBR_VANGUARD_VISOR_ARC: OpenPbrMaterial = OpenPbrMaterial {
     class_id: .VanguardVisorArc,
     svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
-    albedo: pora_math.Vec3 { x: 0.18f32, y: 0.88f32, z: 1.0f32 },
-    roughness: 0.10f32,
+    albedo: pora_math.Vec3 { x: 0.12f32, y: 0.92f32, z: 1.0f32 },
+    roughness: 0.08f32,
     metallic: 0.10f32,
-    emissive_color: pora_math.Vec3 { x: 0.18f32, y: 0.88f32, z: 1.0f32 },
-    emissive_strength: 7.2f32,
+    emissive_color: pora_math.Vec3 { x: 0.12f32, y: 0.92f32, z: 1.0f32 },
+    emissive_strength: 8.4f32,
+    coat_weight: 0.64f32,
+    coat_roughness: 0.04f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.06f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.18f32,
+}
+
+/// Player 2 Co-Op Sentinel dark bronze-titanium ceramite armor plate (instantly readable vs P1!).
+pub const OPENPBR_SENTINEL_CERAMITE_ARMOR: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .SentinelCeramiteArmor,
+    svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
+    albedo: pora_math.Vec3 { x: 0.145f32, y: 0.128f32, z: 0.108f32 },
+    roughness: 0.25f32,
+    metallic: 0.80f32,
+    emissive_color: pora_math.Vec3 { x: 1.0f32, y: 0.68f32, z: 0.16f32 },
+    emissive_strength: 0.06f32,
+    coat_weight: 0.36f32,
+    coat_roughness: 0.12f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.12f32,
+    sheen_weight: 0.04f32,
+    ao_cavity_strength: 0.84f32,
+}
+
+/// Player 2 Co-Op Sentinel glowing amber-gold visor slit & pulse-rifle energy coils.
+pub const OPENPBR_SENTINEL_VISOR_GOLD: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .SentinelVisorGold,
+    svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
+    albedo: pora_math.Vec3 { x: 1.0f32, y: 0.74f32, z: 0.16f32 },
+    roughness: 0.09f32,
+    metallic: 0.14f32,
+    emissive_color: pora_math.Vec3 { x: 1.0f32, y: 0.72f32, z: 0.14f32 },
+    emissive_strength: 8.2f32,
     coat_weight: 0.60f32,
     coat_roughness: 0.05f32,
     puddle_mask: 0.0f32,
     puddle_roughness: 0.08f32,
     sheen_weight: 0.0f32,
-    ao_cavity_strength: 0.20f32,
+    ao_cavity_strength: 0.18f32,
 }
 
 /// Armored Blight Swarm chitinous crimson-charcoal carapace.
@@ -286,6 +333,83 @@ pub const OPENPBR_AETHER_SHARD: OpenPbrMaterial = OpenPbrMaterial {
     ao_cavity_strength: 0.25f32,
 }
 
+/// Player 1 pulse rifle high-HDR electric-cyan muzzle flash core.
+pub const OPENPBR_MUZZLE_FLASH_CYAN: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .MuzzleFlashCyan,
+    svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
+    albedo: pora_math.Vec3 { x: 0.35f32, y: 0.96f32, z: 1.0f32 },
+    roughness: 0.08f32,
+    metallic: 0.0f32,
+    emissive_color: pora_math.Vec3 { x: 0.35f32, y: 0.96f32, z: 1.0f32 },
+    emissive_strength: 11.5f32,
+    coat_weight: 0.0f32,
+    coat_roughness: 0.10f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.10f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.0f32,
+}
+
+/// Player 2 Sentinel pulse rifle high-HDR amber-gold muzzle flash core.
+pub const OPENPBR_MUZZLE_FLASH_GOLD: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .MuzzleFlashGold,
+    svt_asset_id: SVT_MAT_MOLTEN_MAGMA,
+    albedo: pora_math.Vec3 { x: 1.0f32, y: 0.78f32, z: 0.22f32 },
+    roughness: 0.08f32,
+    metallic: 0.0f32,
+    emissive_color: pora_math.Vec3 { x: 1.0f32, y: 0.76f32, z: 0.20f32 },
+    emissive_strength: 11.0f32,
+    coat_weight: 0.0f32,
+    coat_roughness: 0.10f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.10f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.0f32,
+}
+
+/// Luminous tapered plasma projectile wake trail.
+pub const OPENPBR_PLASMA_TRAIL: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .PlasmaTrail,
+    svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
+    albedo: pora_math.Vec3 { x: 0.18f32, y: 0.86f32, z: 1.0f32 },
+    roughness: 0.14f32,
+    metallic: 0.0f32,
+    emissive_color: pora_math.Vec3 { x: 0.18f32, y: 0.86f32, z: 1.0f32 },
+    emissive_strength: 5.4f32,
+    coat_weight: 0.0f32,
+    coat_roughness: 0.15f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.15f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.10f32,
+}
+
+/// Charred soot ground blast scorch decal with subtle residual ember warmth.
+pub const OPENPBR_SCORCH_DECAL: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .ScorchDecal,
+    svt_asset_id: SVT_MAT_MOLTEN_MAGMA,
+    albedo: pora_math.Vec3 { x: 0.032f32, y: 0.026f32, z: 0.024f32 },
+    roughness: 0.94f32,
+    metallic: 0.02f32,
+    emissive_color: pora_math.Vec3 { x: 0.95f32, y: 0.28f32, z: 0.06f32 },
+    emissive_strength: 0.35f32,
+    coat_weight: 0.0f32,
+    coat_roughness: 0.80f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.80f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.95f32,
+}
+
+/// Returns the hero armor & visor pair for Co-Op Player 1 (dark slate + cyan) or Player 2 (dark bronze + amber-gold).
+pub fn hero_coop_material_pair(is_player2: bool) -> (OpenPbrMaterial, OpenPbrMaterial) {
+    if is_player2 {
+        (OPENPBR_SENTINEL_CERAMITE_ARMOR, OPENPBR_SENTINEL_VISOR_GOLD)
+    } else {
+        (OPENPBR_CERAMITE_ARMOR, OPENPBR_VANGUARD_VISOR_ARC)
+    }
+}
+
 /// Converts an OpenPBR recipe into legacy `MaterialDef` for `SceneBuilder` compatibility.
 pub fn OpenPbrMaterial.to_material_def(m: OpenPbrMaterial) -> MaterialDef {
     MaterialDef {
@@ -332,5 +456,11 @@ pub fn openpbr_material_by_class(c: OpenPbrMaterialClass) -> OpenPbrMaterial {
         .RoyalAzureCloth => OPENPBR_ROYAL_AZURE_CLOTH
         .BrazierEmber => OPENPBR_BRAZIER_EMBER
         .AetherShard => OPENPBR_AETHER_SHARD
+        .SentinelCeramiteArmor => OPENPBR_SENTINEL_CERAMITE_ARMOR
+        .SentinelVisorGold => OPENPBR_SENTINEL_VISOR_GOLD
+        .MuzzleFlashCyan => OPENPBR_MUZZLE_FLASH_CYAN
+        .MuzzleFlashGold => OPENPBR_MUZZLE_FLASH_GOLD
+        .PlasmaTrail => OPENPBR_PLASMA_TRAIL
+        .ScorchDecal => OPENPBR_SCORCH_DECAL
     }
 }
