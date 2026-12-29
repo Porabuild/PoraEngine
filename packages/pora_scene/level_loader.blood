@@ -8,13 +8,13 @@
 /// - `parse_level_json` & `export_level_json` (`LevelSpec v1` schema, round-trip deterministic, safe on fuzz/OOB JSON)
 /// - `load_builtin_level(biome)` & `export_builtin_base_placements(biome, seed)`
 /// - `spawn_prefab` & `undo_last_spawn` supporting all 11 frozen `PrefabKind`s with bounds & overlap validation
-/// - `build_courtyard_from_level_spec` building full resolved/linted `EdayCourtyardBundle`, SDF occluders, & summary
+/// - `build_location_from_level_spec` building full resolved/linted `LocationSceneBundle`, SDF occluders, & summary
 /// - `capture_level_checkpoint` & `reset_level_runtime_state` (`< 0.1 ms`, `@budget(max_heap_allocs: 0)` instant respawn!)
 namespace pora_scene
 
 pub const LEVEL_ARENA_HALF_MIN_M: f32 = 8.0f32
-pub const LEVEL_ARENA_HALF_MAX_M: f32 = 48.0f32
-pub const LEVEL_COORD_MAX_M: f32 = 120.0f32
+pub const LEVEL_ARENA_HALF_MAX_M: f32 = 256.0f32
+pub const LEVEL_COORD_MAX_M: f32 = 256.0f32
 pub const LEVEL_Y_MIN_M: f32 = -20.0f32
 pub const LEVEL_Y_MAX_M: f32 = 60.0f32
 pub const LEVEL_SCALE_MIN_M: f32 = 0.05f32
@@ -71,7 +71,7 @@ pub struct LoadedLevel {
     pub biome: BiomeKind
     pub weather: WeatherPreset
     pub seed: u64
-    pub bundle: EdayCourtyardBundle
+    pub bundle: LocationSceneBundle
     pub enemy_spawns: Vec<EnemySpawnPlacement>
     pub summary: LevelSummary
     pub sdf_occluders: Vec<pora_rhi.SdfOccluderGpu>
@@ -157,7 +157,7 @@ pub struct LevelRuntimeState {
 pub fn LevelRuntimeState.from_props(
     biome: BiomeKind,
     seed: u64,
-    props: [CourtyardPropPlacement],
+    props: [LocationPropPlacement],
     cover_count: u64,
     emitter_anchors: [pora_math.Vec3],
     hero_spawn: pora_math.Vec3,
@@ -193,7 +193,7 @@ pub fn LevelRuntimeState.from_props(
     }
     let sdf_buf = Vec.filled<pora_rhi.SdfOccluderGpu>(pora_rhi.MAX_SDF_OCCLUDERS.to_u64(), zero_sdf)
     let empty_actors: [SdfActorProxy] = []
-    let n_sdf = collect_level_sdf_occluders(
+    let n_sdf = collect_location_sdf_occluders(
         biome,
         props,
         cover_mask,
@@ -237,15 +237,16 @@ pub fn LevelRuntimeState.from_props(
 pub fn LevelRuntimeState.from_bundle(
     biome: BiomeKind,
     seed: u64,
-    bundle: EdayCourtyardBundle,
+    bundle: LocationSceneBundle,
     initial_enemies: u32,
 ) -> LevelRuntimeState {
+    let emitters = if biome == .SunkenMire { bundle.monolith_positions.view_of() } else { bundle.campfire_positions.view_of() }
     LevelRuntimeState.from_props(
         biome,
         seed,
         bundle.props.view_of(),
         bundle.cover_positions.len(),
-        bundle.brazier_positions.view_of(),
+        emitters,
         bundle.hero_spawn,
         bundle.arena_half_m,
         initial_enemies,
@@ -281,7 +282,7 @@ pub fn capture_level_checkpoint(mut rt: LevelRuntimeState) {
 /// lighting uniforms, and SDF occluders completely in-place with `pso_compiles == 0`.
 pub fn reset_level_runtime_state(
     mut rt: LevelRuntimeState,
-    props: [CourtyardPropPlacement],
+    props: [LocationPropPlacement],
     emitter_anchors: [pora_math.Vec3],
     actors: [SdfActorProxy],
 ) -> u32 {
@@ -310,7 +311,7 @@ pub fn reset_level_runtime_state(
     apply_biome_mutation_to_uniforms(mut rt.uniforms, rt.active_biome, rt.mutation_cfg, .Beauty)
 
     let sdf_cap = rt.sdf_occluders.len()
-    rt.sdf_occluder_count = collect_level_sdf_occluders(
+    rt.sdf_occluder_count = collect_location_sdf_occluders(
         rt.active_biome,
         props,
         rt.intact_cover_mask,
@@ -699,8 +700,8 @@ pub fn parse_level_json(json_str: str) -> Result<LevelSpec, LevelLoadError> {
         }
     }
 
-    // 2. biome (optional -> EdayCourtyard)
-    let biome = BiomeKind.EdayCourtyard
+    // 2. biome (optional -> AshenHighlands)
+    let biome = BiomeKind.AshenHighlands
     if root.get_view("biome") is .Some(bv) {
         match bv.as_str() {
             .Some(bs) => match BiomeKind.from_name(bs) {
@@ -747,8 +748,8 @@ pub fn parse_level_json(json_str: str) -> Result<LevelSpec, LevelLoadError> {
         }
     }
 
-    // 5. seed (optional -> canonical 0xED47_2026)
-    let seed = SUNKEN_CRYPT_DEFAULT_SEED
+    // 5. seed (optional -> W9_LOCATION_DEFAULT_SEED)
+    let seed = W9_LOCATION_DEFAULT_SEED
     if root.get_view("seed") is .Some(sv) {
         match safe_json_u64(sv) {
             .Some(s) => seed = s
@@ -908,62 +909,54 @@ pub fn export_level_json(spec: LevelSpec) -> str {
 // Built-in Level Specs & Authoring Helpers (`load_builtin_level`, `spawn_prefab`, `undo_last_spawn`)
 // =============================================================================
 
-/// Returns the canonical built-in `LevelSpec v1` for `EdayCourtyard` or `SunkenCrypt`.
+/// Returns the canonical built-in `LevelSpec v1` for `AshenHighlands` or `SunkenMire`.
 pub fn load_builtin_level_with_seed(biome: BiomeKind, seed: u64) -> LevelSpec {
     let spec = LevelSpec.default_for_biome(biome, seed)
     spec.name = "${biome.name()}_default"
     spec
 }
 
-/// Returns the canonical built-in `LevelSpec v1` for the requested biome using canonical seed `0xED47_2026`.
+/// Returns the canonical built-in `LevelSpec v1` for the requested location.
 pub fn load_builtin_level(biome: BiomeKind) -> LevelSpec {
-    load_builtin_level_with_seed(biome, SUNKEN_CRYPT_DEFAULT_SEED)
+    load_builtin_level_with_seed(biome, W9_LOCATION_DEFAULT_SEED)
 }
 
-/// Exports the base architectural props of a built-in biome as declarative `PrefabPlacement`s
-/// (useful for `pora_export_scene(include_base_props: true)` inspection).
+/// Exports base architectural props of a Wave 9 location as declarative `PrefabPlacement`s.
 pub fn export_builtin_base_placements(biome: BiomeKind, seed: u64) -> Vec<PrefabPlacement> {
     let out = Vec.new<PrefabPlacement>()
-    let res = try build_biome_scene(biome, seed)
+    let res = try load_location_bundle(biome, seed)
     match move res {
         .Err(_) => return out
-        .Ok((_, props, _, _, _, _)) => {
+        .Ok(bundle) => {
             let rad2deg = 57.2957795f32
-            for i in 0..props.len() {
+            for i in 0..bundle.props.len() {
                 if out.len() >= MAX_LEVEL_PREFABS.to_u64() { break }
-                let pr = props[i]
-                if pr.mesh_id == pora_assets.MESH_ID_COBBLESTONE_FLOOR
-                    || pr.mesh_id == pora_assets.MESH_ID_OBSIDIAN_DAIS
-                    || pr.mesh_id == pora_assets.MESH_ID_RUNIC_CROWN
-                    || pr.mesh_id == pora_assets.MESH_ID_XP_SHARD
+                let pr = bundle.props[i]
+                if pr.is_water_plane
+                    || pr.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE
+                    || pr.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER
+                    || pr.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE
+                    || pr.mesh_id == pora_rhi.W9_MESH_ID_SWAYING_GRASS_REEDS
                 {
                     continue
                 }
-                let kind_opt: Option<PrefabKind> = if pr.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN {
+                let kind_opt: Option<PrefabKind> = if pr.mesh_id == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR {
                     .Some(.FlutedColumn)
-                } else if pr.mesh_id == pora_assets.MESH_ID_GOTHIC_ARCH {
+                } else if pr.mesh_id == pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH {
                     .Some(.GothicArch)
-                } else if pr.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER {
-                    if biome == .SunkenCrypt { .Some(.CryptLantern) } else { .Some(.OrnateBrazier) }
-                } else if pr.mesh_id == pora_assets.MESH_ID_MASONRY_RUIN_WALL || pr.mesh_id == pora_assets.MESH_ID_COVER_BLOCK {
+                } else if pr.mesh_id == pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH {
+                    .Some(.OrnateBrazier)
+                } else if pr.mesh_id == pora_rhi.W9_MESH_ID_BOULDER_CLUSTER {
                     .Some(.CoverWall)
-                } else if pr.mesh_id == pora_assets.MESH_ID_BANNER_STANDARD {
-                    .Some(.BannerStandard)
-                } else if pr.mesh_id == pora_assets.MESH_ID_RUNIC_OBELISK {
+                } else if pr.mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH {
                     .Some(.RunicObelisk)
-                } else if pr.mesh_id == pora_assets.MESH_ID_PERIMETER_BATTLEMENT {
-                    .Some(.PerimeterBattlement)
-                } else if pr.mesh_id == pora_assets.MESH_ID_SKYLINE_SPIRE {
-                    .Some(.SkylineSpire)
+                } else if pr.mesh_id == pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE {
+                    if pr.is_skyline { .Some(.SkylineSpire) } else { .Some(.PerimeterBattlement) }
                 } else {
                     .None
                 }
                 if kind_opt is .Some(k) {
-                    let pl = if pr.is_skyline {
-                        PrefabPlacement.at_world(k, pr.cx, pr.cy, pr.cz, pr.yaw * rad2deg)
-                    } else {
-                        PrefabPlacement.at(k, pr.cx, pr.cz, pr.yaw * rad2deg)
-                    }
+                    let pl = PrefabPlacement.at_world(k, pr.cx, pr.cy, pr.cz, pr.yaw * rad2deg)
                     pl = pl.with_scale(pr.sx, pr.sy, pr.sz).with_tag((i + 1u64).to_u32())
                     if pr.light_intensity > 0.0f32 {
                         pl = pl.with_light(pr.light_r, pr.light_g, pr.light_b, pr.light_intensity, pr.light_radius)
@@ -1072,60 +1065,19 @@ pub fn undo_last_spawn(mut spec: LevelSpec) -> Option<PrefabPlacement> {
 }
 
 // =============================================================================
-// Full LevelSpec -> EdayCourtyardBundle + SDF Occluders + Summary Builder
+// Full LevelSpec -> LocationSceneBundle + SDF Occluders + Summary Builder
 // =============================================================================
 
-priv fn add_loaded_prop_record(
-    mut props: Vec<CourtyardPropPlacement>,
-    node: ResolvedNode,
-    mesh_id: u32,
-    mat: OpenPbrMaterial,
-    is_destructible_cover: bool,
-    is_skyline: bool,
-) {
-    let is_solid = node.role is .SolidProp
-    let col_r = if is_solid {
-        std.f32.max(node.scale.x, node.scale.z) * 0.48f32
-    } else {
-        0.0f32
-    }
-    props.push(CourtyardPropPlacement {
-        cx: node.center.x,
-        cy: node.center.y,
-        cz: node.center.z,
-        sx: node.scale.x,
-        sy: node.scale.y,
-        sz: node.scale.z,
-        yaw: node.yaw_rad,
-        mesh_id,
-        mat,
-        collider_radius: col_r,
-        is_solid,
-        is_destructible_cover,
-        is_skyline,
-        light_r: node.light_color.x,
-        light_g: node.light_color.y,
-        light_b: node.light_color.z,
-        light_intensity: node.light_intensity,
-        light_radius: node.light_radius,
-    })
-}
-
-/// Builds a complete resolved & linted `LoadedLevel` (`EdayCourtyardBundle`, `LevelSummary`,
+/// Builds a complete resolved & linted Wave 9 `LoadedLevel` (`LocationSceneBundle`, `LevelSummary`,
 /// `enemy_spawns`, and rebuilt `SdfOccluderGpu`s) from any validated `LevelSpec v1`.
-///
-/// FAST & BIT-EXACT PATH: When `spec.placements` is empty and `spec.biome == .EdayCourtyard` with
-/// canonical hero spawn `(0, 5.4)` and `arena_half_m == 19.4`, produces a bundle 100% bit-identical
-/// to `load_eday_courtyard(spec.seed, atlas_cfg)` (preserving Wave 6's 4-backend `boxes=[]` parity!).
-pub fn build_courtyard_from_level_spec(
+pub fn build_location_from_level_spec(
     spec: LevelSpec,
-    atlas_cfg: pora_assets.SvtAtlasConfig,
 ) -> Result<LoadedLevel, LevelLoadError> {
     if spec.version != LEVEL_SPEC_VERSION {
         return .Err(make_level_err(.UnsupportedVersion, "version", "unsupported LevelSpec version", -1i32))
     }
     if !std.f32.is_finite(spec.arena_half_m) || spec.arena_half_m < LEVEL_ARENA_HALF_MIN_M || spec.arena_half_m > LEVEL_ARENA_HALF_MAX_M {
-        return .Err(make_level_err(.OutOfBounds, "arena_half_m", "arena_half_m out of range [8.0, 48.0]", -1i32))
+        return .Err(make_level_err(.OutOfBounds, "arena_half_m", "arena_half_m out of range [8.0, 256.0]", -1i32))
     }
     if !std.f32.is_finite(spec.hero_spawn_x) || !std.f32.is_finite(spec.hero_spawn_z) {
         return .Err(make_level_err(.InvalidNumber, "hero_spawn", "non-finite hero_spawn", -1i32))
@@ -1140,134 +1092,28 @@ pub fn build_courtyard_from_level_spec(
         }
     }
 
-    // Fast path for unmodified canonical biome specs (guarantees 100% Wave 6 bit-identity on EdayCourtyard!)
-    let is_default_spawn = std.f32.abs(spec.hero_spawn_x) < 1.0e-5f32
-        && std.f32.abs(spec.hero_spawn_z - 5.4f32) < 1.0e-5f32
-    if spec.placements.is_empty() && is_default_spawn {
-        let b_res = try load_biome_courtyard(spec.biome, spec.seed, atlas_cfg)
-        match move b_res {
-            .Err(_) => return .Err(make_level_err(.ResolveFailed, "scene", "failed to resolve built-in biome scene", -1i32))
-            .Ok(bundle) => {
-                bundle.arena_half_m = spec.arena_half_m
-                let zero_sdf = pora_rhi.SdfOccluderGpu {
-                    center_radius: std.simd.f32x4.splat(0.0f32),
-                    half_extents_kind: std.simd.f32x4.splat(0.0f32),
-                }
-                let sdf_buf = Vec.filled<pora_rhi.SdfOccluderGpu>(pora_rhi.MAX_SDF_OCCLUDERS.to_u64(), zero_sdf)
-                let empty_actors: [SdfActorProxy] = []
-                let cov_n = std.num.min(bundle.cover_positions.len(), 32u64).to_u32()
-                let cov_mask = if cov_n >= 32u32 { 0xFFFF_FFFFu32 } else if cov_n == 0u32 { 0u32 } else { (1u32 << cov_n) - 1u32 }
-                let n_sdf = collect_level_sdf_occluders(
-                    spec.biome,
-                    bundle.props.view_of(),
-                    cov_mask,
-                    empty_actors,
-                    mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
-                )
-                let summary = LevelSummary.from_courtyard_bundle(spec.biome, spec.weather, spec.seed, bundle, spec.initial_enemies)
-                return .Ok(LoadedLevel {
-                    biome: spec.biome,
-                    weather: spec.weather,
-                    seed: spec.seed,
-                    bundle,
-                    enemy_spawns: Vec.new(),
-                    summary,
-                    sdf_occluders: sdf_buf,
-                    sdf_occluder_count: n_sdf,
-                })
-            }
-        }
+    let b_res = try load_location_bundle(spec.biome, spec.seed)
+    let bundle = match move b_res {
+        .Err(_) => return .Err(make_level_err(.ResolveFailed, "scene", "failed to load Wave 9 location bundle", -1i32))
+        .Ok(b) => b
     }
-
-    // Declarative overlay path: start from resolved base biome scene, then resolve & lint all custom placements
-    let base_res = try build_biome_scene(spec.biome, spec.seed)
-    let (base_scene, base_props, _, base_banners, base_covers, base_skyline) = match move base_res {
-        .Ok(v) => v
-        .Err(_) => return .Err(make_level_err(.ResolveFailed, "scene", "base biome resolve failed", -1i32))
-    }
-
-    let b = SceneBuilder.new()
-    let node_mesh_ids = Vec.with_capacity<u32>(base_scene.nodes.len() + spec.placements.len())
-    let node_mats = Vec.with_capacity<OpenPbrMaterial>(base_scene.nodes.len() + spec.placements.len())
-    let node_is_cover = Vec.with_capacity<bool>(base_scene.nodes.len() + spec.placements.len())
-    let node_is_skyline = Vec.with_capacity<bool>(base_scene.nodes.len() + spec.placements.len())
-
-    // Mirror base biome nodes into the unified SceneBuilder so lint_scene audits base + custom prefabs together
-    let floor_id: u32 = 0u32
-    let prop_cursor: u64 = 0u64
-    for i in 0..base_scene.nodes.len() {
-        let n = base_scene.nodes[i]
-        if n.role is .SpawnPoint {
-            let _ = b.add(
-                n.name, n.mesh, n.scale, n.yaw_rad, n.mat,
-                .OnTopOf { target_id: floor_id, offset_x: spec.hero_spawn_x, offset_z: spec.hero_spawn_z },
-                .SpawnPoint,
-            )
-            node_mesh_ids.push(pora_assets.MESH_ID_VANGUARD_HERO)
-            node_mats.push(OPENPBR_CERAMITE_ARMOR)
-            node_is_cover.push(false)
-            node_is_skyline.push(false)
-            continue
-        }
-        if n.role is .Landmark {
-            let _ = b.add(
-                n.name, n.mesh, n.scale, n.yaw_rad, n.mat,
-                .AtWorld { x: n.center.x, y: n.center.y, z: n.center.z },
-                .Landmark,
-            )
-            node_mesh_ids.push(pora_assets.MESH_ID_COVER_BLOCK)
-            node_mats.push(OPENPBR_WEATHERED_LIMESTONE)
-            node_is_cover.push(false)
-            node_is_skyline.push(false)
-            continue
-        }
-        let id = b.add(
-            n.name, n.mesh, n.scale, n.yaw_rad, n.mat,
-            .AtWorld { x: n.center.x, y: n.center.y, z: n.center.z },
-            n.role,
-        )
-        if n.role is .Ground { floor_id = id }
-        if n.light_intensity > 0.0f32 {
-            b.attach_light(id, n.light_color, n.light_intensity, n.light_radius)
-        }
-        let (mid, mmat, is_cov, is_sky) = if prop_cursor < base_props.len() {
-            let bp = base_props[prop_cursor]
-            prop_cursor += 1u64
-            (bp.mesh_id, bp.mat, bp.is_destructible_cover, bp.is_skyline)
-        } else {
-            (pora_assets.MESH_ID_COVER_BLOCK, OPENPBR_WEATHERED_LIMESTONE, false, false)
-        }
-        node_mesh_ids.push(mid)
-        node_mats.push(mmat)
-        node_is_cover.push(is_cov)
-        node_is_skyline.push(is_sky)
-    }
-
-    let banner_anchors = base_banners
-    let cover_positions = base_covers
-    let skyline_count = base_skyline
+    bundle.arena_half_m = spec.arena_half_m
+    let biome_id = spec.biome.to_u32()
     let enemy_spawns = Vec.new<EnemySpawnPlacement>()
 
-    // Append every declarative `PrefabPlacement` (all 11 frozen `PrefabKind`s)
     for i in 0..spec.placements.len() {
         let p = spec.placements[i]
         let sc = p.resolved_scale()
         let yaw_rad = p.yaw_rad()
+        let ground_y = pora_math.terrain_height(biome_id, p.x, p.z)
         if p.kind.is_enemy() {
-            let ey = if p.has_flag(PREFAB_FLAG_SNAP_GROUND) && !p.has_flag(PREFAB_FLAG_EXACT_Y) { 0.0f32 } else { p.y }
+            let ey = if p.has_flag(PREFAB_FLAG_SNAP_GROUND) && !p.has_flag(PREFAB_FLAG_EXACT_Y) { ground_y } else { p.y }
             enemy_spawns.push(EnemySpawnPlacement {
-                x: p.x,
-                y: ey,
-                z: p.z,
-                yaw_rad,
-                scale_x: sc.x,
-                scale_y: sc.y,
-                tag_id: p.tag_id,
-                kind: p.kind,
+                x: p.x, y: ey, z: p.z, yaw_rad,
+                scale_x: sc.x, scale_y: sc.y, tag_id: p.tag_id, kind: p.kind,
             })
             continue
         }
-
         let mat = if p.has_flag(PREFAB_FLAG_MATERIAL_OVERRIDE) && p.material_override != PREFAB_MAT_DEFAULT {
             p.resolved_material()
         } else {
@@ -1275,73 +1121,24 @@ pub fn build_courtyard_from_level_spec(
         }
         let is_sky = p.kind.is_skyline() || p.has_flag(PREFAB_FLAG_SKYLINE)
         let is_cov = p.has_flag(PREFAB_FLAG_DESTRUCTIBLE)
-        let role = if is_sky || !p.has_flag(PREFAB_FLAG_SOLID) { NodeRole.Decoration } else { NodeRole.SolidProp }
-        let anchor = if p.has_flag(PREFAB_FLAG_SNAP_GROUND) && !p.has_flag(PREFAB_FLAG_EXACT_Y) {
-            Anchor.OnTopOf { target_id: floor_id, offset_x: p.x, offset_z: p.z }
-        } else {
-            Anchor.AtWorld { x: p.x, y: p.y, z: p.z }
-        }
-
-        let nid = b.add(
-            "prefab_${p.kind.name()}_$i",
-            p.kind.default_scene_mesh_kind(),
-            sc,
-            yaw_rad,
-            mat.to_material_def(),
-            anchor,
-            role,
-        )
+        let is_solid = !is_sky && p.has_flag(PREFAB_FLAG_SOLID)
+        let py = if p.has_flag(PREFAB_FLAG_SNAP_GROUND) && !p.has_flag(PREFAB_FLAG_EXACT_Y) { ground_y + sc.y * 0.45f32 } else { p.y }
         let (lr, lg, lb, li, lrad) = p.resolved_light()
-        if li > 0.0f32 && lrad > 0.0f32 {
-            b.attach_light(nid, pora_math.Vec3.new(lr, lg, lb), li, lrad)
-        }
-        node_mesh_ids.push(p.kind.default_mesh_id())
-        node_mats.push(mat)
-        node_is_cover.push(is_cov)
-        node_is_skyline.push(is_sky)
-
-        if is_sky { skyline_count += 1u32 }
-        if is_cov { cover_positions.push(pora_math.Vec3.new(p.x, 0.0f32, p.z)) }
-        if p.kind == .BannerStandard {
-            banner_anchors.push(pora_math.Vec3.new(p.x, sc.y * 0.82f32, p.z))
-        }
-    }
-
-    let resolved = match try b.resolve() {
-        .Ok(r) => r
-        .Err(_) => return .Err(make_level_err(.ResolveFailed, "scene", "SceneBuilder.resolve failed", -1i32))
-    }
-    let lint = lint_scene(resolved, 64u32, 0.50f32)
-    let props = Vec.with_capacity<CourtyardPropPlacement>(resolved.nodes.len())
-    let hero_spawn = pora_math.Vec3.new(spec.hero_spawn_x, 0.0f32, spec.hero_spawn_z)
-
-    for i in 0..resolved.nodes.len() {
-        let n = resolved.nodes[i]
-        if n.role is .SpawnPoint {
-            hero_spawn = pora_math.Vec3.new(n.center.x, n.aabb.min.y, n.center.z)
-            continue
-        }
-        if n.role is .Landmark { continue }
-        add_loaded_prop_record(mut props, n, node_mesh_ids[i], node_mats[i], node_is_cover[i], node_is_skyline[i])
-    }
-
-    let catalog = pora_assets.cook_eday_courtyard_pool()
-    let svt_atlas = pora_assets.SvtGpuAtlas.new(atlas_cfg)
-    svt_atlas.seed_courtyard_materials(12u32)
-    let brazier_positions = collect_brazier_positions(props.view_of())
-
-    let bundle = EdayCourtyardBundle {
-        scene: resolved,
-        lint,
-        props,
-        catalog,
-        svt_atlas,
-        hero_spawn,
-        arena_half_m: spec.arena_half_m,
-        banner_anchors,
-        cover_positions,
-        brazier_positions,
-        skyline_count,
+        bundle.props.push(LocationPropPlacement {
+            cx: p.x, cy: py, cz: p.z, sx: sc.x, sy: sc.y, sz: sc.z, yaw: yaw_rad,
+            mesh_id: p.kind.default_mesh_id(),
+            nb_mat_slot: mat.svt_asset_id.to_u32(),
+            mat,
+            collider_radius: if is_solid { std.f32.max(sc.x, sc.z) * 0.45f32 } else { 0.0f32 },
+            is_solid,
+            is_destructible_cover: is_cov,
+            is_skyline: is_sky,
+            is_water_plane: false,
+            is_landmark: p.kind == .RunicObelisk || p.kind == .OrnateBrazier,
+            light_r: lr, light_g: lg, light_b: lb, light_intensity: li, light_radius: lrad,
+        })
+        if is_sky { bundle.skyline_count += 1u32 }
+        if is_cov { bundle.cover_positions.push(pora_math.Vec3.new(p.x, ground_y, p.z)) }
     }
 
     let zero_sdf = pora_rhi.SdfOccluderGpu {
@@ -1352,7 +1149,7 @@ pub fn build_courtyard_from_level_spec(
     let empty_actors: [SdfActorProxy] = []
     let cov_n = std.num.min(bundle.cover_positions.len(), 32u64).to_u32()
     let cov_mask = if cov_n >= 32u32 { 0xFFFF_FFFFu32 } else if cov_n == 0u32 { 0u32 } else { (1u32 << cov_n) - 1u32 }
-    let n_sdf = collect_level_sdf_occluders(
+    let n_sdf = collect_location_sdf_occluders(
         spec.biome,
         bundle.props.view_of(),
         cov_mask,
@@ -1361,7 +1158,7 @@ pub fn build_courtyard_from_level_spec(
     )
 
     let total_enemies = std.num.min(spec.initial_enemies.to_u64() + enemy_spawns.len(), 4_294_967_295u64).to_u32()
-    let summary = LevelSummary.from_courtyard_bundle(spec.biome, spec.weather, spec.seed, bundle, total_enemies)
+    let summary = LevelSummary.from_location_bundle(spec.biome, spec.weather, spec.seed, bundle, total_enemies)
 
     .Ok(LoadedLevel {
         biome: spec.biome,

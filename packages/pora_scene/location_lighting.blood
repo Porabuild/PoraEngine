@@ -1,0 +1,487 @@
+/// Wave 9 Open-World Location Lighting, Camera Mutation, Bundle & SDF Occluder Packer (`pora_scene`).
+/// Law #0: Pure Blood (`caps: []`), zero `@derive(Show)`, zero `std.json`, zero heap allocs on hot paths.
+/// Uses frozen `pora_rhi.W9_MESH_ID_*`, `pora_rhi.NB_MAT_*`, and `pora_math.terrain_height`.
+namespace pora_scene
+
+/// Canonical default seed shared across `AshenHighlands` and `SunkenMire`.
+pub const W9_LOCATION_DEFAULT_SEED: u64 = 0x9B47_2026u64
+
+/// Resolved open-world prop / terrain-chunk / landmark placement ready for GPU `DrawInstance` extraction.
+pub struct LocationPropPlacement {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub yaw: f32
+    pub mesh_id: u32
+    pub nb_mat_slot: u32
+    pub mat: OpenPbrMaterial
+    pub collider_radius: f32
+    pub is_solid: bool
+    pub is_destructible_cover: bool
+    pub is_skyline: bool
+    pub is_water_plane: bool
+    pub is_landmark: bool
+    pub light_r: f32
+    pub light_g: f32
+    pub light_b: f32
+    pub light_intensity: f32
+    pub light_radius: f32
+}
+
+/// Complete 1-call Wave 9 open-world `512m × 512m` location bundle.
+pub struct LocationSceneBundle {
+    pub biome: BiomeKind
+    pub scene: ResolvedScene
+    pub lint: LintReport
+    pub props: Vec<LocationPropPlacement>
+    pub hero_spawn: pora_math.Vec3
+    pub arena_half_m: f32
+    pub water_level_y: f32
+    pub campfire_positions: Vec<pora_math.Vec3>
+    pub monolith_positions: Vec<pora_math.Vec3>
+    pub landmark_positions: Vec<pora_math.Vec3>
+    pub cover_positions: Vec<pora_math.Vec3>
+    pub skyline_count: u32
+}
+
+/// Weather-driven sky, sun, VSM shadow ortho, atmospheric fog, SSR, god-ray & RCAS uniforms.
+/// Name retained as `CourtyardLightingUniforms` for clean Phase 9.5 `ArenaGame` integration.
+pub struct CourtyardLightingUniforms {
+    pub sun_dir: pora_math.Vec3
+    pub sun_vp: pora_math.Mat4
+    pub sun_dir_intensity: simd<f32, 4>
+    pub sun_color_ambient: simd<f32, 4>
+    pub sky_zenith_fog: simd<f32, 4>
+    pub sky_horizon_exp: simd<f32, 4>
+    pub ground_color: pora_math.Vec3
+    pub post_params: simd<f32, 4>
+    pub ssr_strength: f32
+    pub packed_godray_sharpen: f32
+    pub wetness: f32
+}
+
+/// Default storm-twilight sun-shaft lighting preset for `AshenHighlands`.
+pub fn ashen_highlands_default_mutation() -> SceneMutationConfig {
+    SceneMutationConfig {
+        weather: .StormDusk,
+        sun_azimuth_deg: -48.0f32,
+        sun_elevation_deg: 17.5f32,
+        fog_density: 0.0042f32,
+        exposure_ev: 1.12f32,
+        bloom_intensity: 0.30f32,
+        ssr_strength: 0.62f32,
+        wetness: 0.42f32,
+        godray_strength: 0.78f32,
+        sharpen_strength: 0.38f32,
+        cam_yaw_offset_deg: 0.0f32,
+        cam_pitch_offset_deg: 0.0f32,
+        cam_zoom_scale: 1.0f32,
+        blast_cover_mask: 0u32,
+    }
+}
+
+/// Default misty emerald-indigo twilight mirror-water preset for `SunkenMire`.
+pub fn sunken_mire_default_mutation() -> SceneMutationConfig {
+    SceneMutationConfig {
+        weather: .OvercastRain,
+        sun_azimuth_deg: -28.0f32,
+        sun_elevation_deg: 21.0f32,
+        fog_density: 0.0068f32,
+        exposure_ev: 1.16f32,
+        bloom_intensity: 0.36f32,
+        ssr_strength: 0.98f32,
+        wetness: 1.00f32,
+        godray_strength: 0.52f32,
+        sharpen_strength: 0.36f32,
+        cam_yaw_offset_deg: 0.0f32,
+        cam_pitch_offset_deg: 0.0f32,
+        cam_zoom_scale: 1.0f32,
+        blast_cover_mask: 0u32,
+    }
+}
+
+pub fn default_mutation_for_biome(biome: BiomeKind) -> SceneMutationConfig {
+    match biome {
+        .AshenHighlands => ashen_highlands_default_mutation()
+        .SunkenMire => sunken_mire_default_mutation()
+    }
+}
+
+/// Resolves biome-aware sun, VSM ortho, volumetric mist/sky, ground bounce, SSR & wetness uniforms.
+pub fn resolve_biome_lighting(biome: BiomeKind, cfg_in: SceneMutationConfig) -> CourtyardLightingUniforms {
+    let c = cfg_in.clamped()
+    let sun_dir = c.sun_direction().normalize_or_zero()
+    let sun_eye = sun_dir.scale(68.0f32)
+    let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-48.0f32, 48.0f32, -48.0f32, 48.0f32, 1.0f32, 160.0f32)
+    let sun_vp = sun_proj.mul(sun_view)
+
+    let (sr, sg, sb, si, amb, zr, zg, zb, hr, hg, hb, gr, gg, gb, falloff, bthr) = if biome == .AshenHighlands {
+        let atm = c.weather.atmosphere()
+        let (gr0, gg0, gb0, fl0, bt0) = match c.weather {
+            .StormDusk => (0.042f32, 0.048f32, 0.040f32, 0.14f32, 1.14f32)
+            .BloodEclipse => (0.062f32, 0.022f32, 0.020f32, 0.12f32, 1.06f32)
+            .OvercastRain => (0.032f32, 0.044f32, 0.046f32, 0.10f32, 1.22f32)
+            .AshDawn => (0.056f32, 0.048f32, 0.036f32, 0.14f32, 1.10f32)
+        }
+        (
+            atm.sun_color_r, atm.sun_color_g, atm.sun_color_b, atm.sun_intensity, atm.ambient_strength,
+            atm.sky_zenith_r, atm.sky_zenith_g, atm.sky_zenith_b,
+            atm.sky_horizon_r, atm.sky_horizon_g, atm.sky_horizon_b,
+            gr0, gg0, gb0, fl0, bt0,
+        )
+    } else {
+        // Sunken Obsidian Mire: misty emerald-indigo twilight sky & cool turquoise bounce
+        match c.weather {
+            .BloodEclipse => (
+                0.72f32, 0.44f32, 0.58f32, 1.85f32, 0.22f32,
+                0.020f32, 0.030f32, 0.058f32,
+                0.082f32, 0.118f32, 0.155f32,
+                0.016f32, 0.046f32, 0.052f32,
+                0.105f32, 1.06f32,
+            )
+            .AshDawn => (
+                0.56f32, 0.88f32, 0.82f32, 2.25f32, 0.27f32,
+                0.016f32, 0.048f32, 0.072f32,
+                0.068f32, 0.188f32, 0.195f32,
+                0.014f32, 0.062f32, 0.064f32,
+                0.110f32, 1.08f32,
+            )
+            .StormDusk => (
+                0.42f32, 0.78f32, 0.86f32, 1.95f32, 0.25f32,
+                0.014f32, 0.038f32, 0.074f32,
+                0.042f32, 0.140f32, 0.175f32,
+                0.012f32, 0.052f32, 0.060f32,
+                0.105f32, 1.08f32,
+            )
+            .OvercastRain => (
+                0.46f32, 0.84f32, 0.86f32, 1.82f32, 0.28f32,
+                0.012f32, 0.042f32, 0.070f32,
+                0.046f32, 0.160f32, 0.182f32,
+                0.012f32, 0.058f32, 0.062f32,
+                0.095f32, 1.06f32,
+            )
+        }
+    }
+
+    CourtyardLightingUniforms {
+        sun_dir,
+        sun_vp,
+        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, si]),
+        sun_color_ambient: std.simd.f32x4.from_array([sr, sg, sb, amb]),
+        sky_zenith_fog: std.simd.f32x4.from_array([zr, zg, zb, c.fog_density]),
+        sky_horizon_exp: std.simd.f32x4.from_array([hr, hg, hb, c.exposure_ev]),
+        ground_color: pora_math.Vec3.new(gr, gg, gb),
+        post_params: std.simd.f32x4.from_array([c.exposure_ev, bthr, c.bloom_intensity, falloff]),
+        ssr_strength: c.ssr_strength,
+        packed_godray_sharpen: c.packed_godray_sharpen(),
+        wetness: c.wetness,
+    }
+}
+
+pub fn resolve_courtyard_lighting(cfg_in: SceneMutationConfig) -> CourtyardLightingUniforms {
+    resolve_biome_lighting(.AshenHighlands, cfg_in)
+}
+
+/// Zero-alloc helper applying biome lighting & `SceneMutationConfig` directly onto `FrameUniforms`.
+pub fn apply_biome_mutation_to_uniforms(
+    mut u: pora_rhi.FrameUniforms,
+    biome: BiomeKind,
+    cfg: SceneMutationConfig,
+    diag: pora_rhi.DiagnosticMode,
+) {
+    let lit = resolve_biome_lighting(biome, cfg)
+    u.sun_vp_col0 = lit.sun_vp.c0.to_simd4()
+    u.sun_vp_col1 = lit.sun_vp.c1.to_simd4()
+    u.sun_vp_col2 = lit.sun_vp.c2.to_simd4()
+    u.sun_vp_col3 = lit.sun_vp.c3.to_simd4()
+    u.sun_dir_intensity = lit.sun_dir_intensity
+    u.sun_color_ambient = lit.sun_color_ambient
+    u.sky_zenith_fog = lit.sky_zenith_fog
+    u.sky_horizon_exp = lit.sky_horizon_exp
+    u.ground_color_mode = std.simd.f32x4.from_array([lit.ground_color.x, lit.ground_color.y, lit.ground_color.z, diag.to_f32()])
+    u.post_params = lit.post_params
+    let r0 = std.simd.f32x4.to_array(u.reserved0)
+    u.reserved0 = std.simd.f32x4.from_array([lit.ssr_strength, lit.packed_godray_sharpen, r0[2], r0[3]])
+}
+
+pub fn apply_mutation_to_uniforms(
+    mut u: pora_rhi.FrameUniforms,
+    cfg: SceneMutationConfig,
+    diag: pora_rhi.DiagnosticMode,
+) {
+    apply_biome_mutation_to_uniforms(mut u, .AshenHighlands, cfg, diag)
+}
+
+/// Terrain-aware camera mutation keeping eye >= 2.2m above ground & water plane.
+pub fn apply_camera_mutation_on_terrain(
+    base_eye: pora_math.Vec3,
+    target: pora_math.Vec3,
+    cfg_in: SceneMutationConfig,
+    biome_id: u32,
+) -> pora_math.Vec3 {
+    let c = cfg_in.clamped()
+    let off = base_eye.sub(target)
+    let dist = std.f32.max(2.5f32, off.len() * c.cam_zoom_scale)
+    let horiz = std.f32.max(0.25f32, std.f32.sqrt(off.x * off.x + off.z * off.z))
+    let deg2rad = 0.0174532925f32
+    let base_yaw = std.f32.atan2(off.x, off.z)
+    let base_pitch = std.f32.atan2(off.y, horiz)
+    let yaw = base_yaw + c.cam_yaw_offset_deg * deg2rad
+    let pitch = std.f32.clamp(base_pitch + c.cam_pitch_offset_deg * deg2rad, 0.14f32, 1.38f32)
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let (sp, cp) = std.f32.sin_cos(pitch)
+    let ex = target.x + sy * cp * dist
+    let ez = target.z + cy * cp * dist
+    let floor_y = std.f32.max(pora_math.terrain_height(biome_id, ex, ez), pora_math.terrain_water_level(biome_id))
+    pora_math.Vec3.new(ex, std.f32.max(floor_y + 2.2f32, target.y + sp * dist), ez)
+}
+
+pub fn apply_camera_mutation(
+    base_eye: pora_math.Vec3,
+    target: pora_math.Vec3,
+    cfg_in: SceneMutationConfig,
+) -> pora_math.Vec3 {
+    apply_camera_mutation_on_terrain(base_eye, target, cfg_in, pora_math.BIOME_ASHEN_HIGHLANDS)
+}
+
+// =============================================================================
+// Wave 9 Open-World SDF Occluder Packer (32B `SdfOccluderGpu`, 0 heap allocs)
+// =============================================================================
+
+/// Lightweight world-space actor capsule proxy for SW SDF RT shadows & mirror reflections (24B, `Copy`).
+@derive(Copy, Eq)
+pub struct SdfActorProxy {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub radius: f32
+    pub half_height: f32
+    pub mat_hint: f32
+}
+
+pub fn SdfActorProxy.hero(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 0.96f32, z, radius: 0.44f32, half_height: 0.96f32, mat_hint: 0.48f32 }
+}
+
+pub fn SdfActorProxy.ash_stalker(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 0.69f32, z, radius: 0.36f32, half_height: 0.69f32, mat_hint: 0.40f32 }
+}
+
+pub fn SdfActorProxy.dread_ravager(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 1.12f32, z, radius: 0.56f32, half_height: 1.12f32, mat_hint: 0.44f32 }
+}
+
+pub fn SdfActorProxy.brimstone_colossus(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 2.10f32, z, radius: 1.15f32, half_height: 2.10f32, mat_hint: 0.72f32 }
+}
+
+pub fn SdfActorProxy.mire_wraith(x: f32, y: f32, z: f32) -> SdfActorProxy {
+    SdfActorProxy { x, y: y + 1.09f32, z, radius: 0.42f32, half_height: 1.09f32, mat_hint: 0.86f32 }
+}
+
+@inline priv fn make_sdf_box(
+    cx: f32, cy: f32, cz: f32,
+    hx_in: f32, hy_in: f32, hz_in: f32,
+    mat_hint: f32,
+) -> pora_rhi.SdfOccluderGpu {
+    let hx = std.f32.max(hx_in, 0.05f32)
+    let hy = std.f32.max(hy_in, 0.05f32)
+    let hz = std.f32.max(hz_in, 0.05f32)
+    let bound_r = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+    pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.from_array([cx, cy, cz, bound_r]),
+        half_extents_kind: std.simd.f32x4.from_array([hx, hy, hz, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_BOX, mat_hint)]),
+    }
+}
+
+@inline priv fn make_sdf_cyl_y(
+    cx: f32, cy: f32, cz: f32,
+    rad_in: f32, hy_in: f32,
+    mat_hint: f32,
+) -> pora_rhi.SdfOccluderGpu {
+    let r = std.f32.max(rad_in, 0.05f32)
+    let hy = std.f32.max(hy_in, 0.05f32)
+    let bound_r = std.f32.sqrt(r * r + hy * hy)
+    pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.from_array([cx, cy, cz, bound_r]),
+        half_extents_kind: std.simd.f32x4.from_array([r, hy, r, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_CYLINDER_Y, mat_hint)]),
+    }
+}
+
+@inline priv fn make_sdf_capsule_y(
+    cx: f32, cy: f32, cz: f32,
+    rad_in: f32, hy_in: f32,
+    mat_hint: f32,
+) -> pora_rhi.SdfOccluderGpu {
+    let r = std.f32.max(rad_in, 0.05f32)
+    let hy = std.f32.max(hy_in, r)
+    let bound_r = std.f32.max(r, hy)
+    pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.from_array([cx, cy, cz, bound_r]),
+        half_extents_kind: std.simd.f32x4.from_array([r, hy, r, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_CAPSULE_Y, mat_hint)]),
+    }
+}
+
+@inline priv fn push_sdf(
+    mut out: [pora_rhi.SdfOccluderGpu],
+    mut cursor: u32,
+    limit: u32,
+    occ: pora_rhi.SdfOccluderGpu,
+) {
+    if cursor < limit {
+        out[cursor.to_u64()] = occ
+        cursor += 1u32
+    }
+}
+
+@inline priv fn rotated_box_half_xz(sx: f32, sz: f32, yaw: f32) -> (f32, f32) {
+    let (sn, cs) = std.f32.sin_cos(yaw)
+    let ac = std.f32.abs(cs)
+    let asn = std.f32.abs(sn)
+    let diag = std.f32.abs(2.0f32 * sn * cs)
+    let shrink = 1.0f32 - 0.16f32 * diag
+    let hx = (sx * 0.5f32 * ac + sz * 0.5f32 * asn) * shrink
+    let hz = (sx * 0.5f32 * asn + sz * 0.5f32 * ac) * shrink
+    (std.f32.max(hx, 0.20f32), std.f32.max(hz, 0.20f32))
+}
+
+/// Zero-alloc Wave 9 open-world SDF occluder packer (`<= MAX_SDF_OCCLUDERS = 128`).
+/// Prioritizes landmarks, aqueduct arches (twin piers + lintel), bioluminescent monoliths,
+/// campfires, shrine pillars, cliff crags, trees, boulders, and active actors; skips terrain & water.
+pub fn collect_location_sdf_occluders(
+    biome: BiomeKind,
+    props: [LocationPropPlacement],
+    intact_cover_mask: u32,
+    actors: [SdfActorProxy],
+    mut out: [pora_rhi.SdfOccluderGpu],
+) -> u32 {
+    let is_mire = biome == .SunkenMire
+    let limit = std.num.min(out.len().to_u32(), pora_rhi.MAX_SDF_OCCLUDERS)
+    if limit == 0u32 { return 0u32 }
+    // Reserve tail budget for live actors so characters always cast SDF shadows & reflections!
+    let actor_reserve = std.num.min(actors.len().to_u32(), limit / 4u32)
+    let prop_limit = limit - actor_reserve
+
+    let cursor: u32 = 0u32
+    let cover_idx: u32 = 0u32
+    let rock_hint = if is_mire { 0.22f32 } else { 0.26f32 }
+    let arch_hint = if is_mire { 0.24f32 } else { 0.28f32 }
+
+    for i in 0..props.len() {
+        if cursor >= prop_limit { break }
+        let p = props[i]
+        if p.is_skyline || p.is_water_plane { continue }
+        if p.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE
+            || p.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER
+            || p.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE
+            || p.mesh_id == pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE
+            || p.mesh_id == pora_rhi.W9_MESH_ID_SWAYING_GRASS_REEDS
+        {
+            continue
+        }
+
+        if p.is_destructible_cover {
+            let bit = if cover_idx < 32u32 { 1u32 << cover_idx } else { 0u32 }
+            cover_idx += 1u32
+            if bit != 0u32 && (intact_cover_mask & bit) == 0u32 { continue }
+            let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, rock_hint))
+            continue
+        }
+
+        if p.mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH {
+            let r = std.f32.max(p.sx, p.sz) * 0.36f32
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.90f32))
+        } else if p.mesh_id == pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH {
+            let r = std.f32.max(p.sx, p.sz) * 0.45f32
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.45f32, 0.72f32))
+        } else if p.mesh_id == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR {
+            let r = std.f32.max(p.sx, p.sz) * 0.40f32
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, arch_hint))
+        } else if p.mesh_id == pora_rhi.W9_MESH_ID_GNARLED_PINE_TREE || p.mesh_id == pora_rhi.W9_MESH_ID_SWAMP_CYPRESS_TREE {
+            let trunk_r = std.f32.max(0.32f32, std.f32.min(p.sx, p.sz) * 0.14f32)
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, trunk_r, p.sy * 0.48f32, 0.18f32))
+        } else if p.mesh_id == pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH {
+            let (sn, cs) = std.f32.sin_cos(p.yaw)
+            let pier_off = p.sx * 0.375f32
+            let pier_h = p.sy * 0.65f32
+            let pier_y = p.cy - p.sy * 0.5f32 + pier_h * 0.5f32
+            let (phx, phz) = rotated_box_half_xz(p.sx * 0.22f32, p.sz * 0.88f32, p.yaw)
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_box(p.cx - cs * pier_off, pier_y, p.cz + sn * pier_off, phx, pier_h * 0.5f32, phz, arch_hint))
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_box(p.cx + cs * pier_off, pier_y, p.cz - sn * pier_off, phx, pier_h * 0.5f32, phz, arch_hint))
+            let lintel_h = p.sy * 0.25f32
+            let lintel_y = p.cy + p.sy * 0.5f32 - lintel_h * 0.5f32
+            let (lhx, lhz) = rotated_box_half_xz(p.sx * 0.88f32, p.sz * 0.82f32, p.yaw)
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_box(p.cx, lintel_y, p.cz, lhx, lintel_h * 0.5f32, lhz, arch_hint))
+        } else if p.mesh_id == pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE || p.mesh_id == pora_rhi.W9_MESH_ID_BOULDER_CLUSTER {
+            let (hx, hz) = rotated_box_half_xz(p.sx * 0.80f32, p.sz * 0.80f32, p.yaw)
+            push_sdf(mut out, mut cursor, prop_limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.44f32, hz, rock_hint))
+        }
+    }
+
+    for ai in 0..actors.len() {
+        if cursor >= limit { break }
+        let a = actors[ai]
+        if a.radius <= 0.0f32 || a.half_height <= 0.0f32 { continue }
+        push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(a.x, a.y, a.z, a.radius, a.half_height, a.mat_hint))
+    }
+
+    cursor
+}
+
+/// CPU mirror of `shaders/pora_common.slang`'s `eval_sdf_occluder` for deterministic tests.
+pub fn eval_sdf_occluder_cpu(p: pora_math.Vec3, occ: pora_rhi.SdfOccluderGpu) -> f32 {
+    let cr = std.simd.f32x4.to_array(occ.center_radius)
+    let hk = std.simd.f32x4.to_array(occ.half_extents_kind)
+    let dx = p.x - cr[0]; let dy = p.y - cr[1]; let dz = p.z - cr[2]
+    let hx = std.f32.max(hk[0], 0.01f32)
+    let hy = std.f32.max(hk[1], 0.01f32)
+    let hz = std.f32.max(hk[2], 0.01f32)
+    let kind = if hk[3] < 0.0f32 { 0u32 } else { std.f32.floor(hk[3]).to_u32() & 3u32 }
+
+    if kind == pora_rhi.SDF_KIND_CYLINDER_Y {
+        let qx = std.f32.sqrt(dx * dx + dz * dz) - hx
+        let qy = std.f32.abs(dy) - hy
+        let ox = std.f32.max(qx, 0.0f32)
+        let oy = std.f32.max(qy, 0.0f32)
+        return std.f32.min(std.f32.max(qx, qy), 0.0f32) + std.f32.sqrt(ox * ox + oy * oy)
+    }
+    if kind == pora_rhi.SDF_KIND_SPHERE {
+        return std.f32.sqrt(dx * dx + dy * dy + dz * dz) - hx
+    }
+    if kind == pora_rhi.SDF_KIND_CAPSULE_Y {
+        let seg = std.f32.max(hy - hx, 0.0f32)
+        let cy = dy - std.f32.clamp(dy, -seg, seg)
+        return std.f32.sqrt(dx * dx + cy * cy + dz * dz) - hx
+    }
+    let qbx = std.f32.abs(dx) - hx
+    let qby = std.f32.abs(dy) - hy
+    let qbz = std.f32.abs(dz) - hz
+    let ox = std.f32.max(qbx, 0.0f32)
+    let oy = std.f32.max(qby, 0.0f32)
+    let oz = std.f32.max(qbz, 0.0f32)
+    std.f32.sqrt(ox * ox + oy * oy + oz * oz) + std.f32.min(std.f32.max(qbx, std.f32.max(qby, qbz)), 0.0f32)
+}
+
+/// Extracts campfire hearth flame anchors or glowing bioluminescent monolith anchors for GPU particle VFX.
+pub fn collect_emitter_anchors(props: [LocationPropPlacement], biome: BiomeKind) -> Vec<pora_math.Vec3> {
+    let out = Vec.with_capacity<pora_math.Vec3>(8u64)
+    let target_mesh = if biome == .SunkenMire {
+        pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH
+    } else {
+        pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH
+    }
+    for i in 0..props.len() {
+        if out.len() >= 8u64 { break }
+        let p = props[i]
+        if p.mesh_id == target_mesh {
+            let y_off = if biome == .SunkenMire { p.sy * 0.35f32 } else { p.sy * 0.48f32 }
+            out.push(pora_math.Vec3.new(p.cx, p.cy + y_off, p.cz))
+        }
+    }
+    out
+}

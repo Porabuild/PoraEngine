@@ -1,54 +1,67 @@
-/// Pure-Blood Skeletal Rigging, Hierarchical Forward Kinematics, Dual-Quaternion Skinning,
-/// Linear-Blend Matrix Skinning, and Zero-Alloc GPU Bone Palette Packing (`pora_anim`).
+/// Pure-Blood Wave 9 Skeletal Rigging, 16-Joint Hero & 12-Joint Organic Enemy Skeletons,
+/// Hierarchical Forward Kinematics, Dual-Quaternion Skinning, Exponential-Map Algebra,
+/// and Zero-Alloc GPU Bone Palette Packing (`pora_anim`).
 ///
 /// Global invariants:
 /// - 100% Pure Blood (`caps: []`, zero C FFI) — compiles to WASM32 and runs in Blood VM fuzzing.
+/// - Zero `@derive(Show)` and zero `std.json` in Wave 9 runtime code paths.
 /// - Right-handed, Y-up, -Z forward, 1 unit = 1 meter.
 /// - All pose evaluation, blending, and GPU bone-palette packing paths execute with 0 heap allocs.
 namespace pora_anim
 
-pub const MAX_RIG_JOINTS: u32 = 12u32
+pub const MAX_RIG_JOINTS: u32 = 16u32
 
-// Canonical shared biped joint indices `0..8` across all 3 combat archetypes:
-pub const JOINT_PELVIS: u32 = 0u32
-pub const JOINT_SPINE: u32 = 1u32
-pub const JOINT_HEAD: u32 = 2u32
-pub const JOINT_L_ARM: u32 = 3u32
-pub const JOINT_R_ARM: u32 = 4u32
-pub const JOINT_L_THIGH: u32 = 5u32
-pub const JOINT_L_SHIN: u32 = 6u32
-pub const JOINT_R_THIGH: u32 = 7u32
-pub const JOINT_R_SHIN: u32 = 8u32
+// Frozen Phase 9.0.1 16-Joint Hero Rig Constants (mirrored 1:1 from `pora_rhi`)
+pub const HERO_JOINT_COUNT: u32 = pora_rhi.W9_HERO_JOINT_COUNT
+pub const JOINT_PELVIS: u32 = pora_rhi.W9_JOINT_PELVIS
+pub const JOINT_SPINE_LOWER: u32 = pora_rhi.W9_JOINT_SPINE_LOWER
+pub const JOINT_SPINE_UPPER: u32 = pora_rhi.W9_JOINT_SPINE_UPPER
+pub const JOINT_HEAD: u32 = pora_rhi.W9_JOINT_HEAD
+pub const JOINT_L_UPPER_ARM: u32 = pora_rhi.W9_JOINT_L_UPPER_ARM
+pub const JOINT_L_FOREARM: u32 = pora_rhi.W9_JOINT_L_FOREARM
+pub const JOINT_R_UPPER_ARM: u32 = pora_rhi.W9_JOINT_R_UPPER_ARM
+pub const JOINT_R_FOREARM: u32 = pora_rhi.W9_JOINT_R_FOREARM
+pub const JOINT_L_THIGH: u32 = pora_rhi.W9_JOINT_L_THIGH
+pub const JOINT_L_SHIN: u32 = pora_rhi.W9_JOINT_L_SHIN
+pub const JOINT_L_FOOT: u32 = pora_rhi.W9_JOINT_L_FOOT
+pub const JOINT_R_THIGH: u32 = pora_rhi.W9_JOINT_R_THIGH
+pub const JOINT_R_SHIN: u32 = pora_rhi.W9_JOINT_R_SHIN
+pub const JOINT_R_FOOT: u32 = pora_rhi.W9_JOINT_R_FOOT
+pub const JOINT_R_WEAPON_SOCKET: u32 = pora_rhi.W9_JOINT_R_WEAPON_SOCKET
+pub const JOINT_L_WEAPON_SOCKET: u32 = pora_rhi.W9_JOINT_L_WEAPON_SOCKET
 
-// Archetype-specific distal joints `9..11`:
-pub const JOINT_HERO_WEAPON: u32 = 9u32
-pub const JOINT_HERO_L_FOOT: u32 = 10u32
-pub const JOINT_HERO_R_FOOT: u32 = 11u32
-pub const HERO_JOINT_COUNT: u32 = 12u32
+// Frozen Phase 9.0.1 12-Joint Organic Enemy Rig Constants (mirrored 1:1 from `pora_rhi`)
+pub const ENEMY_JOINT_COUNT: u32 = pora_rhi.W9_ENEMY_JOINT_COUNT
+pub const EJOINT_PELVIS: u32 = pora_rhi.W9_EJOINT_PELVIS
+pub const EJOINT_SPINE: u32 = pora_rhi.W9_EJOINT_SPINE
+pub const EJOINT_HEAD: u32 = pora_rhi.W9_EJOINT_HEAD
+pub const EJOINT_L_UPPER_ARM: u32 = pora_rhi.W9_EJOINT_L_UPPER_ARM
+pub const EJOINT_L_FOREARM: u32 = pora_rhi.W9_EJOINT_L_FOREARM
+pub const EJOINT_R_UPPER_ARM: u32 = pora_rhi.W9_EJOINT_R_UPPER_ARM
+pub const EJOINT_R_FOREARM: u32 = pora_rhi.W9_EJOINT_R_FOREARM
+pub const EJOINT_L_THIGH: u32 = pora_rhi.W9_EJOINT_L_THIGH
+pub const EJOINT_L_SHIN: u32 = pora_rhi.W9_EJOINT_L_SHIN
+pub const EJOINT_R_THIGH: u32 = pora_rhi.W9_EJOINT_R_THIGH
+pub const EJOINT_R_SHIN: u32 = pora_rhi.W9_EJOINT_R_SHIN
+pub const EJOINT_JAW_TAIL: u32 = pora_rhi.W9_EJOINT_JAW_TAIL
 
-pub const JOINT_SWARM_L_CLAW: u32 = 9u32
-pub const JOINT_SWARM_R_CLAW: u32 = 10u32
-pub const SWARM_JOINT_COUNT: u32 = 11u32
-
-pub const JOINT_BRUTE_L_GAUNTLET: u32 = 9u32
-pub const JOINT_BRUTE_R_GAUNTLET: u32 = 10u32
-pub const BRUTE_JOINT_COUNT: u32 = 11u32
-
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum ArchetypeKind {
-    VanguardHero
-    BlightSwarm
-    MagmaBrute
+    Hero
+    AshStalker
+    DreadRavager
+    BrimstoneColossus
+    MireWraith
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum SkinMode {
     DualQuat
     LinearBlendMatrix
 }
 
 // =============================================================================
-// Pure-Blood Quaternion & Volume-Preserving Dual-Quaternion Algebra
+// Pure-Blood Quaternion, Exponential-Map & Dual-Quaternion Algebra
 // =============================================================================
 
 @inline pub fn quat_dot(a: pora_math.Quat, b: pora_math.Quat) -> f32 {
@@ -101,7 +114,7 @@ pub fn quat_rotate_vec3(q: pora_math.Quat, v: pora_math.Vec3) -> pora_math.Vec3 
     v.add(t.scale(q.w)).add(qv.cross(t))
 }
 
-/// Constructs a unit quaternion from intrinsic Y-X-Z / extrinsic Z-X-Y Euler angles (pitch X, yaw Y, roll Z).
+/// Constructs a unit quaternion from intrinsic Y-X-Z Euler angles (pitch X, yaw Y, roll Z).
 pub fn quat_from_euler_xyz(pitch_x: f32, yaw_y: f32, roll_z: f32) -> pora_math.Quat {
     let (sp, cp) = det_sin_cos(pitch_x * 0.5f32)
     let (sy, cy) = det_sin_cos(yaw_y * 0.5f32)
@@ -112,7 +125,44 @@ pub fn quat_from_euler_xyz(pitch_x: f32, yaw_y: f32, roll_z: f32) -> pora_math.Q
     quat_normalize(quat_mul(qy, quat_mul(qx, qz)))
 }
 
-/// Shortest-arc unit quaternion rotating `from_dir` onto `to_dir` (100% NaN-safe for parallel & anti-parallel vectors).
+/// Hemisphere-aligned shortest-arc rotation vector (`axis * angle`, radians) via exponential map log.
+pub fn quat_log(q_in: pora_math.Quat) -> pora_math.Vec3 {
+    let qn = quat_normalize(q_in)
+    let q = if qn.w < 0.0f32 { quat_neg(qn) } else { qn }
+    let v_len = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
+    if v_len < 1.0e-6f32 {
+        return pora_math.Vec3.new(q.x * 2.0f32, q.y * 2.0f32, q.z * 2.0f32)
+    }
+    let scale = (2.0f32 * std.f32.atan2(v_len, q.w)) / v_len
+    pora_math.Vec3.new(q.x * scale, q.y * scale, q.z * scale)
+}
+
+/// Converts a rotation vector (`axis * angle`, radians) into a unit quaternion via exponential map.
+pub fn quat_exp(rot_vec: pora_math.Vec3) -> pora_math.Quat {
+    if !rot_vec.is_finite() {
+        return pora_math.QUAT_IDENTITY
+    }
+    let theta = rot_vec.len()
+    let half = theta * 0.5f32
+    if half < 1.0e-6f32 {
+        return quat_normalize(pora_math.Quat {
+            x: rot_vec.x * 0.5f32,
+            y: rot_vec.y * 0.5f32,
+            z: rot_vec.z * 0.5f32,
+            w: 1.0f32,
+        })
+    }
+    let (s, c) = det_sin_cos(half)
+    let scale = s / theta
+    quat_normalize(pora_math.Quat {
+        x: rot_vec.x * scale,
+        y: rot_vec.y * scale,
+        z: rot_vec.z * scale,
+        w: c,
+    })
+}
+
+/// Shortest-arc unit quaternion rotating `from_dir` onto `to_dir` (100% NaN-safe).
 pub fn quat_from_to(from_dir: pora_math.Vec3, to_dir: pora_math.Vec3) -> pora_math.Quat {
     let a = from_dir.normalize_or_zero()
     let b = to_dir.normalize_or_zero()
@@ -161,12 +211,14 @@ pub fn quat_slerp(a_in: pora_math.Quat, b_in: pora_math.Quat, t_in: f32) -> pora
         return quat_nlerp(a, b, t)
     }
     let theta = std.f32.acos(dot_pos)
-    let sin_t = std.f32.sin(theta)
+    let (sin_t, _) = det_sin_cos(theta)
     if sin_t < 1.0e-6f32 {
         return quat_nlerp(a, b, t)
     }
-    let w0 = std.f32.sin((1.0f32 - t) * theta) / sin_t
-    let w1 = std.f32.sin(t * theta) / sin_t
+    let (s0, _) = det_sin_cos((1.0f32 - t) * theta)
+    let (s1, _) = det_sin_cos(t * theta)
+    let w0 = s0 / sin_t
+    let w1 = s1 / sin_t
     quat_normalize(pora_math.Quat {
         x: a.x * w0 + b.x * w1,
         y: a.y * w0 + b.y * w1,
@@ -176,7 +228,7 @@ pub fn quat_slerp(a_in: pora_math.Quat, b_in: pora_math.Quat, t_in: f32) -> pora
 }
 
 /// Volume-preserving rigid Dual-Quaternion (`real + ε * dual`, 32 bytes, Copy).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct DualQuat {
     pub real: pora_math.Quat
     pub dual: pora_math.Quat
@@ -189,7 +241,6 @@ pub fn DualQuat.identity() -> DualQuat {
     }
 }
 
-/// Constructs a unit `DualQuat` from rotation `rot` and translation `trans`.
 pub fn DualQuat.from_rot_trans(rot: pora_math.Quat, trans: pora_math.Vec3) -> DualQuat {
     let r = quat_normalize(rot)
     let dx = 0.5f32 * (trans.x * r.w + trans.y * r.z - trans.z * r.y)
@@ -218,7 +269,6 @@ pub fn DualQuat.to_gpu(dq: DualQuat) -> pora_rhi.DualQuatGpu {
     }
 }
 
-/// Normalizes a (possibly linearly blended) dual quaternion so `|real| == 1` and `dot(real, dual) == 0`.
 pub fn DualQuat.normalize(dq: DualQuat) -> DualQuat {
     let n2 = quat_norm_sq(dq.real)
     if n2 < 1.0e-12f32 || !std.f32.is_finite(n2) {
@@ -237,14 +287,12 @@ pub fn DualQuat.normalize(dq: DualQuat) -> DualQuat {
     DualQuat { real: r, dual: d }
 }
 
-/// Rigid composition `a * b` (applies `b`, then `a`).
 pub fn DualQuat.mul(a: DualQuat, b: DualQuat) -> DualQuat {
     let r = quat_mul(a.real, b.real)
     let d = quat_add(quat_mul(a.real, b.dual), quat_mul(a.dual, b.real))
     DualQuat { real: r, dual: d }.normalize()
 }
 
-/// Exact rigid inverse of a unit `DualQuat`.
 pub fn DualQuat.inverse(dq_in: DualQuat) -> DualQuat {
     let dq = dq_in.normalize()
     DualQuat {
@@ -253,7 +301,6 @@ pub fn DualQuat.inverse(dq_in: DualQuat) -> DualQuat {
     }
 }
 
-/// Extracts translation vector `2 * dual * conj(real)`.
 pub fn DualQuat.translation(dq_in: DualQuat) -> pora_math.Vec3 {
     let dq = dq_in.normalize()
     let r = dq.real
@@ -265,19 +312,16 @@ pub fn DualQuat.translation(dq_in: DualQuat) -> pora_math.Vec3 {
     )
 }
 
-/// Transforms a 3D point rigidly by `dq`.
 pub fn DualQuat.transform_point(dq_in: DualQuat, p: pora_math.Vec3) -> pora_math.Vec3 {
     let dq = dq_in.normalize()
     quat_rotate_vec3(dq.real, p).add(dq.translation())
 }
 
-/// Rotates a 3D unit normal by `dq`'s rotation part.
 pub fn DualQuat.transform_normal(dq_in: DualQuat, n: pora_math.Vec3) -> pora_math.Vec3 {
     let dq = dq_in.normalize()
     quat_rotate_vec3(dq.real, n).normalize_or_zero()
 }
 
-/// Shortest-arc hemisphere-aligned dual-quaternion NLERP (DLB for 2 transforms).
 pub fn DualQuat.nlerp(a: DualQuat, b: DualQuat, t_in: f32) -> DualQuat {
     let t = std.f32.clamp(t_in, 0.0f32, 1.0f32)
     let sign = if quat_dot(a.real, b.real) < 0.0f32 { -1.0f32 } else { 1.0f32 }
@@ -298,8 +342,6 @@ pub fn DualQuat.nlerp(a: DualQuat, b: DualQuat, t_in: f32) -> DualQuat {
     DualQuat { real: r, dual: d }.normalize()
 }
 
-/// 4-bone hemisphere-aligned Dual-Quaternion Linear Blending (Kavan et al.) anchored to
-/// the highest-weight bone so 4-influence vertices never suffer hemisphere cancellation or volume collapse.
 pub fn DualQuat.blend4(
     dq0: DualQuat,
     dq1: DualQuat,
@@ -314,7 +356,6 @@ pub fn DualQuat.blend4(
     if wsum <= 1.0e-5f32 {
         return DualQuat.identity()
     }
-    // Anchor hemisphere to dominant influence so opposing rotations stay on shortest arc
     let pivot = dq0.real
     let max_w = w0
     if w1 > max_w { max_w = w1; pivot = dq1.real }
@@ -341,7 +382,6 @@ pub fn DualQuat.blend4(
     DualQuat { real: r, dual: d }.normalize()
 }
 
-/// Converts a `DualQuat` into an exact 48-byte GPU `BoneMatGpu` matching `pora_rhi.DualQuatGpu.to_bone_mat` 1:1.
 pub fn DualQuat.to_bone_mat(dq: DualQuat) -> pora_rhi.BoneMatGpu {
     dq.to_gpu().to_bone_mat()
 }
@@ -391,19 +431,6 @@ pub fn bone_mat_mul(a: pora_rhi.BoneMatGpu, b: pora_rhi.BoneMatGpu) -> pora_rhi.
     }
 }
 
-/// Exact inverse of a rigid orthonormal 3x4 `BoneMatGpu` (`[R^T | -R^T * t]`).
-pub fn bone_mat_inverse_rigid(m: pora_rhi.BoneMatGpu) -> pora_rhi.BoneMatGpu {
-    let r0 = std.simd.f32x4.to_array(m.row0)
-    let r1 = std.simd.f32x4.to_array(m.row1)
-    let r2 = std.simd.f32x4.to_array(m.row2)
-    let tx = r0[3]; let ty = r1[3]; let tz = r2[3]
-    pora_rhi.BoneMatGpu {
-        row0: std.simd.f32x4.from_array([r0[0], r1[0], r2[0], -(r0[0] * tx + r1[0] * ty + r2[0] * tz)]),
-        row1: std.simd.f32x4.from_array([r0[1], r1[1], r2[1], -(r0[1] * tx + r1[1] * ty + r2[1] * tz)]),
-        row2: std.simd.f32x4.from_array([r0[2], r1[2], r2[2], -(r0[2] * tx + r1[2] * ty + r2[2] * tz)]),
-    }
-}
-
 pub fn bone_mat_transform_point(m: pora_rhi.BoneMatGpu, p: pora_math.Vec3) -> pora_math.Vec3 {
     let r0 = std.simd.f32x4.to_array(m.row0)
     let r1 = std.simd.f32x4.to_array(m.row1)
@@ -413,17 +440,6 @@ pub fn bone_mat_transform_point(m: pora_rhi.BoneMatGpu, p: pora_math.Vec3) -> po
         r1[0] * p.x + r1[1] * p.y + r1[2] * p.z + r1[3],
         r2[0] * p.x + r2[1] * p.y + r2[2] * p.z + r2[3],
     )
-}
-
-pub fn bone_mat_transform_normal(m: pora_rhi.BoneMatGpu, n: pora_math.Vec3) -> pora_math.Vec3 {
-    let r0 = std.simd.f32x4.to_array(m.row0)
-    let r1 = std.simd.f32x4.to_array(m.row1)
-    let r2 = std.simd.f32x4.to_array(m.row2)
-    pora_math.Vec3.new(
-        r0[0] * n.x + r0[1] * n.y + r0[2] * n.z,
-        r1[0] * n.x + r1[1] * n.y + r1[2] * n.z,
-        r2[0] * n.x + r2[1] * n.y + r2[2] * n.z,
-    ).normalize_or_zero()
 }
 
 pub fn bone_mat_det3x3(m: pora_rhi.BoneMatGpu) -> f32 {
@@ -436,8 +452,7 @@ pub fn bone_mat_det3x3(m: pora_rhi.BoneMatGpu) -> f32 {
 }
 
 /// Conjugates a character-meter-space `BoneMatGpu` (`y = 0` at ground) into unit-normalized
-/// `[-0.5, +0.5]^3` mesh space (`p_meter = S * p_unit + center_m`) so GPU shaders that multiply
-/// skinned local vertices by `inst.scale_mesh` recover exact millimeter-accurate meter transforms!
+/// `[-0.5, +0.5]^3` mesh space (`p_meter = S * p_unit + center_m`).
 pub fn bone_mat_to_normalized_mesh_space(
     m_meter: pora_rhi.BoneMatGpu,
     mesh_scale: pora_math.Vec3,
@@ -462,21 +477,16 @@ pub fn bone_mat_to_normalized_mesh_space(
     }
 }
 
-/// CPU mirror of `shaders/pora_common.slang`'s `apply_skin_4bones` (4-bone Linear-Blend Skinning).
 pub fn skin_vertex_lbs(
     local_pos: pora_math.Vec3,
     local_norm: pora_math.Vec3,
     sw: pora_rhi.SkinWeightGpu,
     palette: [pora_rhi.BoneMatGpu],
 ) -> (pora_math.Vec3, pora_math.Vec3) {
-    if palette.len() == 0u64 {
-        return (local_pos, local_norm)
-    }
+    if palette.len() == 0u64 { return (local_pos, local_norm) }
     let w = std.simd.f32x4.to_array(sw.weights)
     let wsum = w[0] + w[1] + w[2] + w[3]
-    if wsum <= 1.0e-4f32 {
-        return (local_pos, local_norm)
-    }
+    if wsum <= 1.0e-4f32 { return (local_pos, local_norm) }
     let max_idx = (palette.len() - 1u64).to_u32()
     let b0 = palette[std.num.min(sw.j0, max_idx).to_u64()]
     let b1 = palette[std.num.min(sw.j1, max_idx).to_u64()]
@@ -521,21 +531,16 @@ pub fn skin_vertex_lbs(
     (out_pos, out_norm)
 }
 
-/// 4-bone Volume-Preserving Dual-Quaternion Vertex Skinning (zero candy-wrapper twist collapse!).
 pub fn skin_vertex_dqs(
     local_pos: pora_math.Vec3,
     local_norm: pora_math.Vec3,
     sw: pora_rhi.SkinWeightGpu,
     dq_palette: [DualQuat],
 ) -> (pora_math.Vec3, pora_math.Vec3) {
-    if dq_palette.len() == 0u64 {
-        return (local_pos, local_norm)
-    }
+    if dq_palette.len() == 0u64 { return (local_pos, local_norm) }
     let w = std.simd.f32x4.to_array(sw.weights)
     let wsum = w[0] + w[1] + w[2] + w[3]
-    if wsum <= 1.0e-4f32 {
-        return (local_pos, local_norm)
-    }
+    if wsum <= 1.0e-4f32 { return (local_pos, local_norm) }
     let max_idx = (dq_palette.len() - 1u64).to_u32()
     let dq = DualQuat.blend4(
         dq_palette[std.num.min(sw.j0, max_idx).to_u64()],
@@ -548,10 +553,10 @@ pub fn skin_vertex_dqs(
 }
 
 // =============================================================================
-// Compact Articulated Character Skeletons & Zero-Alloc Forward Kinematics
+// Wave 9 16-Joint Hero & 12-Joint Organic Enemy Skeletons
 // =============================================================================
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct JointPose {
     pub trans: pora_math.Vec3
     pub rot: pora_math.Quat
@@ -561,7 +566,7 @@ pub fn JointPose.identity() -> JointPose {
     JointPose { trans: pora_math.VEC3_ZERO, rot: pora_math.QUAT_IDENTITY }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct JointDesc {
     pub parent: i32
     pub rest_local_pos: pora_math.Vec3
@@ -576,18 +581,27 @@ pub fn JointDesc.empty() -> JointDesc {
     }
 }
 
-/// Compact articulated rig definition (8..12 joints, non-Copy > 64B, zero heap allocations).
+/// Wave 9 articulated rig definition (`12..16` joints, non-Copy, zero heap allocations).
 pub struct Skeleton {
     pub archetype: ArchetypeKind
     pub joint_count: u32
-    pub joints: [JointDesc; 12]
-    pub inv_bind_dq: [DualQuat; 12]
-    pub inv_bind_mat: [pora_rhi.BoneMatGpu; 12]
+    pub joints: [JointDesc; 16]
+    pub inv_bind_dq: [DualQuat; 16]
+    pub inv_bind_mat: [pora_rhi.BoneMatGpu; 16]
     pub mesh_scale: pora_math.Vec3
     pub mesh_center_offset: pora_math.Vec3
     pub foot_sole_offset_y: f32
+    pub spine_lower_joint: u32
+    pub spine_upper_joint: u32
+    pub head_joint: u32
+    pub l_thigh_joint: u32
+    pub l_shin_joint: u32
     pub l_foot_joint: i32
+    pub r_thigh_joint: u32
+    pub r_shin_joint: u32
     pub r_foot_joint: i32
+    pub r_weapon_socket: i32
+    pub l_weapon_socket: i32
     pub l_shin_tip_local: pora_math.Vec3
     pub r_shin_tip_local: pora_math.Vec3
     pub thigh_len: f32
@@ -595,20 +609,20 @@ pub struct Skeleton {
     pub knee_pole_z: f32
 }
 
-/// Caller-owned working buffer for hierarchical FK, blending, and 2-bone IK (zero heap allocations).
+/// Caller-owned working buffer for hierarchical FK, inertialization, and 2-bone terrain IK (0 allocs).
 pub struct SkeletonPose {
     pub joint_count: u32
-    pub local: [JointPose; 12]
-    pub model_dq: [DualQuat; 12]
-    pub skin_dq: [DualQuat; 12]
-    pub skin_mats: [pora_rhi.BoneMatGpu; 12]
+    pub local: [JointPose; 16]
+    pub model_dq: [DualQuat; 16]
+    pub skin_dq: [DualQuat; 16]
+    pub skin_mats: [pora_rhi.BoneMatGpu; 16]
 }
 
 pub fn SkeletonPose.new(skel: Skeleton) -> SkeletonPose {
-    let local: [JointPose; 12] = [JointPose.identity(); 12]
-    let model_dq: [DualQuat; 12] = [DualQuat.identity(); 12]
-    let skin_dq: [DualQuat; 12] = [DualQuat.identity(); 12]
-    let skin_mats: [pora_rhi.BoneMatGpu; 12] = [pora_rhi.BoneMatGpu.identity(); 12]
+    let local: [JointPose; 16] = [JointPose.identity(); 16]
+    let model_dq: [DualQuat; 16] = [DualQuat.identity(); 16]
+    let skin_dq: [DualQuat; 16] = [DualQuat.identity(); 16]
+    let skin_mats: [pora_rhi.BoneMatGpu; 16] = [pora_rhi.BoneMatGpu.identity(); 16]
     for i in 0..skel.joint_count.to_u64() {
         local[i] = JointPose {
             trans: skel.joints[i].rest_local_pos,
@@ -625,7 +639,6 @@ pub fn SkeletonPose.new(skel: Skeleton) -> SkeletonPose {
     }
 }
 
-/// Resets a caller-owned `SkeletonPose` to exact rest/bind pose with 0 heap allocations.
 pub fn SkeletonPose.reset_to_bind(mut pose: SkeletonPose, skel: Skeleton) {
     pose.joint_count = skel.joint_count
     let ident_dq = DualQuat.identity()
@@ -641,23 +654,65 @@ pub fn SkeletonPose.reset_to_bind(mut pose: SkeletonPose, skel: Skeleton) {
     }
 }
 
+/// Computes the exact world-space `(position, rotation)` of `joint_idx` for rigid weapon-socket
+/// attachment (`JOINT_R_WEAPON_SOCKET = 14`, `JOINT_L_WEAPON_SOCKET = 15`) and live XPBD cape anchoring.
+pub fn SkeletonPose.joint_world_transform(
+    pose: SkeletonPose,
+    joint_idx: u32,
+    world_x: f32,
+    world_y: f32,
+    world_z: f32,
+    yaw: f32,
+) -> (pora_math.Vec3, pora_math.Quat) {
+    let idx = std.num.min(joint_idx, std.num.min(pose.joint_count - 1u32, MAX_RIG_JOINTS - 1u32)).to_u64()
+    let (sy, cy) = det_sin_cos(yaw * 0.5f32)
+    let root_rot = pora_math.Quat { x: 0.0f32, y: sy, z: 0.0f32, w: cy }
+    let model_pos = pose.model_dq[idx].translation()
+    let model_rot = pose.model_dq[idx].real
+    let world_pos = quat_rotate_vec3(root_rot, model_pos).add(pora_math.Vec3.new(world_x, world_y, world_z))
+    let world_rot = quat_normalize(quat_mul(root_rot, model_rot))
+    (world_pos, world_rot)
+}
+
+/// Returns the exact world-space rigid `DualQuat` of `joint_idx`.
+pub fn SkeletonPose.joint_world_dq(
+    pose: SkeletonPose,
+    joint_idx: u32,
+    world_x: f32,
+    world_y: f32,
+    world_z: f32,
+    yaw: f32,
+) -> DualQuat {
+    let (p, q) = pose.joint_world_transform(joint_idx, world_x, world_y, world_z, yaw)
+    DualQuat.from_rot_trans(q, p)
+}
+
 priv fn finalize_skeleton(
     archetype: ArchetypeKind,
     joint_count: u32,
-    parents: [i32; 12],
-    rest_model: [pora_math.Vec3; 12],
+    parents: [i32; 16],
+    rest_model: [pora_math.Vec3; 16],
     mesh_scale: pora_math.Vec3,
     mesh_center_offset: pora_math.Vec3,
     foot_sole_offset_y: f32,
+    spine_lower_joint: u32,
+    spine_upper_joint: u32,
+    head_joint: u32,
+    l_thigh_joint: u32,
+    l_shin_joint: u32,
     l_foot_joint: i32,
+    r_thigh_joint: u32,
+    r_shin_joint: u32,
     r_foot_joint: i32,
+    r_weapon_socket: i32,
+    l_weapon_socket: i32,
     l_shin_tip_local: pora_math.Vec3,
     r_shin_tip_local: pora_math.Vec3,
     knee_pole_z: f32,
 ) -> Skeleton {
-    let joints: [JointDesc; 12] = [JointDesc.empty(); 12]
-    let inv_bind_dq: [DualQuat; 12] = [DualQuat.identity(); 12]
-    let inv_bind_mat: [pora_rhi.BoneMatGpu; 12] = [pora_rhi.BoneMatGpu.identity(); 12]
+    let joints: [JointDesc; 16] = [JointDesc.empty(); 16]
+    let inv_bind_dq: [DualQuat; 16] = [DualQuat.identity(); 16]
+    let inv_bind_mat: [pora_rhi.BoneMatGpu; 16] = [pora_rhi.BoneMatGpu.identity(); 16]
 
     for i in 0..joint_count.to_u64() {
         let p = parents[i]
@@ -668,7 +723,6 @@ priv fn finalize_skeleton(
             rest_local_pos: lp,
             rest_model_pos: mp,
         }
-        // Closed-form exact inverse of pure-translation bind transform `(QUAT_IDENTITY, mp)`
         inv_bind_dq[i] = DualQuat {
             real: pora_math.QUAT_IDENTITY,
             dual: pora_math.Quat { x: -0.5f32 * mp.x, y: -0.5f32 * mp.y, z: -0.5f32 * mp.z, w: 0.0f32 },
@@ -680,9 +734,9 @@ priv fn finalize_skeleton(
         }
     }
 
-    let thigh_len = rest_model[JOINT_L_SHIN.to_u64()].sub(rest_model[JOINT_L_THIGH.to_u64()]).len()
+    let thigh_len = rest_model[l_shin_joint.to_u64()].sub(rest_model[l_thigh_joint.to_u64()]).len()
     let shin_len = if l_foot_joint >= 0i32 {
-        rest_model[l_foot_joint.to_u64()].sub(rest_model[JOINT_L_SHIN.to_u64()]).len()
+        rest_model[l_foot_joint.to_u64()].sub(rest_model[l_shin_joint.to_u64()]).len()
     } else {
         l_shin_tip_local.len()
     }
@@ -696,8 +750,17 @@ priv fn finalize_skeleton(
         mesh_scale,
         mesh_center_offset,
         foot_sole_offset_y,
+        spine_lower_joint,
+        spine_upper_joint,
+        head_joint,
+        l_thigh_joint,
+        l_shin_joint,
         l_foot_joint,
+        r_thigh_joint,
+        r_shin_joint,
         r_foot_joint,
+        r_weapon_socket,
+        l_weapon_socket,
         l_shin_tip_local,
         r_shin_tip_local,
         thigh_len,
@@ -706,156 +769,250 @@ priv fn finalize_skeleton(
     }
 }
 
-/// Vanguard Warden / P2 Sentinel 12-joint articulated combat rig (matches `MESH_ID_VANGUARD_HERO`).
-pub fn Skeleton.vanguard_hero() -> Skeleton {
-    let parents: [i32; 12] = [
-        -1i32, // 0: Pelvis
-        0i32,  // 1: Spine
-        1i32,  // 2: Head
-        1i32,  // 3: LeftArm
-        1i32,  // 4: RightArm
-        0i32,  // 5: LeftThigh
-        5i32,  // 6: LeftShin
-        0i32,  // 7: RightThigh
-        7i32,  // 8: RightShin
-        4i32,  // 9: Weapon (Pulse Rifle)
-        6i32,  // 10: LeftFoot
-        8i32,  // 11: RightFoot
+/// Wave 9 16-Joint Dark-Fantasy Hero Skeleton (matches `W9_MESH_ID_HERO_BODY = 4` and Phase 9.0.1 §3.4).
+pub fn Skeleton.wave9_hero() -> Skeleton {
+    let parents: [i32; 16] = [
+        -1i32, // 0: PELVIS
+        0i32,  // 1: SPINE_LOWER
+        1i32,  // 2: SPINE_UPPER
+        2i32,  // 3: HEAD
+        2i32,  // 4: L_UPPER_ARM
+        4i32,  // 5: L_FOREARM
+        2i32,  // 6: R_UPPER_ARM
+        6i32,  // 7: R_FOREARM
+        0i32,  // 8: L_THIGH
+        8i32,  // 9: L_SHIN
+        9i32,  // 10: L_FOOT
+        0i32,  // 11: R_THIGH
+        11i32, // 12: R_SHIN
+        12i32, // 13: R_FOOT
+        7i32,  // 14: R_WEAPON_SOCKET (child of R_FOREARM)
+        5i32,  // 15: L_WEAPON_SOCKET (child of L_FOREARM)
     ]
-    // Meter-space bind joints aligned with `cook_vanguard_hero` rendered at `(1.12, 1.96, 1.05)`
-    // (`z_pelvis ≈ +0.22m` accounts for the forward-protruding rifle barrel in unit normalization).
-    let rest_model: [pora_math.Vec3; 12] = [
-        pora_math.Vec3.new( 0.00f32, 0.96f32,  0.22f32), // 0: Pelvis
-        pora_math.Vec3.new( 0.00f32, 1.26f32,  0.22f32), // 1: Spine
-        pora_math.Vec3.new( 0.00f32, 1.66f32,  0.20f32), // 2: Head
-        pora_math.Vec3.new(-0.34f32, 1.42f32,  0.22f32), // 3: LeftArm
-        pora_math.Vec3.new( 0.34f32, 1.42f32,  0.22f32), // 4: RightArm
-        pora_math.Vec3.new(-0.15f32, 0.94f32,  0.22f32), // 5: LeftThigh
-        pora_math.Vec3.new(-0.16f32, 0.54f32,  0.23f32), // 6: LeftShin
-        pora_math.Vec3.new( 0.15f32, 0.94f32,  0.22f32), // 7: RightThigh
-        pora_math.Vec3.new( 0.16f32, 0.54f32,  0.19f32), // 8: RightShin
-        pora_math.Vec3.new( 0.17f32, 1.18f32, -0.09f32), // 9: Weapon
-        pora_math.Vec3.new(-0.17f32, 0.14f32,  0.25f32), // 10: LeftFoot
-        pora_math.Vec3.new( 0.17f32, 0.14f32,  0.18f32), // 11: RightFoot
+    let rest_model: [pora_math.Vec3; 16] = [
+        pora_math.Vec3.new( 0.00f32, 0.96f32,  0.00f32), // 0: PELVIS (exact W9_HERO_CENTER_Y)
+        pora_math.Vec3.new( 0.00f32, 1.16f32,  0.00f32), // 1: SPINE_LOWER
+        pora_math.Vec3.new( 0.00f32, 1.40f32,  0.00f32), // 2: SPINE_UPPER
+        pora_math.Vec3.new( 0.00f32, 1.68f32, -0.02f32), // 3: HEAD
+        pora_math.Vec3.new(-0.29f32, 1.44f32,  0.01f32), // 4: L_UPPER_ARM
+        pora_math.Vec3.new(-0.34f32, 1.16f32, -0.08f32), // 5: L_FOREARM
+        pora_math.Vec3.new( 0.29f32, 1.44f32,  0.01f32), // 6: R_UPPER_ARM
+        pora_math.Vec3.new( 0.34f32, 1.16f32, -0.08f32), // 7: R_FOREARM
+        pora_math.Vec3.new(-0.14f32, 0.92f32,  0.00f32), // 8: L_THIGH
+        pora_math.Vec3.new(-0.15f32, 0.51f32, -0.02f32), // 9: L_SHIN
+        pora_math.Vec3.new(-0.15f32, pora_rhi.W9_HERO_FOOT_SOLE_Y, 0.01f32), // 10: L_FOOT
+        pora_math.Vec3.new( 0.14f32, 0.92f32,  0.00f32), // 11: R_THIGH
+        pora_math.Vec3.new( 0.15f32, 0.51f32, -0.02f32), // 12: R_SHIN
+        pora_math.Vec3.new( 0.15f32, pora_rhi.W9_HERO_FOOT_SOLE_Y, 0.01f32), // 13: R_FOOT
+        pora_math.Vec3.new( 0.35f32, 1.02f32, -0.32f32), // 14: R_WEAPON_SOCKET
+        pora_math.Vec3.new(-0.35f32, 1.02f32, -0.32f32), // 15: L_WEAPON_SOCKET
     ]
     finalize_skeleton(
-        .VanguardHero,
+        .Hero,
         HERO_JOINT_COUNT,
         parents,
         rest_model,
-        pora_math.Vec3.new(1.12f32, 1.96f32, 1.05f32),
-        pora_math.Vec3.new(0.0f32, 0.98f32, 0.0f32),
-        0.14f32,
-        JOINT_HERO_L_FOOT.to_i32(),
-        JOINT_HERO_R_FOOT.to_i32(),
-        pora_math.Vec3.new(-0.01f32, -0.40f32, 0.02f32),
-        pora_math.Vec3.new( 0.01f32, -0.40f32, -0.01f32),
+        pora_math.Vec3.new(pora_rhi.W9_HERO_SCALE_X, pora_rhi.W9_HERO_SCALE_Y, pora_rhi.W9_HERO_SCALE_Z),
+        pora_math.Vec3.new(0.0f32, pora_rhi.W9_HERO_CENTER_Y, 0.0f32),
+        pora_rhi.W9_HERO_FOOT_SOLE_Y,
+        JOINT_SPINE_LOWER,
+        JOINT_SPINE_UPPER,
+        JOINT_HEAD,
+        JOINT_L_THIGH,
+        JOINT_L_SHIN,
+        JOINT_L_FOOT.to_i32(),
+        JOINT_R_THIGH,
+        JOINT_R_SHIN,
+        JOINT_R_FOOT.to_i32(),
+        JOINT_R_WEAPON_SOCKET.to_i32(),
+        JOINT_L_WEAPON_SOCKET.to_i32(),
+        pora_math.Vec3.new(0.0f32, -0.41f32, 0.03f32),
+        pora_math.Vec3.new(0.0f32, -0.41f32, 0.03f32),
         -1.0f32,
     )
 }
 
-/// Armored Blight Swarm 11-joint hunched digitigrade rig (matches `MESH_ID_BLIGHT_SWARM`).
-pub fn Skeleton.blight_swarm() -> Skeleton {
-    let parents: [i32; 12] = [
-        -1i32, // 0: Pelvis
-        0i32,  // 1: Spine
-        1i32,  // 2: Head
-        1i32,  // 3: LeftArm
-        1i32,  // 4: RightArm
-        0i32,  // 5: LeftThigh
-        5i32,  // 6: LeftShin (digitigrade knee)
-        0i32,  // 7: RightThigh
-        7i32,  // 8: RightShin (digitigrade knee)
-        3i32,  // 9: LeftClaw
-        4i32,  // 10: RightClaw
-        -1i32, // unused
-    ]
-    let rest_model: [pora_math.Vec3; 12] = [
-        pora_math.Vec3.new( 0.00f32, 0.68f32,  0.18f32), // 0: Pelvis
-        pora_math.Vec3.new( 0.00f32, 0.88f32,  0.04f32), // 1: Spine
-        pora_math.Vec3.new( 0.00f32, 0.94f32, -0.24f32), // 2: Head
-        pora_math.Vec3.new(-0.28f32, 0.86f32,  0.00f32), // 3: LeftArm
-        pora_math.Vec3.new( 0.28f32, 0.86f32,  0.00f32), // 4: RightArm
-        pora_math.Vec3.new(-0.16f32, 0.62f32,  0.14f32), // 5: LeftThigh
-        pora_math.Vec3.new(-0.21f32, 0.33f32,  0.32f32), // 6: LeftShin
-        pora_math.Vec3.new( 0.16f32, 0.62f32,  0.14f32), // 7: RightThigh
-        pora_math.Vec3.new( 0.21f32, 0.33f32,  0.32f32), // 8: RightShin
-        pora_math.Vec3.new(-0.37f32, 0.62f32, -0.23f32), // 9: LeftClaw
-        pora_math.Vec3.new( 0.37f32, 0.62f32, -0.23f32), // 10: RightClaw
-        pora_math.VEC3_ZERO,
+priv fn make_enemy_12(
+    archetype: ArchetypeKind,
+    rest_model: [pora_math.Vec3; 16],
+    mesh_scale: pora_math.Vec3,
+    mesh_center_y: f32,
+    foot_sole_offset_y: f32,
+    l_shin_tip_local: pora_math.Vec3,
+    r_shin_tip_local: pora_math.Vec3,
+    knee_pole_z: f32,
+) -> Skeleton {
+    let parents: [i32; 16] = [
+        -1i32, // 0: PELVIS
+        0i32,  // 1: SPINE
+        1i32,  // 2: HEAD
+        1i32,  // 3: L_UPPER_ARM
+        3i32,  // 4: L_FOREARM
+        1i32,  // 5: R_UPPER_ARM
+        5i32,  // 6: R_FOREARM
+        0i32,  // 7: L_THIGH
+        7i32,  // 8: L_SHIN
+        0i32,  // 9: R_THIGH
+        9i32,  // 10: R_SHIN
+        2i32,  // 11: JAW_TAIL
+        -1i32, -1i32, -1i32, -1i32,
     ]
     finalize_skeleton(
-        .BlightSwarm,
-        SWARM_JOINT_COUNT,
+        archetype,
+        ENEMY_JOINT_COUNT,
         parents,
         rest_model,
-        pora_math.Vec3.new(0.88f32, 1.32f32, 0.88f32),
-        pora_math.Vec3.new(0.0f32, 0.66f32, 0.0f32),
-        0.04f32,
+        mesh_scale,
+        pora_math.Vec3.new(0.0f32, mesh_center_y, 0.0f32),
+        foot_sole_offset_y,
+        EJOINT_SPINE,
+        EJOINT_SPINE,
+        EJOINT_HEAD,
+        EJOINT_L_THIGH,
+        EJOINT_L_SHIN,
+        -1i32,
+        EJOINT_R_THIGH,
+        EJOINT_R_SHIN,
         -1i32,
         -1i32,
-        pora_math.Vec3.new( 0.02f32, -0.29f32, -0.12f32),
-        pora_math.Vec3.new(-0.02f32, -0.29f32, -0.12f32),
-        1.0f32, // Digitigrade knees bend backward (+Z)
+        -1i32,
+        l_shin_tip_local,
+        r_shin_tip_local,
+        knee_pole_z,
     )
 }
 
-/// Magma Brute 11-joint heavy juggernaut rig (matches `MESH_ID_MAGMA_BRUTE`).
-pub fn Skeleton.magma_brute() -> Skeleton {
-    let parents: [i32; 12] = [
-        -1i32, // 0: Pelvis
-        0i32,  // 1: Spine
-        1i32,  // 2: Head
-        1i32,  // 3: LeftArm
-        1i32,  // 4: RightArm
-        0i32,  // 5: LeftThigh
-        5i32,  // 6: LeftShin
-        0i32,  // 7: RightThigh
-        7i32,  // 8: RightShin
-        3i32,  // 9: LeftGauntlet
-        4i32,  // 10: RightGauntlet
-        -1i32, // unused
+/// 12-Joint Sinewy Ash Stalker Predator Skeleton (digitigrade legs, matches `W9_MESH_ID_ENEMY_ASH_STALKER = 12`).
+pub fn Skeleton.ash_stalker() -> Skeleton {
+    let z = pora_math.VEC3_ZERO
+    let rest: [pora_math.Vec3; 16] = [
+        pora_math.Vec3.new( 0.00f32, 0.72f32,  0.14f32), // 0: PELVIS
+        pora_math.Vec3.new( 0.00f32, 0.96f32, -0.06f32), // 1: SPINE
+        pora_math.Vec3.new( 0.00f32, 1.06f32, -0.34f32), // 2: HEAD
+        pora_math.Vec3.new(-0.26f32, 0.92f32, -0.08f32), // 3: L_UPPER_ARM
+        pora_math.Vec3.new(-0.36f32, 0.62f32, -0.32f32), // 4: L_FOREARM
+        pora_math.Vec3.new( 0.26f32, 0.92f32, -0.08f32), // 5: R_UPPER_ARM
+        pora_math.Vec3.new( 0.36f32, 0.62f32, -0.32f32), // 6: R_FOREARM
+        pora_math.Vec3.new(-0.16f32, 0.68f32,  0.12f32), // 7: L_THIGH
+        pora_math.Vec3.new(-0.20f32, 0.38f32,  0.28f32), // 8: L_SHIN
+        pora_math.Vec3.new( 0.16f32, 0.68f32,  0.12f32), // 9: R_THIGH
+        pora_math.Vec3.new( 0.20f32, 0.38f32,  0.28f32), // 10: R_SHIN
+        pora_math.Vec3.new( 0.00f32, 0.96f32, -0.50f32), // 11: JAW_TAIL
+        z, z, z, z,
     ]
-    let rest_model: [pora_math.Vec3; 12] = [
-        pora_math.Vec3.new( 0.00f32, 0.88f32,  0.14f32), // 0: Pelvis
-        pora_math.Vec3.new( 0.00f32, 1.26f32,  0.12f32), // 1: Spine
-        pora_math.Vec3.new( 0.00f32, 1.48f32, -0.22f32), // 2: Head
-        pora_math.Vec3.new(-0.42f32, 1.32f32,  0.08f32), // 3: LeftArm
-        pora_math.Vec3.new( 0.42f32, 1.32f32,  0.08f32), // 4: RightArm
-        pora_math.Vec3.new(-0.22f32, 0.82f32,  0.14f32), // 5: LeftThigh
-        pora_math.Vec3.new(-0.24f32, 0.46f32,  0.14f32), // 6: LeftShin
-        pora_math.Vec3.new( 0.22f32, 0.82f32,  0.14f32), // 7: RightThigh
-        pora_math.Vec3.new( 0.24f32, 0.46f32,  0.12f32), // 8: RightShin
-        pora_math.Vec3.new(-0.50f32, 0.80f32, -0.22f32), // 9: LeftGauntlet
-        pora_math.Vec3.new( 0.50f32, 0.80f32, -0.22f32), // 10: RightGauntlet
-        pora_math.VEC3_ZERO,
+    make_enemy_12(
+        .AshStalker,
+        rest,
+        pora_math.Vec3.new(0.92f32, 1.38f32, 1.18f32),
+        0.69f32,
+        0.04f32,
+        pora_math.Vec3.new( 0.01f32, -0.34f32, -0.14f32),
+        pora_math.Vec3.new(-0.01f32, -0.34f32, -0.14f32),
+        1.0f32,
+    )
+}
+
+/// 12-Joint Horned Dread Ravager Berserker Skeleton (matches `W9_MESH_ID_ENEMY_DREAD_RAVAGER = 13`).
+pub fn Skeleton.dread_ravager() -> Skeleton {
+    let z = pora_math.VEC3_ZERO
+    let rest: [pora_math.Vec3; 16] = [
+        pora_math.Vec3.new( 0.00f32, 1.02f32,  0.04f32), // 0: PELVIS
+        pora_math.Vec3.new( 0.00f32, 1.44f32,  0.00f32), // 1: SPINE
+        pora_math.Vec3.new( 0.00f32, 1.82f32, -0.14f32), // 2: HEAD
+        pora_math.Vec3.new(-0.42f32, 1.48f32,  0.02f32), // 3: L_UPPER_ARM
+        pora_math.Vec3.new(-0.52f32, 1.04f32, -0.22f32), // 4: L_FOREARM
+        pora_math.Vec3.new( 0.42f32, 1.48f32,  0.02f32), // 5: R_UPPER_ARM
+        pora_math.Vec3.new( 0.52f32, 1.04f32, -0.22f32), // 6: R_FOREARM
+        pora_math.Vec3.new(-0.20f32, 0.96f32,  0.04f32), // 7: L_THIGH
+        pora_math.Vec3.new(-0.22f32, 0.52f32,  0.02f32), // 8: L_SHIN
+        pora_math.Vec3.new( 0.20f32, 0.96f32,  0.04f32), // 9: R_THIGH
+        pora_math.Vec3.new( 0.22f32, 0.52f32,  0.02f32), // 10: R_SHIN
+        pora_math.Vec3.new( 0.00f32, 1.72f32, -0.32f32), // 11: JAW_TAIL
+        z, z, z, z,
     ]
-    finalize_skeleton(
-        .MagmaBrute,
-        BRUTE_JOINT_COUNT,
-        parents,
-        rest_model,
-        pora_math.Vec3.new(1.35f32, 1.92f32, 1.35f32),
-        pora_math.Vec3.new(0.0f32, 0.96f32, 0.0f32),
-        0.10f32,
-        -1i32,
-        -1i32,
-        pora_math.Vec3.new(0.0f32, -0.36f32,  0.02f32),
-        pora_math.Vec3.new(0.0f32, -0.36f32, -0.02f32),
+    make_enemy_12(
+        .DreadRavager,
+        rest,
+        pora_math.Vec3.new(1.38f32, 2.24f32, 1.15f32),
+        1.12f32,
+        0.08f32,
+        pora_math.Vec3.new(0.0f32, -0.44f32, 0.02f32),
+        pora_math.Vec3.new(0.0f32, -0.44f32, 0.02f32),
+        -1.0f32,
+    )
+}
+
+/// 12-Joint 4.2m Volcanic Brimstone Colossus World Boss Skeleton (`W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS = 14`).
+pub fn Skeleton.brimstone_colossus() -> Skeleton {
+    let z = pora_math.VEC3_ZERO
+    let rest: [pora_math.Vec3; 16] = [
+        pora_math.Vec3.new( 0.00f32, 1.88f32,  0.10f32), // 0: PELVIS
+        pora_math.Vec3.new( 0.00f32, 2.86f32,  0.04f32), // 1: SPINE
+        pora_math.Vec3.new( 0.00f32, 3.68f32, -0.32f32), // 2: HEAD
+        pora_math.Vec3.new(-0.96f32, 2.94f32,  0.06f32), // 3: L_UPPER_ARM
+        pora_math.Vec3.new(-1.18f32, 1.74f32, -0.42f32), // 4: L_FOREARM
+        pora_math.Vec3.new( 0.96f32, 2.94f32,  0.06f32), // 5: R_UPPER_ARM
+        pora_math.Vec3.new( 1.18f32, 1.74f32, -0.42f32), // 6: R_FOREARM
+        pora_math.Vec3.new(-0.46f32, 1.76f32,  0.08f32), // 7: L_THIGH
+        pora_math.Vec3.new(-0.50f32, 0.96f32,  0.04f32), // 8: L_SHIN
+        pora_math.Vec3.new( 0.46f32, 1.76f32,  0.08f32), // 9: R_THIGH
+        pora_math.Vec3.new( 0.50f32, 0.96f32,  0.04f32), // 10: R_SHIN
+        pora_math.Vec3.new( 0.00f32, 3.44f32, -0.68f32), // 11: JAW_TAIL
+        z, z, z, z,
+    ]
+    make_enemy_12(
+        .BrimstoneColossus,
+        rest,
+        pora_math.Vec3.new(2.90f32, 4.20f32, 2.30f32),
+        2.10f32,
+        0.14f32,
+        pora_math.Vec3.new(0.0f32, -0.82f32, 0.02f32),
+        pora_math.Vec3.new(0.0f32, -0.82f32, 0.02f32),
+        -1.0f32,
+    )
+}
+
+/// 12-Joint Hooded Sunken Mire Wraith Revenant Skeleton (`W9_MESH_ID_ENEMY_MIRE_WRAITH = 15`).
+pub fn Skeleton.mire_wraith() -> Skeleton {
+    let z = pora_math.VEC3_ZERO
+    let rest: [pora_math.Vec3; 16] = [
+        pora_math.Vec3.new( 0.00f32, 1.00f32,  0.02f32), // 0: PELVIS
+        pora_math.Vec3.new( 0.00f32, 1.46f32, -0.04f32), // 1: SPINE
+        pora_math.Vec3.new( 0.00f32, 1.90f32, -0.10f32), // 2: HEAD
+        pora_math.Vec3.new(-0.30f32, 1.48f32,  0.00f32), // 3: L_UPPER_ARM
+        pora_math.Vec3.new(-0.38f32, 1.12f32, -0.28f32), // 4: L_FOREARM
+        pora_math.Vec3.new( 0.30f32, 1.48f32,  0.00f32), // 5: R_UPPER_ARM
+        pora_math.Vec3.new( 0.38f32, 1.12f32, -0.28f32), // 6: R_FOREARM
+        pora_math.Vec3.new(-0.14f32, 0.94f32,  0.02f32), // 7: L_THIGH
+        pora_math.Vec3.new(-0.15f32, 0.50f32,  0.04f32), // 8: L_SHIN
+        pora_math.Vec3.new( 0.14f32, 0.94f32,  0.02f32), // 9: R_THIGH
+        pora_math.Vec3.new( 0.15f32, 0.50f32,  0.04f32), // 10: R_SHIN
+        pora_math.Vec3.new( 0.00f32, 1.82f32, -0.26f32), // 11: JAW_TAIL
+        z, z, z, z,
+    ]
+    make_enemy_12(
+        .MireWraith,
+        rest,
+        pora_math.Vec3.new(1.06f32, 2.18f32, 0.92f32),
+        1.09f32,
+        0.06f32,
+        pora_math.Vec3.new(0.0f32, -0.44f32, 0.00f32),
+        pora_math.Vec3.new(0.0f32, -0.44f32, 0.00f32),
         -1.0f32,
     )
 }
 
 pub fn Skeleton.for_archetype(kind: ArchetypeKind) -> Skeleton {
     match kind {
-        .VanguardHero => Skeleton.vanguard_hero()
-        .BlightSwarm => Skeleton.blight_swarm()
-        .MagmaBrute => Skeleton.magma_brute()
+        .Hero => Skeleton.wave9_hero()
+        .AshStalker => Skeleton.ash_stalker()
+        .DreadRavager => Skeleton.dread_ravager()
+        .BrimstoneColossus => Skeleton.brimstone_colossus()
+        .MireWraith => Skeleton.mire_wraith()
     }
 }
 
-/// Evaluates hierarchical local -> model Forward Kinematics via Dual-Quaternions (`DualQuat`)
-/// and writes `skin_dq` + `skin_mats` (`BoneMatGpu`) in-place with 0 heap allocations.
+/// Evaluates hierarchical local -> model Forward Kinematics via Dual-Quaternions (0 heap allocs).
 pub fn Skeleton.eval_fk_dq(skel: Skeleton, mut pose: SkeletonPose) {
     let n = std.num.min(skel.joint_count, MAX_RIG_JOINTS).to_u64()
     pose.joint_count = n.to_u32()
@@ -875,12 +1032,11 @@ pub fn Skeleton.eval_fk_dq(skel: Skeleton, mut pose: SkeletonPose) {
     }
 }
 
-/// Evaluates hierarchical local -> model Forward Kinematics via 3x4 affine matrices (Linear-Blend Skinning mode)
-/// and syncs `model_dq` / `skin_dq` in-place with 0 heap allocations.
+/// Evaluates hierarchical local -> model Forward Kinematics via 3x4 affine matrices (0 heap allocs).
 pub fn Skeleton.eval_fk_lbs(skel: Skeleton, mut pose: SkeletonPose) {
     let n = std.num.min(skel.joint_count, MAX_RIG_JOINTS).to_u64()
     pose.joint_count = n.to_u32()
-    let model_mats: [pora_rhi.BoneMatGpu; 12] = [pora_rhi.BoneMatGpu.identity(); 12]
+    let model_mats: [pora_rhi.BoneMatGpu; 16] = [pora_rhi.BoneMatGpu.identity(); 16]
     for i in 0..n {
         let lp = pose.local[i]
         let local_mat = bone_mat_from_rot_trans(lp.rot, lp.trans)
@@ -910,63 +1066,11 @@ pub fn Skeleton.eval_fk(skel: Skeleton, mut pose: SkeletonPose, mode: SkinMode) 
     }
 }
 
-/// Zero-alloc smooth shortest-arc crossfade between two local joint poses (`alpha in [0, 1]`).
-pub fn blend_local_poses(a: SkeletonPose, b: SkeletonPose, alpha_in: f32, mut out: SkeletonPose) {
-    let alpha = det_clamp(alpha_in, 0.0f32, 1.0f32)
-    let n = std.num.min(a.joint_count, std.num.min(b.joint_count, MAX_RIG_JOINTS)).to_u64()
-    out.joint_count = n.to_u32()
-    for i in 0..n {
-        let ta = a.local[i].trans
-        let tb = b.local[i].trans
-        out.local[i] = JointPose {
-            trans: pora_math.Vec3.new(
-                det_lerp(ta.x, tb.x, alpha),
-                det_lerp(ta.y, tb.y, alpha),
-                det_lerp(ta.z, tb.z, alpha),
-            ),
-            rot: quat_nlerp(a.local[i].rot, b.local[i].rot, alpha),
-        }
-    }
-}
-
-/// Zero-alloc in-place shortest-arc crossfade (`current = lerp(prev, current, alpha)`).
-pub fn blend_local_poses_in_place(prev: SkeletonPose, alpha_in: f32, mut current: SkeletonPose) {
-    let alpha = det_clamp(alpha_in, 0.0f32, 1.0f32)
-    let n = std.num.min(prev.joint_count, std.num.min(current.joint_count, MAX_RIG_JOINTS)).to_u64()
-    current.joint_count = n.to_u32()
-    for i in 0..n {
-        let ta = prev.local[i].trans
-        let tb = current.local[i].trans
-        current.local[i] = JointPose {
-            trans: pora_math.Vec3.new(
-                det_lerp(ta.x, tb.x, alpha),
-                det_lerp(ta.y, tb.y, alpha),
-                det_lerp(ta.z, tb.z, alpha),
-            ),
-            rot: quat_nlerp(prev.local[i].rot, current.local[i].rot, alpha),
-        }
-    }
-}
-
-/// Zero-alloc shortest-arc Dual-Quaternion pose blend directly over skinning dual-quaternions.
-pub fn blend_skin_dq_poses(a: SkeletonPose, b: SkeletonPose, alpha_in: f32, mut out: SkeletonPose) {
-    let alpha = std.f32.clamp(alpha_in, 0.0f32, 1.0f32)
-    let n = std.num.min(a.joint_count, std.num.min(b.joint_count, MAX_RIG_JOINTS)).to_u64()
-    out.joint_count = n.to_u32()
-    for i in 0..n {
-        let dq = DualQuat.nlerp(a.skin_dq[i], b.skin_dq[i], alpha)
-        out.skin_dq[i] = dq
-        out.skin_mats[i] = dq.to_bone_mat()
-    }
-}
-
 // =============================================================================
 // Zero-Alloc GPU Bone Palette Packer (`BoneMatGpu` 48B / `DualQuatGpu` 32B)
 // =============================================================================
 
-/// Zero-alloc linear bump packer writing live skeletal `BoneMatGpu` palettes into a pre-allocated
-/// `[pora_rhi.BoneMatGpu]` buffer (`<= MAX_SKIN_BONES = 4096`) for 1-call GPU upload.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct AnimPalettePacker {
     pub cursor: u32
     pub capacity: u32
@@ -990,12 +1094,6 @@ pub fn AnimPalettePacker.bone_count(p: AnimPalettePacker) -> u32 {
     p.cursor
 }
 
-/// Packs `skel.joint_count` live `BoneMatGpu` entries directly into `out_bones[offset..offset+count]`
-/// with 0 heap allocations.
-/// - When `normalized_mesh_space == true`, conjugates meter-space bone transforms into normalized
-///   `[-0.5, +0.5]^3` mesh space matching `inst.scale_mesh` in `arena_vs` / `vsm_depth_vs`!
-/// - When `normalized_mesh_space == false`, writes pure rigid meter-space `BoneMatGpu` matrices directly.
-/// Returns `.Some(bone_offset)` for `pora_rhi.pack_instance_skin_tag(tag12, bone_offset)` or `.None` if full.
 pub fn AnimPalettePacker.pack_pose(
     mut p: AnimPalettePacker,
     skel: Skeleton,
@@ -1023,7 +1121,6 @@ pub fn AnimPalettePacker.pack_pose(
     .Some(base)
 }
 
-/// Packs `skel.joint_count` live `DualQuatGpu` (32B) entries directly into `out_dqs` with 0 heap allocs.
 pub fn AnimPalettePacker.pack_dual_quats(
     mut p: AnimPalettePacker,
     skel: Skeleton,

@@ -22,6 +22,24 @@ priv fn zero_alloc_partition_tick(
     wp.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_world_bank_swap(mut bank: pora_world.WorldLocationBank, next_biome: u32) {
+    bank.swap_location_zero_alloc(next_biome)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_world_bank_tick(
+    mut bank: pora_world.WorldLocationBank,
+    reader: pora_io.PpakReader,
+    pack_bytes: [u8],
+    cam_pos: pora_world.WorldPos64,
+    cam_vel: pora_math.Vec3,
+    cam_fwd_xz: pora_math.Vec2,
+    dt_s: f32,
+) -> pora_world.NaniteWorldTickStats {
+    bank.tick_with_ppak(reader, pack_bytes, cam_pos, cam_vel, cam_fwd_xz, dt_s)
+}
+
 test "world_pos64_proves_sub_1e5m_precision_at_50km_and_origin_rebasing" {
     let base_x: f64 = 50000.0f64
     let base_y: f64 = 12.5f64
@@ -76,9 +94,43 @@ test "wave8_unified_nanite_world_streamer_16km_100k_props_10km_sprint_zero_alloc
     assert (ppak_bytes.len() & 4095u64) == 0u64
     let reader = pora_io.PpakReader.open(ppak_bytes.view_of())?
     let ppak_pool = pora_world.NanitePagePool.new()
-    assert ppak_pool.load_page_from_ppak_into_slot(reader, ppak_bytes.view_of(), 2048u32, 0u8, 0u64, 1u32, 4.0f32, false)?
+    assert ppak_pool.load_biome_page_from_ppak_into_slot(reader, ppak_bytes.view_of(), pora_math.BIOME_ASHEN_HIGHLANDS, 2048u32, 0u8, 0u64, 1u32, 4.0f32, false)?
     assert ppak_pool.slots[0].occupied && ppak_pool.slots[0].sector_id == 2048u32
     assert ppak_pool.slots[0].cluster_count >= 25u16 && ppak_pool.slots[0].cluster_count <= 31u16
+
+    // 2b. Verify Wave 9 terrain elevation grounding, shared multi-biome `.ppak` isolation,
+    //     live `.ppak` reading via `tick_with_ppak`, and zero-alloc `WorldLocationBank` swap!
+    let bank = pora_world.WorldLocationBank.new(0x9B_2026u64)
+    let (h_cx, h_cz) = pora_world.sector_center_f64(32u32, 32u32)
+    assert std.f32.abs(bank.highlands.sectors[(32u32 * 64u32 + 32u32).to_u64()].elevation_m - pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, h_cx.to_f32(), h_cz.to_f32())) < 1.0e-4f32
+    assert std.f32.abs(bank.mire.sectors[(32u32 * 64u32 + 32u32).to_u64()].elevation_m - pora_math.terrain_height(pora_math.BIOME_SUNKEN_MIRE, h_cx.to_f32(), h_cz.to_f32())) < 1.0e-4f32
+    let shared_sids: [u32; 2] = [2080u32, 2081u32]
+    assert pora_world.ppak_sector_key(pora_math.BIOME_ASHEN_HIGHLANDS, 2080u32) != pora_world.ppak_sector_key(pora_math.BIOME_SUNKEN_MIRE, 2080u32)
+    let shared_ppak = bank.cook_shared_ppak(shared_sids, shared_sids, true)?
+    let shared_reader = pora_io.PpakReader.open(shared_ppak.view_of())?
+    let check_pool = pora_world.NanitePagePool.new()
+    assert check_pool.load_biome_page_from_ppak_into_slot(shared_reader, shared_ppak.view_of(), pora_math.BIOME_ASHEN_HIGHLANDS, 2080u32, 0u8, 0u64, 1u32, 2.0f32, false)?
+    assert check_pool.slots[0].biome_id == pora_math.BIOME_ASHEN_HIGHLANDS.to_u8()
+    assert check_pool.load_biome_page_from_ppak_into_slot(shared_reader, shared_ppak.view_of(), pora_math.BIOME_SUNKEN_MIRE, 2080u32, 0u8, 1u64, 1u32, 2.0f32, false)?
+    assert check_pool.slots[1].biome_id == pora_math.BIOME_SUNKEN_MIRE.to_u8()
+    assert check_pool.slots[0].page_fnv64 != check_pool.slots[1].page_fnv64
+
+    let cam0 = pora_world.WorldPos64.from_f64(0.0f64, 4.0f64, 0.0f64)
+    let z_vel = pora_math.VEC3_ZERO
+    let fwd0 = pora_math.Vec2.new(0.0f32, -1.0f32)
+    for _ in 0u32..4u32 {
+        let _ = zero_alloc_world_bank_tick(mut bank, shared_reader, shared_ppak.view_of(), cam0, z_vel, fwd0, 1.0f32 / 60.0f32)
+    }
+    let h_hits_before = bank.highlands.ppak_live_hits
+    assert h_hits_before > 0u64
+    zero_alloc_world_bank_swap(mut bank, pora_math.BIOME_SUNKEN_MIRE)
+    assert bank.active_biome == pora_math.BIOME_SUNKEN_MIRE && bank.swap_count == 1u32
+    for _ in 0u32..4u32 {
+        let _ = zero_alloc_world_bank_tick(mut bank, shared_reader, shared_ppak.view_of(), cam0, z_vel, fwd0, 1.0f32 / 60.0f32)
+    }
+    assert bank.mire.ppak_live_hits > 0u64
+    zero_alloc_world_bank_swap(mut bank, pora_math.BIOME_ASHEN_HIGHLANDS)
+    assert bank.active_biome == pora_math.BIOME_ASHEN_HIGHLANDS && bank.swap_count == 2u32
 
     // 3. Continuous 10 km diagonal sprint across the 16 km x 16 km world (500 ticks × 20 m/tick = 10,000 m)
     let cam = pora_world.WorldPos64.from_f64(-4800.0f64, 2.0f64, -4800.0f64)

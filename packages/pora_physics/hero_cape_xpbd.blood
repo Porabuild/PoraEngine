@@ -1,0 +1,435 @@
+/// Pure-Blood Wave 9 Double-Sided XPBD Flowing Hero Cape Solver (`pora_physics`).
+/// - Exact grid matching Phase 9.0.1 §3.4: `W9_CAPE_GRID_COLS (6) × W9_CAPE_GRID_ROWS (8) = 48` particles,
+///   emitting exact `W9_CAPE_VERTS (96)` double-sided `VertexGpu` structs (`48` front + `48` back)
+///   and `420` indices (`140` tris = 2× `48v/70t` clusters for `W9_MESH_ID_HERO_CAPE_XPBD = 5`).
+/// - Dynamic top-row shoulder pinning, structural + shear + 2-hop bending XPBD constraints,
+///   torso/pelvis capsule collision, aerodynamic sprint/dodge trailing + swirling wind gusts,
+///   terrain ground clearance, and teleport-safe velocity reset on location switch.
+/// - Zero `@derive(Show)`, zero `std.json`, `@budget(max_heap_allocs: 0)` on hot step & mesh export.
+namespace pora_physics
+
+pub const CAPE_COLS: u32 = pora_rhi.W9_CAPE_GRID_COLS
+pub const CAPE_ROWS: u32 = pora_rhi.W9_CAPE_GRID_ROWS
+pub const CAPE_PARTICLE_COUNT: u64 = 48u64
+pub const CAPE_DOUBLE_SIDED_VERTS: u32 = pora_rhi.W9_CAPE_VERTS
+pub const CAPE_FRONT_TRIS: u32 = 70u32
+pub const CAPE_TOTAL_TRIS: u32 = 140u32
+pub const CAPE_TOTAL_INDICES: u32 = 420u32
+pub const CAPE_TELEPORT_DIST_M: f32 = 3.0f32
+
+/// Double-sided shoulder-anchored flowing hero cloak (`6×8 = 48` particles, `96` verts, `140` tris).
+pub struct HeroCapeXpbd {
+    pub cols: u32
+    pub rows: u32
+    pub width_m: f32
+    pub length_m: f32
+    pub initialized: bool
+    pub last_l_shoulder: pora_math.Vec3
+    pub last_r_shoulder: pora_math.Vec3
+    pub particles: Vec<ClothParticle>
+    pub links: Vec<ClothLink>
+    pub scratch_normals: Vec<pora_math.Vec3>
+}
+
+pub fn HeroCapeXpbd.new(width_m: f32, length_m: f32) -> HeroCapeXpbd {
+    let c = CAPE_COLS
+    let r = CAPE_ROWS
+    let safe_w = std.f32.clamp(width_m, 0.35f32, 1.10f32)
+    let safe_l = std.f32.clamp(length_m, 0.65f32, 1.65f32)
+    let particles = Vec.with_capacity<ClothParticle>(CAPE_PARTICLE_COUNT)
+    let links = Vec.with_capacity<ClothLink>(CAPE_PARTICLE_COUNT * 6u64)
+    let scratch_normals = Vec.filled<pora_math.Vec3>(CAPE_PARTICLE_COUNT, pora_math.VEC3_ZERO)
+
+    let dx_top = safe_w / (c - 1u32).to_f32()
+    let dy = safe_l / (r - 1u32).to_f32()
+
+    for row in 0u32..r {
+        // Subtle heroic A-line flare widening from shoulders to hem
+        let row_t = row.to_f32() / (r - 1u32).to_f32()
+        let row_w = safe_w * (1.0f32 + 0.34f32 * row_t)
+        let row_dx = row_w / (c - 1u32).to_f32()
+        for col in 0u32..c {
+            let u = (col.to_f32() / (c - 1u32).to_f32()) - 0.5f32
+            let p = pora_math.Vec3.new(u * row_w, 1.44f32 - row.to_f32() * dy, 0.16f32 + 0.08f32 * row_t)
+            let inv_m = if row == 0u32 { 0.0f32 } else { 1.0f32 }
+            let _ = row_dx
+            particles.push(ClothParticle { pos: p, prev_pos: p, inv_mass: inv_m })
+        }
+    }
+
+    for row in 0u32..r {
+        for col in 0u32..c {
+            let ix = (row * c + col).to_u16()
+            let row_t = row.to_f32() / (r - 1u32).to_f32()
+            let row_w = safe_w * (1.0f32 + 0.34f32 * row_t)
+            let h_rest = row_w / (c - 1u32).to_f32()
+            if col + 1u32 < c {
+                links.push(ClothLink { a: ix, b: (row * c + col + 1u32).to_u16(), rest_len: h_rest, compliance: 0.00025f32 })
+            }
+            if row + 1u32 < r {
+                let next_w = safe_w * (1.0f32 + 0.34f32 * ((row + 1u32).to_f32() / (r - 1u32).to_f32()))
+                let next_dx = next_w / (c - 1u32).to_f32()
+                let u_off = ((col.to_f32() / (c - 1u32).to_f32()) - 0.5f32) * (next_w - row_w)
+                let v_rest = std.f32.sqrt(dy * dy + u_off * u_off)
+                links.push(ClothLink { a: ix, b: ((row + 1u32) * c + col).to_u16(), rest_len: v_rest, compliance: 0.00012f32 })
+                if col + 1u32 < c {
+                    let diag = std.f32.sqrt(h_rest * next_dx + dy * dy)
+                    links.push(ClothLink { a: ix, b: ((row + 1u32) * c + col + 1u32).to_u16(), rest_len: diag, compliance: 0.0020f32 })
+                    links.push(ClothLink { a: (row * c + col + 1u32).to_u16(), b: ((row + 1u32) * c + col).to_u16(), rest_len: diag, compliance: 0.0020f32 })
+                }
+            }
+            if row + 2u32 < r {
+                links.push(ClothLink { a: ix, b: ((row + 2u32) * c + col).to_u16(), rest_len: dy * 2.0f32, compliance: 0.010f32 })
+            }
+            if col + 2u32 < c {
+                links.push(ClothLink { a: ix, b: (row * c + col + 2u32).to_u16(), rest_len: h_rest * 2.0f32, compliance: 0.014f32 })
+            }
+        }
+    }
+    let _ = dx_top
+
+    HeroCapeXpbd {
+        cols: c,
+        rows: r,
+        width_m: safe_w,
+        length_m: safe_l,
+        initialized: false,
+        last_l_shoulder: pora_math.VEC3_ZERO,
+        last_r_shoulder: pora_math.VEC3_ZERO,
+        particles,
+        links,
+        scratch_normals,
+    }
+}
+
+/// Teleport-safe instantaneous drape & velocity zeroing onto the hero's live shoulders (0 allocs).
+pub fn HeroCapeXpbd.reset_to_shoulders(
+    mut cape: HeroCapeXpbd,
+    l_shoulder: pora_math.Vec3,
+    r_shoulder: pora_math.Vec3,
+    hero_back_dir: pora_math.Vec3,
+) {
+    let back = hero_back_dir.normalize_or_zero()
+    let back_safe = if back.len_sq() > 1.0e-5f32 { back } else { pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+    let span = r_shoulder.sub(l_shoulder)
+    let right = span.normalize_or_zero()
+    let right_safe = if right.len_sq() > 1.0e-5f32 { right } else { pora_math.VEC3_RIGHT }
+    let center_top = l_shoulder.add(r_shoulder).scale(0.5f32)
+    let dy = cape.length_m / (cape.rows - 1u32).to_f32()
+
+    for row in 0u32..cape.rows {
+        let row_t = row.to_f32() / (cape.rows - 1u32).to_f32()
+        let row_w = cape.width_m * (1.0f32 + 0.34f32 * row_t)
+        // Exact unit-length drape slope `(down=0.835, back=0.550)` clears torso capsule smoothly
+        let drape_down = row.to_f32() * dy * 0.835f32
+        let drape_back = row.to_f32() * dy * 0.550f32
+        for col in 0u32..cape.cols {
+            let u01 = col.to_f32() / (cape.cols - 1u32).to_f32()
+            let p = if row == 0u32 {
+                center_top.add(right_safe.scale((u01 - 0.5f32) * cape.width_m))
+            } else {
+                center_top
+                    .add(right_safe.scale((u01 - 0.5f32) * row_w))
+                    .add(pora_math.Vec3.new(0.0f32, -drape_down, 0.0f32))
+                    .add(back_safe.scale(drape_back))
+            }
+            let idx = (row * cape.cols + col).to_u64()
+            cape.particles[idx].pos = p
+            cape.particles[idx].prev_pos = p
+        }
+    }
+    cape.last_l_shoulder = l_shoulder
+    cape.last_r_shoulder = r_shoulder
+    cape.initialized = true
+}
+
+@inline priv fn push_out_capsule(
+    p: pora_math.Vec3,
+    a: pora_math.Vec3,
+    b: pora_math.Vec3,
+    radius: f32,
+    back_fallback: pora_math.Vec3,
+) -> pora_math.Vec3 {
+    let ab = b.sub(a)
+    let ab2 = ab.len_sq()
+    let t = if ab2 > 1.0e-6f32 {
+        std.f32.clamp(p.sub(a).dot(ab) / ab2, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let closest = a.add(ab.scale(t))
+    let delta = p.sub(closest)
+    let d2 = delta.len_sq()
+    if d2 >= radius * radius {
+        return p
+    }
+    if d2 < 1.0e-8f32 {
+        return closest.add(back_fallback.scale(radius))
+    }
+    let d = std.f32.sqrt(d2)
+    closest.add(delta.scale(radius / d))
+}
+
+/// Steps the double-sided hero cape XPBD solver with 0 heap allocations:
+/// - Auto-resets on teleport (`> 3.0 m` shoulder jump, e.g. location switch / respawn)
+/// - Applies gravity, biome-appropriate wind gusts, and aerodynamic trailing drag from `hero_vel`
+/// - Enforces torso/pelvis capsule collision & rolling-terrain ground clearance
+pub fn HeroCapeXpbd.step(
+    mut cape: HeroCapeXpbd,
+    biome_id: u32,
+    l_shoulder: pora_math.Vec3,
+    r_shoulder: pora_math.Vec3,
+    torso_center: pora_math.Vec3,
+    pelvis_center: pora_math.Vec3,
+    hero_vel: pora_math.Vec3,
+    hero_yaw: f32,
+    wind_time_s: f32,
+    dt_in: f32,
+) {
+    let (sy, cy) = std.f32.sin_cos(hero_yaw)
+    // Right-handed -Z forward => local +Z back vector rotated by yaw is (sin(yaw), 0, cos(yaw))
+    let back_dir = pora_math.Vec3.new(sy, 0.0f32, cy).normalize_or_zero()
+
+    if !cape.initialized
+        || !l_shoulder.is_finite()
+        || !r_shoulder.is_finite()
+        || l_shoulder.dist(cape.last_l_shoulder) > CAPE_TELEPORT_DIST_M
+        || r_shoulder.dist(cape.last_r_shoulder) > CAPE_TELEPORT_DIST_M
+    {
+        cape.reset_to_shoulders(l_shoulder, r_shoulder, back_dir)
+    }
+
+    let safe_dt = if std.f32.is_finite(dt_in) { std.f32.clamp(dt_in, 0.001f32, 0.033f32) } else { 1.0f32 / 60.0f32 }
+    let dt2 = safe_dt * safe_dt
+    let safe_t = if std.f32.is_finite(wind_time_s) { wind_time_s } else { 0.0f32 }
+    let cols_u64 = cape.cols.to_u64()
+
+    // 1. Pin top row (`row == 0`) rigidly centered across live shoulders preserving exact rest weave width
+    let top_mid = l_shoulder.add(r_shoulder).scale(0.5f32)
+    let span_dir = r_shoulder.sub(l_shoulder).normalize_or_zero()
+    let right_safe = if span_dir.len_sq() > 1.0e-5f32 { span_dir } else { pora_math.VEC3_RIGHT }
+    for col in 0u32..cape.cols {
+        let u01 = col.to_f32() / (cape.cols - 1u32).to_f32()
+        let pin = top_mid.add(right_safe.scale((u01 - 0.5f32) * cape.width_m))
+        let idx = col.to_u64()
+        cape.particles[idx].pos = pin
+        cape.particles[idx].prev_pos = pin
+    }
+
+    // Biome-driven wind profile (stormy Highlands gale vs humid Mire breeze)
+    let wind_base = if biome_id == pora_math.BIOME_SUNKEN_MIRE { 1.4f32 } else { 3.1f32 }
+    let drag_x = -std.f32.clamp(hero_vel.x, -16.0f32, 16.0f32) * 1.45f32
+    let drag_z = -std.f32.clamp(hero_vel.z, -16.0f32, 16.0f32) * 1.45f32
+
+    // 2. Verlet prediction under gravity + wind + sprint trailing drag
+    for i in cols_u64..CAPE_PARTICLE_COUNT {
+        let p = cape.particles[i].pos
+        let prev = cape.particles[i].prev_pos
+        let raw_vel = p.sub(prev).scale(0.955f32)
+        let v_len = raw_vel.len()
+        let vel = if v_len > 0.36f32 { raw_vel.scale(0.36f32 / v_len) } else { raw_vel }
+
+        let row_f = (i / cols_u64).to_f32()
+        let col_f = (i % cols_u64).to_f32()
+        let gust = 0.72f32 + 0.55f32 * physics_det_sin(safe_t * 3.2f32 + row_f * 0.52f32 + col_f * 0.78f32)
+        let swirl = physics_det_sin(safe_t * 5.6f32 - col_f * 1.05f32 + row_f * 0.45f32)
+        let wx = back_dir.x * (wind_base * 0.55f32 * gust) + drag_x + swirl * 0.95f32
+        let wz = back_dir.z * (wind_base * gust) + drag_z + swirl * 0.65f32
+        let accel = pora_math.Vec3.new(wx, -9.81f32, wz)
+
+        cape.particles[i].prev_pos = p
+        cape.particles[i].pos = p.add(vel).add(accel.scale(dt2))
+    }
+
+    // 3. 6 Gauss-Seidel XPBD constraint iterations + torso/pelvis capsule collision
+    let n_links = cape.links.len()
+    for iter in 0u64..6u64 {
+        // Run capsule push-out BEFORE the final structural projection so both clearance >= 0.28m
+        // and structural stretch stay strictly tight even on teleport frame 1!
+        for i in cols_u64..CAPE_PARTICLE_COUNT {
+            let p = push_out_capsule(cape.particles[i].pos, pelvis_center, torso_center, 0.292f32, back_dir)
+            let ground_y = pora_math.terrain_height(biome_id, p.x, p.z) + 0.04f32
+            if p.y < ground_y {
+                p.y = ground_y
+            }
+            cape.particles[i].pos = p
+        }
+        let _ = iter
+        for li in 0u64..n_links {
+            let lk = cape.links[li]
+            let ia = lk.a.to_u64()
+            let ib = lk.b.to_u64()
+            let wa = cape.particles[ia].inv_mass
+            let wb = cape.particles[ib].inv_mass
+            let w_sum = wa + wb
+            if w_sum <= 0.0f32 { continue }
+            let pa = cape.particles[ia].pos
+            let pb = cape.particles[ib].pos
+            let delta = pb.sub(pa)
+            let dist = delta.len()
+            if dist < 1.0e-5f32 { continue }
+            let err = dist - lk.rest_len
+            let alpha_tilde = lk.compliance / dt2
+            let lambda = -err / (w_sum + alpha_tilde)
+            let corr = delta.scale(lambda / dist)
+            if wa > 0.0f32 { cape.particles[ia].pos = pa.sub(corr.scale(wa)) }
+            if wb > 0.0f32 { cape.particles[ib].pos = pb.add(corr.scale(wb)) }
+        }
+    }
+
+    cape.last_l_shoulder = l_shoulder
+    cape.last_r_shoulder = r_shoulder
+}
+
+/// Emits exact `W9_CAPE_VERTS (96)` double-sided `VertexGpu` vertices (`48` front + `48` back)
+/// with smooth area-weighted outward/inward normals directly into `out_verts` (0 heap allocs).
+pub fn HeroCapeXpbd.write_double_sided_vertices(
+    mut cape: HeroCapeXpbd,
+    mut out_verts: [pora_rhi.VertexGpu],
+) -> u32 {
+    if out_verts.len() < CAPE_DOUBLE_SIDED_VERTS.to_u64() {
+        return 0u32
+    }
+    let cols_u64 = cape.cols.to_u64()
+    for i in 0u64..CAPE_PARTICLE_COUNT {
+        cape.scratch_normals[i] = pora_math.VEC3_ZERO
+    }
+    for row in 0u64..(cape.rows - 1u32).to_u64() {
+        for col in 0u64..(cape.cols - 1u32).to_u64() {
+            let i00 = row * cols_u64 + col
+            let i10 = i00 + 1u64
+            let i01 = i00 + cols_u64
+            let i11 = i01 + 1u64
+            let p00 = cape.particles[i00].pos
+            let p10 = cape.particles[i10].pos
+            let p01 = cape.particles[i01].pos
+            let p11 = cape.particles[i11].pos
+            if ((row + col) & 1u64) == 0u64 {
+                let n0 = p01.sub(p00).cross(p10.sub(p00))
+                let n1 = p10.sub(p11).cross(p01.sub(p11))
+                cape.scratch_normals[i00] = cape.scratch_normals[i00].add(n0)
+                cape.scratch_normals[i01] = cape.scratch_normals[i01].add(n0).add(n1)
+                cape.scratch_normals[i10] = cape.scratch_normals[i10].add(n0).add(n1)
+                cape.scratch_normals[i11] = cape.scratch_normals[i11].add(n1)
+            } else {
+                let n0 = p01.sub(p00).cross(p11.sub(p00))
+                let n1 = p11.sub(p00).cross(p10.sub(p00))
+                cape.scratch_normals[i00] = cape.scratch_normals[i00].add(n0).add(n1)
+                cape.scratch_normals[i01] = cape.scratch_normals[i01].add(n0)
+                cape.scratch_normals[i11] = cape.scratch_normals[i11].add(n0).add(n1)
+                cape.scratch_normals[i10] = cape.scratch_normals[i10].add(n1)
+            }
+        }
+    }
+
+    let inv_u = 1.0f32 / (cape.cols - 1u32).to_f32()
+    let inv_v = 1.0f32 / (cape.rows - 1u32).to_f32()
+    let fallback_n = pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    for row in 0u64..cape.rows.to_u64() {
+        let v_uv = row.to_f32() * inv_v
+        for col in 0u64..cols_u64 {
+            let u_uv = col.to_f32() * inv_u
+            let idx = row * cols_u64 + col
+            let pos = cape.particles[idx].pos
+            let acc = cape.scratch_normals[idx]
+            let nrm = if acc.len_sq() > 1.0e-10f32 { acc.normalize_or_zero() } else { fallback_n }
+            out_verts[idx] = pora_rhi.VertexGpu {
+                pos_u: std.simd.f32x4.from_array([pos.x, pos.y, pos.z, u_uv]),
+                norm_v: std.simd.f32x4.from_array([nrm.x, nrm.y, nrm.z, v_uv]),
+            }
+            let back_pos = pos.sub(nrm.scale(0.004f32))
+            out_verts[CAPE_PARTICLE_COUNT + idx] = pora_rhi.VertexGpu {
+                pos_u: std.simd.f32x4.from_array([back_pos.x, back_pos.y, back_pos.z, 1.0f32 - u_uv]),
+                norm_v: std.simd.f32x4.from_array([-nrm.x, -nrm.y, -nrm.z, v_uv]),
+            }
+        }
+    }
+    CAPE_DOUBLE_SIDED_VERTS
+}
+
+/// Emits exact `420` indices (`140` tris = 2× `48v/70t` clusters for `W9_MESH_ID_HERO_CAPE_XPBD = 5`).
+pub fn HeroCapeXpbd.write_double_sided_indices(
+    cape: HeroCapeXpbd,
+    mut out_indices: [u32],
+    base_vertex: u32,
+) -> u32 {
+    if out_indices.len() < CAPE_TOTAL_INDICES.to_u64() {
+        return 0u32
+    }
+    let w_idx: u64 = 0u64
+    let cols_u32 = cape.cols
+    let back_off = base_vertex + CAPE_PARTICLE_COUNT.to_u32()
+
+    for row in 0u32..(cape.rows - 1u32) {
+        for col in 0u32..(cape.cols - 1u32) {
+            let i00 = base_vertex + row * cols_u32 + col
+            let i10 = i00 + 1u32
+            let i01 = i00 + cols_u32
+            let i11 = i01 + 1u32
+            if ((row + col) & 1u32) == 0u32 {
+                out_indices[w_idx + 0u64] = i00; out_indices[w_idx + 1u64] = i01; out_indices[w_idx + 2u64] = i10
+                out_indices[w_idx + 3u64] = i10; out_indices[w_idx + 4u64] = i01; out_indices[w_idx + 5u64] = i11
+            } else {
+                out_indices[w_idx + 0u64] = i00; out_indices[w_idx + 1u64] = i01; out_indices[w_idx + 2u64] = i11
+                out_indices[w_idx + 3u64] = i00; out_indices[w_idx + 4u64] = i11; out_indices[w_idx + 5u64] = i10
+            }
+            w_idx += 6u64
+        }
+    }
+    for row in 0u32..(cape.rows - 1u32) {
+        for col in 0u32..(cape.cols - 1u32) {
+            let i00 = back_off + row * cols_u32 + col
+            let i10 = i00 + 1u32
+            let i01 = i00 + cols_u32
+            let i11 = i01 + 1u32
+            if ((row + col) & 1u32) == 0u32 {
+                out_indices[w_idx + 0u64] = i00; out_indices[w_idx + 1u64] = i10; out_indices[w_idx + 2u64] = i01
+                out_indices[w_idx + 3u64] = i10; out_indices[w_idx + 4u64] = i11; out_indices[w_idx + 5u64] = i01
+            } else {
+                out_indices[w_idx + 0u64] = i00; out_indices[w_idx + 1u64] = i11; out_indices[w_idx + 2u64] = i01
+                out_indices[w_idx + 3u64] = i00; out_indices[w_idx + 4u64] = i10; out_indices[w_idx + 5u64] = i11
+            }
+            w_idx += 6u64
+        }
+    }
+    w_idx.to_u32()
+}
+
+pub fn HeroCapeXpbd.max_stretch_ratio(cape: HeroCapeXpbd) -> f32 {
+    let worst = 0.0f32
+    for i in 0u64..cape.links.len() {
+        let lk = cape.links[i]
+        if lk.compliance > 0.001f32 { continue }
+        let d = cape.particles[lk.b.to_u64()].pos.sub(cape.particles[lk.a.to_u64()].pos).len()
+        let ratio = std.f32.abs(d - lk.rest_len) / std.f32.max(lk.rest_len, 1.0e-4f32)
+        if ratio > worst { worst = ratio }
+    }
+    worst
+}
+
+pub fn HeroCapeXpbd.all_finite(cape: HeroCapeXpbd) -> bool {
+    for i in 0u64..CAPE_PARTICLE_COUNT {
+        if !cape.particles[i].pos.is_finite() || !cape.particles[i].prev_pos.is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn HeroCapeXpbd.min_capsule_clearance(
+    cape: HeroCapeXpbd,
+    torso_center: pora_math.Vec3,
+    pelvis_center: pora_math.Vec3,
+) -> f32 {
+    let ab = torso_center.sub(pelvis_center)
+    let ab2 = ab.len_sq()
+    let worst = 100.0f32
+    for i in CAPE_COLS.to_u64()..CAPE_PARTICLE_COUNT {
+        let p = cape.particles[i].pos
+        let t = if ab2 > 1.0e-6f32 { std.f32.clamp(p.sub(pelvis_center).dot(ab) / ab2, 0.0f32, 1.0f32) } else { 0.0f32 }
+        let closest = pelvis_center.add(ab.scale(t))
+        let d = p.dist(closest)
+        if d < worst { worst = d }
+    }
+    worst
+}

@@ -41,6 +41,44 @@ pub fn WorldPartition.new(world_seed: u64) -> WorldPartition {
     }
 }
 
+pub fn WorldPartition.new_for_biome(biome_id: u32, world_seed: u64) -> WorldPartition {
+    let streamer = NaniteWorldStreamer.new_for_biome(biome_id, world_seed)
+    let total_logical_props = streamer.total_logical_props
+    WorldPartition {
+        total_logical_props,
+        streamer,
+    }
+}
+
+/// Zero-alloc live `.ppak`-backed continuous Nanite Cluster Page streaming tick.
+pub fn WorldPartition.tick_with_ppak(
+    mut wp: WorldPartition,
+    reader: pora_io.PpakReader,
+    pack_bytes: [u8],
+    cam_pos: WorldPos64,
+    cam_vel: pora_math.Vec3,
+    cam_fwd_xz: pora_math.Vec2,
+    dt_s: f32,
+) -> PartitionTickStats {
+    let st = wp.streamer.tick_with_ppak(reader, pack_bytes, cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    PartitionTickStats {
+        tick: st.tick,
+        pages_loaded: st.pages_loaded,
+        pages_evicted: st.pages_evicted,
+        pages_prefetched: st.pages_prefetched,
+        resident_pages: st.resident_pages,
+        rebased_this_tick: st.rebased_this_tick,
+        active_draw_instances: st.active_draw_instances,
+        lod0_leaf_clusters: st.lod0_leaf_clusters,
+        lod1_clusters: st.lod1_clusters,
+        lod2_sector_clusters: st.lod2_sector_clusters,
+        lod3_macro_clusters: st.lod3_macro_clusters,
+        total_tris_drawn: st.total_tris_drawn,
+        max_drawn_error_px: st.max_drawn_error_px,
+        draw_checksum: st.draw_checksum,
+    }
+}
+
 /// Zero-alloc continuous Nanite Cluster Page streaming & DAG traversal tick (`@budget(max_heap_allocs: 0)`).
 pub fn WorldPartition.tick(
     mut wp: WorldPartition,

@@ -90,7 +90,7 @@ priv fn inactive_blast() -> BlastEmitterVfx {
 }
 
 /// Constructs a fixed-capacity zero-alloc `CombatVfxSystem` seeded with the courtyard's ornate braziers
-/// (reserves at least 8 anchor slots so runtime `EdayCourtyard <-> SunkenCrypt` swaps allocate 0 heap bytes).
+/// (reserves at least 8 anchor slots so runtime `AshenHighlands <-> SunkenMire` swaps allocate 0 heap bytes).
 pub fn CombatVfxSystem.new_for_courtyard(braziers: [pora_math.Vec3]) -> CombatVfxSystem {
     let b_pos = Vec.with_capacity<pora_math.Vec3>(std.num.max(8u64, braziers.len()))
     for i in 0..braziers.len() {
@@ -236,12 +236,9 @@ priv fn push_emitter_bounded(
 }
 
 /// Builds the complete `ParticleEmitterGpu` list (`<= 16` emitters, 0 heap allocs) for
-/// `upload_particle_emitters(...)`:
-/// - 4 Ornate Brazier rising ember emitters
-/// - Weather-driven atmospheric courtyard emitters (`StormDusk`, `BloodEclipse`, `OvercastRain`, `AshDawn`)
-/// - Up to 6 live dynamic masonry shatter dust & spark burst emitters!
+/// `upload_particle_emitters(...)` defaulting to `AshenHighlands`.
 pub fn CombatVfxSystem.build_gpu_emitters(mut vfx: CombatVfxSystem, weather: WeatherPreset) -> u32 {
-    vfx.build_gpu_emitters_for_biome(.EdayCourtyard, weather)
+    vfx.build_gpu_emitters_for_biome(.AshenHighlands, weather)
 }
 
 /// Replaces emitter crown anchors (4 E-Day braziers or up to 8 Sunken Crypt lanterns) completely in-place
@@ -274,8 +271,9 @@ pub fn CombatVfxSystem.reset_active_vfx(mut vfx: CombatVfxSystem) {
 }
 
 /// Biome-aware zero-alloc GPU particle emitter builder (`<= MAX_PARTICLE_EMITTERS = 16`).
-/// - `EdayCourtyard`: delegates verbatim to `build_gpu_emitters(weather)` (100% bit-identical to Wave 5/6!).
-/// - `SunkenCrypt`: emits central bioluminescent turquoise-jade sanctum vortex motes, glowing `CryptLantern`
+/// - `AshenHighlands`: emits campfire hearth rising ember fountains + atmospheric storm-twilight ash.
+/// - `SunkenMire`: emits central bioluminescent turquoise-jade spore vortex, glowing monolith mist,
+///   wetland rainfall curtains, and live combat shatter bursts.
 ///   shrine spores, subterranean cavern ceiling rain/water-drip curtains, low flooded slate-teal mist, and
 ///   live combat masonry shatter bursts.
 pub fn CombatVfxSystem.build_gpu_emitters_for_biome(
@@ -284,9 +282,9 @@ pub fn CombatVfxSystem.build_gpu_emitters_for_biome(
     weather: WeatherPreset,
 ) -> u32 {
     vfx.emitters.clear()
-    let is_crypt = biome == .SunkenCrypt
+    let is_mire = biome == .SunkenMire
 
-    if !is_crypt {
+    if !is_mire {
         // 1. 4 Ornate Brazier rising ember fountains (100% bit-identical to Wave 5/6!)
         let brazier_rate = match weather {
             .BloodEclipse => 46.0f32
@@ -355,12 +353,12 @@ pub fn CombatVfxSystem.build_gpu_emitters_for_biome(
     }
 
     // Shared active dynamic masonry shatter bursts (strictly bounded within MAX_PARTICLE_EMITTERS = 16)
-    let spark_rate = if is_crypt { 88.0f32 } else { 95.0f32 }
-    let spark_spd = if is_crypt { 6.2f32 } else { 6.8f32 }
-    let spark_spr = if is_crypt { 1.30f32 } else { 1.35f32 }
-    let dust_rate = if is_crypt { 62.0f32 } else { 68.0f32 }
-    let dust_spd = if is_crypt { 2.6f32 } else { 2.9f32 }
-    let dust_spr = if is_crypt { 1.40f32 } else { 1.45f32 }
+    let spark_rate = if is_mire { 88.0f32 } else { 95.0f32 }
+    let spark_spd = if is_mire { 6.2f32 } else { 6.8f32 }
+    let spark_spr = if is_mire { 1.30f32 } else { 1.35f32 }
+    let dust_rate = if is_mire { 62.0f32 } else { 68.0f32 }
+    let dust_spd = if is_mire { 2.6f32 } else { 2.9f32 }
+    let dust_spr = if is_mire { 1.40f32 } else { 1.45f32 }
     for i in 0..vfx.blast_bursts.len() {
         let b = vfx.blast_bursts[i]
         if !b.active { continue }
@@ -405,7 +403,7 @@ pub fn append_plasma_bolt_trail(
     }
 
     let emitted: u32 = 0u32
-    let orb_mesh = pora_assets.MESH_ID_PLASMA_ORB.to_f32()
+    let orb_mesh = pora_rhi.W9_MESH_ID_PROJECTILE_SPELL_ORB.to_f32()
     // Segment 1: bright inner wake right behind bolt core
     if out_instances.len() < max_instances {
         out_instances.push(pora_rhi.DrawInstance {
@@ -439,8 +437,8 @@ pub fn CombatVfxSystem.extract_draw_instances(
     max_lights: u64,
 ) -> u32 {
     let added: u32 = 0u32
-    let orb_mesh = pora_assets.MESH_ID_PLASMA_ORB.to_f32()
-    let dais_mesh = pora_assets.MESH_ID_OBSIDIAN_DAIS.to_f32()
+    let orb_mesh = pora_rhi.W9_MESH_ID_PROJECTILE_SPELL_ORB.to_f32()
+    let dais_mesh = pora_rhi.W9_MESH_ID_HERO_AURA_RUNE_RING.to_f32()
 
     // 1. Active pulse-rifle muzzle flashes
     for i in 0..vfx.muzzle_flashes.len() {

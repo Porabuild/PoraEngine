@@ -232,16 +232,21 @@ priv fn step_foliage_zero_alloc(
 }
 
 test "foliage_wind_zero_alloc_gusts_trample_blast_and_ribbon_mesh" {
-    let ff = pora_physics.FoliageField.new(48u64, pora_physics.WindParams.courtyard_ash())
-    ff.spawn_courtyard_tufts(777u64, 32u32, 0.0f32, 3.0f32, 14.0f32)
-    assert(ff.tufts.len() == 32u64)
+    let ff = pora_physics.FoliageField.new_for_biome(pora_math.BIOME_ASHEN_HIGHLANDS, pora_rhi.W9_FOLIAGE_TUFT_COUNT.to_u64())
+    ff.spawn_terrain_tufts(pora_math.BIOME_ASHEN_HIGHLANDS, 777u64, pora_rhi.W9_FOLIAGE_TUFT_COUNT, 0.0f32, 0.0f32, 3.0f32, 22.0f32)
+    assert(ff.tufts.len() == pora_rhi.W9_FOLIAGE_TUFT_COUNT.to_u64())
+    for i in 0..ff.tufts.len() {
+        let p = ff.tufts[i].base_pos
+        let th = pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, p.x, p.z)
+        assert(std.f32.abs(p.y - th) < 1.0e-4f32)
+    }
 
     let zero_v = pora_rhi.VertexGpu {
         pos_u: std.simd.f32x4.splat(0.0f32),
         norm_v: std.simd.f32x4.splat(0.0f32),
     }
-    let v_cap = 32u64 * pora_physics.FOLIAGE_VERTS_PER_TUFT.to_u64()
-    let i_cap = 32u64 * pora_physics.FOLIAGE_INDICES_PER_TUFT.to_u64()
+    let v_cap = pora_rhi.W9_FOLIAGE_VERTS.to_u64()
+    let i_cap = pora_rhi.W9_FOLIAGE_TUFT_COUNT.to_u64() * pora_physics.FOLIAGE_INDICES_PER_TUFT.to_u64()
     let verts = Vec.filled<pora_rhi.VertexGpu>(v_cap, zero_v)
     let idxs = Vec.filled<u32>(i_cap, 0u32)
 
@@ -260,11 +265,19 @@ test "foliage_wind_zero_alloc_gusts_trample_blast_and_ribbon_mesh" {
         last_nv = nv
         last_ni = ni
     }
-    assert(last_nv == v_cap.to_u32() && last_ni == i_cap.to_u32())
+    assert(last_nv == pora_rhi.W9_FOLIAGE_VERTS && last_ni == i_cap.to_u32())
     assert(ff.max_bend_ratio() > 0.02f32 && ff.max_bend_ratio() <= 0.83f32)
     for i in 0..v_cap {
         let pu = std.simd.f32x4.to_array(verts[i].pos_u)
         assert(std.f32.is_finite(pu[0]) && std.f32.is_finite(pu[1]) && std.f32.is_finite(pu[2]))
+    }
+
+    // Zero-alloc reground onto Sunken Mire terrain
+    ff.reground_for_biome(pora_math.BIOME_SUNKEN_MIRE, 0.0f32, 0.0f32, 4.0f32, 24.0f32, 888u64)
+    for i in 0..ff.tufts.len() {
+        let p = ff.tufts[i].base_pos
+        let th = pora_math.terrain_height(pora_math.BIOME_SUNKEN_MIRE, p.x, p.z)
+        assert(std.f32.abs(p.y - th) < 1.0e-4f32)
     }
 }
 
@@ -303,8 +316,8 @@ test "coupled_combat_shockwave_cover_mask_ragdoll_knockback_cloth_and_foliage_ze
 
     let banners = Vec.with_capacity<pora_physics.XpbdClothBanner>(2u64)
     banners.push(pora_physics.XpbdClothBanner.new(pora_math.Vec3.new(3.0f32, 3.6f32, 0.0f32), 0.0f32, 0.7f32, 1.6f32, 3u32, 5u32, 0.0f32))
-    let foliage = pora_physics.FoliageField.new(24u64, pora_physics.WindParams.courtyard_ash())
-    foliage.spawn_courtyard_tufts(404u64, 16u32, 0.0f32, 1.5f32, 7.0f32)
+    let foliage = pora_physics.FoliageField.new_for_biome(pora_math.BIOME_ASHEN_HIGHLANDS, 24u64)
+    foliage.spawn_terrain_tufts(pora_math.BIOME_ASHEN_HIGHLANDS, 404u64, 16u32, 0.0f32, 0.0f32, 1.5f32, 7.0f32)
 
     let ragdolls = pora_physics.RagdollPool.new(-9.81f32, 0.0f32, 20.0f32, 16u64)
     let kb0 = pora_physics.compute_radial_knockback(
@@ -362,8 +375,8 @@ test "wave8_batch_debris_and_foliage_zero_alloc" {
     let _ = dw.add_prop(.CoverWall, pora_math.Vec3.new(2.0f32, 0.65f32, 0.0f32), pora_math.Vec3.new(1.0f32, 0.65f32, 0.35f32), 60.0f32, 42u64)
     let _ = dw.fracture_prop_at(0u64, pora_math.Vec3.new(1.0f32, 0.5f32, 0.0f32), 20.0f32, 4.0f32)
 
-    let ff = pora_physics.FoliageField.new(32u64, pora_physics.WindParams.courtyard_ash())
-    ff.spawn_courtyard_tufts(99u64, 32u32, 0.0f32, 3.0f32, 14.0f32)
+    let ff = pora_physics.FoliageField.new_for_biome(pora_math.BIOME_ASHEN_HIGHLANDS, 32u64)
+    ff.spawn_terrain_tufts(pora_math.BIOME_ASHEN_HIGHLANDS, 99u64, 32u32, 0.0f32, 0.0f32, 3.0f32, 14.0f32)
 
     let chunks = Vec.filled<pora_physics.DebrisChunkState>(32u64, pora_physics.DebrisChunkState.inactive())
     let packed_c = dw.pack_debris_states(mut chunks.slice_mut(0u64, 32u64))
@@ -400,4 +413,90 @@ test "wave8_batch_debris_and_foliage_zero_alloc" {
     ff.unpack_tuft_states(tufts.view_of())
     assert dw.sleeping_chunk_count() >= 8u32
     assert ff.max_bend_ratio() > 0.02f32 && ff.max_bend_ratio() <= 0.83f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_and_emit_hero_cape_zero_alloc(
+    mut cape: pora_physics.HeroCapeXpbd,
+    biome_id: u32,
+    ls: pora_math.Vec3,
+    rs: pora_math.Vec3,
+    torso: pora_math.Vec3,
+    pelvis: pora_math.Vec3,
+    vel: pora_math.Vec3,
+    yaw: f32,
+    t: f32,
+    mut out_v: [pora_rhi.VertexGpu],
+    mut out_i: [u32],
+) -> (u32, u32) {
+    cape.step(biome_id, ls, rs, torso, pelvis, vel, yaw, t, 1.0f32 / 60.0f32)
+    let nv = cape.write_double_sided_vertices(mut out_v)
+    let ni = cape.write_double_sided_indices(mut out_i, 0u32)
+    (nv, ni)
+}
+
+test "w9_hero_cape_xpbd_96v_140t_capsule_collision_teleport_and_zero_alloc" {
+    let cape = pora_physics.HeroCapeXpbd.new(0.62f32, 1.12f32)
+    assert cape.particles.len() == 48u64
+
+    let zero_v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.splat(0.0f32),
+        norm_v: std.simd.f32x4.splat(0.0f32),
+    }
+    let verts = Vec.filled<pora_rhi.VertexGpu>(pora_rhi.W9_CAPE_VERTS.to_u64(), zero_v)
+    let idxs = Vec.filled<u32>(pora_physics.CAPE_TOTAL_INDICES.to_u64(), 0u32)
+
+    let hy = pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, 0.0f32, 0.0f32)
+    let ls = pora_math.Vec3.new(-0.28f32, hy + 1.44f32, 0.14f32)
+    let rs = pora_math.Vec3.new( 0.28f32, hy + 1.44f32, 0.14f32)
+    let torso = pora_math.Vec3.new(0.0f32, hy + 1.32f32, 0.0f32)
+    let pelvis = pora_math.Vec3.new(0.0f32, hy + 0.94f32, 0.0f32)
+
+    let last_nv: u32 = 0u32
+    let last_ni: u32 = 0u32
+    for step in 0u32..90u32 {
+        let (nv, ni) = step_and_emit_hero_cape_zero_alloc(
+            mut cape,
+            pora_math.BIOME_ASHEN_HIGHLANDS,
+            ls, rs, torso, pelvis,
+            pora_math.Vec3.new(0.0f32, 0.0f32, -6.5f32),
+            0.0f32,
+            step.to_f32() * (1.0f32 / 60.0f32),
+            mut verts.slice_mut(0u64, pora_rhi.W9_CAPE_VERTS.to_u64()),
+            mut idxs.slice_mut(0u64, pora_physics.CAPE_TOTAL_INDICES.to_u64()),
+        )
+        last_nv = nv
+        last_ni = ni
+    }
+    assert last_nv == pora_rhi.W9_CAPE_VERTS // exact 96 double-sided verts
+    assert last_ni == pora_physics.CAPE_TOTAL_INDICES // exact 420 indices = 140 tris (2x 48v/70t)
+    assert cape.all_finite()
+    assert cape.max_stretch_ratio() < 0.08f32
+    assert cape.min_capsule_clearance(torso, pelvis) >= 0.275f32
+    let top_mid = ls.add(rs).scale(0.5f32)
+    assert cape.particles[0].pos.dist(top_mid.add(pora_math.Vec3.new(-0.31f32, 0.0f32, 0.0f32))) < 1.0e-4f32
+    assert cape.particles[5].pos.dist(top_mid.add(pora_math.Vec3.new( 0.31f32, 0.0f32, 0.0f32))) < 1.0e-4f32
+    for i in 0u64..pora_physics.CAPE_TOTAL_INDICES.to_u64() {
+        assert idxs[i] < pora_rhi.W9_CAPE_VERTS
+    }
+
+    // Teleport across world (location switch) resets cleanly with zero velocity explosion!
+    let my = pora_math.terrain_height(pora_math.BIOME_SUNKEN_MIRE, 120.0f32, -90.0f32)
+    let mls = pora_math.Vec3.new(119.72f32, my + 1.44f32, -89.86f32)
+    let mrs = pora_math.Vec3.new(120.28f32, my + 1.44f32, -89.86f32)
+    let mtorso = pora_math.Vec3.new(120.0f32, my + 1.32f32, -90.0f32)
+    let mpelvis = pora_math.Vec3.new(120.0f32, my + 0.94f32, -90.0f32)
+    let _ = step_and_emit_hero_cape_zero_alloc(
+        mut cape,
+        pora_math.BIOME_SUNKEN_MIRE,
+        mls, mrs, mtorso, mpelvis,
+        pora_math.VEC3_ZERO,
+        0.0f32,
+        1.6f32,
+        mut verts.slice_mut(0u64, pora_rhi.W9_CAPE_VERTS.to_u64()),
+        mut idxs.slice_mut(0u64, pora_physics.CAPE_TOTAL_INDICES.to_u64()),
+    )
+    assert cape.all_finite()
+    assert cape.max_stretch_ratio() < 0.08f32
+    assert cape.particles[47].pos.dist(mtorso) < 2.0f32
 }

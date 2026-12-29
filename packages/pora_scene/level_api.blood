@@ -13,10 +13,10 @@ pub const LEVEL_SPEC_VERSION: u32 = 1u32
 /// Maximum declarative prefab placements per `LevelSpec` (keeps bounded zero-stall loading).
 pub const MAX_LEVEL_PREFABS: u32 = 256u32
 
-/// Canonical numeric `BiomeKind` identifiers (used by WASM32 & CLI/MCP ABI).
-pub const BIOME_ID_EDAY_COURTYARD: u32 = 0u32
-pub const BIOME_ID_SUNKEN_CRYPT: u32 = 1u32
-pub const BIOME_COUNT: u32 = 2u32
+/// Canonical numeric `BiomeKind` identifiers (frozen in Wave 9 `pora_math.terrain_field`).
+pub const BIOME_ID_ASHEN_HIGHLANDS: u32 = pora_math.BIOME_ASHEN_HIGHLANDS
+pub const BIOME_ID_SUNKEN_MIRE: u32 = pora_math.BIOME_SUNKEN_MIRE
+pub const BIOME_COUNT: u32 = pora_math.W9_BIOME_COUNT
 
 /// Canonical numeric `RenderQualityPreset` identifiers (packed into `FrameUniforms.reserved0.z` bit 2).
 pub const QUALITY_ID_ULTRA_AAA: u32 = 0u32
@@ -43,46 +43,46 @@ pub const PREFAB_FLAG_EXACT_Y: u16 = 32u16
 pub const PREFAB_FLAG_MATERIAL_OVERRIDE: u16 = 64u16
 pub const PREFAB_FLAG_LIGHT_OVERRIDE: u16 = 128u16
 
-/// Supported playable arena biomes in Wave 7 (`0 = EdayCourtyard`, `1 = SunkenCrypt`).
+/// Wave 9 open-world `512m × 512m` survival locations (`0 = AshenHighlands`, `1 = SunkenMire`).
 @derive(Copy, Eq, Show)
 pub enum BiomeKind {
-    /// Default Gears of War: E-Day ruined cathedral-fortress courtyard (canonical 4-backend parity arena).
-    EdayCourtyard
-    /// Subterranean flooded Gothic catacomb arena with bioluminescent crypt lanterns & mossy stone.
-    SunkenCrypt
+    /// Rolling dark-fantasy mountain valley with Watch-Camp, Gothic aqueduct arches & pine groves.
+    AshenHighlands
+    /// Flooded obsidian wetland with mirror water basins, glowing jade monoliths & swamp cypresses.
+    SunkenMire
 }
 
 pub fn BiomeKind.to_u32(b: BiomeKind) -> u32 {
     match b {
-        .EdayCourtyard => BIOME_ID_EDAY_COURTYARD
-        .SunkenCrypt => BIOME_ID_SUNKEN_CRYPT
+        .AshenHighlands => BIOME_ID_ASHEN_HIGHLANDS
+        .SunkenMire => BIOME_ID_SUNKEN_MIRE
     }
 }
 
 pub fn BiomeKind.from_u32(id: u32) -> BiomeKind {
-    if id == BIOME_ID_SUNKEN_CRYPT { .SunkenCrypt } else { .EdayCourtyard }
+    if id == BIOME_ID_SUNKEN_MIRE { .SunkenMire } else { .AshenHighlands }
 }
 
 pub fn BiomeKind.name(b: BiomeKind) -> str {
     match b {
-        .EdayCourtyard => "eday_courtyard"
-        .SunkenCrypt => "sunken_crypt"
+        .AshenHighlands => "ashen_highlands"
+        .SunkenMire => "sunken_mire"
     }
 }
 
 pub fn BiomeKind.display_name(b: BiomeKind) -> str {
     match b {
-        .EdayCourtyard => "E-Day Cathedral Courtyard"
-        .SunkenCrypt => "Sunken Crypt Catacombs"
+        .AshenHighlands => "Ashen Highlands"
+        .SunkenMire => "Sunken Obsidian Mire"
     }
 }
 
 pub fn BiomeKind.from_name(s: str) -> Option<BiomeKind> {
     let t = s.trim()
-    if t == "eday_courtyard" || t == "eday" || t == "courtyard" || t == "default" || t == "0" {
-        .Some(.EdayCourtyard)
-    } else if t == "sunken_crypt" || t == "crypt" || t == "sunken" || t == "catacombs" || t == "1" {
-        .Some(.SunkenCrypt)
+    if t == "ashen_highlands" || t == "highlands" || t == "ashen" || t == "default" || t == "0" {
+        .Some(.AshenHighlands)
+    } else if t == "sunken_mire" || t == "mire" || t == "sunken" || t == "wetland" || t == "1" {
+        .Some(.SunkenMire)
     } else {
         .None
     }
@@ -90,15 +90,15 @@ pub fn BiomeKind.from_name(s: str) -> Option<BiomeKind> {
 
 pub fn BiomeKind.default_weather(b: BiomeKind) -> WeatherPreset {
     match b {
-        .EdayCourtyard => .StormDusk
-        .SunkenCrypt => .OvercastRain
+        .AshenHighlands => .StormDusk
+        .SunkenMire => .OvercastRain
     }
 }
 
 pub fn BiomeKind.default_arena_half_m(b: BiomeKind) -> f32 {
     match b {
-        .EdayCourtyard => 19.4f32
-        .SunkenCrypt => 19.4f32
+        .AshenHighlands => pora_math.PLAYABLE_BASIN_HALF_M
+        .SunkenMire => pora_math.PLAYABLE_BASIN_HALF_M
     }
 }
 
@@ -292,20 +292,20 @@ pub fn PrefabKind.is_solid_prop(k: PrefabKind) -> bool {
     }
 }
 
-/// Maps each frozen `PrefabKind` to its canonical cooked `pora_assets.MESH_ID_*` (zero new GPU mesh slots).
+/// Maps each frozen `PrefabKind` to its canonical Wave 9 `pora_rhi.W9_MESH_ID_*`.
 pub fn PrefabKind.default_mesh_id(k: PrefabKind) -> u32 {
     match k {
-        .FlutedColumn => pora_assets.MESH_ID_FLUTED_COLUMN
-        .GothicArch => pora_assets.MESH_ID_GOTHIC_ARCH
-        .OrnateBrazier => pora_assets.MESH_ID_ORNATE_BRAZIER
-        .CoverWall => pora_assets.MESH_ID_MASONRY_RUIN_WALL
-        .BannerStandard => pora_assets.MESH_ID_BANNER_STANDARD
-        .RunicObelisk => pora_assets.MESH_ID_RUNIC_OBELISK
-        .CryptLantern => pora_assets.MESH_ID_ORNATE_BRAZIER
-        .PerimeterBattlement => pora_assets.MESH_ID_PERIMETER_BATTLEMENT
-        .SkylineSpire => pora_assets.MESH_ID_SKYLINE_SPIRE
-        .BlightSwarm => pora_assets.MESH_ID_BLIGHT_SWARM
-        .MagmaBrute => pora_assets.MESH_ID_MAGMA_BRUTE
+        .FlutedColumn => pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR
+        .GothicArch => pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH
+        .OrnateBrazier => pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH
+        .CoverWall => pora_rhi.W9_MESH_ID_BOULDER_CLUSTER
+        .BannerStandard => pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR
+        .RunicObelisk => pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH
+        .CryptLantern => pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH
+        .PerimeterBattlement => pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE
+        .SkylineSpire => pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE
+        .BlightSwarm => pora_rhi.W9_MESH_ID_ENEMY_ASH_STALKER
+        .MagmaBrute => pora_rhi.W9_MESH_ID_ENEMY_DREAD_RAVAGER
     }
 }
 
@@ -685,11 +685,11 @@ pub fn LevelSummary.empty(biome: BiomeKind, seed: u64) -> LevelSummary {
     }
 }
 
-pub fn LevelSummary.from_courtyard_bundle(
+pub fn LevelSummary.from_location_bundle(
     biome: BiomeKind,
     weather: WeatherPreset,
     seed: u64,
-    bundle: EdayCourtyardBundle,
+    bundle: LocationSceneBundle,
     enemy_spawn_count: u32,
 ) -> LevelSummary {
     let solid_cnt: u32 = 0u32
@@ -728,15 +728,15 @@ test "Phase 7.0 level_api ABI sizes, BiomeKind, PrefabKind, and LevelSummary rou
     assert std.mem.size_of<LevelSummary>() <= 64u64
 
     // 2. BiomeKind numeric & string round-trips
-    assert BiomeKind.EdayCourtyard.to_u32() == 0u32
-    assert BiomeKind.SunkenCrypt.to_u32() == 1u32
-    assert BiomeKind.from_u32(0u32) == .EdayCourtyard
-    assert BiomeKind.from_u32(1u32) == .SunkenCrypt
-    assert BiomeKind.from_name("eday_courtyard") == .Some(.EdayCourtyard)
-    assert BiomeKind.from_name("sunken_crypt") == .Some(.SunkenCrypt)
+    assert BiomeKind.AshenHighlands.to_u32() == 0u32
+    assert BiomeKind.SunkenMire.to_u32() == 1u32
+    assert BiomeKind.from_u32(0u32) == .AshenHighlands
+    assert BiomeKind.from_u32(1u32) == .SunkenMire
+    assert BiomeKind.from_name("ashen_highlands") == .Some(.AshenHighlands)
+    assert BiomeKind.from_name("sunken_mire") == .Some(.SunkenMire)
     assert BiomeKind.from_name("invalid_biome") == .None
-    assert BiomeKind.EdayCourtyard.name() == "eday_courtyard"
-    assert BiomeKind.SunkenCrypt.name() == "sunken_crypt"
+    assert BiomeKind.AshenHighlands.name() == "ashen_highlands"
+    assert BiomeKind.SunkenMire.name() == "sunken_mire"
 
     // 3. All 11 PrefabKind variants round-trip cleanly via u32 & name with valid scales/meshes
     for i in 0..PREFAB_KIND_COUNT {
@@ -749,7 +749,7 @@ test "Phase 7.0 level_api ABI sizes, BiomeKind, PrefabKind, and LevelSummary rou
         }
         assert k.to_u32() == i
         assert PrefabKind.from_name(k.name()) == .Some(k)
-        assert k.default_mesh_id() < pora_assets.COOKED_MESH_ASSET_COUNT
+        assert k.default_mesh_id() < pora_rhi.W9_MESH_ASSET_COUNT
         let sc = k.default_scale()
         assert sc.x > 0.1f32 && sc.y > 0.1f32 && sc.z > 0.1f32
     }
@@ -780,10 +780,10 @@ test "Phase 7.0 level_api ABI sizes, BiomeKind, PrefabKind, and LevelSummary rou
     let rej_res = LevelSpawnResult.rejected(.FlutedColumn, .OverlapRejected, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.85f32)
     assert !rej_res.ok && rej_res.status == .OverlapRejected && rej_res.overlap_depth_m > 0.8f32
 
-    let bundle = load_eday_courtyard_default()?
-    let sum = LevelSummary.from_courtyard_bundle(.EdayCourtyard, .StormDusk, 0xED47_2026u64, bundle, 260u32)
-    assert sum.lint_passed && sum.biome == .EdayCourtyard && sum.cover_count == 8u32 && sum.skyline_count == 16u32
-    assert sum.reachable_landmarks == 4u16 && sum.total_landmarks == 4u16 && sum.enemy_spawn_count == 260u32
+    let bundle = load_ashen_highlands_default()?
+    let sum = LevelSummary.from_location_bundle(.AshenHighlands, .StormDusk, W9_LOCATION_DEFAULT_SEED, bundle, 260u32)
+    assert sum.lint_passed && sum.biome == .AshenHighlands && sum.cover_count == 12u32 && sum.skyline_count >= 16u32
+    assert sum.reachable_landmarks == 3u16 && sum.total_landmarks == 3u16 && sum.enemy_spawn_count == 260u32
 
     // 6. RenderQualityPreset round-trips & bit-exact Wave 6 reserved0.z backwards compatibility
     assert RenderQualityPreset.UltraAAA.to_u32() == 0u32
