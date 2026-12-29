@@ -92,6 +92,10 @@ test "vulkan_wave7_rt_hw_spv_and_window_lifecycle" {
         assert(!validate_spirv_file("/nonexistent/pora_wave7_missing.spv"))
         if validate_spirv_file("out/shaders/arena_pbr.spv") {
             assert(validate_spirv_file("out/shaders/rt_hw_query.spv"))
+            assert(validate_spirv_file("out/shaders/nanite_cull.spv"))
+            assert(validate_spirv_file("out/shaders/nanite_raster.spv"))
+            assert(validate_spirv_file("out/shaders/nanite_shade.spv"))
+            assert(validate_spirv_file("out/shaders/nanite_tsr.spv"))
             let info = probe_vulkan()
             if info.available == 1u32 {
                 let win = VulkanWindow.open_with_shaders(

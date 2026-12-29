@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Compiles ALL 8 core single-source Khronos Slang shader modules (24 entry points) to ALL 4 GPU targets,
+# Compiles ALL 12 core single-source Khronos Slang shader modules (34 entry points) to ALL 4 GPU targets,
 # PLUS the isolated Hardware RT inline RayQuery shader (`shaders/rt_hw_query.slang`) to Vulkan SPIR-V 1.6
-# (`-capability spvRayQueryKHR`) and DirectX 12 HLSL/DXIL SM 6.6 (keeping core Lavapipe `.spv` strictly `{1, 50, 4427}`!).
+# (`-capability spvRayQueryKHR`) and DirectX 12 HLSL/DXIL SM 6.6 (keeping ALL 12 core Lavapipe `.spv` modules
+# strictly within `{1, 50, 4427}`!).
 # Enforces strict `smoothstep(edge0 < edge1)` discrete-GPU compliance across all shader sources before compiling.
 set -euo pipefail
 
@@ -125,7 +126,7 @@ if [ -z "$DXC_BIN" ] && [ -d "/c/Program Files (x86)/Windows Kits/10/bin" ]; the
   DXC_BIN="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name "dxc.exe" 2>/dev/null | grep x64 | sort | tail -n 1 || true)"
 fi
 
-echo "=== Slang $($SLANGC -version 2>&1) Wave 7 single-source 4-target + isolated HW RT compile ==="
+echo "=== Slang $($SLANGC -version 2>&1) Wave 8 single-source 4-target + isolated HW RT compile ==="
 
 compile_slang_module() {
   local src="$1"
@@ -209,6 +210,22 @@ compile_slang_module "shaders/gpu_particles.slang" "gpu_particles" \
 compile_slang_module "shaders/post_agx_bloom.slang" "post_agx_bloom" \
   ssr_trace_cs bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs
 
+# Wave 8 Pass N0: Nanite Continuous DAG Cut + Frustum/Cone/Hi-Z Culling + Hybrid SW/HW Split + Pre-Skinning
+compile_slang_module "shaders/nanite_cull.slang" "nanite_cull" \
+  nanite_cull_cs nanite_skin_verts_cs
+
+# Wave 8 Pass N1: Hybrid Non-Indexed Vertex-Pull HW VisBuffer + 2-Pass 32-Bit Atomic SW Micro-Triangle Raster + Merge
+compile_slang_module "shaders/nanite_raster.slang" "nanite_raster" \
+  nanite_hw_vis_vs nanite_hw_vis_fs nanite_sw_clear_cs nanite_sw_depth_cs nanite_sw_vis_cs nanite_vis_merge_cs
+
+# Wave 8 Pass N2: Deferred Visibility Buffer Material Shade + Open MIT 8:1 NB-SVT Decoder + RGBA16F Motion Vectors
+compile_slang_module "shaders/nanite_shade.slang" "nanite_shade" \
+  nanite_material_shade_cs
+
+# Wave 8 Pass N3: Clean-Room MIT Temporal Super Resolution (`TSR`)
+compile_slang_module "shaders/nanite_tsr.slang" "nanite_tsr" \
+  nanite_tsr_resolve_cs
+
 # Pass 4B (Isolated Hardware RT): Vulkan VK_KHR_ray_query + DX12 DXR 1.1+/1.2 inline RayQuery
 # Compiled ONLY to SPIR-V (`-capability spvRayQueryKHR`) and HLSL/DXIL `sm_6_6` — NEVER pollutes core Lavapipe/WebGPU modules!
 "$SLANGC" shaders/rt_hw_query.slang -I shaders \
@@ -250,7 +267,7 @@ verify_spv_caps() {
         return [...caps].sort((a, b) => a - b);
       }
       const allowedCore = new Set([1, 50, 4427]);
-      const coreMods = ["mega_geometry","vsm_shadow","hiz_downsample","arena_pbr","radiance_cascades_gi","rt_sdf_trace","gpu_particles","post_agx_bloom"];
+      const coreMods = ["mega_geometry","vsm_shadow","hiz_downsample","arena_pbr","radiance_cascades_gi","rt_sdf_trace","gpu_particles","post_agx_bloom","nanite_cull","nanite_raster","nanite_shade","nanite_tsr"];
       for (const m of coreMods) {
         const p = "out/shaders/" + m + ".spv";
         const caps = readCaps(p);
@@ -266,22 +283,22 @@ verify_spv_caps() {
         console.error(`FATAL: out/shaders/rt_hw_query.spv missing OpCapability RayQueryKHR (4472), got [${hwCaps.join(",")}]`);
         process.exit(1);
       }
-      console.log(`  -> SPIR-V capability isolation PASSED (8 core modules <= {1,50,4427}; rt_hw_query.spv caps=[${hwCaps.join(",")}])`);
+      console.log(`  -> SPIR-V capability isolation PASSED (12 core modules <= {1,50,4427}; rt_hw_query.spv caps=[${hwCaps.join(",")}])`);
     '
   fi
 }
 verify_spv_caps
 
 if [ "$HAS_METAL_CLI" -eq 1 ]; then
-  echo "  -> offline .metallib binary archives built for all 8 core Wave 7 modules"
+  echo "  -> offline .metallib binary archives built for all 12 core Wave 8 modules"
 else
   echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib; runtime MTLBinaryArchive cache active)"
 fi
 if [ -n "$DXC_BIN" ]; then
-  echo "  -> offline DXIL SM 6.6 bytecode built for all 25 entry points incl. rt_hw_query_cs ($DXC_BIN)"
+  echo "  -> offline DXIL SM 6.6 bytecode built for all 35 entry points incl. rt_hw_query_cs ($DXC_BIN)"
 else
-  echo "  -> HLSL SM 6.6 emitted for all 25 entry points incl. rt_hw_query_cs (install DXC / Windows SDK for offline .dxil)"
+  echo "  -> HLSL SM 6.6 emitted for all 35 entry points incl. rt_hw_query_cs (install DXC / Windows SDK for offline .dxil)"
 fi
 
 ls -lh "$OUT_DIR"
-echo "=== Slang 4-target + isolated HW RT compilation PASSED (9 modules, 25 entry points) ==="
+echo "=== Slang 4-target + isolated HW RT compilation PASSED (13 modules, 35 entry points) ==="

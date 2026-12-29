@@ -462,3 +462,106 @@ pub fn build_wave7_esports_render_graph(width: u32, height: u32) -> RenderGraph 
     ])
     g
 }
+
+/// Builds the full Wave 8 11-pass GPU-Driven Nanite Visibility Buffer + 8:1 NB-SVT + Clean-Room TSR Render Graph:
+///   0. `nanite_cull_and_skin` (Compute: continuous QEM DAG cut + frustum/cone/Hi-Z + hybrid SW/HW queues + pre-skin)
+///   1. `vsm_shadow_atlas_cached` (Graphics: static-vs-dynamic cached 2048x2048 D32F VSM atlas)
+///   2. `nanite_hw_visbuffer` (Graphics: 1x non-indexed vertex-pull `drawIndirect({372, hw_cnt})` -> R32U + D32F)
+///   3. `nanite_sw_raster_and_merge` (Compute: 2-pass 32-bit atomic SW micro-triangle raster + depth-accurate HW/SW merge)
+///   4. `hiz_vsm_feedback` (Compute: coarse 120x68 Hi-Z pyramid + VSM page residency feedback from merged depth)
+///   5. `radiance_cascades_gi_gtao` (Compute: 4-cascade GI + 4-dir GTAO + bilateral merge)
+///   6. `rt_shadows_reflections` (Compute: Hardware RT BLAS/TLAS `ray_query` or deterministic SW SDF -> half-res RGBA16F)
+///   7. `nanite_deferred_shade_nbsvt` (Compute: analytic-derivative VisBuffer OpenPBR + 8:1 NB-SVT decode + RGBA16F motion vectors)
+///   8. `gpu_particles_sim_draw` (Graphics: 4,096 deterministic GPU particles + additive HDR billboards)
+///   9. `nanite_tsr_resolve` (Compute: 3x3 velocity dilation + 5-tap Catmull-Rom + Karis YCoCg variance clamp + reactive blend)
+///  10. `ssr_bloom_godrays_agx_rcas` (Graphics: half-res Hi-Z SSR + 5-mip Dual-Kawase bloom + god-rays + AgX + RCAS -> Present)
+pub fn build_wave8_render_graph(width: u32, height: u32) -> RenderGraph {
+    let w = std.num.max(width, 64u32).to_u64()
+    let h = std.num.max(height, 64u32).to_u64()
+    let hw = (w + 1u64) / 2u64
+    let hh = (h + 1u64) / 2u64
+
+    let g = RenderGraph.new()
+    let nanite_vis_tasks = g.create_transient("nanite_vis_tasks_and_queues", 16384u64 * 24u64)
+    let vsm_atlas = g.create_transient("vsm_depth_2048_cached", 2048u64 * 2048u64 * 4u64)
+    let hw_vis = g.create_transient("nanite_hw_vis_r32u", w * h * 4u64)
+    let hw_depth = g.create_transient("nanite_hw_depth_d32f", w * h * 4u64)
+    let sw_atomics = g.create_transient("nanite_sw_depth_id_u32x2", w * h * 8u64)
+    let merged_vis = g.create_transient("nanite_merged_vis_r32u", w * h * 4u64)
+    let merged_depth = g.create_transient("nanite_merged_depth_r32f", w * h * 4u64)
+    let hiz_buf = g.create_transient("hiz_coarse_120x68", 120u64 * 68u64 * 4u64)
+    let gi_ao_raw = g.create_transient("rc_gi_ao_raw_rgba16f", hw * hh * 8u64)
+    let gi_ao_merged = g.create_transient("rc_gi_ao_merged_rgba16f", hw * hh * 8u64)
+    let rt_shadow_refl = g.create_transient("rt_shadow_refl_rgba16f", hw * hh * 8u64)
+    let hdr_color = g.create_transient("hdr_scene_rgba16f", w * h * 8u64)
+    let motion_tex = g.create_transient("motion_vectors_rgba16f", w * h * 8u64)
+    let particle_buf = g.create_transient("gpu_particles_4096", 4096u64 * 48u64)
+    let tsr_resolved = g.create_transient("tsr_resolved_rgba16f", w * h * 8u64)
+    let ssr_tex = g.create_transient("hiz_ssr_rgba16f", hw * hh * 8u64)
+    let bloom_chain = g.create_transient("dual_kawase_bloom_rgba16f", hw * hh * 8u64 * 2u64)
+    let swapchain = g.import_external("swapchain_present", w * h * 4u64)
+
+    let _ = g.add_pass("nanite_cull_and_skin", .Compute, false, [
+        ResourceAccess { res_id: nanite_vis_tasks, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("vsm_shadow_atlas_cached", .Graphics, false, [
+        ResourceAccess { res_id: nanite_vis_tasks, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: vsm_atlas, usage: .DepthWrite, is_write: true },
+    ])
+    let _ = g.add_pass("nanite_hw_visbuffer", .Graphics, false, [
+        ResourceAccess { res_id: nanite_vis_tasks, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: hw_vis, usage: .RenderTarget, is_write: true },
+        ResourceAccess { res_id: hw_depth, usage: .DepthWrite, is_write: true },
+    ])
+    let _ = g.add_pass("nanite_sw_raster_and_merge", .Compute, false, [
+        ResourceAccess { res_id: nanite_vis_tasks, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: hw_vis, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: hw_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: sw_atomics, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: merged_vis, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: merged_depth, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("hiz_vsm_feedback", .Compute, false, [
+        ResourceAccess { res_id: merged_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: hiz_buf, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("radiance_cascades_gi_gtao", .Compute, false, [
+        ResourceAccess { res_id: merged_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: hiz_buf, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: gi_ao_raw, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: gi_ao_merged, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("rt_shadows_reflections", .Compute, false, [
+        ResourceAccess { res_id: merged_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: rt_shadow_refl, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("nanite_deferred_shade_nbsvt", .Compute, false, [
+        ResourceAccess { res_id: nanite_vis_tasks, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: merged_vis, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: vsm_atlas, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: gi_ao_merged, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: rt_shadow_refl, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: hdr_color, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: motion_tex, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("gpu_particles_sim_draw", .Graphics, false, [
+        ResourceAccess { res_id: merged_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: particle_buf, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: hdr_color, usage: .RenderTarget, is_write: true },
+    ])
+    let _ = g.add_pass("nanite_tsr_resolve", .Compute, false, [
+        ResourceAccess { res_id: hdr_color, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: motion_tex, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: merged_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: tsr_resolved, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("ssr_bloom_godrays_agx_rcas", .Graphics, true, [
+        ResourceAccess { res_id: tsr_resolved, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: merged_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: vsm_atlas, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: ssr_tex, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: bloom_chain, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: swapchain, usage: .Present, is_write: true },
+    ])
+    g
+}

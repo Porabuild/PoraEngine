@@ -352,3 +352,747 @@ test "Wave 6 Metal GPU skinning visibly deforms a skinned mesh" {
         pora_metal.upload_bone_palettes([])?
     }
 }
+
+fn w8_make_box_mesh(
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    mat_slot: u32,
+    cflags: u32,
+    lod_err: f32,
+    parent_err: f32,
+    group_id: u32,
+    mut out_verts: Vec<pora_rhi.VertexGpu>,
+    mut out_idxs: Vec<u32>,
+    mut out_tris: Vec<u32>,
+    mut out_clusters: Vec<pora_rhi.NaniteClusterGpu>,
+) {
+    let base_v = out_verts.len().to_u32()
+    let base_t = out_tris.len().to_u32()
+    // 6 faces * 4 verts = 24 verts, 12 tris (strictly <= 64 verts & <= 124 tris!)
+    let faces = [
+        // +Z
+        ([-hx, -hy, hz, 0.0f32], [hx, -hy, hz, 1.0f32], [hx, hy, hz, 1.0f32], [-hx, hy, hz, 0.0f32], [0.0f32, 0.0f32, 1.0f32]),
+        // -Z
+        ([hx, -hy, -hz, 0.0f32], [-hx, -hy, -hz, 1.0f32], [-hx, hy, -hz, 1.0f32], [hx, hy, -hz, 0.0f32], [0.0f32, 0.0f32, -1.0f32]),
+        // +X
+        ([hx, -hy, hz, 0.0f32], [hx, -hy, -hz, 1.0f32], [hx, hy, -hz, 1.0f32], [hx, hy, hz, 0.0f32], [1.0f32, 0.0f32, 0.0f32]),
+        // -X
+        ([-hx, -hy, -hz, 0.0f32], [-hx, -hy, hz, 1.0f32], [-hx, hy, hz, 1.0f32], [-hx, hy, -hz, 0.0f32], [-1.0f32, 0.0f32, 0.0f32]),
+        // +Y
+        ([-hx, hy, hz, 0.0f32], [hx, hy, hz, 1.0f32], [hx, hy, -hz, 1.0f32], [-hx, hy, -hz, 0.0f32], [0.0f32, 1.0f32, 0.0f32]),
+        // -Y
+        ([-hx, -hy, -hz, 0.0f32], [hx, -hy, -hz, 1.0f32], [hx, -hy, hz, 1.0f32], [-hx, -hy, hz, 0.0f32], [0.0f32, -1.0f32, 0.0f32]),
+    ]
+    for f in 0..6u64 {
+        let (p0, p1, p2, p3, n) = faces[f]
+        let lv = (f * 4u64).to_u32()
+        out_verts.push(pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array(p0),
+            norm_v: std.simd.f32x4.from_array([n[0], n[1], n[2], 0.0f32]),
+        })
+        out_verts.push(pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array(p1),
+            norm_v: std.simd.f32x4.from_array([n[0], n[1], n[2], 0.0f32]),
+        })
+        out_verts.push(pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array(p2),
+            norm_v: std.simd.f32x4.from_array([n[0], n[1], n[2], 1.0f32]),
+        })
+        out_verts.push(pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array(p3),
+            norm_v: std.simd.f32x4.from_array([n[0], n[1], n[2], 1.0f32]),
+        })
+        out_idxs.push(base_v + lv)
+        out_idxs.push(base_v + lv + 1u32)
+        out_idxs.push(base_v + lv + 2u32)
+        out_idxs.push(base_v + lv)
+        out_idxs.push(base_v + lv + 2u32)
+        out_idxs.push(base_v + lv + 3u32)
+        out_tris.push(pora_rhi.pack_nanite_tri(lv, lv + 1u32, lv + 2u32))
+        out_tris.push(pora_rhi.pack_nanite_tri(lv, lv + 2u32, lv + 3u32))
+    }
+    let rad = (hx * hx + hy * hy + hz * hz).sqrt()
+    let r16 = pora_rhi.pack_f16_ceil_u16(rad)
+    out_clusters.push(pora_rhi.NaniteClusterGpu {
+        cull_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, rad]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, lod_err]),
+        parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, parent_err]),
+        first_vertex: base_v,
+        first_tri: base_t,
+        counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(12u32, 24u32, 0u32, group_id),
+        radii_f16_packed: r16 | (r16 << 16u32),
+        group_id,
+        material_slot_tag: mat_slot,
+        mesh_id: 0u32,
+        cluster_flags: cflags,
+    })
+}
+
+fn w8_make_column_mesh(
+    mat_slot: u32,
+    mut out_verts: Vec<pora_rhi.VertexGpu>,
+    mut out_idxs: Vec<u32>,
+    mut out_tris: Vec<u32>,
+    mut out_clusters: Vec<pora_rhi.NaniteClusterGpu>,
+) {
+    // 16-segment fluted gothic column split into 2 Nanite clusters (each 18 verts, 16 tris) + top/bottom caps
+    let segs: u32 = 16u32
+    let pi2: f32 = 6.283185307f32
+    for half in 0..2u32 {
+        let base_v = out_verts.len().to_u32()
+        let base_t = out_tris.len().to_u32()
+        let s0 = half * 8u32
+        let s1 = s0 + 8u32
+        for i in s0..(s1 + 1u32) {
+            let u = i.to_f32() / segs.to_f32()
+            let a = pi2 * u
+            let flute = 1.0f32 - 0.06f32 * (0.5f32 + 0.5f32 * (a * 12.0f32).cos())
+            let r = 0.45f32 * flute
+            let ca = a.cos()
+            let sa = a.sin()
+            out_verts.push(pora_rhi.VertexGpu {
+                pos_u: std.simd.f32x4.from_array([ca * r, -0.5f32, sa * r, u * 2.0f32]),
+                norm_v: std.simd.f32x4.from_array([ca, 0.0f32, sa, 0.0f32]),
+            })
+            out_verts.push(pora_rhi.VertexGpu {
+                pos_u: std.simd.f32x4.from_array([ca * r * 0.92f32, 0.5f32, sa * r * 0.92f32, u * 2.0f32]),
+                norm_v: std.simd.f32x4.from_array([ca, 0.0f32, sa, 2.0f32]),
+            })
+        }
+        for k in 0..8u32 {
+            let lv = k * 2u32
+            // Outward CCW winding on cylinder: (bot0, top0, bot1), (top0, top1, bot1)
+            out_idxs.push(base_v + lv)
+            out_idxs.push(base_v + lv + 1u32)
+            out_idxs.push(base_v + lv + 2u32)
+            out_idxs.push(base_v + lv + 1u32)
+            out_idxs.push(base_v + lv + 3u32)
+            out_idxs.push(base_v + lv + 2u32)
+            out_tris.push(pora_rhi.pack_nanite_tri(lv, lv + 1u32, lv + 2u32))
+            out_tris.push(pora_rhi.pack_nanite_tri(lv + 1u32, lv + 3u32, lv + 2u32))
+        }
+        let r16 = pora_rhi.pack_f16_ceil_u16(0.75f32)
+        out_clusters.push(pora_rhi.NaniteClusterGpu {
+            cull_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.75f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+            lod_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+            first_vertex: base_v,
+            first_tri: base_t,
+            counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(16u32, 18u32, 0u32, half),
+            radii_f16_packed: r16 | (r16 << 16u32),
+            group_id: half,
+            material_slot_tag: mat_slot,
+            mesh_id: 0u32,
+            cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT,
+        })
+    }
+    // Top cap cluster
+    let cap_v = out_verts.len().to_u32()
+    let cap_t = out_tris.len().to_u32()
+    out_verts.push(pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([0.0f32, 0.5f32, 0.0f32, 0.5f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.5f32]),
+    })
+    for i in 0..(segs + 1u32) {
+        let a = pi2 * (i.to_f32() / segs.to_f32())
+        out_verts.push(pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([a.cos() * 0.48f32, 0.5f32, a.sin() * 0.48f32, 0.5f32 + 0.5f32 * a.cos()]),
+            norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.5f32 + 0.5f32 * a.sin()]),
+        })
+    }
+    for i in 0..segs {
+        out_idxs.push(cap_v)
+        out_idxs.push(cap_v + 1u32 + i + 1u32)
+        out_idxs.push(cap_v + 1u32 + i)
+        out_tris.push(pora_rhi.pack_nanite_tri(0u32, 1u32 + i + 1u32, 1u32 + i))
+    }
+    let cr16 = pora_rhi.pack_f16_ceil_u16(0.55f32)
+    out_clusters.push(pora_rhi.NaniteClusterGpu {
+        cull_sphere: std.simd.f32x4.from_array([0.0f32, 0.5f32, 0.0f32, 0.55f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.5f32, 0.0f32, 0.0f32]),
+        parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.5f32, 0.0f32, 1.0e9f32]),
+        first_vertex: cap_v,
+        first_tri: cap_t,
+        counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(segs, segs + 2u32, 0u32, 2u32),
+        radii_f16_packed: cr16 | (cr16 << 16u32),
+        group_id: 2u32,
+        material_slot_tag: mat_slot,
+        mesh_id: 0u32,
+        cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT,
+    })
+}
+
+fn w8_make_floor_grid_clusters(
+    mat_slot: u32,
+    mut out_verts: Vec<pora_rhi.VertexGpu>,
+    mut out_idxs: Vec<u32>,
+    mut out_tris: Vec<u32>,
+    mut out_clusters: Vec<pora_rhi.NaniteClusterGpu>,
+) {
+    // 4x4 grid of Nanite floor tiles (16 clusters, each 4x4 sub-quads = 25 verts, 32 tris -> smooth HW VisBuf!)
+    for ty in 0..4u32 {
+        for tx in 0..4u32 {
+            let base_v = out_verts.len().to_u32()
+            let base_t = out_tris.len().to_u32()
+            let x0 = -0.5f32 + tx.to_f32() * 0.25f32
+            let z0 = -0.5f32 + ty.to_f32() * 0.25f32
+            for gz in 0..5u32 {
+                for gx in 0..5u32 {
+                    let fx = x0 + gx.to_f32() * 0.0625f32
+                    let fz = z0 + gz.to_f32() * 0.0625f32
+                    out_verts.push(pora_rhi.VertexGpu {
+                        pos_u: std.simd.f32x4.from_array([fx, 0.5f32, fz, (fx + 0.5f32) * 8.0f32]),
+                        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, (fz + 0.5f32) * 8.0f32]),
+                    })
+                }
+            }
+            for gz in 0..4u32 {
+                for gx in 0..4u32 {
+                    let a = gz * 5u32 + gx
+                    let b = a + 1u32
+                    let c = a + 5u32
+                    let d = c + 1u32
+                    // Upward +Y CCW winding: (a, c, d), (a, d, b)
+                    out_idxs.push(base_v + a); out_idxs.push(base_v + c); out_idxs.push(base_v + d)
+                    out_idxs.push(base_v + a); out_idxs.push(base_v + d); out_idxs.push(base_v + b)
+                    out_tris.push(pora_rhi.pack_nanite_tri(a, c, d))
+                    out_tris.push(pora_rhi.pack_nanite_tri(a, d, b))
+                }
+            }
+            let cx = x0 + 0.125f32
+            let cz = z0 + 0.125f32
+            let rad = 0.22f32
+            let r16 = pora_rhi.pack_f16_ceil_u16(rad)
+            let gid = ty * 4u32 + tx
+            out_clusters.push(pora_rhi.NaniteClusterGpu {
+                cull_sphere: std.simd.f32x4.from_array([cx, 0.5f32, cz, rad]),
+                cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+                lod_sphere_err: std.simd.f32x4.from_array([cx, 0.5f32, cz, 0.0f32]),
+                parent_sphere_err: std.simd.f32x4.from_array([cx, 0.5f32, cz, 1.0e9f32]),
+                first_vertex: base_v,
+                first_tri: base_t,
+                counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(32u32, 25u32, 0u32, gid),
+                radii_f16_packed: r16 | (r16 << 16u32),
+                group_id: gid,
+                material_slot_tag: mat_slot,
+                mesh_id: 0u32,
+                cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT,
+            })
+        }
+    }
+}
+
+fn w8_make_crystal_mesh(
+    mat_slot: u32,
+    cflags: u32,
+    mut out_verts: Vec<pora_rhi.VertexGpu>,
+    mut out_idxs: Vec<u32>,
+    mut out_tris: Vec<u32>,
+    mut out_clusters: Vec<pora_rhi.NaniteClusterGpu>,
+) {
+    let base_v = out_verts.len().to_u32()
+    let base_t = out_tris.len().to_u32()
+    let sides: u32 = 8u32
+    let pi2: f32 = 6.283185307f32
+    // Top apex (0), bottom apex (1), mid ring (2..10)
+    out_verts.push(pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([0.0f32, 0.58f32, 0.0f32, 0.5f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+    })
+    out_verts.push(pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([0.0f32, -0.58f32, 0.0f32, 0.5f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, -1.0f32, 0.0f32, 0.0f32]),
+    })
+    for i in 0..sides {
+        let a = pi2 * (i.to_f32() / sides.to_f32())
+        let ca = a.cos()
+        let sa = a.sin()
+        out_verts.push(pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([ca * 0.42f32, 0.0f32, sa * 0.42f32, i.to_f32() / sides.to_f32()]),
+            norm_v: std.simd.f32x4.from_array([ca, 0.15f32, sa, 0.5f32]),
+        })
+    }
+    for i in 0..sides {
+        let v_cur = 2u32 + i
+        let v_nxt = 2u32 + ((i + 1u32) % sides)
+        out_idxs.push(base_v + 0u32); out_idxs.push(base_v + v_nxt); out_idxs.push(base_v + v_cur)
+        out_idxs.push(base_v + 1u32); out_idxs.push(base_v + v_cur); out_idxs.push(base_v + v_nxt)
+        out_tris.push(pora_rhi.pack_nanite_tri(0u32, v_nxt, v_cur))
+        out_tris.push(pora_rhi.pack_nanite_tri(1u32, v_cur, v_nxt))
+    }
+    let r16 = pora_rhi.pack_f16_ceil_u16(0.65f32)
+    out_clusters.push(pora_rhi.NaniteClusterGpu {
+        cull_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.65f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+        first_vertex: base_v,
+        first_tri: base_t,
+        counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(16u32, 10u32, 0u32, 0u32),
+        radii_f16_packed: r16 | (r16 << 16u32),
+        group_id: 0u32,
+        material_slot_tag: mat_slot,
+        mesh_id: 0u32,
+        cluster_flags: cflags,
+    })
+}
+
+fn w8_build_nb_svt_atlas() -> (Vec<pora_rhi.NbSvtBlockGpu>, Vec<pora_rhi.NbSvtWeightsGpu>) {
+    // 64x64 4x4 blocks = 256x256 virtual material atlas packed in 64 KB (8:1 compression vs uncompressed 512 KB!)
+    let blocks = Vec.with_capacity<pora_rhi.NbSvtBlockGpu>(4096u64)
+    for by in 0..64u32 {
+        for bx in 0..64u32 {
+            // Quadrant-based rich stone / moss / gilded bronze / carved slate procedural 8:1 neural blocks
+            let mortar_x = (bx % 8u32 == 0u32)
+            let mortar_y = (by % 4u32 == 0u32)
+            let checker = ((bx / 4u32 + by / 4u32) & 1u32) != 0u32
+            let h = ((bx * 73u32) ^ (by * 137u32)) & 255u32
+            let hf = h.to_f32() / 255.0f32
+            let (ep0, ep1, wbits, norm_ep, meta) = if mortar_x || mortar_y {
+                let c0 = pora_rhi.pack_rgb565(0.14f32, 0.15f32, 0.17f32)
+                let c1 = pora_rhi.pack_rgb565(0.24f32, 0.27f32, 0.25f32)
+                let n = pora_rhi.pack_normal_ep_i8x4(-0.18f32, 0.12f32, 0.18f32, -0.12f32)
+                let m = pora_rhi.pack_nb_svt_meta(11u32, 14u32, 5u32, 9u32, 0u32, 8u32, 0u32, 1u32)
+                (c0, c1, 0x5A5A_A5A5u32, n, m)
+            } else if checker {
+                let c0 = pora_rhi.pack_rgb565(0.32f32 + hf * 0.08f32, 0.34f32 + hf * 0.07f32, 0.39f32 + hf * 0.07f32)
+                let c1 = pora_rhi.pack_rgb565(0.56f32 + hf * 0.08f32, 0.58f32 + hf * 0.07f32, 0.63f32 + hf * 0.07f32)
+                let n = pora_rhi.pack_normal_ep_i8x4(-0.12f32, -0.08f32, 0.14f32, 0.10f32)
+                let m = pora_rhi.pack_nb_svt_meta(6u32, 11u32, 10u32, 15u32, 1u32, 4u32, 0u32, 2u32)
+                (c0, c1, 0xE4B1_963Cu32, n, m)
+            } else {
+                let c0 = pora_rhi.pack_rgb565(0.28f32 + hf * 0.06f32, 0.29f32 + hf * 0.06f32, 0.34f32 + hf * 0.06f32)
+                let c1 = pora_rhi.pack_rgb565(0.49f32 + hf * 0.09f32, 0.50f32 + hf * 0.08f32, 0.54f32 + hf * 0.08f32)
+                let n = pora_rhi.pack_normal_ep_i8x4(-0.10f32, 0.09f32, 0.11f32, -0.09f32)
+                let m = pora_rhi.pack_nb_svt_meta(5u32, 10u32, 11u32, 15u32, 2u32, 3u32, 0u32, 2u32)
+                (c0, c1, 0x6C93_D21Eu32, n, m)
+            }
+            blocks.push(pora_rhi.NbSvtBlockGpu {
+                albedo_ep0_ep1: ep0 | (ep1 << 16u32),
+                weights_2bpp: wbits,
+                normal_ep_i8x4: norm_ep,
+                pbr_mlp_meta: meta,
+            })
+        }
+    }
+    let weights = Vec.with_capacity<pora_rhi.NbSvtWeightsGpu>(4u64)
+    weights.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([1.05f32, 1.04f32, 1.02f32, 1.0f32]),
+        layer0_bias: std.simd.f32x4.from_array([0.01f32, 0.01f32, 0.02f32, 0.0f32]),
+        moss_tint_rough: std.simd.f32x4.from_array([0.16f32, 0.34f32, 0.14f32, 0.82f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.74f32, 0.68f32, 0.58f32, 0.36f32]),
+    })
+    weights.push(pora_rhi.NbSvtWeightsGpu.neutral())
+    (blocks, weights)
+}
+
+@target(os: "macos")
+test "Wave 8 Metal Nanite GPU Continuous Cut + Hybrid SW/HW VisBuffer + 8:1 NB-SVT + TSR + Modes 11/12/13 + Perf Gates" {
+    provide { std.sys.Host, pora_metal.NativeMetal } {
+        let dev = pora_metal.gpu_device_name()
+        let pool = pora_rhi.GpuMeshPool.new(1024u64, 4096u64, 64u64)
+        let dummy_cl = [pora_rhi.MeshletClusterGpu {
+            bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+            lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+            index_lod_err: std.simd.f32x4.from_array([0.0f32, 3.0f32, 0.0f32, 0.0f32]),
+        }]
+
+        // Mesh 0: Masonry Block / Plinth / Architrave (HW VisBuffer close, SW micro-detail far)
+        let m0_v = Vec.new<pora_rhi.VertexGpu>()
+        let m0_i = Vec.new<u32>()
+        let m0_t = Vec.new<u32>()
+        let m0_c = Vec.new<pora_rhi.NaniteClusterGpu>()
+        w8_make_box_mesh(0.5f32, 0.5f32, 0.5f32, 0u32, pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT, 0.0f32, 1.0e9f32, 0u32, mut m0_v, mut m0_i, mut m0_t, mut m0_c)
+        let m0 = pool.register_mesh(m0_v.view_of(), m0_i.view_of(), dummy_cl, 1u32)
+        pool.set_mesh_nanite_dag(m0, m0_v.view_of(), m0_t.view_of(), m0_c.view_of())
+
+        // Mesh 1: Fluted Gothic Stone Column (3 Nanite clusters)
+        let m1_v = Vec.new<pora_rhi.VertexGpu>()
+        let m1_i = Vec.new<u32>()
+        let m1_t = Vec.new<u32>()
+        let m1_c = Vec.new<pora_rhi.NaniteClusterGpu>()
+        w8_make_column_mesh(0u32, mut m1_v, mut m1_i, mut m1_t, mut m1_c)
+        let m1 = pool.register_mesh(m1_v.view_of(), m1_i.view_of(), dummy_cl, 1u32)
+        pool.set_mesh_nanite_dag(m1, m1_v.view_of(), m1_t.view_of(), m1_c.view_of())
+
+        // Mesh 2: Micro-Spire / Distant Finial (small screen-space radius -> triggers SW Compute Micro-Triangle Rasterizer!)
+        let m2_v = Vec.new<pora_rhi.VertexGpu>()
+        let m2_i = Vec.new<u32>()
+        let m2_t = Vec.new<u32>()
+        let m2_c = Vec.new<pora_rhi.NaniteClusterGpu>()
+        w8_make_crystal_mesh(0u32, pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT, mut m2_v, mut m2_i, mut m2_t, mut m2_c)
+        let m2 = pool.register_mesh(m2_v.view_of(), m2_i.view_of(), dummy_cl, 2u32)
+        pool.set_mesh_nanite_dag(m2, m2_v.view_of(), m2_t.view_of(), m2_c.view_of())
+
+        // Mesh 3: Skinned Arcane Sentinel Crystal (`NANITE_CLUSTER_SKINNED` -> pre-skinned on GPU by `nanite_skin_verts_cs`!)
+        let m3_v = Vec.new<pora_rhi.VertexGpu>()
+        let m3_i = Vec.new<u32>()
+        let m3_t = Vec.new<u32>()
+        let m3_c = Vec.new<pora_rhi.NaniteClusterGpu>()
+        w8_make_crystal_mesh(0u32, pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT | pora_rhi.NANITE_CLUSTER_SKINNED, mut m3_v, mut m3_i, mut m3_t, mut m3_c)
+        let m3_sw = Vec.with_capacity<pora_rhi.SkinWeightGpu>(m3_v.len())
+        let sw0 = pora_rhi.SkinWeightGpu {
+            j0: 0u32, j1: 0u32, j2: 0u32, j3: 0u32,
+            weights: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        }
+        for _ in 0..m3_v.len() { m3_sw.push(sw0) }
+        let m3 = pool.register_skinned_mesh(m3_v.view_of(), m3_sw.view_of(), m3_i.view_of(), dummy_cl, 2u32)
+        pool.set_mesh_nanite_dag_skinned(m3, m3_v.view_of(), m3_sw.view_of(), m3_t.view_of(), m3_c.view_of())
+
+        // Mesh 4: Arcane Central Obelisk (4x tall emissive crystal)
+        let m4_v = Vec.new<pora_rhi.VertexGpu>()
+        let m4_i = Vec.new<u32>()
+        let m4_t = Vec.new<u32>()
+        let m4_c = Vec.new<pora_rhi.NaniteClusterGpu>()
+        w8_make_crystal_mesh(0u32, pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT, mut m4_v, mut m4_i, mut m4_t, mut m4_c)
+        let m4 = pool.register_mesh(m4_v.view_of(), m4_i.view_of(), dummy_cl, 2u32)
+        pool.set_mesh_nanite_dag(m4, m4_v.view_of(), m4_t.view_of(), m4_c.view_of())
+
+        // Mesh 5: Subdivided 16-cluster Courtyard Floor Slab (mesh_id == 5 -> wet cobblestone SSR puddles!)
+        let m5_v = Vec.new<pora_rhi.VertexGpu>()
+        let m5_i = Vec.new<u32>()
+        let m5_t = Vec.new<u32>()
+        let m5_c = Vec.new<pora_rhi.NaniteClusterGpu>()
+        w8_make_floor_grid_clusters(0u32, mut m5_v, mut m5_i, mut m5_t, mut m5_c)
+        let m5 = pool.register_mesh(m5_v.view_of(), m5_i.view_of(), dummy_cl, 1u32)
+        pool.set_mesh_nanite_dag(m5, m5_v.view_of(), m5_t.view_of(), m5_c.view_of())
+        assert m5 == 5u32
+
+        pora_metal.upload_mesh_pool(pool)?
+        pora_metal.upload_skin_weights(pool.skin_weights.view_of())?
+        pora_metal.upload_bone_palettes([pora_rhi.BoneMatGpu.identity()])?
+        pora_metal.upload_nanite_dag(pool.nanite_clusters.view_of(), pool.nanite_packed_tris.view_of(), [])?
+        let (nb_blocks, nb_weights) = w8_build_nb_svt_atlas()
+        pora_metal.upload_nb_svt_atlas(nb_blocks.view_of(), 64u32, 64u32, nb_weights.view_of())?
+        let emitters = [
+            pora_rhi.ParticleEmitterGpu {
+                pos_radius: std.simd.f32x4.from_array([0.0f32, 2.2f32, 0.0f32, 1.4f32]),
+                rate_kind_vel: std.simd.f32x4.from_array([48.0f32, 0.0f32, 2.6f32, 0.55f32]),
+            },
+            pora_rhi.ParticleEmitterGpu {
+                pos_radius: std.simd.f32x4.from_array([-5.5f32, 3.0f32, -3.5f32, 0.45f32]),
+                rate_kind_vel: std.simd.f32x4.from_array([28.0f32, 0.0f32, 1.8f32, 0.35f32]),
+            },
+            pora_rhi.ParticleEmitterGpu {
+                pos_radius: std.simd.f32x4.from_array([5.5f32, 3.0f32, -3.5f32, 0.45f32]),
+                rate_kind_vel: std.simd.f32x4.from_array([28.0f32, 0.0f32, 1.8f32, 0.35f32]),
+            },
+        ]
+        pora_metal.upload_particle_emitters(emitters)?
+
+        // Build Cathedral Courtyard instances: wet floor, central stepped plinth + arcane obelisk,
+        // 8 colonnade fluted columns + architrave lintels, 2 skinned sentinels, 24 distant/small SW micro-spires,
+        // plus 2 off-screen instances behind camera to verify GPU frustum culling (`clusters_culled > 0`)
+        let insts = Vec.with_capacity<pora_rhi.DrawInstance>(64u64)
+        // Courtyard floor (mesh 5)
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, -0.5f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([36.0f32, 1.0f32, 36.0f32, 5.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.28f32, 0.30f32, 0.34f32, 0.42f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.08f32, 0.0f32, 0.0f32, 1.0f32]),
+        })
+        // Central stepped plinth + glowing golden-teal arcane obelisk
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 0.45f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([4.4f32, 0.9f32, 4.4f32, 0.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.46f32, 0.44f32, 0.41f32, 0.56f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.12f32, 0.0f32, 0.0f32, 2.0f32]),
+        })
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 1.15f32, 0.0f32, 0.785f32]),
+            scale_mesh: std.simd.f32x4.from_array([2.8f32, 0.6f32, 2.8f32, 0.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.62f32, 0.50f32, 0.28f32, 0.32f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.78f32, 0.0f32, 0.0f32, 3.0f32]),
+        })
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 3.55f32, 0.0f32, 0.4f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.35f32, 3.6f32, 1.35f32, 4.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.22f32, 0.85f32, 1.0f32, 0.14f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.85f32, 2.6f32, 0.0f32, 4.0f32]),
+        })
+        // 8 Fluted Gothic Colonnade Columns + Pedestals + Entablature Beams
+        let col_x = [-6.0f32, -6.0f32, -6.0f32, -6.0f32, 6.0f32, 6.0f32, 6.0f32, 6.0f32]
+        let col_z = [-9.0f32, -3.0f32, 3.0f32, 9.0f32, -9.0f32, -3.0f32, 3.0f32, 9.0f32]
+        for ci in 0..8u64 {
+            let cx = col_x[ci]
+            let cz = col_z[ci]
+            insts.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([cx, 0.45f32, cz, 0.0f32]),
+                scale_mesh: std.simd.f32x4.from_array([1.55f32, 0.9f32, 1.55f32, 0.0f32]),
+                albedo_rough: std.simd.f32x4.from_array([0.48f32, 0.46f32, 0.44f32, 0.60f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.08f32, 0.0f32, 0.0f32, (10u64 + ci).to_f32()]),
+            })
+            insts.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([cx, 3.65f32, cz, 0.0f32]),
+                scale_mesh: std.simd.f32x4.from_array([1.15f32, 5.6f32, 1.15f32, 1.0f32]),
+                albedo_rough: std.simd.f32x4.from_array([0.58f32, 0.56f32, 0.53f32, 0.48f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.10f32, 0.0f32, 0.0f32, (20u64 + ci).to_f32()]),
+            })
+        }
+        // Overhead colonnade lintel beams + back gothic sanctuary wall
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([-6.0f32, 6.85f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.7f32, 0.95f32, 20.5f32, 0.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.45f32, 0.43f32, 0.42f32, 0.62f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.06f32, 0.0f32, 0.0f32, 30.0f32]),
+        })
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([6.0f32, 6.85f32, 0.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.7f32, 0.95f32, 20.5f32, 0.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.45f32, 0.43f32, 0.42f32, 0.62f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.06f32, 0.0f32, 0.0f32, 31.0f32]),
+        })
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 4.2f32, -11.5f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([16.0f32, 8.4f32, 1.4f32, 0.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.38f32, 0.37f32, 0.39f32, 0.66f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.05f32, 0.0f32, 0.0f32, 32.0f32]),
+        })
+        // Skinned Hero Sentinel (mesh 3, NANITE_CLUSTER_SKINNED, bone_base=0!)
+        let skin_idx = insts.len()
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([-2.6f32, 1.45f32, 2.8f32, 0.35f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.15f32, 2.1f32, 1.15f32, 3.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.92f32, 0.32f32, 0.16f32, 0.24f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.82f32, 0.45f32, 0.0f32, pora_rhi.pack_instance_skin_tag(40u32, 0u32)]),
+        })
+        // 24 Small / Distant SW Micro-Spires & Ornamental Finials (small screen diameter <= 32px -> SW Compute Rasterizer!)
+        for si in 0..24u64 {
+            let row = (si / 12u64).to_f32()
+            let col = (si % 12u64).to_f32() - 5.5f32
+            let sx = col * 1.15f32
+            let sy = if row < 0.5f32 { 7.65f32 } else { 0.45f32 }
+            let sz = if row < 0.5f32 { -10.8f32 } else { -8.8f32 }
+            let is_gold = (si & 1u64) == 0u64
+            insts.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([sx, sy, sz, col * 0.25f32]),
+                scale_mesh: std.simd.f32x4.from_array([0.22f32, 0.34f32, 0.22f32, 2.0f32]),
+                albedo_rough: if is_gold {
+                    std.simd.f32x4.from_array([0.96f32, 0.72f32, 0.24f32, 0.22f32])
+                } else {
+                    std.simd.f32x4.from_array([0.25f32, 0.90f32, 0.98f32, 0.18f32])
+                },
+                metal_emit_flash: std.simd.f32x4.from_array([0.88f32, 1.45f32, 0.0f32, (50u64 + si).to_f32()]),
+            })
+        }
+        // Off-screen cluster behind camera to confirm GPU frustum culling (`clusters_culled > 0`)
+        insts.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([0.0f32, 1.0f32, 48.0f32, 0.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, 0.0f32]),
+            albedo_rough: std.simd.f32x4.from_array([0.5f32, 0.5f32, 0.5f32, 0.5f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 99.0f32]),
+        })
+
+        let lights = [
+            pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([0.0f32, 3.8f32, 0.5f32, 14.0f32]),
+                color_intensity: std.simd.f32x4.from_array([0.22f32, 0.82f32, 1.0f32, 16.0f32]),
+            },
+            pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([-5.2f32, 3.2f32, -3.0f32, 12.0f32]),
+                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.52f32, 0.16f32, 18.0f32]),
+            },
+            pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([5.2f32, 3.2f32, -3.0f32, 12.0f32]),
+                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.52f32, 0.16f32, 18.0f32]),
+            },
+            pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([-5.2f32, 3.2f32, 3.0f32, 12.0f32]),
+                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.58f32, 0.22f32, 14.0f32]),
+            },
+            pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([5.2f32, 3.2f32, 3.0f32, 12.0f32]),
+                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.58f32, 0.22f32, 14.0f32]),
+            },
+        ]
+
+        let eye1 = pora_math.Vec3.new(2.2f32, 5.4f32, 14.2f32)
+        let target = pora_math.Vec3.new(0.0f32, 2.4f32, -2.2f32)
+        let vp1 = pora_math.Mat4.perspective_rh_zo(0.84f32, 16.0f32 / 9.0f32, 0.2f32, 120.0f32)
+            .mul(pora_math.Mat4.look_at_rh(eye1, target, pora_math.VEC3_UP))
+        let sun_vp = pora_math.Mat4.ortho_rh_zo(-18.0f32, 18.0f32, -18.0f32, 18.0f32, 1.0f32, 60.0f32)
+            .mul(pora_math.Mat4.look_at_rh(pora_math.Vec3.new(12.0f32, 18.0f32, 10.0f32), pora_math.VEC3_ZERO, pora_math.VEC3_UP))
+
+        let u1 = pora_rhi.FrameUniforms {
+            vp_col0: vp1.c0.to_simd4(), vp_col1: vp1.c1.to_simd4(), vp_col2: vp1.c2.to_simd4(), vp_col3: vp1.c3.to_simd4(),
+            sun_vp_col0: sun_vp.c0.to_simd4(), sun_vp_col1: sun_vp.c1.to_simd4(), sun_vp_col2: sun_vp.c2.to_simd4(), sun_vp_col3: sun_vp.c3.to_simd4(),
+            camera_pos_time: std.simd.f32x4.from_array([eye1.x, eye1.y, eye1.z, 1.2f32]),
+            sun_dir_intensity: std.simd.f32x4.from_array([0.48f32, 0.72f32, 0.42f32, 2.8f32]),
+            sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.84f32, 0.62f32, 0.24f32]),
+            sky_zenith_fog: std.simd.f32x4.from_array([0.035f32, 0.055f32, 0.13f32, 0.014f32]),
+            sky_horizon_exp: std.simd.f32x4.from_array([0.32f32, 0.21f32, 0.19f32, 1.08f32]),
+            ground_color_mode: std.simd.f32x4.from_array([0.045f32, 0.05f32, 0.07f32, 0.0f32]),
+            viewport_counts: std.simd.f32x4.from_array([1920.0f32, 1080.0f32, lights.len().to_f32(), insts.len().to_f32()]),
+            player_pos_aura: std.simd.f32x4.from_array([-2.6f32, 0.8f32, 2.8f32, 2.5f32]),
+            post_params: std.simd.f32x4.from_array([1.06f32, 1.18f32, 0.34f32, 0.16f32]),
+            gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.88f32]),
+            svt_params: std.simd.f32x4.from_array([0.85f32, 4.0f32, 1.0f32, 0.0f32]),
+            reserved0: std.simd.f32x4.from_array([0.72f32, pora_rhi.pack_godray_sharpen(0.55f32, 0.40f32), pora_rhi.pack_dt_rt_policy(0.016f32, pora_rhi.RT_POLICY_AUTO), pora_rhi.pack_pool_rt_params(6u32, 0u32, 0.78f32)]),
+            prev_vp_col0: vp1.c0.to_simd4(), prev_vp_col1: vp1.c1.to_simd4(), prev_vp_col2: vp1.c2.to_simd4(), prev_vp_col3: vp1.c3.to_simd4(),
+            jitter_prev_jitter: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        }
+
+        // Frame 1 (1920x1080 UltraAAA HW RT + Nanite SW/HW VisBuffer + 8:1 NB-SVT + TSR)
+        let f1_path = "/tmp/pora_wave8_nanite_f1.png"
+        let f2_path = "/tmp/pora_wave8_nanite_f2.png"
+        let st1 = pora_metal.render_frame_png(u1, insts.view_of(), lights, 1920u32, 1080u32, f1_path)?
+        assert st1.status == 0i32
+        assert (st1.render_flags & pora_rhi.PORA_FLAG_NANITE_VISBUF) != 0u32
+        assert (st1.render_flags & pora_rhi.PORA_FLAG_NB_SVT) != 0u32
+        assert (st1.render_flags & pora_rhi.PORA_FLAG_TSR_MOTION) != 0u32
+        assert st1.nanite_hw_clusters > 0u32
+        assert st1.nanite_sw_clusters > 0u32
+        assert st1.nanite_tris_drawn > 0u32
+        assert st1.clusters_culled > 0u32
+        assert st1.nb_svt_vram_kb > 0u32
+        assert st1.mt_worker_threads >= 1u32
+
+        // Frame 2 with subtle camera pan + Halton sub-pixel jitter + bone movement -> exercises live TSR temporal history!
+        let eye2 = pora_math.Vec3.new(2.05f32, 5.4f32, 14.15f32)
+        let vp2 = pora_math.Mat4.perspective_rh_zo(0.84f32, 16.0f32 / 9.0f32, 0.2f32, 120.0f32)
+            .mul(pora_math.Mat4.look_at_rh(eye2, target, pora_math.VEC3_UP))
+        let u2 = u1
+        u2.vp_col0 = vp2.c0.to_simd4(); u2.vp_col1 = vp2.c1.to_simd4(); u2.vp_col2 = vp2.c2.to_simd4(); u2.vp_col3 = vp2.c3.to_simd4()
+        u2.prev_vp_col0 = vp1.c0.to_simd4(); u2.prev_vp_col1 = vp1.c1.to_simd4(); u2.prev_vp_col2 = vp1.c2.to_simd4(); u2.prev_vp_col3 = vp1.c3.to_simd4()
+        u2.camera_pos_time = std.simd.f32x4.from_array([eye2.x, eye2.y, eye2.z, 1.216f32])
+        u2.jitter_prev_jitter = std.simd.f32x4.from_array([0.25f32, -0.166f32, 0.0f32, 0.0f32])
+        let moved_bone = pora_rhi.BoneMatGpu {
+            row0: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.35f32]),
+            row1: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.15f32]),
+            row2: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32]),
+        }
+        pora_metal.upload_bone_palettes([moved_bone])?
+        let st2 = pora_metal.render_frame_png(u2, insts.view_of(), lights, 1920u32, 1080u32, f2_path)?
+        // Warm Apple Silicon DVFS out of idle P-state via back-to-back headless 1080p GPU frames (no 90ms CPU PNG stall)
+        let st3 = st2
+        let best_ultra_us = st2.gpu_time_us
+        for _ in 0..8u32 {
+            st3 = pora_metal.render_frame_png(u2, insts.view_of(), lights, 1920u32, 1080u32, "/dev/null")?
+            assert st3.status == 0i32 && st3.pso_compiles == 0u32
+            if st3.gpu_time_us < best_ultra_us { best_ultra_us = st3.gpu_time_us }
+        }
+        assert st2.status == 0i32 && st3.status == 0i32
+        assert st2.pso_compiles == 0u32 && st3.pso_compiles == 0u32
+        assert st3.nanite_hw_clusters > 0u32 && st3.nanite_sw_clusters > 0u32 && st3.nanite_tris_drawn > 0u32
+
+        let cap_dir_raw = match move (try std.sys.Fs.read("/tmp/pora_wave8_capture.txt")) {
+            .Ok(b) => std.text.from_utf8_lossy(b.view_of())
+            .Err(_) => ""
+        }
+        let cap_dir = cap_dir_raw.trim()
+        if !dev.contains("Paravirtual") {
+            assert st3.pass_nanite_hw_us > 0u32
+            assert st3.pass_nanite_sw_us > 0u32
+            assert st3.pass_tsr_us > 0u32
+            assert best_ultra_us <= 5500u64
+        }
+
+        // Optional showcase capture trigger via `/tmp/pora_wave8_capture.txt` (stays strictly within `.Fs` capability!)
+        if !cap_dir.is_empty() {
+            let u_shot = u1
+            u_shot.jitter_prev_jitter = std.simd.f32x4.splat(0.0f32)
+            let _ = pora_metal.render_frame_png(u_shot, insts.view_of(), lights, 1920u32, 1080u32, "${cap_dir}/wave8_nanite_visbuf_1080p.png")?
+        }
+
+        // CompetitiveEsports 1920x1080 performance gate (<= 2.0 ms!)
+        let u_esp = u1
+        u_esp.reserved0 = std.simd.f32x4.from_array([0.0f32, 0.0f32, 4.0f32 + 0.016f32, pora_rhi.pack_pool_rt_params(6u32, 0u32, 0.0f32)])
+        let st_esp1 = pora_metal.render_frame_png(u_esp, insts.view_of(), lights, 1920u32, 1080u32, "/tmp/pora_wave8_esports.png")?
+        let st_esp2 = st_esp1
+        let best_esp_us = st_esp1.gpu_time_us
+        for _ in 0..8u32 {
+            st_esp2 = pora_metal.render_frame_png(u_esp, insts.view_of(), lights, 1920u32, 1080u32, "/dev/null")?
+            assert st_esp2.status == 0i32 && st_esp2.pso_compiles == 0u32
+            if st_esp2.gpu_time_us < best_esp_us { best_esp_us = st_esp2.gpu_time_us }
+        }
+        assert st_esp1.status == 0i32 && st_esp2.status == 0i32
+        assert st_esp2.pso_compiles == 0u32
+        assert (st_esp2.render_flags & pora_rhi.PORA_FLAG_COMPETITIVE_ESPORTS) != 0u32
+        if !dev.contains("Paravirtual") {
+            assert best_esp_us <= 2000u64
+        }
+        if !cap_dir.is_empty() {
+            let report = "ultra_us=${best_ultra_us} f1=${st1.gpu_time_us} f2=${st2.gpu_time_us} f3=${st3.gpu_time_us} esports_us=${best_esp_us} hw_cl=${st3.nanite_hw_clusters} sw_cl=${st3.nanite_sw_clusters} tris=${st3.nanite_tris_drawn} culled=${st3.clusters_culled} nb_svt_kb=${st3.nb_svt_vram_kb} flags=${st3.render_flags}\npass_us: cull=${st3.pass_cull_us} vsm=${st3.pass_vsm_us} hw=${st3.pass_nanite_hw_us} sw=${st3.pass_nanite_sw_us} hiz=${st3.pass_hiz_us} gi=${st3.pass_gi_ao_us} rt=${st3.pass_rt_us} shade=${st3.pass_pbr_us} part=${st3.pass_particles_us} tsr=${st3.pass_tsr_us} post=${st3.pass_post_us}\n"
+            let _ = try std.sys.Fs.write("${cap_dir}/scratch/wave8_metrics.txt", std.bytes.of_str(report))
+            let _ = pora_metal.render_frame_png(u_esp, insts.view_of(), lights, 1920u32, 1080u32, "${cap_dir}/scratch/wave8_esports_1080p.png")?
+        }
+
+        // Diagnostic Modes 5 (clusters), 11 (tris), 12 (nanite_rast SW cyan vs HW orange), 13 (motion)
+        let u_m5 = u2; u_m5.ground_color_mode = std.simd.f32x4.from_array([0.045f32, 0.05f32, 0.07f32, 5.0f32])
+        let u_m11 = u2; u_m11.ground_color_mode = std.simd.f32x4.from_array([0.045f32, 0.05f32, 0.07f32, 11.0f32])
+        let u_m12 = u2; u_m12.ground_color_mode = std.simd.f32x4.from_array([0.045f32, 0.05f32, 0.07f32, 12.0f32])
+        let u_m13 = u2; u_m13.ground_color_mode = std.simd.f32x4.from_array([0.045f32, 0.05f32, 0.07f32, 13.0f32])
+
+        let p_m5 = "/tmp/pora_wave8_mode5.png"
+        let p_m11 = "/tmp/pora_wave8_mode11.png"
+        let p_m12 = "/tmp/pora_wave8_mode12.png"
+        let p_m13 = "/tmp/pora_wave8_mode13.png"
+        let sm5 = pora_metal.render_frame_png(u_m5, insts.view_of(), lights, 320u32, 180u32, p_m5)?
+        let sm11 = pora_metal.render_frame_png(u_m11, insts.view_of(), lights, 320u32, 180u32, p_m11)?
+        let sm12 = pora_metal.render_frame_png(u_m12, insts.view_of(), lights, 320u32, 180u32, p_m12)?
+        let sm13 = pora_metal.render_frame_png(u_m13, insts.view_of(), lights, 320u32, 180u32, p_m13)?
+        assert sm5.status == 0i32 && sm11.status == 0i32 && sm12.status == 0i32 && sm13.status == 0i32
+        assert sm12.nanite_hw_clusters > 0u32 && sm12.nanite_sw_clusters > 0u32
+
+        let b11 = match move (try std.sys.Fs.read(p_m11)) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+        let b12 = match move (try std.sys.Fs.read(p_m12)) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+        let b13 = match move (try std.sys.Fs.read(p_m13)) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+        assert b11.len() > 256u64 && b12.len() > 256u64 && b13.len() > 256u64
+        // Verify Mode 11 (tris) != Mode 12 (nanite_rast) != Mode 13 (motion)
+        assert b11.len() != b12.len() || b11[64] != b12[64]
+        assert b12.len() != b13.len() || b12[64] != b13[64]
+
+        // Verify Nanite GPU pre-skinning actually changes rendered silhouette when moving bone 0
+        let _ = skin_idx
+        let bone_far = pora_rhi.BoneMatGpu {
+            row0: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 2.2f32]),
+            row1: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.9f32]),
+            row2: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32]),
+        }
+        pora_metal.upload_bone_palettes([bone_far])?
+        let p_m11_skin = "/tmp/pora_wave8_mode11_skin.png"
+        let sm11s = pora_metal.render_frame_png(u_m11, insts.view_of(), lights, 320u32, 180u32, p_m11_skin)?
+        assert sm11s.status == 0i32
+        let b11s = match move (try std.sys.Fs.read(p_m11_skin)) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+        assert b11s.len() > 256u64
+        let skin_differs = b11.len() != b11s.len()
+        if !skin_differs {
+            for k in 0..b11.len() {
+                if b11[k] != b11s[k] {
+                    skin_differs = true
+                    break
+                }
+            }
+        }
+        assert skin_differs
+
+        if !cap_dir.is_empty() {
+            let _ = pora_metal.render_frame_png(u_m12, insts.view_of(), lights, 1920u32, 1080u32, "${cap_dir}/scratch/wave8_mode12_sw_hw.png")?
+            let _ = pora_metal.render_frame_png(u_m11, insts.view_of(), lights, 1920u32, 1080u32, "${cap_dir}/scratch/wave8_mode11_tris.png")?
+            let _ = pora_metal.render_frame_png(u_m13, insts.view_of(), lights, 1920u32, 1080u32, "${cap_dir}/scratch/wave8_mode13_motion.png")?
+        }
+
+        let _ = try std.sys.Fs.remove(f1_path)
+        let _ = try std.sys.Fs.remove(f2_path)
+        let _ = try std.sys.Fs.remove("/tmp/pora_wave8_esports.png")
+        let _ = try std.sys.Fs.remove(p_m5)
+        let _ = try std.sys.Fs.remove(p_m11)
+        let _ = try std.sys.Fs.remove(p_m12)
+        let _ = try std.sys.Fs.remove(p_m13)
+        let _ = try std.sys.Fs.remove(p_m11_skin)
+
+        // Reset all Wave 8 & Wave 6 GPU staging cleanly
+        pora_metal.upload_nanite_dag([], [], [])?
+        pora_metal.upload_nb_svt_atlas([], 0u32, 0u32, [])?
+        pora_metal.upload_skin_weights([])?
+        pora_metal.upload_bone_palettes([])?
+        pora_metal.upload_particle_emitters([])?
+        let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
+        pora_metal.upload_mesh_pool(empty_pool)?
+    }
+}

@@ -52,6 +52,9 @@ _Static_assert(sizeof(NbSvtWeightsGpu) == 64, "Vulkan NbSvtWeightsGpu v8 ABI mis
 #define PORA_VK_FLAG_NB_SVT              32768u
 #define PORA_VK_FLAG_TSR_MOTION          65536u
 #define PORA_VK_MAX_NB_SVT_MATERIALS     16u
+#define PORA_VK_MAX_NANITE_VIS_CLUSTERS  16384u
+#define PORA_VK_NANITE_COUNTERS_UINTS    4096u
+#define PORA_VK_NANITE_SKIN_SCRATCH_V    65536u
 #define PORA_VK_VSM_DIM                  2048u
 #define PORA_VK_VSM_ESPORTS_DIM          1024u
 #define PORA_VK_VSM_PAGES             256u
@@ -187,6 +190,30 @@ typedef struct {
     float prev_pos_pad[4];
 } PoraVkClothParticleGpu;
 
+typedef struct {
+    float proj_err_sw_total[4];
+    uint32_t dims_limits[4];
+    uint32_t counts_flags[4];
+    float reserved_pad[4];
+} PoraVkNaniteCullParams;
+
+typedef struct {
+    NbSvtWeightsGpu mats[PORA_VK_MAX_NB_SVT_MATERIALS];
+    uint32_t atlas_dims[4];
+} PoraVkNbSvtWeightsUbo;
+
+_Static_assert(sizeof(PoraVkNaniteCullParams) == 64, "Vulkan NaniteCullParams must be 64B");
+_Static_assert(sizeof(PoraVkNbSvtWeightsUbo) == 1040, "Vulkan NbSvtWeightsUbo must be 1040B");
+
+static uint32_t vk_detect_mt_workers(void) {
+    const char *env_t = getenv("PORA_THREADS");
+    if (env_t && env_t[0] != '\0') {
+        long v = strtol(env_t, NULL, 10);
+        if (v >= 1 && v <= 64) return (uint32_t)v;
+    }
+    return 1u;
+}
+
 // Persistent host-staged GpuMeshPool, SVT Albedo/Normal Atlas & Particle Emitters uploaded via Blood FFI
 typedef struct {
     VertexGpu *verts;
@@ -234,6 +261,8 @@ static uint32_t g_vk_nb_svt_blocks_h = 0u;
 static NbSvtWeightsGpu g_vk_nb_svt_weights[PORA_VK_MAX_NB_SVT_MATERIALS] = {0};
 static uint32_t g_vk_nb_svt_weight_count = 0u;
 static uint32_t g_vk_nb_svt_vram_kb = 0u;
+static NanitePrevInstanceGpu g_vk_auto_prev_insts[4096] = {0};
+static size_t g_vk_auto_prev_count = 0u;
 
 static uint8_t *vk_read_file(const char *path, size_t *out_len) {
     if (!path || !out_len) return NULL;
@@ -461,6 +490,7 @@ int32_t pora_vulkan_upload_nanite_dag(
         free(g_vk_nanite_clusters); g_vk_nanite_clusters = NULL; g_vk_nanite_cluster_count = 0u;
         free(g_vk_nanite_tris); g_vk_nanite_tris = NULL; g_vk_nanite_tri_count = 0u;
         free(g_vk_nanite_prev_insts); g_vk_nanite_prev_insts = NULL; g_vk_nanite_prev_inst_count = 0u;
+        g_vk_auto_prev_count = 0u;
         return 0;
     }
     if (cluster_count > 0u && tri_count > 0u) {
@@ -478,6 +508,7 @@ int32_t pora_vulkan_upload_nanite_dag(
         g_vk_nanite_tris = nt;
         g_vk_nanite_cluster_count = cluster_count;
         g_vk_nanite_tri_count = tri_count;
+        g_vk_auto_prev_count = 0u;
     } else if (cluster_count > 0u || tri_count > 0u) {
         return -1;
     }
@@ -527,6 +558,8 @@ int32_t pora_vulkan_upload_nb_svt_atlas(
     (void)g_vk_nanite_cluster_count; (void)g_vk_nanite_tri_count; (void)g_vk_nanite_prev_inst_count;
     (void)g_vk_nb_svt_block_count; (void)g_vk_nb_svt_blocks_w; (void)g_vk_nb_svt_blocks_h;
     (void)g_vk_nb_svt_weight_count; (void)g_vk_nb_svt_vram_kb;
+    (void)g_vk_auto_prev_insts; (void)g_vk_auto_prev_count;
+    (void)vk_detect_mt_workers;
     return 0;
 }
 
@@ -1082,11 +1115,13 @@ typedef struct {
     VkPipelineCache pcache;
     VkQueryPool qpool;
     VkShaderModule sm_pbr, sm_vsm, sm_mega, sm_hiz, sm_rc, sm_post, sm_particles, sm_rt, sm_rt_hw;
+    VkShaderModule sm_nanite_cull, sm_nanite_raster, sm_nanite_shade, sm_nanite_tsr;
     int has_vk_hw_rt;
     uint32_t as_scratch_align;
     int full_wave4;
     int full_wave5;
     int full_wave6;
+    int full_wave8;
 #if PORA_VK_HAS_RT_HEADERS
     PFN_vkCreateAccelerationStructureKHR pfn_create_as;
     PFN_vkDestroyAccelerationStructureKHR pfn_destroy_as;
@@ -1100,6 +1135,10 @@ static void vk_runtime_destroy(PoraVkRuntime *rt) {
     if (!rt) return;
     if (rt->dev != VK_NULL_HANDLE) {
         if (rt->qpool) vkDestroyQueryPool(rt->dev, rt->qpool, NULL);
+        if (rt->sm_nanite_tsr) vkDestroyShaderModule(rt->dev, rt->sm_nanite_tsr, NULL);
+        if (rt->sm_nanite_shade) vkDestroyShaderModule(rt->dev, rt->sm_nanite_shade, NULL);
+        if (rt->sm_nanite_raster) vkDestroyShaderModule(rt->dev, rt->sm_nanite_raster, NULL);
+        if (rt->sm_nanite_cull) vkDestroyShaderModule(rt->dev, rt->sm_nanite_cull, NULL);
         if (rt->sm_rt_hw) vkDestroyShaderModule(rt->dev, rt->sm_rt_hw, NULL);
         if (rt->sm_rt) vkDestroyShaderModule(rt->dev, rt->sm_rt, NULL);
         if (rt->sm_particles) vkDestroyShaderModule(rt->dev, rt->sm_particles, NULL);
@@ -1346,14 +1385,14 @@ static int vk_runtime_init(
         VkQueryPoolCreateInfo qpci = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP,
-            .queryCount = 18u,
+            .queryCount = 24u,
         };
         if (vkCreateQueryPool(rt->dev, &qpci, NULL, &rt->qpool) != VK_SUCCESS) {
             rt->qpool = VK_NULL_HANDLE;
         }
     }
 
-    // Load 8 core SPIR-V 1.6 modules (Lavapipe-safe {1,50,4427}) + isolated rt_hw_query.spv ONLY when HW RT enabled!
+    // Load 12 core SPIR-V 1.6 modules (Lavapipe-safe {1,50,4427}) + isolated rt_hw_query.spv ONLY when HW RT enabled!
     rt->sm_pbr = vk_load_spv_module(rt->dev, spv_path);
     if (!rt->sm_pbr) { vk_runtime_destroy(rt); return -15; }
     char sib_path[512];
@@ -1371,6 +1410,14 @@ static int vk_runtime_init(
     rt->sm_particles = vk_load_spv_module(rt->dev, sib_path);
     vk_sibling_spv_path(spv_path, "rt_sdf_trace.spv", sib_path, sizeof(sib_path));
     rt->sm_rt = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "nanite_cull.spv", sib_path, sizeof(sib_path));
+    rt->sm_nanite_cull = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "nanite_raster.spv", sib_path, sizeof(sib_path));
+    rt->sm_nanite_raster = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "nanite_shade.spv", sib_path, sizeof(sib_path));
+    rt->sm_nanite_shade = vk_load_spv_module(rt->dev, sib_path);
+    vk_sibling_spv_path(spv_path, "nanite_tsr.spv", sib_path, sizeof(sib_path));
+    rt->sm_nanite_tsr = vk_load_spv_module(rt->dev, sib_path);
     if (rt->has_vk_hw_rt) {
         vk_sibling_spv_path(spv_path, "rt_hw_query.spv", sib_path, sizeof(sib_path));
         rt->sm_rt_hw = vk_load_spv_module(rt->dev, sib_path);
@@ -1379,6 +1426,8 @@ static int vk_runtime_init(
     rt->full_wave4 = (rt->sm_vsm && rt->sm_mega && rt->sm_hiz && rt->sm_rc && rt->sm_post) ? 1 : 0;
     rt->full_wave5 = (rt->full_wave4 && rt->sm_particles != VK_NULL_HANDLE) ? 1 : 0;
     rt->full_wave6 = (rt->full_wave5 && rt->sm_rt != VK_NULL_HANDLE) ? 1 : 0;
+    rt->full_wave8 = (rt->full_wave5 && rt->sm_nanite_cull && rt->sm_nanite_raster
+                   && rt->sm_nanite_shade && rt->sm_nanite_tsr) ? 1 : 0;
     return 0;
 }
 
@@ -1403,8 +1452,9 @@ static int32_t vk_render_frame_core(
     int32_t rc = -1;
     uint64_t gpu_us = 0;
     uint32_t cl_drawn = 0u, cl_culled = 0u;
+    uint32_t nanite_sw_clusters = 0u, nanite_hw_clusters = 0u, nanite_tris_drawn = 0u;
     uint32_t render_flags = 0u;
-    uint32_t pass_us[9] = {0};
+    uint32_t pass_us[12] = {0};
     uint32_t rt_mode = PORA_VK_RT_MODE_OFF;
     uint32_t rt_blas_count = 0u;
     uint32_t rt_tlas_instances = 0u;
@@ -1440,6 +1490,12 @@ static int32_t vk_render_frame_core(
     const int run_full_wave4 = (rt->full_wave4 && !is_esports) ? 1 : 0;
     const int run_full_wave5 = (rt->full_wave5 && !is_esports) ? 1 : 0;
     const int run_full_wave6 = (rt->full_wave6 && !is_esports) ? 1 : 0;
+    const int use_nanite = (rt->full_wave8 && !is_esports
+        && g_vk_nanite_clusters && g_vk_nanite_cluster_count > 0u
+        && g_vk_nanite_tris && g_vk_nanite_tri_count > 0u) ? 1 : 0;
+    const int use_nb_svt = (!is_esports
+        && g_vk_nb_svt_blocks && g_vk_nb_svt_block_count > 0u
+        && g_vk_nb_svt_blocks_w > 0u && g_vk_nb_svt_blocks_h > 0u) ? 1 : 0;
 
     int geom_built = 0;
     PoraGeomData builtin_geom;
@@ -1451,12 +1507,18 @@ static int32_t vk_render_frame_core(
     VkDescriptorSetLayout rt_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout post_cs_dsl = VK_NULL_HANDLE, post_gfx_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout part_cs_dsl = VK_NULL_HANDLE, part_gfx_dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout nanite_cull_dsl = VK_NULL_HANDLE, nanite_hw_dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout nanite_sw_dsl = VK_NULL_HANDLE, nanite_merge_dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout nanite_shade_dsl = VK_NULL_HANDLE, nanite_tsr_dsl = VK_NULL_HANDLE;
 
     VkPipelineLayout playout = VK_NULL_HANDLE, mega_playout = VK_NULL_HANDLE, vsm_playout = VK_NULL_HANDLE;
     VkPipelineLayout vsm_fb_playout = VK_NULL_HANDLE, hiz_playout = VK_NULL_HANDLE, rc_playout = VK_NULL_HANDLE;
     VkPipelineLayout rt_playout = VK_NULL_HANDLE;
     VkPipelineLayout post_cs_playout = VK_NULL_HANDLE, post_gfx_playout = VK_NULL_HANDLE;
     VkPipelineLayout part_cs_playout = VK_NULL_HANDLE, part_gfx_playout = VK_NULL_HANDLE;
+    VkPipelineLayout nanite_cull_playout = VK_NULL_HANDLE, nanite_hw_playout = VK_NULL_HANDLE;
+    VkPipelineLayout nanite_sw_playout = VK_NULL_HANDLE, nanite_merge_playout = VK_NULL_HANDLE;
+    VkPipelineLayout nanite_shade_playout = VK_NULL_HANDLE, nanite_tsr_playout = VK_NULL_HANDLE;
 
     VkPipeline sky_pso = VK_NULL_HANDLE, mesh_pso = VK_NULL_HANDLE, depth_prepass_pso = VK_NULL_HANDLE;
     VkPipeline vsm_pso = VK_NULL_HANDLE, mega_cull_pso = VK_NULL_HANDLE, restir_pso = VK_NULL_HANDLE, xpbd_cloth_pso = VK_NULL_HANDLE;
@@ -1464,6 +1526,9 @@ static int32_t vk_render_frame_core(
     VkPipeline rc_gtao_pso = VK_NULL_HANDLE, rc_merge_pso = VK_NULL_HANDLE, rt_sdf_pso = VK_NULL_HANDLE;
     VkPipeline particle_sim_pso = VK_NULL_HANDLE, particle_hdr_pso = VK_NULL_HANDLE;
     VkPipeline ssr_trace_pso = VK_NULL_HANDLE, bloom_down_pso = VK_NULL_HANDLE, bloom_up_pso = VK_NULL_HANDLE, post_agx_pso = VK_NULL_HANDLE;
+    VkPipeline nanite_cull_pso = VK_NULL_HANDLE, nanite_skin_pso = VK_NULL_HANDLE, nanite_hw_vis_pso = VK_NULL_HANDLE;
+    VkPipeline nanite_sw_clear_pso = VK_NULL_HANDLE, nanite_sw_depth_pso = VK_NULL_HANDLE, nanite_sw_vis_pso = VK_NULL_HANDLE;
+    VkPipeline nanite_vis_merge_pso = VK_NULL_HANDLE, nanite_shade_pso = VK_NULL_HANDLE, nanite_tsr_pso = VK_NULL_HANDLE;
 
     VkBufAlloc vbuf = {0}, ibuf = {0}, ubuf = {0}, inst_buf = {0}, light_buf = {0}, readback_buf = {0};
     VkBufAlloc indirect_buf = {0}, cluster_buf = {0}, cull_ubuf = {0}, restir_a_ubuf = {0}, restir_b_ubuf = {0};
@@ -1472,6 +1537,10 @@ static int32_t vk_render_frame_core(
     VkBufAlloc svt_atlas_stg = {0}, svt_ind_stg = {0}, svt_normal_stg = {0};
     VkBufAlloc particles_buf = {0}, particle_sim_ubuf = {0}, emitter_buf = {0}, particle_alive_buf = {0};
     VkBufAlloc skin_weights_buf = {0}, bone_palettes_buf = {0}, sdf_occluders_buf = {0};
+    VkBufAlloc nanite_cull_ubuf = {0}, nanite_inst_buf = {0}, nanite_prev_inst_buf = {0}, nanite_meshes_buf = {0};
+    VkBufAlloc nanite_clusters_buf = {0}, nanite_tris_buf = {0}, nanite_vis_tasks_buf = {0}, nanite_queues_buf = {0};
+    VkBufAlloc nanite_counters_buf = {0}, nanite_sw_depth_buf = {0}, nanite_sw_id_buf = {0};
+    VkBufAlloc nb_svt_blocks_buf = {0}, nb_svt_weights_ubuf = {0};
 
 #if PORA_VK_HAS_RT_HEADERS
     VkDescriptorSetLayout rt_hw_dsl = VK_NULL_HANDLE;
@@ -1501,6 +1570,8 @@ static int32_t vk_render_frame_core(
     VkImgAlloc vsm_img = {0}, fallback_img = {0}, fallback_normal_img = {0}, fallback_rt_img = {0};
     VkImgAlloc svt_atlas_img = {0}, svt_ind_img = {0}, svt_normal_img = {0};
     VkImgAlloc gi_ao_raw_img = {0}, gi_ao_merged_img = {0}, rt_shadow_refl_img = {0}, ssr_img = {0}, final_img = {0};
+    VkImgAlloc nanite_hw_vis_img = {0}, nanite_hw_depth_img = {0}, nanite_merged_vis_img = {0}, nanite_merged_depth_img = {0};
+    VkImgAlloc nanite_hdr_raw_img = {0}, nanite_motion_img = {0};
     VkImgAlloc bloom_down_img[PORA_VK_BLOOM_MIPS];
     VkImgAlloc bloom_up_img[PORA_VK_BLOOM_MIPS - 1u];
     memset(bloom_down_img, 0, sizeof(bloom_down_img));
@@ -1587,6 +1658,8 @@ static int32_t vk_render_frame_core(
     if (!is_esports && has_svt_normal) render_flags |= PORA_VK_FLAG_SVT_NORMAL;
     if (rt_mode != PORA_VK_RT_MODE_OFF) render_flags |= PORA_VK_FLAG_RT_SHADOWS_REFL;
     if (rt_mode == PORA_VK_RT_MODE_HW_VULKAN) render_flags |= PORA_VK_FLAG_HW_RT_ACTIVE;
+    if (use_nanite) render_flags |= PORA_VK_FLAG_NANITE_VISBUF | PORA_VK_FLAG_TSR_MOTION;
+    if (use_nb_svt) render_flags |= PORA_VK_FLAG_NB_SVT;
 
     // Expand world-space (instance, cluster) cull list matching Metal 1:1
     world_clusters_cpu = (MeshletClusterGpu *)malloc(PORA_VK_MAX_WORLD_CLUSTERS * sizeof(MeshletClusterGpu));
@@ -1600,6 +1673,16 @@ static int32_t vk_render_frame_core(
     const uint32_t active_particles = (g_vk_emitter_count > 6u) ? PORA_VK_MAX_PARTICLES : 2048u;
 
     FrameUniforms u_gpu = *uniforms;
+    {
+        float pvp_sum = fabsf(u_gpu.prev_vp_col0[0]) + fabsf(u_gpu.prev_vp_col1[1])
+                      + fabsf(u_gpu.prev_vp_col2[2]) + fabsf(u_gpu.prev_vp_col3[3]);
+        if (pvp_sum < 1e-6f) {
+            u_gpu.prev_vp_col0 = u_gpu.vp_col0;
+            u_gpu.prev_vp_col1 = u_gpu.vp_col1;
+            u_gpu.prev_vp_col2 = u_gpu.vp_col2;
+            u_gpu.prev_vp_col3 = u_gpu.vp_col3;
+        }
+    }
     uint32_t orig_r0w = (u_gpu.reserved0[3] >= 0.0f) ? (uint32_t)llroundf(u_gpu.reserved0[3]) : 0u;
     uint32_t sdf_cnt_in = (orig_r0w >> 8u) & 0xFFu;
     uint32_t refl_q_in  = (orig_r0w >> 16u) & 0xFFu;
@@ -1940,9 +2023,128 @@ static int32_t vk_render_frame_core(
     };
     if (vkCreateGraphicsPipelines(dev, pcache, 1, &mesh_pci, NULL, &mesh_pso) != VK_SUCCESS) { rc = -22; goto cleanup; }
 
+    // Wave 8 Nanite GPU Continuous Cut + Hybrid SW/HW VisBuffer + Deferred Shade/NB-SVT + TSR Pipelines
+    if (use_nanite) {
+        const VkDescriptorSetLayoutBinding ncb[12] = {
+            { .binding = 0,  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 1,  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 2,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 3,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 4,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 5,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 6,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 7,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 8,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 9,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 10, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 11, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        };
+        if (vk_make_dsl_and_layout(dev, ncb, 12, &nanite_cull_dsl, &nanite_cull_playout) != 0
+         || vk_make_compute_pso(dev, pcache, nanite_cull_playout, rt->sm_nanite_cull, "nanite_cull_cs", &nanite_cull_pso) != 0
+         || vk_make_compute_pso(dev, pcache, nanite_cull_playout, rt->sm_nanite_cull, "nanite_skin_verts_cs", &nanite_skin_pso) != 0) {
+            rc = -22; goto cleanup;
+        }
+
+        const VkDescriptorSetLayoutBinding nhwb[7] = {
+            { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
+            { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+            { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+            { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+            { .binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+            { .binding = 5, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+            { .binding = 6, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+        };
+        if (vk_make_dsl_and_layout(dev, nhwb, 7, &nanite_hw_dsl, &nanite_hw_playout) != 0) { rc = -22; goto cleanup; }
+        VkFormat vis_fmt = VK_FORMAT_R32_UINT;
+        VkPipelineRenderingCreateInfo hwv_rci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = 1, .pColorAttachmentFormats = &vis_fmt, .depthAttachmentFormat = depth_fmt,
+        };
+        VkPipelineShaderStageCreateInfo hwv_stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = rt->sm_nanite_raster, .pName = "nanite_hw_vis_vs" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = rt->sm_nanite_raster, .pName = "nanite_hw_vis_fs" },
+        };
+        VkGraphicsPipelineCreateInfo hwv_pci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &hwv_rci,
+            .stageCount = 2, .pStages = hwv_stages, .pVertexInputState = &empty_vi, .pInputAssemblyState = &ia_st,
+            .pViewportState = &vp_st, .pRasterizationState = &mesh_rs, .pMultisampleState = &ms1_st,
+            .pDepthStencilState = &depth_rw, .pColorBlendState = &cb_st, .layout = nanite_hw_playout,
+        };
+        if (vkCreateGraphicsPipelines(dev, pcache, 1, &hwv_pci, NULL, &nanite_hw_vis_pso) != VK_SUCCESS) { rc = -22; goto cleanup; }
+
+        const VkDescriptorSetLayoutBinding nswb[9] = {
+            { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 5, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 6, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 7, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 8, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        };
+        if (vk_make_dsl_and_layout(dev, nswb, 9, &nanite_sw_dsl, &nanite_sw_playout) != 0
+         || vk_make_compute_pso(dev, pcache, nanite_sw_playout, rt->sm_nanite_raster, "nanite_sw_clear_cs", &nanite_sw_clear_pso) != 0
+         || vk_make_compute_pso(dev, pcache, nanite_sw_playout, rt->sm_nanite_raster, "nanite_sw_depth_cs", &nanite_sw_depth_pso) != 0
+         || vk_make_compute_pso(dev, pcache, nanite_sw_playout, rt->sm_nanite_raster, "nanite_sw_vis_cs", &nanite_sw_vis_pso) != 0) {
+            rc = -22; goto cleanup;
+        }
+
+        const VkDescriptorSetLayoutBinding nmrg[7] = {
+            { .binding = 0,  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 7,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 8,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 9,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 10, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 11, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 12, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        };
+        if (vk_make_dsl_and_layout(dev, nmrg, 7, &nanite_merge_dsl, &nanite_merge_playout) != 0
+         || vk_make_compute_pso(dev, pcache, nanite_merge_playout, rt->sm_nanite_raster, "nanite_vis_merge_cs", &nanite_vis_merge_pso) != 0) {
+            rc = -22; goto cleanup;
+        }
+
+        const VkDescriptorSetLayoutBinding nshd[16] = {
+            { .binding = 0,  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 1,  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 2,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 3,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 4,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 5,  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 6,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 7,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 8,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 9,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 10, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 11, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 12, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 13, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 14, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 15, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        };
+        if (vk_make_dsl_and_layout(dev, nshd, 16, &nanite_shade_dsl, &nanite_shade_playout) != 0
+         || vk_make_compute_pso(dev, pcache, nanite_shade_playout, rt->sm_nanite_shade, "nanite_material_shade_cs", &nanite_shade_pso) != 0) {
+            rc = -22; goto cleanup;
+        }
+
+        const VkDescriptorSetLayoutBinding ntsr[7] = {
+            { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 5, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            { .binding = 6, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        };
+        if (vk_make_dsl_and_layout(dev, ntsr, 7, &nanite_tsr_dsl, &nanite_tsr_playout) != 0
+         || vk_make_compute_pso(dev, pcache, nanite_tsr_playout, rt->sm_nanite_tsr, "nanite_tsr_resolve_cs", &nanite_tsr_pso) != 0) {
+            rc = -22; goto cleanup;
+        }
+    }
+
     // Allocate GPU buffers (all checked! BDA + AS build flags enabled ONLY when want_hw_rt!)
     VkMemoryPropertyFlags host_vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkBufferUsageFlags vb_usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    VkBufferUsageFlags vb_usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (use_nanite ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0u);
     VkBufferUsageFlags ib_usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
 #if PORA_VK_HAS_RT_HEADERS
     if (want_hw_rt) {
@@ -1952,7 +2154,8 @@ static int32_t vk_render_frame_core(
                   | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
     }
 #endif
-    if (vk_create_buffer_ex(dev, &mem_props, v_count * sizeof(VertexGpu), vb_usage, host_vis, want_hw_rt, &vbuf) != 0
+    size_t vb_alloc_verts = use_nanite ? ((((v_count + 63u) & ~63ull) + PORA_VK_NANITE_SKIN_SCRATCH_V)) : v_count;
+    if (vk_create_buffer_ex(dev, &mem_props, vb_alloc_verts * sizeof(VertexGpu), vb_usage, host_vis, want_hw_rt, &vbuf) != 0
      || vk_create_buffer_ex(dev, &mem_props, i_count * sizeof(uint32_t), ib_usage, host_vis, want_hw_rt, &ibuf) != 0
      || vk_create_buffer(dev, &mem_props, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &ubuf) != 0
      || vk_create_buffer(dev, &mem_props, total_inst_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &inst_buf) != 0
@@ -2260,12 +2463,122 @@ static int32_t vk_render_frame_core(
     }
 #endif
 
+    uint32_t nanite_total_pairs = 0u;
+    if (use_nanite) {
+        size_t n_inst_cnt = active_inst_count > 0u ? active_inst_count : 1u;
+        size_t sw_px_cnt = (size_t)width * (size_t)height;
+        size_t nb_blk_cnt = use_nb_svt ? g_vk_nb_svt_block_count : 1u;
+        if (vk_create_buffer(dev, &mem_props, sizeof(PoraVkNaniteCullParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &nanite_cull_ubuf) != 0
+         || vk_create_buffer(dev, &mem_props, n_inst_cnt * sizeof(DrawInstance), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nanite_inst_buf) != 0
+         || vk_create_buffer(dev, &mem_props, n_inst_cnt * sizeof(NanitePrevInstanceGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nanite_prev_inst_buf) != 0
+         || vk_create_buffer(dev, &mem_props, (VkDeviceSize)mesh_count * sizeof(MeshDescriptorGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nanite_meshes_buf) != 0
+         || vk_create_buffer(dev, &mem_props, g_vk_nanite_cluster_count * sizeof(NaniteClusterGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nanite_clusters_buf) != 0
+         || vk_create_buffer(dev, &mem_props, g_vk_nanite_tri_count * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nanite_tris_buf) != 0
+         || vk_create_buffer(dev, &mem_props, (VkDeviceSize)PORA_VK_MAX_NANITE_VIS_CLUSTERS * sizeof(NaniteDrawTaskGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &nanite_vis_tasks_buf) != 0
+         || vk_create_buffer(dev, &mem_props, (VkDeviceSize)(PORA_VK_MAX_NANITE_VIS_CLUSTERS * 2u) * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &nanite_queues_buf) != 0
+         || vk_create_buffer(dev, &mem_props, (VkDeviceSize)PORA_VK_NANITE_COUNTERS_UINTS * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, host_vis, &nanite_counters_buf) != 0
+         || vk_create_buffer(dev, &mem_props, (VkDeviceSize)sw_px_cnt * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &nanite_sw_depth_buf) != 0
+         || vk_create_buffer(dev, &mem_props, (VkDeviceSize)sw_px_cnt * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &nanite_sw_id_buf) != 0
+         || vk_create_buffer(dev, &mem_props, (VkDeviceSize)nb_blk_cnt * sizeof(NbSvtBlockGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nb_svt_blocks_buf) != 0
+         || vk_create_buffer(dev, &mem_props, sizeof(PoraVkNbSvtWeightsUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &nb_svt_weights_ubuf) != 0) {
+            rc = -23; goto cleanup;
+        }
+
+        // Exact focal projection factor `proj_y` + per-mesh cluster stride
+        float row1_n = sqrtf(u_gpu.vp_col0[1] * u_gpu.vp_col0[1]
+                           + u_gpu.vp_col1[1] * u_gpu.vp_col1[1]
+                           + u_gpu.vp_col2[1] * u_gpu.vp_col2[1]);
+        float proj_y = (row1_n > 0.1f) ? (0.5f * (float)height * row1_n) : (1.09f * (float)height);
+        uint32_t max_cl_per_mesh = 0u;
+        int any_packed_dag = 0;
+        for (uint32_t m = 0; m < mesh_count; m++) {
+            uint32_t cc = (meshes_ptr[m].pad0 >> 16u) & 0xFFFFu;
+            if (cc > 0u) {
+                any_packed_dag = 1;
+                if (cc > max_cl_per_mesh) max_cl_per_mesh = cc;
+            }
+        }
+        if (!any_packed_dag) max_cl_per_mesh = (uint32_t)g_vk_nanite_cluster_count;
+        nanite_total_pairs = (uint32_t)active_inst_count * max_cl_per_mesh;
+
+        PoraVkNaniteCullParams ncp = {0};
+        ncp.proj_err_sw_total[0] = proj_y;
+        ncp.proj_err_sw_total[1] = 1.0f;
+        ncp.proj_err_sw_total[2] = 32.0f;
+        ncp.proj_err_sw_total[3] = (float)nanite_total_pairs;
+        ncp.dims_limits[0] = width;
+        ncp.dims_limits[1] = height;
+        ncp.dims_limits[2] = PORA_VK_MAX_NANITE_VIS_CLUSTERS;
+        ncp.dims_limits[3] = (uint32_t)v_count;
+        ncp.counts_flags[0] = (uint32_t)active_inst_count;
+        ncp.counts_flags[1] = mesh_count;
+        ncp.counts_flags[2] = (uint32_t)g_vk_nanite_cluster_count;
+        ncp.counts_flags[3] = 0u;
+
+        PoraVkNbSvtWeightsUbo nbw = {0};
+        if (use_nb_svt && g_vk_nb_svt_weight_count > 0u) {
+            uint32_t wc = g_vk_nb_svt_weight_count > PORA_VK_MAX_NB_SVT_MATERIALS
+                ? PORA_VK_MAX_NB_SVT_MATERIALS : g_vk_nb_svt_weight_count;
+            memcpy(nbw.mats, g_vk_nb_svt_weights, (size_t)wc * sizeof(NbSvtWeightsGpu));
+        }
+        nbw.atlas_dims[0] = use_nb_svt ? g_vk_nb_svt_blocks_w : 0u;
+        nbw.atlas_dims[1] = use_nb_svt ? g_vk_nb_svt_blocks_h : 0u;
+        nbw.atlas_dims[2] = use_nb_svt ? g_vk_nb_svt_weight_count : 0u;
+        nbw.atlas_dims[3] = use_nb_svt ? (uint32_t)g_vk_nb_svt_block_count : 0u;
+
+        if (vk_upload_buffer(dev, &nanite_cull_ubuf, &ncp, sizeof(ncp)) != 0
+         || vk_upload_buffer(dev, &nanite_inst_buf, active_inst_count > 0u ? (const void *)instances : NULL, n_inst_cnt * sizeof(DrawInstance)) != 0
+         || vk_upload_buffer(dev, &nanite_meshes_buf, meshes_ptr, (VkDeviceSize)mesh_count * sizeof(MeshDescriptorGpu)) != 0
+         || vk_upload_buffer(dev, &nanite_clusters_buf, g_vk_nanite_clusters, g_vk_nanite_cluster_count * sizeof(NaniteClusterGpu)) != 0
+         || vk_upload_buffer(dev, &nanite_tris_buf, g_vk_nanite_tris, g_vk_nanite_tri_count * sizeof(uint32_t)) != 0
+         || vk_upload_buffer(dev, &nanite_counters_buf, NULL, nanite_counters_buf.size) != 0
+         || vk_upload_buffer(dev, &nb_svt_blocks_buf, use_nb_svt ? (const void *)g_vk_nb_svt_blocks : NULL, (VkDeviceSize)nb_blk_cnt * sizeof(NbSvtBlockGpu)) != 0
+         || vk_upload_buffer(dev, &nb_svt_weights_ubuf, &nbw, sizeof(nbw)) != 0) {
+            rc = -24; goto cleanup;
+        }
+
+        void *pmap = NULL;
+        if (vkMapMemory(dev, nanite_prev_inst_buf.mem, 0, nanite_prev_inst_buf.size, 0, &pmap) != VK_SUCCESS || !pmap) {
+            rc = -24; goto cleanup;
+        }
+        NanitePrevInstanceGpu *pdst = (NanitePrevInstanceGpu *)pmap;
+        if (active_inst_count == 0u) {
+            memset(pdst, 0, sizeof(NanitePrevInstanceGpu));
+        } else {
+            if (g_vk_nanite_prev_insts && g_vk_nanite_prev_inst_count > 0u) {
+                size_t cn = g_vk_nanite_prev_inst_count < active_inst_count ? g_vk_nanite_prev_inst_count : active_inst_count;
+                memcpy(pdst, g_vk_nanite_prev_insts, cn * sizeof(NanitePrevInstanceGpu));
+                for (size_t i = cn; i < active_inst_count; i++) {
+                    pdst[i].prev_pos_yaw = instances[i].pos_yaw;
+                    pdst[i].prev_scale_pad = instances[i].scale_mesh;
+                }
+            } else if (g_vk_auto_prev_count == active_inst_count && active_inst_count <= 4096u) {
+                memcpy(pdst, g_vk_auto_prev_insts, active_inst_count * sizeof(NanitePrevInstanceGpu));
+            } else {
+                for (size_t i = 0; i < active_inst_count; i++) {
+                    pdst[i].prev_pos_yaw = instances[i].pos_yaw;
+                    pdst[i].prev_scale_pad = instances[i].scale_mesh;
+                }
+            }
+            size_t snap_n = active_inst_count > 4096u ? 4096u : active_inst_count;
+            for (size_t i = 0; i < snap_n; i++) {
+                g_vk_auto_prev_insts[i].prev_pos_yaw = instances[i].pos_yaw;
+                g_vk_auto_prev_insts[i].prev_scale_pad = instances[i].scale_mesh;
+            }
+            g_vk_auto_prev_count = snap_n;
+        }
+        vkUnmapMemory(dev, nanite_prev_inst_buf.mem);
+    }
+
     // Create textures (all checked!)
     VkFormat ldr_fmt = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormat hdr_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkSampleCountFlagBits primary_samples = is_esports ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT;
+    VkImageUsageFlags res_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        | (run_full_wave4 ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+        | (use_nanite ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
     if ((!is_esports && vk_create_image(dev, &mem_props, width, height, primary_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &msaa_img) != 0)
-     || vk_create_image(dev, &mem_props, width, height, primary_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (run_full_wave4 ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT), VK_IMAGE_ASPECT_COLOR_BIT, &res_img) != 0
+     || vk_create_image(dev, &mem_props, width, height, primary_fmt, VK_SAMPLE_COUNT_1_BIT, res_usage, VK_IMAGE_ASPECT_COLOR_BIT, &res_img) != 0
      || vk_create_image(dev, &mem_props, width, height, depth_fmt, primary_samples, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &depth_img) != 0
      || vk_create_image(dev, &mem_props, vsm_dim, vsm_dim, depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &vsm_img) != 0
      || vk_create_image(dev, &mem_props, 1u, 1u, ldr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &fallback_img) != 0
@@ -2294,6 +2607,16 @@ static int32_t vk_render_frame_core(
             }
             mw = (mw > 1u) ? (mw / 2u) : 1u;
             mh = (mh > 1u) ? (mh / 2u) : 1u;
+        }
+    }
+    if (use_nanite) {
+        if (vk_create_image(dev, &mem_props, width, height, VK_FORMAT_R32_UINT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &nanite_hw_vis_img) != 0
+         || vk_create_image(dev, &mem_props, width, height, depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &nanite_hw_depth_img) != 0
+         || vk_create_image(dev, &mem_props, width, height, VK_FORMAT_R32_UINT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &nanite_merged_vis_img) != 0
+         || vk_create_image(dev, &mem_props, width, height, VK_FORMAT_R32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &nanite_merged_depth_img) != 0
+         || vk_create_image(dev, &mem_props, width, height, hdr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &nanite_hdr_raw_img) != 0
+         || vk_create_image(dev, &mem_props, width, height, hdr_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &nanite_motion_img) != 0) {
+            rc = -25; goto cleanup;
         }
     }
     if (has_svt) {
@@ -2329,13 +2652,13 @@ static int32_t vk_render_frame_core(
     if (vkCreateSampler(dev, &sci, NULL, &linear_sampler) != VK_SUCCESS) { rc = -26; goto cleanup; }
 
     // Descriptor Pool + Descriptor Sets (ACCELERATION_STRUCTURE_KHR pool entry ONLY when want_hw_rt!)
-    uint32_t max_sets = mesh_count * 2u + 44u;
+    uint32_t max_sets = mesh_count * 2u + 54u;
     VkDescriptorPoolSize pool_sizes[6] = {
-        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = mesh_count * 2u + 60u },
-        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = mesh_count * 8u + 96u },
-        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = mesh_count * 6u + 104u },
-        { .type = VK_DESCRIPTOR_TYPE_SAMPLER,        .descriptorCount = mesh_count + 24u },
-        { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 36u },
+        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = mesh_count * 2u + 76u },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = mesh_count * 8u + 152u },
+        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = mesh_count * 6u + 128u },
+        { .type = VK_DESCRIPTOR_TYPE_SAMPLER,        .descriptorCount = mesh_count + 28u },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 52u },
         { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1u },
     };
     uint32_t pool_size_count = 5u;
@@ -2496,11 +2819,14 @@ static int32_t vk_render_frame_core(
     VkDescriptorSet bloom_down_dset[PORA_VK_BLOOM_MIPS] = {0};
     VkDescriptorSet bloom_up_dset[PORA_VK_BLOOM_MIPS - 1u] = {0};
     VkDescriptorSet post_gfx_dset = VK_NULL_HANDLE;
+    VkDescriptorSet nanite_cull_dset = VK_NULL_HANDLE, nanite_hw_dset = VK_NULL_HANDLE;
+    VkDescriptorSet nanite_sw_dset = VK_NULL_HANDLE, nanite_merge_dset = VK_NULL_HANDLE;
+    VkDescriptorSet nanite_shade_dset = VK_NULL_HANDLE, nanite_tsr_dset = VK_NULL_HANDLE;
 
     if (run_full_wave4) {
         VkDescriptorBufferInfo u_bi = { ubuf.buf, 0, sizeof(FrameUniforms) };
         VkDescriptorBufferInfo l_bi = { light_buf.buf, 0, (clamped_lights > 0 ? clamped_lights : 1u) * sizeof(PointLightGpu) };
-        VkDescriptorImageInfo sd_ii = { .imageView = scene_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkDescriptorImageInfo sd_ii = { .imageView = use_nanite ? nanite_merged_depth_img.view : scene_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkDescriptorImageInfo hdr_ii = { .imageView = res_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 
         // Hi-Z Downsample dset
@@ -2701,6 +3027,134 @@ static int32_t vk_render_frame_core(
             };
             vkUpdateDescriptorSets(dev, 3, pgxw, 0, NULL);
         }
+
+        if (use_nanite) {
+            VkDescriptorSetLayout ndsls[6] = {
+                nanite_cull_dsl, nanite_hw_dsl, nanite_sw_dsl,
+                nanite_merge_dsl, nanite_shade_dsl, nanite_tsr_dsl
+            };
+            VkDescriptorSet ndsets[6] = {0};
+            VkDescriptorSetAllocateInfo ndai = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = dpool, .descriptorSetCount = 6, .pSetLayouts = ndsls,
+            };
+            if (vkAllocateDescriptorSets(dev, &ndai, ndsets) != VK_SUCCESS) { rc = -27; goto cleanup; }
+            nanite_cull_dset  = ndsets[0];
+            nanite_hw_dset    = ndsets[1];
+            nanite_sw_dset    = ndsets[2];
+            nanite_merge_dset = ndsets[3];
+            nanite_shade_dset = ndsets[4];
+            nanite_tsr_dset   = ndsets[5];
+
+            VkDescriptorBufferInfo ncu_bi  = { nanite_cull_ubuf.buf, 0, sizeof(PoraVkNaniteCullParams) };
+            VkDescriptorBufferInfo ni_bi   = { nanite_inst_buf.buf, 0, nanite_inst_buf.size };
+            VkDescriptorBufferInfo npi_bi  = { nanite_prev_inst_buf.buf, 0, nanite_prev_inst_buf.size };
+            VkDescriptorBufferInfo nm_bi   = { nanite_meshes_buf.buf, 0, nanite_meshes_buf.size };
+            VkDescriptorBufferInfo ncl_bi  = { nanite_clusters_buf.buf, 0, nanite_clusters_buf.size };
+            VkDescriptorBufferInfo nvt_bi  = { nanite_vis_tasks_buf.buf, 0, nanite_vis_tasks_buf.size };
+            VkDescriptorBufferInfo nq_bi   = { nanite_queues_buf.buf, 0, nanite_queues_buf.size };
+            VkDescriptorBufferInfo ncnt_bi = { nanite_counters_buf.buf, 0, nanite_counters_buf.size };
+            VkDescriptorBufferInfo nvb_bi  = { vbuf.buf, 0, vbuf.size };
+            VkDescriptorBufferInfo ntr_bi  = { nanite_tris_buf.buf, 0, nanite_tris_buf.size };
+            VkDescriptorBufferInfo nsd_bi  = { nanite_sw_depth_buf.buf, 0, nanite_sw_depth_buf.size };
+            VkDescriptorBufferInfo nsi_bi  = { nanite_sw_id_buf.buf, 0, nanite_sw_id_buf.size };
+            VkDescriptorBufferInfo nbb_bi  = { nb_svt_blocks_buf.buf, 0, nb_svt_blocks_buf.size };
+            VkDescriptorBufferInfo nbw_bi  = { nb_svt_weights_ubuf.buf, 0, sizeof(PoraVkNbSvtWeightsUbo) };
+
+            VkDescriptorImageInfo hw_vis_ro = { .imageView = nanite_hw_vis_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo hw_dep_ro = { .imageView = nanite_hw_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo mvis_rw   = { .imageView = nanite_merged_vis_img.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo mdep_rw   = { .imageView = nanite_merged_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo mvis_ro   = { .imageView = nanite_merged_vis_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo mdep_ro   = { .imageView = nanite_merged_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo nhdr_rw   = { .imageView = nanite_hdr_raw_img.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo nhdr_ro   = { .imageView = nanite_hdr_raw_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo nmot_rw   = { .imageView = nanite_motion_img.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo nmot_ro   = { .imageView = nanite_motion_img.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo tsr_rw    = { .imageView = res_img.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+
+            VkWriteDescriptorSet ncw[12] = {
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 0,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 1,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ncu_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 2,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &fb_ii },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 3,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ni_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 4,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nm_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 5,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ncl_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 6,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvt_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 7,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nq_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 8,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ncnt_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 9,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sw_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bm_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_dset, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvb_bi },
+            };
+            vkUpdateDescriptorSets(dev, 12, ncw, 0, NULL);
+
+            VkWriteDescriptorSet nhww[7] = {
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_hw_dset, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_hw_dset, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ni_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_hw_dset, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ncl_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_hw_dset, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvt_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_hw_dset, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nq_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_hw_dset, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvb_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_hw_dset, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ntr_bi },
+            };
+            vkUpdateDescriptorSets(dev, 7, nhww, 0, NULL);
+
+            VkWriteDescriptorSet nsww[9] = {
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ni_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ncl_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvt_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nq_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvb_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ntr_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nsd_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_sw_dset, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nsi_bi },
+            };
+            vkUpdateDescriptorSets(dev, 9, nsww, 0, NULL);
+
+            VkWriteDescriptorSet nmrgw[7] = {
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_merge_dset, .dstBinding = 0,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_merge_dset, .dstBinding = 7,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nsd_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_merge_dset, .dstBinding = 8,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nsi_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_merge_dset, .dstBinding = 9,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &hw_vis_ro },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_merge_dset, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &hw_dep_ro },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_merge_dset, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &mvis_rw },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_merge_dset, .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &mdep_rw },
+            };
+            vkUpdateDescriptorSets(dev, 7, nmrgw, 0, NULL);
+
+            VkWriteDescriptorSet nshdw[16] = {
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 0,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 1,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &nbw_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 2,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &mvis_ro },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 3,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &vsm_ii },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 4,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &gi_ii },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 5,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &rt_ro_ii },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 6,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ni_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 7,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &npi_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 8,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvt_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 9,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ncl_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvb_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ntr_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nbb_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 13, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &l_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 14, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &nhdr_rw },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_shade_dset, .dstBinding = 15, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &nmot_rw },
+            };
+            vkUpdateDescriptorSets(dev, 16, nshdw, 0, NULL);
+
+            VkWriteDescriptorSet ntsrw[7] = {
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_tsr_dset, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_tsr_dset, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &nhdr_ro },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_tsr_dset, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &nmot_ro },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_tsr_dset, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &mdep_ro },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_tsr_dset, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &fb_ii },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_tsr_dset, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,        .pImageInfo  = &smp_ii },
+                { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_tsr_dset, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &tsr_rw },
+            };
+            vkUpdateDescriptorSets(dev, 7, ntsrw, 0, NULL);
+        }
     }
 
     // Command Buffer Recording
@@ -2715,7 +3169,7 @@ static int32_t vk_render_frame_core(
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) { rc = -29; goto cleanup; }
-    if (qpool != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, qpool, 0, 18u);
+    if (qpool != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, qpool, 0, 24u);
 
     // Clear 1x1 fallback textures (zero + neutral normal + neutral RT (0,0,0,1)) & upload optional SVT atlases
     vk_transition_image(cmd, fallback_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2748,9 +3202,38 @@ static int32_t vk_render_frame_core(
         vk_transition_image(cmd, svt_normal_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     }
 
-    // PASS 0: World-Space GPU Mega Geometry Cluster Culling (`mega_cull_cs`) + GPU XPBD Cloth (`xpbd_cloth_cs`)
+    // PASS N0 (Wave 8 Nanite Continuous Cut + Pre-Skin) OR PASS 0 (Legacy MegaCull) + XPBD Cloth
     uint32_t sampled_pass_mask = 0u;
-    if ((mega_cull_pso && cull_c_count > 0) || xpbd_cloth_pso) {
+    if (use_nanite) {
+        sampled_pass_mask |= (1u << 0);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u);
+        if (nanite_total_pairs > 0u) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_cull_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_cull_playout, 0, 1, &nanite_cull_dset, 0, NULL);
+            vkCmdDispatch(cmd, (nanite_total_pairs + 63u) / 64u, 1, 1);
+            vk_memory_barrier(cmd,
+                VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+            if (any_skinned) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_skin_pso);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_cull_playout, 0, 1, &nanite_cull_dset, 0, NULL);
+                vkCmdDispatchIndirect(cmd, nanite_counters_buf.buf, 20u);
+                vk_memory_barrier(cmd,
+                    VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
+        }
+        if (xpbd_cloth_pso) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xpbd_cloth_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &mega_cull_dset, 0, NULL);
+            vkCmdDispatch(cmd, (PORA_VK_GPU_CLOTH_VERTS + 63u) / 64u, 1, 1);
+        }
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1u);
+    } else if ((mega_cull_pso && cull_c_count > 0) || xpbd_cloth_pso) {
         sampled_pass_mask |= (1u << 0);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u);
         if (mega_cull_pso && cull_c_count > 0) {
@@ -2802,62 +3285,139 @@ static int32_t vk_render_frame_core(
     }
 
     if (run_full_wave4) {
-        // PASS 2A: 1x D32F Primary Depth Prepass
-        sampled_pass_mask |= (1u << 2);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 4u);
-        vk_transition_image(cmd, scene_depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
-        {
-            VkRenderingAttachmentInfo dp_att = {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                .imageView = scene_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                .clearValue = { .depthStencil = {1.0f, 0u} },
-            };
-            VkRenderingInfo dp_ri = {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                .renderArea = { {0, 0}, {width, height} },
-                .layerCount = 1, .pDepthAttachment = &dp_att,
-            };
-            vkCmdBeginRendering(cmd, &dp_ri);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_prepass_pso);
-            VkDeviceSize vb_off = 0;
-            vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf.buf, &vb_off);
-            vkCmdBindIndexBuffer(cmd, ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
-            for (uint32_t m = 0; m < mesh_count; m++) {
-                if (counts[m] == 0u) continue;
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vsm_playout, 0, 1, &vsm_dsets[m], 0, NULL);
-                vkCmdDrawIndexedIndirect(cmd, indirect_buf.buf, (VkDeviceSize)m * sizeof(VkDrawIndexedIndirectCommand), 1, sizeof(VkDrawIndexedIndirectCommand));
+        if (use_nanite) {
+            // PASS N1a: Non-Indexed Vertex-Pull HW VisBuffer (`nanite_hw_vis_vs/fs` via 1x `vkCmdDrawIndirect` @ 32)
+            sampled_pass_mask |= (1u << 9);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 18u);
+            vk_transition_image(cmd, nanite_hw_vis_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            vk_transition_image(cmd, nanite_hw_depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+            {
+                VkRenderingAttachmentInfo hv_att = {
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                    .imageView = nanite_hw_vis_img.view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                    .clearValue = { .color = { .uint32 = {0u, 0u, 0u, 0u} } },
+                };
+                VkRenderingAttachmentInfo hd_att = {
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                    .imageView = nanite_hw_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                    .clearValue = { .depthStencil = {1.0f, 0u} },
+                };
+                VkRenderingInfo hw_ri = {
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                    .renderArea = { {0, 0}, {width, height} },
+                    .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &hv_att, .pDepthAttachment = &hd_att,
+                };
+                vkCmdBeginRendering(cmd, &hw_ri);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, nanite_hw_vis_pso);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, nanite_hw_playout, 0, 1, &nanite_hw_dset, 0, NULL);
+                vkCmdDrawIndirect(cmd, nanite_counters_buf.buf, 32u, 1u, 16u);
+                vkCmdEndRendering(cmd);
             }
-            vkCmdEndRendering(cmd);
+            vk_transition_image(cmd, nanite_hw_vis_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vk_transition_image(cmd, nanite_hw_depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 19u);
+
+            // PASS N1b: 2-Pass 32-Bit Atomic SW Micro-Triangle Compute Rasterizer + Depth-Accurate Merge
+            sampled_pass_mask |= (1u << 10);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 20u);
+            uint32_t gx8 = (width + 7u) / 8u;
+            uint32_t gy8 = (height + 7u) / 8u;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_sw_clear_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_sw_playout, 0, 1, &nanite_sw_dset, 0, NULL);
+            vkCmdDispatch(cmd, gx8, gy8, 1);
+
+            vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_sw_depth_pso);
+            vkCmdDispatchIndirect(cmd, nanite_counters_buf.buf, 48u);
+
+            vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_sw_vis_pso);
+            vkCmdDispatchIndirect(cmd, nanite_counters_buf.buf, 48u);
+
+            vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vk_transition_image(cmd, nanite_merged_vis_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vk_transition_image(cmd, nanite_merged_depth_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_vis_merge_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_merge_playout, 0, 1, &nanite_merge_dset, 0, NULL);
+            vkCmdDispatch(cmd, gx8, gy8, 1);
+
+            vk_transition_image(cmd, nanite_merged_vis_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vk_transition_image(cmd, nanite_merged_depth_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 21u);
+
+            // PASS 2B: Hi-Z Downsample + VSM Feedback directly from canonical merged depth
+            sampled_pass_mask |= (1u << 2);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 4u);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_playout, 0, 1, &hiz_dset, 0, NULL);
+            vkCmdDispatch(cmd, (PORA_VK_RESTIR_COLS + 7u) / 8u, (PORA_VK_RESTIR_ROWS + 7u) / 8u, 1);
+
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vsm_fb_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vsm_fb_playout, 0, 1, &vsm_fb_dset, 0, NULL);
+            uint32_t fb_x = (((width + 3u) / 4u) + 7u) / 8u;
+            uint32_t fb_y = (((height + 3u) / 4u) + 7u) / 8u;
+            vkCmdDispatch(cmd, fb_x, fb_y, 1);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 5u);
+        } else {
+            // PASS 2A: 1x D32F Primary Depth Prepass
+            sampled_pass_mask |= (1u << 2);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 4u);
+            vk_transition_image(cmd, scene_depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+            {
+                VkRenderingAttachmentInfo dp_att = {
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                    .imageView = scene_depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                    .clearValue = { .depthStencil = {1.0f, 0u} },
+                };
+                VkRenderingInfo dp_ri = {
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                    .renderArea = { {0, 0}, {width, height} },
+                    .layerCount = 1, .pDepthAttachment = &dp_att,
+                };
+                vkCmdBeginRendering(cmd, &dp_ri);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_prepass_pso);
+                VkDeviceSize vb_off = 0;
+                vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf.buf, &vb_off);
+                vkCmdBindIndexBuffer(cmd, ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
+                for (uint32_t m = 0; m < mesh_count; m++) {
+                    if (counts[m] == 0u) continue;
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vsm_playout, 0, 1, &vsm_dsets[m], 0, NULL);
+                    vkCmdDrawIndexedIndirect(cmd, indirect_buf.buf, (VkDeviceSize)m * sizeof(VkDrawIndexedIndirectCommand), 1, sizeof(VkDrawIndexedIndirectCommand));
+                }
+                vkCmdEndRendering(cmd);
+            }
+            vk_transition_image(cmd, scene_depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+            // PASS 2B: Single-Source Hi-Z Downsample + VSM Page Residency Feedback
+            vk_memory_barrier(cmd, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_playout, 0, 1, &hiz_dset, 0, NULL);
+            vkCmdDispatch(cmd, (PORA_VK_RESTIR_COLS + 7u) / 8u, (PORA_VK_RESTIR_ROWS + 7u) / 8u, 1);
+
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vsm_fb_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vsm_fb_playout, 0, 1, &vsm_fb_dset, 0, NULL);
+            uint32_t fb_x = (((width + 3u) / 4u) + 7u) / 8u;
+            uint32_t fb_y = (((height + 3u) / 4u) + 7u) / 8u;
+            vkCmdDispatch(cmd, fb_x, fb_y, 1);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 5u);
+
+            // PASS 3: 2-Pass GPU ReSTIR DI MegaLights (Legacy non-Nanite UltraAAA)
+            sampled_pass_mask |= (1u << 3);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 6u);
+            vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, restir_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &restir_a_dset, 0, NULL);
+            vkCmdDispatch(cmd, (PORA_VK_RESTIR_COLS + 7u) / 8u, (PORA_VK_RESTIR_ROWS + 7u) / 8u, 1);
+
+            vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &restir_b_dset, 0, NULL);
+            vkCmdDispatch(cmd, (PORA_VK_RESTIR_COLS + 7u) / 8u, (PORA_VK_RESTIR_ROWS + 7u) / 8u, 1);
+            vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 7u);
         }
-        vk_transition_image(cmd, scene_depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-
-        // PASS 2B: Single-Source Hi-Z Downsample + VSM Page Residency Feedback
-        vk_memory_barrier(cmd, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_pso);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_playout, 0, 1, &hiz_dset, 0, NULL);
-        vkCmdDispatch(cmd, (PORA_VK_RESTIR_COLS + 7u) / 8u, (PORA_VK_RESTIR_ROWS + 7u) / 8u, 1);
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vsm_fb_pso);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vsm_fb_playout, 0, 1, &vsm_fb_dset, 0, NULL);
-        uint32_t fb_x = (((width + 3u) / 4u) + 7u) / 8u;
-        uint32_t fb_y = (((height + 3u) / 4u) + 7u) / 8u;
-        vkCmdDispatch(cmd, fb_x, fb_y, 1);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 5u);
-
-        // PASS 3: 2-Pass GPU ReSTIR DI MegaLights (3A: 32-Cand RIS + Temporal -> 3B: 3x3 Spatial + Local Shadows)
-        sampled_pass_mask |= (1u << 3);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 6u);
-        vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, restir_pso);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &restir_a_dset, 0, NULL);
-        vkCmdDispatch(cmd, (PORA_VK_RESTIR_COLS + 7u) / 8u, (PORA_VK_RESTIR_ROWS + 7u) / 8u, 1);
-
-        vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mega_playout, 0, 1, &restir_b_dset, 0, NULL);
-        vkCmdDispatch(cmd, (PORA_VK_RESTIR_COLS + 7u) / 8u, (PORA_VK_RESTIR_ROWS + 7u) / 8u, 1);
-        vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 7u);
 
         // PASS 4: 4-Cascade Radiance Cascades GI + Screen-Space GTAO (4A Evaluate -> 4B Bilateral Merge)
         sampled_pass_mask |= (1u << 4);
@@ -2874,7 +3434,7 @@ static int32_t vk_render_frame_core(
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rc_merge_pso);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rc_playout, 0, 1, &rc_merge_dset, 0, NULL);
         vkCmdDispatch(cmd, gw, gh, 1);
-        vk_transition_image(cmd, gi_ao_merged_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        vk_transition_image(cmd, gi_ao_merged_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 9u);
 
         // PASS 4B: Hardware VK_KHR_ray_query BLAS+TLAS (`rt_hw_query_cs`, rt_mode=3) OR Software SDF RT (`rt_sdf_trace_cs`, rt_mode=1)
@@ -2959,7 +3519,7 @@ static int32_t vk_render_frame_core(
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_hw_pso);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_hw_playout, 0, 1, &rt_hw_dset, 0, NULL);
             vkCmdDispatch(cmd, gw, gh, 1);
-            vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         } else
 #endif
         if (rt_mode != PORA_VK_RT_MODE_OFF && rt_sdf_pso != VK_NULL_HANDLE) {
@@ -2970,59 +3530,67 @@ static int32_t vk_render_frame_core(
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_sdf_pso);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_playout, 0, 1, &rt_sdf_dset, 0, NULL);
             vkCmdDispatch(cmd, gw, gh, 1);
-            vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            vk_transition_image(cmd, rt_shadow_refl_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         }
         if (ran_rt_pass) {
             vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 17u);
         }
     }
 
-    // PASS 5: Primary PBR Shading Pass (4x MSAA FP16 HDR when run_full_wave4, 1x direct-to-RGBA8 in CompetitiveEsports)
+    // PASS N2 (Wave 8 Deferred VisBuffer + 8:1 NB-SVT + Motion) OR PASS 5 (Legacy Forward PBR)
     sampled_pass_mask |= (1u << 5);
     vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 10u);
-    if (!is_esports) {
-        vk_transition_image(cmd, msaa_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    }
-    vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    vk_transition_image(cmd, depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
-    {
-        VkRenderingAttachmentInfo color_att = {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = is_esports ? res_img.view : msaa_img.view,
-            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .resolveMode = is_esports ? VK_RESOLVE_MODE_NONE : VK_RESOLVE_MODE_AVERAGE_BIT,
-            .resolveImageView = is_esports ? VK_NULL_HANDLE : res_img.view,
-            .resolveImageLayout = is_esports ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = is_esports ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .clearValue = { .color = { .float32 = {0.02f, 0.03f, 0.06f, 0.0f} } },
-        };
-        VkRenderingAttachmentInfo depth_att = {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .clearValue = { .depthStencil = {1.0f, 0u} },
-        };
-        VkRenderingInfo rinfo = {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = { {0, 0}, {width, height} },
-            .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color_att, .pDepthAttachment = &depth_att,
-        };
-        vkCmdBeginRendering(cmd, &rinfo);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pso);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &dsets[0], 0, NULL);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_pso);
-        VkDeviceSize vb_off = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf.buf, &vb_off);
-        vkCmdBindIndexBuffer(cmd, ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
-        for (uint32_t m = 0; m < mesh_count; m++) {
-            if (counts[m] == 0u) continue;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &dsets[m], 0, NULL);
-            vkCmdDrawIndexedIndirect(cmd, indirect_buf.buf, (VkDeviceSize)m * sizeof(VkDrawIndexedIndirectCommand), 1, sizeof(VkDrawIndexedIndirectCommand));
+    if (use_nanite) {
+        vk_transition_image(cmd, nanite_hdr_raw_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vk_transition_image(cmd, nanite_motion_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_shade_pso);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_shade_playout, 0, 1, &nanite_shade_dset, 0, NULL);
+        vkCmdDispatch(cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1);
+    } else {
+        if (!is_esports) {
+            vk_transition_image(cmd, msaa_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
         }
-        vkCmdEndRendering(cmd);
+        vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        vk_transition_image(cmd, depth_img.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+        {
+            VkRenderingAttachmentInfo color_att = {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView = is_esports ? res_img.view : msaa_img.view,
+                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .resolveMode = is_esports ? VK_RESOLVE_MODE_NONE : VK_RESOLVE_MODE_AVERAGE_BIT,
+                .resolveImageView = is_esports ? VK_NULL_HANDLE : res_img.view,
+                .resolveImageLayout = is_esports ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                .storeOp = is_esports ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                .clearValue = { .color = { .float32 = {0.02f, 0.03f, 0.06f, 0.0f} } },
+            };
+            VkRenderingAttachmentInfo depth_att = {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView = depth_img.view, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                .clearValue = { .depthStencil = {1.0f, 0u} },
+            };
+            VkRenderingInfo rinfo = {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                .renderArea = { {0, 0}, {width, height} },
+                .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color_att, .pDepthAttachment = &depth_att,
+            };
+            vkCmdBeginRendering(cmd, &rinfo);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &dsets[0], 0, NULL);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_pso);
+            VkDeviceSize vb_off = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf.buf, &vb_off);
+            vkCmdBindIndexBuffer(cmd, ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
+            for (uint32_t m = 0; m < mesh_count; m++) {
+                if (counts[m] == 0u) continue;
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &dsets[m], 0, NULL);
+                vkCmdDrawIndexedIndirect(cmd, indirect_buf.buf, (VkDeviceSize)m * sizeof(VkDrawIndexedIndirectCommand), 1, sizeof(VkDrawIndexedIndirectCommand));
+            }
+            vkCmdEndRendering(cmd);
+        }
     }
     vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 11u);
 
@@ -3036,16 +3604,19 @@ static int32_t vk_render_frame_core(
         vk_memory_barrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
 
         if (diag_mode <= 0.5f) {
+            VkImgAlloc *ptgt = use_nanite ? &nanite_hdr_raw_img : &res_img;
             vk_transition_image(
-                cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                cmd, ptgt->img, VK_IMAGE_ASPECT_COLOR_BIT,
+                use_nanite ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                use_nanite ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                use_nanite ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
             );
             VkRenderingAttachmentInfo part_att = {
                 .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                .imageView = res_img.view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .imageView = ptgt->view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             };
             VkRenderingInfo part_ri = {
@@ -3062,10 +3633,30 @@ static int32_t vk_render_frame_core(
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 13u);
     }
 
+    // PASS N3: Clean-Room MIT Temporal Super Resolution (`nanite_tsr_resolve_cs` -> `res_img`)
+    if (use_nanite) {
+        sampled_pass_mask |= (1u << 11);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 22u);
+        if (run_full_wave5 && diag_mode <= 0.5f) {
+            vk_transition_image(cmd, nanite_hdr_raw_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        } else {
+            vk_transition_image(cmd, nanite_hdr_raw_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
+        vk_transition_image(cmd, nanite_motion_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_tsr_pso);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_tsr_playout, 0, 1, &nanite_tsr_dset, 0, NULL);
+        vkCmdDispatch(cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1);
+        vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 23u);
+    }
+
     if (run_full_wave4) {
         sampled_pass_mask |= (1u << 7);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 14u);
-        vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        if (!use_nanite) {
+            vk_transition_image(cmd, res_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
 
         // PASS 6.0 (Half-Res Hi-Z SSR) + PASS 6A & 6B (5-Mip Dual-Kawase Bloom)
         if (diag_mode <= 0.5f) {
@@ -3150,7 +3741,7 @@ static int32_t vk_render_frame_core(
 
     if (qpool != VK_NULL_HANDLE && pd_props.limits.timestampPeriod > 0.0f && sampled_pass_mask != 0u) {
         double ns_per_tick = (double)pd_props.limits.timestampPeriod;
-        for (int p = 0; p < 9; p++) {
+        for (int p = 0; p < 12; p++) {
             if ((sampled_pass_mask & (1u << p)) == 0u) continue;
             uint64_t pair[2] = {0, 0};
             if (vkGetQueryPoolResults(
@@ -3168,7 +3759,17 @@ static int32_t vk_render_frame_core(
 
     {
         void *mapped = NULL;
-        if (vkMapMemory(dev, counter_buf.mem, 0, 64u, 0, &mapped) == VK_SUCCESS && mapped) {
+        if (use_nanite && nanite_counters_buf.mem) {
+            if (vkMapMemory(dev, nanite_counters_buf.mem, 0, 64u, 0, &mapped) == VK_SUCCESS && mapped) {
+                const uint32_t *nc = (const uint32_t *)mapped;
+                cl_drawn = nc[0];
+                nanite_hw_clusters = nc[1];
+                nanite_sw_clusters = nc[2];
+                cl_culled = nc[3];
+                nanite_tris_drawn = nc[4];
+                vkUnmapMemory(dev, nanite_counters_buf.mem);
+            }
+        } else if (vkMapMemory(dev, counter_buf.mem, 0, 64u, 0, &mapped) == VK_SUCCESS && mapped) {
             cl_drawn = ((const uint32_t *)mapped)[0];
             cl_culled = ((const uint32_t *)mapped)[1];
             vkUnmapMemory(dev, counter_buf.mem);
@@ -3193,6 +3794,12 @@ cleanup:
         if (linear_sampler) vkDestroySampler(dev, linear_sampler, NULL);
         for (uint32_t m = 0; m < PORA_VK_BLOOM_MIPS - 1u; m++) vk_destroy_image(dev, &bloom_up_img[m]);
         for (uint32_t m = 0; m < PORA_VK_BLOOM_MIPS; m++) vk_destroy_image(dev, &bloom_down_img[m]);
+        vk_destroy_image(dev, &nanite_motion_img);
+        vk_destroy_image(dev, &nanite_hdr_raw_img);
+        vk_destroy_image(dev, &nanite_merged_depth_img);
+        vk_destroy_image(dev, &nanite_merged_vis_img);
+        vk_destroy_image(dev, &nanite_hw_depth_img);
+        vk_destroy_image(dev, &nanite_hw_vis_img);
         vk_destroy_image(dev, &final_img);
         vk_destroy_image(dev, &ssr_img);
         vk_destroy_image(dev, &rt_shadow_refl_img);
@@ -3230,6 +3837,19 @@ cleanup:
         if (rt_hw_playout) vkDestroyPipelineLayout(dev, rt_hw_playout, NULL);
         if (rt_hw_dsl) vkDestroyDescriptorSetLayout(dev, rt_hw_dsl, NULL);
 #endif
+        vk_destroy_buffer(dev, &nb_svt_weights_ubuf);
+        vk_destroy_buffer(dev, &nb_svt_blocks_buf);
+        vk_destroy_buffer(dev, &nanite_sw_id_buf);
+        vk_destroy_buffer(dev, &nanite_sw_depth_buf);
+        vk_destroy_buffer(dev, &nanite_counters_buf);
+        vk_destroy_buffer(dev, &nanite_queues_buf);
+        vk_destroy_buffer(dev, &nanite_vis_tasks_buf);
+        vk_destroy_buffer(dev, &nanite_tris_buf);
+        vk_destroy_buffer(dev, &nanite_clusters_buf);
+        vk_destroy_buffer(dev, &nanite_meshes_buf);
+        vk_destroy_buffer(dev, &nanite_prev_inst_buf);
+        vk_destroy_buffer(dev, &nanite_inst_buf);
+        vk_destroy_buffer(dev, &nanite_cull_ubuf);
         vk_destroy_buffer(dev, &sdf_occluders_buf);
         vk_destroy_buffer(dev, &bone_palettes_buf);
         vk_destroy_buffer(dev, &skin_weights_buf);
@@ -3257,6 +3877,15 @@ cleanup:
         vk_destroy_buffer(dev, &ubuf);
         vk_destroy_buffer(dev, &ibuf);
         vk_destroy_buffer(dev, &vbuf);
+        if (nanite_tsr_pso) vkDestroyPipeline(dev, nanite_tsr_pso, NULL);
+        if (nanite_shade_pso) vkDestroyPipeline(dev, nanite_shade_pso, NULL);
+        if (nanite_vis_merge_pso) vkDestroyPipeline(dev, nanite_vis_merge_pso, NULL);
+        if (nanite_sw_vis_pso) vkDestroyPipeline(dev, nanite_sw_vis_pso, NULL);
+        if (nanite_sw_depth_pso) vkDestroyPipeline(dev, nanite_sw_depth_pso, NULL);
+        if (nanite_sw_clear_pso) vkDestroyPipeline(dev, nanite_sw_clear_pso, NULL);
+        if (nanite_hw_vis_pso) vkDestroyPipeline(dev, nanite_hw_vis_pso, NULL);
+        if (nanite_skin_pso) vkDestroyPipeline(dev, nanite_skin_pso, NULL);
+        if (nanite_cull_pso) vkDestroyPipeline(dev, nanite_cull_pso, NULL);
         if (post_agx_pso) vkDestroyPipeline(dev, post_agx_pso, NULL);
         if (bloom_up_pso) vkDestroyPipeline(dev, bloom_up_pso, NULL);
         if (bloom_down_pso) vkDestroyPipeline(dev, bloom_down_pso, NULL);
@@ -3275,6 +3904,12 @@ cleanup:
         if (vsm_pso) vkDestroyPipeline(dev, vsm_pso, NULL);
         if (mesh_pso) vkDestroyPipeline(dev, mesh_pso, NULL);
         if (sky_pso) vkDestroyPipeline(dev, sky_pso, NULL);
+        if (nanite_tsr_playout) vkDestroyPipelineLayout(dev, nanite_tsr_playout, NULL);
+        if (nanite_shade_playout) vkDestroyPipelineLayout(dev, nanite_shade_playout, NULL);
+        if (nanite_merge_playout) vkDestroyPipelineLayout(dev, nanite_merge_playout, NULL);
+        if (nanite_sw_playout) vkDestroyPipelineLayout(dev, nanite_sw_playout, NULL);
+        if (nanite_hw_playout) vkDestroyPipelineLayout(dev, nanite_hw_playout, NULL);
+        if (nanite_cull_playout) vkDestroyPipelineLayout(dev, nanite_cull_playout, NULL);
         if (part_gfx_playout) vkDestroyPipelineLayout(dev, part_gfx_playout, NULL);
         if (part_cs_playout) vkDestroyPipelineLayout(dev, part_cs_playout, NULL);
         if (post_gfx_playout) vkDestroyPipelineLayout(dev, post_gfx_playout, NULL);
@@ -3286,6 +3921,12 @@ cleanup:
         if (vsm_playout) vkDestroyPipelineLayout(dev, vsm_playout, NULL);
         if (mega_playout) vkDestroyPipelineLayout(dev, mega_playout, NULL);
         if (playout) vkDestroyPipelineLayout(dev, playout, NULL);
+        if (nanite_tsr_dsl) vkDestroyDescriptorSetLayout(dev, nanite_tsr_dsl, NULL);
+        if (nanite_shade_dsl) vkDestroyDescriptorSetLayout(dev, nanite_shade_dsl, NULL);
+        if (nanite_merge_dsl) vkDestroyDescriptorSetLayout(dev, nanite_merge_dsl, NULL);
+        if (nanite_sw_dsl) vkDestroyDescriptorSetLayout(dev, nanite_sw_dsl, NULL);
+        if (nanite_hw_dsl) vkDestroyDescriptorSetLayout(dev, nanite_hw_dsl, NULL);
+        if (nanite_cull_dsl) vkDestroyDescriptorSetLayout(dev, nanite_cull_dsl, NULL);
         if (part_gfx_dsl) vkDestroyDescriptorSetLayout(dev, part_gfx_dsl, NULL);
         if (part_cs_dsl) vkDestroyDescriptorSetLayout(dev, part_cs_dsl, NULL);
         if (post_gfx_dsl) vkDestroyDescriptorSetLayout(dev, post_gfx_dsl, NULL);
@@ -3324,12 +3965,19 @@ cleanup:
         out_stats->pass_gi_ao_us     = pass_us[4];
         out_stats->pass_pbr_us       = pass_us[5];
         out_stats->pass_particles_us = pass_us[6];
-        out_stats->pass_post_us      = pass_us[7];
-        out_stats->pass_rt_us        = pass_us[8];
-        out_stats->rt_mode           = rt_mode;
-        out_stats->rt_blas_count     = rt_blas_count;
-        out_stats->rt_tlas_instances = rt_tlas_instances;
-        out_stats->nb_svt_vram_kb    = g_vk_nb_svt_vram_kb;
+        out_stats->pass_post_us       = pass_us[7];
+        out_stats->pass_rt_us         = pass_us[8];
+        out_stats->pass_nanite_hw_us  = pass_us[9];
+        out_stats->pass_nanite_sw_us  = pass_us[10];
+        out_stats->pass_tsr_us        = pass_us[11];
+        out_stats->rt_mode            = rt_mode;
+        out_stats->rt_blas_count      = rt_blas_count;
+        out_stats->rt_tlas_instances  = rt_tlas_instances;
+        out_stats->nanite_sw_clusters = nanite_sw_clusters;
+        out_stats->nanite_hw_clusters = nanite_hw_clusters;
+        out_stats->nanite_tris_drawn  = nanite_tris_drawn;
+        out_stats->nb_svt_vram_kb     = g_vk_nb_svt_vram_kb;
+        out_stats->mt_worker_threads  = vk_detect_mt_workers();
     }
     return rc;
 }
@@ -3711,6 +4359,9 @@ static void wl_kb_key_cb(void *data, void *kb, uint32_t serial, uint32_t time_ms
                 if (key >= 2u && key <= 10u) w->diag_mode = key - 1u;
                 else if (key == 11u) w->diag_mode = 0u;
                 else if (key == 12u) w->diag_mode = 10u;
+                else if (key == 13u) w->diag_mode = 11u;
+                else if (key == 26u) w->diag_mode = 12u;
+                else if (key == 27u) w->diag_mode = 13u;
             }
             break;
     }
@@ -4260,6 +4911,9 @@ int32_t pora_vulkan_win_poll(uint64_t win_handle, PoraVulkanWindowInput *out_inp
                             if (ks >= 0x0031ul && ks <= 0x0039ul) w->diag_mode = (uint32_t)(ks - 0x0030ul);
                             else if (ks == 0x0030ul) w->diag_mode = 0u;
                             else if (ks == 0x002dul) w->diag_mode = 10u;
+                            else if (ks == 0x003dul) w->diag_mode = 11u;
+                            else if (ks == 0x005bul) w->diag_mode = 12u;
+                            else if (ks == 0x005dul) w->diag_mode = 13u;
                         }
                         break;
                 }

@@ -329,6 +329,15 @@ test "Wave 7 CompetitiveEsports 4-pass render graph prunes heavy passes and slas
     assert g_esp.peak_aliased_bytes < g_ultra.peak_aliased_bytes
 }
 
+test "Wave 8 11-pass Nanite SW/HW VisBuffer + NB-SVT + TSR render graph keeps all passes live and aliases VRAM" {
+    let g = pora_rhi.build_wave8_render_graph(1920u32, 1080u32)
+    let compiled = g.compile()
+    assert compiled.culled_passes == 0u32
+    assert compiled.ordered_passes.len() == 11u64
+    assert compiled.barriers.len() >= 28u64
+    assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
+}
+
 test "Tier 0 Gpu.Sim executes linear handle pass lifecycle cleanly" {
     provide { gpu.Gpu.Sim } {
         let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {
