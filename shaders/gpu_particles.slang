@@ -75,11 +75,11 @@ ParticleGpu spawn_particle(uint pid, uint seed_in, ParticleEmitterGpu em, bool p
     float3 accel;
 
     if (kind == 0u) {
-        // Kind 0 (Ember): delicate rising incandescent brazier ember sparks
+        // Kind 0 (Ember): crisp bright incandescent brazier ember sparks
         v0 = float3(cos(v_ang) * h_spd, spd * (0.75 + 0.50 * rand01(seed)), sin(v_ang) * h_spd);
         float heat = rand01(seed);
-        col = lerp(float3(3.4, 0.92, 0.10), float3(4.8, 2.2, 0.42), heat);
-        size_m = 0.015 + 0.014 * rand01(seed);
+        col = lerp(float3(4.2, 1.05, 0.12), float3(6.0, 3.0, 0.65), heat);
+        size_m = 0.010 + 0.010 * rand01(seed);
         life = 1.1 + 1.5 * rand01(seed);
         accel = wind * 0.38 + float3(0.0, 0.28, 0.0);
     } else if (kind == 1u) {

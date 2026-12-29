@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -116,6 +116,14 @@ async function main() {
   }
   if (!fs.existsSync(wasmPath)) {
     throw new Error(`Missing ${wasmPath}; build with: blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm`);
+  }
+  const ppakPath = path.join(ROOT, "web", "wave9_assets.ppak");
+  const needCookPpak =
+    !fs.existsSync(ppakPath) ||
+    fs.statSync(ppakPath).size === 0 ||
+    fs.statSync(ppakPath).mtimeMs < fs.statSync(poraBin).mtimeMs;
+  if (needCookPpak) {
+    execFileSync(poraBin, ["cook-web-assets", ppakPath], { cwd: ROOT, stdio: "inherit" });
   }
 
   const width = 1920;
@@ -322,6 +330,13 @@ async function main() {
     }
     if (nativeStats.instances !== browserSnap.instanceCount || nativeStats.instances < 75) {
       throw new Error(`Instance count mismatch: native=${nativeStats.instances}, browser=${browserSnap.instanceCount}`);
+    }
+    const expRtPolicy = process.env.PORA_RT_POLICY || "sw_sdf";
+    const flagsOk = expRtPolicy === "sw_sdf"
+      ? nativeStats.render_flags === 118687
+      : (nativeStats.render_flags === 122783 || nativeStats.render_flags === 118687);
+    if (!flagsOk || nativeStats.rt_blas_count !== 27 || nativeStats.nb_svt_vram_kb !== 513) {
+      throw new Error(`Wave 9 native cross-play metadata gate failed (expected flags=122783/118687, blas=27, nb_svt=513): ${JSON.stringify(nativeStats)}`);
     }
 
     // 5. 1920x1080 Native Metal PNG vs 1920x1080 Browser WebGPU PNG visual parity via `uidiff --profile render-tolerant` (`fg_iou >= 0.99`)

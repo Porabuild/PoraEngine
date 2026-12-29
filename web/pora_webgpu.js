@@ -42,8 +42,11 @@ const RESTIR_COLS = 120;
 const RESTIR_ROWS = 68;
 const RESTIR_TILES = RESTIR_COLS * RESTIR_ROWS;
 const BLOOM_MIPS = 5;
-const DYN_MESH_START = 17;
-const DYN_MESH_VERTS = 752;
+const W9_MESH_CAPE_ID = 5;
+const W9_MESH_GRASS_ID = 20;
+const W9_CAPE_VERTS = 96;
+const W9_FOLIAGE_VERTS = 448;
+const W9_DYNAMIC_TOTAL_VERTS = W9_CAPE_VERTS + W9_FOLIAGE_VERTS;
 
 function showError(msg) {
   const el = document.getElementById("error");
@@ -59,9 +62,9 @@ function formatHex64(lo, hi) {
 }
 
 const HUD_ROOT_IDS = [
-  "hud-top-left", "hud-top-right", "arpg-bottom-bar", "arpg-drawer",
-  "arpg-tooltip", "hud", "diag", "scene-controls", "weapon-toggle",
-  "telemetry-strip", "controls", "coop-panel",
+  "hud-top-left", "hud-top-right", "boss-hp-bar", "minimap-wrap", "engine-lab-panel",
+  "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls",
+  "weapon-toggle", "telemetry-strip", "controls", "coop-panel",
 ];
 
 function setOverlayVisible(visible) {
@@ -107,18 +110,24 @@ const ARPG_STAT_META = [
   { id: 3, label: "VIT", tip: "Max vitality & shield" },
 ];
 const ARPG_SKILL_DEFS = [
-  { key: "LMB", slot: 0, btn: 1, name: "Strike", mana: 0, cdMax: 0.45, icon: '<path d="M19 3l-8 8-2-2-2 2 2 2-5 5 2 2 5-5 2 2 2-2-2-2 8-8z" fill="currentColor"/>' },
-  { key: "RMB", slot: 1, btn: 2, name: "Heavy", mana: 14, cdMax: 1.4, icon: '<path d="M12 2l3 6 6 1-4.5 4.2 1.2 6.8L12 16.5 6.3 20l1.2-6.8L3 9l6-1z" fill="currentColor"/>' },
-  { key: "1/Q", slot: 2, btn: 4, name: "Dash", mana: 12, cdMax: 3.0, icon: '<path d="M4 17l7-5-4-4 13-3-3 13-4-4-5 7z" fill="currentColor"/>' },
-  { key: "2/W", slot: 3, btn: 8, name: "Frost", mana: 22, cdMax: 5.0, icon: '<path d="M12 2v20M2 12h20M5 5l14 14M19 5L5 19" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>' },
-  { key: "3/E", slot: 4, btn: 16, name: "Meteor", mana: 30, cdMax: 7.0, icon: '<path d="M15 3c4 0 6 2 6 6 0 5-7 12-12 12-3 0-6-2-6-5 0-4 6-13 12-13zm-2 7a3 3 0 100 6 3 3 0 000-6z" fill="currentColor"/>' },
-  { key: "4/R", slot: 5, btn: 32, name: "Aegis", mana: 20, cdMax: 9.0, icon: '<path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z" fill="currentColor"/>' },
+  // LMB: Blazing Greatsword Slash
+  { key: "LMB", slot: 0, btn: 1, name: "Strike", mana: 0, cdMax: 0.45, icon: '<path d="M5 24 C10 10 22 4 29 5 C22 10 15 16 11 26 Z" fill="#f97316" opacity="0.65"/><path d="M25.5 5.5 L12.5 18.5 L10 16 L8.5 17.5 L11.5 20.5 L6.5 25.5 L8 27 L13 22 L16 25 L17.5 23.5 L15 21 L28 8 Z" fill="#fde68a" stroke="#451a03" stroke-width="0.9"/><path d="M13 18 L24 7" stroke="#fff7ed" stroke-width="1.2" opacity="0.9"/>' },
+  // RMB: Heavy Cleave
+  { key: "RMB", slot: 1, btn: 2, name: "Heavy", mana: 14, cdMax: 1.4, icon: '<path d="M4 21 C8 9 20 3 28 7 C20 11 13 17 11 26 Z" fill="#ef4444" opacity="0.72"/><path d="M6 25 C12 16 21 12 28 14 C21 18 16 22 14 28 Z" fill="#f59e0b" opacity="0.88"/><path d="M18 4 L22 12 L29 14 L22 18 L19 26 L14 19 L6 20 L13 14 Z" fill="#fff1cf" stroke="#7c2d12" stroke-width="0.9"/>' },
+  // 1/Q: Shadow Dash
+  { key: "1/Q", slot: 2, btn: 4, name: "Dash", mana: 12, cdMax: 3.0, icon: '<path d="M3 22 L15 14 M5 16 L18 9 M8 27 L21 19" stroke="#818cf8" stroke-width="1.8" stroke-linecap="round" opacity="0.78"/><path d="M19 6 C23 6 25 9 23 12 L28 14 L20 20 L18 27 L14 20 L10 21 L16 14 L14 10 Z" fill="#e0e7ff" stroke="#1e1b4b" stroke-width="0.9"/><circle cx="20.5" cy="10" r="1.4" fill="#38bdf8"/>' },
+  // 2/W: Frost Nova
+  { key: "2/W", slot: 3, btn: 8, name: "Frost", mana: 22, cdMax: 5.0, icon: '<circle cx="16" cy="16" r="10.5" fill="none" stroke="#38bdf8" stroke-width="1.2" opacity="0.6"/><polygon points="16,2 18.2,11.8 27.8,6.2 20.5,14.2 30,16 20.5,17.8 27.8,25.8 18.2,20.2 16,30 13.8,20.2 4.2,25.8 11.5,17.8 2,16 11.5,14.2 4.2,6.2 13.8,11.8" fill="#bae6fd" stroke="#0c4a6e" stroke-width="0.8"/><circle cx="16" cy="16" r="3.4" fill="#f0f9ff" stroke="#0284c7" stroke-width="0.9"/>' },
+  // 3/E: Meteor Call
+  { key: "3/E", slot: 4, btn: 16, name: "Meteor", mana: 30, cdMax: 7.0, icon: '<path d="M27 3 C23 9 21 12 18 14 L25 9 C22 14 19 18 16 21 L29 12 C24 19 20 25 14 27 C7 29 3 24 5 18 C7 11 16 7 27 3 Z" fill="#f97316"/><path d="M12.5 14.5 C16.5 14.5 19 17.5 18.5 21.5 C18 24.8 14.8 26.8 11.5 26 C8.2 25.2 6.8 22 7.8 18.8 C8.5 16.2 10.2 14.5 12.5 14.5 Z" fill="#fef08a" stroke="#9a3412" stroke-width="1"/><path d="M9.5 19.5 L12.5 17.5 L14.5 20.5 L11.5 23 Z" fill="#7c2d12" opacity="0.55"/>' },
+  // 4/R: Warcry Aegis
+  { key: "4/R", slot: 5, btn: 32, name: "Aegis", mana: 20, cdMax: 9.0, icon: '<path d="M16 3 L26 7 V15 C26 21.5 21.5 26.5 16 29 C10.5 26.5 6 21.5 6 15 V7 Z" fill="#1e293b" stroke="#f2d28b" stroke-width="1.6"/><path d="M16 6.2 L23 9.2 V15 C23 19.8 19.8 23.6 16 25.6 C12.2 23.6 9 19.8 9 15 V9.2 Z" fill="#0ea5e9" opacity="0.48"/><path d="M16 8 L17.8 13.8 L23 16 L17.8 18.2 L16 24 L14.2 18.2 L9 16 L14.2 13.8 Z" fill="#fef3c7" stroke="#0c4a6e" stroke-width="0.6"/><path d="M2.5 12 C4.5 8 7.5 5 11 4 M29.5 12 C27.5 8 24.5 5 21 4" stroke="#7dd3fc" stroke-width="1.2" stroke-linecap="round" fill="none" opacity="0.8"/>' },
 ];
 const ARPG_WEAPON_ICONS = [
-  '<path d="M19 3l-8 8-2-2-2 2 2 2-5 5 2 2 5-5 2 2 2-2-2-2 8-8z" fill="currentColor"/>',
-  '<path d="M5 4l9 9-2 2L3 6zm14 0l-9 9 2 2 9-9zM7 18l-2 2m12-2l2 2" stroke="currentColor" stroke-width="1.6" fill="currentColor"/>',
-  '<path d="M12 2l3 5-3 5-3-5zm0 10v10" stroke="currentColor" stroke-width="2.2" fill="currentColor"/>',
-  '<path d="M5 5h14v6H5zm7 6v10" stroke="currentColor" stroke-width="2.4" fill="currentColor"/>',
+  '<path d="M5 24 C10 10 22 4 29 5 C22 10 15 16 11 26 Z" fill="#f97316" opacity="0.65"/><path d="M25.5 5.5 L12.5 18.5 L10 16 L8.5 17.5 L11.5 20.5 L6.5 25.5 L8 27 L13 22 L16 25 L17.5 23.5 L15 21 L28 8 Z" fill="#fde68a" stroke="#451a03" stroke-width="0.9"/><path d="M13 18 L24 7" stroke="#fff7ed" stroke-width="1.2" opacity="0.9"/>',
+  '<path d="M7 5 L18 16 L15 19 L4 8 Z M25 5 L14 16 L17 19 L28 8 Z" fill="#cbd5e1" stroke="#0f172a" stroke-width="0.9"/><path d="M17 18 L24 25 M15 18 L8 25" stroke="#c39146" stroke-width="2.2" stroke-linecap="round"/>',
+  '<path d="M16 3 L20.5 10 L16 17 L11.5 10 Z" fill="#38bdf8" stroke="#e0f2fe" stroke-width="1"/><path d="M16 17 V29" stroke="#d4a75c" stroke-width="2.4" stroke-linecap="round"/><circle cx="16" cy="10" r="2.2" fill="#f0f9ff"/>',
+  '<path d="M6 7 H26 V16 H6 Z" fill="#94a3b8" stroke="#f2d28b" stroke-width="1.2"/><path d="M16 16 V29" stroke="#8b6a3b" stroke-width="3" stroke-linecap="round"/><path d="M9 11.5 H23" stroke="#f97316" stroke-width="1.6" stroke-linecap="round"/>',
 ];
 const ARPG_SKILL_TREE = [
   { id: 0, col: 0, tier: 0, prereq: -1, name: "Iron Edge", sub: "+12% Melee Dmg" },
@@ -305,265 +314,414 @@ class PoraSpatialAudio {
 }
 
 // =============================================================================
-// Unified GpuMeshPool + Wave 8 Nanite Cluster DAG Upload from Blood WASM32
+// Direct-Drive `.ppak` + Pure-JS LZ4 + 64-Bit FNV-1a Asset Streaming (1:1 `pora_io`)
 // =============================================================================
-function uploadWasmMeshPool(device, ex) {
-  const poolH = ex.pora_web_mesh_pool_create();
-  if (poolH === 0n) throw new Error("pora_web_mesh_pool_create failed");
-  const allocs = [];
-  const allocTmp = (bytes) => {
-    const ptr = ex.blood_alloc(bytes, 16) >>> 0;
-    if (ptr) allocs.push([ptr, bytes]);
-    return ptr;
+const PPAK_MAGIC = 0x4B415050;
+const PPAK_VERSION = 1;
+const PPAK_PAGE_SIZE = 4096;
+const PPAK_HEADER_BYTES = 64;
+const PPAK_ENTRY_BYTES = 64;
+const PPAK_MAX_DIR_SLOTS = 65536;
+const PPAK_CODEC_RAW = 0;
+const PPAK_CODEC_LZ4 = 1;
+const PPAK_ENTRY_FLAG_OCCUPIED = 1;
+const FNV1A_OFFSET_BASIS = 0xCBF29CE484222325n;
+const FNV1A_PRIME = 0x00000100000001B3n;
+const FNV1A_BYTES_BIGINT = Array.from({ length: 256 }, (_, i) => BigInt(i));
+const PPAK_UTF8_ENC = new TextEncoder();
+
+function fnv1aBytes(bytes, start = 0, end = bytes.length) {
+  let h = FNV1A_OFFSET_BASIS;
+  for (let i = start; i < end; i++) {
+    h = BigInt.asUintN(64, (h ^ FNV1A_BYTES_BIGINT[bytes[i]]) * FNV1A_PRIME);
+  }
+  return h;
+}
+
+function assetIdFromName(name) {
+  const h = fnv1aBytes(PPAK_UTF8_ENC.encode(name));
+  return h === 0n ? 1n : h;
+}
+
+function readU64Le(view, off) {
+  return view.getBigUint64(off, true);
+}
+
+function parsePpakArchive(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.byteLength < PPAK_HEADER_BYTES) throw new Error("PPAK truncated header");
+  const view = new DataView(arrayBuffer, 0, arrayBuffer.byteLength);
+
+  const magic = view.getUint32(0, true);
+  if (magic !== PPAK_MAGIC) throw new Error(`PPAK bad magic: 0x${magic.toString(16)}`);
+  const version = view.getUint32(4, true);
+  if (version !== PPAK_VERSION) throw new Error(`PPAK unsupported version: ${version}`);
+  const pageSize = view.getUint32(8, true);
+  if (pageSize !== PPAK_PAGE_SIZE) throw new Error(`PPAK bad page size: ${pageSize}`);
+
+  const entryCount = view.getUint32(12, true);
+  const dirOffset = readU64Le(view, 16);
+  const dataOffset = readU64Le(view, 24);
+  const tocFnv64 = readU64Le(view, 32);
+  const dirSlots = view.getUint32(40, true);
+  const flags = view.getUint32(44, true);
+  const totalBytes = readU64Le(view, 48);
+  const headerFnv64 = readU64Le(view, 56);
+
+  if (fnv1aBytes(bytes, 0, 56) !== headerFnv64) {
+    throw new Error("PPAK header checksum mismatch");
+  }
+  if (dirSlots === 0 || dirSlots > PPAK_MAX_DIR_SLOTS || (dirSlots & (dirSlots - 1)) !== 0) {
+    throw new Error(`PPAK invalid dir_slots: ${dirSlots}`);
+  }
+  if (entryCount > dirSlots) throw new Error("PPAK entry_count exceeds dir_slots");
+
+  const dirBytes = BigInt(dirSlots) * BigInt(PPAK_ENTRY_BYTES);
+  const pageBig = BigInt(PPAK_PAGE_SIZE);
+  if (dirOffset < BigInt(PPAK_HEADER_BYTES) || (dirOffset & 63n) !== 0n) {
+    throw new Error("PPAK dir_offset out of bounds");
+  }
+  if (totalBytes < pageBig || (totalBytes & (pageBig - 1n)) !== 0n) {
+    throw new Error("PPAK total_bytes invalid alignment");
+  }
+  if (dirOffset > totalBytes || dirBytes > totalBytes - dirOffset) {
+    throw new Error("PPAK directory out of bounds");
+  }
+  if (dataOffset < dirOffset + dirBytes || dataOffset > totalBytes || (dataOffset & (pageBig - 1n)) !== 0n) {
+    throw new Error("PPAK data_offset out of bounds");
+  }
+  if (BigInt(bytes.byteLength) < totalBytes) {
+    throw new Error(`PPAK truncated archive: got ${bytes.byteLength}, expected ${totalBytes}`);
+  }
+
+  const dirStart = Number(dirOffset);
+  const dirEnd = Number(dirOffset + dirBytes);
+  if (fnv1aBytes(bytes, dirStart, dirEnd) !== tocFnv64) {
+    throw new Error("PPAK directory checksum mismatch");
+  }
+
+  return {
+    bytes,
+    view,
+    header: {
+      magic,
+      version,
+      pageSize,
+      entryCount,
+      dirOffset: dirStart,
+      dataOffset: Number(dataOffset),
+      tocFnv64,
+      dirSlots,
+      flags,
+      totalBytes: Number(totalBytes),
+      headerFnv64,
+    },
   };
-  try {
-    const cntPtr = allocTmp(6 * 4);
-    const cntGot = ex.pora_web_mesh_pool_counts(poolH, cntPtr, 6) >>> 0;
-    const cnts = new Uint32Array(ex.memory.buffer, cntPtr, 6);
-    const nVerts = cnts[0];
-    const nIdxs = cnts[1];
-    const nClusters = cnts[2];
-    const nMeshes = Math.min(cnts[3], MAX_MESH_ASSETS);
-    const nNaniteClusters = cntGot >= 6 ? cnts[4] : 0;
-    const nNaniteTris = cntGot >= 6 ? cnts[5] : 0;
+}
 
-    const vPtr = allocTmp(Math.max(1, nVerts) * 8 * 4);
-    const ixPtr = allocTmp(Math.max(1, nIdxs) * 4);
-    const dPtr = allocTmp(Math.max(1, nMeshes) * 8 * 4);
-    const cPtr = allocTmp(Math.max(1, nClusters) * 16 * 4);
-    const swPtr = typeof ex.pora_web_copy_skin_weights === "function"
-      ? allocTmp(Math.max(1, nVerts) * 8 * 4)
-      : 0;
-    const ncPtr = nNaniteClusters > 0 && typeof ex.pora_web_copy_nanite_clusters === "function"
-      ? allocTmp(nNaniteClusters * 24 * 4)
-      : 0;
-    const ntPtr = nNaniteTris > 0 && typeof ex.pora_web_copy_nanite_tris === "function"
-      ? allocTmp(nNaniteTris * 4)
-      : 0;
+function lz4Decompress(src, expectedLen) {
+  if (expectedLen === 0) {
+    if (src.length === 0) return new Uint8Array(0);
+    throw new Error("LZ4 length mismatch for empty output");
+  }
+  if (src.length === 0) throw new Error("LZ4 corrupt empty stream");
 
-    ex.pora_web_copy_mesh_pool_vertices(poolH, vPtr, nVerts * 8);
-    ex.pora_web_copy_mesh_pool_indices(poolH, ixPtr, nIdxs);
-    ex.pora_web_copy_mesh_pool_descriptors(poolH, dPtr, nMeshes * 8);
-    ex.pora_web_copy_mesh_pool_clusters(poolH, cPtr, nClusters * 16);
-    const skinWeightCount = swPtr !== 0
-      ? (ex.pora_web_copy_skin_weights(poolH, swPtr, nVerts * 8) >>> 0)
-      : 0;
-    const naniteClusterCopied = ncPtr !== 0
-      ? (ex.pora_web_copy_nanite_clusters(poolH, ncPtr, nNaniteClusters * 24) >>> 0)
-      : 0;
-    const naniteTriCopied = ntPtr !== 0
-      ? (ex.pora_web_copy_nanite_tris(poolH, ntPtr, nNaniteTris) >>> 0)
-      : 0;
+  const dst = new Uint8Array(expectedLen);
+  let ip = 0;
+  let op = 0;
+  const srcLen = src.length;
 
-    const mem = ex.memory.buffer;
-    const vertsF32 = new Float32Array(mem, vPtr, nVerts * 8);
-    const idxsU32 = new Uint32Array(mem, ixPtr, nIdxs);
-    const descsU32 = new Uint32Array(mem, dPtr, nMeshes * 8);
-    const clustersF32 = new Float32Array(mem, cPtr, Math.max(1, nClusters) * 16);
+  while (ip < srcLen) {
+    const token = src[ip++];
 
-    const staticVertBase64 = ((nVerts + 63) & ~63);
-    const totalVBufBytes = Math.max(vertsF32.byteLength, (staticVertBase64 + NANITE_SKIN_SCRATCH_VERTS) * 32);
-    const vBuf = device.createBuffer({
-      size: totalVBufBytes,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    device.queue.writeBuffer(vBuf, 0, vertsF32);
-
-    const idxBuf = device.createBuffer({
-      size: idxsU32.byteLength,
-      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
-    });
-    device.queue.writeBuffer(idxBuf, 0, idxsU32);
-
-    const meshDescBuf = device.createBuffer({
-      size: Math.max(32, MAX_MESH_ASSETS * 32),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    device.queue.writeBuffer(meshDescBuf, 0, descsU32);
-
-    const clusterBuf = device.createBuffer({
-      size: Math.max(64, clustersF32.byteLength),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    device.queue.writeBuffer(clusterBuf, 0, clustersF32);
-
-    const naniteClusterBuf = device.createBuffer({
-      size: Math.max(96, Math.max(1, naniteClusterCopied) * 96),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    if (naniteClusterCopied > 0) {
-      device.queue.writeBuffer(naniteClusterBuf, 0, new Uint32Array(mem, ncPtr, naniteClusterCopied * 24));
-    }
-
-    const nanitePackedTriBuf = device.createBuffer({
-      size: Math.max(4, Math.max(1, naniteTriCopied) * 4),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    if (naniteTriCopied > 0) {
-      device.queue.writeBuffer(nanitePackedTriBuf, 0, new Uint32Array(mem, ntPtr, naniteTriCopied));
-    }
-
-    const skinWeightBuf = device.createBuffer({
-      size: Math.max(32, nVerts * 32),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    if (skinWeightCount > 0) {
-      const swU32 = new Uint32Array(mem, swPtr, skinWeightCount * 8);
-      device.queue.writeBuffer(skinWeightBuf, 0, swU32);
-    }
-
-    const ranges = [];
-    let maxNaniteClPerMesh = 0;
-    let allMeshesHaveNanitePad0 = naniteClusterCopied > 0;
-    for (let m = 0; m < nMeshes; m++) {
-      const pad0 = descsU32[m * 8 + 7];
-      const naniteClCount = (pad0 >>> 16) & 0xFFFF;
-      if (naniteClCount > maxNaniteClPerMesh) maxNaniteClPerMesh = naniteClCount;
-      if (naniteClCount === 0) allMeshesHaveNanitePad0 = false;
-      ranges.push({
-        firstVertex: descsU32[m * 8 + 0],
-        vertexCount: descsU32[m * 8 + 1],
-        first: descsU32[m * 8 + 2],
-        count: descsU32[m * 8 + 3],
-        firstCluster: descsU32[m * 8 + 4],
-        clusterCount: descsU32[m * 8 + 5],
-        materialFlags: descsU32[m * 8 + 6],
-        naniteFirstCluster: pad0 & 0xFFFF,
-        naniteClusterCount: naniteClCount,
-      });
-    }
-    const naniteClusterStride = allMeshesHaveNanitePad0 && maxNaniteClPerMesh > 0
-      ? maxNaniteClPerMesh
-      : naniteClusterCopied;
-
-    return {
-      vBuf, idxBuf, meshDescBuf, clusterBuf, skinWeightBuf, skinWeightCount,
-      naniteClusterBuf, nanitePackedTriBuf,
-      naniteClusterCount: naniteClusterCopied,
-      naniteTriCount: naniteTriCopied,
-      naniteClusterStride,
-      ranges, meshCount: nMeshes, vertexCount: nVerts, indexCount: nIdxs, clusterCount: nClusters,
-    };
-  } finally {
-    if (typeof ex.blood_free === "function") {
-      for (let i = allocs.length - 1; i >= 0; i--) {
-        ex.blood_free(allocs[i][0], allocs[i][1]);
+    let litLen = token >>> 4;
+    if (litLen === 15) {
+      while (true) {
+        if (ip >= srcLen) throw new Error("LZ4 corrupt literal length");
+        const ext = src[ip++];
+        if (ext > expectedLen || litLen > expectedLen - ext) {
+          throw new Error("LZ4 literal length overflow");
+        }
+        litLen += ext;
+        if (ext < 255) break;
       }
     }
-    ex.pora_web_mesh_pool_destroy(poolH);
+
+    if (litLen > srcLen - ip) throw new Error("LZ4 truncated literal run");
+    if (litLen > expectedLen - op) throw new Error("LZ4 literal output overflow");
+    dst.set(src.subarray(ip, ip + litLen), op);
+    ip += litLen;
+    op += litLen;
+
+    if (ip === srcLen) break;
+
+    if (srcLen - ip < 2) throw new Error("LZ4 truncated match offset");
+    const offset = src[ip] | (src[ip + 1] << 8);
+    ip += 2;
+    if (offset === 0 || offset > op) throw new Error(`LZ4 match offset out of range: ${offset}`);
+
+    let matchLen = (token & 0x0F) + 4;
+    if ((token & 0x0F) === 15) {
+      while (true) {
+        if (ip >= srcLen) throw new Error("LZ4 corrupt match length");
+        const ext = src[ip++];
+        if (ext > expectedLen || matchLen > expectedLen - ext) {
+          throw new Error("LZ4 match length overflow");
+        }
+        matchLen += ext;
+        if (ext < 255) break;
+      }
+    }
+
+    if (matchLen > expectedLen - op) throw new Error("LZ4 match output overflow");
+    const matchSrc = op - offset;
+    for (let k = 0; k < matchLen; k++) {
+      dst[op + k] = dst[matchSrc + k];
+    }
+    op += matchLen;
   }
+
+  if (op !== expectedLen) {
+    throw new Error(`LZ4 length mismatch: decoded ${op}, expected ${expectedLen}`);
+  }
+  return dst;
+}
+
+function readPpakEntry(archive, name) {
+  const { bytes, view, header } = archive;
+  const assetId = assetIdFromName(name);
+  const mask = BigInt(header.dirSlots - 1);
+  const start = assetId & mask;
+
+  let entry = null;
+  for (let probe = 0; probe < header.dirSlots; probe++) {
+    const idx = Number((start + BigInt(probe)) & mask);
+    const off = header.dirOffset + idx * PPAK_ENTRY_BYTES;
+    const assetHash = readU64Le(view, off);
+    const flags = view.getUint16(off + 26, true);
+    if (assetHash === 0n && (flags & PPAK_ENTRY_FLAG_OCCUPIED) === 0) {
+      break;
+    }
+    if (assetHash === assetId && (flags & PPAK_ENTRY_FLAG_OCCUPIED) !== 0) {
+      const alignedOffset = Number(readU64Le(view, off + 8));
+      const storedBytes = view.getUint32(off + 16, true);
+      const rawBytes = view.getUint32(off + 20, true);
+      const codec = view.getUint16(off + 24, true);
+      const alignedDiskBytes = view.getUint32(off + 28, true);
+      const payloadFnv64 = readU64Le(view, off + 32);
+      const storedFnv64 = readU64Le(view, off + 40);
+
+      if (codec !== PPAK_CODEC_RAW && codec !== PPAK_CODEC_LZ4) {
+        throw new Error(`PPAK unsupported codec ${codec} for "${name}"`);
+      }
+      if ((alignedOffset & (PPAK_PAGE_SIZE - 1)) !== 0 || alignedOffset < header.dataOffset || alignedOffset > header.totalBytes) {
+        throw new Error(`PPAK invalid offset for "${name}"`);
+      }
+      if (storedBytes > header.totalBytes - alignedOffset) {
+        throw new Error(`PPAK stored bytes out of bounds for "${name}"`);
+      }
+      if (alignedDiskBytes < storedBytes || (alignedDiskBytes & (PPAK_PAGE_SIZE - 1)) !== 0 || alignedDiskBytes > header.totalBytes - alignedOffset) {
+        throw new Error(`PPAK aligned_disk_bytes invalid for "${name}"`);
+      }
+      if (codec === PPAK_CODEC_RAW && storedBytes !== rawBytes) {
+        throw new Error(`PPAK raw entry size mismatch for "${name}"`);
+      }
+      entry = { alignedOffset, storedBytes, rawBytes, codec, payloadFnv64, storedFnv64 };
+      break;
+    }
+  }
+  if (!entry) throw new Error(`PPAK asset not found: "${name}"`);
+
+  const stored = bytes.subarray(entry.alignedOffset, entry.alignedOffset + entry.storedBytes);
+  if (fnv1aBytes(stored) !== entry.storedFnv64) {
+    throw new Error(`PPAK stored checksum mismatch for "${name}"`);
+  }
+  const raw = entry.codec === PPAK_CODEC_RAW
+    ? stored.slice()
+    : lz4Decompress(stored, entry.rawBytes);
+  if (fnv1aBytes(raw) !== entry.payloadFnv64) {
+    throw new Error(`PPAK payload checksum mismatch for "${name}"`);
+  }
+  return raw;
 }
 
 // =============================================================================
-// Unified GPU KTX2 SvtGpuAtlas + 8:1 NB-SVT Neural-Block Upload (<= 514 KB)
+// Direct-Drive Wave 9 GpuMeshPool + Nanite DAG + 8:1 NB-SVT Upload from `.ppak`
 // =============================================================================
-function uploadWasmSvtAtlas(device, ex) {
-  if (typeof ex.pora_web_svt_create !== "function") return null;
-  const svtH = ex.pora_web_svt_create();
-  if (svtH === 0n) return null;
-  const allocs = [];
-  const allocTmp = (bytes) => {
-    const ptr = ex.blood_alloc(bytes, 16) >>> 0;
-    if (ptr) allocs.push([ptr, bytes]);
-    return ptr;
-  };
-  try {
-    const infoPtr = allocTmp(7 * 4);
-    const infoGot = ex.pora_web_svt_info(svtH, infoPtr, 7) >>> 0;
-    const info = new Uint32Array(ex.memory.buffer, infoPtr, 7);
-    const atlasW = info[0];
-    const atlasH = info[1];
-    const tilePx = info[2];
-    const indW = info[3];
-    const indH = info[4];
-    const nbBlocksW = infoGot >= 7 ? info[5] : (atlasW >>> 2);
-    const nbBlocksH = infoGot >= 7 ? info[6] : (atlasH >>> 2);
+function uploadPpakAssets(device, ppakBuf) {
+  const archive = parsePpakArchive(ppakBuf);
 
-    const physBytes = atlasW * atlasH * 4;
-    const indBytes = indW * indH * 4;
-    const physPtr = allocTmp(physBytes);
-    const indPtr = allocTmp(indBytes);
-    ex.pora_web_svt_copy_physical(svtH, physPtr, physBytes);
-    ex.pora_web_svt_copy_indirection(svtH, indPtr, indBytes);
-
-    const mem = ex.memory.buffer;
-    const physData = new Uint8Array(mem, physPtr, physBytes).slice();
-    const indData = new Uint8Array(mem, indPtr, indBytes).slice();
-
-    let normalData = null;
-    if (typeof ex.pora_web_svt_copy_normal === "function") {
-      const normPtr = allocTmp(physBytes);
-      const normBytes = ex.pora_web_svt_copy_normal(svtH, normPtr, physBytes) >>> 0;
-      if (normBytes === physBytes) {
-        normalData = new Uint8Array(ex.memory.buffer, normPtr, physBytes).slice();
-      }
-    }
-
-    let nbSvtBlocksBuf = null;
-    let nbSvtWeightsUboBuf = null;
-    let nbSvtVramKb = 0;
-    const nbTotalBlocks = nbBlocksW * nbBlocksH;
-    const nbBlockBytes = nbTotalBlocks * 16;
-    if (nbTotalBlocks > 0 && nbBlockBytes <= 514 * 1024 && typeof ex.pora_web_svt_copy_nb_blocks === "function" && typeof ex.pora_web_svt_copy_nb_weights === "function") {
-      const blkU32Count = nbTotalBlocks * 4;
-      const blkPtr = allocTmp(blkU32Count * 4);
-      const wPtr = allocTmp(260 * 4);
-      const gotBlocks = ex.pora_web_svt_copy_nb_blocks(svtH, blkPtr, blkU32Count) >>> 0;
-      const gotWeights = ex.pora_web_svt_copy_nb_weights(svtH, wPtr, 260) >>> 0;
-      if (gotBlocks === nbTotalBlocks && gotWeights >= 16) {
-        const nbMem = ex.memory.buffer;
-        const blkData = new Uint32Array(nbMem, blkPtr, blkU32Count).slice();
-        const wtData = new Uint32Array(nbMem, wPtr, 260).slice();
-        nbSvtBlocksBuf = device.createBuffer({
-          size: blkData.byteLength,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        });
-        device.queue.writeBuffer(nbSvtBlocksBuf, 0, blkData);
-        nbSvtWeightsUboBuf = device.createBuffer({
-          size: 1040,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-        device.queue.writeBuffer(nbSvtWeightsUboBuf, 0, wtData);
-        nbSvtVramKb = Math.ceil((blkData.byteLength + 1024) / 1024);
-      }
-    }
-
-    const atlasTex = device.createTexture({
-      size: [atlasW, atlasH],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture({ texture: atlasTex }, physData, { bytesPerRow: atlasW * 4 }, [atlasW, atlasH]);
-
-    const indirTex = device.createTexture({
-      size: [indW, indH],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture({ texture: indirTex }, indData, { bytesPerRow: indW * 4 }, [indW, indH]);
-
-    let normalTex = null;
-    if (normalData) {
-      normalTex = device.createTexture({
-        size: [atlasW, atlasH],
-        format: "rgba8unorm",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-      });
-      device.queue.writeTexture({ texture: normalTex }, normalData, { bytesPerRow: atlasW * 4 }, [atlasW, atlasH]);
-    }
-
-    return {
-      atlasTex, indirTex, normalTex, atlasW, atlasH, tilePx, indW, indH,
-      nbSvtBlocksBuf, nbSvtWeightsUboBuf, nbBlocksW, nbBlocksH, nbSvtVramKb,
-    };
-  } finally {
-    if (typeof ex.blood_free === "function") {
-      for (let i = allocs.length - 1; i >= 0; i--) {
-        ex.blood_free(allocs[i][0], allocs[i][1]);
-      }
-    }
-    ex.pora_web_svt_destroy(svtH);
+  const meshHdrBytes = readPpakEntry(archive, "w9_mesh_header");
+  if (meshHdrBytes.byteLength !== 24) {
+    throw new Error(`Expected w9_mesh_header = 24 B, got ${meshHdrBytes.byteLength} B`);
   }
+  const cnts = new Uint32Array(meshHdrBytes.buffer, 0, 6);
+  const nVerts = cnts[0];
+  const nIdxs = cnts[1];
+  const nClusters = cnts[2];
+  const rawMeshes = cnts[3];
+  const nMeshes = Math.min(rawMeshes, MAX_MESH_ASSETS);
+  const nNaniteClusters = cnts[4];
+  const nNaniteTris = cnts[5];
+
+  const vertsBytes = readPpakEntry(archive, "w9_vertices");
+  const idxsBytes = readPpakEntry(archive, "w9_indices");
+  const descsBytes = readPpakEntry(archive, "w9_descriptors");
+  const clustersBytes = readPpakEntry(archive, "w9_clusters");
+  const skinWeightsBytes = readPpakEntry(archive, "w9_skin_weights");
+  const naniteClustersBytes = readPpakEntry(archive, "w9_nanite_clusters");
+  const naniteTrisBytes = readPpakEntry(archive, "w9_nanite_tris");
+
+  if (vertsBytes.byteLength !== nVerts * 32) {
+    throw new Error(`Expected w9_vertices = ${nVerts * 32} B, got ${vertsBytes.byteLength} B`);
+  }
+  if (idxsBytes.byteLength !== nIdxs * 4) {
+    throw new Error(`Expected w9_indices = ${nIdxs * 4} B, got ${idxsBytes.byteLength} B`);
+  }
+  if (descsBytes.byteLength !== rawMeshes * 32) {
+    throw new Error(`Expected w9_descriptors = ${rawMeshes * 32} B (MeshDescriptorGpu = 8 x u32), got ${descsBytes.byteLength} B`);
+  }
+  if (clustersBytes.byteLength !== nClusters * 64) {
+    throw new Error(`Expected w9_clusters = ${nClusters * 64} B, got ${clustersBytes.byteLength} B`);
+  }
+  if (skinWeightsBytes.byteLength !== nVerts * 32) {
+    throw new Error(`Expected w9_skin_weights = ${nVerts * 32} B, got ${skinWeightsBytes.byteLength} B`);
+  }
+  if (naniteClustersBytes.byteLength !== nNaniteClusters * 96) {
+    throw new Error(`Expected w9_nanite_clusters = ${nNaniteClusters * 96} B, got ${naniteClustersBytes.byteLength} B`);
+  }
+  if (naniteTrisBytes.byteLength !== nNaniteTris * 4) {
+    throw new Error(`Expected w9_nanite_tris = ${nNaniteTris * 4} B, got ${naniteTrisBytes.byteLength} B`);
+  }
+
+  const staticVertBase64 = (nVerts + 63) & ~63;
+  const totalVBufBytes = Math.max(vertsBytes.byteLength, (staticVertBase64 + NANITE_SKIN_SCRATCH_VERTS) * 32);
+  const vBuf = device.createBuffer({
+    size: totalVBufBytes,
+    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  if (vertsBytes.byteLength > 0) device.queue.writeBuffer(vBuf, 0, vertsBytes);
+
+  const idxBuf = device.createBuffer({
+    size: Math.max(4, idxsBytes.byteLength),
+    usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+  });
+  if (idxsBytes.byteLength > 0) device.queue.writeBuffer(idxBuf, 0, idxsBytes);
+
+  const meshDescBuf = device.createBuffer({
+    size: Math.max(32, MAX_MESH_ASSETS * 32),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  if (nMeshes > 0) device.queue.writeBuffer(meshDescBuf, 0, descsBytes.subarray(0, nMeshes * 32));
+
+  const clusterBuf = device.createBuffer({
+    size: Math.max(64, clustersBytes.byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  if (clustersBytes.byteLength > 0) device.queue.writeBuffer(clusterBuf, 0, clustersBytes);
+
+  const naniteClusterBuf = device.createBuffer({
+    size: Math.max(96, naniteClustersBytes.byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  if (naniteClustersBytes.byteLength > 0) device.queue.writeBuffer(naniteClusterBuf, 0, naniteClustersBytes);
+
+  const nanitePackedTriBuf = device.createBuffer({
+    size: Math.max(4, naniteTrisBytes.byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  if (naniteTrisBytes.byteLength > 0) device.queue.writeBuffer(nanitePackedTriBuf, 0, naniteTrisBytes);
+
+  const skinWeightBuf = device.createBuffer({
+    size: Math.max(32, nVerts * 32),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  if (skinWeightsBytes.byteLength > 0) device.queue.writeBuffer(skinWeightBuf, 0, skinWeightsBytes);
+
+  const descsU32 = new Uint32Array(descsBytes.buffer, 0, nMeshes * 8);
+  const ranges = [];
+  let maxNaniteClPerMesh = 0;
+  let allMeshesHaveNanitePad0 = nNaniteClusters > 0;
+  for (let m = 0; m < nMeshes; m++) {
+    const pad0 = descsU32[m * 8 + 7];
+    const naniteClCount = (pad0 >>> 16) & 0xFFFF;
+    if (naniteClCount > maxNaniteClPerMesh) maxNaniteClPerMesh = naniteClCount;
+    if (naniteClCount === 0) allMeshesHaveNanitePad0 = false;
+    ranges.push({
+      firstVertex: descsU32[m * 8 + 0],
+      vertexCount: descsU32[m * 8 + 1],
+      first: descsU32[m * 8 + 2],
+      count: descsU32[m * 8 + 3],
+      firstCluster: descsU32[m * 8 + 4],
+      clusterCount: descsU32[m * 8 + 5],
+      materialFlags: descsU32[m * 8 + 6],
+      naniteFirstCluster: pad0 & 0xFFFF,
+      naniteClusterCount: naniteClCount,
+    });
+  }
+  const naniteClusterStride = allMeshesHaveNanitePad0 && maxNaniteClPerMesh > 0
+    ? maxNaniteClPerMesh
+    : nNaniteClusters;
+  const capeVertOff = nMeshes > W9_MESH_CAPE_ID ? descsU32[W9_MESH_CAPE_ID * 8] : 0;
+  const folVertOff = nMeshes > W9_MESH_GRASS_ID ? descsU32[W9_MESH_GRASS_ID * 8] : 0;
+
+  const meshPool = {
+    vBuf, idxBuf, meshDescBuf, clusterBuf, skinWeightBuf, skinWeightCount: nVerts,
+    naniteClusterBuf, nanitePackedTriBuf,
+    naniteClusterCount: nNaniteClusters,
+    naniteTriCount: nNaniteTris,
+    naniteClusterStride,
+    capeVertOff,
+    folVertOff,
+    ranges, meshCount: nMeshes, vertexCount: nVerts, indexCount: nIdxs, clusterCount: nClusters,
+  };
+
+  // Wave 9 16-Material 8:1 NB-SVT Atlas (1024x512 = 513 KiB, zero raw RGBA8!)
+  const svtHdrBytes = readPpakEntry(archive, "w9_nb_svt_header");
+  if (svtHdrBytes.byteLength !== 16) {
+    throw new Error(`Expected w9_nb_svt_header = 16 B, got ${svtHdrBytes.byteLength} B`);
+  }
+  const svtHdr = new Uint32Array(svtHdrBytes.buffer, 0, 4);
+  const atlasW = svtHdr[0];
+  const atlasH = svtHdr[1];
+  const nbBlocksW = svtHdr[2];
+  const nbBlocksH = svtHdr[3];
+  const tilePx = 128;
+  const indW = Math.max(1, Math.floor(atlasW / tilePx));
+  const indH = Math.max(1, Math.floor(atlasH / tilePx));
+  const nbTotalBlocks = nbBlocksW * nbBlocksH;
+
+  const nbBlocksBytes = readPpakEntry(archive, "w9_nb_svt_blocks");
+  if (nbBlocksBytes.byteLength !== nbTotalBlocks * 16) {
+    throw new Error(`Expected w9_nb_svt_blocks = ${nbTotalBlocks * 16} B, got ${nbBlocksBytes.byteLength} B`);
+  }
+  const nbWeightsBytes = readPpakEntry(archive, "w9_nb_svt_weights");
+  if (nbWeightsBytes.byteLength !== 1040) {
+    throw new Error(`Expected w9_nb_svt_weights = 1040 B, got ${nbWeightsBytes.byteLength} B`);
+  }
+  const wtData = new Uint32Array(nbWeightsBytes.buffer, 0, 260);
+  const nbMatCount = wtData[258] || 16;
+
+  const nbSvtBlocksBuf = device.createBuffer({
+    size: Math.max(16, nbBlocksBytes.byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(nbSvtBlocksBuf, 0, nbBlocksBytes);
+
+  const nbSvtWeightsUboBuf = device.createBuffer({
+    size: 1040,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(nbSvtWeightsUboBuf, 0, nbWeightsBytes);
+
+  const nbSvtVramKb = Math.ceil((nbBlocksBytes.byteLength + 1024) / 1024);
+  const svtAtlas = {
+    atlasTex: null, indirTex: null, normalTex: null,
+    atlasW, atlasH, tilePx, indW, indH,
+    nbSvtBlocksBuf, nbSvtWeightsUboBuf, nbBlocksW, nbBlocksH, nbTotalBlocks, nbMatCount, nbSvtVramKb,
+  };
+
+  return { meshPool, svtAtlas };
 }
 
 async function fetchTextIfOk(url) {
@@ -651,9 +809,9 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
   const fallbackBlack16f = make1x1Rgba16f(0, 0, 0, 0);
   // Locked Wave 6 t10 neutral RT fallback: RGBA16F(0.0, 0.0, 0.0, 1.0) -> 0x3C00 = f16(1.0)
   const fallbackRt16f = make1x1Rgba16f(0, 0, 0, 0x3C00);
-  const activeSvtAtlasTex = svtAtlas ? svtAtlas.atlasTex : make1x1Rgba8(200, 200, 200, 255);
-  const activeSvtIndirTex = svtAtlas ? svtAtlas.indirTex : make1x1Rgba8(0, 0, 0, 0);
-  // Locked Wave 5 t9 neutral fallback: RGBA8(128, 128, 255, 128) -> N=(0,0,1), cavity=1.0, wear=0.0
+  const activeSvtAtlasTex = svtAtlas?.atlasTex ? svtAtlas.atlasTex : make1x1Rgba8(200, 200, 200, 255);
+  const activeSvtIndirTex = svtAtlas?.indirTex ? svtAtlas.indirTex : make1x1Rgba8(0, 0, 0, 0);
+  // Locked neutral fallback: RGBA8(128, 128, 255, 128) -> N=(0,0,1), cavity=1.0, wear=0.0
   const activeSvtNormalTex = svtAtlas?.normalTex ? svtAtlas.normalTex : make1x1Rgba8(128, 128, 255, 128);
 
   if (v4Shaders) {
@@ -1864,13 +2022,13 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           // UltraAAA without cooked Nanite DAG remains 100% bit-identical to Wave 6 (preserving boxes=[] parity!).
           const activeFlags = isCompetitive
             ? (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_HDR_POST
-              | (svtAtlas ? PORA_FLAG_SVT_ATLAS : 0)
+              | (svtAtlas?.atlasTex ? PORA_FLAG_SVT_ATLAS : 0)
               | (hasSvtNormalSlot && svtAtlas?.normalTex ? PORA_FLAG_SVT_NORMAL : 0)
               | (hasArenaSkinSlots ? PORA_FLAG_GPU_SKINNING : 0)
               | PORA_FLAG_COMPETITIVE_ESPORTS)
             : (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR
               | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST
-              | (svtAtlas ? PORA_FLAG_SVT_ATLAS : 0)
+              | (svtAtlas?.atlasTex ? PORA_FLAG_SVT_ATLAS : 0)
               | (hasSvtNormalSlot && svtAtlas?.normalTex ? PORA_FLAG_SVT_NORMAL : 0)
               | (hasParticlesPass ? PORA_FLAG_GPU_PARTICLES : 0)
               | (hasSsrPass ? PORA_FLAG_SSR : 0)
@@ -2008,7 +2166,16 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
 
             const clStride = Math.max(1, meshPool.naniteClusterStride);
             const totalPairs = nInst * clStride;
-            const projY = (0.5 * rtH) / Math.tan(0.86 * 0.5);
+            // Exact focal projection factor `proj_y = 0.5 * H * ||row1(VP)||` (bit-identical to Metal/Vulkan/DX12)
+            const row1N = Math.hypot(uCopy[1], uCopy[5], uCopy[9]);
+            const projY = row1N > 0.1 ? 0.5 * rtH * row1N : 1.09 * rtH;
+            let vpDiff = 0.0;
+            if (hasPrevFrame) {
+              for (let k = 0; k < 16; k++) {
+                vpDiff += Math.abs(uCopy[k] - uCopy[80 + k]);
+              }
+            }
+            const enableHiz = hasPrevFrame && vpDiff <= 0.08;
             const cullBufData = new ArrayBuffer(64);
             const cullF32 = new Float32Array(cullBufData);
             const cullU32 = new Uint32Array(cullBufData);
@@ -2023,7 +2190,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             cullU32[8] = nInst;
             cullU32[9] = meshPool.meshCount;
             cullU32[10] = meshPool.naniteClusterCount;
-            cullU32[11] = hasPrevFrame ? 1 : 0;
+            cullU32[11] = enableHiz ? 1 : 0;
             device.queue.writeBuffer(naniteCullUniformBuf, 0, cullBufData);
 
             // Clear indirect counters & args buffer to zero
@@ -2061,7 +2228,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             vsmPass.setVertexBuffer(0, meshPool.vBuf);
             vsmPass.setIndexBuffer(meshPool.idxBuf, "uint32");
             for (let m = 0; m < meshPool.meshCount; m++) {
-              const skip = meshPool.meshCount >= 27 ? (m === 3 || m === 11 || m === 25 || m === 26) : (m === 5);
+              const skip = m === 3 || m === 11 || m === 25 || m === 26;
               if (counts[m] === 0 || skip) continue;
               vsmPass.setBindGroup(0, vsmBg, [bucketByteOffsets[m]]);
               vsmPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
@@ -2222,7 +2389,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           vsmPass.setVertexBuffer(0, meshPool.vBuf);
           vsmPass.setIndexBuffer(meshPool.idxBuf, "uint32");
           for (let m = 0; m < meshPool.meshCount; m++) {
-            const skip = meshPool.meshCount >= 27 ? (m === 3 || m === 11 || m === 25 || m === 26) : (m === 5);
+            const skip = m === 3 || m === 11 || m === 25 || m === 26;
             if (counts[m] === 0 || skip) continue;
             vsmPass.setBindGroup(0, vsmBg, [bucketByteOffsets[m]]);
             vsmPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
@@ -2568,8 +2735,17 @@ async function boot() {
   const ctx = canvas.getContext("webgpu");
   const format = navigator.gpu.getPreferredCanvasFormat();
 
-  const wasmRes = await fetch("./pora_web.wasm");
-  const { instance } = await WebAssembly.instantiate(await wasmRes.arrayBuffer(), {});
+  const [wasmRes, ppakRes] = await Promise.all([
+    fetch("./pora_web.wasm"),
+    fetch("./wave9_assets.ppak"),
+  ]);
+  if (!wasmRes.ok) throw new Error(`Failed to fetch ./pora_web.wasm (HTTP ${wasmRes.status})`);
+  if (!ppakRes.ok) throw new Error(`Failed to fetch ./wave9_assets.ppak (HTTP ${ppakRes.status})`);
+  const [wasmBuf, ppakBuf] = await Promise.all([
+    wasmRes.arrayBuffer(),
+    ppakRes.arrayBuffer(),
+  ]);
+  const { instance } = await WebAssembly.instantiate(wasmBuf, {});
   const rawEx = instance.exports;
   if (typeof rawEx.__wasm_call_ctors === "function") rawEx.__wasm_call_ctors();
   const ex = {
@@ -2578,10 +2754,7 @@ async function boot() {
     pora_web_copy_instances: rawEx.pora_web_copy_instances || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 1, p, n)),
     pora_web_copy_lights: rawEx.pora_web_copy_lights || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 2, p, n)),
     pora_web_destroy: rawEx.pora_web_destroy || ((h) => rawEx.pora_web_free(h, 0)),
-    pora_web_mesh_pool_create: rawEx.pora_web_mesh_pool_create || (() => rawEx.pora_web_asset_create(0)),
-    pora_web_svt_create: rawEx.pora_web_svt_create || (() => rawEx.pora_web_asset_create(1)),
     pora_web_hud_stats: rawEx.pora_web_hud_stats || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 3, 0, p, n)),
-    pora_web_svt_info: rawEx.pora_web_svt_info || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 1, 0, p, n)),
     pora_web_coop_checksum: rawEx.pora_web_coop_checksum || ((h, uc, p, n) => rawEx.pora_web_copy_buf_u32(h, 2, uc, p, n)),
     pora_web_coop_can_predict: rawEx.pora_web_coop_can_predict || ((h) => rawEx.pora_web_free(h, 4)),
     pora_web_arpg_create: (seedVal, bId, pCnt) => rawEx.pora_web_create(seedVal >>> 0, (0x40000000 | (bId & 1) | (((Math.max(1, Math.min(4, pCnt || 2)) - 1) & 3) << 1)) >>> 0),
@@ -2613,27 +2786,12 @@ async function boot() {
     pora_web_coop_copy_bone_palettes: rawEx.pora_web_coop_copy_bone_palettes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 6, p, n)),
     pora_web_coop_copy_sdf_occluders: rawEx.pora_web_coop_copy_sdf_occluders || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 7, p, n)),
     pora_web_coop_destroy: rawEx.pora_web_coop_destroy || ((h) => rawEx.pora_web_free(h, 1)),
-    pora_web_mesh_pool_destroy: rawEx.pora_web_mesh_pool_destroy || ((h) => rawEx.pora_web_free(h, 2)),
-    pora_web_svt_destroy: rawEx.pora_web_svt_destroy || ((h) => rawEx.pora_web_free(h, 3)),
-    pora_web_mesh_pool_counts: rawEx.pora_web_mesh_pool_counts || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 0, p, n)),
-    pora_web_copy_mesh_pool_indices: rawEx.pora_web_copy_mesh_pool_indices || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 1, p, n)),
-    pora_web_copy_mesh_pool_descriptors: rawEx.pora_web_copy_mesh_pool_descriptors || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 2, p, n)),
-    pora_web_copy_skin_weights: rawEx.pora_web_copy_skin_weights || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 3, p, n)),
-    pora_web_copy_nanite_clusters: rawEx.pora_web_copy_nanite_clusters || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 4, p, n)),
-    pora_web_copy_nanite_tris: rawEx.pora_web_copy_nanite_tris || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 5, p, n)),
-    pora_web_svt_copy_nb_blocks: rawEx.pora_web_svt_copy_nb_blocks || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 1, 1, p, n)),
-    pora_web_svt_copy_nb_weights: rawEx.pora_web_svt_copy_nb_weights || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 1, 2, p, n)),
-    pora_web_copy_mesh_pool_vertices: rawEx.pora_web_copy_mesh_pool_vertices || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 2, 0, p, n)),
-    pora_web_copy_mesh_pool_clusters: rawEx.pora_web_copy_mesh_pool_clusters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 2, 1, p, n)),
-    pora_web_svt_copy_physical: rawEx.pora_web_svt_copy_physical || ((h, p, n) => rawEx.pora_web_svt_copy_u8(h, 0, p, n)),
-    pora_web_svt_copy_indirection: rawEx.pora_web_svt_copy_indirection || ((h, p, n) => rawEx.pora_web_svt_copy_u8(h, 1, p, n)),
-    pora_web_svt_copy_normal: rawEx.pora_web_svt_copy_normal || ((h, p, n) => rawEx.pora_web_svt_copy_u8(h, 2, p, n)),
     pora_web_coop_create: rawEx.pora_web_coop_create || ((seedVal, slotVal) => rawEx.pora_web_create(seedVal >>> 0, (0x80000000 | (slotVal & 1)) >>> 0)),
     pora_web_coop_extract_frame: rawEx.pora_web_coop_extract_frame || ((h, w, hh, m, uc) => rawEx.pora_web_step(h, uc ? -2.0 : -1.0, 0, 0, 0, w, hh, m)),
     pora_web_coop_metrics: rawEx.pora_web_coop_metrics || ((h, _r, _j, _l, _p, _t, ptr, n) => rawEx.pora_web_copy_buf_f32(h, 1, 8, ptr, n)),
-    pora_web_coop_pack_latest: rawEx.pora_web_coop_pack_latest || ((h, p, n) => rawEx.pora_web_coop_pack_u8 ? rawEx.pora_web_coop_pack_u8(h, 0, 0, p, n) : rawEx.pora_web_svt_copy_u8(h, 3, p, n)),
-    pora_web_coop_make_ping: rawEx.pora_web_coop_make_ping || ((h, t, p, n) => rawEx.pora_web_coop_pack_u8 ? rawEx.pora_web_coop_pack_u8(h, 1, t, p, n) : rawEx.pora_web_svt_copy_u8(h, (((t << 3) | 5) >>> 0), p, n)),
-    pora_web_coop_make_audit: rawEx.pora_web_coop_make_audit || ((h, p, n) => rawEx.pora_web_coop_pack_u8 ? rawEx.pora_web_coop_pack_u8(h, 2, 0, p, n) : rawEx.pora_web_svt_copy_u8(h, 4, p, n)),
+    pora_web_coop_pack_latest: rawEx.pora_web_coop_pack_latest || ((h, p, n) => rawEx.pora_web_coop_pack_u8(h, 0, 0, p, n)),
+    pora_web_coop_make_ping: rawEx.pora_web_coop_make_ping || ((h, t, p, n) => rawEx.pora_web_coop_pack_u8(h, 1, t, p, n)),
+    pora_web_coop_make_audit: rawEx.pora_web_coop_make_audit || ((h, p, n) => rawEx.pora_web_coop_pack_u8(h, 2, 0, p, n)),
   };
 
   const game = ex.pora_web_create(seed, initialEnemies);
@@ -2666,14 +2824,13 @@ async function boot() {
   const arpgGearPtr = ex.blood_alloc(88 * 4, 16) >>> 0;
   const arpgLootPosPtr = ex.blood_alloc(32 * 4 * 4, 16) >>> 0;
   const arpgHeroesPtr = ex.blood_alloc(4 * 8 * 4, 16) >>> 0;
+  const engineTelPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
 
-  const meshPool = uploadWasmMeshPool(device, ex);
-  const dynMaxVerts = Math.max(
-    DYN_MESH_VERTS,
-    meshPool.meshCount >= 27 ? (meshPool.ranges[5].vertexCount + meshPool.ranges[20].vertexCount) : DYN_MESH_VERTS
-  );
+  const { meshPool, svtAtlas } = uploadPpakAssets(device, ppakBuf);
+  const dynMaxVerts = meshPool.meshCount > W9_MESH_GRASS_ID
+    ? (meshPool.ranges[W9_MESH_CAPE_ID].vertexCount + meshPool.ranges[W9_MESH_GRASS_ID].vertexCount)
+    : W9_DYNAMIC_TOTAL_VERTS;
   const dynVPtr = ex.blood_alloc(dynMaxVerts * 8 * 4, 16) >>> 0;
-  const svtAtlas = uploadWasmSvtAtlas(device, ex);
   const backend = await createRenderBackend(device, format, meshPool, svtAtlas, wantV4);
   const audio = new PoraSpatialAudio(captureMode);
 
@@ -2704,15 +2861,38 @@ async function boot() {
     pendingRpgCmds.push({ op: op & 0xF, arg: arg & 0xFF });
     audio.unlock();
   };
+  const ARPG_ACTION_TAG_NAMES = [
+    "LOCOMOTION", "DODGE", "COMBO_1", "COMBO_2", "COMBO_3", "HEAVY_RMB",
+    "DASH", "FROST_NOVA", "METEOR", "WARCRY", "HIT_FLINCH", "REVIVE", "DEATH",
+  ];
+  let labOpen = false;
+  let pendingEngineLabBits = 0;
   let drawerOpen = false;
   let diagMode = initialDiagMode;
   let biomeId = initialBiomeId;
   let weaponKind = initialWeaponKind;
   let qualityPreset = initialQualityPreset;
   const packedDiagMode = () => ((diagMode & 0xF) | ((qualityPreset & 1) << 4) | ((biomeId & 1) << 5)) >>> 0;
+  const syncLabControls = () => {
+    document.querySelectorAll("[data-lab-preset]").forEach((b) => b.classList.toggle("active", Number(b.dataset.labPreset) === qualityPreset));
+    document.querySelectorAll("[data-lab-mode]").forEach((b) => b.classList.toggle("active", Number(b.dataset.labMode) === diagMode));
+    const elTier = document.getElementById("lab-tier-pill");
+    if (elTier) {
+      elTier.textContent = qualityPreset === 1 ? "ESPORTS" : "ULTRA";
+      elTier.classList.toggle("off", qualityPreset === 1);
+    }
+  };
+  const setLabOpen = (open) => {
+    if (captureMode || hideHudParam) return;
+    labOpen = Boolean(open);
+    const el = document.getElementById("engine-lab-panel");
+    if (el) el.classList.toggle("open", labOpen);
+    if (labOpen) syncEngineLabTelemetry();
+  };
   const setDiag = (m) => {
     diagMode = m;
     document.querySelectorAll("#diag button").forEach((b) => b.classList.toggle("active", Number(b.dataset.mode) === m));
+    syncLabControls();
   };
   const setBiome = (bId) => {
     biomeId = bId ? 1 : 0;
@@ -2727,6 +2907,45 @@ async function boot() {
   const setPreset = (qId) => {
     qualityPreset = qId ? 1 : 0;
     document.querySelectorAll("#preset-toggle button").forEach((b) => b.classList.toggle("active", Number(b.dataset.preset) === qualityPreset));
+    syncLabControls();
+  };
+  const readEngineLabTelemetry = () => {
+    ex.pora_web_copy_buf_u32(game, 3, 1, engineTelPtr, 8);
+    const tu = new Uint32Array(ex.memory.buffer, engineTelPtr, 8);
+    const tf = new Float32Array(ex.memory.buffer, engineTelPtr, 8);
+    const ti = new Int32Array(ex.memory.buffer, engineTelPtr, 8);
+    return {
+      actionTag: tu[0],
+      actionTagName: ARPG_ACTION_TAG_NAMES[tu[0]] || `TAG_${tu[0]}`,
+      footIkErrM: tf[1],
+      residentPages: tu[2],
+      sectorX: ti[3],
+      sectorZ: ti[4],
+      intactProps: tu[5],
+      respawnCount: tu[6],
+      swapCount: tu[7],
+    };
+  };
+  const syncEngineLabTelemetry = () => {
+    if (captureMode || hideHudParam || !labOpen) return;
+    const t = readEngineLabTelemetry();
+    const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setText("lab-nanite-val", `${meshPool.meshCount} meshes · ${meshPool.naniteClusterCount} cl · ${meshPool.naniteTriCount} tris`);
+    const elNanPill = document.getElementById("lab-nanite-pill");
+    if (elNanPill) {
+      elNanPill.textContent = backend.lastNaniteActive ? "SW+HW" : (qualityPreset === 1 ? "FAST" : "READY");
+      elNanPill.classList.toggle("off", !backend.lastNaniteActive);
+    }
+    if (svtAtlas) {
+      setText("lab-nbsvt-pill", `${svtAtlas.nbSvtVramKb || 513} KiB`);
+      setText("lab-nbsvt-val", `${svtAtlas.atlasW}×${svtAtlas.atlasH} · ${svtAtlas.nbMatCount || 16} mats · ${(svtAtlas.nbTotalBlocks || 32768).toLocaleString()} blks`);
+    }
+    setText("lab-mm-pill", t.actionTagName);
+    setText("lab-ik-val", `foot_ik_err_m: ${t.footIkErrM.toFixed(4)} m`);
+    setText("lab-dyn-val", `${W9_CAPE_VERTS}v Cape (s${W9_MESH_CAPE_ID}) + ${W9_FOLIAGE_VERTS}v Reeds (s${W9_MESH_GRASS_ID}) = ${W9_DYNAMIC_TOTAL_VERTS}v`);
+    setText("lab-world-pill", `${t.residentPages} PAGES`);
+    setText("lab-world-val", `sector (${t.sectorX}, ${t.sectorZ}) · intact: ${t.intactProps} · respawns: ${t.respawnCount}`);
+    syncLabControls();
   };
   const setDrawerOpen = (open) => {
     drawerOpen = Boolean(open);
@@ -2783,6 +3002,19 @@ async function boot() {
   document.querySelectorAll("#weapon-toggle button").forEach((b) => b.addEventListener("click", () => setWeapon(Number(b.dataset.weapon))));
   document.querySelectorAll("#preset-toggle button").forEach((b) => b.addEventListener("click", () => setPreset(Number(b.dataset.preset))));
   document.getElementById("diag-toggle-btn")?.addEventListener("click", () => document.getElementById("diag")?.classList.toggle("collapsed"));
+  document.getElementById("lab-toggle-btn")?.addEventListener("click", () => setLabOpen(!labOpen));
+  document.getElementById("lab-close-btn")?.addEventListener("click", () => setLabOpen(false));
+  document.querySelectorAll("[data-lab-mode]").forEach((b) => b.addEventListener("click", () => setDiag(Number(b.dataset.labMode))));
+  document.querySelectorAll("[data-lab-preset]").forEach((b) => b.addEventListener("click", () => setPreset(Number(b.dataset.labPreset))));
+  document.getElementById("btn-lab-blast")?.addEventListener("click", () => {
+    audio.unlock();
+    pendingEngineLabBits |= 2;
+  });
+  document.getElementById("btn-lab-respawn")?.addEventListener("click", () => {
+    audio.unlock();
+    pendingEngineLabBits |= 4;
+    backend.resetHistory?.(0);
+  });
   document.getElementById("btn-drawer")?.addEventListener("click", () => setDrawerOpen(!drawerOpen));
   document.getElementById("lvl-badge")?.addEventListener("click", () => setDrawerOpen(!drawerOpen));
   document.getElementById("btn-drawer-close")?.addEventListener("click", () => setDrawerOpen(false));
@@ -2796,7 +3028,7 @@ async function boot() {
       <button type="button" class="skill-slot" data-slot="${sk.slot}" data-btn="${sk.btn}" title="${sk.name} [${sk.key}]">
         <span class="skill-key">${sk.key}</span>
         ${sk.mana > 0 ? `<span class="skill-mana">${sk.mana}</span>` : ""}
-        <svg viewBox="0 0 24 24" class="skill-svg">${sk.icon}</svg>
+        <svg viewBox="0 0 32 32" class="skill-svg">${sk.icon}</svg>
         <span class="skill-slot-name">${sk.name}</span>
         <div class="skill-cd-sweep"></div>
         <span class="skill-cd-txt"></span>
@@ -2916,6 +3148,255 @@ async function boot() {
   let lastGearSig = "";
   let prevArpgLevel = 1;
   let prevArpgLoot = 0;
+  let lastBossKills = 0;
+  let lastBossBarKey = "";
+  let lastMinimapMs = 0;
+  const elBossBar = document.getElementById("boss-hp-bar");
+  const elBossSub = document.getElementById("boss-sub");
+  const elMinimap = document.getElementById("minimap-canvas");
+  const minimapCtx = elMinimap ? elMinimap.getContext("2d") : null;
+  const MINIMAP_SIZE = 140;
+  const MINIMAP_HALF = 70;
+  const MINIMAP_RANGE_M = 48.0;
+  const MINIMAP_COURTYARD_R = 24.0;
+  const MINIMAP_SCALE = 64.0 / MINIMAP_RANGE_M;
+
+  // Live Boss Bar + Circular Dark-Gothic Minimap strictly from live `DrawInstance[]`
+  // (No fabricated Boss HP numbers: exact Boss HP is not exposed by current WASM exports.)
+  const updateBossAndMinimap = (iView, copiedInst) => {
+    if (captureMode || hideHudParam || !iView || copiedInst <= 0) return;
+    const nowMs = performance.now();
+    if (nowMs - lastMinimapMs < 33) return;
+    lastMinimapMs = nowMs;
+
+    const hxRef = lastHeroPos[0];
+    const hzRef = lastHeroPos[2];
+    let localHeroIdx = -1;
+    let bestHeroD2 = Infinity;
+    let bossCount = 0;
+    let bossX = 0, bossZ = 0, bossFlash = 0;
+    let bossBestD2 = Infinity;
+
+    for (let i = 0; i < copiedInst; i++) {
+      const b = i * 16;
+      const mid = Math.round(iView[b + 7]);
+      if (mid === 4) {
+        const dx = iView[b] - hxRef;
+        const dz = iView[b + 2] - hzRef;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestHeroD2) {
+          bestHeroD2 = d2;
+          localHeroIdx = i;
+        }
+      } else if (mid === 14) {
+        bossCount++;
+        const dx = iView[b] - hxRef;
+        const dz = iView[b + 2] - hzRef;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bossBestD2) {
+          bossBestD2 = d2;
+          bossX = iView[b];
+          bossZ = iView[b + 2];
+        }
+        if (iView[b + 14] > bossFlash) bossFlash = iView[b + 14];
+      }
+    }
+
+    const heroX = localHeroIdx >= 0 ? iView[localHeroIdx * 16] : hxRef;
+    const heroZ = localHeroIdx >= 0 ? iView[localHeroIdx * 16 + 2] : hzRef;
+    const heroYaw = localHeroIdx >= 0 ? iView[localHeroIdx * 16 + 3] : mouseState.aimYaw;
+
+    // 1. Ornate Top-Center Boss Health Bar (presence + distance + hit-flash + bossKills)
+    if (elBossBar) {
+      const showBoss = bossCount > 0;
+      const distM = showBoss ? Math.round(Math.hypot(bossX - heroX, bossZ - heroZ)) : 0;
+      const hitOn = showBoss && bossFlash > 0.05;
+      const subTxt = showBoss
+        ? `WORLD BOSS · ${distM}M${lastBossKills > 0 ? ` · SLAIN ${lastBossKills}` : ""}`
+        : "";
+      const key = `${showBoss ? 1 : 0}|${hitOn ? 1 : 0}|${subTxt}`;
+      if (key !== lastBossBarKey) {
+        lastBossBarKey = key;
+        elBossBar.classList.toggle("active", showBoss);
+        elBossBar.classList.toggle("hit", hitOn);
+        if (elBossSub && showBoss) elBossSub.textContent = subTxt;
+      }
+    }
+
+    // 2. Circular Translucent Dark-Gothic Minimap
+    if (!minimapCtx) return;
+    const ctx2 = minimapCtx;
+    ctx2.clearRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
+    ctx2.save();
+    ctx2.beginPath();
+    ctx2.arc(MINIMAP_HALF, MINIMAP_HALF, 68, 0, Math.PI * 2);
+    ctx2.clip();
+
+    // Faint slate-obsidian radar backdrop & cardinal crosshairs
+    ctx2.fillStyle = "rgba(8, 7, 12, 0.72)";
+    ctx2.fillRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
+    ctx2.strokeStyle = "rgba(180, 140, 82, 0.14)";
+    ctx2.lineWidth = 1;
+    ctx2.beginPath();
+    ctx2.moveTo(MINIMAP_HALF, 4); ctx2.lineTo(MINIMAP_HALF, MINIMAP_SIZE - 4);
+    ctx2.moveTo(4, MINIMAP_HALF); ctx2.lineTo(MINIMAP_SIZE - 4, MINIMAP_HALF);
+    ctx2.stroke();
+
+    // Courtyard perimeter ring anchored around world (0, 0)
+    const originX = MINIMAP_HALF + (0 - heroX) * MINIMAP_SCALE;
+    const originY = MINIMAP_HALF + (0 - heroZ) * MINIMAP_SCALE;
+    const cyR = MINIMAP_COURTYARD_R * MINIMAP_SCALE;
+    ctx2.strokeStyle = "rgba(212, 167, 92, 0.34)";
+    ctx2.lineWidth = 1.4;
+    ctx2.beginPath();
+    ctx2.arc(originX, originY, cyR, 0, Math.PI * 2);
+    ctx2.stroke();
+    ctx2.strokeStyle = "rgba(139, 106, 59, 0.16)";
+    ctx2.lineWidth = 1;
+    ctx2.setLineDash([3, 4]);
+    ctx2.beginPath();
+    ctx2.arc(originX, originY, cyR * 2, 0, Math.PI * 2);
+    ctx2.stroke();
+    ctx2.setLineDash([]);
+    // Courtyard center rune mark
+    ctx2.fillStyle = "rgba(212, 167, 92, 0.35)";
+    ctx2.fillRect(originX - 1.5, originY - 1.5, 3, 3);
+
+    // Draw live DrawInstance layers back-to-front
+    const bossesToDraw = [];
+    const lootToDraw = [];
+    const alliesToDraw = [];
+    const foesToDraw = [];
+
+    for (let i = 0; i < copiedInst; i++) {
+      const b = i * 16;
+      const mid = Math.round(iView[b + 7]);
+      const wx = iView[b];
+      const wz = iView[b + 2];
+      const sx = MINIMAP_HALF + (wx - heroX) * MINIMAP_SCALE;
+      const sy = MINIMAP_HALF + (wz - heroZ) * MINIMAP_SCALE;
+      const rFromC = Math.hypot(sx - MINIMAP_HALF, sy - MINIMAP_HALF);
+
+      if (mid === 14) {
+        bossesToDraw.push([sx, sy, rFromC, iView[b + 14]]);
+        continue;
+      }
+      if (rFromC > 67) continue;
+
+      if (mid === 22 || mid === 21) {
+        // Subtle stone pillars & arches for spatial grounding
+        ctx2.fillStyle = mid === 21 ? "rgba(120, 114, 108, 0.36)" : "rgba(148, 140, 130, 0.40)";
+        const sz = mid === 21 ? 4 : 2.5;
+        ctx2.fillRect(sx - sz * 0.5, sy - sz * 0.5, sz, sz);
+      } else if (mid === 23) {
+        // Brazier / Campfire Hearth (warm ember diamond)
+        ctx2.fillStyle = "rgba(251, 146, 60, 0.42)";
+        ctx2.beginPath(); ctx2.arc(sx, sy, 5.2, 0, Math.PI * 2); ctx2.fill();
+        ctx2.fillStyle = "#fdba74";
+        ctx2.beginPath();
+        ctx2.moveTo(sx, sy - 3.2); ctx2.lineTo(sx + 2.8, sy);
+        ctx2.lineTo(sx, sy + 3.2); ctx2.lineTo(sx - 2.8, sy);
+        ctx2.closePath(); ctx2.fill();
+      } else if (mid === 24) {
+        // Bioluminescent Monolith (cyan rune diamond)
+        ctx2.fillStyle = "rgba(56, 189, 248, 0.32)";
+        ctx2.beginPath(); ctx2.arc(sx, sy, 4.8, 0, Math.PI * 2); ctx2.fill();
+        ctx2.fillStyle = "#7dd3fc";
+        ctx2.beginPath();
+        ctx2.moveTo(sx, sy - 3); ctx2.lineTo(sx + 2.6, sy);
+        ctx2.lineTo(sx, sy + 3); ctx2.lineTo(sx - 2.6, sy);
+        ctx2.closePath(); ctx2.fill();
+      } else if (mid === 25) {
+        lootToDraw.push([sx, sy, iView[b + 8], iView[b + 9], iView[b + 10]]);
+      } else if (mid === 12 || mid === 13 || mid === 15) {
+        foesToDraw.push([sx, sy, mid]);
+      } else if (mid === 4 && i !== localHeroIdx) {
+        alliesToDraw.push([sx, sy]);
+      }
+    }
+
+    // Enemies
+    for (let i = 0; i < foesToDraw.length; i++) {
+      const [sx, sy, mid] = foesToDraw[i];
+      if (mid === 13) {
+        ctx2.fillStyle = "#ef4444";
+        ctx2.strokeStyle = "#2b060a";
+        ctx2.lineWidth = 0.8;
+        ctx2.beginPath(); ctx2.arc(sx, sy, 2.8, 0, Math.PI * 2); ctx2.fill(); ctx2.stroke();
+      } else if (mid === 15) {
+        ctx2.fillStyle = "#c084fc";
+        ctx2.beginPath(); ctx2.arc(sx, sy, 2.2, 0, Math.PI * 2); ctx2.fill();
+      } else {
+        ctx2.fillStyle = "#f97316";
+        ctx2.beginPath(); ctx2.arc(sx, sy, 2.0, 0, Math.PI * 2); ctx2.fill();
+      }
+    }
+
+    // Loot stars (gold / blue derived from instance albedo RGB)
+    for (let i = 0; i < lootToDraw.length; i++) {
+      const [sx, sy, r, g, bl] = lootToDraw[i];
+      const isBlue = bl > r * 1.15 && bl > g * 0.9;
+      ctx2.fillStyle = isBlue ? "#60a5fa" : "#fbbf24";
+      ctx2.beginPath();
+      ctx2.moveTo(sx, sy - 4); ctx2.lineTo(sx + 1.3, sy - 1.3);
+      ctx2.lineTo(sx + 4, sy); ctx2.lineTo(sx + 1.3, sy + 1.3);
+      ctx2.lineTo(sx, sy + 4); ctx2.lineTo(sx - 1.3, sy + 1.3);
+      ctx2.lineTo(sx - 4, sy); ctx2.lineTo(sx - 1.3, sy - 1.3);
+      ctx2.closePath(); ctx2.fill();
+    }
+
+    // Allies
+    for (let i = 0; i < alliesToDraw.length; i++) {
+      const [sx, sy] = alliesToDraw[i];
+      ctx2.fillStyle = "#34d399";
+      ctx2.strokeStyle = "#064e3b";
+      ctx2.lineWidth = 1;
+      ctx2.beginPath();
+      ctx2.moveTo(sx, sy - 4.2); ctx2.lineTo(sx + 3.6, sy);
+      ctx2.lineTo(sx, sy + 4.2); ctx2.lineTo(sx - 3.6, sy);
+      ctx2.closePath(); ctx2.fill(); ctx2.stroke();
+    }
+
+    // World Boss crimson horned diamond (edge-clamped at 59px if out of radar radius)
+    const pulse = 0.78 + 0.22 * Math.sin(nowMs * 0.008);
+    for (let i = 0; i < bossesToDraw.length; i++) {
+      let [sx, sy, rFromC, flash] = bossesToDraw[i];
+      if (rFromC > 59) {
+        const ang = Math.atan2(sy - MINIMAP_HALF, sx - MINIMAP_HALF);
+        sx = MINIMAP_HALF + Math.cos(ang) * 59;
+        sy = MINIMAP_HALF + Math.sin(ang) * 59;
+      }
+      ctx2.fillStyle = `rgba(220, 38, 38, ${(0.34 * pulse).toFixed(2)})`;
+      ctx2.beginPath(); ctx2.arc(sx, sy, 8.5, 0, Math.PI * 2); ctx2.fill();
+      ctx2.fillStyle = flash > 0.05 ? "#fef08a" : "#dc2626";
+      ctx2.strokeStyle = "#fde68a";
+      ctx2.lineWidth = 1.2;
+      ctx2.beginPath();
+      ctx2.moveTo(sx, sy - 6.2); ctx2.lineTo(sx + 5.2, sy);
+      ctx2.lineTo(sx, sy + 6.2); ctx2.lineTo(sx - 5.2, sy);
+      ctx2.closePath(); ctx2.fill(); ctx2.stroke();
+    }
+
+    // Hero directional arrow centered in minimap (yaw = atan2(vx, vz))
+    ctx2.save();
+    ctx2.translate(MINIMAP_HALF, MINIMAP_HALF);
+    ctx2.rotate(Math.atan2(Math.sin(heroYaw), Math.cos(heroYaw)) * -1 + Math.PI);
+    ctx2.fillStyle = "#fff8e1";
+    ctx2.strokeStyle = "#291807";
+    ctx2.lineWidth = 1.1;
+    ctx2.beginPath();
+    ctx2.moveTo(0, -6.4);
+    ctx2.lineTo(4.6, 5.2);
+    ctx2.lineTo(0, 2.5);
+    ctx2.lineTo(-4.6, 5.2);
+    ctx2.closePath();
+    ctx2.fill();
+    ctx2.stroke();
+    ctx2.restore();
+
+    ctx2.restore();
+  };
+
   const syncArpgHud = (snapGpuMs = 0) => {
     if (arpgHandle === 0n || captureMode || hideHudParam) return null;
     ex.pora_web_arpg_hud(arpgHandle, 0, arpgHudPtr, 35);
@@ -2926,6 +3407,7 @@ async function boot() {
     const mana = hf[8], maxMana = Math.max(1, hf[9]), shield = hf[10];
     const flasks = hu[11], statPts = hu[12], skillPts = hu[13];
     const mask = hu[18], wk = hu[19] & 3;
+    lastBossKills = hu[28] >>> 0;
     const lootCnt = hu[30], allyHpPct = hu[31], allyDowned = hu[32] !== 0;
 
     if (lvl > prevArpgLevel) audio.dispatchEvents(new Float32Array([18, 0, 0, 1.0]), 1);
@@ -3055,6 +3537,11 @@ async function boot() {
     if (document.activeElement && document.activeElement.tagName === "INPUT") return;
     audio.unlock();
     keys.add(e.code);
+    if (e.code === "F1") {
+      e.preventDefault();
+      setLabOpen(!labOpen);
+      return;
+    }
     if (e.code === "KeyI" || e.code === "KeyC" || e.code === "KeyK") {
       setDrawerOpen(!drawerOpen);
       return;
@@ -3116,37 +3603,28 @@ async function boot() {
       ctx, uView, sortedScratch, copiedInst, lView, counts, offsets,
       emView, copiedEmitters, boneView, copiedBones, sdfView, copiedSdfs, iView,
     );
+    updateBossAndMinimap(iView, copiedInst);
   };
 
   const syncDynamicMeshes = (gameHandle, isCoop = false) => {
     const fn = isCoop ? ex.pora_web_coop_copy_dynamic_meshes : ex.pora_web_copy_dynamic_meshes;
-    if (typeof fn !== "function") return;
-    if (meshPool.meshCount >= 27) {
-      // Wave 9 non-contiguous dynamic vertex updates: HERO_CAPE_XPBD (5) + SWAYING_GRASS_REEDS (20)
-      const cape = meshPool.ranges[5];
-      const grass = meshPool.ranges[20];
-      const totalReq = cape.vertexCount + grass.vertexCount;
-      if (totalReq === 0 || totalReq > dynMaxVerts) return;
-      const nVerts = fn(gameHandle, dynVPtr, totalReq * 8) >>> 0;
-      if (nVerts > 0) {
-        const dynView = new Float32Array(ex.memory.buffer, dynVPtr, nVerts * 8);
-        const capeN = Math.min(cape.vertexCount, nVerts);
-        if (capeN > 0) {
-          device.queue.writeBuffer(meshPool.vBuf, cape.firstVertex * 32, dynView.subarray(0, capeN * 8));
-        }
-        const grassN = Math.min(grass.vertexCount, Math.max(0, nVerts - capeN));
-        if (grassN > 0) {
-          device.queue.writeBuffer(meshPool.vBuf, grass.firstVertex * 32, dynView.subarray(capeN * 8, (capeN + grassN) * 8));
-        }
-      }
-      return;
-    }
-    if (meshPool.meshCount <= DYN_MESH_START) return;
-    const nVerts = fn(gameHandle, dynVPtr, DYN_MESH_VERTS * 8) >>> 0;
+    if (typeof fn !== "function" || meshPool.meshCount <= W9_MESH_GRASS_ID) return;
+    // Wave 9 non-contiguous dynamic vertex patching: HERO_CAPE_XPBD (5, 96v) + SWAYING_GRASS_REEDS (20, 448v)
+    const cape = meshPool.ranges[W9_MESH_CAPE_ID];
+    const grass = meshPool.ranges[W9_MESH_GRASS_ID];
+    const totalReq = cape.vertexCount + grass.vertexCount;
+    if (totalReq === 0 || totalReq > dynMaxVerts) return;
+    const nVerts = fn(gameHandle, dynVPtr, totalReq * 8) >>> 0;
     if (nVerts > 0) {
-      const byteOffset = meshPool.ranges[DYN_MESH_START].firstVertex * 32;
       const dynView = new Float32Array(ex.memory.buffer, dynVPtr, nVerts * 8);
-      device.queue.writeBuffer(meshPool.vBuf, byteOffset, dynView);
+      const capeN = Math.min(cape.vertexCount, nVerts);
+      if (capeN > 0) {
+        device.queue.writeBuffer(meshPool.vBuf, meshPool.capeVertOff * 32, dynView.subarray(0, capeN * 8));
+      }
+      const grassN = Math.min(grass.vertexCount, Math.max(0, nVerts - capeN));
+      if (grassN > 0) {
+        device.queue.writeBuffer(meshPool.vBuf, meshPool.folVertOff * 32, dynView.subarray(capeN * 8, (capeN + grassN) * 8));
+      }
     }
   };
 
@@ -3217,9 +3695,11 @@ async function boot() {
       hasTsrMotion: Boolean(backend.hasTsrMotion),
       naniteClusterCount: meshPool.naniteClusterCount || 0,
       nbSvtVramKb: backend.nbSvtVramKb || 0,
+      nbSvtMaterials: svtAtlas?.nbMatCount || 16,
       hasGpuSkinning: Boolean(backend.hasGpuSkinning),
       hasRtSdfPass: Boolean(backend.hasRtSdfPass),
       rtMode: backend.lastCompetitiveMode ? 0 : (backend.rtMode || 0),
+      ...readEngineLabTelemetry(),
     };
     return;
   }
@@ -3519,6 +3999,12 @@ async function boot() {
     setLocation: (id) => setBiome(id),
     setWeapon: (wk) => setWeapon(wk),
   };
+  window.__PORA_ENGINE_LAB = {
+    setOpen: (v) => setLabOpen(v),
+    blastPillar: () => { pendingEngineLabBits |= 2; },
+    respawnCamp: () => { pendingEngineLabBits |= 4; backend.resetHistory?.(0); },
+    getTelemetry: () => readEngineLabTelemetry(),
+  };
   window.__PORA_COOP = {
     getSnapshot: () => getCoopSnapshot(),
     getNetState: () => netState,
@@ -3656,7 +4142,8 @@ async function boot() {
     } else {
       const mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
       const mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
-      const dash = keys.has("Space") ? 1 : 0;
+      const dash = (keys.has("Space") ? 1 : 0) | pendingEngineLabBits;
+      pendingEngineLabBits = 0;
       if (arpgHandle !== 0n) {
         const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
         const arpgBtns = collectArpgButtons();
@@ -3684,6 +4171,7 @@ async function boot() {
         setText("h-lights", String(sView[6]));
         setText("h-hp", String(sView[7]));
         syncArpgHud(fpsVal > 0 ? (1000 / fpsVal) : 0);
+        syncEngineLabTelemetry();
         fpsFrames = 0;
         fpsLast = now;
       }

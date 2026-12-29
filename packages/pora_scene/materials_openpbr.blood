@@ -761,12 +761,59 @@ pub const OPENPBR_ANISO_STEEL: OpenPbrMaterial = OpenPbrMaterial {
     sheen_weight: 0.0f32, ao_cavity_strength: 0.78f32,
 }
 
-pub const OPENPBR_HERO_PLATE: OpenPbrMaterial = OPENPBR_CERAMITE_ARMOR
-pub const OPENPBR_WOVEN_CLOAK: OpenPbrMaterial = OPENPBR_TATTERED_CRIMSON_CLOTH
-pub const OPENPBR_CREATURE_FLESH: OpenPbrMaterial = OPENPBR_BLIGHT_CHITIN
-pub const OPENPBR_VOLCANIC_CRUST: OpenPbrMaterial = OPENPBR_MOLTEN_MAGMA
-pub const OPENPBR_BIOLUM_OBSIDIAN: OpenPbrMaterial = OPENPBR_BIOLUMINESCENT_JADE
-pub const OPENPBR_CAMPFIRE_EMBER: OpenPbrMaterial = OPENPBR_BRAZIER_EMBER
+pub const OPENPBR_HERO_PLATE: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .CeramiteArmor, svt_asset_id: 8u8,
+    albedo: pora_math.Vec3 { x: 0.14f32, y: 0.16f32, z: 0.21f32 },
+    roughness: 0.26f32, metallic: 0.86f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.38f32, coat_roughness: 0.11f32, puddle_mask: 0.0f32, puddle_roughness: 0.12f32,
+    sheen_weight: 0.0f32, ao_cavity_strength: 0.86f32,
+}
+
+pub const OPENPBR_WOVEN_CLOAK: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .TatteredCrimsonCloth, svt_asset_id: 9u8,
+    albedo: pora_math.Vec3 { x: 0.26f32, y: 0.032f32, z: 0.042f32 },
+    roughness: 0.86f32, metallic: 0.0f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.0f32, coat_roughness: 0.60f32, puddle_mask: 0.05f32, puddle_roughness: 0.40f32,
+    sheen_weight: 0.65f32, ao_cavity_strength: 0.78f32,
+}
+
+pub const OPENPBR_CREATURE_FLESH: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .BlightChitin, svt_asset_id: 10u8,
+    albedo: pora_math.Vec3 { x: 0.18f32, y: 0.11f32, z: 0.11f32 },
+    roughness: 0.54f32, metallic: 0.05f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.22f32, coat_roughness: 0.26f32, puddle_mask: 0.0f32, puddle_roughness: 0.24f32,
+    sheen_weight: 0.10f32, ao_cavity_strength: 0.86f32,
+}
+
+pub const OPENPBR_VOLCANIC_CRUST: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .ObsidianMonolith, svt_asset_id: 11u8,
+    albedo: pora_math.Vec3 { x: 0.045f32, y: 0.038f32, z: 0.042f32 },
+    roughness: 0.68f32, metallic: 0.22f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.12f32, coat_roughness: 0.28f32, puddle_mask: 0.0f32, puddle_roughness: 0.22f32,
+    sheen_weight: 0.0f32, ao_cavity_strength: 0.94f32,
+}
+
+pub const OPENPBR_BIOLUM_OBSIDIAN: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .ObsidianMonolith, svt_asset_id: 12u8,
+    albedo: pora_math.Vec3 { x: 0.025f32, y: 0.034f32, z: 0.044f32 },
+    roughness: 0.14f32, metallic: 0.18f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.82f32, coat_roughness: 0.05f32, puddle_mask: 0.35f32, puddle_roughness: 0.06f32,
+    sheen_weight: 0.0f32, ao_cavity_strength: 0.88f32,
+}
+
+pub const OPENPBR_CAMPFIRE_EMBER: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .BrazierEmber, svt_asset_id: 13u8,
+    albedo: pora_math.Vec3 { x: 0.14f32, y: 0.10f32, z: 0.08f32 },
+    roughness: 0.80f32, metallic: 0.0f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.0f32, coat_roughness: 0.50f32, puddle_mask: 0.0f32, puddle_roughness: 0.40f32,
+    sheen_weight: 0.0f32, ao_cavity_strength: 0.92f32,
+}
 pub const OPENPBR_RUNIC_ALLOY: OpenPbrMaterial = OPENPBR_TARNISHED_BRONZE
 pub const OPENPBR_SPELL_VFX: OpenPbrMaterial = OPENPBR_PLASMA_TRAIL
 

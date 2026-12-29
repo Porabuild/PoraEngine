@@ -15,16 +15,21 @@
   </script>
   <style>
     :root {
-      --obsidian: rgba(11, 10, 14, 0.88);
-      --obsidian-deep: rgba(7, 6, 10, 0.94);
+      --obsidian: rgba(10, 9, 13, 0.90);
+      --obsidian-deep: rgba(5, 4, 8, 0.96);
+      --iron-light: #4b4642;
+      --iron-mid: #232024;
+      --iron-dark: #0c0a0e;
       --bronze: #8b6a3b;
-      --bronze-bright: #c89d56;
+      --bronze-bright: #d4a75c;
+      --bronze-dark: #4f381b;
       --amber: #e8942c;
       --amber-glow: rgba(232, 148, 44, 0.55);
       --crimson: #c81e2f;
-      --crimson-dark: #4b0912;
+      --crimson-bright: #ef4444;
+      --crimson-dark: #420710;
       --sapphire: #2d7ff9;
-      --sapphire-dark: #0a224d;
+      --sapphire-dark: #07193d;
       --aegis: #7dd3fc;
       --rarity-0: #9ca3af;
       --rarity-1: #3b82f6;
@@ -138,23 +143,113 @@
     #coop-msg { font-size: 10px; color: var(--muted); margin-top: 4px; min-height: 12px; }
 
     /* =====================================================================
-       Top-Right World, Weapon, Quality & Nanite Diagnostics Bar
+       Top-Center Ornate Gothic World Boss Health Bar
+       ===================================================================== */
+    #boss-hp-bar {
+      display: none; position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+      z-index: 22; width: min(500px, calc(100vw - 980px)); min-width: 340px;
+      pointer-events: none; flex-direction: column; align-items: center; gap: 4px;
+    }
+    #boss-hp-bar.active { display: flex; }
+    .boss-header {
+      width: 100%; display: flex; align-items: baseline; justify-content: center; gap: 10px;
+      text-shadow: 0 2px 6px #000, 0 0 14px rgba(0, 0, 0, 0.92);
+    }
+    #boss-name {
+      font-family: var(--font-display); font-size: 13.5px; font-weight: 700;
+      letter-spacing: 0.14em; color: #f6e1b8; text-transform: uppercase;
+      background: linear-gradient(180deg, #fff1cf 0%, #d9a857 65%, #9d6a2b 100%);
+      -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+      filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.95));
+    }
+    #boss-sub {
+      font-family: var(--font-display); font-size: 9px; font-weight: 700;
+      letter-spacing: 0.11em; color: #f5b3a0; text-transform: uppercase; opacity: 0.92;
+      white-space: nowrap;
+    }
+    .boss-bar-assembly {
+      position: relative; width: 100%; display: flex; align-items: center;
+    }
+    .boss-endcap {
+      width: 28px; height: 28px; flex-shrink: 0; z-index: 3;
+      filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.88));
+    }
+    .boss-endcap.left { margin-right: -10px; }
+    .boss-endcap.right { margin-left: -10px; transform: scaleX(-1); }
+    .boss-trough {
+      position: relative; flex: 1; height: 18px; border-radius: 2px; overflow: hidden;
+      background: linear-gradient(180deg, #070508 0%, #16090c 55%, #060407 100%);
+      border-top: 2px solid #9d7740; border-bottom: 2px solid #6c4d24;
+      box-shadow: inset 0 2px 7px rgba(0, 0, 0, 0.95), 0 0 0 1px #060508, 0 8px 24px rgba(0, 0, 0, 0.78);
+    }
+    #boss-hp-bar.hit .boss-trough {
+      border-color: #f97316;
+      box-shadow: inset 0 2px 7px rgba(0, 0, 0, 0.85), 0 0 18px rgba(239, 68, 68, 0.85);
+    }
+    #boss-hp-fill {
+      position: relative; height: 100%; width: 100%;
+      background: linear-gradient(180deg, #ff784f 0%, #dc2626 24%, #8f0f1e 66%, #45060f 100%);
+      box-shadow: inset 0 1px 0 rgba(255, 224, 170, 0.45), 0 0 14px rgba(220, 38, 38, 0.55);
+      transition: width 0.16s ease-out;
+    }
+    #boss-hp-fill::after {
+      content: ""; position: absolute; inset: 0;
+      background: linear-gradient(105deg, transparent 0%, rgba(255, 190, 110, 0.22) 38%, rgba(255, 110, 50, 0.42) 50%, transparent 64%);
+      background-size: 220% 100%;
+      animation: moltenSheen 3.6s linear infinite;
+    }
+    @keyframes moltenSheen {
+      0% { background-position: 180% 0; }
+      100% { background-position: -60% 0; }
+    }
+    .boss-filigree-notch {
+      position: absolute; top: 0; bottom: 0; width: 1px; z-index: 2; pointer-events: none;
+      background: linear-gradient(180deg, rgba(212, 167, 92, 0.55), rgba(0, 0, 0, 0.65), rgba(212, 167, 92, 0.35));
+    }
+
+    /* =====================================================================
+       Top-Right Compact Controls + Circular Dark-Gothic Minimap Bezel
        ===================================================================== */
     #hud-top-right {
       position: fixed; top: 14px; right: 14px; z-index: 20;
-      display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 640px;
+      display: flex; flex-direction: row; align-items: flex-start; gap: 12px;
     }
-    #scene-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+    #top-right-controls {
+      display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 470px;
+    }
+    @media (max-width: 1440px) {
+      #hud-top-right { flex-direction: column-reverse; align-items: flex-end; gap: 8px; }
+      #top-right-controls { max-width: 440px; }
+    }
+    #minimap-wrap {
+      position: relative; width: 164px; height: 164px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center;
+      filter: drop-shadow(0 10px 26px rgba(0, 0, 0, 0.82));
+    }
+    #minimap-canvas {
+      width: 140px; height: 140px; border-radius: 50%; display: block;
+      background: radial-gradient(circle at 46% 42%, rgba(20, 17, 26, 0.86), rgba(7, 6, 11, 0.94) 82%);
+      box-shadow: inset 0 0 18px rgba(0, 0, 0, 0.92), inset 0 1px 0 rgba(255, 224, 172, 0.14);
+    }
+    #minimap-bezel-svg {
+      position: absolute; inset: 0; width: 164px; height: 164px; pointer-events: none; z-index: 3;
+    }
+    #minimap-sheen {
+      position: absolute; width: 140px; height: 140px; border-radius: 50%; pointer-events: none; z-index: 2;
+      background: radial-gradient(circle at 30% 24%, rgba(255, 240, 210, 0.12) 0%, transparent 40%),
+                  radial-gradient(circle at 50% 50%, transparent 62%, rgba(0, 0, 0, 0.52) 100%);
+    }
+    #scene-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
     .seg-group {
-      display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 5px;
+      display: inline-flex; align-items: center; gap: 2px; padding: 2.5px; border-radius: 5px;
     }
     .seg-label {
-      font-family: var(--font-display); font-size: 9px; letter-spacing: 0.08em;
-      text-transform: uppercase; color: #b79c71; padding: 0 5px 0 4px;
+      font-family: var(--font-display); font-size: 8.5px; letter-spacing: 0.08em;
+      text-transform: uppercase; color: #b79c71; padding: 0 4px;
     }
     .seg-btn {
       background: transparent; color: #c7beb0; border: 1px solid transparent;
-      border-radius: 3px; padding: 3px 7px; font-size: 10.5px; font-weight: 600;
+      border-radius: 3px; padding: 2.5px 6px; font-size: 10px; font-weight: 600;
       cursor: pointer; white-space: nowrap; transition: background 0.12s, color 0.12s, border-color 0.12s;
     }
     .seg-btn:hover { background: rgba(200, 157, 86, 0.14); color: #fff; }
@@ -163,14 +258,15 @@
       border-color: var(--bronze-bright); color: #fff6e0;
     }
     #telemetry-strip {
-      display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 5px;
-      font-size: 10.5px; font-variant-numeric: tabular-nums; color: #cbbda7;
+      display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 5px;
+      padding: 3.5px 7px; border-radius: 5px;
+      font-size: 10px; font-variant-numeric: tabular-nums; color: #cbbda7;
     }
     #telemetry-strip strong { color: #f6e7c8; }
     #telemetry-strip .sep { color: rgba(139, 106, 59, 0.55); }
-    #diag-toggle-btn { padding: 2px 6px; font-size: 9.5px; }
+    #diag-toggle-btn, #lab-toggle-btn { padding: 2px 5.5px; font-size: 9px; }
     #diag {
-      display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px; max-width: 560px;
+      display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px; max-width: 470px;
     }
     #diag.collapsed { display: none; }
     #diag button {
@@ -184,78 +280,168 @@
     }
 
     /* =====================================================================
-       Bottom-Center Gothic Action Cluster (Globes + 6-Slot Hotbar + XP)
+       Collapsible "Engine Lab (F1)" Live Tech Inspector
+       ===================================================================== */
+    #engine-lab-panel {
+      display: none; width: 320px; border-radius: 7px; padding: 10px 11px;
+      font-size: 10.5px; color: #e5dccb; font-variant-numeric: tabular-nums;
+    }
+    #engine-lab-panel.open { display: block; }
+    .lab-hdr {
+      display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid rgba(139, 106, 59, 0.36); padding-bottom: 6px; margin-bottom: 7px;
+    }
+    .lab-title {
+      font-family: var(--font-display); font-size: 10.5px; font-weight: 700;
+      letter-spacing: 0.09em; text-transform: uppercase; color: #f6ddb0;
+    }
+    .lab-grid { display: flex; flex-direction: column; gap: 5px; }
+    .lab-row {
+      background: rgba(0, 0, 0, 0.42); border: 1px solid rgba(139, 106, 59, 0.24);
+      border-radius: 4px; padding: 5px 7px;
+    }
+    .lab-k {
+      font-family: var(--font-display); font-size: 9px; letter-spacing: 0.07em;
+      text-transform: uppercase; color: #c4a778; display: flex; justify-content: space-between; align-items: center;
+    }
+    .lab-v { font-size: 10.5px; color: #f4eee1; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .lab-pill {
+      display: inline-block; padding: 1px 5px; border-radius: 3px; font-family: var(--font-ui);
+      font-size: 8.5px; font-weight: 700; letter-spacing: 0.04em;
+      background: rgba(52, 211, 153, 0.16); border: 1px solid rgba(52, 211, 153, 0.45); color: #6ee7b7;
+    }
+    .lab-pill.off { background: rgba(107, 114, 128, 0.16); border-color: rgba(107, 114, 128, 0.45); color: #9ca3af; }
+    .lab-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+    .lab-btn {
+      flex: 1; min-width: 68px; padding: 4px 6px; border-radius: 3px; cursor: pointer;
+      background: linear-gradient(180deg, rgba(44, 34, 24, 0.95), rgba(20, 16, 14, 0.95));
+      color: #f0e4ce; border: 1px solid rgba(139, 106, 59, 0.56);
+      font-size: 9.5px; font-weight: 600; white-space: nowrap;
+    }
+    .lab-btn:hover { border-color: var(--amber); color: #fff; }
+    .lab-btn.active {
+      background: linear-gradient(180deg, rgba(168, 108, 30, 0.72), rgba(92, 52, 12, 0.85));
+      border-color: var(--bronze-bright); color: #fff8e7;
+    }
+    .lab-btn.danger {
+      background: linear-gradient(180deg, rgba(127, 29, 29, 0.88), rgba(60, 10, 16, 0.92));
+      border-color: rgba(248, 113, 113, 0.55); color: #fee2e2;
+    }
+    .lab-btn.danger:hover { border-color: #f87171; color: #fff; }
+
+    /* =====================================================================
+       Bottom-Center Sculpted Gothic Action Bar (Winged Globes + Ornate Frame)
        ===================================================================== */
     #arpg-bottom-bar {
-      position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 25;
+      position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); z-index: 25;
       display: flex; align-items: flex-end; gap: 0; pointer-events: none;
     }
     #arpg-bottom-bar > * { pointer-events: auto; }
 
+    .globe-pedestal {
+      position: relative; width: 124px; height: 124px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center;
+      filter: drop-shadow(0 12px 26px rgba(0, 0, 0, 0.86));
+    }
+    .gargoyle-wing {
+      position: absolute; bottom: -2px; width: 66px; height: 122px; pointer-events: none; z-index: 1;
+      filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.88));
+    }
+    .gargoyle-wing.left { left: -44px; }
+    .gargoyle-wing.right { right: -44px; transform: scaleX(-1); }
+
     .globe-shell {
-      position: relative; width: 104px; height: 104px; border-radius: 50%; flex-shrink: 0;
-      padding: 5px;
-      background: radial-gradient(circle at 50% 35%, #2b221a, #0e0b0d 72%);
+      position: relative; width: 118px; height: 118px; border-radius: 50%; flex-shrink: 0;
+      padding: 6px; z-index: 3;
+      background: radial-gradient(circle at 48% 30%, #3d332c, #120e12 68%, #070508 100%);
       border: 2px solid var(--bronze-bright);
-      box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.9), 0 8px 26px rgba(0, 0, 0, 0.72), 0 0 0 2px rgba(0, 0, 0, 0.82);
+      box-shadow: inset 0 3px 12px rgba(0, 0, 0, 0.96), inset 0 -2px 6px rgba(212, 167, 92, 0.22), 0 0 0 2px #08060a, 0 0 0 3px rgba(75, 58, 33, 0.72);
+    }
+    .globe-bezel-svg {
+      position: absolute; inset: -6px; width: calc(100% + 12px); height: calc(100% + 12px);
+      pointer-events: none; z-index: 5;
     }
     .globe-glass {
       position: relative; width: 100%; height: 100%; border-radius: 50%; overflow: hidden;
-      background: radial-gradient(circle at 50% 50%, #160c10, #050407);
-      border: 1px solid rgba(255, 224, 178, 0.16);
+      background: radial-gradient(circle at 46% 38%, #1d0c12 0%, #090509 66%, #020103 100%);
+      box-shadow: inset 0 8px 22px rgba(0, 0, 0, 0.95), inset 0 -6px 16px rgba(0, 0, 0, 0.82);
+      border: 1px solid rgba(255, 226, 178, 0.22);
+    }
+    #mana-globe .globe-glass {
+      background: radial-gradient(circle at 46% 38%, #0a1834 0%, #050a18 66%, #020308 100%);
     }
     .globe-liquid {
       position: absolute; left: 0; right: 0; bottom: 0; height: 100%;
       transition: height 0.16s ease-out;
     }
+    .globe-liquid::before {
+      content: ""; position: absolute; left: -12%; right: -12%; top: -5px; height: 11px;
+      border-radius: 50%; pointer-events: none;
+      animation: meniscusWave 3.2s ease-in-out infinite alternate;
+    }
+    @keyframes meniscusWave {
+      0% { transform: translateX(-4%) scaleY(0.85); opacity: 0.85; }
+      100% { transform: translateX(4%) scaleY(1.18); opacity: 1; }
+    }
     #hp-liquid {
-      background: radial-gradient(circle at 38% 22%, #ef4444 0%, #b91c1c 48%, #5e0814 100%);
-      box-shadow: inset 0 8px 18px rgba(255, 130, 120, 0.35);
+      background: radial-gradient(circle at 36% 24%, #ff6b63 0%, #dc1e2e 32%, #8e0d1d 68%, #3a040c 100%);
+      box-shadow: inset 0 12px 24px rgba(255, 160, 140, 0.42), inset 0 -10px 22px rgba(25, 0, 4, 0.72);
+    }
+    #hp-liquid::before {
+      background: radial-gradient(ellipse at 50% 50%, rgba(255, 200, 185, 0.88) 0%, rgba(248, 82, 74, 0.62) 48%, transparent 78%);
     }
     #mana-liquid {
-      background: radial-gradient(circle at 38% 22%, #60a5fa 0%, #1d4ed8 52%, #0a1b47 100%);
-      box-shadow: inset 0 8px 18px rgba(147, 197, 253, 0.35);
+      background: radial-gradient(circle at 36% 24%, #7dd3fc 0%, #2563eb 34%, #102a78 68%, #040d2a 100%);
+      box-shadow: inset 0 12px 24px rgba(173, 224, 255, 0.44), inset 0 -10px 22px rgba(3, 8, 28, 0.76);
+    }
+    #mana-liquid::before {
+      background: radial-gradient(ellipse at 50% 50%, rgba(215, 245, 255, 0.90) 0%, rgba(78, 162, 255, 0.64) 48%, transparent 78%);
     }
     .globe-shine {
-      position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
-      background: radial-gradient(circle at 32% 24%, rgba(255, 255, 255, 0.28) 0%, transparent 34%),
-                  linear-gradient(180deg, rgba(255, 255, 255, 0.08), transparent 45%, rgba(0, 0, 0, 0.45));
+      position: absolute; inset: 0; border-radius: 50%; pointer-events: none; z-index: 3;
+      background:
+        radial-gradient(ellipse 36% 22% at 29% 21%, rgba(255, 255, 255, 0.66) 0%, rgba(255, 255, 255, 0.14) 55%, transparent 100%),
+        radial-gradient(circle at 26% 18%, rgba(255, 255, 255, 0.34) 0%, transparent 40%),
+        radial-gradient(ellipse 46% 18% at 62% 88%, rgba(255, 210, 175, 0.18) 0%, transparent 78%),
+        radial-gradient(circle at 50% 50%, transparent 58%, rgba(0, 0, 0, 0.58) 92%, rgba(0, 0, 0, 0.85) 100%);
+    }
+    .globe-specular-arc {
+      position: absolute; top: 8px; left: 10px; width: 46px; height: 42px;
+      pointer-events: none; z-index: 4; opacity: 0.9;
     }
     .globe-readout {
-      position: absolute; inset: 0; display: flex; flex-direction: column;
+      position: absolute; inset: 0; z-index: 4; display: flex; flex-direction: column;
       align-items: center; justify-content: center; text-align: center;
-      pointer-events: none; text-shadow: 0 1px 4px #000, 0 0 8px #000;
+      pointer-events: none; text-shadow: 0 2px 5px #000, 0 0 10px #000;
     }
-    .globe-val { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; color: #fff; line-height: 1.05; }
-    .globe-lbl { font-family: var(--font-display); font-size: 8.5px; letter-spacing: 0.12em; color: rgba(255,244,225,0.8); margin-top: 2px; }
+    .globe-val { font-size: 14.5px; font-weight: 700; font-variant-numeric: tabular-nums; color: #fffaf0; line-height: 1.05; }
+    .globe-lbl { font-family: var(--font-display); font-size: 8px; letter-spacing: 0.16em; color: rgba(255, 238, 206, 0.86); margin-top: 2px; }
     #shield-rim {
-      position: absolute; inset: -4px; border-radius: 50%; pointer-events: none;
+      position: absolute; inset: -5px; border-radius: 50%; pointer-events: none; z-index: 6;
       border: 3px solid transparent; opacity: 0; transition: opacity 0.18s ease;
     }
     #shield-rim.active {
       opacity: 1; border-color: #7dd3fc;
-      box-shadow: 0 0 16px rgba(125, 211, 252, 0.85), inset 0 0 10px rgba(125, 211, 252, 0.45);
+      box-shadow: 0 0 18px rgba(125, 211, 252, 0.90), inset 0 0 12px rgba(125, 211, 252, 0.48);
     }
-    #shield-val { font-size: 9px; color: #bae6fd; font-weight: 700; margin-top: 1px; min-height: 11px; }
-
-    #flask-btn {
-      position: absolute; right: -10px; bottom: 0; z-index: 5;
-      width: 34px; height: 42px; border-radius: 6px; padding: 3px 2px;
-      display: flex; flex-direction: column; align-items: center; justify-content: space-between;
-      cursor: pointer; background: linear-gradient(180deg, #2d1418, #12080b);
-      border: 1px solid var(--bronze-bright); color: #fde68a;
-      box-shadow: 0 4px 10px rgba(0, 0, 0, 0.7);
-    }
-    #flask-btn:hover { border-color: #f87171; }
-    #flask-btn.empty { filter: grayscale(0.85) brightness(0.6); }
-    .flask-key { font-size: 9px; font-weight: 700; color: #f6e2bb; line-height: 1; }
-    .flask-pips { display: flex; gap: 2px; }
-    .flask-pip { width: 6px; height: 10px; border-radius: 2px; background: #2d1f21; border: 1px solid rgba(255,255,255,0.18); }
-    .flask-pip.filled { background: linear-gradient(180deg, #f87171, #991b1b); box-shadow: 0 0 5px rgba(239, 68, 68, 0.65); }
+    #shield-val { font-size: 8.5px; color: #bae6fd; font-weight: 700; margin-top: 1px; min-height: 11px; }
 
     #hotbar-deck {
-      margin: 0 -10px 4px; padding: 9px 20px 8px; border-radius: 8px;
-      display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 392px;
+      position: relative; margin: 0 -14px 8px; padding: 9px 24px 9px; border-radius: 6px; z-index: 2;
+      display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 472px;
+      background: linear-gradient(180deg, rgba(28, 24, 30, 0.95) 0%, rgba(12, 10, 15, 0.96) 52%, rgba(7, 6, 9, 0.98) 100%);
+      border-top: 2px solid #b58947; border-bottom: 2px solid #593e1d;
+      border-left: 1px solid rgba(139, 106, 59, 0.5); border-right: 1px solid rgba(139, 106, 59, 0.5);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 224, 170, 0.24),
+        inset 0 -2px 8px rgba(0, 0, 0, 0.86),
+        0 0 0 1px #060508,
+        0 14px 36px rgba(0, 0, 0, 0.84);
+    }
+    #hotbar-deck::before {
+      content: ""; position: absolute; left: 22px; right: 22px; top: -5px; height: 4px;
+      border-radius: 2px; pointer-events: none;
+      background: linear-gradient(90deg, transparent, #8e6935 16%, #e1b86d 50%, #8e6935 84%, transparent);
     }
     #hotbar-top-meta {
       width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -263,9 +449,10 @@
     #lvl-badge {
       display: inline-flex; align-items: center; gap: 5px;
       padding: 2px 8px; border-radius: 3px; cursor: pointer;
-      background: linear-gradient(180deg, rgba(64, 42, 18, 0.92), rgba(22, 15, 10, 0.92));
+      background: linear-gradient(180deg, rgba(72, 48, 22, 0.94), rgba(22, 14, 9, 0.96));
       border: 1px solid var(--bronze-bright); font-family: var(--font-display);
-      font-size: 10.5px; font-weight: 700; color: #fde68a; letter-spacing: 0.05em;
+      font-size: 10.5px; font-weight: 700; color: #fde68a; letter-spacing: 0.06em;
+      box-shadow: inset 0 1px 0 rgba(255, 230, 170, 0.25);
     }
     #unspent-badge {
       display: none; padding: 1px 6px; border-radius: 10px;
@@ -275,37 +462,61 @@
     }
     @keyframes pulseAmber { from { box-shadow: 0 0 4px rgba(245, 158, 11, 0.45); } to { box-shadow: 0 0 12px rgba(251, 191, 36, 0.95); } }
     #xp-bar-wrap {
-      flex: 1; height: 8px; border-radius: 4px; position: relative;
-      background: rgba(0, 0, 0, 0.78); border: 1px solid rgba(139, 106, 59, 0.56); overflow: hidden;
+      flex: 1; height: 8px; border-radius: 3px; position: relative;
+      background: linear-gradient(180deg, #060508, #141016);
+      border: 1px solid rgba(173, 134, 72, 0.62); overflow: hidden;
+      box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.92);
     }
     #xp-bar-fill {
       height: 100%; width: 0%;
-      background: linear-gradient(90deg, #92400e, #d97706 60%, #fde68a);
-      box-shadow: 0 0 8px rgba(245, 158, 11, 0.55); transition: width 0.16s ease-out;
+      background: linear-gradient(90deg, #78350f, #d97706 60%, #fde68a);
+      box-shadow: 0 0 9px rgba(245, 158, 11, 0.60); transition: width 0.16s ease-out;
     }
-    #btn-drawer { padding: 2px 8px; font-size: 10px; font-family: var(--font-display); letter-spacing: 0.05em; }
+    #btn-drawer { padding: 2px 8px; font-size: 9.5px; font-family: var(--font-display); letter-spacing: 0.05em; }
 
+    #hotbar-slots-row {
+      display: flex; align-items: center; gap: 7px;
+    }
     #skill-hotbar { display: flex; gap: 6px; align-items: center; }
+    .hotbar-divider {
+      width: 2px; height: 42px; flex-shrink: 0; border-radius: 1px;
+      background: linear-gradient(180deg, transparent, #8b6a3b 25%, #d4a75c 50%, #8b6a3b 75%, transparent);
+      opacity: 0.72;
+    }
     .skill-slot {
-      position: relative; width: 52px; height: 52px; border-radius: 5px;
-      background: radial-gradient(circle at 50% 30%, #24202b, #0c0a0f);
-      border: 1.5px solid var(--bronze); color: #f1e6d2; cursor: pointer;
+      position: relative; width: 54px; height: 54px; border-radius: 4px;
+      background:
+        radial-gradient(circle at 50% 28%, rgba(44, 36, 48, 0.95), rgba(10, 8, 14, 0.98) 78%);
+      border: 2px solid #8a6939; color: #f1e6d2; cursor: pointer;
       display: flex; flex-direction: column; align-items: center; justify-content: center;
       overflow: hidden; transition: transform 0.06s ease, border-color 0.1s ease, box-shadow 0.1s ease;
-      box-shadow: inset 0 1px 0 rgba(255, 226, 173, 0.18), 0 3px 10px rgba(0, 0, 0, 0.7);
+      box-shadow:
+        inset 0 0 0 1px rgba(255, 224, 166, 0.16),
+        inset 0 3px 10px rgba(0, 0, 0, 0.72),
+        0 0 0 1px #060508,
+        0 4px 12px rgba(0, 0, 0, 0.78);
     }
-    .skill-slot:hover { border-color: var(--bronze-bright); }
-    .skill-slot.pressed { transform: scale(0.92); border-color: var(--amber); box-shadow: 0 0 14px var(--amber-glow); }
+    .skill-slot::before {
+      content: ""; position: absolute; inset: 1px; border-radius: 2px; pointer-events: none; z-index: 1;
+      border: 1px solid rgba(212, 167, 92, 0.22);
+    }
+    .skill-slot:hover {
+      border-color: var(--bronze-bright);
+      box-shadow: inset 0 0 12px rgba(232, 148, 44, 0.22), 0 0 0 1px #060508, 0 0 14px rgba(212, 167, 92, 0.32);
+    }
+    .skill-slot.pressed { transform: scale(0.93); border-color: var(--amber); box-shadow: 0 0 16px var(--amber-glow); }
     .skill-slot.oom { border-color: #1e3a8a; filter: saturate(0.45) brightness(0.72); }
-    .skill-slot svg { width: 24px; height: 24px; position: relative; z-index: 2; }
-    .skill-slot-name { font-size: 7.5px; color: #c7bba7; position: relative; z-index: 2; margin-top: 1px; letter-spacing: 0.01em; max-width: 48px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .skill-slot svg { width: 32px; height: 32px; position: relative; z-index: 2; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.85)); }
+    .skill-slot-name { font-size: 7px; color: #d8ccb8; position: relative; z-index: 2; margin-top: 0; letter-spacing: 0.03em; max-width: 50px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: uppercase; }
     .skill-key {
-      position: absolute; top: 2px; left: 3px; z-index: 4;
-      font-size: 8.5px; font-weight: 700; color: #f8e3bc; text-shadow: 0 1px 2px #000;
+      position: absolute; top: 2px; left: 3px; z-index: 4; padding: 0 2.5px; border-radius: 2px;
+      background: rgba(5, 4, 8, 0.76); border: 1px solid rgba(200, 157, 86, 0.35);
+      font-size: 7.5px; font-weight: 700; color: #f8e3bc; line-height: 1.25;
+      text-shadow: 0 1px 2px #000;
     }
     .skill-mana {
       position: absolute; top: 2px; right: 3px; z-index: 4;
-      font-size: 8px; font-weight: 700; color: #60a5fa; text-shadow: 0 1px 2px #000;
+      font-size: 7.5px; font-weight: 700; color: #7dd3fc; text-shadow: 0 1px 3px #000;
     }
     .skill-cd-sweep {
       position: absolute; inset: 0; z-index: 3; pointer-events: none; opacity: 0;
@@ -315,6 +526,26 @@
       display: flex; align-items: center; justify-content: center;
       font-size: 13px; font-weight: 800; color: #fff; text-shadow: 0 1px 4px #000, 0 0 8px #000;
     }
+
+    #flask-btn {
+      position: relative; width: 52px; height: 54px; border-radius: 4px; padding: 3px 2px 4px;
+      display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 2px;
+      cursor: pointer; flex-shrink: 0;
+      background: radial-gradient(circle at 50% 30%, #3a141a 0%, #14070a 80%);
+      border: 2px solid var(--bronze-bright); color: #fde68a;
+      box-shadow: inset 0 0 0 1px rgba(255, 210, 150, 0.16), inset 0 3px 10px rgba(0, 0, 0, 0.72), 0 0 0 1px #060508, 0 4px 12px rgba(0, 0, 0, 0.78);
+    }
+    #flask-btn:hover { border-color: #f87171; box-shadow: 0 0 14px rgba(239, 68, 68, 0.42); }
+    #flask-btn.empty { filter: grayscale(0.88) brightness(0.55); }
+    #flask-btn svg { width: 28px; height: 28px; position: relative; z-index: 2; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.9)); }
+    .flask-key {
+      position: absolute; top: 2px; left: 3px; z-index: 4; padding: 0 2.5px; border-radius: 2px;
+      background: rgba(5, 4, 8, 0.78); border: 1px solid rgba(200, 157, 86, 0.4);
+      font-size: 7.5px; font-weight: 700; color: #f6e2bb; line-height: 1.25;
+    }
+    .flask-pips { display: flex; gap: 2.5px; position: relative; z-index: 2; }
+    .flask-pip { width: 8px; height: 5px; border-radius: 1.5px; background: #26191b; border: 1px solid rgba(255, 230, 190, 0.2); }
+    .flask-pip.filled { background: linear-gradient(180deg, #ff8278, #b91c1c); box-shadow: 0 0 5px rgba(239, 68, 68, 0.78); }
 
     /* =====================================================================
        Collapsible Character / Gear / Inventory / 12-Node Skill Tree Drawer
@@ -412,7 +643,7 @@
 
     #controls {
       position: fixed; bottom: 14px; left: 14px; padding: 5px 9px; border-radius: 5px;
-      font-size: 10px; color: #a79e90; z-index: 15; max-width: 280px; line-height: 1.35;
+      font-size: 9.5px; color: #a79e90; z-index: 15; max-width: 235px; line-height: 1.35;
     }
     #error {
       display: none; position: fixed; inset: 0; align-items: center; justify-content: center;
@@ -468,8 +699,65 @@
     </div>
   </div>
 
-  <!-- Top-Right: Location, Weapon, Quality & Nanite Diagnostics -->
+  <!-- Shared SVG defs for sculpted Gothic iron, bronze & glass reliefs -->
+  <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+    <defs>
+      <linearGradient id="g-iron" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#5d5650"/>
+        <stop offset="35%" stop-color="#2a2629"/>
+        <stop offset="72%" stop-color="#141115"/>
+        <stop offset="100%" stop-color="#070508"/>
+      </linearGradient>
+      <linearGradient id="g-bronze" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#f2d28b"/>
+        <stop offset="32%" stop-color="#c39146"/>
+        <stop offset="70%" stop-color="#765225"/>
+        <stop offset="100%" stop-color="#3c2810"/>
+      </linearGradient>
+      <linearGradient id="g-ruby" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#ff9b82"/>
+        <stop offset="45%" stop-color="#dc2626"/>
+        <stop offset="100%" stop-color="#5c0711"/>
+      </linearGradient>
+      <linearGradient id="g-glass-arc" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="rgba(255,255,255,0.88)"/>
+        <stop offset="55%" stop-color="rgba(255,255,255,0.22)"/>
+        <stop offset="100%" stop-color="rgba(255,255,255,0)"/>
+      </linearGradient>
+    </defs>
+  </svg>
+
+  <!-- Top-Center: Ornate Gothic World Boss Health Bar (auto-shown when Boss mesh 14 is alive) -->
+  <div id="boss-hp-bar" class="pora-hud-root" role="status" aria-live="polite">
+    <div class="boss-header">
+      <span id="boss-name">BRIMSTONE COLOSSUS &mdash; ASHEN LORD</span>
+      <span id="boss-sub">WORLD BOSS &middot; ACTIVE</span>
+    </div>
+    <div class="boss-bar-assembly">
+      <svg class="boss-endcap left" viewBox="0 0 28 28" aria-hidden="true">
+        <polygon points="14,1 27,14 14,27 1,14" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.8"/>
+        <polygon points="14,5 22,14 14,23 6,14" fill="url(#g-bronze)" opacity="0.5"/>
+        <polygon points="14,8 19,14 14,20 9,14" fill="url(#g-ruby)" stroke="#fde68a" stroke-width="0.7"/>
+        <path d="M1,14 L6,10 M1,14 L6,18" stroke="#c39146" stroke-width="1.3"/>
+      </svg>
+      <div class="boss-trough">
+        <div id="boss-hp-fill"></div>
+        <span class="boss-filigree-notch" style="left:25%"></span>
+        <span class="boss-filigree-notch" style="left:50%"></span>
+        <span class="boss-filigree-notch" style="left:75%"></span>
+      </div>
+      <svg class="boss-endcap right" viewBox="0 0 28 28" aria-hidden="true">
+        <polygon points="14,1 27,14 14,27 1,14" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.8"/>
+        <polygon points="14,5 22,14 14,23 6,14" fill="url(#g-bronze)" opacity="0.5"/>
+        <polygon points="14,8 19,14 14,20 9,14" fill="url(#g-ruby)" stroke="#fde68a" stroke-width="0.7"/>
+        <path d="M1,14 L6,10 M1,14 L6,18" stroke="#c39146" stroke-width="1.3"/>
+      </svg>
+    </div>
+  </div>
+
+  <!-- Top-Right: Compact Controls + Circular Dark-Gothic Compass Minimap -->
   <div id="hud-top-right" class="pora-hud-root">
+    <div id="top-right-controls">
     <div id="scene-controls" class="pora-hud-root">
       <div id="biome-toggle" class="seg-group bezel" role="group" aria-label="Location">
         <span class="seg-label">Realm</span>
@@ -498,7 +786,54 @@
       <span>Lights <strong id="h-lights">0</strong></span><span class="sep">|</span>
       <span>Loot <strong id="h-loot">0</strong></span><span class="sep">|</span>
       <span id="h-gpu-ms">0.0 ms</span>
+      <button id="lab-toggle-btn" type="button" class="g-btn subtle">Lab [F1]</button>
       <button id="diag-toggle-btn" type="button" class="g-btn subtle">Diag 0..13</button>
+    </div>
+
+    <div id="engine-lab-panel" class="bezel pora-hud-root" role="region" aria-label="Engine Lab Tech Inspector">
+      <div class="lab-hdr">
+        <span class="lab-title">Engine Lab &middot; Wave 9 Frontier</span>
+        <button id="lab-close-btn" type="button" class="g-btn subtle">Close [F1]</button>
+      </div>
+      <div class="lab-grid">
+        <div class="lab-row">
+          <div class="lab-k"><span>UE 5.9 Nanite VisBuffer</span><span id="lab-nanite-pill" class="lab-pill">LIVE</span></div>
+          <div id="lab-nanite-val" class="lab-v">27 meshes &middot; 0 clusters &middot; 0 tris</div>
+          <div class="lab-actions">
+            <button type="button" class="lab-btn" data-lab-mode="5">5 Clusters</button>
+            <button type="button" class="lab-btn" data-lab-mode="11">11 Tris</button>
+            <button type="button" class="lab-btn" data-lab-mode="12">12 SW/HW</button>
+          </div>
+        </div>
+        <div class="lab-row">
+          <div class="lab-k"><span>8:1 On-GPU NB-SVT</span><span id="lab-nbsvt-pill" class="lab-pill">513 KiB</span></div>
+          <div id="lab-nbsvt-val" class="lab-v">1024&times;512 &middot; 16 organic mats &middot; 32,768 blks</div>
+        </div>
+        <div class="lab-row">
+          <div class="lab-k"><span>Lighting / RT Tier</span><span id="lab-tier-pill" class="lab-pill">ULTRA</span></div>
+          <div class="lab-actions">
+            <button type="button" class="lab-btn active" data-lab-preset="0">UltraAAA</button>
+            <button type="button" class="lab-btn" data-lab-preset="1">Competitive</button>
+            <button type="button" class="lab-btn" data-lab-mode="13">Motion (13)</button>
+          </div>
+        </div>
+        <div class="lab-row">
+          <div class="lab-k"><span>Motion Matching &amp; Foot IK</span><span id="lab-mm-pill" class="lab-pill">LOCO</span></div>
+          <div id="lab-ik-val" class="lab-v">foot_ik_err_m: 0.0000 m</div>
+        </div>
+        <div class="lab-row">
+          <div class="lab-k"><span>XPBD Cape &amp; Wind Foliage</span><span id="lab-dyn-pill" class="lab-pill">ACTIVE</span></div>
+          <div id="lab-dyn-val" class="lab-v">96v Cape (s5) + 448v Reeds (s20) = 544v</div>
+        </div>
+        <div class="lab-row">
+          <div class="lab-k"><span>.ppak Page Pool &amp; WorldPos64</span><span id="lab-world-pill" class="lab-pill">0 PAGES</span></div>
+          <div id="lab-world-val" class="lab-v">sector (0, 0) &middot; intact: 0 &middot; respawns: 0</div>
+          <div class="lab-actions">
+            <button id="btn-lab-blast" type="button" class="lab-btn danger">Blast Pillar</button>
+            <button id="btn-lab-respawn" type="button" class="lab-btn">Respawn Camp</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div id="diag" class="collapsed pora-hud-root">
@@ -516,6 +851,39 @@
       <button data-mode="11">11 Tris</button>
       <button data-mode="12">12 SW/HW</button>
       <button data-mode="13">13 Motion</button>
+    </div>
+    </div>
+
+    <div id="minimap-wrap" class="pora-hud-root" aria-label="Courtyard Minimap">
+      <canvas id="minimap-canvas" width="140" height="140"></canvas>
+      <div id="minimap-sheen"></div>
+      <svg id="minimap-bezel-svg" viewBox="0 0 164 164" aria-hidden="true">
+        <!-- Outer carved iron & bronze compass collar -->
+        <circle cx="82" cy="82" r="76" fill="none" stroke="url(#g-iron)" stroke-width="8"/>
+        <circle cx="82" cy="82" r="79.5" fill="none" stroke="url(#g-bronze)" stroke-width="1.6"/>
+        <circle cx="82" cy="82" r="71.5" fill="none" stroke="url(#g-bronze)" stroke-width="1.8"/>
+        <circle cx="82" cy="82" r="69.5" fill="none" stroke="rgba(0,0,0,0.85)" stroke-width="1.4"/>
+        <!-- 30-degree compass tick marks -->
+        <g stroke="#c39146" stroke-width="1.1" opacity="0.72">
+          <line x1="117" y1="21.4" x2="114.2" y2="26.2"/>
+          <line x1="142.6" y1="47" x2="137.8" y2="49.8"/>
+          <line x1="142.6" y1="117" x2="137.8" y2="114.2"/>
+          <line x1="117" y1="142.6" x2="114.2" y2="137.8"/>
+          <line x1="47" y1="142.6" x2="49.8" y2="137.8"/>
+          <line x1="21.4" y1="117" x2="26.2" y2="114.2"/>
+          <line x1="21.4" y1="47" x2="26.2" y2="49.8"/>
+          <line x1="47" y1="21.4" x2="49.8" y2="26.2"/>
+        </g>
+        <!-- Cardinal N / E / S / W sculpted diamond clasps -->
+        <polygon points="82,0 89,9 82,16 75,9" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.2"/>
+        <polygon points="164,82 155,89 148,82 155,75" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.2"/>
+        <polygon points="82,164 89,155 82,148 75,155" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.2"/>
+        <polygon points="0,82 9,89 16,82 9,75" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.2"/>
+        <text x="82" y="12.2" text-anchor="middle" font-family="Cinzel, Georgia, serif" font-size="8.5" font-weight="700" fill="#fde68a">N</text>
+        <text x="155.5" y="84.8" text-anchor="middle" font-family="Cinzel, Georgia, serif" font-size="7.5" font-weight="700" fill="#d9b97a">E</text>
+        <text x="82" y="159.2" text-anchor="middle" font-family="Cinzel, Georgia, serif" font-size="7.5" font-weight="700" fill="#d9b97a">S</text>
+        <text x="8.5" y="84.8" text-anchor="middle" font-family="Cinzel, Georgia, serif" font-size="7.5" font-weight="700" fill="#d9b97a">W</text>
+      </svg>
     </div>
   </div>
 
@@ -551,30 +919,49 @@
     </div>
   </div>
 
-  <!-- Bottom-Center Gothic Action Cluster -->
+  <!-- Bottom-Center Sculpted Dark-Fantasy Gothic Action Bar -->
   <div id="arpg-bottom-bar" class="pora-hud-root">
-    <!-- Crimson Vitality Globe + Flask -->
-    <div id="hp-globe" class="globe-shell">
-      <div class="globe-glass">
-        <div id="hp-liquid" class="globe-liquid"></div>
-        <div class="globe-shine"></div>
-        <div class="globe-readout">
-          <span id="h-hp-txt" class="globe-val">150/150</span>
-          <span class="globe-lbl">VITALITY</span>
+    <!-- Left Gargoyle Wing Bracket + Crimson Vitality Globe -->
+    <div class="globe-pedestal">
+      <svg class="gargoyle-wing left" viewBox="0 0 66 122" aria-hidden="true">
+        <path d="M58,112 C34,112 16,96 10,72 C5,52 2,34 8,16 C12,6 22,2 28,8 C22,18 22,26 30,24 C23,38 25,49 36,44 C30,58 33,70 46,66 C41,80 46,94 60,100 Z" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.6"/>
+        <path d="M12,18 C22,34 32,58 48,96" stroke="#c39146" stroke-width="1.1" fill="none" opacity="0.65"/>
+        <path d="M8,44 C20,56 32,74 44,102" stroke="#8a6939" stroke-width="1.0" fill="none" opacity="0.65"/>
+        <path d="M12,72 C24,84 36,98 52,108" stroke="#8a6939" stroke-width="1.0" fill="none" opacity="0.65"/>
+        <!-- Horned gargoyle shoulder finial -->
+        <path d="M24,14 L18,2 L28,10 L35,3 L33,16 Z" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.2"/>
+        <circle cx="28" cy="14" r="2" fill="#ef4444"/>
+        <!-- Lower iron claw scroll -->
+        <path d="M28,104 C20,112 18,118 28,120 L58,120 C52,113 44,108 36,108 Z" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.2"/>
+      </svg>
+      <div id="hp-globe" class="globe-shell">
+        <div class="globe-glass">
+          <div id="hp-liquid" class="globe-liquid"></div>
+          <div class="globe-shine"></div>
+          <svg class="globe-specular-arc" viewBox="0 0 46 42" aria-hidden="true">
+            <path d="M8,32 C5,18 14,7 30,6 C20,12 14,20 13,34 Z" fill="url(#g-glass-arc)"/>
+          </svg>
+          <div class="globe-readout">
+            <span id="h-hp-txt" class="globe-val">150/150</span>
+            <span class="globe-lbl">VITALITY</span>
+          </div>
         </div>
+        <svg class="globe-bezel-svg" viewBox="0 0 130 130" aria-hidden="true">
+          <circle cx="65" cy="65" r="60" fill="none" stroke="url(#g-bronze)" stroke-width="2.2" opacity="0.9"/>
+          <circle cx="65" cy="65" r="56.5" fill="none" stroke="rgba(0,0,0,0.85)" stroke-width="1.6"/>
+          <!-- Cardinal Gothic clasps & rivets -->
+          <polygon points="65,0 70,7 65,12 60,7" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.1"/>
+          <polygon points="65,130 70,123 65,118 60,123" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.1"/>
+          <circle cx="23" cy="23" r="2.2" fill="#e1b86d" stroke="#18120c" stroke-width="0.9"/>
+          <circle cx="107" cy="23" r="2.2" fill="#e1b86d" stroke="#18120c" stroke-width="0.9"/>
+          <circle cx="23" cy="107" r="2.2" fill="#e1b86d" stroke="#18120c" stroke-width="0.9"/>
+          <circle cx="107" cy="107" r="2.2" fill="#e1b86d" stroke="#18120c" stroke-width="0.9"/>
+        </svg>
       </div>
-      <button id="flask-btn" type="button" title="Vitality Flask [F]">
-        <span class="flask-key">F</span>
-        <div id="flask-pips" class="flask-pips">
-          <span class="flask-pip filled"></span>
-          <span class="flask-pip filled"></span>
-          <span class="flask-pip filled"></span>
-        </div>
-      </button>
     </div>
 
-    <!-- Center Deck: Level / XP Bar + 6-Slot Skill Hotbar -->
-    <div id="hotbar-deck" class="bezel">
+    <!-- Center Ornate Bronze-and-Obsidian Deck: Level/XP + 6 Skills + Vitality Flask -->
+    <div id="hotbar-deck">
       <div id="hotbar-top-meta">
         <button id="lvl-badge" type="button" title="Open Character & Skill Tree [I/C/K]">
           <span id="h-level">Lv. 1</span>
@@ -583,21 +970,64 @@
         <div id="xp-bar-wrap" title="Experience"><div id="xp-bar-fill"></div></div>
         <button id="btn-drawer" type="button" class="g-btn subtle">Gear &amp; Tree [I]</button>
       </div>
-      <div id="skill-hotbar"></div>
+      <div id="hotbar-slots-row">
+        <div id="skill-hotbar"></div>
+        <span class="hotbar-divider" aria-hidden="true"></span>
+        <button id="flask-btn" type="button" title="Vitality Flask [F]">
+          <span class="flask-key">F</span>
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="12.5" y="2.5" width="7" height="3.2" rx="1" fill="url(#g-bronze)" stroke="#2a1a0a" stroke-width="0.8"/>
+            <path d="M13,5.5 H19 V10.5 L25.5,19 C27,21 26.8,26 23.2,28 C20.5,29.5 11.5,29.5 8.8,28 C5.2,26 5,21 6.5,19 L13,10.5 Z" fill="#1b090e" stroke="url(#g-bronze)" stroke-width="1.5"/>
+            <path d="M8.5,19.8 C12,18.2 20,18.2 23.5,19.8 C24.8,22.2 24.4,25.2 22,26.6 C19.8,27.8 12.2,27.8 10,26.6 C7.6,25.2 7.2,22.2 8.5,19.8 Z" fill="url(#g-ruby)"/>
+            <ellipse cx="16" cy="19.6" rx="7.2" ry="1.8" fill="#fca5a5" opacity="0.62"/>
+            <path d="M11.5,15 L9.4,20 C8.8,22 9.2,24.2 10.6,25.2" stroke="rgba(255,255,255,0.68)" stroke-width="1.4" stroke-linecap="round" fill="none"/>
+            <path d="M13,10.5 H19" stroke="#f2d28b" stroke-width="1.2"/>
+          </svg>
+          <div id="flask-pips" class="flask-pips">
+            <span class="flask-pip filled"></span>
+            <span class="flask-pip filled"></span>
+            <span class="flask-pip filled"></span>
+          </div>
+        </button>
+      </div>
     </div>
 
-    <!-- Sapphire Mana Globe + Luminous Aegis Shield Rim -->
-    <div id="mana-globe" class="globe-shell">
-      <div id="shield-rim"></div>
-      <div class="globe-glass">
-        <div id="mana-liquid" class="globe-liquid"></div>
-        <div class="globe-shine"></div>
-        <div class="globe-readout">
-          <span id="h-mana-txt" class="globe-val">100/100</span>
-          <span class="globe-lbl">ARCANA</span>
-          <span id="shield-val"></span>
+    <!-- Sapphire Mana Globe + Luminous Aegis Shield Rim + Right Gargoyle Wing Bracket -->
+    <div class="globe-pedestal">
+      <div id="mana-globe" class="globe-shell">
+        <div id="shield-rim"></div>
+        <div class="globe-glass">
+          <div id="mana-liquid" class="globe-liquid"></div>
+          <div class="globe-shine"></div>
+          <svg class="globe-specular-arc" viewBox="0 0 46 42" aria-hidden="true">
+            <path d="M8,32 C5,18 14,7 30,6 C20,12 14,20 13,34 Z" fill="url(#g-glass-arc)"/>
+          </svg>
+          <div class="globe-readout">
+            <span id="h-mana-txt" class="globe-val">100/100</span>
+            <span class="globe-lbl">ARCANA</span>
+            <span id="shield-val"></span>
+          </div>
         </div>
+        <svg class="globe-bezel-svg" viewBox="0 0 130 130" aria-hidden="true">
+          <circle cx="65" cy="65" r="60" fill="none" stroke="url(#g-bronze)" stroke-width="2.2" opacity="0.9"/>
+          <circle cx="65" cy="65" r="56.5" fill="none" stroke="rgba(0,0,0,0.85)" stroke-width="1.6"/>
+          <polygon points="65,0 70,7 65,12 60,7" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.1"/>
+          <polygon points="65,130 70,123 65,118 60,123" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.1"/>
+          <circle cx="23" cy="23" r="2.2" fill="#e1b86d" stroke="#18120c" stroke-width="0.9"/>
+          <circle cx="107" cy="23" r="2.2" fill="#e1b86d" stroke="#18120c" stroke-width="0.9"/>
+          <circle cx="23" cy="107" r="2.2" fill="#e1b86d" stroke="#18120c" stroke-width="0.9"/>
+          <circle cx="107" cy="107" r="2.2" fill="#e1b86d" stroke="#18120c" stroke-width="0.9"/>
+        </svg>
       </div>
+      <svg class="gargoyle-wing right" viewBox="0 0 66 122" aria-hidden="true">
+        <path d="M58,112 C34,112 16,96 10,72 C5,52 2,34 8,16 C12,6 22,2 28,8 C22,18 22,26 30,24 C23,38 25,49 36,44 C30,58 33,70 46,66 C41,80 46,94 60,100 Z" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.6"/>
+        <path d="M12,18 C22,34 32,58 48,96" stroke="#c39146" stroke-width="1.1" fill="none" opacity="0.65"/>
+        <path d="M8,44 C20,56 32,74 44,102" stroke="#8a6939" stroke-width="1.0" fill="none" opacity="0.65"/>
+        <path d="M12,72 C24,84 36,98 52,108" stroke="#8a6939" stroke-width="1.0" fill="none" opacity="0.65"/>
+        <path d="M24,14 L18,2 L28,10 L35,3 L33,16 Z" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.2"/>
+        <circle cx="28" cy="14" r="2" fill="#38bdf8"/>
+        <path d="M28,104 C20,112 18,118 28,120 L58,120 C52,113 44,108 36,108 Z" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.2"/>
+      </svg>
     </div>
   </div>
 

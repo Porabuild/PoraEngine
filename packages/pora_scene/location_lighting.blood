@@ -67,15 +67,15 @@ pub struct CourtyardLightingUniforms {
 pub fn ashen_highlands_default_mutation() -> SceneMutationConfig {
     SceneMutationConfig {
         weather: .StormDusk,
-        sun_azimuth_deg: -48.0f32,
-        sun_elevation_deg: 17.5f32,
-        fog_density: 0.0042f32,
-        exposure_ev: 1.12f32,
-        bloom_intensity: 0.30f32,
-        ssr_strength: 0.62f32,
-        wetness: 0.42f32,
-        godray_strength: 0.78f32,
-        sharpen_strength: 0.38f32,
+        sun_azimuth_deg: -38.0f32,
+        sun_elevation_deg: 34.0f32,
+        fog_density: 0.0044f32,
+        exposure_ev: 1.24f32,
+        bloom_intensity: 0.34f32,
+        ssr_strength: 0.92f32,
+        wetness: 0.78f32,
+        godray_strength: 0.65f32,
+        sharpen_strength: 0.44f32,
         cam_yaw_offset_deg: 0.0f32,
         cam_pitch_offset_deg: 0.0f32,
         cam_zoom_scale: 1.0f32,
@@ -88,10 +88,10 @@ pub fn sunken_mire_default_mutation() -> SceneMutationConfig {
     SceneMutationConfig {
         weather: .OvercastRain,
         sun_azimuth_deg: -28.0f32,
-        sun_elevation_deg: 21.0f32,
-        fog_density: 0.0068f32,
-        exposure_ev: 1.16f32,
-        bloom_intensity: 0.36f32,
+        sun_elevation_deg: 30.0f32,
+        fog_density: 0.0072f32,
+        exposure_ev: 1.24f32,
+        bloom_intensity: 0.34f32,
         ssr_strength: 0.98f32,
         wetness: 1.00f32,
         godray_strength: 0.52f32,
@@ -116,52 +116,62 @@ pub fn resolve_biome_lighting(biome: BiomeKind, cfg_in: SceneMutationConfig) -> 
     let sun_dir = c.sun_direction().normalize_or_zero()
     let sun_eye = sun_dir.scale(68.0f32)
     let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
-    let sun_proj = pora_math.Mat4.ortho_rh_zo(-48.0f32, 48.0f32, -48.0f32, 48.0f32, 1.0f32, 160.0f32)
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-36.0f32, 36.0f32, -36.0f32, 36.0f32, 1.0f32, 160.0f32)
     let sun_vp = sun_proj.mul(sun_view)
 
     let (sr, sg, sb, si, amb, zr, zg, zb, hr, hg, hb, gr, gg, gb, falloff, bthr) = if biome == .AshenHighlands {
         let atm = c.weather.atmosphere()
         let (gr0, gg0, gb0, fl0, bt0) = match c.weather {
-            .StormDusk => (0.042f32, 0.048f32, 0.040f32, 0.14f32, 1.14f32)
+            .StormDusk => (0.020f32, 0.026f32, 0.036f32, 0.14f32, 1.14f32)
             .BloodEclipse => (0.062f32, 0.022f32, 0.020f32, 0.12f32, 1.06f32)
             .OvercastRain => (0.032f32, 0.044f32, 0.046f32, 0.10f32, 1.22f32)
             .AshDawn => (0.056f32, 0.048f32, 0.036f32, 0.14f32, 1.10f32)
         }
-        (
-            atm.sun_color_r, atm.sun_color_g, atm.sun_color_b, atm.sun_intensity, atm.ambient_strength,
-            atm.sky_zenith_r, atm.sky_zenith_g, atm.sky_zenith_b,
-            atm.sky_horizon_r, atm.sky_horizon_g, atm.sky_horizon_b,
-            gr0, gg0, gb0, fl0, bt0,
-        )
+        if c.weather == .StormDusk {
+            // Cool steel-blue Gothic moonlight vs blazing warm firelight
+            (
+                0.56f32, 0.72f32, 0.98f32, 2.55f32, 0.12f32,
+                0.010f32, 0.018f32, 0.036f32,
+                0.055f32, 0.082f32, 0.128f32,
+                gr0, gg0, gb0, fl0, bt0,
+            )
+        } else {
+            (
+                atm.sun_color_r, atm.sun_color_g, atm.sun_color_b, atm.sun_intensity, atm.ambient_strength,
+                atm.sky_zenith_r, atm.sky_zenith_g, atm.sky_zenith_b,
+                atm.sky_horizon_r, atm.sky_horizon_g, atm.sky_horizon_b,
+                gr0, gg0, gb0, fl0, bt0,
+            )
+        }
     } else {
         // Sunken Obsidian Mire: misty emerald-indigo twilight sky & cool turquoise bounce
         match c.weather {
             .BloodEclipse => (
-                0.72f32, 0.44f32, 0.58f32, 1.85f32, 0.22f32,
+                0.72f32, 0.44f32, 0.58f32, 2.15f32, 0.20f32,
                 0.020f32, 0.030f32, 0.058f32,
                 0.082f32, 0.118f32, 0.155f32,
                 0.016f32, 0.046f32, 0.052f32,
                 0.105f32, 1.06f32,
             )
             .AshDawn => (
-                0.56f32, 0.88f32, 0.82f32, 2.25f32, 0.27f32,
+                0.56f32, 0.88f32, 0.82f32, 2.65f32, 0.22f32,
                 0.016f32, 0.048f32, 0.072f32,
                 0.068f32, 0.188f32, 0.195f32,
                 0.014f32, 0.062f32, 0.064f32,
                 0.110f32, 1.08f32,
             )
             .StormDusk => (
-                0.42f32, 0.78f32, 0.86f32, 1.95f32, 0.25f32,
+                0.42f32, 0.78f32, 0.86f32, 2.45f32, 0.22f32,
                 0.014f32, 0.038f32, 0.074f32,
                 0.042f32, 0.140f32, 0.175f32,
                 0.012f32, 0.052f32, 0.060f32,
                 0.105f32, 1.08f32,
             )
             .OvercastRain => (
-                0.46f32, 0.84f32, 0.86f32, 1.82f32, 0.28f32,
-                0.012f32, 0.042f32, 0.070f32,
-                0.046f32, 0.160f32, 0.182f32,
-                0.012f32, 0.058f32, 0.062f32,
+                0.42f32, 0.76f32, 0.94f32, 2.40f32, 0.13f32,
+                0.012f32, 0.040f32, 0.078f32,
+                0.046f32, 0.155f32, 0.185f32,
+                0.012f32, 0.056f32, 0.062f32,
                 0.095f32, 1.06f32,
             )
         }

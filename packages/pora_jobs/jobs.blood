@@ -1,7 +1,8 @@
 /// Pora Engine — Deterministic Multi-Threaded Work-Stealing Job System (`pora_jobs`).
 /// Strictly native-only (`allow_ffi: true` for native consumers; NEVER imported by `pora_web`).
-/// Wave 8 Production Batch Workloads:
-///   - `parallel_eval_actor_poses_and_ik`: DualQuat FK + 2-bone foot-locking IK + `BoneMatGpu` packing
+/// Wave 9 Production Batch Workloads:
+///   - `parallel_eval_actor_poses_and_ik`: 16-joint Motion-Matched Hero + 12-joint × 4 organic Enemy
+///     DualQuat FK + rolling-terrain 2-bone foot-locking IK + aim-yaw twist + `BoneMatGpu` packing
 ///   - `parallel_extract_instances_and_sdf`: 2-phase chunk prefix-sum `DrawInstance` / `NanitePrevInstanceGpu` / `SdfOccluderGpu`
 ///   - `parallel_step_destruction_and_foliage`: Unified fractured masonry debris + wind foliage solver
 ///   - `JobRuntime`: Persistent ref-counted session pool with zero per-frame thread creation & live metrics
@@ -130,6 +131,46 @@ pub struct JobsError {
     pub message: str
 }
 
+/// Pre-flattened Wave 9 Hero Motion Matching pose table built once from `pora_anim.MotionDatabase`.
+/// Eliminates C-side duplication of `MotionDatabase` synthesis and avoids per-frame copies (`0` steady-state allocs).
+pub struct HeroPoseCache {
+    pub frame_count: u32
+    /// Flat `[frame_idx * 16 + joint_idx]` × 7 floats `(tx, ty, tz, qx, qy, qz, qw)` (`~100 KB` for 224 frames).
+    pub poses_flat: Vec<f32>
+    /// 13 `ACTION_TAG_*` starting frame indices mirrored from `MotionDatabase.tag_start`.
+    pub tag_start: Vec<u32>
+    /// 13 `ACTION_TAG_*` frame counts mirrored from `MotionDatabase.tag_count`.
+    pub tag_count: Vec<u32>
+}
+
+pub fn HeroPoseCache.from_db(db: pora_anim.MotionDatabase) -> HeroPoseCache {
+    let fc = db.frame_count
+    let total_entries = fc.to_u64() * pora_anim.MAX_RIG_JOINTS.to_u64()
+    let poses_flat = Vec.with_capacity<f32>(total_entries * 7u64)
+    for idx in 0u64..total_entries {
+        let jp = db.poses[idx]
+        poses_flat.push(jp.trans.x)
+        poses_flat.push(jp.trans.y)
+        poses_flat.push(jp.trans.z)
+        poses_flat.push(jp.rot.x)
+        poses_flat.push(jp.rot.y)
+        poses_flat.push(jp.rot.z)
+        poses_flat.push(jp.rot.w)
+    }
+    let tag_start = Vec.with_capacity<u32>(13u64)
+    let tag_count = Vec.with_capacity<u32>(13u64)
+    for t in 0u64..13u64 {
+        tag_start.push(db.tag_start[t])
+        tag_count.push(db.tag_count[t])
+    }
+    HeroPoseCache {
+        frame_count: fc,
+        poses_flat,
+        tag_start,
+        tag_count,
+    }
+}
+
 pub extern service NativeJobs {
     fn hw_cores() -> u32 = "pora_jobs_hw_cores"
     fn default_threads() -> u32 = "pora_jobs_default_threads"
@@ -160,7 +201,10 @@ pub extern service NativeJobs {
     ) -> u32 = "pora_jobs_parallel_broadphase_cull"
     fn parallel_eval_actor_poses_and_ik(
         pool_handle: u64,
-        inputs: [pora_anim.ActorAnimInput],
+        inputs: [pora_anim.W9ActorAnimInput],
+        hero_db_poses: [f32],
+        hero_tag_start: [u32],
+        hero_tag_count: [u32],
         mut out_bones: [pora_rhi.BoneMatGpu],
         grain_size: u32,
         mut out_stats: JobDispatchStats,
@@ -310,17 +354,28 @@ pub fn JobPool.parallel_broadphase_cull(
     st
 }
 
-/// Evaluates articulated DualQuat skeletal poses + 2-bone analytical foot-locking IK + `BoneMatGpu`
-/// packing across `N` combat actors in parallel, writing directly to disjoint output bone slices.
-/// Produces **100% bit-identical** output to `pora_anim.eval_actor_poses_batch_serial`!
+/// Evaluates Wave 9 16-joint Motion-Matched Hero + 12-joint × 4 organic Enemy DualQuat poses,
+/// rolling-terrain 2-bone foot-locking IK, upper-body aim twist, and `BoneMatGpu` packing in parallel.
+/// Writes directly to disjoint output bone slices with **100% bit-identical** output to
+/// `pora_anim.eval_w9_actor_poses_batch_serial`!
 pub fn JobPool.parallel_eval_actor_poses_and_ik(
     p: JobPool,
-    inputs: [pora_anim.ActorAnimInput],
+    inputs: [pora_anim.W9ActorAnimInput],
+    hero_cache: HeroPoseCache,
     mut out_bones: [pora_rhi.BoneMatGpu],
     grain_size: u32,
 ) -> (u32, JobDispatchStats) needs { NativeJobs } {
     let st = JobDispatchStats.zeroed()
-    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik(p.handle, inputs, mut out_bones, grain_size, mut st)
+    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik(
+        p.handle,
+        inputs,
+        hero_cache.poses_flat.view_of(),
+        hero_cache.tag_start.view_of(),
+        hero_cache.tag_count.view_of(),
+        mut out_bones,
+        grain_size,
+        mut st,
+    )
     (evaluated, st)
 }
 
@@ -417,12 +472,22 @@ pub fn JobRuntime.metrics(rt: JobRuntime) -> JobRuntimeMetrics needs { NativeJob
 
 pub fn JobRuntime.parallel_eval_actor_poses_and_ik(
     rt: JobRuntime,
-    inputs: [pora_anim.ActorAnimInput],
+    inputs: [pora_anim.W9ActorAnimInput],
+    hero_cache: HeroPoseCache,
     mut out_bones: [pora_rhi.BoneMatGpu],
     grain_size: u32,
 ) -> (u32, JobDispatchStats) needs { NativeJobs } {
     let st = JobDispatchStats.zeroed()
-    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik(rt.handle, inputs, mut out_bones, grain_size, mut st)
+    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik(
+        rt.handle,
+        inputs,
+        hero_cache.poses_flat.view_of(),
+        hero_cache.tag_start.view_of(),
+        hero_cache.tag_count.view_of(),
+        mut out_bones,
+        grain_size,
+        mut st,
+    )
     (evaluated, st)
 }
 

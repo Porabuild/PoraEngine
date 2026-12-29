@@ -195,7 +195,14 @@ void nanite_cull_cs(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // 5. Allocate unified `vis_tasks[]` slot + record GPU page residency request bit
+    // 5. Sub-pixel/tiny non-terrain cull + allocate unified `vis_tasks[]` slot + record GPU page residency request bit
+    float eff_dist = max(cam_dist - world_cull_r, 0.10);
+    float proj_diam_px = (2.0 * world_cull_r * proj_y) / eff_dist;
+    if (mesh_id > W9_MESH_ID_WATER_SURFACE_PLANE && proj_diam_px < 2.4) {
+        counters_and_args[3].add(1u);
+        return;
+    }
+
     uint max_vis = min(max(cull_u.dims_limits.z, 1u), MAX_NANITE_VIS_CLUSTERS);
     uint vis_slot = counters_and_args[0].add(1u);
     if (vis_slot >= max_vis) {
@@ -211,8 +218,6 @@ void nanite_cull_cs(uint3 tid : SV_DispatchThreadID) {
     //    Small or dense micropolygon clusters (`proj_diam_px <= sw_thresh` OR `avg_tri_px2 <= 16`)
     //    route to the 2-pass 32-bit atomic SW Compute Rasterizer; large or near-plane clusters
     //    route to the non-indexed vertex-pull HW VisBuffer!
-    float eff_dist = max(cam_dist - world_cull_r, 0.10);
-    float proj_diam_px = (2.0 * world_cull_r * proj_y) / eff_dist;
     float approx_area_px2 = 0.78539816 * proj_diam_px * proj_diam_px;
     float avg_tri_px2 = approx_area_px2 / max((float)tri_count, 1.0);
     float sw_thresh_px = (cull_u.proj_err_sw_total.z > 0.5) ? cull_u.proj_err_sw_total.z : 32.0;

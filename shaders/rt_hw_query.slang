@@ -91,17 +91,12 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
     float3 N = reconstruct_hw_rt_normal(full_px, full_dim, depth01, P, ivp0, ivp1, ivp2, ivp3);
     float3 V = normalize(u.camera_pos_time.xyz - P);
 
-    // 1. Hardware Inline RayQuery Soft Sun Shadow (checkerboard-jittered ray, mask 0x2 skips floor!)
+    // 1. Hardware Inline RayQuery Razor-Sharp Sun Shadow (unjittered 1-spp contact shadow, mask 0x2 skips floor!)
     float rt_shadow = 1.0;
     if (dot(N, sunL) <= -0.25) {
         rt_shadow = 0.0;
     } else {
-        float3 sun_up = (abs(sunL.y) > 0.9) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
-        float3 sun_t = normalize(cross(sun_up, sunL));
-        float3 sun_b = cross(sunL, sun_t);
-        float jx = (((tid.x ^ tid.y) & 1u) != 0u) ? 0.011 : -0.011;
-        float jy = ((tid.x & 1u) != 0u) ? 0.008 : -0.008;
-        float3 s_dir = normalize(sunL + sun_t * jx + sun_b * jy);
+        float3 s_dir = sunL;
 
         RayDesc s_ray;
         s_ray.Origin = P + N * 0.07 + sunL * 0.04;
@@ -167,13 +162,16 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
         } else if (mid == W9_MESH_ID_WATER_SURFACE_PLANE) {
             hit_albedo = float3(0.03, 0.07, 0.09);
         } else if (mid == W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS) {
-            hit_emit += float3(1.0, 0.34, 0.06) * 0.85;
+            hit_emit += float3(1.0, 0.36, 0.05) * 1.6;
         } else if (mid == W9_MESH_ID_CAMPFIRE_HEARTH) {
-            hit_emit += float3(1.0, 0.42, 0.08) * 3.2;
+            hit_emit += float3(1.0, 0.45, 0.10) * 4.5;
         } else if (mid == W9_MESH_ID_BIOLUM_MONOLITH) {
-            hit_albedo = float3(0.06, 0.28, 0.24);
-            hit_emit += float3(0.12, 0.92, 0.74) * 2.2;
-        } else if (mid == W9_MESH_ID_HERO_AURA_RUNE_RING || mid == W9_MESH_ID_LOOT_DROP_RELIC || mid == W9_MESH_ID_PROJECTILE_SPELL_ORB) {
+            float rb = 1.0 - smoothstep(0.0, 0.09, abs(sin(hit_p.y * 2.8 + hit_p.x * 2.2 + hit_p.z * 2.0)));
+            hit_albedo = float3(0.025, 0.034, 0.044);
+            hit_emit += float3(0.08, 0.90, 0.68) * (rb * 2.4);
+        } else if (mid == W9_MESH_ID_HERO_AURA_RUNE_RING) {
+            hit_emit += hit_albedo * 3.2;
+        } else if (mid == W9_MESH_ID_LOOT_DROP_RELIC || mid == W9_MESH_ID_PROJECTILE_SPELL_ORB) {
             hit_emit += hit_albedo * 2.1;
         }
 
@@ -228,7 +226,7 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
                 float3 perp = toL - R * proj;
                 float r = max(l.pos_radius.w * 0.28, 0.35);
                 float glow = exp(-dot(perp, perp) / max(r * r * 0.45, 0.08)) / (1.0 + proj * 0.12);
-                rt_refl += l.color_intensity.rgb * (l.color_intensity.w * glow * 0.10);
+                rt_refl += l.color_intensity.rgb * (l.color_intensity.w * glow * 0.18);
             }
         }
     }

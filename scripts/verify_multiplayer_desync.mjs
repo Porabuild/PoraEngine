@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -222,17 +222,17 @@ async function runHarshNetworkDesyncGate(chromium) {
     if (snapA.score <= 0 || snapA.kills <= 0 || snapA.score !== snapB.score || snapA.kills !== snapB.kills) {
       throw new Error(`Combat state mismatch: A=(score=${snapA.score},kills=${snapA.kills}) B=(score=${snapB.score},kills=${snapB.kills})`);
     }
-    if (snapA.meshPoolMeshes !== 27 && snapA.meshPoolMeshes !== 20) {
-      throw new Error(`Expected meshPoolMeshes 27 (Wave 9) or 20 (legacy) on both peers: A=${snapA.meshPoolMeshes}, B=${snapB.meshPoolMeshes}`);
+    if (snapA.meshPoolMeshes !== 27) {
+      throw new Error(`Expected Wave 9 meshPoolMeshes === 27 on both peers: A=${snapA.meshPoolMeshes}, B=${snapB.meshPoolMeshes}`);
     }
     if (snapA.meshPoolMeshes !== snapB.meshPoolMeshes) {
       throw new Error(`Mesh pool mismatch: A=${snapA.meshPoolMeshes}, B=${snapB.meshPoolMeshes}`);
     }
-    if (snapA.hasNbSvt && !(snapA.nbSvtVramKb > 0 && snapA.nbSvtVramKb <= 514)) {
-      throw new Error(`Expected 0 < nbSvtVramKb <= 514, got: ${snapA.nbSvtVramKb}`);
+    if (snapA.hasNbSvt && snapA.nbSvtVramKb !== 513) {
+      throw new Error(`Expected Wave 9 nbSvtVramKb === 513, got: ${snapA.nbSvtVramKb}`);
     }
     if (snapA.instanceCount < 75 || snapA.instanceCount !== snapB.instanceCount) {
-      throw new Error(`Expected >= 75 identical E-Day co-op instances: A=${snapA.instanceCount}, B=${snapB.instanceCount}`);
+      throw new Error(`Expected >= 75 identical Wave 9 Ashen Highlands co-op instances: A=${snapA.instanceCount}, B=${snapB.instanceCount}`);
     }
     if (fs.existsSync(path.join(ROOT, "out", "shaders", "arena_pbr.slang.wgsl")) && (!snapA.v4Pipeline || !snapB.v4Pipeline)) {
       throw new Error(`Expected active multi-pass WebGPU v4/v5 pipeline when out/shaders exists: A=${snapA.v4Pipeline}, B=${snapB.v4Pipeline}`);
@@ -369,9 +369,19 @@ async function main() {
   if (!fs.existsSync(wasmPath)) {
     throw new Error(`Missing ${wasmPath}; build with blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm`);
   }
+  const poraBin = process.env.PORA_BIN || path.join(ROOT, "out", "pora");
+  const ppakPath = path.join(ROOT, "web", "wave9_assets.ppak");
+  const ppakMissing = !fs.existsSync(ppakPath) || fs.statSync(ppakPath).size === 0;
+  const ppakStale = !ppakMissing && fs.existsSync(poraBin) && fs.statSync(ppakPath).mtimeMs < fs.statSync(poraBin).mtimeMs;
+  if (ppakMissing || ppakStale) {
+    if (!fs.existsSync(poraBin)) {
+      throw new Error(`Missing ${ppakPath} and ${poraBin}; build out/pora and run ./out/pora cook-web-assets web/wave9_assets.ppak`);
+    }
+    execFileSync(poraBin, ["cook-web-assets", ppakPath], { cwd: ROOT, stdio: "inherit" });
+  }
   const { chromium } = loadPlaywright();
 
-  console.log("=== 1. Harsh-Network 2-Browser WebGPU E-Day Co-Op Zero-Desync Gate (120ms RTT, 25ms jitter, 15% loss, 15% reorder) ===");
+  console.log("=== 1. Harsh-Network 2-Browser WebGPU Ashen Highlands Co-Op Zero-Desync Gate (120ms RTT, 25ms jitter, 15% loss, 15% reorder) ===");
   const res = await runHarshNetworkDesyncGate(chromium);
 
   console.log("=== 2. Direct P2P WebRTC RTCDataChannel (ordered:false, maxRetransmits:0) Signaling Gate ===");

@@ -24,64 +24,79 @@ pub fn build_sunken_mire_props(
     let covers = Vec.with_capacity<pora_math.Vec3>(16u64)
     let skyline_cnt: u32 = 0u32
 
-    // 1. 8×8 seamless Nanite wetland terrain chunks covering `[-256m, +256m]^2`
-    for gz in 0u32..8u32 {
-        for gx in 0u32..8u32 {
-            let cx = -pora_math.PLAYABLE_BASIN_HALF_M + (gx.to_f32() + 0.5f32) * pora_math.TERRAIN_CHUNK_SIZE_M
-            let cz = -pora_math.PLAYABLE_BASIN_HALF_M + (gz.to_f32() + 0.5f32) * pora_math.TERRAIN_CHUNK_SIZE_M
-            let hy = pora_math.terrain_height(biome, cx, cz)
-            props.push(make_loc_prop(
-                cx, hy, cz,
-                pora_math.TERRAIN_CHUNK_SIZE_M, 1.0f32, pora_math.TERRAIN_CHUNK_SIZE_M, 0.0f32,
-                pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE, pora_rhi.NB_MAT_MUDDY_TRAIL,
-                0.0f32, false, false, false, false, false,
-                0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-            ))
-        }
-    }
+    // 1. Single seamless full-basin Nanite wetland terrain mesh covering `[-256m, +256m]^2`
+    props.push(make_loc_prop(
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE, pora_rhi.NB_MAT_MUDDY_TRAIL,
+        0.0f32, false, false, false, false, false,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ))
 
-    // 2. 16 volcanic obsidian rim escarpments extending into 16 km horizon
-    for ri in 0u32..16u32 {
-        let ang = std.f32.TAU * (ri.to_f32() / 16.0f32)
-        let (sn, cs) = std.f32.sin_cos(ang)
-        let cx = cs * 316.0f32
-        let cz = sn * 316.0f32
-        let hy = pora_math.terrain_height(biome, cx, cz)
-        props.push(make_loc_prop(
-            cx, hy, cz,
-            138.0f32, 1.0f32, 138.0f32, -ang,
-            pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER, pora_rhi.NB_MAT_VOLCANIC_CRUST,
-            0.0f32, false, false, true, false, false,
-            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        ))
-        skyline_cnt += 1u32
-    }
+    // 2. Single continuous volcanic obsidian rim escarpment ring (lowered -5.5m to seat flush in Mire basin)
+    props.push(make_loc_prop(
+        0.0f32, -5.5f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER, pora_rhi.NB_MAT_VOLCANIC_CRUST,
+        0.0f32, false, false, true, false, false,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ))
+    skyline_cnt += 1u32
 
     // 3. Expansive mirror water plane at `WATER_LEVEL_MIRE = 0.0m` (crisp HW Metal RT reflections!)
     props.push(make_loc_prop(
         0.0f32, wl, 0.0f32,
-        560.0f32, 0.04f32, 560.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
         pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE, pora_rhi.NB_MAT_MIRROR_WATER,
         0.0f32, false, false, false, true, false,
         0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
     ))
 
-    // 4. 18 tall glowing turquoise-jade bioluminescent obsidian monoliths reflecting in mirror water
+    // 4. 3 dramatic foreground wet black obsidian monoliths reflecting crisply in mirror water beside hero
+    //    (keeping camera lane behind (0,+14.6) & central-north boss vista lane clear!)
     let rng = pora_math.Rng.new(seed ^ 0x518E_0002u64)
-    for mi in 0u32..18u32 {
-        let ang = std.f32.TAU * (mi.to_f32() / 18.0f32) + rng.range_f32(-0.10f32, 0.10f32)
-        let rad = if mi < 6u32 {
-            16.0f32 + mi.to_f32() * 2.8f32
+    let fm_xs: [f32; 3] = [-11.5f32, 12.2f32, -17.8f32]
+    let fm_zs: [f32; 3] = [-13.5f32, -11.8f32, -2.5f32]
+    let fm_hs: [f32; 3] = [11.8f32, 10.6f32, 13.2f32]
+    let fm_ws: [f32; 3] = [2.4f32, 2.2f32, 2.6f32]
+    for fmi in 0u64..3u64 {
+        let mx = fm_xs[fmi]
+        let mz = fm_zs[fmi]
+        let my = pora_math.terrain_height(biome, mx, mz)
+        let msy = fm_hs[fmi]
+        let msw = fm_ws[fmi]
+        props.push(make_loc_prop(
+            mx, my + msy * 0.44f32 - 0.65f32, mz,
+            msw, msy, msw, 0.55f32 + fmi.to_f32() * 1.1f32,
+            pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN,
+            msw * 0.42f32, true, false, false, false, true,
+            0.14f32, 0.96f32, 0.78f32, 44.0f32, 26.0f32,
+        ))
+        monoliths.push(pora_math.Vec3.new(mx, my + msy * 0.65f32, mz))
+        landmarks.push(pora_math.Vec3.new(mx, my, mz))
+    }
+
+    // 4B. 15 outer glowing turquoise-jade bioluminescent obsidian monoliths across the mire
+    for mi in 0u32..15u32 {
+        let ang = std.f32.TAU * (mi.to_f32() / 15.0f32) + rng.range_f32(-0.10f32, 0.10f32)
+        let rad = if mi < 3u32 {
+            24.0f32 + mi.to_f32() * 4.5f32
         } else {
             rng.range_f32(42.0f32, 185.0f32)
         }
         let (sn, cs) = std.f32.sin_cos(ang)
-        let x = cs * rad
-        let z = sn * rad
+        let x0 = cs * rad
+        let z0 = sn * rad
+        let x = if std.f32.abs(x0) < 7.0f32 && ((z0 > 4.0f32 && z0 < 28.0f32) || (z0 < -4.0f32 && z0 > -28.0f32)) {
+            x0 + (if x0 < 0.0f32 { -8.5f32 } else { 8.5f32 })
+        } else {
+            x0
+        }
+        let z = z0
         let y = pora_math.terrain_height(biome, x, z)
         let sy = rng.range_f32(7.5f32, 14.5f32)
         let sw = rng.range_f32(1.8f32, 3.2f32)
-        let intensity = if mi < 6u32 { 44.0f32 } else { 32.0f32 }
+        let intensity = if mi < 3u32 { 40.0f32 } else { 32.0f32 }
         props.push(make_loc_prop(
             x, y + sy * 0.44f32 - 0.65f32, z,
             sw, sy, sw, rng.range_f32(0.0f32, std.f32.TAU),
@@ -90,17 +105,56 @@ pub fn build_sunken_mire_props(
             0.14f32, 0.96f32, 0.78f32, intensity, 26.0f32,
         ))
         monoliths.push(pora_math.Vec3.new(x, y + sy * 0.65f32, z))
-        if mi < 6u32 { landmarks.push(pora_math.Vec3.new(x, y, z)) }
+        if mi < 3u32 { landmarks.push(pora_math.Vec3.new(x, y, z)) }
     }
 
-    // 5. 76 Buttressed swamp cypresses framing flooded mirror pools & mossy hummocks
+    // 4C. 2 warm wrought-iron sanctuary braziers near Drowned Causeway contrasting with emerald monoliths & mirror water
+    let mb_xs: [f32; 2] = [-6.8f32, 7.0f32]
+    let mb_zs: [f32; 2] = [-6.0f32, -5.5f32]
+    for mbi in 0u64..2u64 {
+        let bx = mb_xs[mbi]
+        let bz = mb_zs[mbi]
+        let by = pora_math.terrain_height(biome, bx, bz)
+        let bsy = 1.15f32
+        props.push(make_loc_prop(
+            bx, by + bsy * 0.42f32, bz,
+            2.15f32, bsy, 2.15f32, mbi.to_f32() * 1.1f32,
+            pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH, pora_rhi.NB_MAT_CAMPFIRE_EMBER,
+            0.95f32, true, false, false, false, true,
+            1.0f32, 0.44f32, 0.10f32, 46.0f32, 18.0f32,
+        ))
+        landmarks.push(pora_math.Vec3.new(bx, by, bz))
+    }
+
+    // 5. 6 curated buttressed swamp cypresses draping over mirror pools flanking hero spawn
+    let fc_xs: [f32; 6] = [-13.8f32, -20.5f32, -15.5f32, 14.2f32, 18.5f32, 15.2f32]
+    let fc_zs: [f32; 6] = [-6.5f32, -15.0f32, 5.5f32, -4.8f32, -16.5f32, 6.2f32]
+    for fci in 0u64..6u64 {
+        let cx = fc_xs[fci]
+        let cz = fc_zs[fci]
+        let cy = pora_math.terrain_height(biome, cx, cz)
+        if cy >= wl - 1.15f32 {
+            let csy = 11.5f32 + (fci % 3u64).to_f32() * 1.9f32
+            let csw = csy * 0.48f32
+            props.push(make_loc_prop(
+                cx, cy + csy * 0.45f32 - 0.55f32, cz,
+                csw, csy, csw, fci.to_f32() * 1.05f32,
+                pora_rhi.W9_MESH_ID_SWAMP_CYPRESS_TREE, pora_rhi.NB_MAT_GNARLED_BARK,
+                csw * 0.16f32, true, false, false, false, false,
+                0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            ))
+        }
+    }
+
+    // 5B. 76 Buttressed swamp cypresses framing flooded mirror pools & mossy hummocks (camera & boss lanes clear)
     let cy_placed: u32 = 0u32
     let cy_tries: u32 = 0u32
     while cy_placed < 76u32 && cy_tries < 480u32 {
         cy_tries += 1u32
         let x = rng.range_f32(-215.0f32, 215.0f32)
         let z = rng.range_f32(-215.0f32, 215.0f32)
-        if std.f32.sqrt(x * x + z * z) < 13.0f32 { continue }
+        if std.f32.sqrt(x * x + z * z) < 16.0f32 { continue }
+        if std.f32.abs(x) < 7.5f32 && ((z > 4.0f32 && z < 28.0f32) || (z < -4.0f32 && z > -28.0f32)) { continue }
         let y = pora_math.terrain_height(biome, x, z)
         if y < wl - 0.85f32 { continue }
         let sy = rng.range_f32(9.0f32, 18.0f32)
@@ -115,13 +169,14 @@ pub fn build_sunken_mire_props(
         cy_placed += 1u32
     }
 
-    // 6. 20 Ruined shrine pillars lining the raised mossy causeways
+    // 6. 20 Ruined shrine pillars lining the raised mossy causeways (keeping camera & boss lanes clear)
     for pi in 0u32..20u32 {
         let along = -110.0f32 + pi.to_f32() * 11.5f32
         let is_x = (pi & 1u32) == 0u32
         let x = if is_x { along } else { 15.0f32 * std.f32.sin(along * 0.028f32) + (if (pi & 2u32) == 0u32 { -4.6f32 } else { 4.6f32 }) }
         let z = if is_x { 16.0f32 * std.f32.cos(along * 0.025f32 - 0.6f32) + (if (pi & 2u32) == 0u32 { -4.6f32 } else { 4.6f32 }) } else { along }
-        if std.f32.sqrt(x * x + z * z) < 9.0f32 { continue }
+        if std.f32.sqrt(x * x + z * z) < 9.5f32 { continue }
+        if std.f32.abs(x) < 6.5f32 && ((z > 4.0f32 && z < 26.0f32) || (z < -4.0f32 && z > -26.0f32)) { continue }
         let y = pora_math.terrain_height(biome, x, z)
         let sy = rng.range_f32(4.2f32, 7.6f32)
         props.push(make_loc_prop(
@@ -138,8 +193,14 @@ pub fn build_sunken_mire_props(
         let ang = std.f32.TAU * (ci.to_f32() / 12.0f32) + rng.range_f32(-0.18f32, 0.18f32)
         let rad = rng.range_f32(14.0f32, 78.0f32)
         let (sn, cs) = std.f32.sin_cos(ang)
-        let x = cs * rad
-        let z = sn * rad
+        let x0 = cs * rad
+        let z0 = sn * rad
+        let x = if std.f32.abs(x0) < 6.5f32 && ((z0 > 4.0f32 && z0 < 26.0f32) || (z0 < -4.0f32 && z0 > -26.0f32)) {
+            x0 + (if x0 < 0.0f32 { -7.5f32 } else { 7.5f32 })
+        } else {
+            x0
+        }
+        let z = z0
         let y = pora_math.terrain_height(biome, x, z)
         let sx = rng.range_f32(2.6f32, 5.4f32)
         let sy = rng.range_f32(1.4f32, 3.0f32)
@@ -160,6 +221,7 @@ pub fn build_sunken_mire_props(
         let x = rng.range_f32(-205.0f32, 205.0f32)
         let z = rng.range_f32(-205.0f32, 205.0f32)
         if std.f32.sqrt(x * x + z * z) < 18.0f32 { continue }
+        if std.f32.abs(x) < 6.5f32 && ((z > 4.0f32 && z < 26.0f32) || (z < -4.0f32 && z > -26.0f32)) { continue }
         let y = pora_math.terrain_height(biome, x, z)
         let sx = rng.range_f32(2.6f32, 6.2f32)
         let sy = rng.range_f32(1.4f32, 3.4f32)

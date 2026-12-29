@@ -89,8 +89,8 @@ void nanite_tsr_resolve_cs(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_Group
     history_hdr.GetDimensions(hist_w, hist_h);
     uint flags = (uint)u.svt_params.w;
 
-    // Workgroup-uniform early exit for diagnostic modes (1..13) or frame 0 (1x1 black history)
-    if (u.ground_color_mode.w > 0.5 || hist_w <= 2u || hist_h <= 2u || (flags & PORA_FLAG_TSR_MOTION) == 0u) {
+    // Workgroup-uniform early exit for diagnostic modes (1..13), frame 0 (1x1 black history), or camera cuts (`svt_params.z == 0`)
+    if (u.ground_color_mode.w > 0.5 || hist_w <= 2u || hist_h <= 2u || u.svt_params.z < 0.5 || (flags & PORA_FLAG_TSR_MOTION) == 0u) {
         if (tid.x < out_w && tid.y < out_h) {
             float2 out_dim_u = float2(max((float)out_w, 1.0), max((float)out_h, 1.0));
             float2 uv_u = (float2((float)tid.x, (float)tid.y) + 0.5) / out_dim_u;

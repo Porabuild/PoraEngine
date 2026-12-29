@@ -836,11 +836,12 @@ priv fn make_enemy_12(
     archetype: ArchetypeKind,
     rest_model: [pora_math.Vec3; 16],
     mesh_scale: pora_math.Vec3,
-    mesh_center_y: f32,
+    mesh_center: pora_math.Vec3,
     foot_sole_offset_y: f32,
     l_shin_tip_local: pora_math.Vec3,
     r_shin_tip_local: pora_math.Vec3,
     knee_pole_z: f32,
+    jaw_parent: i32,
 ) -> Skeleton {
     let parents: [i32; 16] = [
         -1i32, // 0: PELVIS
@@ -854,7 +855,7 @@ priv fn make_enemy_12(
         7i32,  // 8: L_SHIN
         0i32,  // 9: R_THIGH
         9i32,  // 10: R_SHIN
-        2i32,  // 11: JAW_TAIL
+        jaw_parent, // 11: JAW_TAIL (2: HEAD for jawed creatures, 0: PELVIS for MireWraith spectral tail)
         -1i32, -1i32, -1i32, -1i32,
     ]
     finalize_skeleton(
@@ -863,7 +864,7 @@ priv fn make_enemy_12(
         parents,
         rest_model,
         mesh_scale,
-        pora_math.Vec3.new(0.0f32, mesh_center_y, 0.0f32),
+        mesh_center,
         foot_sole_offset_y,
         EJOINT_SPINE,
         EJOINT_SPINE,
@@ -886,29 +887,30 @@ priv fn make_enemy_12(
 pub fn Skeleton.ash_stalker() -> Skeleton {
     let z = pora_math.VEC3_ZERO
     let rest: [pora_math.Vec3; 16] = [
-        pora_math.Vec3.new( 0.00f32, 0.72f32,  0.14f32), // 0: PELVIS
-        pora_math.Vec3.new( 0.00f32, 0.96f32, -0.06f32), // 1: SPINE
-        pora_math.Vec3.new( 0.00f32, 1.06f32, -0.34f32), // 2: HEAD
-        pora_math.Vec3.new(-0.26f32, 0.92f32, -0.08f32), // 3: L_UPPER_ARM
-        pora_math.Vec3.new(-0.36f32, 0.62f32, -0.32f32), // 4: L_FOREARM
-        pora_math.Vec3.new( 0.26f32, 0.92f32, -0.08f32), // 5: R_UPPER_ARM
-        pora_math.Vec3.new( 0.36f32, 0.62f32, -0.32f32), // 6: R_FOREARM
-        pora_math.Vec3.new(-0.16f32, 0.68f32,  0.12f32), // 7: L_THIGH
-        pora_math.Vec3.new(-0.20f32, 0.38f32,  0.28f32), // 8: L_SHIN
-        pora_math.Vec3.new( 0.16f32, 0.68f32,  0.12f32), // 9: R_THIGH
-        pora_math.Vec3.new( 0.20f32, 0.38f32,  0.28f32), // 10: R_SHIN
-        pora_math.Vec3.new( 0.00f32, 0.96f32, -0.50f32), // 11: JAW_TAIL
+        pora_math.Vec3.new( 0.00f32, 0.72f32,  0.40f32), // 0: PELVIS
+        pora_math.Vec3.new( 0.00f32, 0.96f32, -0.08f32), // 1: SPINE
+        pora_math.Vec3.new( 0.00f32, 1.12f32, -0.46f32), // 2: HEAD
+        pora_math.Vec3.new(-0.28f32, 0.98f32, -0.22f32), // 3: L_UPPER_ARM
+        pora_math.Vec3.new(-0.38f32, 0.48f32, -0.44f32), // 4: L_FOREARM
+        pora_math.Vec3.new( 0.28f32, 0.98f32, -0.22f32), // 5: R_UPPER_ARM
+        pora_math.Vec3.new( 0.38f32, 0.48f32, -0.44f32), // 6: R_FOREARM
+        pora_math.Vec3.new(-0.20f32, 0.78f32,  0.28f32), // 7: L_THIGH
+        pora_math.Vec3.new(-0.26f32, 0.36f32,  0.34f32), // 8: L_SHIN
+        pora_math.Vec3.new( 0.20f32, 0.78f32,  0.28f32), // 9: R_THIGH
+        pora_math.Vec3.new( 0.26f32, 0.36f32,  0.34f32), // 10: R_SHIN
+        pora_math.Vec3.new( 0.00f32, 1.00f32, -0.52f32), // 11: JAW_TAIL
         z, z, z, z,
     ]
     make_enemy_12(
         .AshStalker,
         rest,
-        pora_math.Vec3.new(0.92f32, 1.38f32, 1.18f32),
-        0.69f32,
+        pora_math.Vec3.new(1.00f32, 1.40f32, 1.65f32),
+        pora_math.Vec3.new(0.00f32, 0.70f32, -0.15f32),
         0.04f32,
-        pora_math.Vec3.new( 0.01f32, -0.34f32, -0.14f32),
-        pora_math.Vec3.new(-0.01f32, -0.34f32, -0.14f32),
+        pora_math.Vec3.new( 0.02f32, -0.32f32, -0.32f32),
+        pora_math.Vec3.new(-0.02f32, -0.32f32, -0.32f32),
         1.0f32,
+        2i32,
     )
 }
 
@@ -916,59 +918,61 @@ pub fn Skeleton.ash_stalker() -> Skeleton {
 pub fn Skeleton.dread_ravager() -> Skeleton {
     let z = pora_math.VEC3_ZERO
     let rest: [pora_math.Vec3; 16] = [
-        pora_math.Vec3.new( 0.00f32, 1.02f32,  0.04f32), // 0: PELVIS
-        pora_math.Vec3.new( 0.00f32, 1.44f32,  0.00f32), // 1: SPINE
-        pora_math.Vec3.new( 0.00f32, 1.82f32, -0.14f32), // 2: HEAD
-        pora_math.Vec3.new(-0.42f32, 1.48f32,  0.02f32), // 3: L_UPPER_ARM
-        pora_math.Vec3.new(-0.52f32, 1.04f32, -0.22f32), // 4: L_FOREARM
-        pora_math.Vec3.new( 0.42f32, 1.48f32,  0.02f32), // 5: R_UPPER_ARM
-        pora_math.Vec3.new( 0.52f32, 1.04f32, -0.22f32), // 6: R_FOREARM
-        pora_math.Vec3.new(-0.20f32, 0.96f32,  0.04f32), // 7: L_THIGH
-        pora_math.Vec3.new(-0.22f32, 0.52f32,  0.02f32), // 8: L_SHIN
-        pora_math.Vec3.new( 0.20f32, 0.96f32,  0.04f32), // 9: R_THIGH
-        pora_math.Vec3.new( 0.22f32, 0.52f32,  0.02f32), // 10: R_SHIN
-        pora_math.Vec3.new( 0.00f32, 1.72f32, -0.32f32), // 11: JAW_TAIL
+        pora_math.Vec3.new( 0.00f32, 1.08f32,  0.00f32), // 0: PELVIS
+        pora_math.Vec3.new( 0.00f32, 1.56f32, -0.04f32), // 1: SPINE
+        pora_math.Vec3.new( 0.00f32, 2.04f32, -0.20f32), // 2: HEAD
+        pora_math.Vec3.new(-0.54f32, 1.76f32, -0.04f32), // 3: L_UPPER_ARM
+        pora_math.Vec3.new(-0.62f32, 1.18f32, -0.22f32), // 4: L_FOREARM
+        pora_math.Vec3.new( 0.54f32, 1.76f32, -0.04f32), // 5: R_UPPER_ARM
+        pora_math.Vec3.new( 0.62f32, 1.18f32, -0.22f32), // 6: R_FOREARM
+        pora_math.Vec3.new(-0.26f32, 1.00f32,  0.00f32), // 7: L_THIGH
+        pora_math.Vec3.new(-0.29f32, 0.50f32, -0.02f32), // 8: L_SHIN
+        pora_math.Vec3.new( 0.26f32, 1.00f32,  0.00f32), // 9: R_THIGH
+        pora_math.Vec3.new( 0.29f32, 0.50f32, -0.02f32), // 10: R_SHIN
+        pora_math.Vec3.new( 0.00f32, 1.92f32, -0.32f32), // 11: JAW_TAIL
         z, z, z, z,
     ]
     make_enemy_12(
         .DreadRavager,
         rest,
-        pora_math.Vec3.new(1.38f32, 2.24f32, 1.15f32),
-        1.12f32,
+        pora_math.Vec3.new(1.65f32, 2.70f32, 2.00f32),
+        pora_math.Vec3.new(0.00f32, 1.35f32, -0.50f32),
         0.08f32,
-        pora_math.Vec3.new(0.0f32, -0.44f32, 0.02f32),
-        pora_math.Vec3.new(0.0f32, -0.44f32, 0.02f32),
+        pora_math.Vec3.new(-0.01f32, -0.42f32, -0.06f32),
+        pora_math.Vec3.new( 0.01f32, -0.42f32, -0.06f32),
         -1.0f32,
+        2i32,
     )
 }
 
-/// 12-Joint 4.2m Volcanic Brimstone Colossus World Boss Skeleton (`W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS = 14`).
+/// 12-Joint 4.4m Volcanic Brimstone Colossus World Boss Skeleton (`W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS = 14`).
 pub fn Skeleton.brimstone_colossus() -> Skeleton {
     let z = pora_math.VEC3_ZERO
     let rest: [pora_math.Vec3; 16] = [
-        pora_math.Vec3.new( 0.00f32, 1.88f32,  0.10f32), // 0: PELVIS
-        pora_math.Vec3.new( 0.00f32, 2.86f32,  0.04f32), // 1: SPINE
-        pora_math.Vec3.new( 0.00f32, 3.68f32, -0.32f32), // 2: HEAD
-        pora_math.Vec3.new(-0.96f32, 2.94f32,  0.06f32), // 3: L_UPPER_ARM
-        pora_math.Vec3.new(-1.18f32, 1.74f32, -0.42f32), // 4: L_FOREARM
-        pora_math.Vec3.new( 0.96f32, 2.94f32,  0.06f32), // 5: R_UPPER_ARM
-        pora_math.Vec3.new( 1.18f32, 1.74f32, -0.42f32), // 6: R_FOREARM
-        pora_math.Vec3.new(-0.46f32, 1.76f32,  0.08f32), // 7: L_THIGH
-        pora_math.Vec3.new(-0.50f32, 0.96f32,  0.04f32), // 8: L_SHIN
-        pora_math.Vec3.new( 0.46f32, 1.76f32,  0.08f32), // 9: R_THIGH
-        pora_math.Vec3.new( 0.50f32, 0.96f32,  0.04f32), // 10: R_SHIN
-        pora_math.Vec3.new( 0.00f32, 3.44f32, -0.68f32), // 11: JAW_TAIL
+        pora_math.Vec3.new( 0.00f32, 1.72f32,  0.00f32), // 0: PELVIS
+        pora_math.Vec3.new( 0.00f32, 2.75f32, -0.10f32), // 1: SPINE
+        pora_math.Vec3.new( 0.00f32, 3.68f32, -0.40f32), // 2: HEAD
+        pora_math.Vec3.new(-1.22f32, 2.86f32, -0.06f32), // 3: L_UPPER_ARM
+        pora_math.Vec3.new(-1.46f32, 1.66f32, -0.34f32), // 4: L_FOREARM
+        pora_math.Vec3.new( 1.22f32, 2.86f32, -0.06f32), // 5: R_UPPER_ARM
+        pora_math.Vec3.new( 1.46f32, 1.66f32, -0.34f32), // 6: R_FOREARM
+        pora_math.Vec3.new(-0.56f32, 1.56f32,  0.00f32), // 7: L_THIGH
+        pora_math.Vec3.new(-0.60f32, 0.72f32,  0.02f32), // 8: L_SHIN
+        pora_math.Vec3.new( 0.56f32, 1.56f32,  0.00f32), // 9: R_THIGH
+        pora_math.Vec3.new( 0.60f32, 0.72f32,  0.02f32), // 10: R_SHIN
+        pora_math.Vec3.new( 0.00f32, 3.30f32, -0.56f32), // 11: JAW_TAIL
         z, z, z, z,
     ]
     make_enemy_12(
         .BrimstoneColossus,
         rest,
-        pora_math.Vec3.new(2.90f32, 4.20f32, 2.30f32),
-        2.10f32,
+        pora_math.Vec3.new(3.50f32, 4.40f32, 2.50f32),
+        pora_math.Vec3.new(0.00f32, 2.20f32, -0.15f32),
         0.14f32,
-        pora_math.Vec3.new(0.0f32, -0.82f32, 0.02f32),
-        pora_math.Vec3.new(0.0f32, -0.82f32, 0.02f32),
+        pora_math.Vec3.new(-0.02f32, -0.58f32, -0.12f32),
+        pora_math.Vec3.new( 0.02f32, -0.58f32, -0.12f32),
         -1.0f32,
+        2i32,
     )
 }
 
@@ -976,29 +980,30 @@ pub fn Skeleton.brimstone_colossus() -> Skeleton {
 pub fn Skeleton.mire_wraith() -> Skeleton {
     let z = pora_math.VEC3_ZERO
     let rest: [pora_math.Vec3; 16] = [
-        pora_math.Vec3.new( 0.00f32, 1.00f32,  0.02f32), // 0: PELVIS
-        pora_math.Vec3.new( 0.00f32, 1.46f32, -0.04f32), // 1: SPINE
-        pora_math.Vec3.new( 0.00f32, 1.90f32, -0.10f32), // 2: HEAD
-        pora_math.Vec3.new(-0.30f32, 1.48f32,  0.00f32), // 3: L_UPPER_ARM
-        pora_math.Vec3.new(-0.38f32, 1.12f32, -0.28f32), // 4: L_FOREARM
-        pora_math.Vec3.new( 0.30f32, 1.48f32,  0.00f32), // 5: R_UPPER_ARM
-        pora_math.Vec3.new( 0.38f32, 1.12f32, -0.28f32), // 6: R_FOREARM
-        pora_math.Vec3.new(-0.14f32, 0.94f32,  0.02f32), // 7: L_THIGH
-        pora_math.Vec3.new(-0.15f32, 0.50f32,  0.04f32), // 8: L_SHIN
-        pora_math.Vec3.new( 0.14f32, 0.94f32,  0.02f32), // 9: R_THIGH
-        pora_math.Vec3.new( 0.15f32, 0.50f32,  0.04f32), // 10: R_SHIN
-        pora_math.Vec3.new( 0.00f32, 1.82f32, -0.26f32), // 11: JAW_TAIL
+        pora_math.Vec3.new( 0.00f32, 1.00f32,  0.00f32), // 0: PELVIS
+        pora_math.Vec3.new( 0.00f32, 1.56f32, -0.04f32), // 1: SPINE
+        pora_math.Vec3.new( 0.00f32, 1.92f32, -0.12f32), // 2: HEAD
+        pora_math.Vec3.new(-0.36f32, 1.68f32, -0.04f32), // 3: L_UPPER_ARM
+        pora_math.Vec3.new(-0.54f32, 1.24f32, -0.44f32), // 4: L_FOREARM
+        pora_math.Vec3.new( 0.36f32, 1.68f32, -0.04f32), // 5: R_UPPER_ARM
+        pora_math.Vec3.new( 0.54f32, 1.24f32, -0.44f32), // 6: R_FOREARM
+        pora_math.Vec3.new(-0.22f32, 0.68f32,  0.00f32), // 7: L_THIGH
+        pora_math.Vec3.new(-0.28f32, 0.38f32,  0.12f32), // 8: L_SHIN
+        pora_math.Vec3.new( 0.22f32, 0.68f32,  0.00f32), // 9: R_THIGH
+        pora_math.Vec3.new( 0.28f32, 0.38f32,  0.12f32), // 10: R_SHIN
+        pora_math.Vec3.new( 0.00f32, 0.36f32,  0.18f32), // 11: JAW_TAIL (parent 0: PELVIS)
         z, z, z, z,
     ]
     make_enemy_12(
         .MireWraith,
         rest,
-        pora_math.Vec3.new(1.06f32, 2.18f32, 0.92f32),
-        1.09f32,
-        0.06f32,
-        pora_math.Vec3.new(0.0f32, -0.44f32, 0.00f32),
-        pora_math.Vec3.new(0.0f32, -0.44f32, 0.00f32),
+        pora_math.Vec3.new(1.40f32, 2.30f32, 2.40f32),
+        pora_math.Vec3.new(0.00f32, 1.15f32, 0.08f32),
+        0.08f32,
+        pora_math.Vec3.new(-0.04f32, -0.30f32, 0.14f32),
+        pora_math.Vec3.new( 0.04f32, -0.30f32, 0.14f32),
         -1.0f32,
+        0i32,
     )
 }
 

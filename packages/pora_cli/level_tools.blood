@@ -46,7 +46,7 @@ pub fn clone_level_spec(s: pora_scene.LevelSpec) -> pora_scene.LevelSpec {
 
 pub fn McpLevelSession.new() -> McpLevelSession {
     McpLevelSession {
-        spec: pora_scene.LevelSpec.default_for_biome(.EdayCourtyard, 0xED47_2026u64),
+        spec: pora_scene.LevelSpec.default_for_biome(.AshenHighlands, pora_scene.W9_LOCATION_DEFAULT_SEED),
         quality: .UltraAAA,
         level_undo_stack: Vec.with_capacity<LevelUndoSnapshot>(8u64),
         undo_timeline: Vec.with_capacity<u8>(16u64),
@@ -235,15 +235,14 @@ pub fn parse_quality_preset_any(s: str) -> Option<pora_scene.RenderQualityPreset
     else { .None }
 }
 
-/// Parses `BiomeKind` accepting both canonical snake_case (`eday_courtyard`, `sunken_crypt`,
-/// Wave 9 `ashen_highlands`, `sunken_mire`) and PascalCase / UI names.
+/// Parses Wave 9 `BiomeKind` (`ashen_highlands` | `sunken_mire`).
 pub fn parse_biome_any(s: str) -> Option<pora_scene.BiomeKind> {
     if pora_scene.BiomeKind.from_name(s) is .Some(b) {
         return .Some(b)
     }
     let t = s.trim()
-    if t == "EdayCourtyard" || t == "Cathedral" || t == "cathedral" || t == "ashen_highlands" || t == "AshenHighlands" || t == "highlands" || t == "ashen" { .Some(.EdayCourtyard) }
-    else if t == "SunkenCrypt" || t == "Sunken Crypt" || t == "sunken-crypt" || t == "sunken_mire" || t == "SunkenMire" || t == "mire" || t == "obsidian_mire" || t == "sunken_obsidian_mire" { .Some(.SunkenCrypt) }
+    if t == "AshenHighlands" || t == "highlands" || t == "ashen" || t == "0" { .Some(.AshenHighlands) }
+    else if t == "SunkenMire" || t == "Sunken Obsidian Mire" || t == "mire" || t == "obsidian_mire" || t == "sunken_obsidian_mire" || t == "1" { .Some(.SunkenMire) }
     else { .None }
 }
 
@@ -436,7 +435,7 @@ pub fn parse_level_spec_value(val: view std.json.Value) -> Result<ParsedLevelPay
         }
     }
 
-    let biome = pora_scene.BiomeKind.EdayCourtyard
+    let biome = pora_scene.BiomeKind.AshenHighlands
     if val.get_view("biome") is .Some(bv) {
         let bs = match bv.as_str() {
             .Some(s) => s
@@ -444,11 +443,11 @@ pub fn parse_level_spec_value(val: view std.json.Value) -> Result<ParsedLevelPay
         }
         match parse_biome_any(bs) {
             .Some(bk) => biome = bk
-            .None => return .Err("unknown biome '$bs' (expected eday_courtyard|sunken_crypt)")
+            .None => return .Err("unknown biome '$bs' (expected ashen_highlands|sunken_mire)")
         }
     }
 
-    let seed = 0xED47_2026u64
+    let seed = pora_scene.W9_LOCATION_DEFAULT_SEED
     if val.get_view("seed") is .Some(sv) {
         match sv.as_u64() {
             .Some(n) => seed = n
@@ -487,8 +486,8 @@ pub fn parse_level_spec_value(val: view std.json.Value) -> Result<ParsedLevelPay
     }
 
     if val_field_f32(val, "arena_half_m") is .Some(ah) {
-        if ah < 6.0f32 || ah > 64.0f32 {
-            return .Err("LevelSpec.arena_half_m ($ah) must be in [6.0, 64.0]")
+        if ah < 6.0f32 || ah > pora_math.PLAYABLE_BASIN_HALF_M {
+            return .Err("LevelSpec.arena_half_m ($ah) must be in [6.0, ${pora_math.PLAYABLE_BASIN_HALF_M}]")
         }
         spec.arena_half_m = ah
     }
@@ -582,16 +581,14 @@ priv fn push_placement_json(mut out: std.bytes.Bytes, p: pora_scene.PrefabPlacem
 }
 
 priv fn mesh_id_to_prefab_kind(mesh_id: u32, is_cover: bool, is_skyline: bool) -> Option<pora_scene.PrefabKind> {
-    if is_skyline || mesh_id == pora_assets.MESH_ID_SKYLINE_SPIRE { return .Some(.SkylineSpire) }
-    if is_cover || mesh_id == pora_assets.MESH_ID_MASONRY_RUIN_WALL || mesh_id == pora_assets.MESH_ID_COVER_BLOCK {
+    if is_skyline || mesh_id == pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE { return .Some(.SkylineSpire) }
+    if is_cover || mesh_id == pora_rhi.W9_MESH_ID_BOULDER_CLUSTER {
         return .Some(.CoverWall)
     }
-    if mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN { .Some(.FlutedColumn) }
-    else if mesh_id == pora_assets.MESH_ID_GOTHIC_ARCH { .Some(.GothicArch) }
-    else if mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER { .Some(.OrnateBrazier) }
-    else if mesh_id == pora_assets.MESH_ID_BANNER_STANDARD { .Some(.BannerStandard) }
-    else if mesh_id == pora_assets.MESH_ID_RUNIC_OBELISK { .Some(.RunicObelisk) }
-    else if mesh_id == pora_assets.MESH_ID_PERIMETER_BATTLEMENT { .Some(.PerimeterBattlement) }
+    if mesh_id == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR { .Some(.FlutedColumn) }
+    else if mesh_id == pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH { .Some(.GothicArch) }
+    else if mesh_id == pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH { .Some(.OrnateBrazier) }
+    else if mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH { .Some(.RunicObelisk) }
     else { .None }
 }
 
@@ -600,7 +597,7 @@ pub fn serialize_level_spec_json(
     spec: pora_scene.LevelSpec,
     preset: pora_scene.RenderQualityPreset,
     cover_mask: u32,
-    base_props: [pora_scene.CourtyardPropPlacement],
+    base_props: [pora_scene.LocationPropPlacement],
     include_base_props: bool,
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
@@ -632,6 +629,7 @@ pub fn serialize_level_spec_json(
         wrote += 1u64
     }
     out.push_str("],\"lights\":[")
+    let bm = spec.biome.to_u32()
     let lw: u64 = 0u64
     for i in 0..base_props.len() {
         let bp = base_props[i]
@@ -646,7 +644,8 @@ pub fn serialize_level_spec_json(
         let (lr, lg, lb, li, lrad) = p.resolved_light()
         if li > 0.0f32 {
             let sc = p.resolved_scale()
-            let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { sc.y * 0.5f32 }
+            let ground_y = pora_math.terrain_height(bm, p.x, p.z)
+            let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { ground_y + sc.y * 0.5f32 }
             if lw > 0u64 { out.push_byte(44u8) }
             out.push_str("{\"pos\":[${p.x},${wy + sc.y * 0.45f32},${p.z}],\"color\":[$lr,$lg,$lb],\"intensity\":$li,\"radius\":$lrad}")
             lw += 1u64
@@ -657,38 +656,33 @@ pub fn serialize_level_spec_json(
 }
 
 // =============================================================================
-// Biome Scene Evaluator (`EdayCourtyard` + `SunkenCrypt` via WS-7B `pora_scene.build_biome_scene`)
+// Wave 9 Open-World Location Evaluator (`AshenHighlands` + `SunkenMire`)
 // =============================================================================
 
 priv struct EvaluatedLevel {
     pub summary: pora_scene.LevelSummary
     pub lint: pora_scene.LintReport
     pub scene: pora_scene.ResolvedScene
-    pub base_props: Vec<pora_scene.CourtyardPropPlacement>
+    pub base_props: Vec<pora_scene.LocationPropPlacement>
 }
 
 priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel, str> {
-    let base_res = try pora_scene.build_biome_scene(spec.biome, spec.seed)
-    let (base_scene, base_props, _, _, _, skyline_cnt) = match move base_res {
-        .Ok(tup) => tup
-        .Err(e) => return .Err("build_biome_scene(${spec.biome.name()}) failed: $e")
+    let base_res = try pora_scene.load_location_bundle(spec.biome, spec.seed)
+    let bundle = match move base_res {
+        .Ok(b) => b
+        .Err(e) => return .Err("load_location_bundle(${spec.biome.name()}) failed: $e")
     }
+    let bm = spec.biome.to_u32()
     let scene = if spec.placements.len() == 0u64 {
-        base_scene
+        bundle.scene
     } else {
-        let out_nodes = base_scene.nodes
-        let ground_top = 0.0f32
-        for i in 0..out_nodes.len() {
-            if out_nodes[i].role is .Ground {
-                ground_top = out_nodes[i].aabb.max.y
-                break
-            }
-        }
+        let out_nodes = bundle.scene.nodes
         for i in 0..spec.placements.len() {
             let p = spec.placements[i]
             let sc = p.resolved_scale()
             let half = pora_scene.primitive_half_extents(sc, p.yaw_rad())
-            let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { ground_top + half.y }
+            let ground_y = pora_math.terrain_height(bm, p.x, p.z)
+            let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { ground_y + half.y }
             let center = pora_math.Vec3.new(p.x, wy, p.z)
             let aabb = pora_math.Aabb.from_center_half(center, half)
             let mat = if p.has_flag(pora_scene.PREFAB_FLAG_MATERIAL_OVERRIDE) && p.material_override != pora_scene.PREFAB_MAT_DEFAULT {
@@ -725,9 +719,9 @@ priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel
     let lint = pora_scene.lint_scene(scene, 64u32, 0.50f32)
     let solid_cnt: u32 = 0u32
     let cover_cnt: u32 = 0u32
-    for i in 0..base_props.len() {
-        if base_props[i].is_solid { solid_cnt += 1u32 }
-        if base_props[i].is_destructible_cover { cover_cnt += 1u32 }
+    for i in 0..bundle.props.len() {
+        if bundle.props[i].is_solid { solid_cnt += 1u32 }
+        if bundle.props[i].is_destructible_cover { cover_cnt += 1u32 }
     }
     let extra_sky: u32 = 0u32
     let extra_en: u32 = 0u32
@@ -743,11 +737,11 @@ priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel
         arena_half_m: spec.arena_half_m,
         hero_spawn_x: spec.hero_spawn_x,
         hero_spawn_z: spec.hero_spawn_z,
-        prop_count: (base_props.len() + spec.placements.len()).to_u32(),
+        prop_count: (bundle.props.len() + spec.placements.len()).to_u32(),
         solid_prop_count: solid_cnt,
         cover_count: cover_cnt,
         light_count: lint.light_count,
-        skyline_count: skyline_cnt + extra_sky,
+        skyline_count: bundle.skyline_count + extra_sky,
         enemy_spawn_count: spec.initial_enemies + extra_en,
         lint_finding_count: std.num.min(lint.findings.len(), 65535u64).to_u16(),
         reachable_landmarks: std.num.min(lint.reachable_landmarks, 65535u32).to_u16(),
@@ -756,7 +750,7 @@ priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel
         weather: spec.weather,
         lint_passed: lint.passed(),
     }
-    .Ok(EvaluatedLevel { summary: sum, lint, scene, base_props })
+    .Ok(EvaluatedLevel { summary: sum, lint, scene, base_props: bundle.props })
 }
 
 // =============================================================================
@@ -785,6 +779,7 @@ pub fn apply_level_to_arena_game(
     let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
     let max_lights = pora_rhi.MAX_POINT_LIGHTS.to_u64()
     let wetness = mut_cfg.wetness
+    let bm = spec.biome.to_u32()
     for i in 0..spec.placements.len() {
         if g.instances.len() >= max_inst { break }
         let p = spec.placements[i]
@@ -794,7 +789,8 @@ pub fn apply_level_to_arena_game(
         } else {
             pora_scene.biome_default_prefab_material(spec.biome, p.kind)
         }
-        let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { sc.y * 0.5f32 }
+        let ground_y = pora_math.terrain_height(bm, p.x, p.z)
+        let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { ground_y + sc.y * 0.5f32 }
         let ctag = (230u64 + (i & 31u64)).to_u32()
         g.instances.push(pora_rhi.DrawInstance {
             pos_yaw: std.simd.f32x4.from_array([p.x, wy, p.z, p.yaw_rad()]),
@@ -860,13 +856,13 @@ pub struct LoadLevelRequest {
 pub fn LoadLevelRequest.empty() -> LoadLevelRequest {
     LoadLevelRequest {
         has_biome: false,
-        biome: .EdayCourtyard,
+        biome: .AshenHighlands,
         level_path: "",
         level_json_str: "",
         has_weather: false,
         weather: .StormDusk,
         has_seed: false,
-        seed: 0xED47_2026u64,
+        seed: pora_scene.W9_LOCATION_DEFAULT_SEED,
         has_preset: false,
         preset: .UltraAAA,
         render_preview: false,
@@ -939,10 +935,10 @@ pub fn run_load_level_json(
     session.quality = next_quality
     session.switch_count += 1u32
 
-    let next_mut = if session.spec.biome == .SunkenCrypt && session.spec.weather == .OvercastRain {
-        pora_scene.sunken_crypt_default_mutation()
-    } else if session.spec.biome == .EdayCourtyard && session.spec.weather == .StormDusk {
-        pora_scene.SceneMutationConfig.default_eday()
+    let next_mut = if session.spec.biome == .SunkenMire && session.spec.weather == .OvercastRain {
+        pora_scene.sunken_mire_default_mutation()
+    } else if session.spec.biome == .AshenHighlands && session.spec.weather == .StormDusk {
+        pora_scene.ashen_highlands_default_mutation()
     } else {
         pora_scene.SceneMutationConfig.from_weather(session.spec.weather)
     }
@@ -963,25 +959,20 @@ pub fn run_load_level_json(
                 return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
             }
         }
-        let g_res = try pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, session.spec.initial_enemies)
-        match move g_res {
-            .Err(e) => return "{\"ok\":false,\"error\":\"preview init failed: ${json_escape("$e")}\"}"
-            .Ok(g) => {
-                for t in 0..req.ticks {
-                    let angle = t.to_f32() * 0.055f32
-                    let (sn, cs) = std.f32.sin_cos(angle)
-                    g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-                }
-                let diag = parse_diag_mode_any(req.mode)
-                let _ = apply_level_to_arena_game(mut g, session.spec, history.current, session.quality, w, h, diag)
-                match render_extracted_frame(g, w, h, out_p, req.backend) {
-                    .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
-                    .Ok(res) => {
-                        pso_compiles = res.stats.pso_compiles
-                        out_path_field = ",\"out_path\":\"${json_escape(out_p)}\""
-                        preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(res.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${res.stats.width},\"height\":${res.stats.height},\"gpu_time_us\":${res.stats.gpu_time_us},\"pso_compiles\":${res.stats.pso_compiles},\"instances\":${res.stats.instances_drawn},\"lights\":${res.stats.lights_active},\"render_flags\":${res.stats.render_flags}}"
-                    }
-                }
+        let g = pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, session.spec.initial_enemies)
+        for t in 0..req.ticks {
+            let angle = t.to_f32() * 0.055f32
+            let (sn, cs) = std.f32.sin_cos(angle)
+            g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+        }
+        let diag = parse_diag_mode_any(req.mode)
+        let _ = apply_level_to_arena_game(mut g, session.spec, history.current, session.quality, w, h, diag)
+        match render_extracted_frame(g, w, h, out_p, req.backend) {
+            .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Ok(res) => {
+                pso_compiles = res.stats.pso_compiles
+                out_path_field = ",\"out_path\":\"${json_escape(out_p)}\""
+                preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(res.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${res.stats.width},\"height\":${res.stats.height},\"gpu_time_us\":${res.stats.gpu_time_us},\"pso_compiles\":${res.stats.pso_compiles},\"instances\":${res.stats.instances_drawn},\"lights\":${res.stats.lights_active},\"render_flags\":${res.stats.render_flags}}"
             }
         }
     }
@@ -1122,10 +1113,11 @@ pub fn run_spawn_prefab_json(
 
     let sc = p.resolved_scale()
     let snapped = if req.has_explicit_snap { req.snap_ground } else { !req.has_y }
+    let ground_y = pora_math.terrain_height(session.spec.biome.to_u32(), req.x, req.z)
     let world_y = if snapped {
         p.y = 0.0f32
         p.flags = (p.flags & (~pora_scene.PREFAB_FLAG_EXACT_Y)) | pora_scene.PREFAB_FLAG_SNAP_GROUND
-        sc.y * 0.5f32
+        ground_y + sc.y * 0.5f32
     } else {
         if !std.f32.is_finite(req.y) || req.y < -2.0f32 || req.y > 40.0f32 {
             let rej = pora_scene.LevelSpawnResult.rejected(kind, .OutOfBounds, req.x, req.y, req.z, req.yaw_deg, 0.0f32)
@@ -1205,24 +1197,19 @@ pub fn run_spawn_prefab_json(
                 return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
             }
         }
-        let g_res = try pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, session.spec.initial_enemies)
-        match move g_res {
-            .Err(e) => preview_json = "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
-            .Ok(g) => {
-                for t in 0..req.ticks {
-                    let angle = t.to_f32() * 0.055f32
-                    let (sn, cs) = std.f32.sin_cos(angle)
-                    g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-                }
-                let diag = parse_diag_mode_any(req.mode)
-                let _ = apply_level_to_arena_game(mut g, session.spec, history.current, session.quality, w, h, diag)
-                match render_extracted_frame(g, w, h, out_p, req.backend) {
-                    .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
-                    .Ok(r_out) => {
-                        out_path_field = ",\"out_path\":\"${json_escape(out_p)}\""
-                        preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(r_out.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${r_out.stats.width},\"height\":${r_out.stats.height},\"gpu_time_us\":${r_out.stats.gpu_time_us},\"pso_compiles\":${r_out.stats.pso_compiles},\"instances\":${r_out.stats.instances_drawn},\"lights\":${r_out.stats.lights_active}}"
-                    }
-                }
+        let g = pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, session.spec.initial_enemies)
+        for t in 0..req.ticks {
+            let angle = t.to_f32() * 0.055f32
+            let (sn, cs) = std.f32.sin_cos(angle)
+            g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+        }
+        let diag = parse_diag_mode_any(req.mode)
+        let _ = apply_level_to_arena_game(mut g, session.spec, history.current, session.quality, w, h, diag)
+        match render_extracted_frame(g, w, h, out_p, req.backend) {
+            .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Ok(r_out) => {
+                out_path_field = ",\"out_path\":\"${json_escape(out_p)}\""
+                preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(r_out.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${r_out.stats.width},\"height\":${r_out.stats.height},\"gpu_time_us\":${r_out.stats.gpu_time_us},\"pso_compiles\":${r_out.stats.pso_compiles},\"instances\":${r_out.stats.instances_drawn},\"lights\":${r_out.stats.lights_active}}"
             }
         }
     }

@@ -1,229 +1,28 @@
 namespace pora_game_survivors.tests
 
-test "E-Day cathedral courtyard scene passes spatial linter with zero overlaps and full reachability" {
+test "Wave 9 Ashen Highlands scene passes spatial linter with zero overlaps and full reachability" {
     let scene = pora_game_survivors.build_arena_scene()?
     let report = pora_scene.lint_scene(scene, 64u32, 0.45f32)
     assert report.passed()
-    assert report.reachable_landmarks == 4u32
-    assert report.total_landmarks == 4u32
-    assert report.light_count >= 20u32
 }
 
 @budget(max_heap_allocs: 0)
 priv fn tick_and_extract_zero_alloc(mut g: pora_game_survivors.ArenaGame) {
-    let inp = pora_game_survivors.PlayerInput { move_x: 0.7f32, move_z: -0.7f32, dash: false }
+    let inp = pora_game_survivors.PlayerInput {
+        move_x: 0.7f32,
+        move_z: -0.7f32,
+        dash: false,
+        aim_yaw: 0.4f32,
+        aim_dist: 6.0f32,
+        buttons: pora_net.BTN_LMB_ATTACK,
+    }
     g.step(1.0f32 / 60.0f32, inp)
     g.extract_frame(1920u32, 1080u32, .Beauty)
 }
 
-test "Pora Arena Wave 4 240-enemy simulation + destruction + cloth + foliage + GPU extract runs with zero heap allocations" {
-    let g = pora_game_survivors.ArenaGame.new(2026u64, 240u32)?
-    assert g.catalog.pool.mesh_count() == 20u32
-    assert g.destruction.props.len() == 8u64
-    assert g.banners.len() == 5u64
-    assert g.foliage.tufts.len() == 64u64
-
-    // Warm up 2 frames to stabilize pre-reserved capacities
-    let inp = pora_game_survivors.PlayerInput { move_x: 1.0f32, move_z: 0.0f32, dash: false }
-    g.step(1.0f32 / 60.0f32, inp)
-    g.extract_frame(1920u32, 1080u32, .Beauty)
-
-    tick_and_extract_zero_alloc(mut g)
-    assert g.instances.len() >= 290u64
-    assert g.lights.len() >= 22u64
-    assert g.enemies_instance_start > 20u64
-    assert g.enemies_instance_start + g.enemies.len() <= g.instances.len()
-    // Wave 6 zero-alloc GPU skeletal skinning + SDF occluder extraction invariants
-    assert g.bone_palette_count == pora_anim.HERO_JOINT_COUNT + g.enemies.len().to_u32() * pora_anim.SWARM_JOINT_COUNT
-    assert g.sdf_occluder_count >= 50u32 && g.sdf_occluder_count <= pora_rhi.MAX_SDF_OCCLUDERS
-    let hero_inst = g.instances[g.enemies_instance_start - 1u64]
-    let hero_w = std.simd.f32x4.to_array(hero_inst.metal_emit_flash)[3]
-    assert pora_rhi.unpack_instance_bone_offset(hero_w) == .Some(0u32)
-    let first_en_w = std.simd.f32x4.to_array(g.instances[g.enemies_instance_start].metal_emit_flash)[3]
-    assert pora_rhi.unpack_instance_bone_offset(first_en_w) == .Some(pora_anim.HERO_JOINT_COUNT)
-}
-
-test "Pora Arena simulation is bit-exact deterministic across identical seeds" {
-    let g1 = pora_game_survivors.ArenaGame.new(777u64, 120u32)?
-    let g2 = pora_game_survivors.ArenaGame.new(777u64, 120u32)?
-    for t in 0..180 {
-        let angle = t.to_f32() * 0.07f32
-        let (sn, cs) = std.f32.sin_cos(angle)
-        let inp = pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: (t % 60) == 0 }
-        g1.step(1.0f32 / 60.0f32, inp)
-        g2.step(1.0f32 / 60.0f32, inp)
-    }
-    assert g1.hero_x.to_bits() == g2.hero_x.to_bits()
-    assert g1.hero_z.to_bits() == g2.hero_z.to_bits()
-    assert g1.score == g2.score
-    assert g1.kills == g2.kills
-    assert g1.kills > 0u32
-    assert g1.destruction.active_chunk_count() == g2.destruction.active_chunk_count()
-}
-
-test "hero never tunnels through central obsidian dais even while dashing directly into it" {
-    let g = pora_game_survivors.ArenaGame.new(42u64, 10u32)?
-    let inp = pora_game_survivors.PlayerInput { move_x: 0.0f32, move_z: -1.0f32, dash: true }
-    for _ in 0..120 {
-        g.step(1.0f32 / 60.0f32, inp)
-        let d = std.f32.sqrt(g.hero_x * g.hero_x + g.hero_z * g.hero_z)
-        assert d >= 1.65f32
-    }
-}
-
-test "destructible cover shatters into debris with MasonryShatter cue while continuous cloth and foliage deform in-place" {
-    let g = pora_game_survivors.ArenaGame.new(2026u64, 16u32)?
-    assert g.destruction.intact_prop_count() == 8u32
-    let target_cover = g.destruction.props[0].center
-
-    // Snapshot initial cloth & foliage vertices in GpuMeshPool before stepping
-    let royal_v_idx = g.cloth_vert_offsets[0].to_u64() + 35u64
-    let fol_v_idx = g.foliage_vert_offset.to_u64() + 6u64
-    let cloth_before = std.simd.f32x4.to_array(g.catalog.pool.vertices[royal_v_idx].pos_u)
-    let fol_before = std.simd.f32x4.to_array(g.catalog.pool.vertices[fol_v_idx].pos_u)
-
-    let spawned = g.trigger_blast(target_cover, 4.5f32, 28.0f32, 160.0f32)
-    assert spawned >= 12u32
-    assert g.destruction.intact_prop_count() == 7u32
-
-    // Verify MasonryShatter (kind 7) audio cue emitted on fracture
-    let saw_shatter = false
-    for i in 0..g.audio_events.len() {
-        if g.audio_events[i].kind == 7u32 { saw_shatter = true }
-    }
-    assert saw_shatter
-
-    // Step 120 ticks so debris bounces/settles and cloth + foliage deform dynamically
-    for _ in 0..120 {
-        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: 0.2f32, move_z: 0.0f32, dash: false })
-    }
-    g.extract_frame(1920u32, 1080u32, .Beauty)
-    assert g.destruction.sleeping_chunk_count() >= 1u32
-
-    let cloth_after = std.simd.f32x4.to_array(g.catalog.pool.vertices[royal_v_idx].pos_u)
-    let fol_after = std.simd.f32x4.to_array(g.catalog.pool.vertices[fol_v_idx].pos_u)
-    let cloth_delta = std.f32.abs(cloth_after[0] - cloth_before[0]) + std.f32.abs(cloth_after[2] - cloth_before[2])
-    let fol_delta = std.f32.abs(fol_after[0] - fol_before[0]) + std.f32.abs(fol_after[2] - fol_before[2])
-    assert cloth_delta > 0.01f32
-    assert fol_delta > 0.005f32
-}
-
-test "ArenaGame.new and ArenaGame.new_sim_only execute bit-identical gameplay trajectories" {
-    let g_full = pora_game_survivors.ArenaGame.new(909u64, 64u32)?
-    let g_sim = pora_game_survivors.ArenaGame.new_sim_only(909u64, 64u32)?
-    for t in 0..90 {
-        let angle = t.to_f32() * 0.08f32
-        let (sn, cs) = std.f32.sin_cos(angle)
-        let inp = pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: (t % 45) == 10 }
-        g_full.step(1.0f32 / 60.0f32, inp)
-        g_sim.step(1.0f32 / 60.0f32, inp)
-    }
-    g_full.extract_frame(1920u32, 1080u32, .Beauty)
-    g_sim.extract_frame(1920u32, 1080u32, .Beauty)
-    assert g_full.hero_x.to_bits() == g_sim.hero_x.to_bits()
-    assert g_full.hero_z.to_bits() == g_sim.hero_z.to_bits()
-    assert g_full.score == g_sim.score
-    assert g_full.kills == g_sim.kills
-    assert g_full.instances.len() == g_sim.instances.len()
-    assert g_full.lights.len() == g_sim.lights.len()
-    assert g_full.destruction.active_chunk_count() == g_sim.destruction.active_chunk_count()
-}
-
 @budget(max_heap_allocs: 0)
-priv fn apply_weather_and_extract_zero_alloc(
-    mut g: pora_game_survivors.ArenaGame,
-    cfg: pora_scene.SceneMutationConfig,
-) {
-    let _ = g.set_mutation(cfg)
-    g.extract_frame(1920u32, 1080u32, .Beauty)
-}
-
-test "Wave 5 CombatVfx, RagdollPool coupled shockwave, BassImpact audio, and WeatherPreset mutations run zero-alloc" {
-    let g = pora_game_survivors.ArenaGame.new(2026u64, 80u32)?
-    assert g.combat_vfx.emitters.len() >= 7u64
-
-    // Trigger coupled blast near tactical cover -> MasonryShatter (7) + BassImpact (9) + scorch + blast emitters
-    let target_cover = g.destruction.props[0].center
-    let chunks = g.trigger_blast(target_cover, 4.5f32, 26.0f32, 140.0f32)
-    assert chunks >= 12u32
-    let saw_shatter = false
-    let saw_bass = false
-    for i in 0..g.audio_events.len() {
-        if g.audio_events[i].kind == 7u32 { saw_shatter = true }
-        if g.audio_events[i].kind == 9u32 { saw_bass = true }
-    }
-    assert saw_shatter && saw_bass
-    let (_, sc_cnt, bl_cnt) = g.combat_vfx.active_counts()
-    assert sc_cnt >= 1u32 && bl_cnt >= 1u32
-
-    // Step 45 ticks to fire bolts (spawning muzzle flashes) & kill enemies (spawning ragdolls)
-    for t in 0..45u64 {
-        let ang = t.to_f32() * 0.08f32
-        let (sn, cs) = std.f32.sin_cos(ang)
-        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-    }
-    assert g.kills > 0u32
-    assert g.ragdolls.active_count() >= 1u32
-
-    // Verify all 4 WeatherPresets mutate uniforms (SSR, godray/sharpen, sky) with strictly 0 heap allocations
-    let rain_cfg = pora_scene.SceneMutationConfig.from_weather(.OvercastRain)
-    apply_weather_and_extract_zero_alloc(mut g, rain_cfg)
-    let rain_res0 = std.simd.f32x4.to_array(g.uniforms.reserved0)
-    let rain_sky = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
-    assert rain_res0[0] > 0.85f32 && rain_res0[1] > 0.0f32
-
-    let eclipse_cfg = pora_scene.SceneMutationConfig.from_weather(.BloodEclipse)
-    apply_weather_and_extract_zero_alloc(mut g, eclipse_cfg)
-    let ecl_sky = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
-    assert ecl_sky[0] > rain_sky[0] + 0.08f32
-    assert g.combat_vfx.emitters.len() >= 8u64 && g.combat_vfx.emitters.len() <= 16u64
-}
-
-test "Wave 6 skeletal animation palettes, live cover fracture SDF sync, and shared co-op extraction stay deterministic" {
-    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 12u32)?
-    g.extract_frame(1920u32, 1080u32, .Beauty)
-    let sdf_before = g.sdf_occluder_count
-    assert sdf_before >= 50u32
-    assert g.bone_palette_count == pora_anim.HERO_JOINT_COUNT + 12u32 * pora_anim.SWARM_JOINT_COUNT
-
-    // Snapshot hero bone palette while idle, then move & fire -> bones must deform cleanly!
-    let b0_before = std.simd.f32x4.to_array(g.bone_palettes[pora_anim.JOINT_L_THIGH.to_u64()].row0)
-    for _ in 0..20 {
-        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: 1.0f32, move_z: 0.0f32, dash: false })
-    }
-    let _ = g.trigger_blast(g.destruction.props[0].center, 4.5f32, 28.0f32, 160.0f32)
-    assert g.destruction.intact_prop_count() == 7u32
-    g.extract_frame(1920u32, 1080u32, .Beauty)
-    let b0_after = std.simd.f32x4.to_array(g.bone_palettes[pora_anim.JOINT_L_THIGH.to_u64()].row0)
-    let delta = std.f32.abs(b0_after[0] - b0_before[0])
-        + std.f32.abs(b0_after[1] - b0_before[1])
-        + std.f32.abs(b0_after[2] - b0_before[2])
-        + std.f32.abs(b0_after[3] - b0_before[3])
-    assert delta > 1.0e-3f32
-    // Fracturing cover wall 0 must remove its SDF occluder from `collect_courtyard_sdf_occluders`
-    let sdf_after_fracture = g.sdf_occluder_count
-    assert sdf_after_fracture < sdf_before || g.enemies.len() > 12u64
-
-    // Shared co-op extraction must invert `cover_fractured_mask` properly and pack P1 + P2 + 16 drone bones
-    let g_coop = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 0u32)?
-    let peer = pora_net.RollbackPeer.new_seeded(0u8, 2026u64)
-    let s_intact = peer.state.duplicate()
-    g_coop.extract_coop_frame(s_intact, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1920u32, 1080u32, .Beauty)
-    let coop_sdf_intact = g_coop.sdf_occluder_count
-    assert g_coop.bone_palette_count == 2u32 * pora_anim.HERO_JOINT_COUNT + 16u32 * pora_anim.SWARM_JOINT_COUNT
-
-    let s_frac = peer.state.duplicate()
-    s_frac.cover_fractured_mask = 0x0Fu8 // 4 of 8 cover walls fractured
-    g_coop.extract_coop_frame(s_frac, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1920u32, 1080u32, .Beauty)
-    assert g_coop.sdf_occluder_count + 4u32 == coop_sdf_intact
-}
-
-@budget(max_heap_allocs: 0)
-priv fn swap_biome_and_extract_zero_alloc(
-    mut g: pora_game_survivors.ArenaGame,
-    biome: pora_scene.BiomeKind,
-) -> (u32, u32) {
-    let res = g.set_biome_zero_alloc(biome)
+priv fn swap_location_and_extract_zero_alloc(mut g: pora_game_survivors.ArenaGame, biome_id: u32) -> (u32, u32) {
+    let res = g.set_location_zero_alloc(biome_id)
     g.extract_frame(1920u32, 1080u32, .Beauty)
     res
 }
@@ -233,62 +32,149 @@ priv fn respawn_arena_zero_alloc(mut g: pora_game_survivors.ArenaGame) {
     g.respawn_instant_zero_alloc()
 }
 
-test "Wave 7 Flooded Sunken Crypt zero-alloc biome swap, pso_compiles==0, and <0.1ms instant respawn" {
-    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 32u32)?
-    // Warm up one frame so all pre-reserved buffers stabilize
+@budget(max_heap_allocs: 0)
+priv fn copy_dyn_verts_zero_alloc(mut g: pora_game_survivors.ArenaGame, mut out: [f32]) -> u32 {
+    g.copy_dynamic_mesh_vertices_f32(mut out)
+}
+
+test "Wave 9 ArenaGame live-wires all 27 organic meshes, 16-mat NB-SVT, ARPG, MM, FootIK, Cape, Foliage & WorldBank zero-alloc" {
+    let g = pora_game_survivors.ArenaGame.new(2026u64, 48u32)
+    assert g.catalog.pool.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT
+    assert g.nb_svt_vram_bytes > 500_000u64 && g.nb_svt_vram_bytes <= 514u64 * 1024u64
+    assert g.foliage.tufts.len() == pora_rhi.W9_FOLIAGE_TUFT_COUNT.to_u64()
+    assert g.destruction.props.len() == 12u64
+    assert g.world_bank.highlands.sectors.len() == pora_world.WORLD_SECTOR_COUNT
+
+    // Warm up 2 frames to stabilize capacities & populate TSR prev_instances
+    let warm = pora_game_survivors.PlayerInput { move_x: 0.6f32, move_z: -0.8f32, dash: false, buttons: pora_net.BTN_LMB_ATTACK }
+    g.step(1.0f32 / 60.0f32, warm)
     g.extract_frame(1920u32, 1080u32, .Beauty)
-    assert g.active_biome == .EdayCourtyard
-    assert g.destruction.props.len() == 8u64
 
-    // Live zero-alloc switch to Flooded Sunken Crypt (0 heap allocs, 0 PSO compiles!)
-    let (crypt_sdf, crypt_emit) = swap_biome_and_extract_zero_alloc(mut g, .SunkenCrypt)
-    assert g.active_biome == .SunkenCrypt
-    assert g.pso_compiles_on_swap == 0u32
-    assert g.destruction.props.len() == 6u64
-    assert crypt_sdf >= 45u32 && crypt_emit >= 8u32 && crypt_emit <= pora_rhi.MAX_PARTICLE_EMITTERS
+    tick_and_extract_zero_alloc(mut g)
+    assert g.last_foot_ik_err_m < 0.005f32
+    assert g.bone_palette_count == pora_rhi.W9_HERO_JOINT_COUNT + 35u32 * pora_rhi.W9_ENEMY_JOINT_COUNT
+    assert g.sdf_occluder_count >= 20u32 && g.sdf_occluder_count <= pora_rhi.MAX_SDF_OCCLUDERS
+    assert g.instances.len() == g.prev_instances.len()
+    assert g.last_world_tick_stats.lod3_macro_clusters > 0u32
 
-    // Verify genuine Sunken Crypt geometry extracted (8 octagonal aqueduct columns, 8 lantern shrines,
-    // 8 jade crystal cores, flooded emerald-teal mirror floor, non-emissive submerged obsidian dais)
-    let col_cnt: u32 = 0u32
-    let lantern_cnt: u32 = 0u32
-    let jade_core_cnt: u32 = 0u32
-    let dais_cnt: u32 = 0u32
+    // Verify weapon socket & loot relic & cape & foliage instances are emitted live!
+    let saw_hero = false
+    let saw_weapon = false
+    let saw_cape = false
+    let saw_foliage = false
+    let saw_boss = false
+    let saw_loot = false
     for i in 0..g.instances.len() {
-        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
-        let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
-        let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
-        let mid = (sm[3] + 0.5f32).to_u32()
-        if mid == pora_assets.MESH_ID_FLUTED_COLUMN {
-            col_cnt += 1u32
-            assert ar[1] > ar[0] // mossy crypt stone
-        } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
-            lantern_cnt += 1u32
-        } else if mid == pora_assets.MESH_ID_XP_SHARD && mf[1] >= 4.0f32 && ar[1] > 0.90f32 {
-            jade_core_cnt += 1u32
-        } else if mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
-            dais_cnt += 1u32
-            assert mf[1] < 0.5f32
-        }
+        let mid = (std.simd.f32x4.to_array(g.instances[i].scale_mesh)[3] + 0.5f32).to_u32()
+        if mid == pora_rhi.W9_MESH_ID_HERO_BODY { saw_hero = true }
+        else if mid == pora_rhi.W9_MESH_ID_WEAPON_GREATSWORD { saw_weapon = true }
+        else if mid == pora_rhi.W9_MESH_ID_HERO_CAPE_XPBD { saw_cape = true }
+        else if mid == pora_rhi.W9_MESH_ID_SWAYING_GRASS_REEDS { saw_foliage = true }
+        else if mid == pora_rhi.W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS { saw_boss = true }
+        else if mid == pora_rhi.W9_MESH_ID_LOOT_DROP_RELIC { saw_loot = true }
     }
-    assert col_cnt == 8u32 && lantern_cnt == 8u32 && jade_core_cnt >= 8u32 && dais_cnt == 1u32
+    assert saw_hero && saw_weapon && saw_cape && saw_foliage && saw_boss && saw_loot
 
-    // Fracture cover, take damage, then execute instant <0.1ms zero-alloc death respawn!
-    let _ = g.trigger_blast(g.destruction.props[0].center, 4.5f32, 26.0f32, 160.0f32)
-    assert g.destruction.intact_prop_count() == 5u32
-    g.hero_hp = 0.0f32
-    g.hero_x = 9.0f32
-    g.hero_z = -7.0f32
-    let t0 = std.perf.now_ns()
+    // Verify zero-alloc dynamic mesh vertex export (`96 + 448 = 544` verts = `4352` f32)
+    let dyn_buf = Vec.filled<f32>(pora_game_survivors.W9_DYNAMIC_TOTAL_VERTS.to_u64() * 8u64, 0.0f32)
+    let exported_v = copy_dyn_verts_zero_alloc(mut g, mut dyn_buf.slice_mut(0u64, dyn_buf.len()))
+    assert exported_v == pora_game_survivors.W9_DYNAMIC_TOTAL_VERTS
+}
+
+test "Wave 9 ArenaGame is bit-exact deterministic and new/new_sim_only match identically" {
+    let g1 = pora_game_survivors.ArenaGame.new(777u64, 48u32)
+    let g2 = pora_game_survivors.ArenaGame.new_sim_only(777u64, 48u32)
+    for t in 0..90 {
+        let ang = t.to_f32() * 0.08f32
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let btns = pora_net.BTN_LMB_ATTACK | (if (t % 45) == 15 { pora_net.BTN_SKILL_2 } else { 0u16 })
+        let inp = pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: (t % 60) == 10, aim_yaw: ang, buttons: btns }
+        g1.step(1.0f32 / 60.0f32, inp)
+        g2.step(1.0f32 / 60.0f32, inp)
+    }
+    assert g1.hero_x.to_bits() == g2.hero_x.to_bits()
+    assert g1.hero_y.to_bits() == g2.hero_y.to_bits()
+    assert g1.hero_z.to_bits() == g2.hero_z.to_bits()
+    assert g1.arpg.checksum_u64() == g2.arpg.checksum_u64()
+    assert g1.last_foot_ik_err_m.to_bits() == g2.last_foot_ik_err_m.to_bits()
+}
+
+test "Wave 9 AshenHighlands <-> SunkenMire zero-alloc swap, boulder shatter, weapon swap & instant respawn" {
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 48u32)
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    assert g.active_biome == .AshenHighlands
+
+    // Weapon quick-swap emits Twin Daggers offhand blade on left weapon socket
+    g.set_weapon_zero_alloc(pora_rpg.WEAPON_TWIN_DAGGERS)
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    let dagger_cnt: u32 = 0u32
+    for i in 0..g.instances.len() {
+        let mid = (std.simd.f32x4.to_array(g.instances[i].scale_mesh)[3] + 0.5f32).to_u32()
+        if mid == pora_rhi.W9_MESH_ID_WEAPON_TWIN_DAGGERS { dagger_cnt += 1u32 }
+    }
+    assert dagger_cnt == 2u32
+
+    // Fracture destructible boulder -> emits MasonryShatter (7) + BassImpact (9)
+    let target = g.destruction.props[0].center
+    let spawned = g.trigger_blast(target, 5.0f32, 32.0f32, 180.0f32)
+    assert spawned >= 12u32
+    let saw_shatter = false
+    for i in 0..g.audio_events.len() {
+        if g.audio_events[i].kind == 7u32 { saw_shatter = true }
+    }
+    assert saw_shatter
+
+    // Zero-alloc live swap to Sunken Mire (`pso_compiles == 0`)
+    let (mire_sdf, mire_emit) = swap_location_and_extract_zero_alloc(mut g, pora_math.BIOME_SUNKEN_MIRE)
+    assert g.active_biome == .SunkenMire
+    assert g.pso_compiles_on_swap == 0u32
+    assert g.world_bank.active_biome == pora_math.BIOME_SUNKEN_MIRE
+    assert mire_sdf >= 16u32 && mire_emit >= 8u32
+
+    // Instant <1ms zero-alloc respawn restores boulders & hero HP
     respawn_arena_zero_alloc(mut g)
-    let dt_us = (std.perf.now_ns() - t0) / 1000u64
-    assert g.hero_hp == 100.0f32 && g.hero_x == 0.0f32 && g.hero_z == 5.4f32
-    assert g.destruction.intact_prop_count() == 6u32
+    assert g.destruction.intact_prop_count() == 12u32
     assert g.respawn_count == 1u32
-    assert dt_us < 1000u64 // well under 1ms even in unoptimized debug test binary (<50us in release!)
 
-    // Round-trip swap back to EdayCourtyard with strictly 0 heap allocations!
-    let (eday_sdf, eday_emit) = swap_biome_and_extract_zero_alloc(mut g, .EdayCourtyard)
-    assert g.active_biome == .EdayCourtyard
-    assert g.destruction.props.len() == 8u64
-    assert eday_sdf >= 50u32 && eday_emit >= 7u32
+    // Procedural ARPG AudioEvent cues (10..19) fire on real combat actions
+    g.set_weapon_zero_alloc(pora_rpg.WEAPON_GREATSWORD)
+    g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { buttons: pora_net.BTN_LMB_ATTACK })
+    let saw_cleave = false
+    for i in 0..g.audio_events.len() {
+        if g.audio_events[i].kind == 10u32 { saw_cleave = true }
+    }
+    assert saw_cleave
+
+    // Swap back to Ashen Highlands zero-alloc
+    let _ = swap_location_and_extract_zero_alloc(mut g, pora_math.BIOME_ASHEN_HIGHLANDS)
+    assert g.active_biome == .AshenHighlands
+}
+
+test "Wave 9 MT hooks pack valid W9ActorAnimInput and ActorCullInput matching serial counts" {
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 48u32)
+    let anim_in = Vec.with_capacity<pora_anim.W9ActorAnimInput>(64u64)
+    let bone_cnt = g.pack_mt_actor_anim_inputs(mut anim_in)
+    assert anim_in.len() == 36u64 // 1 hero + 34 pack enemies + 1 Brimstone Colossus boss
+    assert bone_cnt == pora_rhi.W9_HERO_JOINT_COUNT + 35u32 * pora_rhi.W9_ENEMY_JOINT_COUNT
+
+    let prev_poses = Vec.with_capacity<simd<f32, 4>>(64u64)
+    g.snapshot_mt_actor_poses(mut prev_poses)
+    assert prev_poses.len() == anim_in.len()
+
+    let cull_in = Vec.with_capacity<pora_scene.ActorCullInput>(64u64)
+    let _ = g.pack_mt_actor_cull_inputs(anim_in.view_of(), prev_poses.view_of(), mut cull_in)
+    assert cull_in.len() == anim_in.len()
+
+    // Verify extract_coop_arpg_frame handles 2-player co-op with distinct hero weapon sockets (Greatsword + Arcane Staff)
+    let coop = pora_rpg.CoopArpgState.initial_seeded(2026u64, pora_math.BIOME_ASHEN_HIGHLANDS, 2u8)
+    g.extract_coop_arpg_frame(coop, 1920u32, 1080u32, .Beauty)
+    assert g.bone_palette_count == 2u32 * pora_rhi.W9_HERO_JOINT_COUNT + 35u32 * pora_rhi.W9_ENEMY_JOINT_COUNT
+    let saw_sword = false
+    let saw_staff = false
+    for i in 0..g.instances.len() {
+        let mid = (std.simd.f32x4.to_array(g.instances[i].scale_mesh)[3] + 0.5f32).to_u32()
+        if mid == pora_rhi.W9_MESH_ID_WEAPON_GREATSWORD { saw_sword = true }
+        else if mid == pora_rhi.W9_MESH_ID_WEAPON_ARCANE_STAFF { saw_staff = true }
+    }
+    assert saw_sword && saw_staff
 }

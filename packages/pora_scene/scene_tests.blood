@@ -127,34 +127,46 @@ test "w9_ashen_highlands_and_sunken_mire_512m_open_world_and_zero_alloc_swap" {
     let h_crags: u32 = 0u32
     let h_boulders: u32 = 0u32
     let h_shrines: u32 = 0u32
+    let h_terr_core: u32 = 0u32
+    let h_terr_outer: u32 = 0u32
+    let h_water: u32 = 0u32
     for i in 0..highlands.props.len() {
         let p = highlands.props[i]
         assert p.mesh_id < pora_rhi.W9_MESH_ASSET_COUNT
         assert p.nb_mat_slot < pora_rhi.MAX_NB_SVT_MATERIALS
         assert std.f32.is_finite(p.cx) && std.f32.is_finite(p.cy) && std.f32.is_finite(p.cz)
+        if p.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE { h_terr_core += 1u32 }
+        if p.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER { h_terr_outer += 1u32 }
+        if p.mesh_id == pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE { h_water += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH { h_aqueducts += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_GNARLED_PINE_TREE { h_pines += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE { h_crags += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_BOULDER_CLUSTER { h_boulders += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR { h_shrines += 1u32 }
     }
-    assert h_aqueducts == 5u32 && h_pines == 84u32 && h_crags == 36u32 && h_boulders == 48u32 && h_shrines == 14u32
+    assert h_terr_core == 1u32 && h_terr_outer == 1u32 && h_water == 1u32
+    assert h_aqueducts == 6u32 && h_pines >= 84u32 && h_crags == 36u32 && h_boulders >= 48u32 && h_shrines >= 14u32
 
     let m_monoliths: u32 = 0u32
     let m_cypress: u32 = 0u32
     let m_water: u32 = 0u32
     let m_shrines: u32 = 0u32
+    let m_terr_core: u32 = 0u32
+    let m_terr_outer: u32 = 0u32
     for i in 0..mire.props.len() {
         let p = mire.props[i]
         assert p.mesh_id < pora_rhi.W9_MESH_ASSET_COUNT
         assert p.nb_mat_slot < pora_rhi.MAX_NB_SVT_MATERIALS
         assert std.f32.is_finite(p.cx) && std.f32.is_finite(p.cy) && std.f32.is_finite(p.cz)
+        if p.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE { m_terr_core += 1u32 }
+        if p.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER { m_terr_outer += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH { m_monoliths += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_SWAMP_CYPRESS_TREE { m_cypress += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE { m_water += 1u32 }
         if p.mesh_id == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR { m_shrines += 1u32 }
     }
-    assert m_monoliths == 18u32 && m_cypress == 76u32 && m_water == 1u32 && m_shrines >= 14u32
+    assert m_terr_core == 1u32 && m_terr_outer == 1u32
+    assert m_monoliths == 18u32 && m_cypress == 82u32 && m_water == 1u32 && m_shrines >= 14u32
 
     // Zero-alloc runtime LocationSwapBank swap (`AshenHighlands <-> SunkenMire`, 0 PSO compiles)
     let bank = pora_scene.LocationSwapBank.new(pora_scene.W9_LOCATION_DEFAULT_SEED)

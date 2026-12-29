@@ -49,7 +49,7 @@ priv fn snapshot_state_box(state_box: u64) -> Option<BoxSnapshot> {
             score: g.score,
             kills: g.kills,
             wave: g.wave,
-            enemies: g.enemies.len(),
+            enemies: count_active_arpg_enemies(g.arpg).to_u64(),
             hero_x: g.hero_x,
             hero_z: g.hero_z,
         }
@@ -124,14 +124,9 @@ pub fn McpHotSession.reload_and_step(
 
     let created_fresh = false
     if s.state_box == 0u64 {
-        let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
-        match move g_res {
-            .Err(e) => return "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
-            .Ok(g) => {
-                s.state_box = std.hot.box_new<pora_game_survivors.ArenaGame>(move g)
-                created_fresh = true
-            }
-        }
+        let g = pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+        s.state_box = std.hot.box_new<pora_game_survivors.ArenaGame>(move g)
+        created_fresh = true
     }
 
     let snap_before = match snapshot_state_box(s.state_box) {

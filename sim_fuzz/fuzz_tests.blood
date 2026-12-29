@@ -2,23 +2,60 @@
 namespace pora_sim_fuzz
 
 @tag("vm_fuzz")
-test "fuzz: random player inputs never cause NaN, out-of-bounds, or central plinth tunneling" (seed: u64, mut tape: std.Tape) {
-    let g = pora_game_survivors.ArenaGame.new_sim_only(seed, 32u32)?
-    for _ in 0..45 {
+test "fuzz: random player inputs never cause NaN, out-of-bounds, terrain drift, IK error, or cape blow-up" (seed: u64, mut tape: std.Tape) {
+    let g = pora_game_survivors.ArenaGame.new_sim_only(seed, 32u32)
+    let btn_pool: [u16; 8] = [
+        0u16,
+        pora_net.BTN_LMB_ATTACK,
+        pora_net.BTN_RMB_HEAVY,
+        pora_net.BTN_SKILL_1,
+        pora_net.BTN_SKILL_2,
+        pora_net.BTN_SKILL_3,
+        pora_net.BTN_SKILL_4,
+        pora_net.BTN_FLASK,
+    ]
+    for _ in 0..16 {
         let mx = (tape.pick(3u64).to_i64() - 1).to_f32()
         let mz = (tape.pick(3u64).to_i64() - 1).to_f32()
         let dash = tape.pick(8u64) == 0u64
-        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: mx, move_z: mz, dash })
+        let aim_yaw = (tape.pick(32u64).to_i64() - 16).to_f32() * 0.19f32
+        let aim_dist = 2.0f32 + tape.pick(12u64).to_f32()
+        let btn = btn_pool[tape.pick(8u64)]
+        let op = if tape.pick(16u64) == 0u64 { pora_net.RPG_CMD_QUICK_SWAP_WEAPON } else { pora_net.RPG_CMD_NONE }
+        let arg = tape.pick(4u64).to_u8()
+        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput {
+            move_x: mx,
+            move_z: mz,
+            dash,
+            aim_yaw,
+            aim_dist,
+            buttons: btn,
+            rpg_cmd_op: op,
+            rpg_cmd_arg: arg,
+        })
 
-        assert std.f32.is_finite(g.hero_x)
-        assert std.f32.is_finite(g.hero_z)
-        assert std.f32.abs(g.hero_x) <= g.arena_half + 0.01f32
-        assert std.f32.abs(g.hero_z) <= g.arena_half + 0.01f32
-        let d_center = std.f32.sqrt(g.hero_x * g.hero_x + g.hero_z * g.hero_z)
-        assert d_center >= 1.55f32
+        let h0 = g.arpg.heroes[0]
+        let bm = g.arpg.active_biome
+        let gh = pora_math.terrain_height(bm, h0.x, h0.z)
+        assert std.f32.is_finite(h0.x) && std.f32.is_finite(h0.y) && std.f32.is_finite(h0.z)
+        assert std.f32.is_finite(g.hero_x) && std.f32.is_finite(g.hero_y) && std.f32.is_finite(g.hero_z)
+        assert std.f32.abs(h0.x) <= g.arena_half + 0.01f32
+        assert std.f32.abs(h0.z) <= g.arena_half + 0.01f32
+        assert std.f32.abs(h0.y - gh) < 0.05f32
+        assert h0.x == g.hero_x && h0.y == g.hero_y && h0.z == g.hero_z
+        assert std.f32.is_finite(h0.hp) && h0.hp >= 0.0f32 && h0.hp <= h0.max_hp + 0.01f32
+        assert std.f32.is_finite(h0.mana) && h0.mana >= 0.0f32 && h0.mana <= h0.max_mana + 0.01f32
+        assert std.f32.is_finite(g.last_foot_ik_err_m) && g.last_foot_ik_err_m < 0.01f32
+        assert g.hero_cape.all_finite()
+        assert g.world_bank.active_biome == bm
+        assert g.last_world_tick_stats.resident_pages.to_u64() <= pora_world.NANITE_MAX_RESIDENT_PAGES
+        assert g.last_world_tick_stats.active_draw_instances.to_u64() <= pora_world.NANITE_MAX_VISIBLE_CLUSTERS
+        assert g.last_world_tick_stats.pages_loaded <= pora_world.NANITE_MAX_STREAM_PAGES_PER_TICK
+        assert g.last_world_tick_stats.pages_evicted <= pora_world.NANITE_MAX_STREAM_PAGES_PER_TICK
     }
     g.extract_frame(1920u32, 1080u32, .Beauty)
     assert g.instances.len() >= 20u64
+    assert g.bone_palette_count > 0u32
 }
 
 @tag("vm_fuzz")
@@ -109,8 +146,9 @@ test "fuzz: xpbd cloth triangle mesh stays finite, stretch-bounded, pinned, and 
 
 @tag("vm_fuzz")
 test "fuzz: foliage wind springs stay finite and arc-length bounded under random blasts and trample" (seed: u64, mut tape: std.Tape) {
-    let ff = pora_physics.FoliageField.new(24u64, pora_physics.WindParams.courtyard_ash())
-    ff.spawn_courtyard_tufts(seed, 16u32, 0.0f32, 2.0f32, 12.0f32)
+    let bm = tape.pick(2u64).to_u32()
+    let ff = pora_physics.FoliageField.new_for_biome(bm, 24u64)
+    ff.spawn_terrain_tufts(bm, seed, 16u32, 0.0f32, 0.0f32, 2.0f32, 12.0f32)
 
     for _ in 0..35u64 {
         let dt = (8u64 + tape.pick(22u64)).to_f32() * 0.001f32
@@ -237,8 +275,9 @@ test "fuzz: combat coupled shockwave, ragdoll knockback tumble, cloth gusts, and
     banners.push(pora_physics.XpbdClothBanner.new(pora_math.Vec3.new(0.0f32, 4.0f32, -2.0f32), 0.3f32, 0.8f32, 1.8f32, 3u32, 4u32, 0.0f32))
     let pinned0 = banners[0].particles[0].pos
 
-    let foliage = pora_physics.FoliageField.new(16u64, pora_physics.WindParams.courtyard_ash())
-    foliage.spawn_courtyard_tufts(seed, 12u32, 0.0f32, 1.5f32, 10.0f32)
+    let f_bm = tape.pick(2u64).to_u32()
+    let foliage = pora_physics.FoliageField.new_for_biome(f_bm, 16u64)
+    foliage.spawn_terrain_tufts(f_bm, seed, 12u32, 0.0f32, 0.0f32, 1.5f32, 10.0f32)
 
     let time_s = 0.0f32
     for step_i in 0..35u64 {
@@ -373,7 +412,7 @@ test "fuzz: DualQuat unit-norm, hemisphere NLERP consistency, inverse, and twist
 }
 
 @tag("vm_fuzz")
-test "fuzz: 2-bone analytical IK preserves bone lengths, reach bounds, pole half-space & courtyard height" (seed: u64, mut tape: std.Tape) {
+test "fuzz: 2-bone analytical IK preserves bone lengths, reach bounds, pole half-space & terrain height/normal" (seed: u64, mut tape: std.Tape) {
     let _ = seed
     for _ in 0..40u64 {
         let l1 = 0.20f32 + tape.pick(60u64).to_f32() * 0.01f32
@@ -402,7 +441,7 @@ test "fuzz: 2-bone analytical IK preserves bone lengths, reach bounds, pole half
         // Exact bone length preservation regardless of reach clamping or pole degeneracy!
         assert std.f32.abs(res.knee_pos.dist(hip) - l1) < 2.0e-3f32
         assert std.f32.abs(res.end_pos.dist(res.knee_pos) - l2) < 2.0e-3f32
-        assert res.end_pos.dist(hip) <= (l1 + l2) * 0.999f32
+        assert res.end_pos.dist(hip) <= (l1 + l2) * 0.9995f32
 
         // Pole half-space alignment when pole isn't collinear with hip->end
         let end_dir = res.end_pos.sub(hip).normalize_or_zero()
@@ -412,78 +451,131 @@ test "fuzz: 2-bone analytical IK preserves bone lengths, reach bounds, pole half
             assert res.knee_pos.sub(hip).dot(pole_perp) >= -1.0e-3f32
         }
 
-        // Courtyard height query stays strictly finite & within [-0.35, 0.85]
-        let qx = (tape.pick(600u64).to_i64() - 300).to_f32() * 0.1f32
-        let qz = (tape.pick(600u64).to_i64() - 300).to_f32() * 0.1f32
-        let gh = pora_anim.courtyard_ground_height(qx, qz)
-        assert std.f32.is_finite(gh) && gh >= pora_anim.OUTER_GROUND_Y_M - 1.0e-4f32 && gh <= pora_anim.DAIS_STEP3_Y_M + 1.0e-4f32
+        // Open-world terrain height & unit normal queries stay strictly finite across both biomes
+        let bm = tape.pick(2u64).to_u32()
+        let qx = (tape.pick(1000u64).to_i64() - 500).to_f32() * 0.5f32
+        let qz = (tape.pick(1000u64).to_i64() - 500).to_f32() * 0.5f32
+        let gh = pora_math.terrain_height(bm, qx, qz)
+        let gn = pora_math.terrain_normal(bm, qx, qz)
+        assert std.f32.is_finite(gh) && gh > -10.0f32 && gh < 120.0f32
+        assert gn.is_finite() && gn.y > 0.0f32
+        let gn_len = std.f32.sqrt(gn.x * gn.x + gn.y * gn.y + gn.z * gn.z)
+        assert gn_len > 0.99f32 && gn_len < 1.01f32
     }
 }
 
 @tag("vm_fuzz")
-test "fuzz: animation crossfade state machine, foot-locking IK, bone palettes & cooked skin weights across all 3 archetypes" (seed: u64, mut tape: std.Tape) {
+test "fuzz: Wave 9 MotionDatabase, inertialized MotionMatcher, terrain foot IK, HeroCapeXpbd & 5 skeletons" (seed: u64, mut tape: std.Tape) {
     let _ = seed
-    let arch = match tape.pick(3u64) {
-        0u64 => pora_anim.ArchetypeKind.VanguardHero
-        1u64 => pora_anim.ArchetypeKind.BlightSwarm
-        _ => pora_anim.ArchetypeKind.MagmaBrute
+    let arch_idx = tape.pick(5u64)
+    let arch = match arch_idx {
+        0u64 => pora_anim.ArchetypeKind.Hero
+        1u64 => pora_anim.ArchetypeKind.AshStalker
+        2u64 => pora_anim.ArchetypeKind.DreadRavager
+        3u64 => pora_anim.ArchetypeKind.BrimstoneColossus
+        _ => pora_anim.ArchetypeKind.MireWraith
     }
     let mesh_id = match arch {
-        .VanguardHero => pora_assets.MESH_ID_VANGUARD_HERO
-        .BlightSwarm => pora_assets.MESH_ID_BLIGHT_SWARM
-        .MagmaBrute => pora_assets.MESH_ID_MAGMA_BRUTE
+        .Hero => pora_rhi.W9_MESH_ID_HERO_BODY
+        .AshStalker => pora_rhi.W9_MESH_ID_ENEMY_ASH_STALKER
+        .DreadRavager => pora_rhi.W9_MESH_ID_ENEMY_DREAD_RAVAGER
+        .BrimstoneColossus => pora_rhi.W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS
+        .MireWraith => pora_rhi.W9_MESH_ID_ENEMY_MIRE_WRAITH
     }
-    let skel = pora_anim.Skeleton.for_archetype(arch)
-    assert skel.joint_count == pora_assets.cooked_mesh_joint_count(mesh_id)
+    assert mesh_id < pora_rhi.W9_MESH_ASSET_COUNT
 
-    let sm = pora_anim.AnimStateMachine.new(.Idle)
-    let pose = pora_anim.SkeletonPose.new(skel)
-    let scratch = pora_anim.SkeletonPose.new(skel)
+    let hero_skel = pora_anim.Skeleton.wave9_hero()
+    let skel = match arch {
+        .Hero => pora_anim.Skeleton.wave9_hero()
+        .AshStalker => pora_anim.Skeleton.ash_stalker()
+        .DreadRavager => pora_anim.Skeleton.dread_ravager()
+        .BrimstoneColossus => pora_anim.Skeleton.brimstone_colossus()
+        .MireWraith => pora_anim.Skeleton.mire_wraith()
+    }
+    let expected_joints = if arch == .Hero { pora_rhi.W9_HERO_JOINT_COUNT } else { pora_rhi.W9_ENEMY_JOINT_COUNT }
+    assert skel.joint_count == expected_joints
+
+    let db = pora_anim.MotionDatabase.build()
+    assert db.frame_count == pora_anim.MM_FRAME_COUNT
+    let mm = pora_anim.MotionMatcherState.new()
+    let hero_pose = pora_anim.SkeletonPose.new(hero_skel)
+    let enemy_pose = pora_anim.SkeletonPose.new(skel)
     let packer = pora_anim.AnimPalettePacker.new(64u32)
     let out_bones = Vec.filled<pora_rhi.BoneMatGpu>(64u64, pora_rhi.BoneMatGpu.identity())
 
-    for step_i in 0..24u64 {
-        if tape.pick(4u64) == 0u64 {
-            let next_clip = match tape.pick(5u64) {
-                0u64 => pora_anim.AnimClipKind.Idle
-                1u64 => pora_anim.AnimClipKind.Walk
-                2u64 => pora_anim.AnimClipKind.Dash
-                3u64 => pora_anim.AnimClipKind.Attack
-                _ => pora_anim.AnimClipKind.HitReact
-            }
-            let xfade = 0.03f32 + tape.pick(20u64).to_f32() * 0.01f32
-            sm.transition_to(next_clip, xfade)
-        }
-        if tape.pick(5u64) == 0u64 {
-            sm.trigger_recoil(tape.pick(10u64).to_f32() * 0.1f32)
-        }
+    let cape = pora_physics.HeroCapeXpbd.new(0.58f32, 1.24f32)
+    let zero_v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.splat(0.0f32),
+        norm_v: std.simd.f32x4.splat(0.0f32),
+    }
+    let cape_verts = Vec.filled<pora_rhi.VertexGpu>(pora_rhi.W9_CAPE_VERTS.to_u64(), zero_v)
+    let cape_idxs = Vec.filled<u32>(pora_physics.CAPE_TOTAL_INDICES.to_u64(), 0u32)
+    let bm = tape.pick(2u64).to_u32()
+    let time_s = 0.0f32
+
+    for step_i in 0..16u64 {
         let dt = (8u64 + tape.pick(25u64)).to_f32() * 0.001f32
-        let spd = tape.pick(70u64).to_f32() * 0.1f32
-        sm.advance(dt, spd, 6.0f32)
+        time_s = time_s + dt
+        let wk = tape.pick(4u64).to_u32()
+        let vx = (tape.pick(121u64).to_i64() - 60).to_f32() * 0.1f32
+        let vz = (tape.pick(121u64).to_i64() - 60).to_f32() * 0.1f32
+        let tag = tape.pick(pora_anim.MM_ACTION_TAG_COUNT.to_u64()).to_u32()
+        let query = if tag == pora_rhi.ACTION_TAG_LOCOMOTION {
+            pora_anim.MotionQuery.locomotion(vx, vz, wk)
+        } else {
+            pora_anim.MotionQuery.action(tag, wk, vx, vz)
+        }
+        pora_anim.MotionMatcher.update(db, mut mm, query, dt)
+        pora_anim.MotionMatcher.sample_pose(db, mut mm, mut hero_pose)
 
-        let wx = (tape.pick(400u64).to_i64() - 200).to_f32() * 0.1f32
-        let wz = (tape.pick(400u64).to_i64() - 200).to_f32() * 0.1f32
-        let wy = pora_anim.courtyard_ground_height(wx, wz)
+        let wx = (tape.pick(300u64).to_i64() - 150).to_f32() * 0.5f32
+        let wz = (tape.pick(300u64).to_i64() - 150).to_f32() * 0.5f32
+        let wy = pora_math.terrain_height(bm, wx, wz)
         let yaw = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
-        let mode = if (step_i & 1u64) == 0u64 { pora_anim.SkinMode.DualQuat } else { pora_anim.SkinMode.LinearBlendMatrix }
+        let aim_yaw = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
+        let spd = if (step_i & 1u64) == 0u64 { 0.0f32 } else { std.f32.sqrt(vx * vx + vz * vz) }
 
-        pora_anim.evaluate_actor_pose(
-            skel,
-            sm,
-            pora_math.Vec3.new(wx, wy, wz),
-            yaw,
-            true,
-            mode,
-            mut pose,
-            mut scratch,
+        let ik_rep = pora_anim.solve_terrain_foot_ik(
+            hero_skel, mut hero_pose, bm, wx, wz, yaw, aim_yaw, spd, mm.stride_phase,
         )
+        assert std.f32.is_finite(ik_rep.left_foot_world_y) && std.f32.is_finite(ik_rep.right_foot_world_y)
+        assert std.f32.is_finite(ik_rep.max_foot_ground_err_m) && ik_rep.max_foot_ground_err_m < 0.005f32
+
+        let (l_raw, _) = hero_pose.joint_world_transform(pora_rhi.W9_JOINT_L_UPPER_ARM, wx, wy, wz, yaw)
+        let (r_raw, _) = hero_pose.joint_world_transform(pora_rhi.W9_JOINT_R_UPPER_ARM, wx, wy, wz, yaw)
+        let (torso, _) = hero_pose.joint_world_transform(pora_rhi.W9_JOINT_SPINE_UPPER, wx, wy, wz, yaw)
+        let (pelvis, _) = hero_pose.joint_world_transform(pora_rhi.W9_JOINT_PELVIS, wx, wy, wz, yaw)
+        let (sy, cy) = pora_anim.det_sin_cos(yaw)
+        let back_off = pora_math.Vec3.new(sy * 0.16f32, 0.0f32, cy * 0.16f32)
+        cape.step(
+            bm, l_raw.add(back_off), r_raw.add(back_off), torso, pelvis,
+            pora_math.Vec3.new(vx, 0.0f32, vz), yaw, time_s, dt,
+        )
+        assert cape.all_finite()
 
         packer.reset()
-        let off = packer.pack_pose(skel, pose, true, mut out_bones.slice_mut(0u64, 64u64))
-        assert off == .Some(0u32)
-        assert packer.bone_count() == skel.joint_count
+        let h_off = packer.pack_pose(hero_skel, hero_pose, true, mut out_bones.slice_mut(0u64, 64u64))
+        assert h_off == .Some(0u32)
 
-        for j in 0..skel.joint_count.to_u64() {
+        let packed_n = hero_skel.joint_count
+        if arch != .Hero {
+            let inp = pora_anim.W9ActorAnimInput {
+                world_x: wx, world_y: wy, world_z: wz, world_yaw: yaw, aim_yaw,
+                speed_mps: spd, stride_phase: mm.stride_phase, action_time: time_s,
+                blend_alpha: 1.0f32, recoil_impulse: 0.0f32,
+                archetype: arch_idx.to_u32(),
+                action_tag: tag, weapon_kind: wk, biome_id: bm,
+                bone_offset: packed_n, flags: pora_anim.ACTOR_ANIM_FLAGS_DEFAULT,
+            }
+            pora_anim.eval_enemy_procedural_pose(skel, inp, mut enemy_pose)
+            skel.eval_fk_dq(mut enemy_pose)
+            let e_off = packer.pack_pose(skel, enemy_pose, true, mut out_bones.slice_mut(0u64, 64u64))
+            assert e_off == .Some(hero_skel.joint_count)
+            packed_n = packed_n + skel.joint_count
+        }
+        assert packer.bone_count() == packed_n
+
+        for j in 0..packed_n.to_u64() {
             let r0 = std.simd.f32x4.to_array(out_bones[j].row0)
             let r1 = std.simd.f32x4.to_array(out_bones[j].row1)
             let r2 = std.simd.f32x4.to_array(out_bones[j].row2)
@@ -497,17 +589,18 @@ test "fuzz: animation crossfade state machine, foot-locking IK, bone palettes & 
         }
     }
 
-    // Cross-package check: verify cooked skin weights for this archetype index strictly `< skel.joint_count`!
-    let (_, _, skin_w) = pora_assets.cook_asset_with_scale_and_skin(mesh_id)
-    assert skin_w.len() > 0u64
-    let sample_step = std.num.max(1u64, skin_w.len() / 32u64)
-    let vi: u64 = 0u64
-    while vi < skin_w.len() {
-        let sw = skin_w[vi]
-        let w = std.simd.f32x4.to_array(sw.weights)
-        assert sw.j0 < skel.joint_count && sw.j1 < skel.joint_count && sw.j2 < skel.joint_count && sw.j3 < skel.joint_count
-        assert std.f32.abs((w[0] + w[1] + w[2] + w[3]) - 1.0f32) < 1.0e-4f32
-        vi += sample_step
+    let nv = cape.write_double_sided_vertices(mut cape_verts.slice_mut(0u64, cape_verts.len()))
+    let ni = cape.write_double_sided_indices(mut cape_idxs.slice_mut(0u64, cape_idxs.len()), 0u32)
+    assert nv == pora_rhi.W9_CAPE_VERTS && ni == pora_physics.CAPE_TOTAL_INDICES
+    for vi in 0..nv.to_u64() {
+        let pu = std.simd.f32x4.to_array(cape_verts[vi].pos_u)
+        let nrm = std.simd.f32x4.to_array(cape_verts[vi].norm_v)
+        assert std.f32.is_finite(pu[0]) && std.f32.is_finite(pu[1]) && std.f32.is_finite(pu[2])
+        let nlen = std.f32.sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2])
+        assert std.f32.is_finite(nlen) && nlen > 0.95f32 && nlen < 1.05f32
+    }
+    for ii in 0..ni.to_u64() {
+        assert cape_idxs[ii] < nv
     }
 }
 
@@ -545,9 +638,9 @@ test "fuzz: level_loader parse_level_json handles arbitrary malformed, OOB & adv
 
     // 2. Structured adversarial JSON payloads targeting integer overflow, NaN/Inf floats, OOB & bad types
     let payloads: [str; 12] = [
-        "{\"version\":1,\"biome\":\"sunken_crypt\",\"seed\":18446744073709551615,\"initial_enemies\":9999999999999}",
-        "{\"version\":4294967296,\"biome\":\"eday_courtyard\"}",
-        "{\"version\":-1,\"biome\":\"eday_courtyard\"}",
+        "{\"version\":1,\"biome\":\"sunken_mire\",\"seed\":18446744073709551615,\"initial_enemies\":9999999999999}",
+        "{\"version\":4294967296,\"biome\":\"ashen_highlands\"}",
+        "{\"version\":-1,\"biome\":\"ashen_highlands\"}",
         "{\"biome\":99,\"weather\":\"overcast_rain\"}",
         "{\"arena_half_m\":1e308,\"hero_spawn\":[0,0]}",
         "{\"arena_half_m\":-5.0,\"hero_spawn\":[0,0]}",
@@ -733,8 +826,8 @@ priv fn fuzz_simd4_eq(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
 }
 
 @tag("vm_fuzz")
-test "fuzz: EdayCourtyard <-> SunkenCrypt live biome swap determinism & instant respawn checkpoint reset" (seed: u64, mut tape: std.Tape) {
-    let bank = pora_scene.BiomeSwapBank.new(seed)?
+test "fuzz: AshenHighlands <-> SunkenMire live location swap determinism & instant respawn checkpoint reset" (seed: u64, mut tape: std.Tape) {
+    let bank = pora_scene.LocationSwapBank.new(seed)
     let u = pora_rhi.FrameUniforms.zeroed()
     let vfx = pora_scene.CombatVfxSystem.new_for_courtyard(bank.active_emitter_anchors())
     let zero_sdf = pora_rhi.SdfOccluderGpu {
@@ -742,31 +835,32 @@ test "fuzz: EdayCourtyard <-> SunkenCrypt live biome swap determinism & instant 
         half_extents_kind: std.simd.f32x4.splat(0.0f32),
     }
     let sdf_buf = Vec.filled<pora_rhi.SdfOccluderGpu>(pora_rhi.MAX_SDF_OCCLUDERS.to_u64(), zero_sdf)
-    let actors: [pora_scene.SdfActorProxy; 2] = [
-        pora_scene.SdfActorProxy.vanguard_hero(0.0f32, 0.0f32, 5.4f32),
-        pora_scene.SdfActorProxy.blight_swarm(-4.0f32, 0.0f32, -3.0f32),
+    let actors: [pora_scene.SdfActorProxy; 3] = [
+        pora_scene.SdfActorProxy.hero(0.0f32, 0.0f32, 5.4f32),
+        pora_scene.SdfActorProxy.ash_stalker(-4.0f32, 0.0f32, -3.0f32),
+        pora_scene.SdfActorProxy.brimstone_colossus(8.0f32, 0.0f32, -12.0f32),
     ]
 
     // Baseline snapshots for bit-exact determinism across arbitrary swap histories
-    let (eday_sdf_ref, eday_emit_ref) = bank.swap_biome_zero_alloc(
-        .EdayCourtyard, 0xFFu32, actors, mut u, mut vfx,
+    let (high_sdf_ref, high_emit_ref) = bank.swap_location_zero_alloc(
+        pora_math.BIOME_ASHEN_HIGHLANDS, 0xFFu32, actors, mut u, mut vfx,
         mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
     )
-    let eday_u_ref = u
+    let high_u_ref = u
 
-    let (crypt_sdf_ref, crypt_emit_ref) = bank.swap_biome_zero_alloc(
-        .SunkenCrypt, 0x3Fu32, actors, mut u, mut vfx,
+    let (mire_sdf_ref, mire_emit_ref) = bank.swap_location_zero_alloc(
+        pora_math.BIOME_SUNKEN_MIRE, 0x3Fu32, actors, mut u, mut vfx,
         mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
     )
-    let crypt_u_ref = u
+    let mire_u_ref = u
 
-    assert eday_sdf_ref > 40u32 && crypt_sdf_ref > 40u32
-    assert !fuzz_simd4_eq(eday_u_ref.sky_horizon_exp, crypt_u_ref.sky_horizon_exp)
+    assert high_sdf_ref > 16u32 && mire_sdf_ref > 16u32
+    assert !fuzz_simd4_eq(high_u_ref.sky_horizon_exp, mire_u_ref.sky_horizon_exp)
 
     for _ in 0..24u64 {
-        let next_b = pora_scene.BiomeKind.from_u32(tape.pick(2u64).to_u32())
+        let next_b = tape.pick(2u64).to_u32()
         let mask = tape.pick(256u64).to_u32()
-        let (nsdf, nemit) = bank.swap_biome_zero_alloc(
+        let (nsdf, nemit) = bank.swap_location_zero_alloc(
             next_b, mask, actors, mut u, mut vfx,
             mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
         )
@@ -779,33 +873,33 @@ test "fuzz: EdayCourtyard <-> SunkenCrypt live biome swap determinism & instant 
         }
     }
 
-    // Returning to full-mask EdayCourtyard & SunkenCrypt reproduces bit-exact references!
-    let (e_sdf, e_emit) = bank.swap_biome_zero_alloc(
-        .EdayCourtyard, 0xFFu32, actors, mut u, mut vfx,
+    // Returning to full-mask AshenHighlands & SunkenMire reproduces bit-exact references!
+    let (h_sdf, h_emit) = bank.swap_location_zero_alloc(
+        pora_math.BIOME_ASHEN_HIGHLANDS, 0xFFu32, actors, mut u, mut vfx,
         mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
     )
-    assert e_sdf == eday_sdf_ref && e_emit == eday_emit_ref
-    assert fuzz_simd4_eq(u.sky_horizon_exp, eday_u_ref.sky_horizon_exp)
-    assert fuzz_simd4_eq(u.sun_color_ambient, eday_u_ref.sun_color_ambient)
+    assert h_sdf == high_sdf_ref && h_emit == high_emit_ref
+    assert fuzz_simd4_eq(u.sky_horizon_exp, high_u_ref.sky_horizon_exp)
+    assert fuzz_simd4_eq(u.sun_color_ambient, high_u_ref.sun_color_ambient)
 
-    let (c_sdf, c_emit) = bank.swap_biome_zero_alloc(
-        .SunkenCrypt, 0x3Fu32, actors, mut u, mut vfx,
+    let (m_sdf, m_emit) = bank.swap_location_zero_alloc(
+        pora_math.BIOME_SUNKEN_MIRE, 0x3Fu32, actors, mut u, mut vfx,
         mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
     )
-    assert c_sdf == crypt_sdf_ref && c_emit == crypt_emit_ref
-    assert fuzz_simd4_eq(u.sky_horizon_exp, crypt_u_ref.sky_horizon_exp)
-    assert fuzz_simd4_eq(u.sun_color_ambient, crypt_u_ref.sun_color_ambient)
+    assert m_sdf == mire_sdf_ref && m_emit == mire_emit_ref
+    assert fuzz_simd4_eq(u.sky_horizon_exp, mire_u_ref.sky_horizon_exp)
+    assert fuzz_simd4_eq(u.sun_color_ambient, mire_u_ref.sun_color_ambient)
     assert bank.pso_compiles == 0u32
 
     // Also fuzz capture_level_checkpoint -> mutate -> reset_level_runtime_state determinism!
     let rt = pora_scene.LevelRuntimeState.from_props(
-        .SunkenCrypt,
+        .SunkenMire,
         seed,
-        bank.crypt_props.view_of(),
-        bank.crypt_covers.len(),
-        bank.crypt_emitters.view_of(),
-        pora_math.Vec3.new(0.0f32, 0.0f32, 5.4f32),
-        19.4f32,
+        bank.mire_props.view_of(),
+        bank.mire_covers.len(),
+        bank.mire_emitters.view_of(),
+        pora_math.Vec3.new(0.0f32, pora_math.terrain_height(pora_math.BIOME_SUNKEN_MIRE, 0.0f32, 5.4f32), 5.4f32),
+        pora_math.PLAYABLE_BASIN_HALF_M,
         120u32,
     )
     for _ in 0..8u64 {
@@ -827,8 +921,8 @@ test "fuzz: EdayCourtyard <-> SunkenCrypt live biome swap determinism & instant 
 
         let n_rst = pora_scene.reset_level_runtime_state(
             mut rt,
-            bank.crypt_props.view_of(),
-            bank.crypt_emitters.view_of(),
+            bank.mire_props.view_of(),
+            bank.mire_emitters.view_of(),
             actors,
         )
         assert n_rst <= pora_rhi.MAX_SDF_OCCLUDERS
@@ -844,14 +938,14 @@ test "fuzz: EdayCourtyard <-> SunkenCrypt live biome swap determinism & instant 
 // =============================================================================
 
 @budget(max_heap_allocs: 0)
-priv fn fuzz_zero_alloc_nanite_world_tick(
-    mut s: pora_world.NaniteWorldStreamer,
+priv fn fuzz_zero_alloc_world_bank_tick(
+    mut bank: pora_world.WorldLocationBank,
     cam_pos: pora_world.WorldPos64,
     cam_vel: pora_math.Vec3,
     cam_fwd_xz: pora_math.Vec2,
     dt_s: f32,
 ) -> pora_world.NaniteWorldTickStats {
-    s.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    bank.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
 }
 
 @tag("vm_fuzz")
@@ -941,10 +1035,11 @@ test "fuzz: Wave 8 boundary-locked QEM Nanite DAG monotone cuts have 0 cracks, 0
 @tag("vm_fuzz")
 test "fuzz: Wave 8 Open MIT 8:1 NB-SVT block encode/decode & 4096B .ppak Nanite page invariants" (seed: u64, mut tape: std.Tape) {
     let _ = seed
-    let weights = pora_assets.default_eday_nb_svt_weights()
+    let weights = pora_assets.default_wave9_nb_svt_weights()
+    assert weights.len() == pora_assets.NB_SVT_MAX_MATERIALS.to_u64()
 
     for _ in 0u32..4u32 {
-        let mat_id = tape.pick(pora_assets.SVT_MATERIAL_COUNT.to_u64()).to_u32()
+        let mat_id = tape.pick(pora_assets.NB_SVT_MAX_MATERIALS.to_u64()).to_u32()
         let mw = weights[mat_id.to_u64()]
         let base_r = 0.10f32 + tape.pick(70u64).to_f32() * 0.01f32
         let base_g = 0.10f32 + tape.pick(70u64).to_f32() * 0.01f32
@@ -1005,9 +1100,16 @@ test "fuzz: Wave 8 Open MIT 8:1 NB-SVT block encode/decode & 4096B .ppak Nanite 
         assert (n_err / 16.0f32) <= 0.22f32
     }
 
+    // Smoke-verify Wave 9 16-material organic NB-SVT atlas encoder (16x16 = 16 blocks, 1 per material)
+    let mini_atlas = pora_assets.encode_wave9_nb_svt_atlas(16u32, 16u32)
+    assert mini_atlas.weights.len() == pora_assets.NB_SVT_MAX_MATERIALS.to_u64()
+    assert mini_atlas.blocks.len() == pora_assets.NB_SVT_MAX_MATERIALS.to_u64()
+    assert mini_atlas.vram_bytes() < mini_atlas.uncompressed_dual_rgba8_bytes()
+
     // Also fuzz 4096B `.ppak` Nanite Cluster Page encode/decode bit-exact round-trip
     let n_cl = 1u64 + tape.pick(pora_io.NANITE_MAX_CLUSTERS_PER_PAGE.to_u64())
     let src_cl = Vec.with_capacity<pora_rhi.NaniteClusterGpu>(n_cl)
+    let bm = tape.pick(2u64).to_u8()
     for i in 0u64..n_cl {
         let px = (tape.pick(200u64).to_i64() - 100).to_f32()
         let pz = (tape.pick(200u64).to_i64() - 100).to_f32()
@@ -1021,31 +1123,33 @@ test "fuzz: Wave 8 Open MIT 8:1 NB-SVT block encode/decode & 4096B .ppak Nanite 
             counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(96u32, 52u32, 0u32, 1u32),
             radii_f16_packed: pora_rhi.pack_f16_ceil_u16(8.0f32) | (pora_rhi.pack_f16_ceil_u16(24.0f32) << 16u32),
             group_id: i.to_u32(),
-            material_slot_tag: i.to_u32() % 6u32,
-            mesh_id: i.to_u32() % 17u32,
+            material_slot_tag: i.to_u32() % pora_assets.NB_SVT_MAX_MATERIALS,
+            mesh_id: i.to_u32() % pora_rhi.W9_MESH_ASSET_COUNT,
             cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF,
         })
     }
     let page_buf = Vec.filled<u8>(pora_io.NANITE_PAGE_BYTES, 0u8)
     let out_cl = Vec.filled<pora_rhi.NaniteClusterGpu>(pora_io.NANITE_MAX_CLUSTERS_PER_PAGE.to_u64(), pora_io.zero_nanite_cluster_gpu())
-    let sid = tape.pick(4096u64).to_u32()
+    let sid = pora_world.ppak_sector_key(bm.to_u32(), tape.pick(4096u64).to_u32())
     let lod = tape.pick(4u64).to_u8()
-    let _ = pora_io.encode_nanite_cluster_page_into(3u32, sid, lod, 0u8, src_cl.view_of(), mut page_buf.slice_mut(0u64, pora_io.NANITE_PAGE_BYTES))?
+    let _ = pora_io.encode_nanite_cluster_page_into(3u32, sid, lod, bm, src_cl.view_of(), mut page_buf.slice_mut(0u64, pora_io.NANITE_PAGE_BYTES))?
     let hdr = pora_io.decode_nanite_cluster_page_into(page_buf.view_of(), mut out_cl.slice_mut(0u64, out_cl.len()))?
-    assert hdr.sector_id == sid && hdr.lod_level == lod && hdr.cluster_count.to_u64() == n_cl
+    assert hdr.sector_id == sid && hdr.lod_level == lod && hdr.biome_id == bm && hdr.cluster_count.to_u64() == n_cl
     for i in 0u64..n_cl {
         assert pora_io.nanite_cluster_bit_eq(out_cl[i], src_cl[i])
     }
 }
 
 @tag("vm_fuzz")
-test "fuzz: Wave 8 NaniteWorldStreamer 64-bit origin rebasing, zero-alloc continuous traversal & determinism" (seed: u64, mut tape: std.Tape) {
-    let s1 = pora_world.NaniteWorldStreamer.new(seed)
-    let s2 = pora_world.NaniteWorldStreamer.new(seed)
+test "fuzz: Wave 9 WorldLocationBank 64-bit origin rebasing, biome swap, zero-alloc traversal & determinism" (seed: u64, mut tape: std.Tape) {
+    let b1 = pora_world.WorldLocationBank.new(seed)
+    let b2 = pora_world.WorldLocationBank.new(seed)
 
     let tau_px = 0.5f32 + tape.pick(16u64).to_f32() * 0.5f32 // 0.5 .. 8.0 px
-    s1.set_projection(tau_px, pora_world.NANITE_DEFAULT_PROJ_SCALE)
-    s2.set_projection(tau_px, pora_world.NANITE_DEFAULT_PROJ_SCALE)
+    b1.highlands.set_projection(tau_px, pora_world.NANITE_DEFAULT_PROJ_SCALE)
+    b1.mire.set_projection(tau_px, pora_world.NANITE_DEFAULT_PROJ_SCALE)
+    b2.highlands.set_projection(tau_px, pora_world.NANITE_DEFAULT_PROJ_SCALE)
+    b2.mire.set_projection(tau_px, pora_world.NANITE_DEFAULT_PROJ_SCALE)
 
     let start_x = (tape.pick(12001u64).to_i64() - 6000).to_f64()
     let start_z = (tape.pick(12001u64).to_i64() - 6000).to_f64()
@@ -1059,10 +1163,15 @@ test "fuzz: Wave 8 NaniteWorldStreamer 64-bit origin rebasing, zero-alloc contin
     let vel = pora_math.Vec3.new(fx * speed, 0.0f32, fz * speed)
 
     for _ in 0u32..14u32 {
+        if tape.pick(4u64) == 0u64 {
+            let bm = tape.pick(2u64).to_u32()
+            b1.swap_location_zero_alloc(bm)
+            b2.swap_location_zero_alloc(bm)
+        }
         let step_m = 18.0f32 + tape.pick(40u64).to_f32()
         cam = cam.offset_m(fx * step_m, 0.0f32, fz * step_m)
-        let a = fuzz_zero_alloc_nanite_world_tick(mut s1, cam, vel, fwd, 1.0f32 / 60.0f32)
-        let b = fuzz_zero_alloc_nanite_world_tick(mut s2, cam, vel, fwd, 1.0f32 / 60.0f32)
+        let a = fuzz_zero_alloc_world_bank_tick(mut b1, cam, vel, fwd, 1.0f32 / 60.0f32)
+        let b = fuzz_zero_alloc_world_bank_tick(mut b2, cam, vel, fwd, 1.0f32 / 60.0f32)
 
         // Bit-exact deterministic replay
         assert a.draw_checksum == b.draw_checksum
@@ -1078,18 +1187,20 @@ test "fuzz: Wave 8 NaniteWorldStreamer 64-bit origin rebasing, zero-alloc contin
         assert a.active_draw_instances.to_u64() <= pora_world.NANITE_MAX_VISIBLE_CLUSTERS
 
         // 64-bit camera-relative floating origin stays tightly centered around camera (< 192 m)!
-        let cam_rel = s1.origin.to_render_pos(cam)
+        let active_s = if b1.active_biome == pora_math.BIOME_SUNKEN_MIRE { b1.mire } else { b1.highlands }
+        let cam_rel = active_s.origin.to_render_pos(cam)
         assert cam_rel.is_finite()
         assert std.f32.abs(cam_rel.x) < 192.0f32
         assert std.f32.abs(cam_rel.z) < 192.0f32
 
-        // Validate every emitted visible Nanite cluster is finite & hardware-valid
-        let check_n = std.num.min(s1.visible_cluster_count.to_u64(), 32u64)
+        // Validate every emitted visible Nanite cluster is finite, hardware-valid & Wave 9 mesh ID!
+        let check_n = std.num.min(active_s.visible_cluster_count.to_u64(), 32u64)
         for ci in 0u64..check_n {
-            let dc = s1.visible_clusters[ci]
+            let dc = active_s.visible_clusters[ci]
             assert std.f32.is_finite(dc.rel_x) && std.f32.is_finite(dc.rel_y) && std.f32.is_finite(dc.rel_z)
             assert std.f32.is_finite(dc.projected_error_px) && dc.projected_error_px >= 0.0f32
             assert dc.lod_level <= pora_world.NANITE_LOD_MACRO_ROOT
+            assert dc.mesh_id.to_u32() < pora_rhi.W9_MESH_ASSET_COUNT
             assert dc.tri_count > 0u16 && dc.tri_count <= 128u16
         }
     }

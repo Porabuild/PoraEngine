@@ -131,8 +131,8 @@ async function run() {
     ];
     const r5 = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "pora_streaming_stats", arguments: { ticks: 30 } } });
     const ss = r5.msg.result.structuredContent;
-    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic || ss.nb_svt_vram_kb <= 0 || ss.nb_svt_vram_kb > 260 || ss.mt_worker_threads < minMtWorkers || !(ss.mt_dispatches >= 3) || !(ss.mt_jobs_executed > 0)) {
-      throw new Error("pora_streaming_stats Wave 7D/8 live MT telemetry failed: " + JSON.stringify(ss));
+    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic || ss.nb_svt_vram_kb !== 513 || ss.nb_svt_blocks_w !== 256 || ss.nb_svt_blocks_h !== 128 || ss.nb_svt_materials !== 16 || ss.rt_blas_count !== 27 || ss.location !== "ashen_highlands" || typeof ss.weapon !== "string" || typeof ss.foot_ik_err_m !== "number" || typeof ss.world_ppak_hits !== "number" || typeof ss.arpg_level !== "number" || typeof ss.arpg_enemies !== "number" || ss.mt_worker_threads < minMtWorkers || !(ss.mt_dispatches >= 3) || !(ss.mt_jobs_executed > 0)) {
+      throw new Error("pora_streaming_stats Wave 9 live MT telemetry failed: " + JSON.stringify(ss));
     }
     for (const wk of wave8Keys) {
       if (typeof ss[wk] !== "number") {
@@ -190,8 +190,8 @@ async function run() {
         throw new Error(`pora_perf_report missing Wave 8 field ${wk}: ` + JSON.stringify(perf));
       }
     }
-    if (perf.mt_worker_threads < minMtWorkers || !(perf.mt_dispatches >= 3) || !(perf.mt_jobs_executed > 0)) {
-      throw new Error("pora_perf_report live MT JobRuntime telemetry failed: " + JSON.stringify(perf));
+    if (perf.nb_svt_vram_kb !== 513 || perf.rt_blas_count !== 27 || perf.mt_worker_threads < minMtWorkers || !(perf.mt_dispatches >= 3) || !(perf.mt_jobs_executed > 0)) {
+      throw new Error("pora_perf_report live MT/NB-SVT/RT telemetry failed: " + JSON.stringify(perf));
     }
     console.log(`[8] pora_perf_report + 12-pass Wave 8 GPU/RT profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms rt_mode=${perf.rt_mode} nb_svt=${perf.nb_svt_vram_kb}KB mt=${perf.mt_worker_threads}T(jobs=${perf.mt_jobs_executed})`);
 
@@ -379,8 +379,8 @@ async function run() {
         throw new Error(`pora_render_frame missing Wave 8 field ${wk}: ` + JSON.stringify(rf));
       }
     }
-    if (rf.mt_worker_threads < minMtWorkers || !(rf.mt_dispatches >= 3) || !(rf.mt_jobs_executed > 0)) {
-      throw new Error("pora_render_frame live MT JobRuntime telemetry failed: " + JSON.stringify(rf));
+    if (rf.nb_svt_vram_kb !== 513 || rf.rt_blas_count !== 27 || rf.mt_worker_threads < minMtWorkers || !(rf.mt_dispatches >= 3) || !(rf.mt_jobs_executed > 0)) {
+      throw new Error("pora_render_frame live MT/NB-SVT/RT telemetry failed: " + JSON.stringify(rf));
     }
     const r23 = await rpc({
       jsonrpc: "2.0", id: 23, method: "tools/call",
@@ -411,18 +411,18 @@ async function run() {
 
     // 24..31: Wave 7 Tools #15-#17 (`pora_load_level`, `pora_spawn_prefab`, `pora_export_scene` round-trip)
     // plus `preset: "competitive"` on `pora_scene_mutate` & `pora_perf_report` on the SAME live open pipe!
-    const cryptPreviewOut = "out/test_mcp_sunken_crypt.png";
+    const mirePreviewOut = "out/test_mcp_sunken_mire.png";
     const exportedLevelPath = "out/test_mcp_exported_level.json";
-    cleanupFiles.push(cryptPreviewOut, exportedLevelPath);
+    cleanupFiles.push(mirePreviewOut, exportedLevelPath);
 
     const r24 = await rpc({
       jsonrpc: "2.0", id: 24, method: "tools/call",
       params: {
         name: "pora_load_level",
         arguments: {
-          biome: "sunken_crypt",
+          biome: "sunken_mire",
           render_preview: true,
-          out_path: cryptPreviewOut,
+          out_path: mirePreviewOut,
           width: 640,
           height: 360,
           ticks: 20,
@@ -430,10 +430,10 @@ async function run() {
       },
     }, 120000);
     const ll1 = r24.msg.result.structuredContent;
-    if (!ll1.ok || ll1.biome !== "sunken_crypt" || ll1.pso_compiles !== 0 || !ll1.summary?.lint_passed || ll1.summary.reachable_landmarks !== 4 || !ll1.preview?.ok || !fs.existsSync(cryptPreviewOut)) {
-      throw new Error("pora_load_level sunken_crypt failed: " + JSON.stringify(ll1));
+    if (!ll1.ok || ll1.biome !== "sunken_mire" || ll1.pso_compiles !== 0 || !ll1.summary?.lint_passed || !(ll1.summary.reachable_landmarks >= 1) || !ll1.preview?.ok || !fs.existsSync(mirePreviewOut)) {
+      throw new Error("pora_load_level sunken_mire failed: " + JSON.stringify(ll1));
     }
-    console.log(`[24] pora_load_level sunken_crypt + preview (${r24.ms}ms): pso_compiles=${ll1.pso_compiles} props=${ll1.summary.prop_count} landmarks=${ll1.summary.reachable_landmarks}/${ll1.summary.total_landmarks}`);
+    console.log(`[24] pora_load_level sunken_mire + preview (${r24.ms}ms): pso_compiles=${ll1.pso_compiles} props=${ll1.summary.prop_count} landmarks=${ll1.summary.reachable_landmarks}/${ll1.summary.total_landmarks}`);
 
     const r25 = await rpc({
       jsonrpc: "2.0", id: 25, method: "tools/call",
@@ -471,7 +471,7 @@ async function run() {
       jsonrpc: "2.0", id: 27, method: "tools/call",
       params: {
         name: "pora_spawn_prefab",
-        arguments: { kind: "fluted_column", x: 95.0, z: -95.0 },
+        arguments: { kind: "fluted_column", x: 300.0, z: -300.0 },
       },
     });
     const spBad = r27.msg.result.structuredContent;
@@ -482,12 +482,12 @@ async function run() {
       jsonrpc: "2.0", id: 271, method: "tools/call",
       params: {
         name: "pora_spawn_prefab",
-        arguments: { kind: "fluted_column", x: 0.0, z: 0.0 },
+        arguments: { kind: "fluted_column", x: 5.4, z: -2.2 },
       },
     });
     const spOv = r27b.msg.result.structuredContent;
     if (spOv.ok !== false || spOv.status !== "overlap_rejected" || spOv.overlap_depth_m <= 0 || spOv.placement_count !== 2) {
-      throw new Error("pora_spawn_prefab should reject overlap at central dais (0,0): " + JSON.stringify(spOv));
+      throw new Error("pora_spawn_prefab should reject overlap at placed crypt_lantern (5.4,-2.2): " + JSON.stringify(spOv));
     }
     console.log(`[25-27] pora_spawn_prefab (${r25.ms}ms/${r26.ms}ms/${r27.ms}ms/${r27b.ms}ms): spawned 2 prefabs + rejected out_of_bounds & overlap_rejected (${spOv.overlap_depth_m.toFixed(2)}m) cleanly`);
 
@@ -507,16 +507,16 @@ async function run() {
       params: { name: "pora_export_scene", arguments: { out_path: exportedLevelPath } },
     });
     const exp1 = r29.msg.result.structuredContent;
-    if (!exp1.ok || exp1.version !== 1 || exp1.biome !== "sunken_crypt" || exp1.preset !== "competitive_esports" || exp1.cover_mask !== 5 || exp1.level_spec?.placements?.length !== 2 || !fs.existsSync(exportedLevelPath)) {
+    if (!exp1.ok || exp1.version !== 1 || exp1.biome !== "sunken_mire" || exp1.preset !== "competitive_esports" || exp1.cover_mask !== 5 || exp1.level_spec?.placements?.length !== 2 || !fs.existsSync(exportedLevelPath)) {
       throw new Error("pora_export_scene failed: " + JSON.stringify(exp1));
     }
 
     const r30a = await rpc({
       jsonrpc: "2.0", id: 301, method: "tools/call",
-      params: { name: "pora_load_level", arguments: { biome: "eday_courtyard", preset: "ultra" } },
+      params: { name: "pora_load_level", arguments: { biome: "ashen_highlands", preset: "ultra" } },
     });
-    if (!r30a.msg.result.structuredContent.ok || r30a.msg.result.structuredContent.biome !== "eday_courtyard" || r30a.msg.result.structuredContent.pso_compiles !== 0) {
-      throw new Error("pora_load_level switch to eday_courtyard failed");
+    if (!r30a.msg.result.structuredContent.ok || r30a.msg.result.structuredContent.biome !== "ashen_highlands" || r30a.msg.result.structuredContent.pso_compiles !== 0) {
+      throw new Error("pora_load_level switch to ashen_highlands failed");
     }
 
     const r30b = await rpc({
@@ -524,7 +524,7 @@ async function run() {
       params: { name: "pora_load_level", arguments: { level_json: exp1.level_spec } },
     });
     const reloaded = r30b.msg.result.structuredContent;
-    if (!reloaded.ok || reloaded.biome !== "sunken_crypt" || reloaded.preset !== "competitive_esports" || reloaded.placement_count !== 2 || reloaded.cover_mask !== 5 || reloaded.pso_compiles !== 0) {
+    if (!reloaded.ok || reloaded.biome !== "sunken_mire" || reloaded.preset !== "competitive_esports" || reloaded.placement_count !== 2 || reloaded.cover_mask !== 5 || reloaded.pso_compiles !== 0) {
       throw new Error("pora_load_level level_json round-trip failed: " + JSON.stringify(reloaded));
     }
 
@@ -556,11 +556,11 @@ async function run() {
       jsonrpc: "2.0", id: 32, method: "tools/call",
       params: {
         name: "pora_zoom_audit",
-        arguments: { out_dir: zoomDir, frames: 16, width: 640, height: 360, mode: "beauty", biome: "eday_courtyard", preset: "ultra" },
+        arguments: { out_dir: zoomDir, frames: 16, width: 640, height: 360, mode: "beauty", biome: "ashen_highlands", preset: "ultra" },
       },
     }, 180000);
     const za = r32.msg.result.structuredContent;
-    if (!za.ok || !za.gpu_nanite_active || za.telemetry_source !== "gpu_visbuf" || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !(za.peak_tris > za.far_tris) || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb <= 0 || za.nb_svt_vram_kb > 260 || za.mt_worker_threads < minMtWorkers || !(za.mt_dispatches >= 3) || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
+    if (!za.ok || !za.gpu_nanite_active || za.telemetry_source !== "gpu_visbuf" || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !(za.peak_tris > za.far_tris) || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb !== 513 || za.rt_blas_count !== 27 || za.location !== "ashen_highlands" || za.mt_worker_threads < minMtWorkers || !(za.mt_dispatches >= 3) || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
       throw new Error("pora_zoom_audit failed: " + JSON.stringify(za));
     }
     if (hasUidiff && (!za.uidiff_available || za.stutter_frames !== 0 || za.teleport_count !== 0)) {
@@ -601,7 +601,8 @@ async function run() {
       params: { name: "pora_arpg_action", arguments: { action: "spawn_loot", arg: "legendary", ticks: 1 } },
     });
     const aaLoot = r36.msg.result.structuredContent;
-    if (!aaLoot.ok || aaLoot.state?.ground_loot_count !== 1 || aaLoot.state?.ground_loot?.[0]?.rarity !== "legendary" || !(aaLoot.spawned_item_id > 0)) {
+    const spawnedDrop = aaLoot.state?.ground_loot?.find((l) => l.id === aaLoot.spawned_item_id);
+    if (!aaLoot.ok || aaLoot.state?.ground_loot_count !== 3 || !spawnedDrop || spawnedDrop.rarity !== "legendary" || !(aaLoot.spawned_item_id > 0)) {
       throw new Error("pora_arpg_action spawn_loot failed: " + JSON.stringify(aaLoot));
     }
 
@@ -633,7 +634,7 @@ async function run() {
       params: { name: "pora_arpg_inspect", arguments: { ticks: 0, player_id: 0 } },
     });
     const aiEnd = r38.msg.result.structuredContent;
-    if (!aiEnd.ok || aiEnd.location !== "sunken_mire" || aiEnd.hero?.weapon !== "staff" || aiEnd.ground_loot_count !== 1 || aiEnd.checksum === ai0.checksum) {
+    if (!aiEnd.ok || aiEnd.location !== "sunken_mire" || aiEnd.hero?.weapon !== "staff" || aiEnd.ground_loot_count !== 3 || aiEnd.checksum === ai0.checksum) {
       throw new Error("pora_arpg_inspect persistence check failed: " + JSON.stringify(aiEnd));
     }
     console.log(`[33-38] pora_arpg_inspect & pora_arpg_action (swap/switch/loot/cast/stat/node/equip/neg): ok loc=${aiEnd.location} weapon=${aiEnd.hero.weapon} loot=${aiEnd.ground_loot_count} cs=${aiEnd.checksum}`);

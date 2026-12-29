@@ -92,8 +92,8 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
         float max_h_pos = -1.0;
         float max_h_neg = -1.0;
 
-        for (uint step_i = 1u; step_i <= 3u; step_i++) {
-            float frac_s = ((float)step_i - 0.35 + 0.35 * noise_a) / 3.0;
+        for (uint step_i = 1u; step_i <= 2u; step_i++) {
+            float frac_s = ((float)step_i - 0.35 + 0.35 * noise_a) / 2.0;
             float r_px = frac_s * frac_s * screen_radius_px + 1.5;
 
             // Positive direction tap

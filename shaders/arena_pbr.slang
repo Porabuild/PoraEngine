@@ -287,6 +287,36 @@ SkyOut sky_vs(uint vid : SV_VertexID) {
     return o;
 }
 
+float sky_hash21(float2 p) {
+    float2 q = frac(p * float2(127.1, 311.7));
+    q += dot(q, q + 34.23);
+    return frac(q.x * q.y);
+}
+
+float sky_vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u_sm = f * f * (3.0 - 2.0 * f);
+    float a = sky_hash21(i);
+    float b = sky_hash21(i + float2(1.0, 0.0));
+    float c = sky_hash21(i + float2(0.0, 1.0));
+    float d = sky_hash21(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u_sm.x), lerp(c, d, u_sm.x), u_sm.y);
+}
+
+float sky_fbm4(float2 p) {
+    float sum = 0.0;
+    float amp = 0.52;
+    float2 q = p;
+    [unroll]
+    for (uint i = 0u; i < 4u; i++) {
+        sum += amp * sky_vnoise(q);
+        q = float2(q.x * 0.80 - q.y * 0.60, q.x * 0.60 + q.y * 0.80) * 2.04 + float2(11.3, -7.9);
+        amp *= 0.50;
+    }
+    return sum;
+}
+
 [shader("fragment")]
 float4 sky_fs(SkyOut inp) : SV_Target {
     float mode = u.ground_color_mode.w;
@@ -299,13 +329,26 @@ float4 sky_fs(SkyOut inp) : SV_Target {
     if (mode > 8.5 && mode < 9.5) return float4(0.05, 0.08, 0.14, 1.0);
     if (mode > 9.5) return float4(0.02, 0.04, 0.09, 1.0);
 
-    float t = saturate(inp.uv.y * 1.15);
-    float3 sky = lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.52));
-    float storm_band = sin(inp.uv.x * 7.5 + inp.uv.y * 4.0) * cos(inp.uv.x * 3.2 - inp.uv.y * 6.5) * 0.5 + 0.5;
-    sky *= lerp(0.82, 1.16, storm_band);
-    float d = length(inp.uv - float2(0.78, 0.86));
-    sky += u.sun_color_ambient.rgb * (exp(-d * 7.5) * 0.42 + exp(-d * 26.0) * 1.15);
-    sky += float3(0.32, 0.11, 0.04) * exp(-abs(inp.uv.y - 0.12) * 8.5) * 0.42;
+    float2 sky_uv = inp.uv;
+    float t = saturate(sky_uv.y * 1.15);
+    float3 sky = lerp(u.sky_horizon_exp.rgb * 1.32, u.sky_zenith_fog.rgb, pow(t, 0.48));
+    float t_sky = u.camera_pos_time.w * 0.008;
+    float warm_key = saturate(u.sun_color_ambient.r - u.sun_color_ambient.g * 0.40);
+    float2 cloud_p = float2((sky_uv.x - 0.5) * 4.2, pow(max(sky_uv.y, 0.04), 0.55) * 3.1) + float2(t_sky, t_sky * 0.28);
+    float c_base = sky_fbm4(cloud_p);
+    float c_detail = sky_fbm4(cloud_p * 2.35 + float2(4.2, -1.7));
+    float cloud_dens = smoothstep(0.38, 0.78, c_base * 0.72 + c_detail * 0.28) * smoothstep(0.02, 0.26, sky_uv.y);
+    float c_lit = saturate(sky_fbm4(cloud_p + float2(0.14, 0.18)) - c_base + 0.42);
+    float3 cloud_dark = u.sky_zenith_fog.rgb * 0.58 + float3(0.015, 0.022, 0.038);
+    float3 cloud_rim = lerp(float3(0.16, 0.52, 0.48), float3(0.95, 0.52, 0.24), warm_key) * (0.45 + 0.85 * c_lit);
+    float sun_d = length(sky_uv - float2(0.76, 0.78));
+    float sun_glow = exp(-sun_d * 6.5) * 0.48 + exp(-sun_d * 28.0) * 1.35;
+    float under_lit = cloud_dens * (0.25 + 0.75 * exp(-sun_d * 3.2)) * (1.0 - smoothstep(0.42, 0.92, sky_uv.y));
+    float3 cloud_col = lerp(cloud_dark, cloud_rim, saturate(under_lit * 0.90 + c_lit * 0.28));
+    sky = lerp(sky, cloud_col, cloud_dens * 0.82);
+    sky += u.sun_color_ambient.rgb * sun_glow;
+    float mist_band = exp(-abs(sky_uv.y - 0.06) * 6.8);
+    sky += lerp(float3(0.08, 0.24, 0.25), float3(0.38, 0.18, 0.08), warm_key) * (mist_band * 0.52);
 
     uint flags = (uint)u.svt_params.w;
     if ((flags & PORA_FLAG_HDR_POST) != 0u) {
@@ -386,9 +429,16 @@ float4 arena_fs(VSOut inp) : SV_Target {
     float floor_emissive = 0.0;
     float3 floor_emit_col = float3(0.0, 0.0, 0.0);
     float puddle_ssr = 0.0;
+    float terrain_flag_k = 0.0;
+    float terrain_puddle_k = 0.0;
+    bool terrain_is_mire = false;
+    float t_now = u.camera_pos_time.w;
 
     // Hoist screen-space derivatives in uniform control flow (WebGPU Tint uniformity + seam-free pre-frac UVs)
-    float2 v_uv_raw = (mesh_id_f > 4.5 && mesh_id_f < 5.5) ? (inp.world_pos.xz * 0.125) : surf_uv;
+    uint mesh_id_u = (uint)(mesh_id_f + 0.5);
+    bool is_terrain_m = (mesh_id_u <= W9_MESH_ID_TERRAIN_MIRE_CORE);
+    bool is_water_m = (mesh_id_u == W9_MESH_ID_WATER_SURFACE_PLANE);
+    float2 v_uv_raw = (is_terrain_m || is_water_m) ? (inp.world_pos.xz * 0.0625) : surf_uv;
     float3 dpdx_w = ddx(inp.world_pos);
     float3 dpdy_w = ddy(inp.world_pos);
     float2 duvdx_w = ddx(v_uv_raw);
@@ -461,125 +511,210 @@ float4 arena_fs(VSOut inp) : SV_Target {
         }
     }
 
-    if (mesh_id_f > 4.5 && mesh_id_f < 5.5) {
-        // Inner 48m E-Day cobblestone courtyard vs outer 240m ruined city foundation skirt
-        float edge_m = max(abs(inp.world_pos.x), abs(inp.world_pos.z));
-        if (edge_m > 23.85) {
-            float ash_n = sin(inp.world_pos.x * 0.35 + cos(inp.world_pos.z * 0.28)) * 0.5 + 0.5;
-            albedo = lerp(float3(0.032, 0.035, 0.044), float3(0.062, 0.058, 0.064), ash_n);
-            roughness = lerp(0.76, 0.92, ash_n);
-            metallic = 0.04;
+    if (is_terrain_m) {
+        // Wave 9 Rolling Open-World Terrain: matte grass/rock/earth + carved Gothic ashlar flagstones + mirror rain puddles
+        float2 p_xz = inp.world_pos.xz;
+        bool is_mire = (mesh_id_u == W9_MESH_ID_TERRAIN_MIRE_CORE);
+        terrain_is_mire = is_mire;
+        float slope = saturate(1.0 - N.y);
+        float high_rock = smoothstep(10.5, 22.0, inp.world_pos.y);
+        float rock_w = saturate(smoothstep(0.14, 0.40, slope) + high_rock * 0.65);
+        float wl = is_mire ? 0.0 : -1.65;
+        float n_moss = sky_vnoise(p_xz * 0.16 + float2(7.3, -3.1));
+        float trail_k = 0.0;
+        if (is_mire) {
+            float w1 = 15.0 * sin(p_xz.y * 0.028);
+            float w2 = 16.0 * cos(p_xz.x * 0.025 - 0.6);
+            trail_k = 1.0 - smoothstep(2.2, 6.2, min(abs(p_xz.x - w1), abs(p_xz.y - w2)));
         } else {
-            // Weathered E-Day Gothic basalt flagstones + carved stone bevel normals + rain-slick mirror puddles
-            float2 stone_uv = inp.world_pos.xz * 0.55;
-            float row_idx = floor(stone_uv.y);
-            stone_uv.x += fmod(abs(row_idx), 2.0) * 0.5;
-            float2 f = frac(stone_uv);
-            float dx_b = smoothstep(0.0, 0.08, f.x) - (1.0 - smoothstep(0.92, 1.0, f.x));
-            float dz_b = smoothstep(0.0, 0.08, f.y) - (1.0 - smoothstep(0.92, 1.0, f.y));
-            float seam = smoothstep(0.018, 0.052, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
-            float2 tid_f = floor(stone_uv);
-            uint th = pcg_hash((uint)((int)tid_f.x * 73856093 ^ (int)tid_f.y * 19349663));
-            float tile_var = 0.80 + 0.34 * ((float)(th & 255u) / 255.0);
-            float micro = sin(inp.world_pos.x * 3.7 + cos(inp.world_pos.z * 4.1)) * 0.5 + 0.5;
-            albedo = albedo * tile_var * lerp(0.86, 1.12, micro) * lerp(0.32, 1.0, seam);
-
-            // Organic rain-slick wet puddles mirroring obelisk, braziers, flames & arches via SSR!
-            float p_wave = sin(inp.world_pos.x * 0.27 + sin(inp.world_pos.z * 0.23) * 1.6)
-                         * cos(inp.world_pos.z * 0.29 - cos(inp.world_pos.x * 0.21) * 1.4);
-            float puddle = smoothstep(0.24, 0.58, p_wave * 0.5 + 0.5) * seam;
-            puddle_ssr = puddle;
-
-            // Flatten puddle surface to glass-smooth mirror; keep dry flagstone edges crisp with bevel micro-normals
-            float bevel_scale = (1.0 - puddle * 0.92) * 0.22;
-            N = normalize(N + float3(-dx_b * bevel_scale, 0.0, -dz_b * bevel_scale));
-
-            albedo *= lerp(1.0, 0.58, puddle);
-            float dry_r = roughness * (0.85 + 0.28 * ((float)((th >> 8u) & 255u) / 255.0));
-            roughness = clamp(lerp(lerp(0.92, dry_r, seam), 0.06, puddle), 0.05, 0.98);
-            metallic = lerp(metallic, 0.16, puddle);
-
-            // Weathered inlaid bronze (E-Day) or verdigris-jade (Sunken Crypt) arena rings
-            float r_dist = length(inp.world_pos.xz);
-            float ring = exp(-pow((r_dist - 8.4) * 7.0, 2.0)) + exp(-pow((r_dist - 15.6) * 6.0, 2.0));
-            float3 ring_col = (inp.albedo.g > inp.albedo.r * 2.0) ? float3(0.18, 0.56, 0.48) : float3(0.56, 0.41, 0.20);
-            albedo = lerp(albedo, ring_col, ring * 0.68);
-            metallic = lerp(metallic, 0.86, ring * 0.68);
-            roughness = lerp(roughness, 0.24, ring * 0.68);
-            puddle_ssr = max(puddle_ssr, ring * 0.45);
-
-            // Crisp Vanguard tactical cyan aura ring
-            float hd = length(inp.world_pos.xz - u.player_pos_aura.xz);
-            float aura = exp(-pow((hd - u.player_pos_aura.w) * 5.2, 2.0));
-            floor_emissive = aura * 1.15;
-            floor_emit_col = float3(0.14, 0.80, 1.0);
+            float bend_a = 14.0 * sin(p_xz.y * 0.024) + 5.5 * cos(p_xz.y * 0.061);
+            float d_a = abs(p_xz.x - p_xz.y * 0.72 - bend_a);
+            float bend_b = 12.0 * sin(p_xz.x * 0.027 + 1.1);
+            float d_b = abs(p_xz.y + p_xz.x * 0.85 - bend_b);
+            float d_main = min(d_a, d_b);
+            float d_viad = abs(p_xz.x - (p_xz.y * 0.778 + 1.8 * sin(p_xz.y * 0.1745)));
+            float viad_span = (1.0 - smoothstep(2.0, 6.5, p_xz.y)) * smoothstep(-52.0, -36.0, p_xz.y);
+            float d_trail = min(d_main, lerp(99.0, d_viad, viad_span));
+            trail_k = 1.0 - smoothstep(1.8, 5.2, d_trail + (n_moss - 0.5) * 1.15);
         }
-    } else if (mesh_id_f > 0.5 && mesh_id_f < 1.5) {
-        // War-scarred cathedral limestone column veining, mortar bands & soot base grime
-        float vein = sin(inp.world_pos.y * 2.8 + sin(inp.world_pos.x * 3.5 + inp.world_pos.z * 3.5) * 1.4) * 0.5 + 0.5;
-        float course = smoothstep(0.03, 0.09, abs(frac(inp.world_pos.y * 0.85) - 0.5));
-        albedo *= lerp(0.82, 1.06, vein) * lerp(0.66, 1.0, course);
-        float base_grime = smoothstep(0.0, 1.65, inp.world_pos.y);
-        albedo *= lerp(0.56, 1.0, base_grime);
-        roughness = lerp(0.88, roughness, base_grime);
-        float bump_y = cos(inp.world_pos.y * 5.34) * (1.0 - course) * 0.14;
-        N = normalize(N + float3(0.0, bump_y, 0.0));
-    } else if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
-        // Vanguard Warden Hero: dark gunmetal-slate ceramite plates + crisp electric-cyan visor & chest conduit slit
-        float visor_slit = smoothstep(1.66, 1.71, inp.world_pos.y) * (1.0 - smoothstep(1.75, 1.80, inp.world_pos.y));
-        float chest_slit = smoothstep(1.15, 1.20, inp.world_pos.y) * (1.0 - smoothstep(1.24, 1.29, inp.world_pos.y));
-        float front_face = pow(saturate(dot(N, float3(0.0, 0.18, 1.0)) * 0.65 + 0.35), 2.4);
-        float accent = saturate(visor_slit * 1.15 + chest_slit * 0.65) * front_face;
-        // Preserve dark brushed ceramite armor plates on pauldrons, helmet crown & greaves; pop cyan visor/conduit!
-        float3 armor_dark = albedo * 0.68;
-        albedo = lerp(armor_dark, float3(0.14, 0.92, 1.0), accent * 0.92);
-        roughness = lerp(roughness, 0.10, accent);
-        emissive = lerp(0.02, 3.6, accent);
-    } else if (mesh_id_f > 3.5 && mesh_id_f < 4.5) {
-        // Central Runic Obelisk: carved obsidian crystal facets with crisp glowing electric-cyan sigils
-        float edge = pow(1.0 - max(dot(N, V), 0.0), 1.85);
-        float band = 1.0 - smoothstep(0.0, 0.24, abs(sin(inp.world_pos.y * 5.2 + sin(surf_uv.x * 12.566) * 0.45)));
-        float energy = saturate(band * 0.78 + edge * 0.58);
-        albedo = lerp(float3(0.05, 0.17, 0.28), float3(0.16, 0.88, 1.0), energy);
-        roughness = lerp(0.18, 0.07, energy);
-        emissive = 0.35 + energy * 2.55;
-    } else if (mesh_id_f > 5.5 && mesh_id_f < 6.5) {
-        // Blight Swarm: dark crimson-charcoal glossy armored chitin
-        float chitin = smoothstep(0.22, 0.82, abs(sin(inp.world_pos.y * 9.5 + surf_uv.x * 10.0)));
-        albedo = lerp(float3(0.09, 0.035, 0.042), float3(0.30, 0.062, 0.072), chitin);
-        roughness = lerp(0.26, 0.44, chitin);
-        metallic = 0.24;
-        emissive = (1.0 - chitin) * 0.16;
-    } else if (mesh_id_f > 6.5 && mesh_id_f < 7.5) {
-        // Magma Brute: charred volcanic basalt-obsidian carapace split by razor-sharp branching lava cracks
-        float3 fp = inp.world_pos * 2.65 + float3(0.0, u.camera_pos_time.w * 0.22, 0.0);
-        float w1 = sin(fp.x + sin(fp.z * 1.45 + fp.y * 1.2)) + 0.45 * cos(fp.y * 1.85 - fp.z * 1.3);
-        float w2 = cos(fp.z * 1.25 - sin(fp.x * 1.6 - fp.y * 1.1)) + 0.35 * sin(fp.x * 1.9 + fp.y * 1.4);
-        float crack1 = 1.0 - smoothstep(0.0, 0.19, abs(w1));
-        float crack2 = 1.0 - smoothstep(0.0, 0.14, abs(w2));
-        float core_band = smoothstep(0.55, 1.20, inp.world_pos.y) * (1.0 - smoothstep(1.22, 1.88, inp.world_pos.y));
-        float rim_f = pow(1.0 - max(dot(N, V), 0.0), 2.1);
-        float magma_mask = saturate(max(crack1, crack2 * 0.80) * 0.88 + core_band * rim_f * 0.48);
-        albedo = lerp(float3(0.095, 0.062, 0.058), float3(1.0, 0.36, 0.05), magma_mask);
-        roughness = lerp(0.50, 0.16, magma_mask);
-        metallic = lerp(0.36, 0.05, magma_mask);
-        emissive = emissive * magma_mask * 0.68;
-    } else if (mesh_id_f > 7.5 && mesh_id_f < 10.5) {
-        // Broken Gothic Arches (8), Perimeter Battlements (9), & Skyline Spires (10): soot, courses & rain streaks
-        float streak = sin(inp.world_pos.x * 2.4 + inp.world_pos.z * 2.4) * 0.5 + 0.5;
+        float shore_mud = 1.0 - smoothstep(wl - 0.15, wl + 1.15, inp.world_pos.y);
+        float wet_k = (1.0 - smoothstep(wl - 0.15, wl + (is_mire ? 0.85 : 1.30), inp.world_pos.y)) * (is_mire ? 0.90 : 0.72);
+        float3 grass_c = is_mire ? float3(0.036, 0.064, 0.040) : float3(0.048, 0.072, 0.038);
+        float3 rock_c = float3(0.115, 0.122, 0.138);
+        float3 mud_c = is_mire ? float3(0.044, 0.048, 0.042) : float3(0.072, 0.064, 0.058);
+        float micro = sky_vnoise(p_xz * 1.4);
+        albedo = lerp(grass_c, mud_c, max(shore_mud, trail_k * 0.85) * 0.72);
+        albedo = lerp(albedo, rock_c, rock_w) * lerp(0.84, 1.14, micro);
+        roughness = (wet_k > 0.05) ? lerp(0.82, 0.12, wet_k * 0.85) : 0.84;
+        metallic = lerp(0.0, 0.04, wet_k);
+
+        float dist_sanct = length(p_xz);
+        float sanct_k = 1.0 - smoothstep(14.5, 25.0, dist_sanct + (n_moss - 0.5) * 6.5);
+        float cause_k = smoothstep(0.25, 0.58, trail_k);
+        float flat_ok = 1.0 - smoothstep(0.18, 0.36, slope);
+        float flag_k = saturate(max(sanct_k, cause_k) * flat_ok);
+        terrain_flag_k = flag_k;
+
+        float terrain_mortar = 0.0;
+        if (flag_k > 0.01) {
+            float2 tile_uv = p_xz * float2(0.82, 1.28);
+            float row_i = floor(tile_uv.y);
+            float2 stag_uv = float2(tile_uv.x + frac(row_i * 0.5) * 0.5, tile_uv.y);
+            float2 tile_id = floor(stag_uv);
+            float2 f = frac(stag_uv);
+            float t_rnd = sky_hash21(tile_id);
+            if (t_rnd > 0.56) {
+                tile_id += float2((f.x < 0.5) ? 0.0 : 17.3, 3.1);
+                f.x = frac(f.x * 2.0);
+                t_rnd = sky_hash21(tile_id);
+            } else if (t_rnd < 0.22) {
+                tile_id += float2(5.7, (f.y < 0.5) ? 0.0 : 19.1);
+                f.y = frac(f.y * 2.0);
+                t_rnd = sky_hash21(tile_id);
+            }
+            float edge_d = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+            float mortar = 1.0 - smoothstep(0.018, 0.048, edge_d);
+            float bevel_band = (1.0 - smoothstep(0.018, 0.145, edge_d)) * (1.0 - mortar * 0.45);
+            float bx = (1.0 - smoothstep(0.018, 0.145, 1.0 - f.x)) - (1.0 - smoothstep(0.018, 0.145, f.x));
+            float bz = (1.0 - smoothstep(0.018, 0.145, 1.0 - f.y)) - (1.0 - smoothstep(0.018, 0.145, f.y));
+            float slab_v2 = sky_hash21(tile_id + float2(31.7, 11.3));
+            float3 slate_col = float3(
+                lerp(0.055, 0.115, t_rnd),
+                lerp(0.064, 0.128, t_rnd * 0.85 + slab_v2 * 0.15),
+                lerp(0.080, 0.152, t_rnd * 0.70 + slab_v2 * 0.30)
+            );
+            float grain = sky_vnoise(p_xz * 3.8 + tile_id * 1.7);
+            float crack_w = abs(sin((p_xz.x * 2.1 + p_xz.y * 1.7) * 2.6 + grain * 5.2 + t_rnd * 6.2831853));
+            float crack = (1.0 - smoothstep(0.0, 0.055, crack_w)) * step(0.42, slab_v2) * (1.0 - mortar);
+            float3 mortar_moss = lerp(float3(0.016, 0.018, 0.022), float3(0.024, 0.044, 0.028), smoothstep(0.32, 0.78, n_moss));
+            float3 flag_alb = lerp(slate_col * lerp(0.82, 1.14, grain) * (1.0 - crack * 0.52), mortar_moss, mortar);
+            float flag_rough = lerp(lerp(0.44, 0.68, grain), 0.92, mortar);
+            albedo = lerp(albedo, flag_alb, flag_k);
+            roughness = lerp(roughness, flag_rough, flag_k);
+            N = normalize(N + float3(bx, 0.0, bz) * (0.48 * bevel_band * flag_k));
+            terrain_mortar = mortar * flag_k;
+        }
+
+        if (flag_k > 0.01 || is_mire) {
+            float p_n = sky_fbm4(p_xz * 0.12);
+            float hollow_bias = flag_k * 0.08 + terrain_mortar * 0.09 + (is_mire ? 0.11 : 0.0);
+            float flat_p = 1.0 - smoothstep(0.14, 0.32, slope);
+            terrain_puddle_k = smoothstep(0.53, 0.67, p_n + hollow_bias) * flat_p * (is_mire ? 1.0 : saturate(flag_k * 1.15 + wet_k * 0.5));
+        }
+        if (terrain_puddle_k > 0.0) {
+            N = normalize(lerp(N, float3(0.0, 1.0, 0.0), terrain_puddle_k * 0.96));
+            albedo *= lerp(1.0, 0.35, terrain_puddle_k);
+            roughness = lerp(roughness, 0.032, terrain_puddle_k);
+            puddle_ssr = max(puddle_ssr, terrain_puddle_k * 0.96);
+        }
+    } else if (is_water_m) {
+        // Wave 9 Rippled Mirror Water surface
+        float wt = u.camera_pos_time.w;
+        float rx = sin(inp.world_pos.x * 1.1 + wt * 1.8) * 0.035 + cos(inp.world_pos.z * 2.3 - wt * 1.4) * 0.02;
+        float rz = cos(inp.world_pos.z * 1.3 + wt * 1.6) * 0.035 + sin(inp.world_pos.x * 2.1 + wt * 1.2) * 0.02;
+        N = normalize(float3(rx, 1.0, rz));
+        float fres = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+        albedo = lerp(float3(0.018, 0.055, 0.062), float3(0.09, 0.19, 0.24), fres);
+        roughness = 0.04;
+        metallic = 0.18;
+        puddle_ssr = 0.96;
+    } else if (mesh_id_u == W9_MESH_ID_HERO_BODY || mesh_id_u == W9_MESH_ID_HERO_ARMOR_HEAVY_OVERLAY) {
+        albedo = lerp(float3(0.058, 0.068, 0.088), albedo * 0.38 + float3(0.035, 0.042, 0.058), 0.38);
+        metallic = 0.86;
+        roughness = clamp(roughness * 0.45 + 0.18, 0.24, 0.40);
+        if (mesh_id_u == W9_MESH_ID_HERO_BODY) {
+            float hero_rel_y = inp.world_pos.y - (u.player_pos_aura.y - 0.96);
+            float visor_slit = smoothstep(1.66, 1.70, hero_rel_y) * (1.0 - smoothstep(1.73, 1.77, hero_rel_y));
+            float front_face = pow(saturate(dot(N, float3(0.0, 0.15, -1.0)) * 0.65 + 0.35), 2.2);
+            float slit_m = saturate(visor_slit * front_face * 1.25);
+            albedo = lerp(albedo, float3(0.008, 0.010, 0.014), slit_m);
+            roughness = lerp(roughness, 0.90, slit_m);
+            metallic = lerp(metallic, 0.15, slit_m);
+            emissive = lerp(emissive, 0.0, slit_m);
+        }
+    } else if (mesh_id_u == W9_MESH_ID_HERO_CAPE_XPBD) {
+        albedo = float3(0.145, 0.018, 0.024);
+        roughness = 0.88;
+        metallic = 0.0;
+    } else if (mesh_id_u >= W9_MESH_ID_WEAPON_GREATSWORD && mesh_id_u <= W9_MESH_ID_WEAPON_WAR_HAMMER) {
+        metallic = (mesh_id_u == W9_MESH_ID_WEAPON_ARCANE_STAFF) ? 0.32 : 0.92;
+        roughness = (mesh_id_u == W9_MESH_ID_WEAPON_ARCANE_STAFF) ? 0.34 : 0.22;
+        if (mesh_id_u == W9_MESH_ID_WEAPON_ARCANE_STAFF) emissive = max(emissive, 0.85);
+    } else if (mesh_id_u == W9_MESH_ID_LOOT_DROP_RELIC) {
+        float rel_h = saturate(inp.uv_mesh_tag.y);
+        float fade = 1.0 - smoothstep(0.05, 0.95, rel_h);
+        float fres = pow(1.0 - max(dot(N, V), 0.0), 1.85);
+        albedo = inp.albedo * lerp(0.45, 1.25, fade);
+        emissive = max(emissive, fade * (1.2 + fres * 2.6));
+        roughness = 0.10;
+    } else if (mesh_id_u == W9_MESH_ID_HERO_AURA_RUNE_RING) {
+        if (inp.albedo.r > 0.85 && inp.albedo.b < 0.25) {
+            float2 fp = inp.world_pos.xz * 2.4;
+            float w1 = sky_vnoise(fp + float2(t_now * 2.6, -t_now * 1.9));
+            float w2 = sky_vnoise(fp * 2.2 + float2(w1 * 1.8 - t_now * 3.1, w1 * 1.4 + t_now * 2.2));
+            float wisp = saturate(w1 * 0.45 + w2 * 0.55);
+            float fres = pow(1.0 - max(dot(N, V), 0.0), 1.45);
+            float core_k = saturate(smoothstep(0.32, 0.82, wisp) * (1.0 - fres * 0.45) + 0.18);
+            albedo = lerp(float3(0.95, 0.14, 0.02), float3(1.0, 0.58, 0.12), core_k);
+            emissive = max(emissive, lerp(1.8, 3.6, core_k * 0.72 + wisp * 0.28));
+            roughness = 0.08;
+        } else {
+            float edge = pow(1.0 - max(dot(N, V), 0.0), 1.6);
+            emissive = max(emissive, 1.85 + edge * 2.4);
+            roughness = 0.10;
+        }
+    } else if (mesh_id_u == W9_MESH_ID_PROJECTILE_SPELL_ORB) {
+        float edge = pow(1.0 - max(dot(N, V), 0.0), 1.6);
+        emissive = max(emissive, 1.85 + edge * 2.4);
+        roughness = 0.10;
+    } else if (mesh_id_u == W9_MESH_ID_ENEMY_ASH_STALKER) {
+        albedo = lerp(float3(0.032, 0.028, 0.030), float3(0.36, 0.32, 0.25), smoothstep(0.45, 0.85, N.y) * 0.35);
+        roughness = 0.62;
+        metallic = 0.06;
+        if (emissive > 0.5) {
+            float e_crack = 1.0 - smoothstep(0.0, 0.16, abs(sin(inp.world_pos.x * 2.8 + sin(inp.world_pos.z * 4.0 + inp.world_pos.y * 3.3))));
+            floor_emit_col += float3(1.0, 0.36, 0.04) * (e_crack * 2.8);
+            floor_emissive = 1.0;
+        }
+    } else if (mesh_id_u == W9_MESH_ID_ENEMY_DREAD_RAVAGER) {
+        albedo = lerp(float3(0.032, 0.028, 0.030), float3(0.36, 0.32, 0.25), smoothstep(0.35, 0.82, N.y) * 0.52);
+        roughness = 0.58;
+        metallic = 0.18;
+        if (emissive > 0.5) {
+            float e_crack = 1.0 - smoothstep(0.0, 0.16, abs(sin(inp.world_pos.x * 2.8 + sin(inp.world_pos.z * 4.0 + inp.world_pos.y * 3.3))));
+            floor_emit_col += float3(1.0, 0.36, 0.04) * (e_crack * 2.8);
+            floor_emissive = 1.0;
+        }
+    } else if (mesh_id_u == W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS) {
+        float3 fp = inp.world_pos * 1.65 + float3(0.0, u.camera_pos_time.w * 0.18, 0.0);
+        float crack = 1.0 - smoothstep(0.0, 0.11, abs(sin(fp.x + sin(fp.z * 1.4 + fp.y * 1.1))));
+        albedo = lerp(float3(0.024, 0.024, 0.028), float3(0.98, 0.28, 0.03), crack);
+        roughness = lerp(0.68, 0.26, crack);
+        metallic = lerp(0.24, 0.04, crack);
+        emissive = max(emissive, crack * 1.8);
+    } else if (mesh_id_u == W9_MESH_ID_ENEMY_MIRE_WRAITH) {
+        float rim_w = pow(1.0 - max(dot(N, V), 0.0), 1.9);
+        albedo = lerp(float3(0.06, 0.12, 0.14), float3(0.18, 0.86, 0.72), rim_w);
+        emissive = max(emissive, rim_w * 1.6);
+        roughness = 0.45;
+    } else if (mesh_id_u == W9_MESH_ID_GNARLED_PINE_TREE || mesh_id_u == W9_MESH_ID_SWAMP_CYPRESS_TREE || mesh_id_u == W9_MESH_ID_SWAYING_GRASS_REEDS) {
+        albedo = float3(0.022, 0.046, 0.028);
+        roughness = 0.84;
+        metallic = 0.0;
+    } else if (mesh_id_u == W9_MESH_ID_CAMPFIRE_HEARTH) {
+        float ember = smoothstep(0.0, 0.45, N.y) * saturate(0.65 + 0.35 * sin(u.camera_pos_time.w * 7.0 + inp.world_pos.x * 5.0));
+        albedo = lerp(albedo, float3(0.98, 0.26, 0.02), ember * 0.85);
+        emissive = max(emissive, ember * 3.2);
+    } else if (mesh_id_u == W9_MESH_ID_BIOLUM_MONOLITH) {
+        float band = 1.0 - smoothstep(0.0, 0.08, abs(sin(inp.world_pos.y * 2.8 + inp.world_pos.x * 2.2 + inp.world_pos.z * 2.0)));
+        albedo = lerp(float3(0.025, 0.034, 0.044), float3(0.08, 0.88, 0.66), band);
+        roughness = lerp(0.14, 0.09, band);
+        metallic = lerp(0.18, 0.08, band);
+        emissive = max(emissive, band * 2.2);
+    } else if (mesh_id_u == W9_MESH_ID_ERODED_AQUEDUCT_ARCH || mesh_id_u == W9_MESH_ID_RUINED_SHRINE_PILLAR) {
         float course = smoothstep(0.03, 0.08, abs(frac(inp.world_pos.y * 0.72) - 0.5));
-        float grime = smoothstep(0.0, 2.2, inp.world_pos.y);
-        albedo *= lerp(0.58, 1.02, grime) * lerp(0.84, 1.08, streak) * lerp(0.72, 1.0, course);
-        roughness = clamp(lerp(0.90, roughness, grime), 0.25, 0.98);
-    } else if (mesh_id_f > 10.5 && mesh_id_f < 11.5) {
-        // Ornate Braziers: tarnished bronze cage + incandescent glowing fire-bowl ember coals on top!
-        // CryptLantern shrines (verdigris/jade albedo) glow bioluminescent turquoise-jade instead of orange fire.
-        float bowl = smoothstep(1.05, 1.38, inp.world_pos.y) * smoothstep(0.05, 0.45, N.y);
-        float3 bowl_col = (inp.albedo.g > inp.albedo.r) ? float3(0.14, 0.96, 0.74) : float3(1.0, 0.40, 0.08);
-        albedo = lerp(albedo, bowl_col, bowl);
-        metallic = lerp(metallic, 0.04, bowl);
-        roughness = lerp(roughness, 0.22, bowl);
-        emissive = emissive + bowl * 4.8;
+        albedo = float3(0.115, 0.128, 0.145) * lerp(0.72, 1.02, course);
+        roughness = clamp(lerp(0.90, roughness, course), 0.68, 0.96);
     }
 
     float mode = u.ground_color_mode.w;
@@ -680,6 +815,17 @@ float4 arena_fs(VSOut inp) : SV_Target {
     // 4. Direct Sun PBR (VSM PCSS + RT Umbra) + Radiance Cascades GI + Procedural & RT Specular Reflections
     float combined_shadow = has_rt ? min(shadow_vis, lerp(1.0, saturate(rt_sr.a), 0.85)) : shadow_vis;
     float3 direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w) * combined_shadow;
+    if (is_terrain_m && !terrain_is_mire && terrain_flag_k > 0.05 && combined_shadow > 0.01 && u.svt_params.z > 0.5) {
+        float2 rel_w = inp.world_pos.xz - float2(-4.5, -5.0);
+        float2 rot_w = float2(rel_w.x * 0.86 - rel_w.y * 0.51, rel_w.x * 0.51 + rel_w.y * 0.86);
+        float env_w = exp(-dot(rel_w * float2(0.24, 0.30), rel_w * float2(0.24, 0.30)));
+        if (env_w > 0.05) {
+            float rib_v = lerp(0.72, 1.0, smoothstep(0.10, 0.42, abs(rot_w.x)));
+            float rib_h = lerp(0.78, 1.0, smoothstep(0.12, 0.46, abs(rot_w.y)));
+            float3 glass_col = lerp(float3(0.40, 0.64, 0.98), float3(0.86, 0.62, 0.32), smoothstep(-2.4, 2.4, rot_w.x) * 0.42);
+            direct += glass_col * (env_w * rib_v * rib_h * terrain_flag_k * (0.35 + 0.30 * terrain_puddle_k) * combined_shadow * u.sun_dir_intensity.w * 0.14);
+        }
+    }
     float3 ambient = indirect_gi * albedo * (1.0 - metallic * 0.65) * gtao;
     float3 spec_ibl = eval_procedural_specular_ibl(N, V, albedo, roughness, metallic, sunL) * (0.38 + 0.62 * gtao);
     if (has_rt) {
@@ -693,7 +839,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
         spec_ibl = lerp(spec_ibl, rt_spec, rt_blend);
     }
     float fresnel_rim = pow(1.0 - max(dot(N, V), 0.0), 3.5) * (0.14 + metallic * 0.48);
-    ambient += spec_ibl + lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * fresnel_rim * 0.36 * gtao;
+    ambient += spec_ibl + lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * fresnel_rim * 0.14 * gtao;
 
     // 5. GPU ReSTIR DI MegaLights (3x3 spatial reservoir neighborhood with local screen-space shadows)
     uint light_count = min((uint)u.viewport_counts.z, 1024u);
@@ -708,6 +854,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float3 res_accum = float3(0.0, 0.0, 0.0);
         float valid_tiles = 0.0;
         float irrad_heat = 0.0;
+        float3 fis_best = float3(0.0, 0.0, 0.0);
 
         static const int2 kCross5[5] = {
             int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)
@@ -725,6 +872,27 @@ float4 arena_fs(VSOut inp) : SV_Target {
                     float2 t_delta = float2((float)tx, (float)ty) - tile_f;
                     float tile_w = exp(-dot(t_delta, t_delta) * 0.52);
                     PointLightGpu l = lights[r.light_id];
+                    if (is_terrain_m && l.color_intensity.r > 0.92 && l.color_intensity.g < 0.38 && l.color_intensity.b < 0.12 && l.color_intensity.w > 22.0) {
+                        float2 d_vec = inp.world_pos.xz - l.pos_radius.xz;
+                        float d_xz = length(d_vec);
+                        if (d_xz < 7.5) {
+                            float rad_fade = 1.0 - smoothstep(1.2, 7.5, d_xz);
+                            float ang_f = atan2(d_vec.y, (abs(d_vec.x) < 1e-4 && abs(d_vec.y) < 1e-4) ? 1e-4 : d_vec.x);
+                            float warp = (sky_vnoise(inp.world_pos.xz * 1.15) - 0.5) * 1.35 + (sky_vnoise(inp.world_pos.xz * 2.8 + float2(4.1, -2.3)) - 0.5) * 0.45;
+                            float spoke1 = abs(sin((ang_f + warp * 0.28) * 5.0 + d_xz * 0.42));
+                            float spoke2 = abs(sin((ang_f - warp * 0.42) * 9.0 - d_xz * 0.85 + 1.3));
+                            float ring_cr = abs(sin(d_xz * 1.65 + warp * 2.1));
+                            float w_cut = lerp(0.18, 0.055, saturate(d_xz / 7.5));
+                            float vein1 = 1.0 - smoothstep(0.0, w_cut, spoke1);
+                            float vein2 = (1.0 - smoothstep(0.0, w_cut * 0.68, spoke2)) * smoothstep(0.8, 3.8, d_xz);
+                            float vein3 = (1.0 - smoothstep(0.0, w_cut * 0.72, ring_cr)) * (1.0 - smoothstep(2.5, 6.2, d_xz));
+                            float core_pool = 1.0 - smoothstep(0.4, 2.2, d_xz + warp * 0.45);
+                            float pulse_m = 0.86 + 0.14 * sin(t_now * 4.2 + d_xz * 1.4);
+                            float fis = saturate(max(max(vein1, vein2 * 0.78), max(vein3 * 0.70, core_pool * 0.92))) * rad_fade * pulse_m;
+                            float hot_core = smoothstep(0.55, 0.95, fis);
+                            fis_best = max(fis_best, lerp(float3(1.0, 0.30, 0.03), float3(1.0, 0.88, 0.45), hot_core) * (fis * 5.8));
+                        }
+                    }
                     float3 toL = l.pos_radius.xyz - inp.world_pos;
                     float dist2 = dot(toL, toL);
                     float radius = max(l.pos_radius.w, 0.1);
@@ -742,6 +910,8 @@ float4 arena_fs(VSOut inp) : SV_Target {
                 }
             }
         }
+        floor_emit_col += fis_best;
+        if (dot(fis_best, fis_best) > 0.0) floor_emissive = 1.0;
         if (valid_tiles > 0.0) {
             pt_total = (res_accum / valid_tiles) * 1.18;
             heat = log2(1.0 + (irrad_heat / valid_tiles) * 3.5);
@@ -771,6 +941,28 @@ float4 arena_fs(VSOut inp) : SV_Target {
         uint cap_l = min(light_count, 32u);
         for (uint li = 0u; li < cap_l; li++) {
             PointLightGpu l = lights[li];
+            if (is_terrain_m && l.color_intensity.r > 0.92 && l.color_intensity.g < 0.38 && l.color_intensity.b < 0.12 && l.color_intensity.w > 22.0) {
+                float2 d_vec = inp.world_pos.xz - l.pos_radius.xz;
+                float d_xz = length(d_vec);
+                if (d_xz < 7.5) {
+                    float rad_fade = 1.0 - smoothstep(1.2, 7.5, d_xz);
+                    float ang_f = atan2(d_vec.y, (abs(d_vec.x) < 1e-4 && abs(d_vec.y) < 1e-4) ? 1e-4 : d_vec.x);
+                    float warp = (sky_vnoise(inp.world_pos.xz * 1.15) - 0.5) * 1.35 + (sky_vnoise(inp.world_pos.xz * 2.8 + float2(4.1, -2.3)) - 0.5) * 0.45;
+                    float spoke1 = abs(sin((ang_f + warp * 0.28) * 5.0 + d_xz * 0.42));
+                    float spoke2 = abs(sin((ang_f - warp * 0.42) * 9.0 - d_xz * 0.85 + 1.3));
+                    float ring_cr = abs(sin(d_xz * 1.65 + warp * 2.1));
+                    float w_cut = lerp(0.18, 0.055, saturate(d_xz / 7.5));
+                    float vein1 = 1.0 - smoothstep(0.0, w_cut, spoke1);
+                    float vein2 = (1.0 - smoothstep(0.0, w_cut * 0.68, spoke2)) * smoothstep(0.8, 3.8, d_xz);
+                    float vein3 = (1.0 - smoothstep(0.0, w_cut * 0.72, ring_cr)) * (1.0 - smoothstep(2.5, 6.2, d_xz));
+                    float core_pool = 1.0 - smoothstep(0.4, 2.2, d_xz + warp * 0.45);
+                    float pulse_m = 0.86 + 0.14 * sin(t_now * 4.2 + d_xz * 1.4);
+                    float fis = saturate(max(max(vein1, vein2 * 0.78), max(vein3 * 0.70, core_pool * 0.92))) * rad_fade * pulse_m;
+                    float hot_core = smoothstep(0.55, 0.95, fis);
+                    floor_emit_col += lerp(float3(1.0, 0.30, 0.03), float3(1.0, 0.88, 0.45), hot_core) * (fis * 5.8);
+                    floor_emissive = 1.0;
+                }
+            }
             float3 toL = l.pos_radius.xyz - inp.world_pos;
             float dist2 = dot(toL, toL);
             float radius = max(l.pos_radius.w, 0.1);
@@ -785,6 +977,8 @@ float4 arena_fs(VSOut inp) : SV_Target {
         }
     }
 
+    pt_total *= lerp(0.32, 1.0, gtao);
+
     if (mode > 3.5 && mode < 4.5) {
         float h = saturate(pow(saturate(heat / 2.6), 0.72));
         float3 col = lerp(
@@ -796,18 +990,20 @@ float4 arena_fs(VSOut inp) : SV_Target {
     }
 
     // 6. Combine linear HDR radiance + pack per-pixel SSR reflectivity mask into hdr_scene.a (zero extra GBuffer!)
-    float flash_rim = 0.10 + 0.90 * pow(1.0 - max(dot(N, V), 0.0), 2.2);
+    float fres_hit = 1.0 - max(dot(N, V), 0.0);
+    float flash_rim = fres_hit * fres_hit * fres_hit;
     float3 hdr = direct + ambient + pt_total
         + albedo * emissive
         + floor_emit_col * floor_emissive
-        + float3(0.65, 0.92, 1.0) * (flash * flash_rim * 1.45);
+        + float3(0.95, 0.24, 0.08) * (flash * flash_rim * 0.65);
 
-    // Wave 7 CompetitiveEsports crisp silhouette contrast rim on combatants (hero=3, swarm=6, brute=7)
+    // Wave 7 CompetitiveEsports crisp silhouette contrast rim on Wave 9 combatants
+    uint es_mid = (uint)(mesh_id_f + 0.5);
     if (is_esports) {
         float rim_c = pow(1.0 - max(dot(N, V), 0.0), 2.35);
-        if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
-            hdr += float3(0.18, 0.88, 1.0) * (rim_c * 0.58);
-        } else if (mesh_id_f > 5.5 && mesh_id_f < 7.5) {
+        if (es_mid == W9_MESH_ID_HERO_BODY || es_mid == W9_MESH_ID_HERO_ARMOR_HEAVY_OVERLAY) {
+            hdr += float3(0.24, 0.88, 1.0) * (rim_c * 0.58);
+        } else if (es_mid >= W9_MESH_ID_ENEMY_ASH_STALKER && es_mid <= W9_MESH_ID_ENEMY_MIRE_WRAITH) {
             hdr += float3(1.0, 0.28, 0.12) * (rim_c * 0.52);
         }
     }
@@ -845,50 +1041,48 @@ float4 arena_esports_fs(VSOut inp) : SV_Target {
     uint flags = (uint)u.svt_params.w;
 
     float3 extra_emit = float3(0.0, 0.0, 0.0);
-    if (mesh_id_f > 4.5 && mesh_id_f < 5.5) {
-        float edge_m = max(abs(inp.world_pos.x), abs(inp.world_pos.z));
-        if (edge_m > 23.85) {
-            albedo = float3(0.042, 0.045, 0.052);
-            roughness = 0.85;
-            metallic = 0.04;
-        } else {
-            float2 stone_uv = inp.world_pos.xz * 0.55;
-            stone_uv.x += fmod(abs(floor(stone_uv.y)), 2.0) * 0.5;
-            float2 f = frac(stone_uv);
-            float seam = smoothstep(0.018, 0.055, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
-            albedo *= lerp(0.45, 1.02, seam);
-            roughness = lerp(0.88, max(roughness, 0.52), seam);
-            metallic = 0.04;
-            float r_dist = length(inp.world_pos.xz);
-            float ring = exp(-pow((r_dist - 8.4) * 7.0, 2.0)) + exp(-pow((r_dist - 15.6) * 6.0, 2.0));
-            float3 ring_col = (inp.albedo.g > inp.albedo.r * 2.0) ? float3(0.18, 0.56, 0.48) : float3(0.56, 0.41, 0.20);
-            albedo = lerp(albedo, ring_col, ring * 0.65);
-            metallic = lerp(metallic, 0.72, ring * 0.65);
-            roughness = lerp(roughness, 0.28, ring * 0.65);
-            float hd = length(inp.world_pos.xz - u.player_pos_aura.xz);
-            float aura = exp(-pow((hd - u.player_pos_aura.w) * 5.2, 2.0));
-            extra_emit = float3(0.14, 0.82, 1.0) * (aura * 1.20);
-        }
-    } else if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
-        float visor = smoothstep(1.66, 1.71, inp.world_pos.y) * (1.0 - smoothstep(1.75, 1.80, inp.world_pos.y));
-        albedo = lerp(albedo * 0.72, float3(0.14, 0.92, 1.0), visor * 0.90);
-        emissive = lerp(0.04, 3.2, visor);
-    } else if (mesh_id_f > 3.5 && mesh_id_f < 4.5) {
-        float edge = pow(1.0 - max(dot(N, V), 0.0), 1.8);
-        albedo = lerp(float3(0.06, 0.20, 0.34), float3(0.18, 0.90, 1.0), saturate(edge * 0.85 + 0.25));
-        emissive = 0.65 + edge * 2.2;
-    } else if (mesh_id_f > 5.5 && mesh_id_f < 6.5) {
-        albedo = float3(0.24, 0.055, 0.065);
-        roughness = 0.34;
-    } else if (mesh_id_f > 6.5 && mesh_id_f < 7.5) {
-        float crack = 1.0 - smoothstep(0.0, 0.20, abs(sin(inp.world_pos.x * 2.6 + sin(inp.world_pos.z * 3.6 + inp.world_pos.y * 3.0))));
-        albedo = lerp(float3(0.10, 0.065, 0.060), float3(1.0, 0.38, 0.06), crack * 0.85);
-        emissive = emissive * crack * 0.75;
-    } else if (mesh_id_f > 10.5 && mesh_id_f < 11.5) {
-        float bowl = smoothstep(1.05, 1.38, inp.world_pos.y) * smoothstep(0.05, 0.45, N.y);
-        float3 bowl_col = (inp.albedo.g > inp.albedo.r) ? float3(0.14, 0.96, 0.74) : float3(1.0, 0.42, 0.08);
-        albedo = lerp(albedo, bowl_col, bowl);
-        emissive = emissive + bowl * 4.5;
+    uint m_id = (uint)(mesh_id_f + 0.5);
+    if (m_id <= W9_MESH_ID_TERRAIN_MIRE_CORE) {
+        float slope = saturate(1.0 - N.y);
+        float rock_w = smoothstep(0.16, 0.42, slope);
+        float3 grass_c = (m_id == W9_MESH_ID_TERRAIN_MIRE_CORE) ? float3(0.075, 0.125, 0.078) : float3(0.12, 0.155, 0.082);
+        albedo = lerp(grass_c, float3(0.15, 0.15, 0.16), rock_w);
+        roughness = 0.82;
+        metallic = 0.02;
+    } else if (m_id == W9_MESH_ID_WATER_SURFACE_PLANE) {
+        float fres = pow(1.0 - max(dot(N, V), 0.0), 3.5);
+        albedo = lerp(float3(0.02, 0.06, 0.07), float3(0.10, 0.22, 0.28), fres);
+        roughness = 0.06;
+        metallic = 0.25;
+    } else if (m_id == W9_MESH_ID_HERO_BODY || m_id == W9_MESH_ID_HERO_ARMOR_HEAVY_OVERLAY) {
+        albedo = lerp(albedo * 0.82, float3(0.75, 0.82, 0.92), 0.22);
+        metallic = 0.86;
+        roughness = 0.28;
+    } else if (m_id >= W9_MESH_ID_WEAPON_GREATSWORD && m_id <= W9_MESH_ID_WEAPON_WAR_HAMMER) {
+        metallic = (m_id == W9_MESH_ID_WEAPON_ARCANE_STAFF) ? 0.30 : 0.92;
+        roughness = 0.24;
+        if (m_id == W9_MESH_ID_WEAPON_ARCANE_STAFF) emissive = 1.2;
+    } else if (m_id == W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS) {
+        float crack = 1.0 - smoothstep(0.0, 0.11, abs(sin(inp.world_pos.x * 1.65 + sin(inp.world_pos.z * 2.1 + inp.world_pos.y * 1.6))));
+        albedo = lerp(float3(0.024, 0.024, 0.028), float3(0.98, 0.28, 0.03), crack);
+        roughness = lerp(0.68, 0.26, crack);
+        metallic = lerp(0.24, 0.04, crack);
+        emissive = max(emissive, crack * 1.8);
+    } else if (m_id >= W9_MESH_ID_ENEMY_ASH_STALKER && m_id <= W9_MESH_ID_ENEMY_MIRE_WRAITH) {
+        albedo = (m_id == W9_MESH_ID_ENEMY_MIRE_WRAITH) ? float3(0.10, 0.36, 0.34) : float3(0.28, 0.08, 0.075);
+        roughness = 0.38;
+    } else if (m_id == W9_MESH_ID_CAMPFIRE_HEARTH) {
+        float ember = smoothstep(0.0, 0.45, N.y);
+        albedo = lerp(albedo, float3(0.98, 0.26, 0.02), ember);
+        emissive = max(emissive, ember * 3.2);
+    } else if (m_id == W9_MESH_ID_BIOLUM_MONOLITH) {
+        float band = 1.0 - smoothstep(0.0, 0.08, abs(sin(inp.world_pos.y * 2.8 + inp.world_pos.x * 2.2 + inp.world_pos.z * 2.0)));
+        albedo = lerp(float3(0.025, 0.034, 0.044), float3(0.08, 0.88, 0.66), band);
+        roughness = lerp(0.14, 0.09, band);
+        metallic = lerp(0.18, 0.08, band);
+        emissive = max(emissive, band * 2.2);
+    } else if (m_id == W9_MESH_ID_HERO_AURA_RUNE_RING || m_id == W9_MESH_ID_LOOT_DROP_RELIC || m_id == W9_MESH_ID_PROJECTILE_SPELL_ORB) {
+        emissive = max(emissive, 2.2);
     }
 
     float mode = u.ground_color_mode.w;
@@ -934,12 +1128,14 @@ float4 arena_esports_fs(VSOut inp) : SV_Target {
         }
     }
 
-    float rim_c = pow(1.0 - max(dot(N, V), 0.0), 2.3);
+    float fres_e = 1.0 - max(dot(N, V), 0.0);
+    float rim_c = pow(fres_e, 2.3);
+    float flash_rim_e = fres_e * fres_e * fres_e;
     float3 hdr = direct + ambient + pt_total + albedo * emissive + extra_emit
-        + float3(0.65, 0.92, 1.0) * (flash * (0.12 + 0.88 * rim_c) * 1.45);
-    if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
-        hdr += float3(0.18, 0.90, 1.0) * (rim_c * 0.65);
-    } else if (mesh_id_f > 5.5 && mesh_id_f < 7.5) {
+        + float3(0.95, 0.24, 0.08) * (flash * flash_rim_e * 0.65);
+    if (m_id == W9_MESH_ID_HERO_BODY || m_id == W9_MESH_ID_HERO_ARMOR_HEAVY_OVERLAY) {
+        hdr += float3(0.24, 0.90, 1.0) * (rim_c * 0.65);
+    } else if (m_id >= W9_MESH_ID_ENEMY_ASH_STALKER && m_id <= W9_MESH_ID_ENEMY_MIRE_WRAITH) {
         hdr += float3(1.0, 0.30, 0.14) * (rim_c * 0.58);
     }
 

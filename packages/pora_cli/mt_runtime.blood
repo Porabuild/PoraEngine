@@ -3,17 +3,18 @@
 /// Wires ALL THREE WS-8C multi-threaded batch kernels LIVE into every native `pora` production loop
 /// (`pora render`, `pora perf`, `pora play`, `pora sequence`, `pora zoom-audit`, `pora mcp`):
 ///   1. `JobRuntime.parallel_step_destruction_and_foliage` (debris chunks + wind foliage tufts)
-///   2. `JobRuntime.parallel_eval_actor_poses_and_ik` (Hero + Enemy DualQuat FK + 2-bone IK -> `BoneMatGpu[]`)
+///   2. `JobRuntime.parallel_eval_actor_poses_and_ik` (Wave 9 16-joint Hero + 12-joint Enemy DualQuat FK + Terrain Foot IK -> `BoneMatGpu[]`)
 ///   3. `JobRuntime.parallel_extract_instances_and_sdf` (Hero + Enemy `DrawInstance[]` + `NanitePrevInstanceGpu[]` + `SdfOccluderGpu[]`)
 ///
 /// Zero per-frame thread creation (reuses persistent ref-counted `JobRuntime`), zero per-frame heap
-/// allocations after warmup (reused scratch buffers), and 100% bit-exact parity vs serial WASM32!
+/// allocations after warmup (reused scratch buffers incl. pre-flattened `HeroPoseCache`), and 100% bit-exact parity vs serial WASM32!
 namespace pora_cli
 
 pub struct MtArenaSession {
     pub debris_scratch: Vec<pora_physics.DebrisChunkState>
     pub foliage_scratch: Vec<pora_physics.FoliageTuftState>
-    pub anim_inputs: Vec<pora_anim.ActorAnimInput>
+    pub anim_inputs: Vec<pora_anim.W9ActorAnimInput>
+    pub hero_cache: pora_jobs.HeroPoseCache
     pub cull_inputs: Vec<pora_scene.ActorCullInput>
     pub actor_instances: Vec<pora_rhi.DrawInstance>
     pub actor_prev_instances: Vec<pora_rhi.NanitePrevInstanceGpu>
@@ -26,7 +27,7 @@ pub struct MtArenaSession {
     pub last_extract_visible: u32
 }
 
-pub fn MtArenaSession.new() -> MtArenaSession {
+pub fn MtArenaSession.new(mm_db: pora_anim.MotionDatabase) -> MtArenaSession {
     let z4 = std.simd.f32x4.splat(0.0f32)
     let zero_inst = pora_rhi.DrawInstance {
         pos_yaw: z4, scale_mesh: z4, albedo_rough: z4, metal_emit_flash: z4,
@@ -40,13 +41,14 @@ pub fn MtArenaSession.new() -> MtArenaSession {
     MtArenaSession {
         debris_scratch: Vec.filled<pora_physics.DebrisChunkState>(256u64, pora_physics.DebrisChunkState.inactive()),
         foliage_scratch: Vec.with_capacity<pora_physics.FoliageTuftState>(256u64),
-        anim_inputs: Vec.with_capacity<pora_anim.ActorAnimInput>(512u64),
-        cull_inputs: Vec.with_capacity<pora_scene.ActorCullInput>(512u64),
-        actor_instances: Vec.filled<pora_rhi.DrawInstance>(512u64, zero_inst),
-        actor_prev_instances: Vec.filled<pora_rhi.NanitePrevInstanceGpu>(512u64, zero_prev),
+        anim_inputs: Vec.with_capacity<pora_anim.W9ActorAnimInput>(64u64),
+        hero_cache: pora_jobs.HeroPoseCache.from_db(mm_db),
+        cull_inputs: Vec.with_capacity<pora_scene.ActorCullInput>(64u64),
+        actor_instances: Vec.filled<pora_rhi.DrawInstance>(64u64, zero_inst),
+        actor_prev_instances: Vec.filled<pora_rhi.NanitePrevInstanceGpu>(64u64, zero_prev),
         actor_sdfs: Vec.filled<pora_rhi.SdfOccluderGpu>(64u64, zero_sdf),
-        vis_flags: Vec.filled<u32>(512u64, 0u32),
-        prev_actor_poses: Vec.with_capacity<simd<f32, 4>>(512u64),
+        vis_flags: Vec.filled<u32>(64u64, 0u32),
+        prev_actor_poses: Vec.with_capacity<simd<f32, 4>>(64u64),
         frame_prev_instances: Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(1024u64),
         last_metrics: pora_jobs.JobRuntimeMetrics.zeroed(),
         last_anim_fnv64: 0u64,
@@ -136,13 +138,35 @@ pub fn MtArenaSession.extract_frame_mt(
     let n_actors = s.anim_inputs.len()
     ensure_mt_capacities(mut s, 0u64, 0u64, n_actors)
 
-    // 1. Parallel DualQuat FK + 2-Bone Foot-Locking IK + Normalized BoneMatGpu packing
+    // 1. Parallel Wave 9 DualQuat FK + Rolling-Terrain 2-Bone Foot-Locking IK + BoneMatGpu packing
     let (_, anim_st) = rt.parallel_eval_actor_poses_and_ik(
         s.anim_inputs.view_of(),
+        s.hero_cache,
         mut g.bone_palettes.slice_mut(0u64, g.bone_palettes.len()),
         16u32,
     )
-    s.last_anim_fnv64 = anim_st.output_fnv64
+    // Match serial `extract_coop_arpg_frame` bit-for-bit on Hero 0's live inertialized `hero_pose_cache`
+    if g.arpg.heroes[0].active
+        && g.hero_x == g.arpg.heroes[0].x
+        && g.hero_z == g.arpg.heroes[0].z
+        && g.hero_yaw == g.arpg.heroes[0].yaw
+        && g.bone_palettes.len() >= 16u64
+    {
+        let h0_packer = pora_anim.AnimPalettePacker.new(16u32)
+        let _ = h0_packer.pack_pose(
+            g.skels[0],
+            g.hero_pose_cache,
+            true,
+            mut g.bone_palettes.slice_mut(0u64, 16u64),
+        )
+        let bone_n = std.num.min(bone_count.to_u64(), g.bone_palettes.len())
+        s.last_anim_fnv64 = pora_anim.fnv1a_w9_actor_bones_bits(
+            s.anim_inputs.view_of(),
+            g.bone_palettes.view_of()[0u64..bone_n],
+        )
+    } else {
+        s.last_anim_fnv64 = anim_st.output_fnv64
+    }
 
     // 2. Parallel Scene Instance + NanitePrevInstanceGpu + SDF Occluder extraction
     let cull_p = g.pack_mt_actor_cull_inputs(
@@ -219,7 +243,7 @@ pub fn MtArenaSession.step_debris_only_mt(
     s.last_metrics = rt.metrics()
 }
 
-/// Multi-threaded counterpart of `apply_level_to_arena_game` for live native `SunkenCrypt` &
+/// Multi-threaded counterpart of `apply_level_to_arena_game` for live native `SunkenMire` &
 /// custom `LevelSpec` renders, executing `JobRuntime` pose+IK + instance extraction LIVE!
 pub fn apply_level_to_arena_game_mt(
     mut s: MtArenaSession,
@@ -248,6 +272,7 @@ pub fn apply_level_to_arena_game_mt(
     let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
     let max_lights = pora_rhi.MAX_POINT_LIGHTS.to_u64()
     let wetness = mut_cfg.wetness
+    let bm = spec.biome.to_u32()
     for i in 0..spec.placements.len() {
         if g.instances.len() >= max_inst { break }
         let p = spec.placements[i]
@@ -257,7 +282,8 @@ pub fn apply_level_to_arena_game_mt(
         } else {
             pora_scene.biome_default_prefab_material(spec.biome, p.kind)
         }
-        let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { sc.y * 0.5f32 }
+        let ground_y = pora_math.terrain_height(bm, p.x, p.z)
+        let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { ground_y + sc.y * 0.5f32 }
         let ctag = (230u64 + (i & 31u64)).to_u32()
         let py = std.simd.f32x4.from_array([p.x, wy, p.z, p.yaw_rad()])
         g.instances.push(pora_rhi.DrawInstance {

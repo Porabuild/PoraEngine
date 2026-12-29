@@ -832,22 +832,22 @@ pub fn default_wave9_nb_svt_weights() -> Vec<pora_rhi.NbSvtWeightsGpu> {
     out.push(w9_weight(0.05f32, 0.05f32, 0.05f32, 0.04f32, tri | coat, 0.09f32, 0.07f32, 0.05f32, 0.86f32, 0.24f32, 0.20f32, 0.16f32, 0.26f32))
     // 3: NB_MAT_MIRROR_WATER
     out.push(w9_weight(0.03f32, 0.02f32, 0.03f32, 0.02f32, water | coat, 0.02f32, 0.06f32, 0.08f32, 0.10f32, 0.12f32, 0.22f32, 0.26f32, 0.05f32))
-    // 4: NB_MAT_MOSSY_RUIN_STONE
-    out.push(w9_weight(0.06f32, 0.05f32, 0.06f32, 0.05f32, coat, 0.09f32, 0.16f32, 0.08f32, 0.90f32, 0.42f32, 0.40f32, 0.35f32, 0.58f32))
+    // 4: NB_MAT_MOSSY_RUIN_STONE (cool weathered Gothic slate)
+    out.push(w9_weight(0.06f32, 0.05f32, 0.06f32, 0.05f32, coat, 0.07f32, 0.10f32, 0.08f32, 0.90f32, 0.26f32, 0.28f32, 0.30f32, 0.60f32))
     // 5: NB_MAT_GNARLED_BARK
     out.push(w9_weight(0.06f32, 0.05f32, 0.06f32, 0.04f32, 0u32, 0.07f32, 0.12f32, 0.06f32, 0.94f32, 0.28f32, 0.22f32, 0.16f32, 0.78f32))
-    // 6: NB_MAT_ORGANIC_FOLIAGE
-    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, sss, 0.06f32, 0.11f32, 0.05f32, 0.78f32, 0.22f32, 0.32f32, 0.12f32, 0.54f32))
+    // 6: NB_MAT_ORGANIC_FOLIAGE (moody dark gothic evergreen)
+    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, sss, 0.03f32, 0.06f32, 0.035f32, 0.84f32, 0.08f32, 0.13f32, 0.09f32, 0.64f32))
     // 7: NB_MAT_ANISO_STEEL
     out.push(w9_weight(0.04f32, 0.03f32, 0.04f32, 0.04f32, aniso | coat, 0.12f32, 0.13f32, 0.16f32, 0.52f32, 0.72f32, 0.76f32, 0.82f32, 0.16f32))
     // 8: NB_MAT_HERO_PLATE
     out.push(w9_weight(0.05f32, 0.04f32, 0.04f32, 0.04f32, aniso | coat, 0.06f32, 0.07f32, 0.09f32, 0.62f32, 0.56f32, 0.50f32, 0.38f32, 0.20f32))
     // 9: NB_MAT_WOVEN_CLOAK
     out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, sss, 0.10f32, 0.03f32, 0.04f32, 0.92f32, 0.52f32, 0.18f32, 0.16f32, 0.64f32))
-    // 10: NB_MAT_CREATURE_FLESH
-    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, sss, 0.16f32, 0.07f32, 0.07f32, 0.72f32, 0.44f32, 0.26f32, 0.22f32, 0.42f32))
-    // 11: NB_MAT_VOLCANIC_CRUST
-    out.push(w9_weight(0.06f32, 0.05f32, 0.05f32, 0.04f32, sss, 0.05f32, 0.04f32, 0.04f32, 0.86f32, 0.96f32, 0.38f32, 0.08f32, 0.22f32))
+    // 10: NB_MAT_CREATURE_FLESH (dark charred-ash sinew)
+    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, sss, 0.05f32, 0.04f32, 0.045f32, 0.78f32, 0.18f32, 0.14f32, 0.14f32, 0.56f32))
+    // 11: NB_MAT_VOLCANIC_CRUST (pitch-charred obsidian-basalt)
+    out.push(w9_weight(0.06f32, 0.05f32, 0.05f32, 0.04f32, sss, 0.03f32, 0.03f32, 0.035f32, 0.88f32, 0.14f32, 0.13f32, 0.14f32, 0.62f32))
     // 12: NB_MAT_BIOLUM_OBSIDIAN
     out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, coat, 0.03f32, 0.05f32, 0.07f32, 0.44f32, 0.14f32, 0.84f32, 0.70f32, 0.14f32))
     // 13: NB_MAT_CAMPFIRE_EMBER
@@ -894,82 +894,267 @@ priv fn w9_pfbm(u: f32, v: f32, base_p: i32, seed: u32) -> f32 {
         + 0.15f32 * w9_pnoise(u, v, base_p * 4i32, seed + 91u32)
 }
 
+priv fn w9_pnoise_xy(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let x = u * px.to_f32()
+    let y = v * py.to_f32()
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    let ux = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let uy = ty * ty * (3.0f32 - 2.0f32 * ty)
+    let wx0 = ((ix % px) + px) % px
+    let wx1 = (((ix + 1i32) % px) + px) % px
+    let wy0 = ((iy % py) + py) % py
+    let wy1 = (((iy + 1i32) % py) + py) % py
+    let n00 = w9_hash2(wx0, wy0, if px > py { px } else { py }, seed)
+    let n10 = w9_hash2(wx1, wy0, if px > py { px } else { py }, seed)
+    let n01 = w9_hash2(wx0, wy1, if px > py { px } else { py }, seed)
+    let n11 = w9_hash2(wx1, wy1, if px > py { px } else { py }, seed)
+    std.f32.lerp(std.f32.lerp(n00, n10, ux), std.f32.lerp(n01, n11, ux), uy)
+}
+
+priv fn w9_pfbm_xy(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    0.55f32 * w9_pnoise_xy(u, v, px, py, seed)
+        + 0.30f32 * w9_pnoise_xy(u, v, px * 2i32, py * 2i32, seed + 37u32)
+        + 0.15f32 * w9_pnoise_xy(u, v, px * 4i32, py * 4i32, seed + 91u32)
+}
+
+priv fn w9_pridged(u: f32, v: f32, base_p: i32, seed: u32) -> f32 {
+    let r0 = 1.0f32 - std.f32.abs(w9_pnoise(u, v, base_p, seed) * 2.0f32 - 1.0f32)
+    let r1 = 1.0f32 - std.f32.abs(w9_pnoise(u, v, base_p * 2i32, seed + 43u32) * 2.0f32 - 1.0f32)
+    let r2 = 1.0f32 - std.f32.abs(w9_pnoise(u, v, base_p * 4i32, seed + 97u32) * 2.0f32 - 1.0f32)
+    0.54f32 * r0 * r0 + 0.31f32 * r1 * r1 + 0.15f32 * r2 * r2
+}
+
+priv fn w9_pridged_xy(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let r0 = 1.0f32 - std.f32.abs(w9_pnoise_xy(u, v, px, py, seed) * 2.0f32 - 1.0f32)
+    let r1 = 1.0f32 - std.f32.abs(w9_pnoise_xy(u, v, px * 2i32, py * 2i32, seed + 43u32) * 2.0f32 - 1.0f32)
+    let r2 = 1.0f32 - std.f32.abs(w9_pnoise_xy(u, v, px * 4i32, py * 4i32, seed + 97u32) * 2.0f32 - 1.0f32)
+    0.54f32 * r0 * r0 + 0.31f32 * r1 * r1 + 0.15f32 * r2 * r2
+}
+
+/// Seamless periodic 2D Worley cellular noise returning `(f1, f2 - f1)` wrapped over `[0, 1]^2`.
+priv fn w9_pcell(u: f32, v: f32, period: i32, seed: u32) -> (f32, f32) {
+    let pf = period.to_f32()
+    let x = u * pf
+    let y = v * pf
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    let d1 = 9.0f32
+    let d2 = 9.0f32
+    for dy in -1i32..2i32 {
+        for dx in -1i32..2i32 {
+            let cx = ix + dx
+            let cy = iy + dy
+            let ox = 0.14f32 + 0.72f32 * w9_hash2(cx, cy, period, seed)
+            let oy = 0.14f32 + 0.72f32 * w9_hash2(cx, cy, period, seed + 193u32)
+            let rx = dx.to_f32() + ox - tx
+            let ry = dy.to_f32() + oy - ty
+            let d = std.f32.sqrt(rx * rx + ry * ry)
+            if d < d1 { d2 = d1; d1 = d } else if d < d2 { d2 = d }
+        }
+    }
+    (std.f32.clamp(d1, 0.0f32, 1.0f32), std.f32.clamp(d2 - d1, 0.0f32, 1.0f32))
+}
+
+@inline
+priv fn w9_tri_wave(x: f32) -> f32 {
+    let f = x - std.f32.floor(x)
+    1.0f32 - std.f32.abs(f * 2.0f32 - 1.0f32)
+}
+
 priv fn w9_mat_fields(mat_id: u32, u: f32, v: f32) -> (f32, f32, f32, f32, f32, f32, f32) {
-    // Returns (r, g, b, rough, height, cavity, wear)
+    // Returns (r, g, b, rough, height, cavity, wear) — ZERO periodic sin/cos striping!
+    // Every material uses seamless domain-warped multi-octave fBm + ridged/cellular noise.
     let m = mat_id & 0xFu32
-    let f1 = w9_pfbm(u, v, 6i32, 101u32 + m * 53u32)
-    let f2 = w9_pnoise(u, v, 16i32, 709u32 + m * 29u32)
+    let s = 101u32 + m * 53u32
+    let wu = (w9_pfbm(u, v, 4i32, s + 11u32) - 0.5f32) * 0.22f32
+    let wv = (w9_pfbm(u, v, 4i32, s + 29u32) - 0.5f32) * 0.22f32
+    let uu = u + wu
+    let vv = v + wv
+    let f1 = w9_pfbm(uu, vv, 6i32, s)
+    let f2 = w9_pfbm(u, v, 14i32, 709u32 + m * 31u32)
+
     if m == pora_rhi.NB_MAT_HIGHLAND_GRASS {
-        let tuft = std.f32.sin(u * std.f32.TAU * 10.0f32 + f1 * 4.0f32) * 0.5f32 + 0.5f32
-        let dry = sat((f1 - 0.52f32) * 2.4f32)
-        let r = std.f32.lerp(0.11f32, 0.24f32, dry) + tuft * 0.03f32
-        let g = std.f32.lerp(0.19f32, 0.23f32, dry) + tuft * 0.045f32
-        let b = std.f32.lerp(0.08f32, 0.10f32, dry) + f2 * 0.02f32
-        (r, g, b, std.f32.clamp(0.76f32 + (f1 - 0.5f32) * 0.22f32, 0.55f32, 0.96f32), 0.35f32 + tuft * 0.35f32 + f2 * 0.3f32, 0.48f32 + tuft * 0.42f32, dry * 0.55f32)
+        // Deep windswept moorland moss, heather & dark olive turf (organic clumped heightfield)
+        let (c1, c2) = w9_pcell(uu, vv, 8i32, 311u32)
+        let clump = sat((1.0f32 - c1 * 1.15f32) * 0.65f32 + f1 * 0.55f32)
+        let heather = sat((f1 - 0.56f32) * 2.6f32)
+        let r = std.f32.lerp(0.07f32, 0.14f32, heather) + f2 * 0.01f32
+        let g = std.f32.lerp(0.11f32, 0.17f32, clump) + (f2 - 0.5f32) * 0.02f32
+        let b = std.f32.lerp(0.05f32, 0.078f32, heather * 0.7f32 + f2 * 0.3f32)
+        let ro = std.f32.clamp(0.78f32 + (1.0f32 - clump) * 0.14f32 + f2 * 0.02f32, 0.78f32, 0.94f32)
+        let h = clump * 0.60f32 + f2 * 0.30f32 + c2 * 0.10f32
+        (r, g, b, ro, h, sat(0.45f32 + clump * 0.45f32), sat(heather * 0.55f32))
     } else if m == pora_rhi.NB_MAT_CLIFF_ROCK {
-        let strata = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 5.0f32 + f1 * 3.8f32)
-        let crack = 1.0f32 - sat(std.f32.abs(f1 - 0.5f32) * 8.0f32)
-        let lum = (0.17f32 + strata * 0.10f32 + f2 * 0.06f32) * (1.0f32 - crack * 0.55f32)
-        (lum * 1.02f32, lum * 0.98f32, lum * 1.05f32, std.f32.clamp(0.68f32 + crack * 0.24f32, 0.42f32, 0.96f32), strata * 0.65f32 + f2 * 0.35f32 - crack * 0.45f32, sat(0.88f32 - crack * 0.68f32), sat((strata - 0.55f32) * 1.8f32))
+        // Fractured dark charcoal-slate & wet granite with warped cellular crack fissures
+        let (c1, edge) = w9_pcell(uu, vv, 6i32, 419u32)
+        let ridge = w9_pridged(uu, vv, 5i32, 433u32)
+        let crack = 1.0f32 - sat(edge * 5.2f32)
+        let tone = sat(f1 * 0.55f32 + ridge * 0.35f32 + f2 * 0.10f32)
+        let dark = 1.0f32 - crack * 0.42f32
+        let r = std.f32.lerp(0.10f32, 0.18f32, tone) * dark
+        let g = std.f32.lerp(0.10f32, 0.17f32, tone) * dark
+        let b = std.f32.lerp(0.11f32, 0.19f32, tone) * dark
+        let ro = std.f32.clamp(0.62f32 + crack * 0.22f32 + (1.0f32 - ridge) * 0.08f32, 0.62f32, 0.90f32)
+        let h = (0.35f32 + ridge * 0.45f32 + (1.0f32 - c1) * 0.20f32) - crack * 0.38f32
+        (r, g, b, ro, h, sat(0.84f32 - crack * 0.56f32), sat((ridge - 0.50f32) * 1.6f32))
     } else if m == pora_rhi.NB_MAT_MUDDY_TRAIL {
-        let puddle = sat((f1 - 0.58f32) * 4.0f32)
-        let pebble = sat((f2 - 0.65f32) * 3.5f32)
-        let dark = std.f32.lerp(1.0f32, 0.58f32, puddle)
-        ((0.18f32 + pebble * 0.12f32) * dark, (0.14f32 + pebble * 0.10f32) * dark, (0.10f32 + pebble * 0.09f32) * dark, std.f32.lerp(0.86f32, 0.10f32, puddle), std.f32.lerp(f1 * 0.7f32 + pebble * 0.3f32, 0.50f32, puddle), sat(0.55f32 + f1 * 0.35f32 - puddle * 0.2f32), sat(pebble * 0.45f32 + puddle * 0.50f32))
+        // Rich dark rain-dampened peat/earth with embedded pebbles & glossy puddles
+        let (c1, _) = w9_pcell(uu, vv, 10i32, 521u32)
+        let pebble = sat((0.46f32 - c1) * 3.8f32)
+        let puddle = sat((f1 - 0.58f32) * 3.8f32)
+        let base_t = sat(f1 * 0.50f32 + pebble * 0.42f32 + f2 * 0.08f32)
+        let dark = std.f32.lerp(1.0f32, 0.72f32, puddle)
+        let r = std.f32.lerp(0.085f32, 0.14f32, base_t) * dark
+        let g = std.f32.lerp(0.065f32, 0.11f32, base_t) * dark
+        let b = std.f32.lerp(0.045f32, 0.08f32, base_t) * dark
+        let ro = std.f32.clamp(std.f32.lerp(0.86f32 - pebble * 0.12f32, 0.14f32, puddle), 0.14f32, 0.86f32)
+        let h = std.f32.lerp(f1 * 0.55f32 + pebble * 0.45f32, 0.42f32, puddle)
+        (r, g, b, ro, h, sat(0.48f32 + f1 * 0.34f32 - puddle * 0.18f32), sat(pebble * 0.45f32 + puddle * 0.48f32))
     } else if m == pora_rhi.NB_MAT_MIRROR_WATER {
-        let rip = 0.5f32 + 0.5f32 * std.f32.sin((u * 4.0f32 + v * 3.0f32) * std.f32.TAU + f1 * 2.2f32)
-        (0.03f32 + rip * 0.015f32, 0.07f32 + rip * 0.025f32, 0.09f32 + rip * 0.03f32, 0.05f32 + rip * 0.04f32, 0.50f32 + (rip - 0.5f32) * 0.22f32, 0.85f32, rip * 0.25f32)
+        // Subtle organic ripples with dark teal-slate depth
+        let rip = w9_pfbm(u + wu * 0.65f32, v + wv * 0.65f32, 8i32, 607u32)
+        let r = std.f32.lerp(0.015f32, 0.030f32, rip)
+        let g = std.f32.lerp(0.045f32, 0.065f32, rip)
+        let b = std.f32.lerp(0.055f32, 0.075f32, rip)
+        let ro = std.f32.clamp(0.03f32 + (1.0f32 - rip) * 0.04f32, 0.03f32, 0.07f32)
+        (r, g, b, ro, 0.50f32 + (rip - 0.5f32) * 0.18f32, 0.84f32, sat((rip - 0.45f32) * 0.9f32))
     } else if m == pora_rhi.NB_MAT_MOSSY_RUIN_STONE {
-        let ashlar = sat((std.f32.min(std.f32.abs(std.f32.sin(u * std.f32.TAU * 2.0f32)), std.f32.abs(std.f32.sin(v * std.f32.TAU * 3.0f32))) - 0.08f32) * 5.0f32)
-        let moss = sat((1.0f32 - ashlar) * (0.5f32 + f1 * 0.7f32))
-        let lum = (0.28f32 + f1 * 0.11f32 + f2 * 0.06f32) * std.f32.lerp(0.45f32, 1.0f32, ashlar)
-        (std.f32.lerp(lum * 1.01f32, 0.09f32, moss * 0.65f32), std.f32.lerp(lum * 0.98f32, 0.16f32, moss * 0.65f32), std.f32.lerp(lum * 0.92f32, 0.08f32, moss * 0.65f32), std.f32.lerp(0.92f32, 0.70f32 + f2 * 0.16f32, ashlar), ashlar * 0.78f32 + f2 * 0.22f32, std.f32.lerp(0.28f32, 0.95f32, ashlar), sat((f1 - 0.5f32) * 1.4f32))
+        // Cool dark weathered Gothic slate ashlar masonry with subtle slate-moss pockets
+        let row_idx = std.f32.floor(vv * 4.0f32)
+        let u_st = uu * 3.0f32 + (if (row_idx.to_i32() & 1i32) != 0i32 { 0.5f32 } else { 0.0f32 })
+        let v_st = vv * 4.0f32
+        let edge_u = std.f32.min(u_st - std.f32.floor(u_st), 1.0f32 - (u_st - std.f32.floor(u_st)))
+        let edge_v = std.f32.min(v_st - std.f32.floor(v_st), 1.0f32 - (v_st - std.f32.floor(v_st)))
+        let mortar = sat((0.055f32 - std.f32.min(edge_u, edge_v)) * 22.0f32)
+        let ridge = w9_pridged(uu, vv, 6i32, 733u32)
+        let tone = sat(f1 * 0.52f32 + ridge * 0.28f32 + f2 * 0.20f32)
+        let moss = sat(mortar * (0.45f32 + f1 * 0.55f32) * 0.55f32)
+        let sr = std.f32.lerp(0.10f32, 0.18f32, tone) * (1.0f32 - mortar * 0.26f32)
+        let sg = std.f32.lerp(0.11f32, 0.19f32, tone) * (1.0f32 - mortar * 0.24f32)
+        let sb = std.f32.lerp(0.125f32, 0.21f32, tone) * (1.0f32 - mortar * 0.24f32)
+        let r = std.f32.lerp(sr, 0.085f32, moss * 0.35f32)
+        let g = std.f32.lerp(sg, 0.115f32, moss * 0.35f32)
+        let b = std.f32.lerp(sb, 0.095f32, moss * 0.35f32)
+        let ro = std.f32.clamp(0.68f32 + mortar * 0.18f32 + (1.0f32 - tone) * 0.08f32, 0.68f32, 0.90f32)
+        let h = (1.0f32 - mortar * 0.72f32) * (0.68f32 + f2 * 0.32f32)
+        (r, g, b, ro, h, sat(0.88f32 - mortar * 0.58f32), sat((ridge - 0.48f32) * 1.4f32))
     } else if m == pora_rhi.NB_MAT_GNARLED_BARK {
-        let furrow = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 7.0f32 + f1 * 5.0f32)
-        let lum = 0.14f32 + furrow * 0.11f32 + f2 * 0.04f32
-        (lum * 1.15f32, lum * 0.86f32, lum * 0.62f32, std.f32.clamp(0.84f32 + (1.0f32 - furrow) * 0.12f32, 0.66f32, 0.98f32), furrow * 0.78f32 + f2 * 0.22f32, 0.26f32 + furrow * 0.68f32, sat((furrow - 0.6f32) * 1.6f32))
+        // Heavily warped dark ancient oak / leather grain (zero straight lines!)
+        let bwu = (w9_pfbm(u, v, 3i32, 811u32) - 0.5f32) * 0.42f32
+        let bwv = (w9_pfbm(u, v, 3i32, 829u32) - 0.5f32) * 0.24f32
+        let grain = w9_pridged_xy(u + bwu, v + bwv, 10i32, 3i32, 853u32)
+        let knot = w9_pfbm(u + bwu * 0.8f32, v + bwv * 0.8f32, 6i32, 877u32)
+        let tone = sat(grain * 0.68f32 + knot * 0.32f32)
+        let r = std.f32.lerp(0.10f32, 0.17f32, tone)
+        let g = std.f32.lerp(0.07f32, 0.12f32, tone)
+        let b = std.f32.lerp(0.045f32, 0.075f32, tone)
+        let ro = std.f32.clamp(0.78f32 + (1.0f32 - tone) * 0.17f32, 0.78f32, 0.95f32)
+        (r, g, b, ro, grain * 0.72f32 + knot * 0.28f32, sat(0.28f32 + grain * 0.62f32), sat((grain - 0.55f32) * 1.4f32))
     } else if m == pora_rhi.NB_MAT_ORGANIC_FOLIAGE {
-        let vein = 0.5f32 + 0.5f32 * std.f32.sin((u * 8.0f32 + v * 4.0f32) * std.f32.TAU + f1 * 3.0f32)
-        (0.08f32 + vein * 0.06f32 + f1 * 0.05f32, 0.18f32 + vein * 0.10f32 + f2 * 0.06f32, 0.07f32 + f1 * 0.04f32, std.f32.clamp(0.54f32 + (1.0f32 - vein) * 0.24f32, 0.36f32, 0.88f32), vein * 0.65f32 + f2 * 0.35f32, 0.38f32 + vein * 0.52f32, sat(vein * 0.55f32))
+        // Moody dark gothic evergreen pine needles & ragged conifer sprays
+        let (c1, c2) = w9_pcell(uu, vv, 10i32, 919u32)
+        let spray = w9_pridged(uu, vv, 8i32, 941u32)
+        let cl = sat((1.0f32 - c1 * 1.25f32) * 0.55f32 + spray * 0.45f32)
+        let r = std.f32.lerp(0.018f32, 0.042f32, cl * 0.75f32 + f2 * 0.25f32)
+        let g = std.f32.lerp(0.038f32, 0.072f32, cl)
+        let b = std.f32.lerp(0.024f32, 0.046f32, f1 * 0.6f32 + cl * 0.4f32)
+        let ro = std.f32.clamp(0.64f32 + (1.0f32 - cl) * 0.24f32, 0.64f32, 0.88f32)
+        (r, g, b, ro, cl * 0.68f32 + c2 * 0.32f32, sat(0.34f32 + cl * 0.56f32), sat(spray * 0.50f32))
     } else if m == pora_rhi.NB_MAT_ANISO_STEEL {
-        let brush = w9_pnoise(u, v * 0.25f32, 12i32, 911u32)
-        let streak = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 8.0f32 + brush * 2.2f32)
-        let v_c = 0.44f32 + streak * 0.14f32 + (brush - 0.5f32) * 0.08f32
-        (v_c * 0.96f32, v_c * 0.99f32, v_c * 1.08f32, std.f32.clamp(0.20f32 + (1.0f32 - streak) * 0.16f32, 0.10f32, 0.46f32), 0.5f32 + streak * 0.22f32, 0.62f32 + streak * 0.30f32, sat(0.25f32 + streak * 0.55f32))
+        // Gleaming forged Damascus steel with ultra-subtle swirl grain (no loud stripes!)
+        let sw_u = (w9_pfbm(u, v, 4i32, 1013u32) - 0.5f32) * 0.36f32
+        let sw_v = (w9_pfbm(u, v, 4i32, 1031u32) - 0.5f32) * 0.36f32
+        let swirl = w9_pridged_xy(u + sw_u, v + sw_v, 6i32, 4i32, 1049u32)
+        let brush = w9_pnoise_xy(u, v, 12i32, 4i32, 1063u32)
+        let tone = sat(0.35f32 + swirl * 0.45f32 + (brush - 0.5f32) * 0.14f32)
+        let r = std.f32.lerp(0.56f32, 0.72f32, tone)
+        let g = std.f32.lerp(0.59f32, 0.75f32, tone)
+        let b = std.f32.lerp(0.64f32, 0.80f32, tone)
+        let ro = std.f32.clamp(0.15f32 + (1.0f32 - tone) * 0.15f32, 0.15f32, 0.30f32)
+        (r, g, b, ro, 0.50f32 + swirl * 0.18f32 + (brush - 0.5f32) * 0.06f32, sat(0.64f32 + swirl * 0.24f32), sat(0.30f32 + swirl * 0.50f32))
     } else if m == pora_rhi.NB_MAT_HERO_PLATE {
-        let flute = 0.5f32 + 0.5f32 * std.f32.cos(u * std.f32.TAU * 4.0f32)
-        let scratch = sat((f2 - 0.72f32) * 3.6f32)
-        let lum = 0.11f32 + flute * 0.08f32 + scratch * 0.16f32
-        (lum * 0.92f32, lum * 0.96f32, lum * 1.12f32, std.f32.clamp(0.28f32 + (1.0f32 - flute) * 0.14f32 - scratch * 0.10f32, 0.12f32, 0.58f32), 0.42f32 + flute * 0.42f32 + scratch * 0.16f32, 0.38f32 + flute * 0.56f32, sat(0.25f32 + scratch * 0.65f32))
+        // Blackened blued gothic knight plate with crisp silver edge-wear scratches
+        let scratch = sat((w9_pridged_xy(uu, vv, 10i32, 6i32, 1109u32) - 0.72f32) * 3.4f32)
+        let sheen = sat(f1 * 0.60f32 + f2 * 0.40f32)
+        let r = std.f32.clamp(std.f32.lerp(0.13f32, 0.19f32, sheen) + scratch * 0.03f32, 0.13f32, 0.22f32)
+        let g = std.f32.clamp(std.f32.lerp(0.15f32, 0.21f32, sheen) + scratch * 0.03f32, 0.15f32, 0.24f32)
+        let b = std.f32.clamp(std.f32.lerp(0.19f32, 0.26f32, sheen) + scratch * 0.03f32, 0.19f32, 0.29f32)
+        let ro = std.f32.clamp(0.38f32 - sheen * 0.09f32 - scratch * 0.07f32, 0.22f32, 0.38f32)
+        (r, g, b, ro, 0.50f32 + sheen * 0.22f32 + scratch * 0.18f32, sat(0.46f32 + sheen * 0.38f32), sat(0.22f32 + scratch * 0.72f32))
     } else if m == pora_rhi.NB_MAT_WOVEN_CLOAK {
-        let warp = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 8.0f32)
-        let weft = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 8.0f32)
-        let weave = (warp + weft) * 0.5f32
-        let grime = std.f32.lerp(0.68f32, 1.08f32, f1)
-        ((0.36f32 + weave * 0.08f32) * grime, (0.06f32 + weave * 0.02f32) * grime, (0.07f32 + weave * 0.02f32) * grime, std.f32.clamp(0.84f32 - weave * 0.10f32, 0.64f32, 0.96f32), weave * 0.42f32 + f1 * 0.38f32, 0.44f32 + weave * 0.42f32, sat((f1 - 0.55f32) * 1.4f32))
+        // Deep dark-fantasy blood-crimson velvet with ultra-subtle micro-twill (amp 0.02)
+        let twill = (w9_tri_wave(u * 12.0f32 + v * 12.0f32) * 0.5f32 + w9_tri_wave(u * 12.0f32 - v * 12.0f32) * 0.5f32 - 0.5f32) * 0.02f32
+        let nap = sat(f1 * 0.70f32 + f2 * 0.30f32)
+        let r = std.f32.clamp(std.f32.lerp(0.24f32, 0.34f32, nap) + twill, 0.24f32, 0.34f32)
+        let g = std.f32.clamp(std.f32.lerp(0.025f32, 0.045f32, nap) + twill * 0.25f32, 0.025f32, 0.045f32)
+        let b = std.f32.clamp(std.f32.lerp(0.035f32, 0.055f32, nap) + twill * 0.25f32, 0.035f32, 0.055f32)
+        let ro = std.f32.clamp(0.82f32 + (1.0f32 - nap) * 0.12f32, 0.82f32, 0.94f32)
+        (r, g, b, ro, 0.42f32 + nap * 0.38f32 + twill * 4.0f32, sat(0.46f32 + nap * 0.38f32), sat((nap - 0.52f32) * 1.4f32))
     } else if m == pora_rhi.NB_MAT_CREATURE_FLESH {
-        let sinew = 0.5f32 + 0.5f32 * std.f32.sin((u * 5.0f32 + v * 3.0f32) * std.f32.TAU + f1 * 4.5f32)
-        (0.26f32 + sinew * 0.10f32, 0.12f32 + sinew * 0.05f32, 0.12f32 + f2 * 0.05f32, std.f32.clamp(0.42f32 + (1.0f32 - sinew) * 0.24f32, 0.24f32, 0.78f32), sinew * 0.72f32 + f2 * 0.28f32, 0.32f32 + sinew * 0.58f32, sat(sinew * 0.45f32))
+        // Dark charred-ash sinew & scarred undead hide (zero pink stripes!)
+        let (_, edge) = w9_pcell(uu, vv, 7i32, 1229u32)
+        let scar = 1.0f32 - sat(edge * 4.6f32)
+        let mott = sat(f1 * 0.62f32 + f2 * 0.38f32)
+        let r = std.f32.clamp(std.f32.lerp(0.045f32, 0.084f32, mott) + scar * 0.004f32, 0.045f32, 0.088f32)
+        let g = std.f32.clamp(std.f32.lerp(0.036f32, 0.068f32, mott) * (1.0f32 - scar * 0.10f32), 0.036f32, 0.068f32)
+        let b = std.f32.clamp(std.f32.lerp(0.038f32, 0.072f32, mott) * (1.0f32 - scar * 0.10f32), 0.038f32, 0.072f32)
+        let ro = std.f32.clamp(0.50f32 + (1.0f32 - mott) * 0.18f32 + scar * 0.10f32, 0.50f32, 0.78f32)
+        (r, g, b, ro, mott * 0.62f32 + f2 * 0.28f32 - scar * 0.34f32, sat(0.76f32 - scar * 0.50f32), sat(scar * 0.55f32 + (mott - 0.5f32) * 0.6f32))
     } else if m == pora_rhi.NB_MAT_VOLCANIC_CRUST {
-        let ridge = 1.0f32 - std.f32.abs(f1 * 2.0f32 - 1.0f32)
-        let lava = sat((ridge - 0.72f32) * 3.8f32)
-        let hot = lava * lava
-        (std.f32.lerp(0.08f32 + f2 * 0.05f32, 0.98f32, hot), std.f32.lerp(0.07f32 + f2 * 0.04f32, 0.36f32, hot), std.f32.lerp(0.08f32 + f2 * 0.04f32, 0.06f32, hot), std.f32.lerp(0.82f32, 0.18f32, hot), (1.0f32 - lava) * (0.68f32 + f2 * 0.32f32), sat(0.40f32 + f2 * 0.42f32 + lava * 0.2f32), lava)
+        // Pitch-charred obsidian-basalt micro-pitted bark-crust
+        let (pit, edge) = w9_pcell(uu, vv, 10i32, 1319u32)
+        let crag = w9_pridged(uu, vv, 7i32, 1361u32)
+        let tone = sat(crag * 0.58f32 + f2 * 0.28f32 + (1.0f32 - pit) * 0.14f32)
+        let r = std.f32.lerp(0.024f32, 0.048f32, tone)
+        let g = std.f32.lerp(0.024f32, 0.046f32, tone)
+        let b = std.f32.lerp(0.030f32, 0.056f32, tone)
+        let ro = std.f32.clamp(0.68f32 + (1.0f32 - crag) * 0.20f32, 0.68f32, 0.88f32)
+        (r, g, b, ro, crag * 0.65f32 + edge * 0.25f32 + f2 * 0.10f32, sat(0.36f32 + crag * 0.50f32), sat((crag - 0.52f32) * 1.5f32))
     } else if m == pora_rhi.NB_MAT_BIOLUM_OBSIDIAN {
-        let vein = sat((1.0f32 - std.f32.abs(f1 * 2.0f32 - 1.0f32) - 0.74f32) * 4.2f32)
-        (std.f32.lerp(0.05f32 + f2 * 0.04f32, 0.12f32, vein), std.f32.lerp(0.06f32 + f2 * 0.05f32, 0.86f32, vein), std.f32.lerp(0.09f32 + f2 * 0.05f32, 0.74f32, vein), std.f32.lerp(0.26f32, 0.10f32, vein), 0.55f32 + f2 * 0.30f32 - vein * 0.25f32, sat(0.56f32 + f2 * 0.32f32), vein)
+        // Glossy mirror-black carved volcanic obsidian with subtle conchoidal fractures
+        let conch = w9_pridged(uu, vv, 5i32, 1439u32)
+        let tone = sat(conch * 0.60f32 + f2 * 0.40f32)
+        let r = std.f32.lerp(0.022f32, 0.042f32, tone)
+        let g = std.f32.lerp(0.028f32, 0.050f32, tone)
+        let b = std.f32.lerp(0.038f32, 0.064f32, tone)
+        let ro = std.f32.clamp(0.12f32 + (1.0f32 - tone) * 0.14f32, 0.12f32, 0.26f32)
+        (r, g, b, ro, 0.48f32 + conch * 0.34f32, sat(0.58f32 + conch * 0.30f32), sat((conch - 0.58f32) * 1.7f32))
     } else if m == pora_rhi.NB_MAT_CAMPFIRE_EMBER {
-        let coal = sat((f1 - 0.44f32) * 2.6f32)
-        (std.f32.lerp(0.07f32, 0.96f32, coal), std.f32.lerp(0.05f32, 0.38f32, coal * coal), std.f32.lerp(0.05f32, 0.06f32, coal * coal), std.f32.lerp(0.90f32, 0.32f32, coal), f1 * 0.65f32 + f2 * 0.35f32, 0.28f32 + coal * 0.68f32, coal)
+        // Molten furnace magma / glowing red-orange embers
+        let (cell, _) = w9_pcell(uu, vv, 7i32, 1523u32)
+        let heat = sat(f1 * 0.58f32 + (1.0f32 - cell) * 0.34f32 + f2 * 0.08f32)
+        let r = 0.96f32
+        let g = std.f32.lerp(0.28f32, 0.44f32, heat)
+        let b = 0.03f32
+        let ro = std.f32.clamp(0.60f32 - heat * 0.30f32, 0.30f32, 0.60f32)
+        (r, g, b, ro, 0.30f32 + heat * 0.62f32, sat(0.32f32 + heat * 0.60f32), heat)
     } else if m == pora_rhi.NB_MAT_RUNIC_ALLOY {
-        let glyph = 0.5f32 + 0.5f32 * std.f32.sin((u * 6.0f32 - v * 6.0f32) * std.f32.TAU + f1 * 2.5f32)
-        let r = std.f32.lerp(0.46f32, 0.78f32, glyph)
-        let g = std.f32.lerp(0.35f32, 0.58f32, glyph)
-        let b = std.f32.lerp(0.18f32, 0.28f32, glyph)
-        (r, g, b, std.f32.clamp(0.28f32 + (1.0f32 - glyph) * 0.22f32, 0.14f32, 0.58f32), 0.40f32 + glyph * 0.48f32, 0.36f32 + glyph * 0.58f32, glyph * 0.75f32)
+        // Burnished antique dark gold / bronze armor filigree
+        let fil = w9_pridged(uu, vv, 6i32, 1613u32)
+        let tone = sat(fil * 0.66f32 + f1 * 0.24f32 + f2 * 0.10f32)
+        let r = std.f32.lerp(0.58f32, 0.76f32, tone)
+        let g = std.f32.lerp(0.43f32, 0.58f32, tone)
+        let b = std.f32.lerp(0.17f32, 0.25f32, tone)
+        let ro = std.f32.clamp(0.38f32 - tone * 0.16f32, 0.22f32, 0.38f32)
+        (r, g, b, ro, 0.40f32 + fil * 0.44f32, sat(0.40f32 + fil * 0.52f32), sat(0.20f32 + fil * 0.70f32))
     } else {
-        let swirl = 0.5f32 + 0.5f32 * std.f32.sin((u * 4.0f32 + v * 5.0f32) * std.f32.TAU + f1 * 3.6f32)
-        (0.18f32 + swirl * 0.38f32, 0.58f32 + swirl * 0.36f32, 0.88f32 + swirl * 0.12f32, std.f32.clamp(0.12f32 + (1.0f32 - swirl) * 0.16f32, 0.05f32, 0.36f32), 0.45f32 + swirl * 0.45f32, 0.65f32 + swirl * 0.30f32, swirl * 0.85f32)
+        // NB_MAT_SPELL_VFX: smooth luminous crystalline noise
+        let (c1, c2) = w9_pcell(uu, vv, 6i32, 1721u32)
+        let glow = sat(f1 * 0.55f32 + (1.0f32 - c1) * 0.30f32 + c2 * 0.15f32)
+        let r = std.f32.lerp(0.75f32, 0.98f32, glow)
+        let g = std.f32.lerp(0.85f32, 1.00f32, glow)
+        let b = std.f32.lerp(0.92f32, 1.00f32, glow)
+        let ro = std.f32.clamp(0.22f32 - glow * 0.14f32, 0.08f32, 0.22f32)
+        (r, g, b, ro, 0.45f32 + glow * 0.45f32, sat(0.66f32 + glow * 0.28f32), sat(0.25f32 + glow * 0.70f32))
     }
 }
 
@@ -980,8 +1165,8 @@ pub fn sample_wave9_pbr_texel(mat_id: u32, u: f32, v: f32) -> NbSvtTexel {
     let (r, g, b, ro, h0, cav, wear) = w9_mat_fields(mat_id, u, v)
     let (_, _, _, _, hx1, _, _) = w9_mat_fields(mat_id, u + eps, v)
     let (_, _, _, _, hy1, _, _) = w9_mat_fields(mat_id, u, v + eps)
-    let gx = (h0 - hx1) * 28.0f32
-    let gy = (h0 - hy1) * 28.0f32
+    let gx = (h0 - hx1) * 11.0f32
+    let gy = (h0 - hy1) * 11.0f32
     let inv = 1.0f32 / std.f32.sqrt(gx * gx + gy * gy + 1.0f32)
     NbSvtTexel {
         r: sat(r), g: sat(g), b: sat(b),
@@ -1051,8 +1236,8 @@ pub fn encode_wave9_nb_svt_atlas(width: u32, height: u32) -> NbSvtAtlas {
                             let pxm = if px == 0u32 { tw - 1u32 } else { px - 1u32 }
                             let pxp = if px + 1u32 == tw { 0u32 } else { px + 1u32 }
                             let idx = (py * tw + px).to_u64()
-                            let gx = (t_h[(py * tw + pxm).to_u64()] - t_h[(py * tw + pxp).to_u64()]) * 14.0f32
-                            let gy = (t_h[(pym * tw + px).to_u64()] - t_h[(pyp * tw + px).to_u64()]) * 14.0f32
+                            let gx = (t_h[(py * tw + pxm).to_u64()] - t_h[(py * tw + pxp).to_u64()]) * 5.5f32
+                            let gy = (t_h[(pym * tw + px).to_u64()] - t_h[(pyp * tw + px).to_u64()]) * 5.5f32
                             let inv = 1.0f32 / std.f32.sqrt(gx * gx + gy * gy + 1.0f32)
                             t_arr[(ly * 4u32 + lx).to_u64()] = NbSvtTexel {
                                 r: sat(t_r[idx]), g: sat(t_g[idx]), b: sat(t_b[idx]),

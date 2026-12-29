@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -35,6 +35,7 @@ const MIME = {
   ".wgsl": "text/plain; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".png": "image/png",
+  ".ppak": "application/octet-stream",
 };
 
 function startServer() {
@@ -121,7 +122,7 @@ async function main() {
   const location = process.env.PORA_PARITY_LOCATION || process.env.PORA_PARITY_BIOME || "ashen_highlands";
   const biome = location;
   const preset = process.env.PORA_PARITY_PRESET || "ultra_aaa";
-  const isDefaultLocation = location === "ashen_highlands" || location === "eday_courtyard";
+  const isDefaultLocation = location === "ashen_highlands";
   const modeName = ["beauty", "albedo", "normals", "depth", "lights", "clusters", "vsm", "gi", "ao", "svt", "rt", "tris", "nanite_rast", "motion"][mode] ?? "beauty";
   const width = 1920;
   const height = 1080;
@@ -148,6 +149,23 @@ async function main() {
     throw new Error(`Metal render failed: ${metalRun.stdout}\n${metalRun.stderr}`);
   }
   console.log("METAL:", metalRun.stdout.trim());
+  const metalMeta = JSON.parse(metalRun.stdout.trim());
+  const expMetalFlagsOk = preset === "ultra_aaa"
+    ? (rtPolicy === "sw_sdf" ? metalMeta.render_flags === 118687 : (metalMeta.render_flags === 122783 || metalMeta.render_flags === 118687))
+    : (metalMeta.render_flags & 8192) !== 0;
+  if (!metalMeta.ok || !expMetalFlagsOk || metalMeta.rt_blas_count !== 27 || metalMeta.nb_svt_vram_kb !== 513) {
+    throw new Error(`Wave 9 Metal reference gate failed (expected rt_blas_count=27, nb_svt_vram_kb=513, flags=122783/118687): ${JSON.stringify(metalMeta)}`);
+  }
+
+  // Ensure Wave 9 cooked asset pack exists and is fresh relative to out/pora before serving.
+  const ppakPath = path.join(ROOT, "web", "wave9_assets.ppak");
+  const needCookPpak =
+    !fs.existsSync(ppakPath) ||
+    fs.statSync(ppakPath).size === 0 ||
+    fs.statSync(ppakPath).mtimeMs < fs.statSync(poraBin).mtimeMs;
+  if (needCookPpak) {
+    execFileSync(poraBin, ["cook-web-assets", ppakPath], { cwd: ROOT, stdio: "inherit" });
+  }
 
   // 2. Capture Browser WebGPU 1080p frame via Playwright Chromium (Dawn/Metal backend)
   const { chromium } = loadPlaywright();
@@ -197,13 +215,13 @@ async function main() {
     const meta = await page.evaluate(() => window.__PORA_CAPTURE_READY);
     console.log("WEBGPU:", JSON.stringify(meta));
     if (!meta?.v6Pipeline) {
-      throw new Error(`Expected full Wave 6/8/9 WebGPU pipeline (v6Pipeline=true), got: ${JSON.stringify(meta)}`);
+      throw new Error(`Expected full Wave 9 WebGPU pipeline (v6Pipeline=true), got: ${JSON.stringify(meta)}`);
     }
-    if (!meta?.hasNbSvt || !(meta.nbSvtVramKb > 0 && meta.nbSvtVramKb <= 514)) {
-      throw new Error(`Expected Wave 8/9 8:1 NB-SVT atlas (0 < kb <= 514), got: ${JSON.stringify(meta)}`);
+    if (!meta?.hasNbSvt || meta.nbSvtVramKb !== 513) {
+      throw new Error(`Expected Wave 9 8:1 NB-SVT atlas (nbSvtVramKb === 513), got: ${JSON.stringify(meta)}`);
     }
-    if (meta.meshPoolMeshes !== 27 && meta.meshPoolMeshes !== 20) {
-      throw new Error(`Expected meshPoolMeshes 27 (Wave 9) or 20 (legacy), got: ${meta.meshPoolMeshes}`);
+    if (meta.meshPoolMeshes !== 27) {
+      throw new Error(`Expected Wave 9 meshPoolMeshes === 27, got: ${meta.meshPoolMeshes}`);
     }
     const hudHiddenCheck = await page.evaluate(() => {
       const ids = ["hud-top-left", "hud-top-right", "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls", "weapon-toggle", "telemetry-strip", "controls", "coop-panel"];
@@ -221,7 +239,7 @@ async function main() {
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     await page.screenshot({ path: outWebgpu, type: "png" });
 
-    // Wave 7/9 smoke verification on the same Chromium instance: verify `?location=sunken_mire&preset=competitive`
+    // Wave 9 smoke verification on the same Chromium instance: verify `?location=sunken_mire&preset=competitive`
     // unpacks bit-2 CompetitiveEsports, skips heavy GI/SSR/Bloom/RT passes, and auto-hides ALL HUD containers in ?capture=1.
     if (mode === 0 && isDefaultLocation && preset === "ultra_aaa" && process.env.PORA_SKIP_WAVE7_WEB_SMOKE !== "1") {
       const compPage = await context.newPage();

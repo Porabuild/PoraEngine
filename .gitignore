@@ -11,6 +11,7 @@ packages/*/vendor/lib/*.lib
 packages/pora_audio/vendor/include/miniaudio.h
 /*.wasm
 /web/pora_web.wasm
+/web/wave9_assets.ppak
 /shaders/*.metallib
 /shaders/*.air
 /shaders/*.spv

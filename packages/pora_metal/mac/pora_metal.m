@@ -34,7 +34,7 @@
 
 #define PORA_BUILTIN_MESH_COUNT  6u
 #define PORA_MAX_MESH_SLOTS      64u
-#define PORA_MAX_POOL_CLUSTERS   4096u
+#define PORA_MAX_POOL_CLUSTERS   8192u
 #define PORA_MAX_INSTANCES       4096u
 #define PORA_MAX_LIGHTS          1024u
 #define PORA_MAX_INDIRECT_CMDS   4096u
@@ -2742,7 +2742,7 @@ static int encode_wave5_frame(
     // =========================================================================
     float diag_mode = u_gpu.ground_color_mode[3];
     id<MTLTexture> particle_hdr_target = use_nanite ? ts->nanite_hdr_raw_tex : cur_hdr_tex;
-    if (!is_esports) {
+    if (!is_esports && ctx->emitter_count > 0u) {
         slot->sampled_pass_mask |= (1u << 6u);
         uint32_t active_particles = (ctx->emitter_count > 6u) ? PORA_MAX_PARTICLES : 2048u;
         float dt_raw_p = u_gpu.reserved0[2] - floorf(fmaxf(u_gpu.reserved0[2], 0.0f));

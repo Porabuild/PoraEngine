@@ -397,7 +397,8 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
         float t = t_step * step_dt;
         float3 sp = cam_pos + ray_dir * t;
         float dist_fade = smoothstep(10.0, 52.0, t);
-        float h_density = exp(-max(sp.y + 0.2, 0.0) * (height_falloff * 1.35));
+        float mist_wave = 0.72 + 0.56 * saturate(sin(sp.x * 0.22 + u.camera_pos_time.w * 0.35) * cos(sp.z * 0.19 - u.camera_pos_time.w * 0.25) * 0.5 + 0.5);
+        float h_density = exp(-max(sp.y + 0.2, 0.0) * (height_falloff * 1.35)) * mist_wave;
         float sigma = base_fog_d * (0.25 + 1.15 * h_density) * (0.35 + 0.65 * dist_fade);
 
         float sun_lit = 1.0;
@@ -429,7 +430,7 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
     // 3. Dual-Kawase Bloom Composite (soft cinematic halation on obelisk, braziers, embers & plasma)
     float bloom_int = (u.post_params.z > 0.0) ? u.post_params.z : 0.30;
     float3 bloom = bloom_tex.SampleLevel(linear_clamp, inp.uv, 0.0).rgb;
-    hdr += bloom * (bloom_int * 1.12);
+    hdr += bloom * (bloom_int * 1.22);
 
     // 4. Exposure + Authentic Troy Sobotka AgX Filmic Tonemapping -> sRGB
     float exposure = (u.post_params.x > 0.01) ? u.post_params.x : max(u.sky_horizon_exp.w, 1.0);
@@ -437,7 +438,7 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
 
     // Subtle cinematic edge vignette
     float2 vig_v = inp.uv * 2.0 - 1.0;
-    float vig = 1.0 - dot(vig_v, vig_v) * 0.065;
+    float vig = 1.0 - dot(vig_v, vig_v) * 0.135;
     srgb *= saturate(vig);
 
     return float4(srgb, 1.0);

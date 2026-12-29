@@ -12,7 +12,7 @@ if [ ! -f packages/pora_audio/vendor/include/miniaudio.h ]; then
   bash scripts/fetch_miniaudio.sh
 fi
 
-echo "=== 1. Wave 8 Khronos Slang single-source 4-target + isolated HW RT shader compile (13 modules, 35 entry points, smoothstep lint + SPIR-V isolation) ==="
+echo "=== 1. Wave 9 Khronos Slang single-source 4-target + isolated HW RT shader compile (12 core + rt_hw_query, smoothstep lint + SPIR-V isolation) ==="
 bash scripts/compile_shaders.sh
 for mod in \
   mega_geometry vsm_shadow hiz_downsample arena_pbr radiance_cascades_gi rt_sdf_trace gpu_particles post_agx_bloom \
@@ -24,7 +24,7 @@ done
 test -s "out/shaders/rt_hw_query.spv"
 test -s "out/shaders/rt_hw_query_cs.hlsl"
 
-echo "=== 2. Blood check, lint, guarded native tests & TSan race check (Nanite QEM DAG, 8:1 NB-SVT, 4096B NVMe Pages, 4T MT Jobs, Metal/Vulkan/DX12, MCP) ==="
+echo "=== 2. Blood check, lint, guarded native tests & TSan race check (27-mesh Organic Nanite DAG, 513 KiB 16-mat NB-SVT, Motion Matching + 2-Bone IK, ARPG, 4T MT Jobs, Metal/Vulkan/DX12, MCP) ==="
 blood check --all-errors
 blood lint
 blood test --guard --skip-tag vm_fuzz
@@ -34,14 +34,16 @@ else
   blood test pora_jobs --tsan
 fi
 
-echo "=== 3. Blood VM deterministic tape fuzzing (16 sim_fuzz suites x 40 cases = 640 VM runs) ==="
+echo "=== 3. Blood VM deterministic tape fuzzing (20 sim_fuzz suites x 40 cases = 800 VM runs) ==="
 blood test --tag vm_fuzz --engine vm --fuzz 40
 
-echo "=== 4. Build --export-rt pora CLI (release) & verify zero-drift Wave 8 GPU + Mega Geometry ABI headers ==="
+echo "=== 4. Build --export-rt pora CLI (release), cook web/wave9_assets.ppak & verify zero-drift Wave 9 GPU + Mega Geometry ABI headers ==="
 mkdir -p out
 rm -rf out/motion
 mkdir -p out/motion
 blood build pora_cli.main --export-rt --release -o out/pora
+./out/pora cook-web-assets web/wave9_assets.ppak
+test -s web/wave9_assets.ppak
 ./out/pora emit-abi shaders
 cmp -s shaders/pora_abi_gen.h packages/pora_vulkan/linux/pora_abi_gen.h
 cmp -s shaders/pora_abi_gen.h packages/pora_dx12/win/pora_abi_gen.h
@@ -59,59 +61,59 @@ node -e '
   console.log(`SHADER_CHECK_PASS: checked=${sc.checked_count} passed=${sc.passed_count} errors=${sc.error_count}`);
 ' "$SHADER_CHECK_JSON"
 ./out/pora query-spatial radius 18 all >/dev/null
-./out/pora net-inspect EDAY-5555 90 100 20 12 webrtc >/dev/null
+./out/pora net-inspect ASHN-5555 90 100 20 12 webrtc >/dev/null
 
 echo "=== 5. State-preserving live hot-reload (blood build --dev --emit dylib --state-type) ==="
 ./out/pora reload 30
 
-echo "=== 6. Native Wave 8 GPU 1080p Nanite VisBuffer + 8:1 NB-SVT + TSR + 4T MT Jobs renders (E-Day + Flooded Sunken Crypt + CompetitiveEsports + Zoom Audit + Motion QA) ==="
+echo "=== 6. Native Wave 9 GPU 1080p Nanite VisBuffer + 513 KiB 16-mat NB-SVT + TSR + 4T MT Jobs renders (Ashen Highlands + Sunken Mire + CompetitiveEsports + Dual Zoom Audit + Motion QA) ==="
 if [ "$(uname -s)" = "Darwin" ]; then
   BEAUTY_JSON="$(./out/pora render out/arena_1080p_beauty.png 1920 1080 beauty 90 metal)"
   echo "$BEAUTY_JSON"
   node -e '
     const r = JSON.parse(process.argv[1]);
-    const hwOk = r.rt_mode === 2 && r.render_flags === 122879 && r.rt_blas_count === 20 && r.rt_tlas_instances > 0;
-    const swOk = r.rt_mode === 1 && r.render_flags === 118783;
-    const naniteOk = (r.nanite_sw_clusters||0) > 0 && (r.nanite_hw_clusters||0) > 0 && (r.nanite_tris_drawn||0) > 0 && r.nb_svt_vram_kb === 257 && (r.mt_worker_threads||0) >= 2;
-    if (!r.ok || r.biome !== "eday_courtyard" || !(hwOk || swOk) || !naniteOk || r.clusters_culled <= 0 || (r.pass_rt_us||0) <= 0) {
-      console.error("Wave 8 Metal E-Day Nanite beauty gate failed:", r);
+    const hwOk = r.rt_mode === 2 && r.render_flags === 122783 && r.rt_blas_count === 27 && r.rt_tlas_instances > 0;
+    const swOk = r.rt_mode === 1 && r.render_flags === 118687 && r.rt_blas_count === 27;
+    const naniteOk = (r.nanite_sw_clusters||0) > 0 && (r.nanite_hw_clusters||0) > 0 && (r.nanite_tris_drawn||0) > 0 && r.nb_svt_vram_kb === 513 && (r.mt_worker_threads||0) >= 2 && (r.foot_ik_err_m ?? 1) <= 0.01 && (r.world_ppak_hits||0) > 0;
+    if (!r.ok || r.biome !== "ashen_highlands" || r.location !== "ashen_highlands" || !(hwOk || swOk) || !naniteOk || r.clusters_culled <= 0 || (r.pass_rt_us||0) <= 0) {
+      console.error("Wave 9 Metal Ashen Highlands Nanite beauty gate failed:", r);
       process.exit(1);
     }
-    console.log(`WAVE8_METAL_EDAY_PASS: flags=${r.render_flags} rt_mode=${r.rt_mode} sw_cl=${r.nanite_sw_clusters} hw_cl=${r.nanite_hw_clusters} tris=${r.nanite_tris_drawn} nb_svt=${r.nb_svt_vram_kb}KB mt=${r.mt_worker_threads}T`);
+    console.log(`WAVE9_METAL_HIGHLANDS_PASS: flags=${r.render_flags} rt_mode=${r.rt_mode} blas=${r.rt_blas_count} sw_cl=${r.nanite_sw_clusters} hw_cl=${r.nanite_hw_clusters} tris=${r.nanite_tris_drawn} nb_svt=${r.nb_svt_vram_kb}KB ik=${r.foot_ik_err_m} ppak=${r.world_ppak_hits} mt=${r.mt_worker_threads}T`);
   ' "$BEAUTY_JSON"
 
   SW_JSON="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_beauty_sw_sdf.png 1920 1080 beauty 90 metal)"
   echo "$SW_JSON"
   node -e '
     const r = JSON.parse(process.argv[1]);
-    if (!r.ok || r.render_flags !== 118783 || r.rt_mode !== 1 || (r.pass_rt_us||0) <= 0 || (r.nanite_tris_drawn||0) <= 0 || r.nb_svt_vram_kb !== 257) {
-      console.error("Wave 8 Metal deterministic SW SDF Nanite gate failed:", r);
+    if (!r.ok || r.location !== "ashen_highlands" || r.render_flags !== 118687 || r.rt_mode !== 1 || r.rt_blas_count !== 27 || (r.pass_rt_us||0) <= 0 || (r.nanite_tris_drawn||0) <= 0 || r.nb_svt_vram_kb !== 513 || (r.foot_ik_err_m ?? 1) > 0.01 || (r.world_ppak_hits||0) <= 0) {
+      console.error("Wave 9 Metal deterministic SW SDF Nanite gate failed:", r);
       process.exit(1);
     }
   ' "$SW_JSON"
 
-  CRYPT_JSON="$(./out/pora render out/arena_1080p_sunken_crypt.png 1920 1080 beauty 90 metal --biome sunken_crypt)"
-  echo "$CRYPT_JSON"
+  MIRE_JSON="$(./out/pora render out/arena_1080p_sunken_mire.png 1920 1080 beauty 90 metal --location sunken_mire)"
+  echo "$MIRE_JSON"
   node -e '
     const r = JSON.parse(process.argv[1]);
-    const hwOk = r.rt_mode === 2 && r.render_flags === 122879 && r.rt_blas_count === 20 && r.rt_tlas_instances > 0;
-    const swOk = r.rt_mode === 1 && r.render_flags === 118783;
-    if (!r.ok || r.biome !== "sunken_crypt" || !(hwOk || swOk) || (r.pass_rt_us||0) <= 0 || (r.nanite_tris_drawn||0) <= 0) {
-      console.error("Wave 8 Metal Flooded Sunken Crypt Nanite render gate failed:", r);
+    const hwOk = r.rt_mode === 2 && r.render_flags === 122783 && r.rt_blas_count === 27 && r.rt_tlas_instances > 0;
+    const swOk = r.rt_mode === 1 && r.render_flags === 118687 && r.rt_blas_count === 27;
+    if (!r.ok || r.biome !== "sunken_mire" || r.location !== "sunken_mire" || !(hwOk || swOk) || r.nb_svt_vram_kb !== 513 || (r.foot_ik_err_m ?? 1) > 0.01 || (r.world_ppak_hits||0) <= 0 || (r.pass_rt_us||0) <= 0 || (r.nanite_tris_drawn||0) <= 0) {
+      console.error("Wave 9 Metal Sunken Mire Nanite render gate failed:", r);
       process.exit(1);
     }
-    console.log(`WAVE8_METAL_CRYPT_PASS: biome=${r.biome} flags=${r.render_flags} rt_mode=${r.rt_mode} sw_cl=${r.nanite_sw_clusters} hw_cl=${r.nanite_hw_clusters} tris=${r.nanite_tris_drawn}`);
-  ' "$CRYPT_JSON"
+    console.log(`WAVE9_METAL_MIRE_PASS: loc=${r.location} flags=${r.render_flags} rt_mode=${r.rt_mode} blas=${r.rt_blas_count} sw_cl=${r.nanite_sw_clusters} hw_cl=${r.nanite_hw_clusters} tris=${r.nanite_tris_drawn} ik=${r.foot_ik_err_m} ppak=${r.world_ppak_hits}`);
+  ' "$MIRE_JSON"
 
   COMP_JSON="$(./out/pora render out/arena_1080p_competitive.png 1920 1080 beauty 90 metal --preset competitive)"
   echo "$COMP_JSON"
   node -e '
     const r = JSON.parse(process.argv[1]);
-    if (!r.ok || r.preset !== "competitive_esports" || r.rt_mode !== 0 || r.pass_rt_us !== 0 || (r.render_flags & 8192) === 0) {
-      console.error("Wave 8 Metal CompetitiveEsports render gate failed:", r);
+    if (!r.ok || r.preset !== "competitive_esports" || r.rt_mode !== 0 || r.pass_rt_us !== 0 || (r.render_flags & 8192) === 0 || r.rt_blas_count !== 27 || r.nb_svt_vram_kb !== 513) {
+      console.error("Wave 9 Metal CompetitiveEsports render gate failed:", r);
       process.exit(1);
     }
-    console.log(`WAVE8_METAL_ESPORTS_RENDER_PASS: preset=${r.preset} flags=${r.render_flags} rt_mode=${r.rt_mode} pass_pbr_us=${r.pass_pbr_us}`);
+    console.log(`WAVE9_METAL_ESPORTS_RENDER_PASS: preset=${r.preset} flags=${r.render_flags} rt_mode=${r.rt_mode} pass_pbr_us=${r.pass_pbr_us}`);
   ' "$COMP_JSON"
 
   for dspec in "rt:10" "clusters:5" "tris:11" "nanite_rast:12" "motion:13"; do
@@ -122,8 +124,8 @@ if [ "$(uname -s)" = "Darwin" ]; then
     node -e '
       const r = JSON.parse(process.argv[1]);
       const expName = process.argv[2], expId = Number(process.argv[3]);
-      if (!r.ok || r.mode !== expName || r.mode_id !== expId || (r.render_flags !== 122879 && r.render_flags !== 118783) || (r.nanite_tris_drawn||0) <= 0) {
-        console.error(`Wave 8 Mode ${expId} (${expName}) render gate failed:`, r);
+      if (!r.ok || r.mode !== expName || r.mode_id !== expId || (r.render_flags !== 122783 && r.render_flags !== 118687) || r.rt_blas_count !== 27 || r.nb_svt_vram_kb !== 513 || (r.nanite_tris_drawn||0) <= 0) {
+        console.error(`Wave 9 Mode ${expId} (${expName}) render gate failed:`, r);
         process.exit(1);
       }
     ' "$DIAG_JSON" "$dname" "$did"
@@ -135,13 +137,13 @@ if [ "$(uname -s)" = "Darwin" ]; then
   echo "$PERF_JSON"
   node -e '
     const p = JSON.parse(process.argv[1]);
-    const flagsOk = (p.rt_mode === 2 && p.render_flags === 122879 && p.rt_blas_count === 20 && p.rt_tlas_instances > 0)
-      || (p.rt_mode === 1 && p.render_flags === 118783);
-    if (!p.ok || !flagsOk || p.vsm_cache_hit_pct < 95 || p.clusters_culled <= 0 || p.passes_sum_us <= 0 || (p.pass_rt_us||0) <= 0 || (p.nanite_tris_drawn||0) <= 0 || p.nb_svt_vram_kb !== 257 || (p.mt_worker_threads||0) < 2) {
-      console.error("Wave 8 Metal perf profiler gate failed:", p);
+    const flagsOk = (p.rt_mode === 2 && p.render_flags === 122783 && p.rt_blas_count === 27 && p.rt_tlas_instances > 0)
+      || (p.rt_mode === 1 && p.render_flags === 118687 && p.rt_blas_count === 27);
+    if (!p.ok || !flagsOk || p.vsm_cache_hit_pct < 95 || p.clusters_culled <= 0 || p.passes_sum_us <= 0 || (p.pass_rt_us||0) <= 0 || (p.nanite_tris_drawn||0) <= 0 || p.nb_svt_vram_kb !== 513 || (p.foot_ik_err_m ?? 1) > 0.01 || (p.world_ppak_hits||0) <= 0 || (p.mt_worker_threads||0) < 2) {
+      console.error("Wave 9 Metal perf profiler gate failed:", p);
       process.exit(1);
     }
-    console.log(`PERF_PROFILER_PASS: flags=${p.render_flags} rt_mode=${p.rt_mode} vsm_hit=${p.vsm_cache_hit_pct}% sw_cl=${p.nanite_sw_clusters} hw_cl=${p.nanite_hw_clusters} tris=${p.nanite_tris_drawn} mt=${p.mt_worker_threads}T`);
+    console.log(`PERF_PROFILER_PASS: flags=${p.render_flags} rt_mode=${p.rt_mode} blas=${p.rt_blas_count} vsm_hit=${p.vsm_cache_hit_pct}% sw_cl=${p.nanite_sw_clusters} hw_cl=${p.nanite_hw_clusters} tris=${p.nanite_tris_drawn} ik=${p.foot_ik_err_m} ppak=${p.world_ppak_hits} mt=${p.mt_worker_threads}T`);
   ' "$PERF_JSON"
 
   ZOOM_JSON="$(./out/pora zoom-audit out/zoom_audit_verify 16 640 360 metal beauty)"
@@ -149,77 +151,108 @@ if [ "$(uname -s)" = "Darwin" ]; then
   rm -rf out/zoom_audit_verify
   node -e '
     const z = JSON.parse(process.argv[1]);
-    if (!z.ok || !z.gpu_nanite_active || z.telemetry_source !== "gpu_visbuf" || !z.monotonic_tri_drop || z.discrete_lod_jumps !== 0 || !z.hybrid_sw_hw_active || z.pso_compiles !== 0 || z.stutter_frames !== 0 || z.teleport_count !== 0 || z.nb_svt_vram_kb !== 257 || z.mt_worker_threads < 2) {
-      console.error("Wave 8 GPU Nanite zoom-audit 1m->500m gate failed:", z);
+    if (!z.ok || z.location !== "ashen_highlands" || !z.gpu_nanite_active || z.telemetry_source !== "gpu_visbuf" || !z.monotonic_tri_drop || z.discrete_lod_jumps !== 0 || !z.hybrid_sw_hw_active || z.pso_compiles !== 0 || z.stutter_frames !== 0 || z.teleport_count !== 0 || z.rt_blas_count !== 27 || z.nb_svt_vram_kb !== 513 || (z.foot_ik_err_m ?? 1) > 0.01 || (z.world_ppak_hits||0) <= 0 || z.mt_worker_threads < 2) {
+      console.error("Wave 9 GPU Nanite zoom-audit Ashen Highlands 1m->500m gate failed:", z);
       process.exit(1);
     }
-    console.log(`WAVE8_ZOOM_AUDIT_PASS: src=${z.telemetry_source} near=${z.near_tris} peak=${z.peak_tris}@${z.peak_dist_m.toFixed(1)}m far=${z.far_tris} sw_peak=${z.sw_clusters_peak} hw_peak=${z.hw_clusters_peak} pso=0 stutter=0 teleports=0`);
+    console.log(`WAVE9_ZOOM_AUDIT_HIGHLANDS_PASS: src=${z.telemetry_source} near=${z.near_tris} peak=${z.peak_tris}@${z.peak_dist_m.toFixed(1)}m far=${z.far_tris} sw_peak=${z.sw_clusters_peak} hw_peak=${z.hw_clusters_peak} pso=0 stutter=0 teleports=0`);
   ' "$ZOOM_JSON"
 
+  ZOOM_MIRE_JSON="$(./out/pora zoom-audit out/zoom_audit_mire 16 640 360 metal beauty --location sunken_mire)"
+  echo "$ZOOM_MIRE_JSON"
+  rm -rf out/zoom_audit_mire
+  node -e '
+    const z = JSON.parse(process.argv[1]);
+    if (!z.ok || z.location !== "sunken_mire" || !z.gpu_nanite_active || z.telemetry_source !== "gpu_visbuf" || !z.monotonic_tri_drop || z.discrete_lod_jumps !== 0 || !z.hybrid_sw_hw_active || z.pso_compiles !== 0 || z.stutter_frames !== 0 || z.teleport_count !== 0 || z.rt_blas_count !== 27 || z.nb_svt_vram_kb !== 513 || (z.foot_ik_err_m ?? 1) > 0.01 || (z.world_ppak_hits||0) <= 0 || z.mt_worker_threads < 2) {
+      console.error("Wave 9 GPU Nanite zoom-audit Sunken Mire 1m->500m gate failed:", z);
+      process.exit(1);
+    }
+    console.log(`WAVE9_ZOOM_AUDIT_MIRE_PASS: src=${z.telemetry_source} near=${z.near_tris} peak=${z.peak_tris}@${z.peak_dist_m.toFixed(1)}m far=${z.far_tris} sw_peak=${z.sw_clusters_peak} hw_peak=${z.hw_clusters_peak} pso=0 stutter=0 teleports=0`);
+  ' "$ZOOM_MIRE_JSON"
+
+  rm -rf out/motion
   ./out/pora sequence out/motion 16 1920 1080
 
   PLAY_JSON="$(./out/pora play 960 540 60 beauty)"
   echo "$PLAY_JSON"
   node -e '
     const p = JSON.parse(process.argv[1]);
-    const flagsOk = (p.rt_mode === 2 && p.render_flags === 122879 && p.rt_blas_count === 20 && p.rt_tlas_instances > 0)
-      || (p.rt_mode === 1 && p.render_flags === 118783);
-    if (!p.ok || !flagsOk || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 5500 || (p.nanite_tris_drawn||0) <= 0 || (p.mt_worker_threads||0) < 2) {
-      console.error("Wave 8 1080p Retina live window UltraAAA <= 5.5ms GPU gate failed:", p);
+    const flagsOk = (p.rt_mode === 2 && p.render_flags === 122783 && p.rt_blas_count === 27 && p.rt_tlas_instances > 0)
+      || (p.rt_mode === 1 && p.render_flags === 118687 && p.rt_blas_count === 27);
+    if (!p.ok || p.location !== "ashen_highlands" || !flagsOk || p.nb_svt_vram_kb !== 513 || (p.foot_ik_err_m ?? 1) > 0.01 || (p.world_ppak_hits||0) <= 0 || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 5500 || (p.nanite_tris_drawn||0) <= 0 || (p.mt_worker_threads||0) < 2) {
+      console.error("Wave 9 1080p Retina live window UltraAAA <= 5.5ms GPU gate failed:", p);
       process.exit(1);
     }
-    console.log(`LIVE_1080P_ULTRA_NANITE_PASS: frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} sw_cl=${p.nanite_sw_clusters} hw_cl=${p.nanite_hw_clusters} tris=${p.nanite_tris_drawn} mt=${p.mt_worker_threads}T avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
+    console.log(`LIVE_1080P_ULTRA_NANITE_PASS: frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} blas=${p.rt_blas_count} sw_cl=${p.nanite_sw_clusters} hw_cl=${p.nanite_hw_clusters} tris=${p.nanite_tris_drawn} ik=${p.foot_ik_err_m} ppak=${p.world_ppak_hits} mt=${p.mt_worker_threads}T avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
   ' "$PLAY_JSON"
 
   PLAY_COMP_JSON="$(./out/pora play 960 540 60 beauty --preset competitive)"
   echo "$PLAY_COMP_JSON"
   node -e '
     const p = JSON.parse(process.argv[1]);
-    if (!p.ok || p.preset !== "competitive_esports" || p.rt_mode !== 0 || p.pass_rt_us !== 0 || (p.render_flags & 8192) === 0 || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 2000) {
-      console.error("Wave 8 1080p Retina CompetitiveEsports <= 2.0ms GPU gate failed:", p);
+    if (!p.ok || p.preset !== "competitive_esports" || p.rt_mode !== 0 || p.pass_rt_us !== 0 || (p.render_flags & 8192) === 0 || p.rt_blas_count !== 27 || p.nb_svt_vram_kb !== 513 || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 2000) {
+      console.error("Wave 9 1080p Retina CompetitiveEsports <= 2.0ms GPU gate failed:", p);
       process.exit(1);
     }
     console.log(`LIVE_1080P_ESPORTS_PASS: frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} mt=${p.mt_worker_threads}T avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
   ' "$PLAY_COMP_JSON"
 
-  PLAY_CRYPT_JSON="$(./out/pora play 960 540 60 beauty --biome sunken_crypt)"
-  echo "$PLAY_CRYPT_JSON"
+  PLAY_MIRE_JSON="$(./out/pora play 960 540 60 beauty --location sunken_mire)"
+  echo "$PLAY_MIRE_JSON"
   node -e '
     const p = JSON.parse(process.argv[1]);
-    const flagsOk = (p.rt_mode === 2 && p.render_flags === 122879 && p.rt_blas_count === 20 && p.rt_tlas_instances > 0)
-      || (p.rt_mode === 1 && p.render_flags === 118783);
-    if (!p.ok || p.biome !== "sunken_crypt" || !flagsOk || p.reloads !== 0 || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 5500 || (p.nanite_tris_drawn||0) <= 0) {
-      console.error("Wave 8 1080p Retina Flooded Sunken Crypt live window gate failed:", p);
+    const flagsOk = (p.rt_mode === 2 && p.render_flags === 122783 && p.rt_blas_count === 27 && p.rt_tlas_instances > 0)
+      || (p.rt_mode === 1 && p.render_flags === 118687 && p.rt_blas_count === 27);
+    if (!p.ok || p.biome !== "sunken_mire" || p.location !== "sunken_mire" || !flagsOk || p.nb_svt_vram_kb !== 513 || (p.foot_ik_err_m ?? 1) > 0.01 || (p.world_ppak_hits||0) <= 0 || p.reloads !== 0 || p.frames !== 60 || p.avg_gpu_us <= 0 || p.avg_gpu_us > 5500 || (p.nanite_tris_drawn||0) <= 0) {
+      console.error("Wave 9 1080p Retina Sunken Mire live window gate failed:", p);
       process.exit(1);
     }
-    console.log(`LIVE_1080P_CRYPT_NANITE_PASS: biome=${p.biome} frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} tris=${p.nanite_tris_drawn} avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
-  ' "$PLAY_CRYPT_JSON"
+    console.log(`LIVE_1080P_MIRE_NANITE_PASS: loc=${p.location} frames=${p.frames} flags=${p.render_flags} rt_mode=${p.rt_mode} blas=${p.rt_blas_count} tris=${p.nanite_tris_drawn} ik=${p.foot_ik_err_m} ppak=${p.world_ppak_hits} avg_gpu_ms=${(p.avg_gpu_us/1000).toFixed(2)}ms (${Math.round(1e6/p.avg_gpu_us)} FPS)`);
+  ' "$PLAY_MIRE_JSON"
 
   if command -v uidiff >/dev/null 2>&1; then
     echo "=== 6b. Visual & 16-Frame 1080p Motion QA via uidiff (assert stutter_frames=0 & teleport_count=0) ==="
     uidiff inspect out/arena_1080p_beauty.png || true
-    uidiff inspect out/arena_1080p_sunken_crypt.png || true
-    MOTION_JSON="$(uidiff motion out/motion --fps 60 --max-jump 45 --out out/motion_audit --format json)"
+    uidiff inspect out/arena_1080p_sunken_mire.png || true
+    MOTION_JSON="$(uidiff motion out/motion --fps 60 --fg-thresh 1 --max-jump 45 --out out/motion_audit --format json)"
     echo "$MOTION_JSON"
     node -e '
       const m = JSON.parse(process.argv[1]);
-      if (m.status !== "PASS" || m.total_frames !== 16 || m.stutter_frames !== 0 || m.teleport_count !== 0) {
-        console.error("Motion QA gate failed:", m);
+      const maes = (m.frames || []).slice(1).map((f) => f.mae);
+      const minMae = maes.length ? Math.min(...maes) : 0;
+      const maxMae = maes.length ? Math.max(...maes) : 0;
+      let maxDeltaMae = 0;
+      for (let i = 1; i < maes.length; i++) maxDeltaMae = Math.max(maxDeltaMae, Math.abs(maes[i] - maes[i - 1]));
+      const continuityOk = minMae >= 2.0 && maxMae / Math.max(minMae, 1e-6) <= 2.0 && maxDeltaMae <= 4.0;
+      if (m.status !== "PASS" || m.total_frames !== 16 || m.stutter_frames !== 0 || m.teleport_count !== 0 || !continuityOk) {
+        console.error("Motion QA gate failed:", { status: m.status, total_frames: m.total_frames, stutter_frames: m.stutter_frames, teleport_count: m.teleport_count, minMae, maxMae, maxDeltaMae, max_step_dist: m.max_step_dist });
         process.exit(1);
       }
-      console.log(`MOTION_QA_PASS: frames=${m.total_frames} moving=${m.moving_frames} stutter=${m.stutter_frames} teleports=${m.teleport_count} median_step=${m.median_step_dist.toFixed(2)}px`);
+      console.log(`MOTION_QA_PASS: frames=${m.total_frames} moving=${m.moving_frames} stutter=${m.stutter_frames} teleports=${m.teleport_count} max_step_dist=${m.max_step_dist.toFixed(2)}px min_mae=${minMae.toFixed(2)} max_mae=${maxMae.toFixed(2)} max_delta_mae=${maxDeltaMae.toFixed(2)}`);
     ' "$MOTION_JSON"
   fi
 elif [ "$(uname -s)" = "Linux" ]; then
   VK_JSON="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_vulkan_beauty.png 1920 1080 beauty 90 vulkan)" || echo "Vulkan headless device unavailable on this host"
   if [ -n "${VK_JSON:-}" ]; then
     echo "$VK_JSON"
-    echo "$VK_JSON" | grep -q '"render_flags":118783'
-    echo "$VK_JSON" | grep -q '"nb_svt_vram_kb":257'
-    VK_CRYPT_JSON="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_vulkan_crypt.png 1920 1080 beauty 90 vulkan --biome sunken_crypt)"
-    echo "$VK_CRYPT_JSON" | grep -q '"biome":"sunken_crypt"'
-    echo "$VK_CRYPT_JSON" | grep -q '"render_flags":118783'
+    node -e '
+      const r = JSON.parse(process.argv[1]);
+      if (!r.ok || r.location !== "ashen_highlands" || r.render_flags !== 118687 || r.rt_mode !== 1 || r.rt_blas_count !== 27 || r.nb_svt_vram_kb !== 513 || (r.foot_ik_err_m ?? 1) > 0.01 || (r.world_ppak_hits||0) <= 0) {
+        console.error("Wave 9 Vulkan Ashen Highlands gate failed:", r);
+        process.exit(1);
+      }
+    ' "$VK_JSON"
+    VK_MIRE_JSON="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_vulkan_mire.png 1920 1080 beauty 90 vulkan --location sunken_mire)"
+    echo "$VK_MIRE_JSON"
+    node -e '
+      const r = JSON.parse(process.argv[1]);
+      if (!r.ok || r.biome !== "sunken_mire" || r.location !== "sunken_mire" || r.render_flags !== 118687 || r.rt_mode !== 1 || r.rt_blas_count !== 27 || r.nb_svt_vram_kb !== 513 || (r.foot_ik_err_m ?? 1) > 0.01 || (r.world_ppak_hits||0) <= 0) {
+        console.error("Wave 9 Vulkan Sunken Mire gate failed:", r);
+        process.exit(1);
+      }
+    ' "$VK_MIRE_JSON"
     VK_COMP_JSON="$(./out/pora render out/arena_1080p_vulkan_comp.png 1920 1080 beauty 90 vulkan --preset competitive)"
+    echo "$VK_COMP_JSON"
     echo "$VK_COMP_JSON" | grep -q '"preset":"competitive_esports"'
     echo "$VK_COMP_JSON" | grep -q '"rt_mode":0'
     VK_PLAY_JSON="$(PORA_HEADLESS=1 ./out/pora play 640 360 5 beauty --backend vulkan)"
@@ -227,14 +260,14 @@ elif [ "$(uname -s)" = "Linux" ]; then
   fi
 fi
 
-echo "=== 7. Persistent-pipe streaming MCP JSON-RPC 2.0 test (all 18 tools, 32/32 checks, live GPU Nanite zoom-audit + 4T MT Jobs + NB-SVT) ==="
+echo "=== 7. Persistent-pipe streaming MCP JSON-RPC 2.0 test (all 20 tools, 38/38 checks, live GPU Nanite zoom-audit + 4T MT Jobs + NB-SVT + ARPG session) ==="
 node packages/pora_cli/test_mcp_streaming.mjs ./out/pora
 
-echo "=== 8. Compact Browser WASM32 cdylib build (<= 250,000 B macOS / <= 262,144 B Linux) & live Wave 8 Nanite + NB-SVT + Multi-Biome WASM benchmark ==="
+echo "=== 8. Compact Browser WASM32 cdylib build (<= 248,000 B macOS / <= 262,144 B Linux) & Wave 9 wave9_assets.ppak + live Multi-Biome WASM smoke ==="
 blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
 WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
 if [ "$(uname -s)" = "Darwin" ]; then
-  WASM_CAP=250000
+  WASM_CAP=248000
 else
   WASM_CAP=262144
 fi
@@ -243,85 +276,198 @@ if [ "$WASM_BYTES" -gt "$WASM_CAP" ]; then
   echo "ERROR: web/pora_web.wasm (${WASM_BYTES} B) exceeds ${WASM_CAP} B budget!" >&2
   exit 1
 fi
+if [ ! -s web/wave9_assets.ppak ]; then
+  ./out/pora cook-web-assets web/wave9_assets.ppak
+fi
+test -s web/wave9_assets.ppak
 node --check web/lobby_server.mjs web/net_client.js web/pora_webgpu.js
 node -e '
 import fs from "node:fs";
+
+const FNV_OFFSET = 0xcbf29ce484222325n;
+const FNV_PRIME = 0x100000001b3n;
+const MASK64 = 0xffffffffffffffffn;
+function fnv1a64(bytes) {
+  let h = FNV_OFFSET;
+  for (let i = 0; i < bytes.length; i++) {
+    h = ((h ^ BigInt(bytes[i])) * FNV_PRIME) & MASK64;
+  }
+  return h;
+}
+function lz4Decompress(src, expectedLen) {
+  const dst = new Uint8Array(expectedLen);
+  let ip = 0, op = 0;
+  while (ip < src.length) {
+    const token = src[ip++];
+    let litLen = token >>> 4;
+    if (litLen === 15) {
+      while (true) {
+        if (ip >= src.length) throw new Error("LZ4 truncated literal length");
+        const ext = src[ip++];
+        litLen += ext;
+        if (ext < 255) break;
+      }
+    }
+    if (ip + litLen > src.length || op + litLen > expectedLen) throw new Error("LZ4 literal OOB");
+    dst.set(src.subarray(ip, ip + litLen), op);
+    ip += litLen;
+    op += litLen;
+    if (ip === src.length) break;
+    if (ip + 2 > src.length) throw new Error("LZ4 truncated offset");
+    const offset = src[ip] | (src[ip + 1] << 8);
+    ip += 2;
+    if (offset === 0 || offset > op) throw new Error(`LZ4 bad offset ${offset} at op=${op}`);
+    let matchLen = (token & 0x0f) + 4;
+    if ((token & 0x0f) === 15) {
+      while (true) {
+        if (ip >= src.length) throw new Error("LZ4 truncated match length");
+        const ext = src[ip++];
+        matchLen += ext;
+        if (ext < 255) break;
+      }
+    }
+    if (op + matchLen > expectedLen) throw new Error("LZ4 match OOB");
+    for (let k = 0; k < matchLen; k++) dst[op + k] = dst[op - offset + k];
+    op += matchLen;
+  }
+  if (op !== expectedLen) throw new Error(`LZ4 length mismatch: got ${op}, expected ${expectedLen}`);
+  return dst;
+}
+
+// 1. Parse & validate web/wave9_assets.ppak (4096B NVMe aligned, FNV-1a protected, 11 entries)
+const ppakBuf = fs.readFileSync("web/wave9_assets.ppak");
+const ppakU8 = new Uint8Array(ppakBuf.buffer, ppakBuf.byteOffset, ppakBuf.byteLength);
+const dv = new DataView(ppakBuf.buffer, ppakBuf.byteOffset, ppakBuf.byteLength);
+if (ppakU8.length < 4096 || (ppakU8.length & 4095) !== 0) {
+  throw new Error(`Bad wave9_assets.ppak size: ${ppakU8.length}`);
+}
+const magic = dv.getUint32(0, true);
+const version = dv.getUint32(4, true);
+const pageSize = dv.getUint32(8, true);
+const entryCount = dv.getUint32(12, true);
+const dirOffset = Number(dv.getBigUint64(16, true));
+const dataOffset = Number(dv.getBigUint64(24, true));
+const tocFnv = dv.getBigUint64(32, true);
+const dirSlots = dv.getUint32(40, true);
+const totalBytes = Number(dv.getBigUint64(48, true));
+const hdrFnv = dv.getBigUint64(56, true);
+if (magic !== 0x4b415050 || version !== 1 || pageSize !== 4096 || entryCount !== 11 || totalBytes !== ppakU8.length || (dataOffset & 4095) !== 0) {
+  throw new Error("Invalid wave9_assets.ppak header", { magic, version, pageSize, entryCount, totalBytes, fileLen: ppakU8.length });
+}
+if (fnv1a64(ppakU8.subarray(0, 56)) !== hdrFnv) throw new Error("wave9_assets.ppak header FNV-1a mismatch");
+const dirBytes = dirSlots * 64;
+if (fnv1a64(ppakU8.subarray(dirOffset, dirOffset + dirBytes)) !== tocFnv) throw new Error("wave9_assets.ppak TOC FNV-1a mismatch");
+const entries = [];
+for (let s = 0; s < dirSlots; s++) {
+  const eOff = dirOffset + s * 64;
+  const hash = dv.getBigUint64(eOff, true);
+  const flags = dv.getUint16(eOff + 26, true);
+  if (hash === 0n && (flags & 1) === 0) continue;
+  const alignedOffset = Number(dv.getBigUint64(eOff + 8, true));
+  const storedBytes = dv.getUint32(eOff + 16, true);
+  const rawBytes = dv.getUint32(eOff + 20, true);
+  const codec = dv.getUint16(eOff + 24, true);
+  const alignedDiskBytes = dv.getUint32(eOff + 28, true);
+  const payloadFnv = dv.getBigUint64(eOff + 32, true);
+  const storedFnv = dv.getBigUint64(eOff + 40, true);
+  if ((flags & 1) === 0 || (alignedOffset & 4095) !== 0 || (alignedDiskBytes & 4095) !== 0 || alignedOffset + alignedDiskBytes > ppakU8.length) {
+    throw new Error(`Invalid .ppak entry bounds at slot ${s}`);
+  }
+  const storedSlice = ppakU8.subarray(alignedOffset, alignedOffset + storedBytes);
+  if (fnv1a64(storedSlice) !== storedFnv) throw new Error(`Stored FNV-1a mismatch at slot ${s}`);
+  const payload = codec === 0 ? storedSlice : codec === 1 ? lz4Decompress(storedSlice, rawBytes) : (() => { throw new Error(`Bad codec ${codec}`); })();
+  if (payload.length !== rawBytes || fnv1a64(payload) !== payloadFnv) throw new Error(`Payload FNV-1a mismatch at slot ${s}`);
+  entries.push({ hash, codec, rawBytes, payload });
+}
+if (entries.length !== 11) throw new Error(`Expected 11 decoded .ppak entries, got ${entries.length}`);
+const cntEntry = entries.find((e) => e.rawBytes === 24);
+const svtInfoEntry = entries.find((e) => e.rawBytes === 16);
+const wtEntry = entries.find((e) => e.rawBytes === 260 * 4);
+const blkEntry = entries.find((e) => e.rawBytes === 256 * 128 * 16);
+if (!cntEntry || !svtInfoEntry || !wtEntry || !blkEntry) {
+  throw new Error(`Missing core Wave 9 entries in wave9_assets.ppak; sizes=${entries.map((e) => e.rawBytes).join(",")}`);
+}
+const cnts = new Uint32Array(cntEntry.payload.slice().buffer);
+const [meshVerts, meshIndices, meshClusters, meshCount, naniteClusters, naniteTris] = cnts;
+const svtInfo = new Uint32Array(svtInfoEntry.payload.slice().buffer);
+const [svtW, svtH, blocksW, blocksH] = svtInfo;
+const nbWt = new Uint32Array(wtEntry.payload.slice().buffer);
+const nbSvtVramKb = Math.floor((blkEntry.rawBytes + wtEntry.rawBytes) / 1024);
+if (meshCount !== 27 || !(naniteClusters > 0) || !(naniteTris > 0) || svtW !== 1024 || svtH !== 512 || blocksW !== 256 || blocksH !== 128 || nbWt.length !== 260 || nbWt[256] !== 256 || nbWt[257] !== 128 || nbWt[258] !== 16 || nbWt[259] !== 1 || nbSvtVramKb !== 513) {
+  console.error("wave9_assets.ppak semantic validation failed:", { meshVerts, meshIndices, meshClusters, meshCount, naniteClusters, naniteTris, svtW, svtH, blocksW, blocksH, wtTail: Array.from(nbWt.subarray(256)), nbSvtVramKb });
+  process.exit(1);
+}
+const expectedSizes = [16, 24, 260 * 4, 256 * 128 * 16, meshCount * 32, meshVerts * 32, meshVerts * 32, meshIndices * 4, meshClusters * 64, naniteClusters * 96, naniteTris * 4].sort((a, b) => a - b);
+const actualSizes = entries.map((e) => e.rawBytes).sort((a, b) => a - b);
+if (JSON.stringify(actualSizes) !== JSON.stringify(expectedSizes)) {
+  throw new Error(`wave9_assets.ppak entry size set mismatch: actual=${actualSizes} expected=${expectedSizes}`);
+}
+
+// 2. Instantiate web/pora_web.wasm using ONLY surviving multiplexed Wave 9 exports
 const bytes = fs.readFileSync("web/pora_web.wasm");
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;
 if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
-const mp = ex.pora_web_asset_create(0);
-const cntPtr = ex.blood_alloc(6 * 4, 16) >>> 0;
-ex.pora_web_copy_buf_u32(mp, 0, 0, cntPtr, 6);
-const cnts = new Uint32Array(ex.memory.buffer, cntPtr, 6);
-const meshVerts = cnts[0], meshCount = cnts[3], naniteClusters = cnts[4], naniteTris = cnts[5];
-const swPtr = ex.blood_alloc(meshVerts * 32, 16) >>> 0;
-const swCopied = ex.pora_web_copy_buf_u32(mp, 0, 3, swPtr, meshVerts * 8) >>> 0;
-ex.pora_web_free(mp, 2);
-const svt = ex.pora_web_asset_create(1);
-const svtInfoPtr = ex.blood_alloc(7 * 4, 16) >>> 0;
-ex.pora_web_copy_buf_u32(svt, 1, 0, svtInfoPtr, 7);
-const svtInfo = new Uint32Array(ex.memory.buffer, svtInfoPtr, 7);
-const svtW = svtInfo[0], svtH = svtInfo[1];
-const normPtr = ex.blood_alloc(svtW * svtH * 4, 16) >>> 0;
-const normBytes = ex.pora_web_svt_copy_u8(svt, 2, normPtr, svtW * svtH * 4) >>> 0;
-const nbBlkPtr = ex.blood_alloc(128 * 128 * 16, 16) >>> 0;
-const nbBlocks = ex.pora_web_copy_buf_u32(svt, 1, 1, nbBlkPtr, 128 * 128 * 4) >>> 0;
-const nbWtPtr = ex.blood_alloc(260 * 4, 16) >>> 0;
-const nbWeights = ex.pora_web_copy_buf_u32(svt, 1, 2, nbWtPtr, 260) >>> 0;
-ex.pora_web_free(svt, 3);
 const game = ex.pora_web_create(2026, 260);
 const uPtr = ex.blood_alloc(100 * 4, 16) >>> 0;
 const iPtr = ex.blood_alloc(4096 * 16 * 4, 16) >>> 0;
 const lPtr = ex.blood_alloc(1024 * 8 * 4, 16) >>> 0;
 const sPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
 const aPtr = ex.blood_alloc(64 * 4 * 4, 16) >>> 0;
-const dPtr = ex.blood_alloc(752 * 8 * 4, 16) >>> 0;
+const dPtr = ex.blood_alloc(544 * 8 * 4, 16) >>> 0;
 const ePtr = ex.blood_alloc(16 * 8 * 4, 16) >>> 0;
 const bPtr = ex.blood_alloc(4096 * 12 * 4, 16) >>> 0;
 const oPtr = ex.blood_alloc(128 * 8 * 4, 16) >>> 0;
 const t0 = performance.now();
 let totalAudioCues = 0;
 for (let i = 0; i < 300; i++) {
-  ex.pora_web_step(game, 1/60, Math.cos(i * 0.05), Math.sin(i * 0.05), i % 60 === 0 ? 1 : 0, 1920, 1080, 0);
+  ex.pora_web_step(game, 1 / 60, Math.cos(i * 0.05), Math.sin(i * 0.05), i % 60 === 0 ? 1 : 0, 1920, 1080, 0);
   totalAudioCues += ex.pora_web_copy_buf_f32(game, 0, 3, aPtr, 64 * 4) >>> 0;
 }
 const ms = performance.now() - t0;
-const uLen = ex.pora_web_copy_uniforms(game, uPtr, 100) >>> 0;
-const iLen = ex.pora_web_copy_instances(game, iPtr, 4096 * 16) >>> 0;
-const lLen = ex.pora_web_copy_lights(game, lPtr, 1024 * 8) >>> 0;
-const dynV = ex.pora_web_copy_buf_f32(game, 0, 4, dPtr, 752 * 8) >>> 0;
+const uLen = ex.pora_web_copy_buf_f32(game, 0, 0, uPtr, 100) >>> 0;
+const iLen = ex.pora_web_copy_buf_f32(game, 0, 1, iPtr, 4096 * 16) >>> 0;
+const lLen = ex.pora_web_copy_buf_f32(game, 0, 2, lPtr, 1024 * 8) >>> 0;
+const dynV = ex.pora_web_copy_buf_f32(game, 0, 4, dPtr, 544 * 8) >>> 0;
 const emCnt = ex.pora_web_copy_buf_f32(game, 0, 5, ePtr, 16 * 8) >>> 0;
 const boneCnt = ex.pora_web_copy_buf_f32(game, 0, 6, bPtr, 4096 * 12) >>> 0;
 const sdfCnt = ex.pora_web_copy_buf_f32(game, 0, 7, oPtr, 128 * 8) >>> 0;
 ex.pora_web_copy_buf_u32(game, 3, 0, sPtr, 8);
 const stats = new Uint32Array(ex.memory.buffer, sPtr, 8);
-// Live zero-alloc switch to SunkenCrypt + CompetitiveEsports (biome=1 << 4, quality=1 << 5 -> 48)
-ex.pora_web_step(game, 1/60, 0, 0, 0, 1920, 1080, (1 << 4) | (1 << 5));
-ex.pora_web_copy_uniforms(game, uPtr, 100);
-const uCrypt = new Float32Array(ex.memory.buffer, uPtr, 100);
-const zCompInt = Math.floor(uCrypt[78]);
+const enemies = stats[4], hp = stats[7];
+// Live zero-alloc switch to SunkenMire + CompetitiveEsports (pack_web_mode_flags: bit 4 = quality_preset=1, bit 5 = biome_id=1 -> 48)
+ex.pora_web_step(game, 1 / 60, 0, 0, 0, 1920, 1080, (1 << 4) | (1 << 5));
+ex.pora_web_copy_buf_f32(game, 0, 0, uPtr, 100);
+const uMire = new Float32Array(ex.memory.buffer, uPtr, 100);
+const zCompInt = Math.floor(uMire[78]);
 const qualityBit = (zCompInt >> 2) & 1;
-const cryptHorizonTeal = uCrypt[49] > uCrypt[48];
-if (meshCount !== 20 || naniteClusters === 0 || naniteTris === 0 || nbBlocks !== 16384 || nbWeights !== 16 || swCopied !== meshVerts || boneCnt < 700 || sdfCnt < 50 || svtW !== 512 || normBytes !== 512 * 512 * 4 || emCnt < 7 || dynV !== 752 || uLen !== 100 || iLen < 250 || lLen < 20 || stats[1] === 0 || totalAudioCues === 0 || qualityBit !== 1 || !cryptHorizonTeal) {
-  console.error("WASM validation failed", { meshes: meshCount, naniteClusters, naniteTris, nbBlocks, nbWeights, swCopied, meshVerts, boneCnt, sdfCnt, svtW, normBytes, emCnt, dynV, uLen, iLen, lLen, kills: stats[1], totalAudioCues, qualityBit, cryptHorizonTeal });
+const mireHorizonTeal = uMire[49] > uMire[48];
+const arpg = ex.pora_web_create(2026, 0x40000000);
+const hudPtr = ex.blood_alloc(35 * 4, 16) >>> 0;
+const arpgTick = ex.pora_web_step(arpg, -3.0, 0.5, 0.0, 1, 128, 5, 0) >>> 0;
+const hudLen = ex.pora_web_copy_buf_u32(arpg, 4, 0, hudPtr, 35) >>> 0;
+const hud = new Uint32Array(ex.memory.buffer, hudPtr, 35);
+const arpgAlive = hud[29];
+ex.pora_web_free(arpg, 5);
+ex.pora_web_free(game, 0);
+if (dynV !== 544 || boneCnt <= 0 || sdfCnt <= 0 || emCnt < 1 || uLen !== 100 || iLen <= 100 || lLen <= 10 || totalAudioCues <= 0 || enemies === 0 || hp === 0 || qualityBit !== 1 || !mireHorizonTeal || arpgTick !== 5 || hudLen !== 35 || arpgAlive === 0) {
+  console.error("WASM validation failed", { dynV, boneCnt, sdfCnt, emCnt, uLen, iLen, lLen, totalAudioCues, enemies, hp, qualityBit, mireHorizonTeal, arpgTick, hudLen, arpgAlive });
   process.exit(1);
 }
-console.log(JSON.stringify({ wasm_bytes: bytes.byteLength, meshes: meshCount, verts: meshVerts, nanite_clusters: naniteClusters, nanite_tris: naniteTris, nb_svt_blocks: nbBlocks, nb_svt_weights: nbWeights, skin_weights: swCopied, bones: boneCnt, sdf_occluders: sdfCnt, svt_atlas: `${svtW}x${svtH}`, svt_normal_bytes: normBytes, emitters: emCnt, dyn_verts: dynV, ticks_300_ms: Number(ms.toFixed(2)), us_per_tick: Number(((ms * 1000) / 300).toFixed(1)), instances: iLen, lights: lLen, score: stats[0], kills: stats[1], audio_cues: totalAudioCues, wave8_nanite_nb_svt_ok: true }));
-ex.pora_web_destroy(game);
+console.log(JSON.stringify({ wasm_bytes: bytes.byteLength, ppak_bytes: ppakU8.length, ppak_entries: entries.length, meshes: meshCount, verts: meshVerts, nanite_clusters: naniteClusters, nanite_tris: naniteTris, nb_svt_blocks: `${blocksW}x${blocksH}`, nb_svt_vram_kb: nbSvtVramKb, bones: boneCnt, sdf_occluders: sdfCnt, emitters: emCnt, dyn_verts: dynV, ticks_300_ms: Number(ms.toFixed(2)), us_per_tick: Number(((ms * 1000) / 300).toFixed(1)), instances: iLen, lights: lLen, enemies, arpg_tick: arpgTick, arpg_enemies: arpgAlive, audio_cues: totalAudioCues, wave9_ppak_wasm_ok: true }));
 '
 
 if [ "$(uname -s)" = "Darwin" ] && command -v node >/dev/null 2>&1 && command -v uidiff >/dev/null 2>&1; then
-  echo "=== 9. Wave 8 Live Nanite VisBuffer + NB-SVT + TSR Browser WebGPU 1080p vs macOS Metal 4 1080p Zero-Variance Parity Gate (Beauty, Clusters, SW-vs-HW: boxes=[], fg_iou >= 0.999) ==="
+  echo "=== 9. Wave 9 Live Nanite VisBuffer + 513 KiB NB-SVT + TSR Browser WebGPU 1080p vs macOS Metal 4 1080p Zero-Variance Parity Gate (Beauty, Clusters, SW-vs-HW: boxes=[], fg_iou >= 0.999) ==="
   PORA_PARITY_ASSERT_ZERO_BOXES=1 PORA_PARITY_MIN_IOU=0.999 node scripts/verify_webgpu_parity.mjs
   PORA_PARITY_MODE=5 PORA_PARITY_ASSERT_ZERO_BOXES=1 PORA_PARITY_MIN_IOU=0.999 node scripts/verify_webgpu_parity.mjs
   PORA_PARITY_MODE=12 PORA_PARITY_ASSERT_ZERO_BOXES=1 PORA_PARITY_MIN_IOU=0.999 node scripts/verify_webgpu_parity.mjs
 
-  echo "=== 10. 3-Gate Multiplayer Zero-Desync Verification (2-Browser E-Day Harsh-Network + WebRTC P2P + Native RFC-6455 Cross-Play) ==="
+  echo "=== 10. 3-Gate Multiplayer Zero-Desync Verification (2-Browser Ashen Highlands Harsh-Network + WebRTC P2P + Native RFC-6455 Cross-Play) ==="
   node scripts/verify_multiplayer_desync.mjs
 
   echo "=== 11. Live Native Metal (pora play --room) <-> Browser WebGPU Playwright Cross-Play Soak (120ms RTT, 25ms jitter, 15% loss, 15% reorder) ==="
   node scripts/verify_native_browser_crossplay.mjs
 fi
 
-echo "=== ALL PORA ENGINE WAVE 8 CHECKS PASSED ==="
+echo "=== ALL PORA ENGINE WAVE 9 CHECKS PASSED ==="

@@ -782,7 +782,7 @@ test "Phase 7.0 level_api ABI sizes, BiomeKind, PrefabKind, and LevelSummary rou
 
     let bundle = load_ashen_highlands_default()?
     let sum = LevelSummary.from_location_bundle(.AshenHighlands, .StormDusk, W9_LOCATION_DEFAULT_SEED, bundle, 260u32)
-    assert sum.lint_passed && sum.biome == .AshenHighlands && sum.cover_count == 12u32 && sum.skyline_count >= 16u32
+    assert sum.lint_passed && sum.biome == .AshenHighlands && sum.cover_count == 12u32 && sum.skyline_count >= 12u32
     assert sum.reachable_landmarks == 3u16 && sum.total_landmarks == 3u16 && sum.enemy_spawn_count == 260u32
 
     // 6. RenderQualityPreset round-trips & bit-exact Wave 6 reserved0.z backwards compatibility

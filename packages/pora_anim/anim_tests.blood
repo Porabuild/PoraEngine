@@ -47,9 +47,9 @@ test "w9_dual_quat_exp_log_and_16_12_joint_skeletons_bind_identity" {
         }
     }
 
-    // 3. Brimstone Colossus is 4.2m tall & weapon socket world transform tracks arm rotation rigidly
+    // 3. Brimstone Colossus is 4.4m tall & weapon socket world transform tracks arm rotation rigidly
     let boss = pora_anim.Skeleton.brimstone_colossus()
-    assert std.f32.abs(boss.mesh_scale.y - 4.20f32) < 1.0e-4f32
+    assert std.f32.abs(boss.mesh_scale.y - 4.40f32) < 1.0e-4f32
 
     let hero = pora_anim.Skeleton.wave9_hero()
     let hp = pora_anim.SkeletonPose.new(hero)

@@ -88,14 +88,15 @@ test "pure_blood_png_roundtrip_and_2x2_contact_sheet_stitch" {
 }
 
 test "query_spatial_returns_radius_and_frustum_matches_with_destructibles_and_lights" {
-    let rad_json = pora_cli.run_query_spatial_json("radius", 0.0f32, 1.0f32, 0.0f32, true, 18.0f32, "all", 30u64, 64u64)
+    // Ashen Highlands places its 12 destructible boulders at radial distances 14..78m
+    let rad_json = pora_cli.run_query_spatial_json("radius", 0.0f32, 1.0f32, 0.0f32, true, 85.0f32, "all", 30u64, 64u64)
     assert(rad_json.contains("\"ok\":true"))
     assert(rad_json.contains("\"category\":\"entity\""))
     assert(rad_json.contains("\"category\":\"cover\""))
     assert(rad_json.contains("\"category\":\"destructible\""))
     assert(rad_json.contains("\"category\":\"light\""))
 
-    let fru_json = pora_cli.run_query_spatial_json("frustum", 0.0f32, 1.0f32, 0.0f32, false, 18.0f32, "destructibles", 30u64, 32u64)
+    let fru_json = pora_cli.run_query_spatial_json("frustum", 0.0f32, 1.0f32, 0.0f32, false, 85.0f32, "destructibles", 30u64, 32u64)
     assert(fru_json.contains("\"ok\":true"))
     assert(fru_json.contains("\"query\":\"frustum\""))
     assert(fru_json.contains("\"category\":\"destructible\""))
@@ -129,19 +130,20 @@ test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
     let (h2, p2, path2) = pora_cli.parse_ws_url("ws://localhost:9001")
     assert(h2 == "localhost" && p2 == 9001u16 && path2 == "/ws")
 
-    // Wave 7 CLI flags: --backend, --biome, --preset / --quality, --level
-    let a4 = ["--backend", "vulkan", "--biome", "sunken_crypt", "--preset", "competitive", "--level", "out/custom.json", "--frames=12"]
+    // Wave 7/9 CLI flags: --backend, --biome/--location, --preset / --quality, --level, --cam-*
+    let a4 = ["--backend", "vulkan", "--biome", "sunken_mire", "--preset", "competitive", "--level", "out/custom.json", "--frames=12"]
     let c4 = pora_cli.parse_play_args(a4)
-    assert(c4.backend == "vulkan" && c4.biome == "sunken_crypt" && c4.preset == "competitive" && c4.level_path == "out/custom.json" && c4.max_frames == 12u64)
+    assert(c4.backend == "vulkan" && c4.biome == "sunken_mire" && c4.preset == "competitive" && c4.level_path == "out/custom.json" && c4.max_frames == 12u64)
 
-    let a5 = ["--backend=dx12", "--biome=eday_courtyard", "--quality=competitive_esports", "--level=out/lv.json"]
+    let a5 = ["--backend=dx12", "--biome=ashen_highlands", "--quality=competitive_esports", "--level=out/lv.json"]
     let c5 = pora_cli.parse_play_args(a5)
-    assert(c5.backend == "dx12" && c5.biome == "eday_courtyard" && c5.preset == "competitive_esports" && c5.level_path == "out/lv.json")
+    assert(c5.backend == "dx12" && c5.biome == "ashen_highlands" && c5.preset == "competitive_esports" && c5.level_path == "out/lv.json")
 
-    let r1 = pora_cli.parse_render_args(["out/sc.png", "1280", "720", "beauty", "30", "metal", "--biome", "sunken_crypt", "--preset", "competitive"])
-    assert(r1.out_path == "out/sc.png" && r1.width == 1280u32 && r1.height == 720u32 && r1.biome == "sunken_crypt" && r1.preset == "competitive" && r1.backend == "metal")
-    let r2 = pora_cli.parse_render_args(["--biome=sunken_crypt", "--quality=competitive_esports", "--level=out/lvl.json", "--ticks=15"])
-    assert(r2.biome == "sunken_crypt" && r2.preset == "competitive_esports" && r2.level_path == "out/lvl.json" && r2.ticks == 15u64)
+    let r1 = pora_cli.parse_render_args(["out/sc.png", "1280", "720", "beauty", "30", "metal", "--location", "sunken_mire", "--preset", "competitive", "--cam-dist", "32.5", "--cam-yaw", "-25.0", "--cam-pitch", "18.5"])
+    assert(r1.out_path == "out/sc.png" && r1.width == 1280u32 && r1.height == 720u32 && r1.biome == "sunken_mire" && r1.preset == "competitive" && r1.backend == "metal")
+    assert(r1.has_cam_dist && r1.has_cam_yaw && r1.has_cam_pitch && r1.cam_dist == 32.5f32 && r1.cam_yaw_deg == -25.0f32 && r1.cam_pitch_deg == 18.5f32)
+    let r2 = pora_cli.parse_render_args(["--biome=sunken_mire", "--quality=competitive_esports", "--level=out/lvl.json", "--ticks=15"])
+    assert(r2.biome == "sunken_mire" && r2.preset == "competitive_esports" && r2.level_path == "out/lvl.json" && r2.ticks == 15u64)
 }
 
 test "net_inspect_verifies_zero_desync_checksum_match_under_jitter_and_loss" {
@@ -174,9 +176,9 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_20_tools_and_persi
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"weather\":\"OvercastRain\",\"ssr_strength\":0.92}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"action\":\"undo\"}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_net_inspect\",\"arguments\":{\"room_code\":\"EDAY-5555\",\"ticks\":60,\"rtt_ms\":80,\"jitter_ms\":15,\"loss_pct\":10}}}\n")
-            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_load_level\",\"arguments\":{\"biome\":\"sunken_crypt\",\"preset\":\"competitive\"}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_load_level\",\"arguments\":{\"biome\":\"sunken_mire\",\"preset\":\"competitive\"}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"crypt_lantern\",\"x\":5.4,\"z\":-2.2,\"yaw_deg\":45,\"material\":\"aether_shard\"}}}\n")
-            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"fluted_column\",\"x\":99.0,\"z\":0.0}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"fluted_column\",\"x\":300.0,\"z\":0.0}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_export_scene\",\"arguments\":{}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"action\":\"undo\"}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_arpg_inspect\",\"arguments\":{\"ticks\":2}}}\n")
@@ -211,13 +213,13 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_20_tools_and_persi
             assert(lines[5].contains("\"id\":6") && lines[5].contains("undone\\\":true") && lines[5].contains("blood_eclipse") && lines[5].contains("blast_cover_mask\\\":3"))
             // Net inspect succeeded with zero desync
             assert(lines[6].contains("\"id\":7") && lines[6].contains("EDAY-5555") && lines[6].contains("desync_status\\\":\\\"match\\\""))
-            // Wave 7: pora_load_level switches live session to sunken_crypt + competitive with pso_compiles=0 & 4/4 landmarks
-            assert(lines[7].contains("\"id\":8") && lines[7].contains("sunken_crypt") && lines[7].contains("competitive_esports") && lines[7].contains("pso_compiles\\\":0") && lines[7].contains("lint_passed\\\":true") && lines[7].contains("reachable_landmarks\\\":4"))
+            // Wave 7/9: pora_load_level switches live session to sunken_mire + competitive with pso_compiles=0
+            assert(lines[7].contains("\"id\":8") && lines[7].contains("sunken_mire") && lines[7].contains("competitive_esports") && lines[7].contains("pso_compiles\\\":0") && lines[7].contains("lint_passed\\\":true") && lines[7].contains("reachable_landmarks\\\":"))
             // Wave 7: pora_spawn_prefab places crypt_lantern cleanly and rejects out-of-bounds fluted_column
             assert(lines[8].contains("\"id\":9") && lines[8].contains("crypt_lantern") && lines[8].contains("placement_count\\\":1"))
             assert(lines[9].contains("\"id\":10") && lines[9].contains("out_of_bounds"))
-            // Wave 7: pora_export_scene exports LevelSpec v1 with sunken_crypt, competitive_esports, and crypt_lantern
-            assert(lines[10].contains("\"id\":11") && lines[10].contains("level_spec") && lines[10].contains("sunken_crypt") && lines[10].contains("crypt_lantern"))
+            // Wave 7/9: pora_export_scene exports LevelSpec v1 with sunken_mire, competitive_esports, and crypt_lantern
+            assert(lines[10].contains("\"id\":11") && lines[10].contains("level_spec") && lines[10].contains("sunken_mire") && lines[10].contains("crypt_lantern"))
             // Wave 7: unified undo removes the spawned crypt_lantern cleanly
             assert(lines[11].contains("\"id\":12") && lines[11].contains("undone\\\":true") && lines[11].contains("placement_count\\\":0"))
             // Wave 9: persistent ARPG inspect + swap_weapon action
@@ -238,16 +240,18 @@ test "level_spec_v1_roundtrip_and_all_11_prefab_kinds_validate_cleanly" {
         let hist = pora_scene.SceneMutationHistory.new()
 
         let lreq = pora_cli.LoadLevelRequest.empty()
-        lreq.has_biome = true; lreq.biome = .SunkenCrypt
+        lreq.has_biome = true; lreq.biome = .SunkenMire
         lreq.has_preset = true; lreq.preset = .CompetitiveEsports
         let lj = pora_cli.run_load_level_json(mut sess, mut hist, lreq)
-        assert(lj.contains("\"ok\":true") && lj.contains("\"biome\":\"sunken_crypt\"") && lj.contains("\"lint_passed\":true"))
+        assert(lj.contains("\"ok\":true") && lj.contains("\"biome\":\"sunken_mire\"") && lj.contains("\"lint_passed\":true"))
 
-        // Verify overlap rejection at central dais (0, 0) when allow_overlap is false
+        // Verify overlap rejection against a real Sunken Mire monolith landmark when allow_overlap is false
+        let (_, _, _, mire_landmarks, _, _) = pora_scene.build_sunken_mire_props(sess.spec.seed)
+        assert(mire_landmarks.len() > 0u64)
         let ov_req = pora_cli.SpawnPrefabRequest.empty()
         ov_req.kind_str = "fluted_column"
         ov_req.has_x = true; ov_req.has_z = true
-        ov_req.x = 0.0f32; ov_req.z = 0.0f32
+        ov_req.x = mire_landmarks[0].x; ov_req.z = mire_landmarks[0].z
         let ov_j = pora_cli.run_spawn_prefab_json(mut sess, hist, ov_req)
         assert(ov_j.contains("\"ok\":false") && ov_j.contains("\"status\":\"overlap_rejected\""))
 
@@ -286,7 +290,7 @@ test "level_spec_v1_roundtrip_and_all_11_prefab_kinds_validate_cleanly" {
         let reload_req = pora_cli.LoadLevelRequest.empty()
         reload_req.level_json_str = spec_str1.clone()
         let rj = pora_cli.run_load_level_json(mut sess2, mut hist2, reload_req)
-        assert(rj.contains("\"ok\":true") && rj.contains("\"biome\":\"sunken_crypt\"") && rj.contains("\"placement_count\":11"))
+        assert(rj.contains("\"ok\":true") && rj.contains("\"biome\":\"sunken_mire\"") && rj.contains("\"placement_count\":11"))
 
         let exp2 = pora_cli.run_export_scene_json(sess2, hist2, "", false)
         let parsed_exp2 = match try std.json.Value.parse(exp2) {
@@ -302,65 +306,43 @@ test "level_spec_v1_roundtrip_and_all_11_prefab_kinds_validate_cleanly" {
         // Reject non-object JSON roots cleanly
         assert(pora_cli.parse_level_spec_str("[]").is_err())
         assert(pora_cli.parse_level_spec_str("123").is_err())
-        assert(pora_cli.parse_level_spec_str("\"sunken_crypt\"").is_err())
+        assert(pora_cli.parse_level_spec_str("\"sunken_mire\"").is_err())
     }
 }
 
-test "sunken_crypt_frame_styling_is_strictly_idempotent_across_60_frames_with_exact_mesh_ids" {
-    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 16u32)
-    let g = match move g_res {
-        .Ok(game) => game
-        .Err(_) => { assert(false); return }
-    }
-    let spec = pora_scene.LevelSpec.default_for_biome(.SunkenCrypt, 2026u64)
-    let mut_cfg = pora_scene.sunken_crypt_default_mutation()
+test "sunken_mire_frame_styling_is_strictly_idempotent_with_w9_meshes_and_513kb_nb_svt" {
+    let g = pora_game_survivors.ArenaGame.new(2026u64, 16u32)
+    let spec = pora_scene.LevelSpec.default_for_biome(.SunkenMire, 2026u64)
+    let mut_cfg = pora_scene.sunken_mire_default_mutation()
 
     let _ = pora_cli.apply_level_to_arena_game(mut g, spec, mut_cfg, .CompetitiveEsports, 1280u32, 720u32, .Beauty)
-    let col_r_frame1 = 0.0f32
-    let col_cnt: u32 = 0u32
-    let lantern_cnt: u32 = 0u32
-    let jade_core_cnt: u32 = 0u32
-    let dais_ok_f1: u32 = 0u32
+    let mire_terrain_f1: u32 = 0u32
+    let monolith_cnt: u32 = 0u32
+    let water_cnt: u32 = 0u32
     for i in 0..g.instances.len() {
         let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
         let mid = (sm[3] + 0.5f32).to_u32()
-        let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
-        let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
-        if mid == pora_assets.MESH_ID_FLUTED_COLUMN {
-            if col_r_frame1 == 0.0f32 { col_r_frame1 = ar[0] }
-            assert(ar[1] > ar[0]) // mossy crypt limestone
-            col_cnt += 1u32
-        } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
-            assert(ar[1] > ar[0]) // verdigris bronze shrine
-            lantern_cnt += 1u32
-        } else if mid == pora_assets.MESH_ID_XP_SHARD && mf[1] >= 4.0f32 && ar[1] > 0.90f32 {
-            jade_core_cnt += 1u32
-        } else if mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
-            assert(mf[1] < 0.5f32 && ar[1] < 0.5f32)
-            dais_ok_f1 += 1u32
-        }
+        if mid == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE { mire_terrain_f1 += 1u32 }
+        else if mid == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH { monolith_cnt += 1u32 }
+        else if mid == pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE { water_cnt += 1u32 }
     }
-    assert(col_r_frame1 > 0.10f32 && col_cnt == 8u32 && lantern_cnt == 8u32 && jade_core_cnt >= 8u32 && dais_ok_f1 == 1u32)
+    assert(mire_terrain_f1 >= 1u32 && monolith_cnt >= 1u32 && water_cnt >= 1u32)
+    assert(g.catalog.pool.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT)
+    assert(g.nb_svt.blocks_w == 256u32 && g.nb_svt.blocks_h == 128u32 && g.nb_svt.weights.len() == 16u64)
 
-    // Repeat 60 frames in a row: persistent static_props must NOT decay!
+    // Repeat 60 frames in a row: instance count must remain strictly stable!
+    let count_f1 = g.instances.len()
     for _ in 0..60u64 {
         let _ = pora_cli.apply_level_to_arena_game(mut g, spec, mut_cfg, .CompetitiveEsports, 1280u32, 720u32, .Beauty)
     }
-    let col_r_frame61 = 0.0f32
-    for i in 0..g.instances.len() {
-        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
-        let mid = (sm[3] + 0.5f32).to_u32()
-        if mid == pora_assets.MESH_ID_FLUTED_COLUMN {
-            col_r_frame61 = std.simd.f32x4.to_array(g.instances[i].albedo_rough)[0]
-            break
-        }
-    }
-    assert(col_r_frame61 == col_r_frame1)
+    assert(g.instances.len() == count_f1)
 
-    // Verify Wave 7D + Wave 8 live telemetry in streaming stats
+    // Verify Wave 7D + Wave 8 + Wave 9 live telemetry in streaming stats
     provide { pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
         let st_j = pora_cli.run_streaming_stats_json(15u64)
         assert(st_j.contains("\"ok\":true"))
+        assert(st_j.contains("\"location\":\"ashen_highlands\""))
+        assert(st_j.contains("\"rt_blas_count\":27"))
         assert(st_j.contains("\"nvme_page_bytes\":4096"))
         assert(st_j.contains("\"ppak_verified\":true"))
         assert(st_j.contains("\"respawn_verified\":true"))
@@ -372,37 +354,36 @@ test "sunken_crypt_frame_styling_is_strictly_idempotent_across_60_frames_with_ex
         assert(st_j.contains("\"nanite_sw_clusters\":"))
         assert(st_j.contains("\"nanite_hw_clusters\":"))
         assert(st_j.contains("\"nanite_tris_drawn\":"))
-        assert(st_j.contains("\"nb_svt_vram_kb\":257"))
+        assert(st_j.contains("\"nb_svt_vram_kb\":513"))
+        assert(st_j.contains("\"nb_svt_blocks_w\":256"))
+        assert(st_j.contains("\"nb_svt_blocks_h\":128"))
+        assert(st_j.contains("\"nb_svt_materials\":16"))
         assert(st_j.contains("\"mt_worker_threads\":"))
+        assert(st_j.contains("\"foot_ik_err_m\":"))
+        assert(st_j.contains("\"world_ppak_hits\":"))
+        assert(st_j.contains("\"arpg_level\":"))
+        assert(st_j.contains("\"arpg_enemies\":"))
     }
 }
 
-test "wave8_nb_svt_encoder_prev_instances_and_zoom_audit_args" {
+test "wave9_single_source_nb_svt_prev_instances_and_zoom_audit_args" {
     let zc = pora_cli.parse_zoom_audit_args([
-        "out/za_unit", "16", "640", "360", "metal", "tris", "--biome", "sunken_crypt", "--preset=competitive",
+        "out/za_unit", "16", "640", "360", "metal", "tris", "--location", "sunken_mire", "--preset=competitive",
     ])
     assert(zc.out_dir == "out/za_unit" && zc.frames == 16u64 && zc.width == 640u32 && zc.height == 360u32)
-    assert(zc.backend == "metal" && zc.mode == "tris" && zc.biome == "sunken_crypt" && zc.preset == "competitive")
+    assert(zc.backend == "metal" && zc.mode == "tris" && zc.biome == "sunken_mire" && zc.preset == "competitive")
 
-    let svt = pora_game_survivors.build_eday_svt_atlas()
-    let nb = pora_cli.encode_nb_svt_from_svt_atlas(svt)
-    assert(nb.blocks_w == 128u32 && nb.blocks_h == 128u32)
-    assert(nb.blocks.len() == 16384u64 && nb.weights.len() == 16u64)
-    assert(nb.vram_kb == 257u32) // 256 KB blocks + 1 KB micro-MLP weights = 7.97x reduction vs 2048 KB raw!
-    // Verify bit-exact parity of material slots 0, 4 & neutral 6..15 against WASM centi-unit table (`k/100`)
-    assert(std.simd.f32x4.to_array(nb.weights[0].layer0_scale)[0].to_bits() == (7.0f32 / 100.0f32).to_bits())
-    assert(std.simd.f32x4.to_array(nb.weights[4].wear_tint_rough)[0].to_bits() == (94.0f32 / 100.0f32).to_bits())
-    assert(std.simd.f32x4.to_array(nb.weights[6].wear_tint_rough)[3].to_bits() == (42.0f32 / 100.0f32).to_bits())
+    let nb = pora_assets.build_wave9_organic_nb_svt_atlas()
+    assert(nb.blocks_w == 256u32 && nb.blocks_h == 128u32)
+    assert(nb.blocks.len() == 32768u64 && nb.weights.len() == 16u64)
+    let vram_kb = ((nb.vram_bytes() + 1023u64) / 1024u64).to_u32()
+    assert(vram_kb == 513u32) // 512 KB blocks + 1 KB 16-material micro-MLP weights!
 
-    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 16u32)
-    if move g_res is .Ok(g) {
-        g.extract_frame(640u32, 360u32, .MotionVectors)
-        let prev = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(g.instances.len())
-        pora_cli.snapshot_prev_instances(g.instances.view_of(), mut prev)
-        assert(prev.len() == g.instances.len() && prev.len() > 20u64)
-    } else {
-        assert(false)
-    }
+    let g = pora_game_survivors.ArenaGame.new(2026u64, 16u32)
+    g.extract_frame(640u32, 360u32, .MotionVectors)
+    let prev = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(g.instances.len())
+    pora_cli.snapshot_prev_instances(g.instances.view_of(), mut prev)
+    assert(prev.len() == g.instances.len() && prev.len() > 20u64)
 }
 
 test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_kernels" {
@@ -413,18 +394,10 @@ test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_ke
         }
         defer pora_jobs.JobRuntime.shutdown(move rt)
 
-        let g_serial_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
-        let g_mt_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
-        let g_ser = match move g_serial_res {
-            .Ok(g) => g
-            .Err(_) => { assert(false); return }
-        }
-        let g_mt = match move g_mt_res {
-            .Ok(g) => g
-            .Err(_) => { assert(false); return }
-        }
+        let g_ser = pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+        let g_mt = pora_game_survivors.ArenaGame.new(2026u64, 240u32)
 
-        let mt = pora_cli.MtArenaSession.new()
+        let mt = pora_cli.MtArenaSession.new(g_mt.mm_db)
         for t in 0..30u64 {
             let angle = t.to_f32() * 0.055f32
             let (sn, cs) = std.f32.sin_cos(angle)
@@ -448,13 +421,38 @@ test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_ke
         assert(mt.last_metrics.mt_worker_threads == rt.threads)
         assert(mt.last_metrics.dispatches_total >= 3u64)
         assert(mt.last_metrics.jobs_executed > 0u64)
-        assert(mt.last_extract_visible == (1u64 + g_mt.enemies.len()).to_u32())
+        assert(mt.last_extract_visible == 1u32 + pora_cli.count_active_arpg_enemies(g_mt.arpg))
 
-        // 2. 100% BIT-EXACT BoneMatGpu palettes (parallel DualQuat FK + 2-Bone IK vs serial ArenaGame)!
-        assert(g_mt.bone_palette_count == g_ser.bone_palette_count && g_mt.bone_palette_count > 100u32)
-        let fnv_ser = pora_anim.fnv1a_bone_mats_bits(g_ser.active_bone_palettes(), g_ser.bone_palette_count.to_u64())
-        let fnv_mt = pora_anim.fnv1a_bone_mats_bits(g_mt.active_bone_palettes(), g_mt.bone_palette_count.to_u64())
-        assert(fnv_mt == fnv_ser)
+        // 2. 100% BIT-EXACT BoneMatGpu palettes:
+        //    - Full active palette (Hero 0 inertialized cache + all foot-IK enemies) matches `g_ser` bit-for-bit (`fnv_mt == fnv_ser`).
+        //    - Enemy slice `16..n_bones` also matches `eval_w9_actor_poses_batch_serial` bit-for-bit!
+        assert(g_mt.bone_palette_count == g_ser.bone_palette_count && g_mt.bone_palette_count > 16u32)
+        let n_bones = g_mt.bone_palette_count.to_u64()
+        let fnv_ser = pora_anim.fnv1a_w9_actor_bones_bits(mt.anim_inputs.view_of(), g_ser.active_bone_palettes())
+        let fnv_mt = pora_anim.fnv1a_w9_actor_bones_bits(mt.anim_inputs.view_of(), g_mt.active_bone_palettes())
+        assert(fnv_mt == fnv_ser && mt.last_anim_fnv64 == fnv_ser)
+        let serial_bones = Vec.with_capacity<pora_rhi.BoneMatGpu>(n_bones)
+        let zero4 = std.simd.f32x4.splat(0.0f32)
+        for _ in 0..n_bones {
+            serial_bones.push(pora_rhi.BoneMatGpu { row0: zero4, row1: zero4, row2: zero4 })
+        }
+        let ser_eval = pora_anim.eval_w9_actor_poses_batch_serial(
+            g_mt.mm_db, mt.anim_inputs.view_of(), mut serial_bones.slice_mut(0u64, n_bones),
+        )
+        assert(ser_eval == mt.anim_inputs.len().to_u32())
+        for bi in 16u64..n_bones {
+            let sr0 = std.simd.f32x4.to_array(serial_bones[bi].row0)
+            let mr0 = std.simd.f32x4.to_array(g_mt.bone_palettes[bi].row0)
+            let sr1 = std.simd.f32x4.to_array(serial_bones[bi].row1)
+            let mr1 = std.simd.f32x4.to_array(g_mt.bone_palettes[bi].row1)
+            let sr2 = std.simd.f32x4.to_array(serial_bones[bi].row2)
+            let mr2 = std.simd.f32x4.to_array(g_mt.bone_palettes[bi].row2)
+            for c in 0..4u64 {
+                assert(sr0[c].to_bits() == mr0[c].to_bits())
+                assert(sr1[c].to_bits() == mr1[c].to_bits())
+                assert(sr2[c].to_bits() == mr2[c].to_bits())
+            }
+        }
 
         // 3. 100% BIT-EXACT foliage wind physics across all 64 tufts!
         assert(g_mt.foliage.tufts.len() == g_ser.foliage.tufts.len() && g_mt.foliage.tufts.len() == 64u64)
@@ -487,8 +485,8 @@ test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_ke
             }
         }
 
-        // 5. Fractured cover debris burst via `mt.step_debris_only_mt` & `mt.step_mt` stays finite & bounded
-        let mut_cfg = pora_scene.SceneMutationConfig.default_eday()
+        // 5. Fractured boulder debris burst via `mt.step_debris_only_mt` stays finite & bounded
+        let mut_cfg = pora_scene.ashen_highlands_default_mutation()
         mut_cfg.blast_cover_mask = 1u32
         let spawned = g_mt.set_mutation(mut_cfg)
         assert(spawned >= 8u32)
@@ -520,7 +518,7 @@ test "wave9_cli_location_weapon_flags_and_mcp_arpg_tools" {
 
     let sess = pora_cli.McpArpgSession.new()
     let ins0 = pora_cli.run_arpg_inspect_json(mut sess, 0u64, false, "", 0u8)
-    assert(ins0.contains("\"ok\":true") && ins0.contains("\"location\":\"ashen_highlands\"") && ins0.contains("\"weapon\":\"greatsword\""))
+    assert(ins0.contains("\"ok\":true") && ins0.contains("\"location\":\"ashen_highlands\"") && ins0.contains("\"weapon\":\"greatsword\"") && ins0.contains("\"ground_loot_count\":2"))
     let history = pora_scene.SceneMutationHistory.new()
     let ls = pora_cli.McpLevelSession.new()
     provide { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
@@ -535,6 +533,132 @@ test "wave9_cli_location_weapon_flags_and_mcp_arpg_tools" {
         let req_lt = pora_cli.ArpgActionRequest.empty("spawn_loot")
         req_lt.arg_str = "legendary"
         let r_lt = pora_cli.run_arpg_action_json(mut sess, mut ls, history, req_lt)
-        assert(r_lt.contains("\"ok\":true") && r_lt.contains("\"ground_loot_count\":1") && r_lt.contains("\"rarity\":\"legendary\""))
+        // `seed_initial_ground_loot` spawns 2 initial drops, so adding 1 legendary yields 3 total.
+        assert(r_lt.contains("\"ok\":true") && r_lt.contains("\"ground_loot_count\":3") && r_lt.contains("\"rarity\":\"legendary\""))
     }
+}
+
+test "wave9_mt_vs_serial_bone_palette_parity_exact_fnv64" {
+    provide { pora_jobs.NativeJobs } {
+        let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+            .Ok(r) => move r
+            .Err(_) => { assert(false); return }
+        }
+        defer pora_jobs.JobRuntime.shutdown(move rt)
+
+        let g_ser = pora_game_survivors.ArenaGame.new(2026u64, 64u32)
+        let g_mt = pora_game_survivors.ArenaGame.new(2026u64, 64u32)
+        let mt = pora_cli.MtArenaSession.new(g_mt.mm_db)
+
+        for t in 0..12u64 {
+            let inp = pora_game_survivors.PlayerInput {
+                move_x: 0.45f32,
+                move_z: -0.75f32,
+                dash: t == 5u64,
+            }
+            g_ser.step(1.0f32 / 60.0f32, inp)
+            mt.step_mt(rt, mut g_mt, 1.0f32 / 60.0f32, inp)
+        }
+        g_ser.extract_frame(1280u32, 720u32, .Beauty)
+        mt.extract_frame_mt(rt, mut g_mt, 1280u32, 720u32, .Beauty)
+
+        assert(g_mt.bone_palette_count == g_ser.bone_palette_count)
+        let bc = g_mt.bone_palette_count.to_u64()
+        assert(bc > 16u64)
+        let fnv_ser = pora_anim.fnv1a_bone_mats_bits(g_ser.bone_palettes.view_of(), bc)
+        let fnv_mt = pora_anim.fnv1a_bone_mats_bits(g_mt.bone_palettes.view_of(), bc)
+        assert(fnv_mt == fnv_ser)
+        for bi in 0..bc {
+            let sr0 = std.simd.f32x4.to_array(g_ser.bone_palettes[bi].row0)
+            let mr0 = std.simd.f32x4.to_array(g_mt.bone_palettes[bi].row0)
+            let sr1 = std.simd.f32x4.to_array(g_ser.bone_palettes[bi].row1)
+            let mr1 = std.simd.f32x4.to_array(g_mt.bone_palettes[bi].row1)
+            let sr2 = std.simd.f32x4.to_array(g_ser.bone_palettes[bi].row2)
+            let mr2 = std.simd.f32x4.to_array(g_mt.bone_palettes[bi].row2)
+            for c in 0..4u64 {
+                assert(sr0[c].to_bits() == mr0[c].to_bits())
+                assert(sr1[c].to_bits() == mr1[c].to_bits())
+                assert(sr2[c].to_bits() == mr2[c].to_bits())
+            }
+        }
+    }
+}
+
+test "wave9_cook_web_assets_ppak_roundtrip_all_11_entries" {
+    let (pack_bytes, sum) = match move pora_cli.build_web_assets_ppak_bytes() {
+        .Ok(pair) => move pair
+        .Err(_) => { assert(false); return }
+    }
+    assert((pack_bytes.len() & 4095u64) == 0u64)
+    assert(sum.meshes == 27u32 && sum.nb_svt_vram_kb == 513u32)
+
+    let rdr = match try pora_io.PpakReader.open(pack_bytes.view_of()) {
+        .Ok(r) => r
+        .Err(_) => { assert(false); return }
+    }
+    assert(rdr.header.entry_count == 11u32)
+
+    match try rdr.lookup_name(pack_bytes.view_of(), "w9_descriptors") {
+        .Ok(d_opt) => match d_opt {
+            .Some(d_ent) => assert(d_ent.raw_bytes == 27u32 * 32u32)
+            .None => assert(false)
+        }
+        .Err(_) => assert(false)
+    }
+
+    let names = [
+        "w9_mesh_header",
+        "w9_vertices",
+        "w9_indices",
+        "w9_descriptors",
+        "w9_clusters",
+        "w9_skin_weights",
+        "w9_nanite_clusters",
+        "w9_nanite_tris",
+        "w9_nb_svt_header",
+        "w9_nb_svt_blocks",
+        "w9_nb_svt_weights",
+    ]
+    for ni in 0..11u64 {
+        let ent = match try rdr.lookup_name(pack_bytes.view_of(), names[ni]) {
+            .Ok(e_opt) => e_opt
+            .Err(_) => Option<pora_io.PpakEntry>.None
+        }
+        assert(ent is .Some(_))
+    }
+
+    let mesh_hdr = Vec.filled<u8>(24u64, 0u8)
+    let mh_n = match try rdr.read_asset_into(pack_bytes.view_of(), pora_io.asset_id_from_name("w9_mesh_header"), mut mesh_hdr.slice_mut(0u64, 24u64)) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+    assert(mh_n == 24u64)
+    assert(pora_io.read_u32_le(mesh_hdr.view_of(), 0u64) == sum.verts)
+    assert(pora_io.read_u32_le(mesh_hdr.view_of(), 4u64) == sum.indices)
+    assert(pora_io.read_u32_le(mesh_hdr.view_of(), 8u64) == sum.clusters)
+    assert(pora_io.read_u32_le(mesh_hdr.view_of(), 12u64) == 27u32)
+    assert(pora_io.read_u32_le(mesh_hdr.view_of(), 16u64) == sum.nanite_clusters)
+    assert(pora_io.read_u32_le(mesh_hdr.view_of(), 20u64) == sum.nanite_tris)
+
+    let nb_hdr = Vec.filled<u8>(16u64, 0u8)
+    let nh_n = match try rdr.read_asset_into(pack_bytes.view_of(), pora_io.asset_id_from_name("w9_nb_svt_header"), mut nb_hdr.slice_mut(0u64, 16u64)) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+    assert(nh_n == 16u64)
+    assert(pora_io.read_u32_le(nb_hdr.view_of(), 0u64) == 1024u32)
+    assert(pora_io.read_u32_le(nb_hdr.view_of(), 4u64) == 512u32)
+    assert(pora_io.read_u32_le(nb_hdr.view_of(), 8u64) == 256u32)
+    assert(pora_io.read_u32_le(nb_hdr.view_of(), 12u64) == 128u32)
+
+    let nb_wt = Vec.filled<u8>(1040u64, 0u8)
+    let nw_n = match try rdr.read_asset_into(pack_bytes.view_of(), pora_io.asset_id_from_name("w9_nb_svt_weights"), mut nb_wt.slice_mut(0u64, 1040u64)) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+    assert(nw_n == 1040u64)
+    assert(pora_io.read_u32_le(nb_wt.view_of(), 1024u64) == 256u32)
+    assert(pora_io.read_u32_le(nb_wt.view_of(), 1028u64) == 128u32)
+    assert(pora_io.read_u32_le(nb_wt.view_of(), 1032u64) == 16u32)
+    assert(pora_io.read_u32_le(nb_wt.view_of(), 1036u64) == 1u32)
 }

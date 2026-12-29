@@ -6,9 +6,9 @@ namespace pora_cli
 
 pub fn parse_location_any(s: str) -> Option<u32> {
     let t = s.trim()
-    if t == "ashen_highlands" || t == "AshenHighlands" || t == "highlands" || t == "ashen" || t == "eday_courtyard" || t == "EdayCourtyard" || t == "cathedral" || t == "0" {
+    if t == "ashen_highlands" || t == "AshenHighlands" || t == "highlands" || t == "ashen" || t == "0" {
         .Some(pora_math.BIOME_ASHEN_HIGHLANDS)
-    } else if t == "sunken_mire" || t == "SunkenMire" || t == "mire" || t == "obsidian_mire" || t == "sunken_obsidian_mire" || t == "sunken_crypt" || t == "SunkenCrypt" || t == "crypt" || t == "1" {
+    } else if t == "sunken_mire" || t == "SunkenMire" || t == "mire" || t == "obsidian_mire" || t == "sunken_obsidian_mire" || t == "1" {
         .Some(pora_math.BIOME_SUNKEN_MIRE)
     } else {
         .None
@@ -20,7 +20,7 @@ pub fn location_canonical_name(biome_id: u32) -> str {
 }
 
 pub fn location_to_biome_kind(biome_id: u32) -> pora_scene.BiomeKind {
-    if biome_id == pora_math.BIOME_SUNKEN_MIRE { .SunkenCrypt } else { .EdayCourtyard }
+    if biome_id == pora_math.BIOME_SUNKEN_MIRE { .SunkenMire } else { .AshenHighlands }
 }
 
 pub fn parse_weapon_any(s: str) -> Option<u8> {
@@ -249,8 +249,14 @@ priv fn build_arpg_state_json(sess: McpArpgSession, player_id: u8) -> str {
     let h = s.heroes[pid.to_u64()]
     let cs = s.checksum_u64()
     let cs_hex = format_hex_u64(cs)
-    let ground_y = pora_math.terrain_height(s.active_biome, h.x, h.z)
-    let foot_ik_err_m = std.f32.abs(h.y - ground_y)
+    let skel = pora_anim.Skeleton.wave9_hero()
+    let pose = pora_anim.SkeletonPose.new(skel)
+    let h_spd = std.f32.sqrt(h.vx * h.vx + h.vz * h.vz)
+    let ik_rep = pora_anim.solve_terrain_foot_ik(
+        skel, mut pose, s.active_biome,
+        h.x, h.z, h.yaw, h.aim_yaw, h_spd, 0.0f32,
+    )
+    let foot_ik_err_m = ik_rep.max_foot_ground_err_m
     let aim_yaw_deg = h.aim_yaw * (180.0f32 / std.f32.PI)
 
     let inv_cnt: u32 = 0u32
@@ -460,7 +466,7 @@ pub fn run_arpg_action_json(
         let use_spec = clone_level_spec(level_sess.spec)
         use_spec.biome = location_to_biome_kind(sess.state.active_biome)
         let use_mut = history.current.clone_cfg()
-        let is_custom = use_spec.biome != .EdayCourtyard || use_spec.placements.len() > 0u64
+        let is_custom = use_spec.biome != .AshenHighlands || use_spec.placements.len() > 0u64
         preview_j = run_render_json_v7(
             req.out_path, req.width, req.height, "beauty", 30u64,
             use_spec.initial_enemies, req.backend, use_spec, use_mut, level_sess.quality, is_custom,

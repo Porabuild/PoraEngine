@@ -3,10 +3,11 @@
 // on Windows). Compiles cleanly under `clang -std=c23 -Wall -Wextra -Werror -fsyntax-only`
 // on macOS, `-D__linux__`, and `-D_WIN32`.
 //
-// Wave 8 Production Engine Workloads:
-//   - `pora_jobs_parallel_eval_actor_poses_and_ik`: Articulated DualQuat skeletal FK + 2-bone
-//     analytical foot-locking IK + BoneMatGpu (48B) packing across 240-4,096 live combat actors,
-//     100% BIT-IDENTICAL to Pure-Blood `pora_anim.eval_actor_poses_batch_serial`!
+// Wave 9 Production Engine Workloads:
+//   - `pora_jobs_parallel_eval_actor_poses_and_ik`: 16-joint Motion-Matched Hero + 12-joint × 4
+//     organic Enemy DualQuat FK + rolling-terrain 2-bone foot-locking IK + aim-yaw twist +
+//     BoneMatGpu (48B) packing across live combat actors, 100% BIT-IDENTICAL to Pure-Blood
+//     `pora_anim.eval_w9_actor_poses_batch_serial`!
 //   - `pora_jobs_parallel_extract_instances_and_sdf`: 2-phase lock-free parallel chunk prefix-sum
 //     frustum/distance culling & DrawInstance + NanitePrevInstanceGpu + SdfOccluderGpu extraction,
 //     100% BIT-IDENTICAL to Pure-Blood `pora_scene.extract_cull_batch_serial`!
@@ -278,25 +279,25 @@ typedef struct {
     uint64_t parallel_eval_us;
 } PoraJobRuntimeMetrics; // 48 bytes
 
-// Matches `pora_anim.ActorAnimInput` (64B)
+// Matches `pora_anim.W9ActorAnimInput` (64B)
 typedef struct {
     float world_x;
     float world_y;
     float world_z;
     float world_yaw;
-    float current_time;
-    float prev_time;
+    float aim_yaw;
+    float speed_mps;
+    float stride_phase;
+    float action_time;
     float blend_alpha;
-    float speed_ratio;
-    float aim_yaw_offset;
     float recoil_impulse;
     uint32_t archetype;
-    uint32_t current_clip;
-    uint32_t prev_clip;
+    uint32_t action_tag;
+    uint32_t weapon_kind;
+    uint32_t biome_id;
     uint32_t bone_offset;
     uint32_t flags;
-    uint32_t actor_id;
-} PoraActorAnimInput; // 64 bytes
+} PoraW9ActorAnimInput; // 64 bytes
 
 // Matches `pora_rhi.BoneMatGpu` (48B, align 16)
 typedef struct {
@@ -440,7 +441,7 @@ static_assert(sizeof(PoraJobInstanceOut) == 64, "PoraJobInstanceOut must be 64 b
 static_assert(sizeof(PoraJobFrameParams) == 48, "PoraJobFrameParams must be 48 bytes");
 static_assert(sizeof(PoraJobDispatchStats) == 32, "PoraJobDispatchStats must be 32 bytes");
 static_assert(sizeof(PoraJobRuntimeMetrics) == 48, "PoraJobRuntimeMetrics must be 48 bytes");
-static_assert(sizeof(PoraActorAnimInput) == 64, "PoraActorAnimInput must be 64 bytes");
+static_assert(sizeof(PoraW9ActorAnimInput) == 64, "PoraW9ActorAnimInput must be 64 bytes");
 static_assert(sizeof(PoraBoneMatGpu) == 48 && _Alignof(PoraBoneMatGpu) == 16, "PoraBoneMatGpu must be 48B align 16");
 static_assert(sizeof(PoraActorCullInput) == 64, "PoraActorCullInput must be 64 bytes");
 static_assert(sizeof(PoraSceneCullParams) == 48, "PoraSceneCullParams must be 48 bytes");
@@ -1052,37 +1053,67 @@ static inline float det_sin(float x) {
 }
 
 // ============================================================================
-// Wave 8 Production Kernel #1: Parallel Articulated DualQuat Pose + 2-Bone IK
-// (100% Bit-Identical to `pora_anim.eval_actor_poses_batch_serial`!)
+// Wave 9 Production Kernel #1: Parallel 16j Hero / 12j Enemy DualQuat FK +
+// Rolling-Terrain 2-Bone Foot-Locking IK + Upper-Body Aim-Yaw Twist
+// (100% Bit-Identical to `pora_anim.eval_w9_actor_poses_batch_serial`!)
 // ============================================================================
 
-#define ANIM_MAX_JOINTS      12u
-#define ANIM_JOINT_PELVIS     0u
-#define ANIM_JOINT_SPINE      1u
-#define ANIM_JOINT_HEAD       2u
-#define ANIM_JOINT_L_ARM      3u
-#define ANIM_JOINT_R_ARM      4u
-#define ANIM_JOINT_L_THIGH    5u
-#define ANIM_JOINT_L_SHIN     6u
-#define ANIM_JOINT_R_THIGH    7u
-#define ANIM_JOINT_R_SHIN     8u
-#define ANIM_JOINT_HERO_WPN   9u
-#define ANIM_JOINT_HERO_LF   10u
-#define ANIM_JOINT_HERO_RF   11u
-#define ANIM_JOINT_SWARM_LC   9u
-#define ANIM_JOINT_SWARM_RC  10u
-#define ANIM_JOINT_BRUTE_LG   9u
-#define ANIM_JOINT_BRUTE_RG  10u
+#define ANIM_MAX_JOINTS           16u
+#define W9_HERO_JOINT_COUNT       16u
+#define W9_ENEMY_JOINT_COUNT      12u
+#define W9_ARCHETYPE_COUNT         5u
 
-#define ANIM_ARCH_HERO        0u
-#define ANIM_ARCH_SWARM       1u
-#define ANIM_ARCH_BRUTE       2u
+// 16-Joint Hero Rig Constants (matches `pora_rhi` / `pora_anim/skeleton.blood`)
+#define W9_JOINT_PELVIS            0u
+#define W9_JOINT_SPINE_LOWER       1u
+#define W9_JOINT_SPINE_UPPER       2u
+#define W9_JOINT_HEAD              3u
+#define W9_JOINT_L_UPPER_ARM       4u
+#define W9_JOINT_L_FOREARM         5u
+#define W9_JOINT_R_UPPER_ARM       6u
+#define W9_JOINT_R_FOREARM         7u
+#define W9_JOINT_L_THIGH           8u
+#define W9_JOINT_L_SHIN            9u
+#define W9_JOINT_L_FOOT           10u
+#define W9_JOINT_R_THIGH          11u
+#define W9_JOINT_R_SHIN           12u
+#define W9_JOINT_R_FOOT           13u
+#define W9_JOINT_R_WEAPON_SOCKET  14u
+#define W9_JOINT_L_WEAPON_SOCKET  15u
 
-#define ANIM_CLIP_IDLE        0u
-#define ANIM_CLIP_WALK        1u
-#define ANIM_CLIP_DASH        2u
-#define ANIM_CLIP_ATTACK      3u
-#define ANIM_CLIP_HITREACT    4u
+// 12-Joint Organic Enemy Rig Constants (matches `pora_rhi` / `pora_anim/skeleton.blood`)
+#define W9_EJOINT_PELVIS           0u
+#define W9_EJOINT_SPINE            1u
+#define W9_EJOINT_HEAD             2u
+#define W9_EJOINT_L_UPPER_ARM      3u
+#define W9_EJOINT_L_FOREARM        4u
+#define W9_EJOINT_R_UPPER_ARM      5u
+#define W9_EJOINT_R_FOREARM        6u
+#define W9_EJOINT_L_THIGH          7u
+#define W9_EJOINT_L_SHIN           8u
+#define W9_EJOINT_R_THIGH          9u
+#define W9_EJOINT_R_SHIN          10u
+#define W9_EJOINT_JAW_TAIL        11u
+
+#define ANIM_ARCH_HERO                 0u
+#define ANIM_ARCH_ASH_STALKER          1u
+#define ANIM_ARCH_DREAD_RAVAGER        2u
+#define ANIM_ARCH_BRIMSTONE_COLOSSUS   3u
+#define ANIM_ARCH_MIRE_WRAITH          4u
+
+#define ACTION_TAG_LOCOMOTION          0u
+#define ACTION_TAG_COMBO_1             2u
+#define ACTION_TAG_COMBO_2             3u
+#define ACTION_TAG_COMBO_3             4u
+#define ACTION_TAG_HEAVY_RMB           5u
+#define ACTION_TAG_HIT_FLINCH         10u
+#define ACTION_TAG_DEATH              12u
+#define MM_ACTION_TAG_COUNT           13u
+
+#define BIOME_ASHEN_HIGHLANDS          0u
+#define BIOME_SUNKEN_MIRE              1u
+
+#define DET_TAU                        6.2831854820251465f
 
 #define ANIM_FLAG_FOOT_IK         1u
 #define ANIM_FLAG_NORMALIZED_MESH 2u
@@ -1107,7 +1138,14 @@ typedef struct {
     DetVec3 mesh_scale;
     DetVec3 mesh_center_offset;
     float foot_sole_offset_y;
+    uint32_t spine_lower_joint;
+    uint32_t spine_upper_joint;
+    uint32_t head_joint;
+    uint32_t l_thigh_joint;
+    uint32_t l_shin_joint;
     int32_t l_foot_joint;
+    uint32_t r_thigh_joint;
+    uint32_t r_shin_joint;
     int32_t r_foot_joint;
     DetVec3 l_shin_tip_local;
     DetVec3 r_shin_tip_local;
@@ -1169,6 +1207,17 @@ static inline DetQuat q_mul(DetQuat a, DetQuat b) {
         a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
     };
     return r;
+}
+
+static inline DetQuat q_from_euler_xyz(float pitch_x, float yaw_y, float roll_z) {
+    float sp = 0.0f, cp = 1.0f, sy = 0.0f, cy = 1.0f, sr = 0.0f, cr = 1.0f;
+    det_sin_cos(pitch_x * 0.5f, &sp, &cp);
+    det_sin_cos(yaw_y * 0.5f, &sy, &cy);
+    det_sin_cos(roll_z * 0.5f, &sr, &cr);
+    DetQuat qx = { sp, 0.0f, 0.0f, cp };
+    DetQuat qy = { 0.0f, sy, 0.0f, cy };
+    DetQuat qz = { 0.0f, 0.0f, sr, cr };
+    return q_norm(q_mul(qy, q_mul(qx, qz)));
 }
 
 static inline DetVec3 q_rot_v3(DetQuat q, DetVec3 v) {
@@ -1327,12 +1376,19 @@ static void det_finalize_skeleton(
     DetSkeleton *sk,
     uint32_t archetype,
     uint32_t joint_count,
-    const int32_t parents[12],
-    const DetVec3 rest_model[12],
+    const int32_t parents[ANIM_MAX_JOINTS],
+    const DetVec3 rest_model[ANIM_MAX_JOINTS],
     DetVec3 mesh_scale,
     DetVec3 mesh_center_offset,
     float foot_sole_offset_y,
+    uint32_t spine_lower_joint,
+    uint32_t spine_upper_joint,
+    uint32_t head_joint,
+    uint32_t l_thigh_joint,
+    uint32_t l_shin_joint,
     int32_t l_foot_joint,
+    uint32_t r_thigh_joint,
+    uint32_t r_shin_joint,
     int32_t r_foot_joint,
     DetVec3 l_shin_tip_local,
     DetVec3 r_shin_tip_local,
@@ -1358,58 +1414,139 @@ static void det_finalize_skeleton(
         sk->inv_bind_dq[i].dual.z = -0.5f * mp.z;
         sk->inv_bind_dq[i].dual.w = 0.0f;
     }
-    sk->thigh_len = v3_len(v3_sub(rest_model[ANIM_JOINT_L_SHIN], rest_model[ANIM_JOINT_L_THIGH]));
+    sk->thigh_len = v3_len(v3_sub(rest_model[l_shin_joint], rest_model[l_thigh_joint]));
     sk->shin_len = l_foot_joint >= 0
-        ? v3_len(v3_sub(rest_model[l_foot_joint], rest_model[ANIM_JOINT_L_SHIN]))
+        ? v3_len(v3_sub(rest_model[l_foot_joint], rest_model[l_shin_joint]))
         : v3_len(l_shin_tip_local);
     sk->mesh_scale = mesh_scale;
     sk->mesh_center_offset = mesh_center_offset;
     sk->foot_sole_offset_y = foot_sole_offset_y;
+    sk->spine_lower_joint = spine_lower_joint;
+    sk->spine_upper_joint = spine_upper_joint;
+    sk->head_joint = head_joint;
+    sk->l_thigh_joint = l_thigh_joint;
+    sk->l_shin_joint = l_shin_joint;
     sk->l_foot_joint = l_foot_joint;
+    sk->r_thigh_joint = r_thigh_joint;
+    sk->r_shin_joint = r_shin_joint;
     sk->r_foot_joint = r_foot_joint;
     sk->l_shin_tip_local = l_shin_tip_local;
     sk->r_shin_tip_local = r_shin_tip_local;
     sk->knee_pole_z = knee_pole_z;
 }
 
-static void det_build_all_skeletons(DetSkeleton skels[3]) {
-    const int32_t hero_p[12] = { -1, 0, 1, 1, 1, 0, 5, 0, 7, 4, 6, 8 };
-    const DetVec3 hero_m[12] = {
-        {  0.00f, 0.96f,  0.22f }, {  0.00f, 1.26f,  0.22f }, {  0.00f, 1.66f,  0.20f },
-        { -0.34f, 1.42f,  0.22f }, {  0.34f, 1.42f,  0.22f }, { -0.15f, 0.94f,  0.22f },
-        { -0.16f, 0.54f,  0.23f }, {  0.15f, 0.94f,  0.22f }, {  0.16f, 0.54f,  0.19f },
-        {  0.17f, 1.18f, -0.09f }, { -0.17f, 0.14f,  0.25f }, {  0.17f, 0.14f,  0.18f }
+static void det_make_enemy_12(
+    DetSkeleton *sk,
+    uint32_t archetype,
+    const DetVec3 rest_model[ANIM_MAX_JOINTS],
+    DetVec3 mesh_scale,
+    DetVec3 mesh_center_offset,
+    float foot_sole_offset_y,
+    DetVec3 l_shin_tip_local,
+    DetVec3 r_shin_tip_local,
+    float knee_pole_z,
+    int32_t jaw_parent
+) {
+    const int32_t parents[ANIM_MAX_JOINTS] = {
+        -1, 0, 1, 1, 3, 1, 5, 0, 7, 0, 9, jaw_parent, -1, -1, -1, -1
     };
     det_finalize_skeleton(
-        &skels[0], ANIM_ARCH_HERO, 12u, hero_p, hero_m,
-        v3_new(1.12f, 1.96f, 1.05f), v3_new(0.0f, 0.98f, 0.0f),
-        0.14f, 10, 11, v3_new(-0.01f, -0.40f, 0.02f), v3_new(0.01f, -0.40f, -0.01f), -1.0f
+        sk, archetype, W9_ENEMY_JOINT_COUNT, parents, rest_model,
+        mesh_scale, mesh_center_offset, foot_sole_offset_y,
+        W9_EJOINT_SPINE, W9_EJOINT_SPINE, W9_EJOINT_HEAD,
+        W9_EJOINT_L_THIGH, W9_EJOINT_L_SHIN, -1,
+        W9_EJOINT_R_THIGH, W9_EJOINT_R_SHIN, -1,
+        l_shin_tip_local, r_shin_tip_local, knee_pole_z
+    );
+}
+
+// Mirrors all 5 Wave 9 skeletons 1:1 from `packages/pora_anim/skeleton.blood`
+static void det_build_all_skeletons(DetSkeleton skels[W9_ARCHETYPE_COUNT]) {
+    // 0: Wave 9 16-Joint Hero Skeleton
+    const int32_t hero_p[ANIM_MAX_JOINTS] = {
+        -1, 0, 1, 2, 2, 4, 2, 6, 0, 8, 9, 0, 11, 12, 7, 5
+    };
+    const DetVec3 hero_m[ANIM_MAX_JOINTS] = {
+        {  0.00f, 0.96f,  0.00f }, // 0: PELVIS
+        {  0.00f, 1.16f,  0.00f }, // 1: SPINE_LOWER
+        {  0.00f, 1.40f,  0.00f }, // 2: SPINE_UPPER
+        {  0.00f, 1.68f, -0.02f }, // 3: HEAD
+        { -0.29f, 1.44f,  0.01f }, // 4: L_UPPER_ARM
+        { -0.34f, 1.16f, -0.08f }, // 5: L_FOREARM
+        {  0.29f, 1.44f,  0.01f }, // 6: R_UPPER_ARM
+        {  0.34f, 1.16f, -0.08f }, // 7: R_FOREARM
+        { -0.14f, 0.92f,  0.00f }, // 8: L_THIGH
+        { -0.15f, 0.51f, -0.02f }, // 9: L_SHIN
+        { -0.15f, 0.10f,  0.01f }, // 10: L_FOOT (W9_HERO_FOOT_SOLE_Y)
+        {  0.14f, 0.92f,  0.00f }, // 11: R_THIGH
+        {  0.15f, 0.51f, -0.02f }, // 12: R_SHIN
+        {  0.15f, 0.10f,  0.01f }, // 13: R_FOOT (W9_HERO_FOOT_SOLE_Y)
+        {  0.35f, 1.02f, -0.32f }, // 14: R_WEAPON_SOCKET
+        { -0.35f, 1.02f, -0.32f }  // 15: L_WEAPON_SOCKET
+    };
+    det_finalize_skeleton(
+        &skels[0], ANIM_ARCH_HERO, W9_HERO_JOINT_COUNT, hero_p, hero_m,
+        v3_new(1.10f, 1.92f, 0.90f), v3_new(0.0f, 0.96f, 0.0f), 0.10f,
+        W9_JOINT_SPINE_LOWER, W9_JOINT_SPINE_UPPER, W9_JOINT_HEAD,
+        W9_JOINT_L_THIGH, W9_JOINT_L_SHIN, (int32_t)W9_JOINT_L_FOOT,
+        W9_JOINT_R_THIGH, W9_JOINT_R_SHIN, (int32_t)W9_JOINT_R_FOOT,
+        v3_new(0.0f, -0.41f, 0.03f), v3_new(0.0f, -0.41f, 0.03f), -1.0f
     );
 
-    const int32_t swarm_p[12] = { -1, 0, 1, 1, 1, 0, 5, 0, 7, 3, 4, -1 };
-    const DetVec3 swarm_m[12] = {
-        {  0.00f, 0.68f,  0.18f }, {  0.00f, 0.88f,  0.04f }, {  0.00f, 0.94f, -0.24f },
-        { -0.28f, 0.86f,  0.00f }, {  0.28f, 0.86f,  0.00f }, { -0.16f, 0.62f,  0.14f },
-        { -0.21f, 0.33f,  0.32f }, {  0.16f, 0.62f,  0.14f }, {  0.21f, 0.33f,  0.32f },
-        { -0.37f, 0.62f, -0.23f }, {  0.37f, 0.62f, -0.23f }, {  0.00f, 0.00f,  0.00f }
+    // 1: 12-Joint Sinewy Ash Stalker Predator Skeleton
+    const DetVec3 stalker_m[ANIM_MAX_JOINTS] = {
+        {  0.00f, 0.72f,  0.40f }, {  0.00f, 0.96f, -0.08f }, {  0.00f, 1.12f, -0.46f },
+        { -0.28f, 0.98f, -0.22f }, { -0.38f, 0.48f, -0.44f }, {  0.28f, 0.98f, -0.22f },
+        {  0.38f, 0.48f, -0.44f }, { -0.20f, 0.78f,  0.28f }, { -0.26f, 0.36f,  0.34f },
+        {  0.20f, 0.78f,  0.28f }, {  0.26f, 0.36f,  0.34f }, {  0.00f, 1.00f, -0.52f },
+        { 0 }, { 0 }, { 0 }, { 0 }
     };
-    det_finalize_skeleton(
-        &skels[1], ANIM_ARCH_SWARM, 11u, swarm_p, swarm_m,
-        v3_new(0.88f, 1.32f, 0.88f), v3_new(0.0f, 0.66f, 0.0f),
-        0.04f, -1, -1, v3_new(0.02f, -0.29f, -0.12f), v3_new(-0.02f, -0.29f, -0.12f), 1.0f
+    det_make_enemy_12(
+        &skels[1], ANIM_ARCH_ASH_STALKER, stalker_m,
+        v3_new(1.00f, 1.40f, 1.65f), v3_new(0.00f, 0.70f, -0.15f), 0.04f,
+        v3_new(0.02f, -0.32f, -0.32f), v3_new(-0.02f, -0.32f, -0.32f), 1.0f, 2
     );
 
-    const int32_t brute_p[12] = { -1, 0, 1, 1, 1, 0, 5, 0, 7, 3, 4, -1 };
-    const DetVec3 brute_m[12] = {
-        {  0.00f, 0.88f,  0.14f }, {  0.00f, 1.26f,  0.12f }, {  0.00f, 1.48f, -0.22f },
-        { -0.42f, 1.32f,  0.08f }, {  0.42f, 1.32f,  0.08f }, { -0.22f, 0.82f,  0.14f },
-        { -0.24f, 0.46f,  0.14f }, {  0.22f, 0.82f,  0.14f }, {  0.24f, 0.46f,  0.12f },
-        { -0.50f, 0.80f, -0.22f }, {  0.50f, 0.80f, -0.22f }, {  0.00f, 0.00f,  0.00f }
+    // 2: 12-Joint Horned Dread Ravager Berserker Skeleton
+    const DetVec3 ravager_m[ANIM_MAX_JOINTS] = {
+        {  0.00f, 1.08f,  0.00f }, {  0.00f, 1.56f, -0.04f }, {  0.00f, 2.04f, -0.20f },
+        { -0.54f, 1.76f, -0.04f }, { -0.62f, 1.18f, -0.22f }, {  0.54f, 1.76f, -0.04f },
+        {  0.62f, 1.18f, -0.22f }, { -0.26f, 1.00f,  0.00f }, { -0.29f, 0.50f, -0.02f },
+        {  0.26f, 1.00f,  0.00f }, {  0.29f, 0.50f, -0.02f }, {  0.00f, 1.92f, -0.32f },
+        { 0 }, { 0 }, { 0 }, { 0 }
     };
-    det_finalize_skeleton(
-        &skels[2], ANIM_ARCH_BRUTE, 11u, brute_p, brute_m,
-        v3_new(1.35f, 1.92f, 1.35f), v3_new(0.0f, 0.96f, 0.0f),
-        0.10f, -1, -1, v3_new(0.0f, -0.36f, 0.02f), v3_new(0.0f, -0.36f, -0.02f), -1.0f
+    det_make_enemy_12(
+        &skels[2], ANIM_ARCH_DREAD_RAVAGER, ravager_m,
+        v3_new(1.65f, 2.70f, 2.00f), v3_new(0.00f, 1.35f, -0.50f), 0.08f,
+        v3_new(-0.01f, -0.42f, -0.06f), v3_new(0.01f, -0.42f, -0.06f), -1.0f, 2
+    );
+
+    // 3: 12-Joint 4.4m Volcanic Brimstone Colossus World Boss Skeleton
+    const DetVec3 colossus_m[ANIM_MAX_JOINTS] = {
+        {  0.00f, 1.72f,  0.00f }, {  0.00f, 2.75f, -0.10f }, {  0.00f, 3.68f, -0.40f },
+        { -1.22f, 2.86f, -0.06f }, { -1.46f, 1.66f, -0.34f }, {  1.22f, 2.86f, -0.06f },
+        {  1.46f, 1.66f, -0.34f }, { -0.56f, 1.56f,  0.00f }, { -0.60f, 0.72f,  0.02f },
+        {  0.56f, 1.56f,  0.00f }, {  0.60f, 0.72f,  0.02f }, {  0.00f, 3.30f, -0.56f },
+        { 0 }, { 0 }, { 0 }, { 0 }
+    };
+    det_make_enemy_12(
+        &skels[3], ANIM_ARCH_BRIMSTONE_COLOSSUS, colossus_m,
+        v3_new(3.50f, 4.40f, 2.50f), v3_new(0.00f, 2.20f, -0.15f), 0.14f,
+        v3_new(-0.02f, -0.58f, -0.12f), v3_new(0.02f, -0.58f, -0.12f), -1.0f, 2
+    );
+
+    // 4: 12-Joint Hooded Sunken Mire Wraith Revenant Skeleton
+    const DetVec3 wraith_m[ANIM_MAX_JOINTS] = {
+        {  0.00f, 1.00f,  0.00f }, {  0.00f, 1.56f, -0.04f }, {  0.00f, 1.92f, -0.12f },
+        { -0.36f, 1.68f, -0.04f }, { -0.54f, 1.24f, -0.44f }, {  0.36f, 1.68f, -0.04f },
+        {  0.54f, 1.24f, -0.44f }, { -0.22f, 0.68f,  0.00f }, { -0.28f, 0.38f,  0.12f },
+        {  0.22f, 0.68f,  0.00f }, {  0.28f, 0.38f,  0.12f }, {  0.00f, 0.36f,  0.18f },
+        { 0 }, { 0 }, { 0 }, { 0 }
+    };
+    det_make_enemy_12(
+        &skels[4], ANIM_ARCH_MIRE_WRAITH, wraith_m,
+        v3_new(1.40f, 2.30f, 2.40f), v3_new(0.00f, 1.15f, 0.08f), 0.08f,
+        v3_new(-0.04f, -0.30f, 0.14f), v3_new(0.04f, -0.30f, 0.14f), -1.0f, 0
     );
 }
 
@@ -1426,266 +1563,292 @@ static inline void det_pose_reset_to_bind(DetSkeletonPose *pose, const DetSkelet
     }
 }
 
-static inline float det_smoothstep01(float t) {
+// ============================================================================
+// Wave 9 Frozen Terrain Field Mirror (`packages/pora_math/terrain_field.blood`)
+// ============================================================================
+
+static inline float tf_smooth01(float t) {
     float x = det_clamp(t, 0.0f, 1.0f);
     return x * x * (3.0f - 2.0f * x);
 }
 
-static inline float det_stride_foot_lock(float swing_sin, float stride_amp) {
-    if (stride_amp < 0.08f) return 1.0f;
-    float lift = det_smoothstep01((swing_sin - 0.05f) * 2.2f);
-    return det_clamp(1.0f - lift * det_min(1.0f, stride_amp), 0.15f, 1.0f);
+static inline float tf_smoothstep_asc(float e0, float e1, float x) {
+    float span = det_max(e1 - e0, 1.0e-5f);
+    return tf_smooth01((x - e0) / span);
 }
 
-static inline void det_set_jrot(DetSkeletonPose *out, uint32_t joint, float px, float py, float pz) {
-    if (joint >= ANIM_MAX_JOINTS) return;
-    float sp = 0.0f, cp = 1.0f, sy = 0.0f, cy = 1.0f, sr = 0.0f, cr = 1.0f;
-    det_sin_cos(px * 0.5f, &sp, &cp);
-    det_sin_cos(py * 0.5f, &sy, &cy);
-    det_sin_cos(pz * 0.5f, &sr, &cr);
-    DetQuat qx = { sp, 0.0f, 0.0f, cp };
-    DetQuat qy = { 0.0f, sy, 0.0f, cy };
-    DetQuat qz = { 0.0f, 0.0f, sr, cr };
-    out->local[joint].rot = q_norm(q_mul(qy, q_mul(qx, qz)));
+static inline uint32_t tf_hash2_u32(uint32_t ix, uint32_t iz, uint32_t seed) {
+    uint32_t h = (ix * 374761393u) ^ (iz * 668265263u) ^ (seed * 2246822519u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return h ^ (h >> 16u);
 }
 
-static inline void det_set_pelvis(DetSkeletonPose *out, float dx, float dy, float dz, float rx, float ry, float rz) {
-    out->local[0].trans.x = out->local[0].trans.x + dx;
-    out->local[0].trans.y = out->local[0].trans.y + dy;
-    out->local[0].trans.z = out->local[0].trans.z + dz;
-    det_set_jrot(out, ANIM_JOINT_PELVIS, rx, ry, rz);
+static inline float tf_value_noise_2d(float x, float z, uint32_t seed) {
+    float fx = floorf(x);
+    float fz = floorf(z);
+    uint32_t ix = (uint32_t)(int32_t)fx;
+    uint32_t iz = (uint32_t)(int32_t)fz;
+    float tx = x - fx;
+    float tz = z - fz;
+    float ux = tx * tx * (3.0f - 2.0f * tx);
+    float uz = tz * tz * (3.0f - 2.0f * tz);
+
+    const float inv = 1.0f / 16777215.0f;
+    float v00 = (float)(tf_hash2_u32(ix,      iz,      seed) & 0x00FFFFFFu) * inv;
+    float v10 = (float)(tf_hash2_u32(ix + 1u, iz,      seed) & 0x00FFFFFFu) * inv;
+    float v01 = (float)(tf_hash2_u32(ix,      iz + 1u, seed) & 0x00FFFFFFu) * inv;
+    float v11 = (float)(tf_hash2_u32(ix + 1u, iz + 1u, seed) & 0x00FFFFFFu) * inv;
+
+    float a = v00 + (v10 - v00) * ux;
+    float b = v01 + (v11 - v01) * ux;
+    return (a + (b - a) * uz) * 2.0f - 1.0f;
 }
 
-static inline void det_set_torso(DetSkeletonPose *out, float sx, float sy, float sz, float hx, float hy, float hz) {
-    det_set_jrot(out, ANIM_JOINT_SPINE, sx, sy, sz);
-    det_set_jrot(out, ANIM_JOINT_HEAD, hx, hy, hz);
+static float tf_fbm4(float x, float z, uint32_t seed) {
+    float sum = 0.0f;
+    float amp = 0.52f;
+    float px = x;
+    float pz = z;
+    for (uint32_t oct = 0u; oct < 4u; oct++) {
+        sum = sum + amp * tf_value_noise_2d(px, pz, seed + oct * 97u);
+        float nx = (px * 0.80f - pz * 0.60f) * 2.03f + 13.7f;
+        float nz = (px * 0.60f + pz * 0.80f) * 2.03f - 9.1f;
+        px = nx;
+        pz = nz;
+        amp = amp * 0.50f;
+    }
+    return sum;
 }
 
-static inline void det_set_legs(DetSkeletonPose *out, float lh_x, float lk_x, float rh_x, float rk_x, float hip_z) {
-    det_set_jrot(out, ANIM_JOINT_L_THIGH, lh_x, 0.0f, hip_z);
-    det_set_jrot(out, ANIM_JOINT_L_SHIN, lk_x, 0.0f, 0.0f);
-    det_set_jrot(out, ANIM_JOINT_R_THIGH, rh_x, 0.0f, -hip_z);
-    det_set_jrot(out, ANIM_JOINT_R_SHIN, rk_x, 0.0f, 0.0f);
+static float tf_ridged3(float x, float z, uint32_t seed) {
+    float sum = 0.0f;
+    float amp = 0.58f;
+    float px = x;
+    float pz = z;
+    for (uint32_t oct = 0u; oct < 3u; oct++) {
+        float r = 1.0f - fabsf(tf_value_noise_2d(px, pz, seed + oct * 131u));
+        sum = sum + amp * r * r;
+        float nx = (px * 0.80f + pz * 0.60f) * 2.08f - 5.3f;
+        float nz = (-px * 0.60f + pz * 0.80f) * 2.08f + 11.9f;
+        px = nx;
+        pz = nz;
+        amp = amp * 0.48f;
+    }
+    return det_clamp(sum, 0.0f, 1.25f);
 }
 
-static inline void det_set_arms(DetSkeletonPose *out, float la_x, float ra_x, float py, float pz) {
-    det_set_jrot(out, ANIM_JOINT_L_ARM, la_x, py, pz);
-    det_set_jrot(out, ANIM_JOINT_R_ARM, ra_x, -py, -pz);
+// Blood `std.f32.{sin,cos,lerp}` evaluate via f64 libm/arithmetic and narrow to f32.
+static inline float tf_sin(float x) { return (float)sin((double)x); }
+static inline float tf_cos(float x) { return (float)cos((double)x); }
+
+static float tf_highlands_trail_mask(float x, float z) {
+    float bend_a = 14.0f * tf_sin(z * 0.024f) + 5.5f * tf_cos(z * 0.061f);
+    float d_a = fabsf(x - z * 0.72f - bend_a);
+    float bend_b = 12.0f * tf_sin(x * 0.027f + 1.1f);
+    float d_b = fabsf(z + x * 0.85f - bend_b);
+    float d_min = det_min(d_a, d_b);
+    return 1.0f - tf_smoothstep_asc(2.6f, 8.8f, d_min);
 }
 
-static inline void det_set_distal_pair(DetSkeletonPose *out, uint32_t lj, uint32_t rj, float lx, float rx, float py) {
-    det_set_jrot(out, lj, lx, py, 0.0f);
-    det_set_jrot(out, rj, rx, -py, 0.0f);
+static float tf_highlands_stream_mask(float x, float z) {
+    float cx = -32.0f + 22.0f * tf_sin(z * 0.019f + 0.5f) + 7.0f * tf_cos(z * 0.053f);
+    float d = fabsf(x - cx);
+    float camp_protect = tf_smoothstep_asc(12.0f, 26.0f, sqrtf(x * x + z * z));
+    return (1.0f - tf_smoothstep_asc(3.5f, 13.5f, d)) * camp_protect;
 }
 
-static inline void det_set_weapon(DetSkeletonPose *out, float dz, float rx, float ry) {
-    out->local[ANIM_JOINT_HERO_WPN].trans.z = out->local[ANIM_JOINT_HERO_WPN].trans.z + dz;
-    det_set_jrot(out, ANIM_JOINT_HERO_WPN, rx, ry, 0.0f);
+static float tf_mire_causeway_mask(float x, float z) {
+    float w1 = 15.0f * tf_sin(z * 0.028f);
+    float d1 = fabsf(x - w1);
+    float w2 = 16.0f * tf_cos(x * 0.025f - 0.6f);
+    float d2 = fabsf(z - w2);
+    float d = det_min(d1, d2);
+    return 1.0f - tf_smoothstep_asc(3.8f, 11.5f, d);
 }
 
-static void det_sample_clip(
-    const DetSkeleton *sk,
-    uint32_t clip,
-    float time_s,
-    float speed_ratio,
-    float recoil,
-    float aim_yaw,
-    DetSkeletonPose *out,
-    float *out_l_lock,
-    float *out_r_lock
-) {
-    det_pose_reset_to_bind(out, sk);
-    float t = isfinite(time_s) ? time_s : 0.0f;
-    float l_lock = 1.0f;
-    float r_lock = 1.0f;
+// Exact mirror of Blood `std.f32.lerp(a, b, t)` (f64 intermediate rounding)
+static inline float tf_lerp(float a, float b, float t) {
+    return (float)((double)a * (1.0 - (double)t) + (double)b * (double)t);
+}
 
-    if (sk->archetype == ANIM_ARCH_HERO) {
-        float spd = det_clamp(speed_ratio, 0.0f, 1.4f);
-        float rec = det_clamp(recoil, 0.0f, 1.0f);
-        float aim = det_clamp(aim_yaw, -0.75f, 0.75f);
+static float det_terrain_height(uint32_t biome_id, float x_in, float z_in) {
+    if (!isfinite(x_in) || !isfinite(z_in)) return 0.0f;
+    float x = det_clamp(x_in, -100000.0f, 100000.0f);
+    float z = det_clamp(z_in, -100000.0f, 100000.0f);
+    float r = sqrtf(x * x + z * z);
 
-        if (clip == ANIM_CLIP_WALK) {
-            float amp = det_clamp(0.35f + spd * 0.65f, 0.25f, 1.15f);
-            float s = 0.0f, c = 1.0f;
-            det_sin_cos(t * (6.2f + spd * 3.0f), &s, &c);
-            float bob = fabsf(c) * 0.055f * amp;
+    if (biome_id == BIOME_SUNKEN_MIRE) {
+        float macro_h = tf_fbm4(x * 0.0115f, z * 0.0115f, 701u) * 3.10f;
+        float hummock = tf_fbm4(x * 0.036f + 4.2f, z * 0.036f - 2.7f, 919u) * 1.15f;
+        float micro = tf_value_noise_2d(x * 0.14f, z * 0.14f, 1201u) * 0.14f;
+        float base_h = 0.05f + macro_h + hummock + micro;
 
-            det_set_pelvis(out, s * 0.045f * amp, -0.035f * amp + bob, 0.0f, -0.08f * amp, s * 0.12f * amp, -s * 0.045f * amp);
-            det_set_torso(out, -0.06f * amp - rec * 0.08f, aim * 0.60f - s * 0.17f * amp, s * 0.055f * amp, 0.08f * amp, aim * 0.30f + s * 0.05f * amp, 0.0f);
+        float causeway = tf_mire_causeway_mask(x, z);
+        float h_walk = base_h + causeway * (0.95f - det_min(base_h, 0.95f)) * 0.72f;
 
-            float l_knee = det_max(0.08f, (0.35f + 0.55f * det_max(0.0f, c) + 0.25f * det_max(0.0f, s)) * amp);
-            float r_knee = det_max(0.08f, (0.35f + 0.55f * det_max(0.0f, -c) + 0.25f * det_max(0.0f, -s)) * amp);
-            det_set_legs(out, s * 0.56f * amp, -l_knee, -s * 0.56f * amp, -r_knee, 0.02f);
+        float spawn_k = 1.0f - tf_smoothstep_asc(8.0f, 22.0f, r);
+        float h_spawn = tf_lerp(h_walk, 0.92f + micro * 0.45f, spawn_k);
 
-            det_set_jrot(out, ANIM_JOINT_L_ARM, 0.12f - s * 0.09f * amp - rec * 0.10f, 0.10f, 0.04f);
-            det_set_jrot(out, ANIM_JOINT_R_ARM, 0.10f + s * 0.07f * amp - rec * 0.16f, -0.06f, -0.03f);
-            det_set_weapon(out, rec * 0.07f, rec * 0.13f + bob * 0.4f, 0.0f);
-
-            l_lock = det_stride_foot_lock(s, amp);
-            r_lock = det_stride_foot_lock(-s, amp);
-        } else if (clip == ANIM_CLIP_DASH) {
-            float u = det_smoothstep01(t * 5.0f);
-            float flutter = det_sin(t * 24.0f) * 0.03f;
-            det_set_pelvis(out, 0.0f, -0.15f * u, -0.10f * u, -0.28f * u, 0.16f * u, 0.0f);
-            det_set_torso(out, -0.24f * u, -0.18f * u + aim * 0.35f, -0.06f * u, 0.38f * u, aim * 0.25f, 0.0f);
-            det_set_legs(out, 0.72f * u + flutter, -0.92f * u, -0.68f * u - flutter, -0.42f * u, 0.05f);
-            det_set_jrot(out, ANIM_JOINT_L_ARM, 0.32f * u, 0.22f * u, 0.08f);
-            det_set_jrot(out, ANIM_JOINT_R_ARM, 0.26f * u, -0.16f * u, -0.08f);
-            det_set_weapon(out, 0.0f, -0.18f * u, -0.14f * u);
-            l_lock = 0.25f;
-            r_lock = 0.25f;
-        } else if (clip == ANIM_CLIP_ATTACK) {
-            float kick = det_max(rec, det_max(0.0f, det_sin(t * 12.0f)) * 0.85f);
-            det_set_pelvis(out, 0.0f, -0.06f, 0.0f, -0.08f, -0.20f, 0.0f);
-            det_set_torso(out, -0.06f + kick * 0.14f, 0.22f + aim * 0.6f, 0.0f, 0.08f - kick * 0.06f, aim * 0.3f, 0.0f);
-            det_set_legs(out, 0.24f, -0.34f, -0.22f, -0.28f, 0.08f);
-            det_set_jrot(out, ANIM_JOINT_L_ARM, 0.24f + kick * 0.16f, 0.16f, 0.0f);
-            det_set_jrot(out, ANIM_JOINT_R_ARM, 0.22f + kick * 0.24f, -0.08f, 0.0f);
-            det_set_weapon(out, kick * 0.11f, kick * 0.20f, 0.0f);
-        } else if (clip == ANIM_CLIP_HITREACT) {
-            float env = det_sin(det_min(1.0f, t * 4.5f) * DET_PI);
-            det_set_pelvis(out, 0.0f, -0.09f * env, 0.08f * env, 0.16f * env, -0.18f * env, 0.08f * env);
-            det_set_torso(out, 0.32f * env, -0.26f * env, 0.12f * env, 0.28f * env, 0.22f * env, -0.14f * env);
-            det_set_jrot(out, ANIM_JOINT_L_ARM, 0.45f * env, 0.25f * env, 0.30f * env);
-            det_set_jrot(out, ANIM_JOINT_R_ARM, 0.38f * env, -0.30f * env, -0.24f * env);
-            det_set_legs(out, 0.26f * env, -0.42f * env, 0.22f * env, -0.38f * env, 0.05f);
-        } else {
-            float breath = det_sin(t * 2.4f);
-            float scan = det_sin(t * 0.9f);
-            det_set_pelvis(out, 0.0f, breath * 0.012f, 0.0f, 0.02f, scan * 0.03f, 0.0f);
-            det_set_torso(out, -0.03f + breath * 0.025f - rec * 0.09f, aim * 0.55f - scan * 0.04f, 0.0f, -breath * 0.015f, aim * 0.35f + scan * 0.14f, 0.0f);
-            det_set_jrot(out, ANIM_JOINT_L_ARM, 0.06f + breath * 0.02f - rec * 0.12f, 0.06f, 0.03f);
-            det_set_jrot(out, ANIM_JOINT_R_ARM, 0.05f + breath * 0.02f - rec * 0.18f, -0.05f, -0.02f);
-            det_set_weapon(out, rec * 0.075f, rec * 0.14f, 0.0f);
-        }
-    } else if (sk->archetype == ANIM_ARCH_SWARM) {
-        float spd = det_clamp(speed_ratio, 0.0f, 1.5f);
-        if (clip == ANIM_CLIP_WALK) {
-            float amp = det_clamp(0.45f + spd * 0.65f, 0.35f, 1.25f);
-            float s = 0.0f, c = 1.0f;
-            det_sin_cos(t * (9.5f + spd * 4.0f), &s, &c);
-            det_set_pelvis(out, s * 0.055f * amp, -0.05f * amp + fabsf(c) * 0.065f * amp, 0.0f, -0.18f * amp, s * 0.18f * amp, -s * 0.10f * amp);
-            det_set_torso(out, -0.22f * amp + c * 0.06f, -s * 0.24f * amp, s * 0.12f * amp, 0.26f * amp, s * 0.12f * amp, -s * 0.08f * amp);
-            det_set_legs(out, s * 0.68f * amp, 0.30f * amp + det_max(0.0f, c) * 0.50f * amp, -s * 0.68f * amp, 0.30f * amp + det_max(0.0f, -c) * 0.50f * amp, 0.06f);
-            det_set_arms(out, -s * 0.55f * amp + 0.18f, s * 0.55f * amp + 0.18f, 0.12f, 0.16f);
-            det_set_distal_pair(out, ANIM_JOINT_SWARM_LC, ANIM_JOINT_SWARM_RC, 0.30f - s * 0.35f * amp, 0.30f + s * 0.35f * amp, 0.0f);
-            l_lock = det_stride_foot_lock(s, amp);
-            r_lock = det_stride_foot_lock(-s, amp);
-        } else if (clip == ANIM_CLIP_DASH) {
-            float s = det_sin(t * 14.0f);
-            det_set_pelvis(out, 0.0f, -0.10f + fabsf(s) * 0.08f, 0.0f, -0.34f, 0.0f, 0.0f);
-            det_set_torso(out, -0.32f, s * 0.14f, 0.0f, 0.52f, 0.0f, 0.0f);
-            det_set_arms(out, 0.75f, 0.75f, 0.18f, 0.12f);
-            det_set_legs(out, s * 0.85f, 0.0f, -s * 0.85f, 0.0f, 0.0f);
-            l_lock = 0.20f;
-            r_lock = 0.20f;
-        } else if (clip == ANIM_CLIP_ATTACK) {
-            float p = t * 1.6f;
-            float frac = p - floorf(p);
-            float lunge = 0.0f;
-            if (frac < 0.35f) {
-                lunge = -det_smoothstep01(frac / 0.35f) * 0.85f;
-            } else if (frac < 0.72f) {
-                lunge = det_lerp(-0.85f, 1.15f, det_smoothstep01((frac - 0.35f) / 0.37f));
-            } else {
-                lunge = det_lerp(1.15f, 0.0f, det_smoothstep01((frac - 0.72f) / 0.28f));
-            }
-            float air = (frac > 0.32f && frac < 0.78f)
-                ? det_sin(((frac - 0.32f) / 0.46f) * DET_PI) * 0.22f
-                : 0.0f;
-            det_set_pelvis(out, 0.0f, air - 0.06f, -lunge * 0.16f, -0.22f * lunge, 0.0f, 0.0f);
-            det_set_torso(out, -0.38f * lunge, 0.0f, 0.0f, 0.32f * lunge, 0.0f, 0.0f);
-            det_set_arms(out, 0.45f - lunge * 0.95f, 0.45f - lunge * 0.95f, 0.35f * lunge, 0.45f - 0.35f * lunge);
-            det_set_distal_pair(out, ANIM_JOINT_SWARM_LC, ANIM_JOINT_SWARM_RC, -0.35f * lunge, -0.35f * lunge, 0.25f * lunge);
-            l_lock = air > 0.04f ? 0.10f : 0.95f;
-            r_lock = l_lock;
-        } else if (clip == ANIM_CLIP_HITREACT) {
-            float env = det_sin(det_min(1.0f, t * 5.0f) * DET_PI);
-            det_set_pelvis(out, 0.0f, 0.0f, 0.10f * env, 0.0f, 0.0f, 0.0f);
-            det_set_torso(out, 0.48f * env, 0.35f * env, -0.22f * env, 0.35f * env, -0.42f * env, 0.0f);
-            det_set_arms(out, 0.65f * env, 0.65f * env, 0.0f, 0.55f * env);
-        } else {
-            float heave = det_sin(t * 4.2f);
-            float twitch = det_sin(t * 9.5f) * 0.05f;
-            det_set_pelvis(out, 0.0f, heave * 0.025f, 0.0f, 0.0f, 0.0f, 0.0f);
-            det_set_torso(out, -0.08f + heave * 0.07f, twitch, 0.0f, 0.06f - heave * 0.05f, det_sin(t * 2.1f) * 0.22f, 0.0f);
-            det_set_arms(out, 0.12f + heave * 0.08f, 0.12f - heave * 0.08f, 0.0f, 0.14f);
-            det_set_distal_pair(out, ANIM_JOINT_SWARM_LC, ANIM_JOINT_SWARM_RC, 0.15f + twitch * 2.0f, 0.15f - twitch * 2.0f, 0.0f);
-        }
-    } else {
-        float spd = det_clamp(speed_ratio, 0.0f, 1.3f);
-        if (clip == ANIM_CLIP_WALK) {
-            float amp = det_clamp(0.40f + spd * 0.60f, 0.30f, 1.15f);
-            float s = 0.0f, c = 1.0f;
-            det_sin_cos(t * (4.2f + spd * 1.8f), &s, &c);
-            float abs_s = fabsf(s);
-            float stomp_drop = abs_s * sqrtf(abs_s) * 0.075f * amp;
-
-            det_set_pelvis(out, s * 0.085f * amp, -stomp_drop + 0.03f * amp, 0.0f, -0.10f * amp, s * 0.14f * amp, -s * 0.10f * amp);
-            det_set_torso(out, -0.12f * amp, -s * 0.22f * amp, s * 0.16f * amp, 0.14f * amp, s * 0.10f * amp, -s * 0.08f * amp);
-            det_set_legs(
-                out,
-                s * 0.48f * amp,
-                -det_max(0.06f, (0.28f + 0.42f * det_max(0.0f, c)) * amp),
-                -s * 0.48f * amp,
-                -det_max(0.06f, (0.28f + 0.42f * det_max(0.0f, -c)) * amp),
-                0.06f
-            );
-            det_set_arms(out, -s * 0.42f * amp, s * 0.42f * amp, 0.0f, 0.14f);
-            det_set_distal_pair(out, ANIM_JOINT_BRUTE_LG, ANIM_JOINT_BRUTE_RG, 0.18f - s * 0.18f * amp, 0.18f + s * 0.18f * amp, 0.0f);
-            l_lock = det_stride_foot_lock(s, amp);
-            r_lock = det_stride_foot_lock(-s, amp);
-        } else if (clip == ANIM_CLIP_DASH) {
-            float s = det_sin(t * 7.5f);
-            det_set_pelvis(out, 0.0f, -0.10f, 0.0f, -0.24f, s * 0.12f, -s * 0.08f);
-            det_set_torso(out, -0.34f, -s * 0.16f, s * 0.12f, -0.18f, 0.0f, 0.0f);
-            det_set_arms(out, -0.48f, -0.48f, 0.0f, 0.28f);
-            det_set_legs(out, s * 0.62f, 0.0f, -s * 0.62f, 0.0f, 0.06f);
-            l_lock = det_stride_foot_lock(s, 1.0f);
-            r_lock = det_stride_foot_lock(-s, 1.0f);
-        } else if (clip == ANIM_CLIP_ATTACK) {
-            float p = t * 0.90f;
-            float frac = p - floorf(p);
-            float arm_pitch = 0.0f;
-            float spine_pitch = 0.0f;
-            float pelv_drop = 0.0f;
-            if (frac < 0.48f) {
-                float k = det_smoothstep01(frac / 0.48f);
-                arm_pitch = 2.15f * k;
-                spine_pitch = 0.34f * k;
-                pelv_drop = -0.05f * k;
-            } else if (frac < 0.68f) {
-                float k = det_smoothstep01((frac - 0.48f) / 0.20f);
-                arm_pitch = det_lerp(2.15f, -0.82f, k);
-                spine_pitch = det_lerp(0.34f, -0.52f, k);
-                pelv_drop = det_lerp(-0.05f, 0.22f, k);
-            } else {
-                float k = det_smoothstep01((frac - 0.68f) / 0.32f);
-                arm_pitch = det_lerp(-0.82f, 0.0f, k);
-                spine_pitch = det_lerp(-0.52f, 0.0f, k);
-                pelv_drop = det_lerp(0.22f, 0.0f, k);
-            }
-            det_set_pelvis(out, 0.0f, -pelv_drop, 0.0f, spine_pitch * 0.35f, 0.0f, 0.0f);
-            det_set_torso(out, spine_pitch, 0.0f, 0.0f, -spine_pitch * 0.45f, 0.0f, 0.0f);
-            det_set_arms(out, arm_pitch, arm_pitch, -0.18f, 0.14f);
-            det_set_distal_pair(out, ANIM_JOINT_BRUTE_LG, ANIM_JOINT_BRUTE_RG, 0.28f, 0.28f, -0.12f);
-            det_set_legs(out, 0.18f + pelv_drop * 1.1f, -(0.22f + pelv_drop * 1.8f), -0.14f + pelv_drop * 1.1f, -(0.20f + pelv_drop * 1.8f), 0.10f);
-        } else if (clip == ANIM_CLIP_HITREACT) {
-            float env = det_sin(det_min(1.0f, t * 3.8f) * DET_PI);
-            det_set_pelvis(out, 0.0f, 0.0f, 0.08f * env, 0.0f, 0.0f, 0.0f);
-            det_set_torso(out, 0.26f * env, -0.22f * env, 0.12f * env, 0.18f * env, 0.24f * env, 0.0f);
-            det_set_jrot(out, ANIM_JOINT_L_ARM, 0.75f * env, 0.35f * env, 0.22f * env);
-            det_set_jrot(out, ANIM_JOINT_R_ARM, 0.22f * env, -0.25f * env, -0.28f * env);
-        } else {
-            float breath = det_sin(t * 1.8f);
-            det_set_pelvis(out, 0.0f, breath * 0.022f, 0.0f, 0.0f, 0.0f, 0.0f);
-            det_set_torso(out, -0.06f + breath * 0.05f, 0.0f, breath * 0.02f, 0.04f - breath * 0.03f, det_sin(t * 0.7f) * 0.14f, 0.0f);
-            det_set_arms(out, breath * 0.06f, breath * 0.06f, 0.0f, 0.10f + breath * 0.04f);
-        }
+        float rim_k = tf_smoothstep_asc(196.0f, 280.0f, r);
+        float rim_h = rim_k * (16.5f + tf_ridged3(x * 0.0085f, z * 0.0085f, 1453u) * 18.0f);
+        return h_spawn + rim_h;
     }
 
-    *out_l_lock = l_lock;
-    *out_r_lock = r_lock;
+    float hills = tf_fbm4(x * 0.0095f, z * 0.0095f, 103u) * 6.80f;
+    float ridges = tf_ridged3(x * 0.017f + 2.1f, z * 0.017f - 3.4f, 311u) * 3.40f;
+    float detail = tf_fbm4(x * 0.052f, z * 0.052f, 521u) * 0.65f;
+    float valley_bowl = tf_smoothstep_asc(20.0f, 210.0f, r) * 3.20f;
+    float h0 = 1.65f + hills + ridges + detail + valley_bowl;
+
+    float trail = tf_highlands_trail_mask(x, z);
+    float h_trail = tf_lerp(h0, 1.85f + hills * 0.48f + detail * 0.25f, trail * 0.62f);
+
+    float stream = tf_highlands_stream_mask(x, z);
+    float h_stream = tf_lerp(h_trail, -2.15f + detail * 0.18f, stream * 0.88f);
+
+    float camp_k = 1.0f - tf_smoothstep_asc(10.0f, 26.0f, r);
+    float h_camp = tf_lerp(h_stream, 1.55f + detail * 0.18f, camp_k);
+
+    float outer_k = tf_smoothstep_asc(192.0f, 284.0f, r);
+    float outer_h = outer_k * (22.0f + tf_ridged3(x * 0.0075f, z * 0.0075f, 643u) * 24.0f);
+    return h_camp + outer_h;
+}
+
+static DetVec3 det_terrain_normal(uint32_t biome_id, float x_in, float z_in) {
+    if (!isfinite(x_in) || !isfinite(z_in)) return v3_new(0.0f, 1.0f, 0.0f);
+    float x = det_clamp(x_in, -100000.0f, 100000.0f);
+    float z = det_clamp(z_in, -100000.0f, 100000.0f);
+    const float eps = 0.15f;
+    float hx0 = det_terrain_height(biome_id, x - eps, z);
+    float hx1 = det_terrain_height(biome_id, x + eps, z);
+    float hz0 = det_terrain_height(biome_id, x, z - eps);
+    float hz1 = det_terrain_height(biome_id, x, z + eps);
+    float dx = (hx1 - hx0) / (2.0f * eps);
+    float dz = (hz1 - hz0) / (2.0f * eps);
+    DetVec3 n = v3_norm_or_zero(v3_new(-dx, 1.0f, -dz));
+    if (n.y <= 0.0f || !v3_is_finite(n)) return v3_new(0.0f, 1.0f, 0.0f);
+    return n;
+}
+
+// ============================================================================
+// Wave 9 Procedural Enemy Pose + Hero Frame Selection + Rolling-Terrain IK
+// ============================================================================
+
+static inline uint32_t det_best_frame_for_action_time(
+    const uint32_t *tag_start,
+    const uint32_t *tag_count,
+    uint32_t action_tag,
+    uint32_t weapon_kind,
+    float speed_mps,
+    float action_time,
+    float stride_phase
+) {
+    uint32_t tag = action_tag < MM_ACTION_TAG_COUNT ? action_tag : 0u;
+    if (tag == ACTION_TAG_LOCOMOTION) {
+        float ph = isfinite(stride_phase) ? (stride_phase - floorf(stride_phase)) : 0.0f;
+        if (speed_mps < 0.35f) {
+            return ((uint32_t)(ph * 8.0f)) % 8u;
+        } else if (speed_mps < 3.9f) {
+            return 8u + (((uint32_t)(ph * 10.0f)) % 10u);
+        } else if (speed_mps < 6.6f) {
+            return 18u + (((uint32_t)(ph * 10.0f)) % 10u);
+        } else {
+            return 28u + (((uint32_t)(ph * 10.0f)) % 10u);
+        }
+    }
+    uint32_t start = tag_start[tag];
+    uint32_t cnt = tag_count[tag];
+    if (tag >= ACTION_TAG_COMBO_1 && tag <= ACTION_TAG_HEAVY_RMB) {
+        uint32_t wk = weapon_kind & 3u;
+        uint32_t w_start = start + wk * 7u;
+        uint32_t idx = (uint32_t)(det_clamp(action_time / 0.42f, 0.0f, 0.999f) * 7.0f);
+        if (idx > 6u) idx = 6u;
+        return w_start + idx;
+    }
+    if (cnt == 0u) return 0u;
+    uint32_t idx = (uint32_t)(det_clamp(action_time / 0.55f, 0.0f, 0.999f) * (float)cnt);
+    if (idx >= cnt) idx = cnt - 1u;
+    return start + idx;
+}
+
+static inline void det_copy_hero_frame_pose(
+    const float *hero_db_poses,
+    uint32_t hero_frame_count,
+    uint32_t frame_idx,
+    DetSkeletonPose *out_pose
+) {
+    uint32_t clamped = frame_idx < hero_frame_count ? frame_idx : (hero_frame_count - 1u);
+    size_t base = (size_t)clamped * ANIM_MAX_JOINTS * 7u;
+    out_pose->joint_count = W9_HERO_JOINT_COUNT;
+    for (uint32_t j = 0u; j < W9_HERO_JOINT_COUNT; j++) {
+        size_t o = base + (size_t)j * 7u;
+        out_pose->local[j].trans = v3_new(hero_db_poses[o + 0u], hero_db_poses[o + 1u], hero_db_poses[o + 2u]);
+        DetQuat r = { hero_db_poses[o + 3u], hero_db_poses[o + 4u], hero_db_poses[o + 5u], hero_db_poses[o + 6u] };
+        out_pose->local[j].rot = r;
+    }
+}
+
+// Exact mirror of `pora_anim.eval_enemy_procedural_pose` (`packages/pora_anim/batch.blood`)
+static void det_eval_enemy_procedural_pose(
+    const DetSkeleton *sk,
+    PoraW9ActorAnimInput inp,
+    DetSkeletonPose *pose
+) {
+    det_pose_reset_to_bind(pose, sk);
+    uint32_t arch = inp.archetype;
+    float speed = det_clamp(inp.speed_mps, 0.0f, 12.0f);
+    float loco = det_clamp(speed / 4.5f, 0.0f, 1.0f);
+    float t = inp.action_time;
+    float ph = inp.stride_phase * DET_TAU;
+    float s_ph = 0.0f, c_ph = 1.0f;
+    float s_2ph = 0.0f, c_2ph = 1.0f;
+    float s_br = 0.0f, c_br = 1.0f;
+    det_sin_cos(ph, &s_ph, &c_ph);
+    det_sin_cos(ph * 2.0f, &s_2ph, &c_2ph);
+    det_sin_cos(t * 2.6f, &s_br, &c_br);
+
+    float bob_amp = arch == ANIM_ARCH_BRIMSTONE_COLOSSUS ? 0.10f : (arch == ANIM_ARCH_MIRE_WRAITH ? 0.07f : 0.055f);
+    float stride_amp = arch == ANIM_ARCH_ASH_STALKER ? 0.62f : (arch == ANIM_ARCH_BRIMSTONE_COLOSSUS ? 0.36f : 0.48f);
+    float arm_amp = arch == ANIM_ARCH_MIRE_WRAITH ? 0.25f : 0.44f;
+    float lean_fwd = arch == ANIM_ARCH_ASH_STALKER ? 0.28f : (arch == ANIM_ARCH_BRIMSTONE_COLOSSUS ? 0.12f : 0.14f);
+
+    pose->local[W9_EJOINT_PELVIS].trans.y = sk->joints[0].rest_local_pos.y + bob_amp * loco * s_2ph + 0.015f * s_br;
+    pose->local[W9_EJOINT_PELVIS].rot = q_from_euler_xyz(lean_fwd * loco, 0.08f * loco * s_ph, 0.04f * loco * c_ph);
+    pose->local[W9_EJOINT_SPINE].rot = q_from_euler_xyz(0.08f * s_br + lean_fwd * 0.5f * loco, -0.14f * loco * s_ph, 0.0f);
+    pose->local[W9_EJOINT_HEAD].rot = q_from_euler_xyz(-0.08f * loco + 0.04f * s_br, 0.06f * s_ph, 0.0f);
+    pose->local[W9_EJOINT_JAW_TAIL].rot = q_from_euler_xyz(-0.18f * det_max(0.0f, s_br), 0.0f, 0.0f);
+
+    pose->local[W9_EJOINT_L_THIGH].rot = q_from_euler_xyz(stride_amp * loco * s_ph, 0.0f, 0.0f);
+    pose->local[W9_EJOINT_L_SHIN].rot = q_from_euler_xyz(-det_max(0.0f, -s_ph) * 0.55f * loco, 0.0f, 0.0f);
+    pose->local[W9_EJOINT_R_THIGH].rot = q_from_euler_xyz(-stride_amp * loco * s_ph, 0.0f, 0.0f);
+    pose->local[W9_EJOINT_R_SHIN].rot = q_from_euler_xyz(-det_max(0.0f, s_ph) * 0.55f * loco, 0.0f, 0.0f);
+
+    pose->local[W9_EJOINT_L_UPPER_ARM].rot = q_from_euler_xyz(-arm_amp * loco * s_ph + 0.14f, 0.0f, -0.12f);
+    pose->local[W9_EJOINT_L_FOREARM].rot = q_from_euler_xyz(0.35f + 0.15f * loco, 0.0f, 0.0f);
+    pose->local[W9_EJOINT_R_UPPER_ARM].rot = q_from_euler_xyz(arm_amp * loco * s_ph + 0.14f, 0.0f, 0.12f);
+    pose->local[W9_EJOINT_R_FOREARM].rot = q_from_euler_xyz(0.35f + 0.15f * loco, 0.0f, 0.0f);
+
+    uint32_t tag = inp.action_tag;
+    if (tag == ACTION_TAG_COMBO_1 || tag == ACTION_TAG_COMBO_2 || tag == ACTION_TAG_COMBO_3 || tag == ACTION_TAG_HEAVY_RMB) {
+        float u = det_clamp(t * 1.8f, 0.0f, 1.0f);
+        float sw = 0.0f, cw = 1.0f;
+        det_sin_cos(u * DET_PI, &sw, &cw);
+        float slam = u < 0.45f ? (u / 0.45f) : (1.0f - ((u - 0.45f) / 0.55f) * 1.85f);
+        pose->local[W9_EJOINT_SPINE].rot = q_from_euler_xyz(-0.32f * slam, 0.18f * sw, 0.0f);
+        pose->local[W9_EJOINT_L_UPPER_ARM].rot = q_from_euler_xyz(1.35f * slam, 0.0f, -0.25f);
+        pose->local[W9_EJOINT_R_UPPER_ARM].rot = q_from_euler_xyz(1.35f * slam, 0.0f, 0.25f);
+        pose->local[W9_EJOINT_JAW_TAIL].rot = q_from_euler_xyz(-0.55f * det_max(0.0f, sw), 0.0f, 0.0f);
+    } else if (tag == ACTION_TAG_HIT_FLINCH) {
+        float fl = 0.0f, cf = 1.0f;
+        det_sin_cos(det_clamp(t * 3.5f, 0.0f, 1.0f) * DET_PI, &fl, &cf);
+        pose->local[W9_EJOINT_SPINE].rot = q_from_euler_xyz(-0.38f * fl, 0.22f * fl, 0.10f * fl);
+        pose->local[W9_EJOINT_HEAD].rot = q_from_euler_xyz(-0.28f * fl, -0.18f * fl, 0.0f);
+    } else if (tag == ACTION_TAG_DEATH) {
+        float d = det_clamp(t * 1.4f, 0.0f, 1.0f);
+        float fall = d * d;
+        pose->local[W9_EJOINT_PELVIS].trans.y = det_lerp(sk->joints[0].rest_local_pos.y, 0.24f, fall);
+        pose->local[W9_EJOINT_PELVIS].rot = q_from_euler_xyz(-1.42f * fall, 0.0f, 0.15f * fall);
+    }
 }
 
 static void det_eval_fk_dq(const DetSkeleton *sk, DetSkeletonPose *pose) {
@@ -1705,19 +1868,49 @@ static void det_eval_fk_dq(const DetSkeleton *sk, DetSkeletonPose *pose) {
     }
 }
 
-static inline float det_courtyard_ground_height(float x, float z) {
-    if (!isfinite(x) || !isfinite(z)) return 0.0f;
-    if (fabsf(x) > 24.0f || fabsf(z) > 24.0f) return -0.35f;
-    float ax = fabsf(x);
-    float az = fabsf(z);
-    float diag = (ax + az) * 0.70710678f;
-    float d_oct = det_max(det_max(ax, az), diag);
-    if (d_oct <= 1.38f) return 0.85f;
-    if (d_oct <= 1.78f) return 0.55f;
-    if (d_oct <= 2.20f) return 0.27f;
-    return 0.0f;
+static inline float det_wrap_angle_pi(float a_in) {
+    if (!isfinite(a_in)) return 0.0f;
+    float a = a_in;
+    if (fabsf(a) > 1000.0f) {
+        a = remainderf(a, DET_TAU);
+    }
+    while (a > DET_PI) a = a - DET_TAU;
+    while (a < -DET_PI) a = a + DET_TAU;
+    return a;
 }
 
+static inline void det_foot_lock_weights(float speed_mps, float stride_phase, float *out_lw, float *out_rw) {
+    if (speed_mps < 0.25f) {
+        *out_lw = 1.0f;
+        *out_rw = 1.0f;
+        return;
+    }
+    float ph = isfinite(stride_phase) ? (stride_phase - floorf(stride_phase)) : 0.0f;
+    float s = 0.0f, c = 1.0f;
+    det_sin_cos(ph * DET_TAU, &s, &c);
+    float move_k = det_clamp((speed_mps - 0.25f) / 1.5f, 0.0f, 1.0f);
+    *out_lw = det_lerp(1.0f, s <= 0.15f ? 1.0f : 0.35f, move_k);
+    *out_rw = det_lerp(1.0f, s >= -0.15f ? 1.0f : 0.35f, move_k);
+}
+
+static inline void det_local_to_world_xz(DetVec3 local_p, float world_x, float world_z, float world_yaw, float *out_wx, float *out_wz) {
+    float s = 0.0f, c = 1.0f;
+    det_sin_cos(world_yaw, &s, &c);
+    *out_wx = local_p.x * c + local_p.z * s + world_x;
+    *out_wz = -local_p.x * s + local_p.z * c + world_z;
+}
+
+static inline DetVec3 det_world_dir_to_local(DetVec3 world_dir, float world_yaw) {
+    float s = 0.0f, c = 1.0f;
+    det_sin_cos(world_yaw, &s, &c);
+    return v3_norm_or_zero(v3_new(
+        world_dir.x * c - world_dir.z * s,
+        world_dir.y,
+        world_dir.x * s + world_dir.z * c
+    ));
+}
+
+// Exact mirror of `pora_anim.solve_two_bone_ik` (`packages/pora_anim/ik.blood`)
 static inline void det_solve_two_bone_ik_dirs(
     DetVec3 hip,
     DetVec3 target,
@@ -1739,12 +1932,12 @@ static inline void det_solve_two_bone_ik_dirs(
     DetVec3 dir = raw_dist > 1.0e-6f ? v3_scale(to_target, 1.0f / raw_dist) : v3_new(0.0f, -1.0f, 0.0f);
 
     float max_sum = l1 + l2;
-    float d_max_hard = max_sum * 0.998f;
+    float d_max_hard = max_sum * 0.9992f;
     float d_min = det_min(
         d_max_hard * 0.98f,
         det_max(fabsf(l1 - l2) + 1.0e-3f, max_sum * 0.06f)
     );
-    float margin = isfinite(soft_margin_in) ? det_clamp(soft_margin_in, 0.0f, 0.15f) : 0.03f;
+    float margin = isfinite(soft_margin_in) ? det_clamp(soft_margin_in, 0.0f, 0.15f) : 0.02f;
     float d_soft = det_max(d_min, d_max_hard * (1.0f - margin));
 
     float dist = raw_dist;
@@ -1794,7 +1987,7 @@ static inline void det_align_chain_bone(
     *out_model = new_model;
 }
 
-static void det_apply_leg_ik(
+static void det_apply_leg_ik_normal(
     const DetSkeleton *sk,
     DetSkeletonPose *pose,
     uint32_t hip_idx,
@@ -1802,15 +1995,17 @@ static void det_apply_leg_ik(
     int32_t foot_idx,
     DetVec3 shin_tip_local,
     DetVec3 target_end,
+    DetVec3 terrain_normal_local,
     float pole_x_sign,
-    float lock_weight
+    float lock_weight,
+    float soft_margin
 ) {
-    DetQuat pelvis_rot = pose->model_dq[ANIM_JOINT_PELVIS].real;
+    DetQuat pelvis_rot = pose->model_dq[W9_JOINT_PELVIS].real;
     DetVec3 hip_pos = dq_translation(pose->model_dq[hip_idx]);
-    DetVec3 pole = v3_add(hip_pos, v3_new(pole_x_sign * 0.08f, -0.05f, sk->knee_pole_z * 0.65f));
+    DetVec3 pole = v3_add(hip_pos, v3_new(pole_x_sign * 0.08f, -0.05f, sk->knee_pole_z * 0.68f));
     DetVec3 upper_dir = v3_new(0.0f, -1.0f, 0.0f);
     DetVec3 lower_dir = v3_new(0.0f, -1.0f, 0.0f);
-    det_solve_two_bone_ik_dirs(hip_pos, target_end, pole, sk->thigh_len, sk->shin_len, 0.025f, &upper_dir, &lower_dir);
+    det_solve_two_bone_ik_dirs(hip_pos, target_end, pole, sk->thigh_len, sk->shin_len, soft_margin, &upper_dir, &lower_dir);
 
     DetQuat new_hip_local, new_hip_model;
     det_align_chain_bone(
@@ -1839,8 +2034,9 @@ static void det_apply_leg_ik(
     pose->local[knee_idx].rot = new_knee_local;
 
     if (foot_idx >= 0) {
-        DetQuat flat_local = q_conj(new_knee_model);
-        pose->local[foot_idx].rot = q_nlerp(pose->local[foot_idx].rot, flat_local, det_clamp(lock_weight, 0.0f, 1.0f));
+        DetQuat ground_align_model = q_from_to(v3_new(0.0f, 1.0f, 0.0f), terrain_normal_local);
+        DetQuat target_local = q_norm(q_mul(q_conj(new_knee_model), ground_align_model));
+        pose->local[foot_idx].rot = q_nlerp(pose->local[foot_idx].rot, target_local, det_clamp(lock_weight, 0.0f, 1.0f));
     }
 }
 
@@ -1849,85 +2045,130 @@ static inline DetVec3 det_current_foot_model_pos(const DetSkeleton *sk, const De
         if (sk->l_foot_joint >= 0) {
             return dq_translation(pose->model_dq[sk->l_foot_joint]);
         }
-        return dq_transform_point(pose->model_dq[ANIM_JOINT_L_SHIN], sk->l_shin_tip_local);
+        return dq_transform_point(pose->model_dq[sk->l_shin_joint], sk->l_shin_tip_local);
     }
     if (sk->r_foot_joint >= 0) {
         return dq_translation(pose->model_dq[sk->r_foot_joint]);
     }
-    return dq_transform_point(pose->model_dq[ANIM_JOINT_R_SHIN], sk->r_shin_tip_local);
+    return dq_transform_point(pose->model_dq[sk->r_shin_joint], sk->r_shin_tip_local);
 }
 
-static void det_apply_foot_locking_ik_dq(
+// Exact mirror of `pora_anim.solve_terrain_foot_ik` (`packages/pora_anim/terrain_ik.blood`)
+static void det_solve_terrain_foot_ik(
     const DetSkeleton *sk,
     DetSkeletonPose *pose,
-    DetVec3 world_pos,
-    float world_yaw,
-    float left_lock_weight,
-    float right_lock_weight
+    uint32_t biome_id,
+    float world_x,
+    float world_z,
+    float yaw,
+    float aim_yaw,
+    float speed,
+    float stride_phase
 ) {
-    float lw = det_clamp(left_lock_weight, 0.0f, 1.0f);
-    float rw = det_clamp(right_lock_weight, 0.0f, 1.0f);
+    float world_y = det_terrain_height(biome_id, world_x, world_z);
 
-    DetVec3 l_fk_foot = det_current_foot_model_pos(sk, pose, 1);
-    DetVec3 r_fk_foot = det_current_foot_model_pos(sk, pose, 0);
+    // 1. Upper-body twist toward cursor `aim_yaw` (clamped ±0.95 rad)
+    float aim_delta = det_clamp(det_wrap_angle_pi(aim_yaw - yaw), -0.95f, 0.95f);
+    if (fabsf(aim_delta) > 1.0e-4f) {
+        DetQuat q_lo = q_from_euler_xyz(0.0f, aim_delta * 0.30f, 0.0f);
+        DetQuat q_hi = q_from_euler_xyz(0.0f, aim_delta * 0.42f, 0.0f);
+        DetQuat q_hd = q_from_euler_xyz(0.0f, aim_delta * 0.28f, 0.0f);
+        uint32_t lo_i = sk->spine_lower_joint;
+        uint32_t hi_i = sk->spine_upper_joint;
+        uint32_t hd_i = sk->head_joint;
+        pose->local[lo_i].rot = q_norm(q_mul(q_lo, pose->local[lo_i].rot));
+        if (hi_i != lo_i) {
+            pose->local[hi_i].rot = q_norm(q_mul(q_hi, pose->local[hi_i].rot));
+        }
+        pose->local[hd_i].rot = q_norm(q_mul(q_hd, pose->local[hd_i].rot));
+    }
 
-    float sy = 0.0f, cy = 1.0f;
-    det_sin_cos(world_yaw, &sy, &cy);
-    float lwx = l_fk_foot.x * cy + l_fk_foot.z * sy + world_pos.x;
-    float lwz = -l_fk_foot.x * sy + l_fk_foot.z * cy + world_pos.z;
-    float rwx = r_fk_foot.x * cy + r_fk_foot.z * sy + world_pos.x;
-    float rwz = -r_fk_foot.x * sy + r_fk_foot.z * cy + world_pos.z;
+    // 2. Initial FK for exact world foot XZ coordinates
+    det_eval_fk_dq(sk, pose);
+    DetVec3 l_fk = det_current_foot_model_pos(sk, pose, 1);
+    DetVec3 r_fk = det_current_foot_model_pos(sk, pose, 0);
 
-    float l_ground_local = det_courtyard_ground_height(lwx, lwz) - world_pos.y;
-    float r_ground_local = det_courtyard_ground_height(rwx, rwz) - world_pos.y;
+    float lwx = 0.0f, lwz = 0.0f, rwx = 0.0f, rwz = 0.0f;
+    det_local_to_world_xz(l_fk, world_x, world_z, yaw, &lwx, &lwz);
+    det_local_to_world_xz(r_fk, world_x, world_z, yaw, &rwx, &rwz);
 
-    float l_planted_y = l_ground_local + sk->foot_sole_offset_y;
-    float r_planted_y = r_ground_local + sk->foot_sole_offset_y;
+    float h_l = det_terrain_height(biome_id, lwx, lwz);
+    float h_r = det_terrain_height(biome_id, rwx, rwz);
+    DetVec3 n_l_world = det_terrain_normal(biome_id, lwx, lwz);
+    DetVec3 n_r_world = det_terrain_normal(biome_id, rwx, rwz);
+    DetVec3 n_l_local = det_world_dir_to_local(n_l_world, yaw);
+    DetVec3 n_r_local = det_world_dir_to_local(n_r_world, yaw);
 
-    float l_target_y = det_max(l_planted_y, det_lerp(l_fk_foot.y, l_planted_y, lw));
-    float r_target_y = det_max(r_planted_y, det_lerp(r_fk_foot.y, r_planted_y, rw));
+    float lw = 1.0f, rw = 1.0f;
+    det_foot_lock_weights(speed, stride_phase, &lw, &rw);
 
-    DetVec3 l_target = v3_new(l_fk_foot.x, l_target_y, l_fk_foot.z);
-    DetVec3 r_target = v3_new(r_fk_foot.x, r_target_y, r_fk_foot.z);
+    float l_planted_y = (h_l - world_y) + sk->foot_sole_offset_y;
+    float r_planted_y = (h_r - world_y) + sk->foot_sole_offset_y;
 
-    float max_reach = (sk->thigh_len + sk->shin_len) * 0.96f;
-    DetVec3 l_hip_pos = dq_translation(pose->model_dq[ANIM_JOINT_L_THIGH]);
-    DetVec3 r_hip_pos = dq_translation(pose->model_dq[ANIM_JOINT_R_THIGH]);
-    float l_over = v3_dist(l_hip_pos, l_target) - max_reach;
-    float r_over = v3_dist(r_hip_pos, r_target) - max_reach;
-    float drop = det_max(0.0f, det_max(l_over, r_over));
-    if (drop > 1.0e-4f) {
-        float clamped_drop = det_min(drop, sk->thigh_len * 0.65f);
-        pose->local[ANIM_JOINT_PELVIS].trans.y = pose->local[ANIM_JOINT_PELVIS].trans.y - clamped_drop;
+    float l_target_y = det_max(l_planted_y, det_lerp(l_fk.y, l_planted_y, lw));
+    float r_target_y = det_max(r_planted_y, det_lerp(r_fk.y, r_planted_y, rw));
+    DetVec3 l_target = v3_new(l_fk.x, l_target_y, l_fk.z);
+    DetVec3 r_target = v3_new(r_fk.x, r_target_y, r_fk.z);
+
+    // 3. Slope pelvis drop + extra over-reach safety drop
+    float slope_drop = det_min(0.0f, det_min(h_l, h_r) - world_y);
+    float max_drop = -(sk->thigh_len + sk->shin_len) * 0.48f;
+    float pelvis_drop = det_max(slope_drop, max_drop);
+    if (pelvis_drop < -1.0e-5f) {
+        pose->local[W9_JOINT_PELVIS].trans.y = pose->local[W9_JOINT_PELVIS].trans.y + pelvis_drop;
         det_eval_fk_dq(sk, pose);
     }
 
-    det_apply_leg_ik(sk, pose, ANIM_JOINT_L_THIGH, ANIM_JOINT_L_SHIN, sk->l_foot_joint, sk->l_shin_tip_local, l_target, -1.0f, lw);
-    det_apply_leg_ik(sk, pose, ANIM_JOINT_R_THIGH, ANIM_JOINT_R_SHIN, sk->r_foot_joint, sk->r_shin_tip_local, r_target, 1.0f, rw);
+    float max_reach = (sk->thigh_len + sk->shin_len) * 0.97f;
+    DetVec3 l_hip = dq_translation(pose->model_dq[sk->l_thigh_joint]);
+    DetVec3 r_hip = dq_translation(pose->model_dq[sk->r_thigh_joint]);
+    float over = det_max(v3_dist(l_hip, l_target) - max_reach, v3_dist(r_hip, r_target) - max_reach);
+    if (over > 1.0e-4f) {
+        float extra = -det_min(over, sk->thigh_len * 0.55f);
+        pose->local[W9_JOINT_PELVIS].trans.y = pose->local[W9_JOINT_PELVIS].trans.y + extra;
+        det_eval_fk_dq(sk, pose);
+    }
 
+    // 4. Exact 2-bone analytical leg IK with tight soft margin (0.002 m)
+    det_apply_leg_ik_normal(
+        sk, pose,
+        sk->l_thigh_joint, sk->l_shin_joint, sk->l_foot_joint, sk->l_shin_tip_local,
+        l_target, n_l_local, -1.0f, lw, 0.002f
+    );
+    det_apply_leg_ik_normal(
+        sk, pose,
+        sk->r_thigh_joint, sk->r_shin_joint, sk->r_foot_joint, sk->r_shin_tip_local,
+        r_target, n_r_local, 1.0f, rw, 0.002f
+    );
+
+    // 5. Final FK pass producing consistent `model_dq`, `skin_dq`, and `skin_mats`
     det_eval_fk_dq(sk, pose);
 }
 
 typedef struct {
-    const PoraActorAnimInput *inputs;
+    const PoraW9ActorAnimInput *inputs;
+    const float *hero_db_poses;
+    uint32_t hero_frame_count;
+    const uint32_t *hero_tag_start;
+    const uint32_t *hero_tag_count;
+    int has_hero_db;
     PoraBoneMatGpu *out_bones;
     size_t out_bone_cap;
-    DetSkeleton skels[3];
+    DetSkeleton skels[W9_ARCHETYPE_COUNT];
 } EvalActorPosesCtx;
 
 static void kernel_eval_actor_poses_and_ik(uint32_t start, uint32_t end, uint32_t worker_id, void *raw_ctx) {
     (void)worker_id;
     const EvalActorPosesCtx *ctx = (const EvalActorPosesCtx *)raw_ctx;
-    const PoraActorAnimInput *inputs = ctx->inputs;
+    const PoraW9ActorAnimInput *inputs = ctx->inputs;
     PoraBoneMatGpu *out_bones = ctx->out_bones;
     const size_t cap = ctx->out_bone_cap;
 
     DetSkeletonPose pose_buf;
-    DetSkeletonPose prev_buf;
 
     for (uint32_t i = start; i < end; i++) {
-        const PoraActorAnimInput inp = inputs[i];
-        uint32_t s_idx = inp.archetype == ANIM_ARCH_SWARM ? 1u : (inp.archetype == ANIM_ARCH_BRUTE ? 2u : 0u);
+        const PoraW9ActorAnimInput inp = inputs[i];
+        uint32_t s_idx = inp.archetype <= ANIM_ARCH_MIRE_WRAITH ? inp.archetype : 0u;
         const DetSkeleton *sk = &ctx->skels[s_idx];
         uint32_t jc = sk->joint_count;
         size_t base = (size_t)inp.bone_offset;
@@ -1935,45 +2176,40 @@ static void kernel_eval_actor_poses_and_ik(uint32_t start, uint32_t end, uint32_
             continue;
         }
 
-        float l_lock = 1.0f, r_lock = 1.0f;
-        det_sample_clip(sk, inp.current_clip, inp.current_time, inp.speed_ratio, inp.recoil_impulse, inp.aim_yaw_offset, &pose_buf, &l_lock, &r_lock);
-
-        float final_l = l_lock;
-        float final_r = r_lock;
-        if (inp.blend_alpha < 0.999f) {
-            float pl = 1.0f, pr = 1.0f;
-            det_sample_clip(sk, inp.prev_clip, inp.prev_time, inp.speed_ratio, inp.recoil_impulse, inp.aim_yaw_offset, &prev_buf, &pl, &pr);
-            float w = det_smoothstep01(inp.blend_alpha);
-            float alpha = det_clamp(w, 0.0f, 1.0f);
-            uint32_t n = prev_buf.joint_count < pose_buf.joint_count ? prev_buf.joint_count : pose_buf.joint_count;
-            if (n > ANIM_MAX_JOINTS) n = ANIM_MAX_JOINTS;
-            pose_buf.joint_count = n;
-            for (uint32_t j = 0u; j < n; j++) {
-                DetVec3 ta = prev_buf.local[j].trans;
-                DetVec3 tb = pose_buf.local[j].trans;
-                pose_buf.local[j].trans.x = det_lerp(ta.x, tb.x, alpha);
-                pose_buf.local[j].trans.y = det_lerp(ta.y, tb.y, alpha);
-                pose_buf.local[j].trans.z = det_lerp(ta.z, tb.z, alpha);
-                pose_buf.local[j].rot = q_nlerp(prev_buf.local[j].rot, pose_buf.local[j].rot, alpha);
-            }
-            final_l = det_lerp(pl, l_lock, w);
-            final_r = det_lerp(pr, r_lock, w);
+        if (inp.archetype == ANIM_ARCH_HERO) {
+            if (!ctx->has_hero_db) continue;
+            uint32_t f_idx = det_best_frame_for_action_time(
+                ctx->hero_tag_start,
+                ctx->hero_tag_count,
+                inp.action_tag,
+                inp.weapon_kind,
+                inp.speed_mps,
+                inp.action_time,
+                inp.stride_phase
+            );
+            det_copy_hero_frame_pose(ctx->hero_db_poses, ctx->hero_frame_count, f_idx, &pose_buf);
+        } else {
+            det_eval_enemy_procedural_pose(sk, inp, &pose_buf);
         }
 
-        det_eval_fk_dq(sk, &pose_buf);
-
-        if ((inp.flags & ANIM_FLAG_FOOT_IK) != 0u) {
-            det_apply_foot_locking_ik_dq(
+        int enable_ik = (inp.flags & ANIM_FLAG_FOOT_IK) != 0u;
+        int norm_mesh = (inp.flags & ANIM_FLAG_NORMALIZED_MESH) != 0u;
+        if (enable_ik) {
+            det_solve_terrain_foot_ik(
                 sk,
                 &pose_buf,
-                v3_new(inp.world_x, inp.world_y, inp.world_z),
+                inp.biome_id,
+                inp.world_x,
+                inp.world_z,
                 inp.world_yaw,
-                final_l,
-                final_r
+                inp.aim_yaw,
+                inp.speed_mps,
+                inp.stride_phase
             );
+        } else {
+            det_eval_fk_dq(sk, &pose_buf);
         }
 
-        int norm_mesh = (inp.flags & ANIM_FLAG_NORMALIZED_MESH) != 0u;
         for (uint32_t j = 0u; j < jc; j++) {
             PoraBoneMatGpu m = pose_buf.skin_mats[j];
             out_bones[base + (size_t)j] = norm_mesh
@@ -1985,8 +2221,14 @@ static void kernel_eval_actor_poses_and_ik(uint32_t start, uint32_t end, uint32_
 
 uint32_t pora_jobs_parallel_eval_actor_poses_and_ik(
     uint64_t pool_handle,
-    const PoraActorAnimInput *inputs,
+    const PoraW9ActorAnimInput *inputs,
     size_t input_count,
+    const float *hero_db_poses,
+    size_t hero_db_poses_len,
+    const uint32_t *hero_tag_start,
+    size_t hero_tag_start_len,
+    const uint32_t *hero_tag_count,
+    size_t hero_tag_count_len,
     PoraBoneMatGpu *out_bones,
     size_t out_bone_count,
     uint32_t grain_size,
@@ -1997,8 +2239,17 @@ uint32_t pora_jobs_parallel_eval_actor_poses_and_ik(
         return 0u;
     }
 
+    uint32_t hero_frame_count = (uint32_t)(hero_db_poses_len / (ANIM_MAX_JOINTS * 7u));
+    int has_hero_db = (hero_db_poses != NULL && hero_tag_start != NULL && hero_tag_count != NULL
+        && hero_frame_count > 0u && hero_tag_start_len >= MM_ACTION_TAG_COUNT && hero_tag_count_len >= MM_ACTION_TAG_COUNT);
+
     EvalActorPosesCtx ctx;
     ctx.inputs = inputs;
+    ctx.hero_db_poses = hero_db_poses;
+    ctx.hero_frame_count = hero_frame_count;
+    ctx.hero_tag_start = hero_tag_start;
+    ctx.hero_tag_count = hero_tag_count;
+    ctx.has_hero_db = has_hero_db;
     ctx.out_bones = out_bones;
     ctx.out_bone_cap = out_bone_count;
     det_build_all_skeletons(ctx.skels);
@@ -2018,10 +2269,13 @@ uint32_t pora_jobs_parallel_eval_actor_poses_and_ik(
     uint64_t h64 = 0xCBF29CE484222325ULL;
     uint32_t evaluated = 0u;
     for (uint32_t i = 0u; i < processed; i++) {
-        const PoraActorAnimInput inp = inputs[i];
-        uint32_t jc = inp.archetype == ANIM_ARCH_SWARM ? 11u : (inp.archetype == ANIM_ARCH_BRUTE ? 11u : 12u);
+        const PoraW9ActorAnimInput inp = inputs[i];
+        uint32_t jc = inp.archetype == ANIM_ARCH_HERO ? W9_HERO_JOINT_COUNT : W9_ENEMY_JOINT_COUNT;
         size_t base = (size_t)inp.bone_offset;
         if (inp.bone_offset == ANIM_BONE_OFFSET_NONE || base > out_bone_count || (size_t)jc > (out_bone_count - base)) {
+            continue;
+        }
+        if (inp.archetype == ANIM_ARCH_HERO && !has_hero_db) {
             continue;
         }
         evaluated += 1u;

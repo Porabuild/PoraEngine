@@ -1,10 +1,10 @@
-/// Hot-reloadable Pora Arena simulation module.
+/// Hot-reloadable Pora Arena Wave 9 Action-RPG simulation module.
 /// Compiled via:
 ///   `blood build pora_hot_tick.pora_hot_step --dev --emit dylib --state-type pora_game_survivors.ArenaGame -o out/pora_hot_tick.dylib`
 ///
 /// Operates directly on the host-owned `std.hot.box_new<pora_game_survivors.ArenaGame>` handle,
-/// so reloading freshly compiled machine code preserves 100% of live game state (tick, score,
-/// kills, XP, wave, hero transform, and all SoA enemies/bolts/gems) with zero serialization!
+/// preserving 100% of live Wave 9 ARPG state (heroes, enemies, loot, world location, cape, foliage)
+/// across freshly reloaded machine code with zero serialization!
 namespace pora_hot_tick
 
 /// Steps the live `ArenaGame` inside `state_box` by `dt` with explicit player input.

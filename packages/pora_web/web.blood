@@ -1,21 +1,20 @@
 /// Freestanding WebAssembly (`wasm32-unknown-unknown --emit cdylib --export-memory`) host bridge
-/// for Pora Engine's Browser WebGPU v4 runtime & Zero-Desync Co-Op Multiplayer.
-/// Zero JS imports, zero `std.Unsafe`, flat POD transfers, compact WASM32 footprint.
+/// for Pora Engine's Wave 9 Browser WebGPU runtime & Zero-Desync Action-RPG Co-Op Host.
+/// Zero legacy shims, zero JS imports, zero `std.Unsafe`, zero `@derive(Show)`, zero `std.json`.
 namespace pora_web
 
 priv fn mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
     pora_rhi.DiagnosticMode.from_u32(m & 0xFu32)
 }
 
-/// Packs `(diag_mode [0..13], quality_preset [0=ultra, 1=competitive], biome_id [0=eday_courtyard, 1=sunken_crypt])`
+/// Packs `(diag_mode [0..13], quality_preset [0=ultra, 1=competitive], biome_id [0=ashen_highlands, 1=sunken_mire])`
 /// into the existing `diag_mode` parameter of `pora_web_step` / `pora_web_coop_extract_frame` (zero extra exports!).
 pub fn pack_web_mode_flags(diag_mode: u32, quality_preset: u32, biome_id: u32) -> u32 {
     (diag_mode & 0xFu32) | ((quality_preset & 1u32) << 4u32) | ((biome_id & 1u32) << 5u32)
 }
 
-/// Applies compact numeric Wave 7 `biome_id` (`0=eday_courtyard, 1=sunken_crypt`) and `quality_preset`
-/// (`0=ultra, 1=competitive`) directly onto `ArenaGame` via zero-alloc `set_biome_zero_alloc` (real
-/// Sunken Crypt architecture, SDF occluders & emitters with zero JSON/string overhead in WASM32!).
+/// Applies compact numeric Wave 9 `biome_id` (`0=ashen_highlands, 1=sunken_mire`) and `quality_preset`
+/// (`0=ultra, 1=competitive`) directly onto `ArenaGame` via zero-alloc `set_biome_zero_alloc`.
 priv fn sync_web_biome_and_quality(mut g: pora_game_survivors.ArenaGame, packed_mode: u32) {
     let quality_id = (packed_mode >> 4u32) & 1u32
     let biome_id = (packed_mode >> 5u32) & 1u32
@@ -67,27 +66,52 @@ priv fn copy_uniforms_from_game(g: pora_game_survivors.ArenaGame, mut out: [f32]
     100u32
 }
 
-priv fn pack_eday_base_emitters(mut out: [f32]) -> u32 {
-    if out.len() < 48u64 { return 0u32 }
-    let d = 5.939697f32
-    let data: [f32; 48] = [
-         d, 1.65f32,  d, 0.42f32, 28.0f32, 0.0f32, 2.2f32, 0.45f32,
-        -d, 1.65f32,  d, 0.42f32, 28.0f32, 0.0f32, 2.2f32, 0.45f32,
-        -d, 1.65f32, -d, 0.42f32, 28.0f32, 0.0f32, 2.2f32, 0.45f32,
-         d, 1.65f32, -d, 0.42f32, 28.0f32, 0.0f32, 2.2f32, 0.45f32,
-         0.0f32, 3.20f32, 0.0f32, 0.85f32, 18.0f32, 3.0f32, 1.6f32, 1.2f32,
-         0.0f32, 8.50f32, 0.0f32, 18.0f32, 24.0f32, 2.0f32, 0.85f32, 1.5f32,
-    ]
-    for i in 0..48u64 { out[i] = data[i] }
-    6u32
+priv fn count_alive_enemies(s: pora_rpg.CoopArpgState) -> u32 {
+    let n: u32 = 0u32
+    for i in 0..48u64 {
+        if s.enemies[i].active { n += 1u32 }
+    }
+    n
+}
+
+priv fn count_active_hazards(s: pora_rpg.CoopArpgState) -> u32 {
+    let n: u32 = 0u32
+    for i in 0..32u64 {
+        if s.hazards[i].active { n += 1u32 }
+    }
+    n
+}
+
+priv fn active_hazard_mask(s: pora_rpg.CoopArpgState) -> u32 {
+    let m: u32 = 0u32
+    for i in 0..32u64 {
+        if s.hazards[i].active { m = m | (1u32 << i.to_u32()) }
+    }
+    m
+}
+
+priv fn active_world_pages_and_sector(bank: pora_world.WorldLocationBank) -> (u32, i32, i32) {
+    if bank.active_biome == pora_math.BIOME_SUNKEN_MIRE {
+        (bank.mire.page_pool.resident_count, bank.mire.origin.sector_x, bank.mire.origin.sector_z)
+    } else {
+        (bank.highlands.page_pool.resident_count, bank.highlands.origin.sector_x, bank.highlands.origin.sector_z)
+    }
+}
+
+priv fn trigger_engine_lab_blast(mut g: pora_game_survivors.ArenaGame) {
+    let target = pora_math.Vec3.new(g.hero_x + 2.5f32, g.hero_y + 0.6f32, g.hero_z - 2.5f32)
+    for i in 0..g.destruction.props.len() {
+        if !g.destruction.props[i].fractured {
+            target = g.destruction.props[i].center
+            break
+        }
+    }
+    let _ = g.trigger_blast(target, 5.5f32, 32.0f32, 160.0f32)
 }
 
 priv fn create_arena_impl(seed: u32, initial_enemies: u32) -> u64 {
-    let res = try pora_game_survivors.ArenaGame.new_sim_only(seed.to_u64(), initial_enemies)
-    match move res {
-        .Ok(game) => std.hot.box_new<pora_game_survivors.ArenaGame>(move game)
-        .Err(_) => 0u64
-    }
+    let game = pora_game_survivors.ArenaGame.new_sim_only(seed.to_u64(), initial_enemies)
+    std.hot.box_new<pora_game_survivors.ArenaGame>(move game)
 }
 
 priv fn free_box_impl(handle: u64, kind: u32) -> u32 {
@@ -102,10 +126,6 @@ priv fn free_box_impl(handle: u64, kind: u32) -> u32 {
                 1u32
             }
         }
-    } else if kind == 2u32 {
-        if std.hot.try_box_take<pora_rhi.GpuMeshPool>(handle) is .Some(_) { 1u32 } else { 0u32 }
-    } else if kind == 3u32 {
-        if std.hot.try_box_take<pora_assets.SvtGpuAtlas>(handle) is .Some(_) { 1u32 } else { 0u32 }
     } else if kind == 5u32 {
         if std.hot.try_box_take<pora_rpg.CoopArpgState>(handle) is .Some(_) { 1u32 } else { 0u32 }
     } else {
@@ -113,7 +133,7 @@ priv fn free_box_impl(handle: u64, kind: u32) -> u32 {
     }
 }
 
-// Shared `ArenaGame` flat f32 buffer dispatcher (consolidates 8 buffer copy paths into 1).
+// Shared `ArenaGame` flat f32 buffer dispatcher (consolidates 8 buffer copy paths + Engine Lab telemetry into 1).
 priv fn arena_copy_f32(handle: u64, kind: u32, mut out: [f32]) -> u32 {
     if handle == 0u64 { return 0u32 }
     match std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle) {
@@ -149,8 +169,21 @@ priv fn arena_copy_f32(handle: u64, kind: u32, mut out: [f32]) -> u32 {
                 g.copy_particle_emitters_f32(mut out)
             } else if kind == 6u32 {
                 g.copy_bone_palettes_f32(mut out)
-            } else {
+            } else if kind == 7u32 {
                 g.copy_sdf_occluders_f32(mut out)
+            } else if out.len() >= 8u64 {
+                let (pages, sx, sz) = active_world_pages_and_sector(g.world_bank)
+                out[0] = g.last_foot_ik_err_m
+                out[1] = g.arpg.heroes[0].action_tag.to_f32()
+                out[2] = pages.to_f32()
+                out[3] = sx.to_f32()
+                out[4] = sz.to_f32()
+                out[5] = g.destruction.intact_prop_count().to_f32()
+                out[6] = g.respawn_count.to_f32()
+                out[7] = g.world_bank.swap_count.to_f32()
+                8u32
+            } else {
+                0u32
             }
             std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
             n
@@ -158,182 +191,7 @@ priv fn arena_copy_f32(handle: u64, kind: u32, mut out: [f32]) -> u32 {
     }
 }
 
-priv fn svt_copy_u8_impl(svt_h: u64, kind: u32, mut out: [u8]) -> u32 {
-    if svt_h == 0u64 { return 0u32 }
-    match std.hot.try_box_take<pora_assets.SvtGpuAtlas>(svt_h) {
-        .None => 0u32
-        .Some(a) => {
-            let src = if kind == 0u32 {
-                a.physical_rgba.view_of()
-            } else if kind == 1u32 {
-                a.indirection_rgba.view_of()
-            } else {
-                a.normal_cavity_rgba.view_of()
-            }
-            let cnt = std.num.min(src.len(), out.len())
-            for i in 0..cnt { out[i] = src[i] }
-            std.hot.box_put<pora_assets.SvtGpuAtlas>(svt_h, move a)
-            cnt.to_u32()
-        }
-    }
-}
-
-priv fn rgb565_at(phys: [u8], o: u64) -> u32 {
-    let r = (phys[o].to_u32() * 31u32 + 127u32) / 255u32
-    let g = (phys[o + 1u64].to_u32() * 63u32 + 127u32) / 255u32
-    let b = (phys[o + 2u64].to_u32() * 31u32 + 127u32) / 255u32
-    ((r & 0x1Fu32) << 11u32) | ((g & 0x3Fu32) << 5u32) | (b & 0x1Fu32)
-}
-
-/// Compact pure-integer 8:1 Neural-Block SVT (`NB-SVT`) 4x4 block encoder (`4 u32 = 16 B` per block = `1 B/texel`
-/// for all 8 PBR channels, bit-exact with `pora_cli.encode_nb_svt_from_svt_atlas` & `decode_nb_svt_block` in
-/// `shaders/pora_common.slang` for 0-variance Metal/Vulkan/DX12/WebGPU parity).
-priv fn encode_svt_to_nb_blocks_u32(a: pora_assets.SvtGpuAtlas, mut out: [u32]) -> u32 {
-    let w = a.cfg.atlas_width.to_u64()
-    let h = a.cfg.atlas_height.to_u64()
-    let bw = w >> 2u64
-    let bh = h >> 2u64
-    let total = bw * bh
-    let phys = a.physical_rgba.view_of()
-    let norm = a.normal_cavity_rgba.view_of()
-    if total == 0u64 || out.len() < total * 4u64 || phys.len() < w * h * 4u64 || norm.len() < w * h * 4u64 {
-        return 0u32
-    }
-    let tile_blks = std.num.max(1u64, a.cfg.tile_px.to_u64() >> 2u64)
-    let tile_cols = std.num.max(1u64, bw / tile_blks)
-
-    let lums = [0u32; 16]
-    for by in 0..bh {
-        for bx in 0..bw {
-            let min_l = 0xFFFF_FFFFu32; let max_l = 0u32
-            let min_o = 0u64; let max_o = 0u64
-            for ti in 0..16u64 {
-                let o = ((by * 4u64 + (ti >> 2u64)) * w + bx * 4u64 + (ti & 3u64)) * 4u64
-                let lum = phys[o].to_u32() * 77u32 + phys[o + 1u64].to_u32() * 150u32 + phys[o + 2u64].to_u32() * 29u32
-                lums[ti] = lum
-                if lum < min_l { min_l = lum; min_o = o }
-                if lum >= max_l { max_l = lum; max_o = o }
-            }
-            let span = max_l - min_l
-            let w2 = 0u32
-            if span > 0u32 {
-                for ti in 0..16u64 {
-                    let q = std.num.min(3u32, ((lums[ti] - min_l) * 3u32 + (span >> 1u32)) / span)
-                    w2 = w2 | (q << (ti.to_u32() * 2u32))
-                }
-            }
-            let b = (by * bw + bx) * 4u64
-            let n0 = (norm[min_o].to_u32() ^ 128u32) | ((norm[min_o + 1u64].to_u32() ^ 128u32) << 8u32)
-            let n1 = (norm[max_o].to_u32() ^ 128u32) | ((norm[max_o + 1u64].to_u32() ^ 128u32) << 8u32)
-            let tid = (((by / tile_blks) * tile_cols + (bx / tile_blks)) % 6u64).to_u32()
-            out[b] = rgb565_at(phys, min_o) | (rgb565_at(phys, max_o) << 16u32)
-            out[b + 1u64] = w2
-            out[b + 2u64] = n0 | (n1 << 16u32)
-            out[b + 3u64] = (phys[min_o + 3u64].to_u32() >> 4u32)
-                | ((phys[max_o + 3u64].to_u32() >> 4u32) << 4u32)
-                | ((norm[min_o + 2u64].to_u32() >> 4u32) << 8u32)
-                | ((norm[max_o + 2u64].to_u32() >> 4u32) << 12u32)
-                | ((norm[min_o + 3u64].to_u32() >> 4u32) << 16u32)
-                | ((norm[max_o + 3u64].to_u32() >> 4u32) << 20u32)
-                | (tid << 24u32)
-                | (2u32 << 28u32)
-        }
-    }
-    total.to_u32()
-}
-
-/// Writes the exact 6 canonical E-Day / Sunken Crypt material `NbSvtWeightsGpu` slots + 10
-/// `NbSvtWeightsGpu.neutral()` slots (`16 x 64 B = 1,024 B`) + `uint4 atlas_dims` (`16 B`)
-/// bit-for-bit identical to `pora_cli.build_nb_svt_material_weights()` via compact 84-byte centi-units
-/// (`k.to_f32() / 100.0f32` is exact IEEE-754 binary32 for all `k in 0..100`).
-priv fn copy_nb_svt_weights_ubo_u32(a: pora_assets.SvtGpuAtlas, mut out: [u32]) -> u32 {
-    if out.len() < 256u64 { return 0u32 }
-    let mats: [u8; 84] = [
-        // 0: Wet basalt cobblestone
-         7u8,  8u8,  9u8,  8u8,  11u8, 20u8, 13u8, 86u8,  46u8, 48u8, 52u8, 24u8,
-        // 1: Weathered cathedral limestone
-         8u8,  6u8,  8u8,  7u8,  14u8, 25u8, 12u8, 88u8,  66u8, 62u8, 55u8, 56u8,
-        // 2: Tarnished bronze / verdigris
-         9u8,  7u8,  8u8,  9u8,  14u8, 34u8, 28u8, 78u8,  78u8, 62u8, 36u8, 22u8,
-        // 3: Dark ceramite armor
-         6u8,  7u8,  6u8,  9u8,   8u8,  9u8, 11u8, 72u8,  68u8, 71u8, 76u8, 20u8,
-        // 4: Molten magma crust
-        10u8,  8u8,  9u8,  8u8,  10u8,  7u8,  6u8, 90u8,  94u8, 42u8, 10u8, 32u8,
-        // 5: Crimson heraldic cloth
-         7u8,  5u8,  7u8,  6u8,  18u8,  5u8,  5u8, 92u8,  74u8, 56u8, 28u8, 68u8,
-        // 6..15: `NbSvtWeightsGpu.neutral()`
-         8u8,  6u8,  8u8,  8u8,  14u8, 24u8, 12u8, 84u8,  62u8, 58u8, 52u8, 42u8,
-    ]
-    for i in 0..16u64 {
-        let m = if i < 6u64 { i * 12u64 } else { 72u64 }
-        let base = i * 16u64
-        for j in 0..4u64 {
-            out[base + j] = (mats[m + j].to_f32() / 100.0f32).to_bits()
-            out[base + 4u64 + j] = 0u32
-            out[base + 8u64 + j] = (mats[m + 4u64 + j].to_f32() / 100.0f32).to_bits()
-            out[base + 12u64 + j] = (mats[m + 8u64 + j].to_f32() / 100.0f32).to_bits()
-        }
-    }
-    if out.len() >= 260u64 {
-        out[256] = a.cfg.atlas_width / 4u32
-        out[257] = a.cfg.atlas_height / 4u32
-        out[258] = 16u32
-        out[259] = 1u32
-    }
-    16u32
-}
-
-priv fn pool_copy_u32_impl(pool_h: u64, kind: u32, mut out: [u32]) -> u32 {
-    if pool_h == 0u64 { return 0u32 }
-    match std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) {
-        .None => 0u32
-        .Some(p) => {
-            let n: u32 = if kind == 0u32 {
-                if out.len() < 4u64 {
-                    0u32
-                } else {
-                    out[0] = p.total_vertices()
-                    out[1] = p.total_indices()
-                    out[2] = p.total_clusters()
-                    out[3] = p.mesh_count()
-                    if out.len() >= 6u64 {
-                        out[4] = p.total_nanite_clusters()
-                        out[5] = p.total_nanite_tris()
-                        6u32
-                    } else {
-                        4u32
-                    }
-                }
-            } else if kind == 1u32 {
-                p.copy_indices_u32(mut out)
-            } else if kind == 2u32 {
-                p.copy_descriptors_u32(mut out)
-            } else if kind == 3u32 {
-                p.copy_skin_weights_raw_u32(mut out)
-            } else if kind == 4u32 {
-                p.copy_nanite_clusters_raw_u32(mut out)
-            } else {
-                p.copy_nanite_packed_tris_u32(mut out)
-            }
-            std.hot.box_put<pora_rhi.GpuMeshPool>(pool_h, move p)
-            n
-        }
-    }
-}
-
-priv fn pool_copy_f32_impl(pool_h: u64, kind: u32, mut out: [f32]) -> u32 {
-    if pool_h == 0u64 { return 0u32 }
-    match std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) {
-        .None => 0u32
-        .Some(p) => {
-            let n = if kind == 0u32 { p.copy_vertices_f32(mut out) } else { p.copy_clusters_f32(mut out) }
-            std.hot.box_put<pora_rhi.GpuMeshPool>(pool_h, move p)
-            n
-        }
-    }
-}
-
-priv fn pack_latest_into(peer: pora_net.RollbackPeer, mut out_pkt: [u8]) -> u32 {
+priv fn pack_latest_into(peer: pora_rpg.ArpgRollbackPeer, mut out_pkt: [u8]) -> u32 {
     let pkt = peer.pack_latest_packet()
     pora_net.encode_redundant_packet(pkt, peer.confirmed_tick, mut out_pkt)
 }
@@ -349,7 +207,7 @@ priv fn coop_pack_u8_impl(handle: u64, kind: u32, arg: u32, mut out_pkt: [u8]) -
                 let ping = h.lobby.make_ping(arg, h.peer.current_tick)
                 pora_net.encode_ping(ping, mut out_pkt)
             } else {
-                let audit = pora_net.ChecksumAuditPacket.from_state(h.peer.confirmed_state())
+                let audit = h.peer.checksum_audit_packet()
                 pora_net.encode_checksum_audit(audit, mut out_pkt)
             }
             std.hot.box_put<WebCoopHost>(handle, move h)
@@ -359,7 +217,7 @@ priv fn coop_pack_u8_impl(handle: u64, kind: u32, arg: u32, mut out_pkt: [u8]) -
 }
 
 // =============================================================================
-// 1. Single-Player ArenaGame Bridge (Wave 3/4 Core ABI + Multiplexed Wave 6 ABI)
+// 1. Single-Player ArenaGame Bridge (Wave 9 Organic Pool + Multiplexed ABI)
 // =============================================================================
 @export("pora_web_create")
 pub fn pora_web_create(seed: u32, initial_enemies: u32) -> u64 {
@@ -375,6 +233,10 @@ pub fn pora_web_create(seed: u32, initial_enemies: u32) -> u64 {
     }
 }
 
+/// Multiplexed frame/action step (0 extra exports):
+/// - `dt >= 0`: solo `ArenaGame` step + extract (`dash` bit 0 = dash, bit 1 = blast pillar, bit 2 = respawn camp)
+/// - `-2.5 <= dt < 0`: co-op `WebCoopHost` frame extract (`dt < -1.5` = confirmed state)
+/// - `dt < -2.5`: `CoopArpgState` step (`arpg_step_impl`)
 @export("pora_web_step")
 pub fn pora_web_step(
     handle: u64,
@@ -397,7 +259,22 @@ pub fn pora_web_step(
         .None => 0u32
         .Some(g) => {
             sync_web_biome_and_quality(mut g, diag_mode)
-            let inp = pora_game_survivors.PlayerInput { move_x, move_z, dash: dash != 0u32 }
+            if (dash & 4u32) != 0u32 {
+                g.respawn_instant_zero_alloc()
+            }
+            if (dash & 2u32) != 0u32 {
+                trigger_engine_lab_blast(mut g)
+            }
+            let inp = pora_game_survivors.PlayerInput {
+                move_x,
+                move_z,
+                dash: (dash & 1u32) != 0u32,
+                aim_yaw: 0.0f32,
+                aim_dist: 6.0f32,
+                buttons: 0u16,
+                rpg_cmd_op: 0u8,
+                rpg_cmd_arg: 0u8,
+            }
             g.step(dt, inp)
             g.extract_frame(width, height, mode_from_u32(diag_mode))
             let n = g.instances.len().to_u32()
@@ -408,19 +285,16 @@ pub fn pora_web_step(
 }
 
 /// Multiplexed flat f32 buffer export:
-/// - `group == 0`: solo `ArenaGame` (`0=uniforms..7=sdf_occluders`)
-/// - `group == 1`: co-op `WebCoopHost` (`0=uniforms..7=sdf_occluders`)
-/// - `group == 2`: `GpuMeshPool` (`0=vertices, 1=clusters`)
+/// - `group == 0`: solo `ArenaGame` (`0=uniforms..7=sdf_occluders, 8=engine_lab_telemetry[8 f32]`)
+/// - `group == 1`: co-op `WebCoopHost` (`0=uniforms..7=sdf_occluders, 8=coop_metrics[16 f32]`)
 /// - `group == 3`: `coop_script_input` (`handle = slot`, `kind = (script_id << 24) | (tick & 0xFFFFFF)`)
-/// - `group == 4`: `CoopArpgState` (`0=ground_loot[x,y,z,rarity]`, `1=heroes[x,y,z,yaw,hp,max_hp,action_tag,weapon_kind]`)
+/// - `group == 4`: `CoopArpgState` (`0=ground_loot[x,y,z,rarity]`, `1=heroes[8 f32]`)
 @export("pora_web_copy_buf_f32")
 pub fn pora_web_copy_buf_f32(handle: u64, group: u32, kind: u32, mut out: [f32]) -> u32 {
     if group == 0u32 {
         arena_copy_f32(handle, kind, mut out)
     } else if group == 1u32 {
         coop_copy_f32(handle, kind, mut out)
-    } else if group == 2u32 {
-        pool_copy_f32_impl(handle, kind, mut out)
     } else if group == 3u32 {
         if out.len() < 3u64 { return 0u32 }
         let script_id = (kind >> 24u32) & 0xFFu32
@@ -431,49 +305,37 @@ pub fn pora_web_copy_buf_f32(handle: u64, group: u32, kind: u32, mut out: [f32])
         out[1] = mz
         out[2] = btns.to_f32()
         3u32
-    } else {
+    } else if group == 4u32 {
         arpg_copy_f32_impl(handle, kind, mut out)
+    } else {
+        0u32
     }
 }
 
 /// Multiplexed flat u32 query/copy export:
-/// - `group == 0`: `GpuMeshPool` (`0=counts[4..6], 1=indices, 2=descriptors, 3=skin_weights, 4=nanite_clusters, 5=nanite_packed_tris`)
-/// - `group == 1`: `SvtGpuAtlas` (`0=info[5..7], 1=nb_svt_blocks_u32[4/blk], 2=nb_svt_weights_ubo[256..260]`)
 /// - `group == 2`: `WebCoopHost` checksum (`kind = use_confirmed`, `4` u32s)
-/// - `group == 3`: `ArenaGame` HUD stats (`8` u32s)
-/// - `group == 4`: `CoopArpgState` (`0..3=ArpgHudSnapshot[35 u32]`, `4..7=equip[6]+inv[16][88 u32]`, `8=ground_loot items[4 u32 each]`)
+/// - `group == 3`: `ArenaGame` (`0=HUD stats[8 u32], 1=Engine Lab telemetry[8 u32]`)
+/// - `group == 4`: `CoopArpgState` (`0..3=ArpgHudSnapshot[35 u32]`, `4..7=equip[6]+inv[16][88 u32]`, `8=ground_loot items`)
 @export("pora_web_copy_buf_u32")
 pub fn pora_web_copy_buf_u32(handle: u64, group: u32, kind: u32, mut out: [u32]) -> u32 {
-    if group == 0u32 {
-        pool_copy_u32_impl(handle, kind, mut out)
-    } else if group == 1u32 {
-        svt_copy_u32_impl(handle, kind, mut out)
-    } else if group == 2u32 {
+    if group == 2u32 {
         coop_checksum_impl(handle, kind, mut out)
     } else if group == 3u32 {
-        hud_stats_impl(handle, mut out)
-    } else {
+        hud_stats_impl(handle, kind, mut out)
+    } else if group == 4u32 {
         arpg_copy_u32_impl(handle, kind, mut out)
+    } else {
+        0u32
     }
 }
 
-/// Unified resource control/destroy (`kind`: `0=free ArenaGame, 1=free WebCoopHost, 2=free GpuMeshPool, 3=free SvtGpuAtlas, 4=coop_can_predict, 5=free CoopArpgState`).
+/// Unified resource control/destroy (`kind`: `0=free ArenaGame, 1=free WebCoopHost, 4=coop_can_predict, 5=free CoopArpgState`).
 @export("pora_web_free")
 pub fn pora_web_free(handle: u64, kind: u32) -> u32 {
     if kind == 4u32 {
         coop_can_predict_impl(handle)
     } else {
         free_box_impl(handle, kind)
-    }
-}
-
-/// Unified static asset factory (`kind`: `0=GpuMeshPool, 1=SvtGpuAtlas`).
-@export("pora_web_asset_create")
-pub fn pora_web_asset_create(kind: u32) -> u64 {
-    if kind == 0u32 {
-        std.hot.box_new<pora_rhi.GpuMeshPool>(pora_game_survivors.build_eday_arena_mesh_pool())
-    } else {
-        std.hot.box_new<pora_assets.SvtGpuAtlas>(pora_game_survivors.build_eday_svt_atlas())
     }
 }
 
@@ -493,139 +355,83 @@ pub fn pora_web_copy_bone_palettes(handle: u64, mut out: [f32]) -> u32 { arena_c
 
 pub fn pora_web_copy_sdf_occluders(handle: u64, mut out: [f32]) -> u32 { arena_copy_f32(handle, 7u32, mut out) }
 
-priv fn hud_stats_impl(handle: u64, mut out: [u32]) -> u32 {
+priv fn hud_stats_impl(handle: u64, kind: u32, mut out: [u32]) -> u32 {
     if handle == 0u64 || out.len() < 8u64 { return 0u32 }
     match std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle) {
         .None => 0u32
         .Some(g) => {
-            out[0] = g.score
-            out[1] = g.kills
-            out[2] = g.xp
-            out[3] = g.wave
-            out[4] = g.enemies.len().to_u32()
-            out[5] = g.bolts.len().to_u32()
-            out[6] = g.lights.len().to_u32()
-            out[7] = std.f32.clamp(g.hero_hp, 0.0f32, 100.0f32).to_u32()
+            if kind == 1u32 {
+                let (pages, sx, sz) = active_world_pages_and_sector(g.world_bank)
+                out[0] = g.arpg.heroes[0].action_tag.to_u32()
+                out[1] = g.last_foot_ik_err_m.to_bits()
+                out[2] = pages
+                out[3] = sx.to_u32()
+                out[4] = sz.to_u32()
+                out[5] = g.destruction.intact_prop_count()
+                out[6] = g.respawn_count
+                out[7] = g.world_bank.swap_count
+            } else {
+                out[0] = g.score
+                out[1] = g.kills
+                out[2] = g.xp
+                out[3] = g.wave
+                out[4] = count_alive_enemies(g.arpg)
+                out[5] = count_active_hazards(g.arpg)
+                out[6] = g.lights.len().to_u32()
+                out[7] = std.f32.clamp(g.hero_hp, 0.0f32, 100.0f32).to_u32()
+            }
             std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
             8u32
         }
     }
 }
 
-pub fn pora_web_hud_stats(handle: u64, mut out: [u32]) -> u32 { hud_stats_impl(handle, mut out) }
+pub fn pora_web_hud_stats(handle: u64, mut out: [u32]) -> u32 { hud_stats_impl(handle, 0u32, mut out) }
 
 pub fn pora_web_destroy(handle: u64) -> u32 { free_box_impl(handle, 0u32) }
 
 // =============================================================================
-// 1B. One-shot E-Day 512x512 GPU KTX2 SvtGpuAtlas + Indirection Table FFI
-// =============================================================================
-pub fn pora_web_svt_create() -> u64 {
-    std.hot.box_new<pora_assets.SvtGpuAtlas>(pora_game_survivors.build_eday_svt_atlas())
-}
-
-priv fn svt_copy_u32_impl(svt_h: u64, kind: u32, mut out: [u32]) -> u32 {
-    if svt_h == 0u64 { return 0u32 }
-    match std.hot.try_box_take<pora_assets.SvtGpuAtlas>(svt_h) {
-        .None => 0u32
-        .Some(a) => {
-            let n: u32 = if kind == 0u32 {
-                if out.len() < 5u64 {
-                    0u32
-                } else {
-                    out[0] = a.cfg.atlas_width
-                    out[1] = a.cfg.atlas_height
-                    out[2] = a.cfg.tile_px
-                    out[3] = a.cfg.indirection_width
-                    out[4] = a.cfg.indirection_height
-                    if out.len() >= 7u64 {
-                        out[5] = a.cfg.atlas_width / 4u32
-                        out[6] = a.cfg.atlas_height / 4u32
-                        7u32
-                    } else {
-                        5u32
-                    }
-                }
-            } else if kind == 1u32 {
-                encode_svt_to_nb_blocks_u32(a, mut out)
-            } else {
-                copy_nb_svt_weights_ubo_u32(a, mut out)
-            }
-            std.hot.box_put<pora_assets.SvtGpuAtlas>(svt_h, move a)
-            n
-        }
-    }
-}
-
-pub fn pora_web_svt_info(svt_h: u64, mut out: [u32]) -> u32 { svt_copy_u32_impl(svt_h, 0u32, mut out) }
-
-pub fn pora_web_copy_nb_svt_blocks(svt_h: u64, mut out: [u32]) -> u32 { svt_copy_u32_impl(svt_h, 1u32, mut out) }
-
-pub fn pora_web_copy_nb_svt_weights(svt_h: u64, mut out: [u32]) -> u32 { svt_copy_u32_impl(svt_h, 2u32, mut out) }
-
-/// Multiplexed flat byte export:
-/// - `kind == 0..2`: `SvtGpuAtlas` (`0=physical_rgba, 1=indirection_rgba, 2=normal_cavity_rgba`)
-/// - `kind == 3`: `WebCoopHost` `pack_latest`
-/// - `kind == 4`: `WebCoopHost` `make_audit`
-/// - `(kind & 7) == 5`: `WebCoopHost` `make_ping(now_ms = kind >> 3)`
-@export("pora_web_svt_copy_u8")
-pub fn pora_web_svt_copy_u8(svt_h: u64, kind: u32, mut out: [u8]) -> u32 {
-    if kind <= 2u32 {
-        svt_copy_u8_impl(svt_h, kind, mut out)
-    } else if kind == 3u32 {
-        coop_pack_u8_impl(svt_h, 0u32, 0u32, mut out)
-    } else if kind == 4u32 {
-        coop_pack_u8_impl(svt_h, 2u32, 0u32, mut out)
-    } else {
-        coop_pack_u8_impl(svt_h, 1u32, kind >> 3u32, mut out)
-    }
-}
-
-pub fn pora_web_svt_copy_physical(svt_h: u64, mut out: [u8]) -> u32 { svt_copy_u8_impl(svt_h, 0u32, mut out) }
-
-pub fn pora_web_svt_copy_indirection(svt_h: u64, mut out: [u8]) -> u32 { svt_copy_u8_impl(svt_h, 1u32, mut out) }
-
-pub fn pora_web_svt_copy_normal(svt_h: u64, mut out: [u8]) -> u32 { svt_copy_u8_impl(svt_h, 2u32, mut out) }
-
-pub fn pora_web_svt_destroy(svt_h: u64) -> u32 { free_box_impl(svt_h, 3u32) }
-
-// =============================================================================
-// 2. Unified `GpuMeshPool` Flat Buffer FFI (32B VertexGpu + MeshletClusterGpu)
-// =============================================================================
-pub fn pora_web_mesh_pool_create() -> u64 {
-    std.hot.box_new<pora_rhi.GpuMeshPool>(pora_game_survivors.build_eday_arena_mesh_pool())
-}
-
-pub fn pora_web_mesh_pool_counts(pool_h: u64, mut out: [u32]) -> u32 { pool_copy_u32_impl(pool_h, 0u32, mut out) }
-
-pub fn pora_web_copy_mesh_pool_indices(pool_h: u64, mut out: [u32]) -> u32 { pool_copy_u32_impl(pool_h, 1u32, mut out) }
-
-pub fn pora_web_copy_mesh_pool_descriptors(pool_h: u64, mut out: [u32]) -> u32 { pool_copy_u32_impl(pool_h, 2u32, mut out) }
-
-pub fn pora_web_copy_skin_weights(pool_h: u64, mut out: [u32]) -> u32 { pool_copy_u32_impl(pool_h, 3u32, mut out) }
-
-pub fn pora_web_copy_nanite_clusters(pool_h: u64, mut out: [u32]) -> u32 { pool_copy_u32_impl(pool_h, 4u32, mut out) }
-
-pub fn pora_web_copy_nanite_packed_tris(pool_h: u64, mut out: [u32]) -> u32 { pool_copy_u32_impl(pool_h, 5u32, mut out) }
-
-pub fn pora_web_copy_mesh_pool_vertices(pool_h: u64, mut out: [f32]) -> u32 { pool_copy_f32_impl(pool_h, 0u32, mut out) }
-
-pub fn pora_web_copy_mesh_pool_clusters(pool_h: u64, mut out: [f32]) -> u32 { pool_copy_f32_impl(pool_h, 1u32, mut out) }
-
-pub fn pora_web_mesh_pool_destroy(pool_h: u64) -> u32 { free_box_impl(pool_h, 2u32) }
-
-// =============================================================================
-// 3. 2-Player Zero-Desync Co-Op Rollback, Lobby, Delta & Metrics WASM Bridge
+// 2. Wave 9 2-Player Zero-Desync Action-RPG Co-Op Rollback Host (`ArpgRollbackPeer`)
 // =============================================================================
 pub struct WebCoopHost {
     pub game_h: u64
     pub seed: u64
-    pub peer: pora_net.RollbackPeer
+    pub peer: pora_rpg.ArpgRollbackPeer
     pub lobby: pora_net.LobbySession
     pub audio_events: Vec<pora_game_survivors.AudioEvent>
     pub prev_kills: u32
-    pub prev_bolt_active: u8
+    pub prev_hazard_active: u32
     pub dyn_mesh_tick: u32
     pub last_lights_len: u32
+}
+
+priv fn arpg_to_entity_poses(s: pora_rpg.CoopArpgState, mut out: Vec<pora_net.NetEntityPose>) {
+    out.clear()
+    for hi in 0..4u64 {
+        let h = s.heroes[hi]
+        if !h.active { continue }
+        out.push(pora_net.NetEntityPose {
+            entity_id: hi.to_u32(),
+            x: h.x,
+            y: h.y,
+            z: h.z,
+            hp_q: std.f32.clamp(h.hp, 0.0f32, 65535.0f32).to_u32().to_u16(),
+            flags: if h.downed { 2u16 } else if h.alive { 1u16 } else { 0u16 },
+        })
+    }
+    for ei in 0..48u64 {
+        if out.len() >= 24u64 { break }
+        let e = s.enemies[ei]
+        if !e.active { continue }
+        out.push(pora_net.NetEntityPose {
+            entity_id: 100u32 + ei.to_u32(),
+            x: e.x,
+            y: e.y,
+            z: e.z,
+            hp_q: std.f32.clamp(e.hp, 0.0f32, 65535.0f32).to_u32().to_u16(),
+            flags: if e.is_boss { 4u16 } else { 1u16 },
+        })
+    }
 }
 
 pub fn pora_web_room_code(seed: u32, mut out: [u8]) -> u32 {
@@ -638,7 +444,7 @@ pub fn pora_web_coop_create(seed: u32, local_player: u32) -> u64 {
     let game_h = create_arena_impl(s64.to_u32(), 0u32)
     if game_h == 0u64 { return 0u64 }
 
-    let peer = pora_net.RollbackPeer.new_seeded(slot, s64)
+    let peer = pora_rpg.ArpgRollbackPeer.new_seeded(slot, 2u8, s64, pora_math.BIOME_ASHEN_HIGHLANDS)
     let lobby = pora_net.LobbySession {
         room: pora_net.RoomCode { bytes: [80u8, 82u8, 65u8, 66u8, 45u8, 50u8, 51u8, 52u8, 53u8] },
         room_seed: s64,
@@ -664,7 +470,7 @@ pub fn pora_web_coop_create(seed: u32, local_player: u32) -> u64 {
         lobby,
         audio_events: Vec.with_capacity<pora_game_survivors.AudioEvent>(16u64),
         prev_kills: 0u32,
-        prev_bolt_active: 0u8,
+        prev_hazard_active: 0u32,
         dyn_mesh_tick: 0u32,
         last_lights_len: 0u32,
     }
@@ -698,26 +504,27 @@ pub fn pora_web_coop_step(handle: u64, move_x: f32, move_z: f32, buttons: u32, m
             let n = pora_net.encode_redundant_packet(pkt, h.peer.confirmed_tick, mut out_pkt)
 
             h.audio_events.clear()
-            let lx = if h.peer.local_player == 0u8 { h.peer.state.p0_x } else { h.peer.state.p1_x }
-            let lz = if h.peer.local_player == 0u8 { h.peer.state.p0_z } else { h.peer.state.p1_z }
-            if h.peer.state.coop_kills > h.prev_kills {
+            let lp = h.peer.local_player.to_u64()
+            let lx = h.peer.state.heroes[lp].x
+            let lz = h.peer.state.heroes[lp].z
+            if h.peer.state.total_kills > h.prev_kills {
                 h.audio_events.push(pora_game_survivors.AudioEvent { kind: 3u32, x: lx, z: lz, pitch: 1.05f32 })
             }
-            h.prev_kills = h.peer.state.coop_kills
-            let mask: u8 = 0u8
-            for bi in 0..8u64 {
-                if h.peer.state.bolts[bi].active {
-                    let bit = (1u64 << bi).to_u8()
-                    mask = mask | bit
-                    if (h.prev_bolt_active & bit) == 0u8 && h.audio_events.len() < 8u64 {
-                        h.audio_events.push(pora_game_survivors.AudioEvent {
-                            kind: 1u32, x: h.peer.state.bolts[bi].x, z: h.peer.state.bolts[bi].z,
-                            pitch: if h.peer.state.bolts[bi].owner == 0u8 { 1.0f32 } else { 1.18f32 },
-                        })
-                    }
+            h.prev_kills = h.peer.state.total_kills
+            let cur_haz = active_hazard_mask(h.peer.state)
+            let new_haz = cur_haz & (h.prev_hazard_active ^ 0xFFFF_FFFFu32)
+            for hi in 0..32u64 {
+                if (new_haz & (1u32 << hi.to_u32())) != 0u32 && h.audio_events.len() < 8u64 {
+                    let hz = h.peer.state.hazards[hi]
+                    h.audio_events.push(pora_game_survivors.AudioEvent {
+                        kind: 12u32,
+                        x: hz.x,
+                        z: hz.z,
+                        pitch: if hz.owner == 0u8 { 1.0f32 } else { 1.18f32 },
+                    })
                 }
             }
-            h.prev_bolt_active = mask
+            h.prev_hazard_active = cur_haz
             if (buttons & pora_net.BTN_SKILL_1.to_u32()) != 0u32 && h.audio_events.len() < 8u64 {
                 h.audio_events.push(pora_game_survivors.AudioEvent { kind: 5u32, x: lx, z: lz, pitch: 1.0f32 })
             }
@@ -727,7 +534,7 @@ pub fn pora_web_coop_step(handle: u64, move_x: f32, move_z: f32, buttons: u32, m
     }
 }
 
-/// Multiplexed co-op control packet encoder (`kind`: `0=pack_latest, 1=make_ping(now_ms), 2=make_audit`).
+@export("pora_web_coop_pack_u8")
 pub fn pora_web_coop_pack_u8(handle: u64, kind: u32, arg: u32, mut out_pkt: [u8]) -> u32 {
     coop_pack_u8_impl(handle, kind, arg, mut out_pkt)
 }
@@ -743,12 +550,12 @@ pub fn pora_web_coop_encode_delta(handle: u64, mut out: [u8]) -> u32 {
     match std.hot.try_box_take<WebCoopHost>(handle) {
         .None => 0u32
         .Some(h) => {
-            let init_peer = pora_net.RollbackPeer.new_seeded(0u8, h.seed)
-            let baseline = Vec.with_capacity<pora_net.NetEntityPose>(24u64)
-            init_peer.state.to_entity_poses(mut baseline)
             let s = h.peer.confirmed_state()
+            let init_s = pora_rpg.CoopArpgState.initial_seeded(h.seed, s.active_biome, 2u8)
+            let baseline = Vec.with_capacity<pora_net.NetEntityPose>(24u64)
+            arpg_to_entity_poses(init_s, mut baseline)
             let curr = Vec.with_capacity<pora_net.NetEntityPose>(24u64)
-            s.to_entity_poses(mut curr)
+            arpg_to_entity_poses(s, mut curr)
             let cs = pora_net.compute_poses_checksum(s.tick, curr.view_of())
             let bw = pora_net.BitWriter.with_capacity(256u64)
             pora_net.encode_delta_snapshot(
@@ -772,9 +579,10 @@ pub fn pora_web_coop_decode_delta(handle: u64, data: [u8]) -> u32 {
     match std.hot.try_box_take<WebCoopHost>(handle) {
         .None => 0u32
         .Some(h) => {
-            let init_peer = pora_net.RollbackPeer.new_seeded(0u8, h.seed)
+            let s = h.peer.confirmed_state()
+            let init_s = pora_rpg.CoopArpgState.initial_seeded(h.seed, s.active_biome, 2u8)
             let baseline = Vec.with_capacity<pora_net.NetEntityPose>(24u64)
-            init_peer.state.to_entity_poses(mut baseline)
+            arpg_to_entity_poses(init_s, mut baseline)
             let decoded = Vec.with_capacity<pora_net.NetEntityPose>(24u64)
             let (_, _, _) = pora_net.decode_delta_snapshot(data, baseline.view_of(), mut decoded)
             let n = decoded.len().to_u32()
@@ -819,10 +627,26 @@ pub fn pora_web_coop_recv(handle: u64, pkt_bytes: [u8], now_ms: u32, mut out_rep
                 }
             } else if msg_type == pora_net.WIRE_MSG_CHECKSUM_AUDIT {
                 if pora_net.decode_checksum_audit(pkt_bytes) is .Some(audit) {
-                    res = match h.lobby.verify_remote_checksum(h.peer, audit) {
-                        .Match { .. } => 6u32
-                        .Pending { .. } => 16u32
-                        .Mismatch { .. } => 26u32
+                    if audit.tick > h.peer.confirmed_tick {
+                        res = 16u32
+                    } else {
+                        res = match h.peer.state_at_tick(audit.tick) {
+                            .None => 16u32
+                            .Some(ls) => match h.lobby.verify_raw_checksum(
+                                ls.tick,
+                                ls.checksum_u64(),
+                                ls.heroes[0].x,
+                                ls.heroes[0].z,
+                                ls.heroes[1].x,
+                                ls.heroes[1].z,
+                                ls.total_kills,
+                                audit,
+                            ) {
+                                .Match { .. } => 6u32
+                                .Pending { .. } => 16u32
+                                .Mismatch { .. } => 26u32
+                            }
+                        }
                     }
                 }
             }
@@ -832,9 +656,8 @@ pub fn pora_web_coop_recv(handle: u64, pkt_bytes: [u8], now_ms: u32, mut out_rep
     }
 }
 
-/// Extracts the full 20-mesh E-Day Ruined Cathedral-Fortress 2-player co-op 3D arena frame
-/// (bit-for-bit identical to Native Metal `extract_coop_eday_frame_native`, with live `pora_anim`
-/// skeletal poses + 2-bone IK and deterministic `collect_courtyard_sdf_occluders`) into `host.game_h`.
+/// Extracts the live Wave 9 27-mesh organic co-op ARPG frame (`extract_coop_arpg_frame`)
+/// directly from `ArpgRollbackPeer`'s `CoopArpgState` into `host.game_h`.
 pub fn pora_web_coop_extract_frame(
     handle: u64,
     width: u32,
@@ -848,17 +671,13 @@ pub fn pora_web_coop_extract_frame(
         .Some(h) => {
             let s = if use_confirmed != 0u32 { h.peer.confirmed_state() } else { h.peer.state.duplicate() }
             let max_steps = if use_confirmed != 0u32 { 0u32 } else { 64u32 }
-            let off0_x = if use_confirmed != 0u32 { 0.0f32 } else if h.peer.local_player == 0u8 { h.peer.local_smooth_err_x } else { h.peer.smooth_err_x }
-            let off0_z = if use_confirmed != 0u32 { 0.0f32 } else if h.peer.local_player == 0u8 { h.peer.local_smooth_err_z } else { h.peer.smooth_err_z }
-            let off1_x = if use_confirmed != 0u32 { 0.0f32 } else if h.peer.local_player == 1u8 { h.peer.local_smooth_err_x } else { h.peer.smooth_err_x }
-            let off1_z = if use_confirmed != 0u32 { 0.0f32 } else if h.peer.local_player == 1u8 { h.peer.local_smooth_err_z } else { h.peer.smooth_err_z }
 
             let n: u32 = match std.hot.try_box_take<pora_game_survivors.ArenaGame>(h.game_h) {
                 .None => 0u32
                 .Some(g) => {
                     sync_web_biome_and_quality(mut g, diag_mode)
                     g.step_dynamic_meshes_to_tick(s.tick, mut h.dyn_mesh_tick, max_steps)
-                    g.extract_coop_frame(s, off0_x, off0_z, off1_x, off1_z, width, height, mode_from_u32(diag_mode))
+                    g.extract_coop_arpg_frame(s, width, height, mode_from_u32(diag_mode))
                     let cnt = g.instances.len().to_u32()
                     h.last_lights_len = g.lights.len().to_u32()
                     std.hot.box_put<pora_game_survivors.ArenaGame>(h.game_h, move g)
@@ -871,35 +690,16 @@ pub fn pora_web_coop_extract_frame(
     }
 }
 
-// Shared `WebCoopHost` flat f32 buffer dispatcher: routes arena-backed copies directly to `arena_copy_f32`.
 priv fn coop_copy_f32(handle: u64, kind: u32, mut out: [f32]) -> u32 {
     if handle == 0u64 { return 0u32 }
     match std.hot.try_box_take<WebCoopHost>(handle) {
         .None => 0u32
         .Some(h) => {
             if kind == 3u32 {
-                let lx = if h.peer.local_player == 0u8 { h.peer.state.p0_x } else { h.peer.state.p1_x }
-                let lz = if h.peer.local_player == 0u8 { h.peer.state.p0_z } else { h.peer.state.p1_z }
-                let n = copy_audio_events_rel(h.audio_events.view_of(), lx, lz, mut out)
+                let lp = h.peer.local_player.to_u64()
+                let n = copy_audio_events_rel(h.audio_events.view_of(), h.peer.state.heroes[lp].x, h.peer.state.heroes[lp].z, mut out)
                 std.hot.box_put<WebCoopHost>(handle, move h)
                 return n
-            }
-            if kind == 5u32 {
-                let cnt = pack_eday_base_emitters(mut out).to_u64()
-                let cap = std.num.min(out.len() / 8u64, pora_rhi.MAX_PARTICLE_EMITTERS.to_u64())
-                let mask = h.peer.state.cover_fractured_mask
-                for ci in 0..8u32 {
-                    if cnt >= cap { break }
-                    if (mask & (1u32 << ci).to_u8()) != 0u8 {
-                        let (cx, cz) = pora_net.coop_cover_center(ci)
-                        let b = cnt * 8u64
-                        out[b] = cx; out[b + 1u64] = 0.85f32; out[b + 2u64] = cz; out[b + 3u64] = 1.2f32
-                        out[b + 4u64] = 16.0f32; out[b + 5u64] = 2.0f32; out[b + 6u64] = 1.4f32; out[b + 7u64] = 0.9f32
-                        cnt += 1u64
-                    }
-                }
-                std.hot.box_put<WebCoopHost>(handle, move h)
-                return cnt.to_u32()
             }
             if kind == 8u32 {
                 let n: u32 = if out.len() < 16u64 {
@@ -919,6 +719,9 @@ priv fn coop_copy_f32(handle: u64, kind: u32, mut out: [f32]) -> u32 {
 }
 
 priv fn write_coop_metrics_out(h: WebCoopHost, rtt: f32, jit: f32, loss: f32, mut out: [f32]) {
+    let rem_idx: u64 = if h.peer.local_player == 0u8 { 1u64 } else { 0u64 }
+    let ex = h.peer.smooth_err_x[rem_idx]
+    let ez = h.peer.smooth_err_z[rem_idx]
     out[0] = h.peer.current_tick.to_f32()
     out[1] = h.peer.confirmed_tick.to_f32()
     out[2] = h.peer.rollbacks_executed.to_f32()
@@ -926,12 +729,12 @@ priv fn write_coop_metrics_out(h: WebCoopHost, rtt: f32, jit: f32, loss: f32, mu
     out[4] = rtt
     out[5] = jit
     out[6] = loss
-    out[7] = std.f32.sqrt(h.peer.smooth_err_x * h.peer.smooth_err_x + h.peer.smooth_err_z * h.peer.smooth_err_z)
+    out[7] = std.f32.sqrt(ex * ex + ez * ez)
     out[8] = h.lobby.pacer.clock_rate_scale
-    out[9] = h.peer.state.coop_score.to_f32()
-    out[10] = h.peer.state.coop_kills.to_f32()
-    out[11] = h.peer.state.p0_hp
-    out[12] = h.peer.state.p1_hp
+    out[9] = h.peer.state.total_kills.to_f32() * 100.0f32 + h.peer.state.heroes[0].xp.to_f32()
+    out[10] = h.peer.state.total_kills.to_f32()
+    out[11] = h.peer.state.heroes[0].hp
+    out[12] = h.peer.state.heroes[1].hp
     out[13] = h.lobby.verified_audits.to_f32()
     out[14] = h.lobby.desync_count.to_f32()
     out[15] = h.last_lights_len.to_f32()
@@ -985,7 +788,7 @@ priv fn coop_checksum_impl(handle: u64, use_confirmed: u32, mut out: [u32]) -> u
         .None => 0u32
         .Some(h) => {
             let s = if use_confirmed != 0u32 { h.peer.confirmed_state() } else { h.peer.state.duplicate() }
-            let cs = s.checksum()
+            let cs = s.checksum_u64()
             out[0] = s.tick
             out[1] = (cs & 0xFFFF_FFFFu64).to_u32()
             out[2] = ((cs >> 32u64) & 0xFFFF_FFFFu64).to_u32()
@@ -1000,8 +803,6 @@ pub fn pora_web_coop_checksum(handle: u64, use_confirmed: u32, mut out: [u32]) -
     coop_checksum_impl(handle, use_confirmed, mut out)
 }
 
-/// Evaluates canonical Pure-Blood `pora_net.coop_script_analog` (`[mx, mz, buttons]`) so Browser
-/// and Native Metal execute identical scripted inputs during cross-play soak verification.
 pub fn pora_web_coop_script_input(script_id: u32, slot: u32, tick: u32, mut out: [f32]) -> u32 {
     if out.len() < 3u64 { return 0u32 }
     let kind = pora_net.CoopScriptKind.from_u32(script_id)
@@ -1014,12 +815,6 @@ pub fn pora_web_coop_script_input(script_id: u32, slot: u32, tick: u32, mut out:
 
 // =============================================================================
 // 4. Wave 9 Action-RPG Multiplexed WASM32 Bridge (`pora_rpg.CoopArpgState`)
-//    Zero new WASM exports! Routed via:
-//      - `pora_web_create(seed, 0x4000_0000 | (biome_id & 1) | (((players-1)&3) << 1))`
-//      - `pora_web_step(arpg_h, -3.0, mx, mz, btns|op<<12|arg<<16|pid<<24, aim_yaw_b|aim_dist_q<<8, steps, packed_mode)`
-//      - `pora_web_copy_buf_u32(arpg_h, 4, kind, out)` (`0..3`=ArpgHudSnapshot[35], `4..7`=equip[6]+inv[16][88], `8`=loot items)
-//      - `pora_web_copy_buf_f32(arpg_h, 4, kind, out)` (`0`=loot[x,y,z,rarity], `1`=heroes[8 f32])
-//      - `pora_web_free(arpg_h, 5)`
 // =============================================================================
 priv fn pack_arpg_item_u32(it: pora_rpg.ArpgItem, mut out: [u32], base: u64) {
     out[base] = it.id.to_u32() | (it.power.to_u32() << 16u32)

@@ -34,13 +34,23 @@ pub struct Wave9AssetCatalog {
 // Internal Organic Accumulator & Deterministic 3D Noise / Voronoi Kernels
 // =============================================================================
 
+priv const MAT_DEFAULT: u32 = 0xFFFF_FFFFu32
+priv const REG_DREAD_CLEAVER: u32 = 99u32
+priv const ARCH_SKIN_NONE: u32 = 0u32
+priv const ARCH_SKIN_ASH_STALKER: u32 = 1u32
+priv const ARCH_SKIN_DREAD_RAVAGER: u32 = 2u32
+priv const ARCH_SKIN_BRIMSTONE_COLOSSUS: u32 = 3u32
+priv const ARCH_SKIN_MIRE_WRAITH: u32 = 4u32
+
 priv struct OrganicPart {
     pub positions: Vec<pora_math.Vec3>
     pub normals: Vec<pora_math.Vec3>
     pub uvs: Vec<pora_math.Vec2>
     pub regions: Vec<u32>
     pub indices: Vec<u32>
+    pub tri_mats: Vec<u32>
     pub active_region: u32
+    pub active_mat: u32
 }
 
 priv fn OrganicPart.new() -> OrganicPart {
@@ -50,7 +60,9 @@ priv fn OrganicPart.new() -> OrganicPart {
         uvs: Vec.with_capacity<pora_math.Vec2>(256u64),
         regions: Vec.with_capacity<u32>(256u64),
         indices: Vec.with_capacity<u32>(512u64),
+        tri_mats: Vec.with_capacity<u32>(192u64),
         active_region: 0u32,
+        active_mat: MAT_DEFAULT,
     }
 }
 
@@ -77,6 +89,7 @@ priv fn push_tri_idx(mut p: OrganicPart, a: u32, b: u32, c: u32, outward_hint: p
     } else {
         p.indices.push(a); p.indices.push(b); p.indices.push(c)
     }
+    p.tri_mats.push(p.active_mat)
 }
 
 @inline
@@ -536,6 +549,7 @@ pub fn SubdivMesh.to_part(m: SubdivMesh, mut out: OrganicPart, crease_rad: f32) 
             }
         }
         out.indices.push(ov[0]); out.indices.push(ov[1]); out.indices.push(ov[2])
+        out.tri_mats.push(out.active_mat)
     }
 }
 
@@ -850,6 +864,313 @@ priv fn add_smooth_shell(
 }
 
 // =============================================================================
+// Sharp-Edged Machined Profile Helpers (Crisp Split-Edge Bevels & Facets)
+// =============================================================================
+
+priv fn push_sharp_tri(
+    mut p: OrganicPart,
+    a: pora_math.Vec3,
+    b: pora_math.Vec3,
+    c: pora_math.Vec3,
+    ua: pora_math.Vec2,
+    ub: pora_math.Vec2,
+    uc: pora_math.Vec2,
+    outward_hint: pora_math.Vec3,
+) {
+    let gn = b.sub(a).cross(c.sub(a))
+    if gn.len_sq() < 1.0e-12f32 { return }
+    if gn.dot(outward_hint) < 0.0f32 {
+        let n = gn.neg().normalize_or_zero()
+        let ia = push_v(mut p, a, n, ua)
+        let ic = push_v(mut p, c, n, uc)
+        let ib = push_v(mut p, b, n, ub)
+        p.indices.push(ia); p.indices.push(ic); p.indices.push(ib)
+    } else {
+        let n = gn.normalize_or_zero()
+        let ia = push_v(mut p, a, n, ua)
+        let ib = push_v(mut p, b, n, ub)
+        let ic = push_v(mut p, c, n, uc)
+        p.indices.push(ia); p.indices.push(ib); p.indices.push(ic)
+    }
+    p.tri_mats.push(p.active_mat)
+}
+
+priv fn push_sharp_quad(
+    mut p: OrganicPart,
+    a: pora_math.Vec3,
+    b: pora_math.Vec3,
+    c: pora_math.Vec3,
+    d: pora_math.Vec3,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    outward_hint: pora_math.Vec3,
+) {
+    let gn = b.sub(a).cross(c.sub(a))
+    let gn2 = c.sub(a).cross(d.sub(a))
+    let avg = gn.add(gn2)
+    if avg.len_sq() < 1.0e-12f32 { return }
+    let flip = avg.dot(outward_hint) < 0.0f32
+    let n = (if flip { avg.neg() } else { avg }).normalize_or_zero()
+    let ia = push_v(mut p, a, n, pora_math.Vec2.new(u0, v0))
+    let ib = push_v(mut p, b, n, pora_math.Vec2.new(u1, v0))
+    let ic = push_v(mut p, c, n, pora_math.Vec2.new(u1, v1))
+    let id = push_v(mut p, d, n, pora_math.Vec2.new(u0, v1))
+    if flip {
+        p.indices.push(ia); p.indices.push(ic); p.indices.push(ib)
+        p.tri_mats.push(p.active_mat)
+        p.indices.push(ia); p.indices.push(id); p.indices.push(ic)
+        p.tri_mats.push(p.active_mat)
+    } else {
+        p.indices.push(ia); p.indices.push(ib); p.indices.push(ic)
+        p.tri_mats.push(p.active_mat)
+        p.indices.push(ia); p.indices.push(ic); p.indices.push(id)
+        p.tri_mats.push(p.active_mat)
+    }
+}
+
+/// Sharp 4-facet diamond cross-section blade (swords, daggers, executioner cleaver, spear finial).
+priv fn loft_diamond_blade(
+    mut out: OrganicPart,
+    spine: [pora_math.Vec3],
+    half_w: [f32],
+    half_t: [f32],
+    right_axis: pora_math.Vec3,
+    tip_pos: pora_math.Vec3,
+) {
+    let n_st = std.num.min(spine.len(), std.num.min(half_w.len(), half_t.len()))
+    if n_st < 2u64 { return }
+    let ring_pts = Vec.with_capacity<pora_math.Vec3>(n_st * 4u64)
+    let t_first = pora_math.VEC3_UP
+    for i in 0u64..n_st {
+        let prv = if i == 0u64 { 0u64 } else { i - 1u64 }
+        let nxt = if i + 1u64 == n_st { n_st - 1u64 } else { i + 1u64 }
+        let tang = spine[nxt].sub(spine[prv]).normalize_or_zero()
+        if tang.len_sq() < 1.0e-5f32 { tang = pora_math.VEC3_UP }
+        if i == 0u64 { t_first = tang }
+        let r_raw = right_axis.sub(tang.scale(right_axis.dot(tang))).normalize_or_zero()
+        let r_ax = if r_raw.len_sq() > 1.0e-5f32 { r_raw } else { pora_math.VEC3_RIGHT }
+        let n_ax = tang.cross(r_ax).normalize_or_zero()
+        let cp = spine[i]
+        let hw = std.f32.max(0.002f32, half_w[i])
+        let ht = std.f32.max(0.002f32, half_t[i])
+        ring_pts.push(cp.add(r_ax.scale(hw)))
+        ring_pts.push(cp.add(n_ax.scale(ht)))
+        ring_pts.push(cp.sub(r_ax.scale(hw)))
+        ring_pts.push(cp.sub(n_ax.scale(ht)))
+    }
+    let inv_s = 1.0f32 / std.f32.max(1.0f32, (n_st - 1u64).to_f32())
+    for i in 0u64..(n_st - 1u64) {
+        let b0 = i * 4u64
+        let b1 = (i + 1u64) * 4u64
+        let c_mid = spine[i].add(spine[i + 1u64]).scale(0.5f32)
+        let v0 = i.to_f32() * inv_s
+        let v1 = (i + 1u64).to_f32() * inv_s
+        for k in 0u64..4u64 {
+            let kn = (k + 1u64) & 3u64
+            let p0 = ring_pts[b0 + k]
+            let p1 = ring_pts[b0 + kn]
+            let p2 = ring_pts[b1 + kn]
+            let p3 = ring_pts[b1 + k]
+            let hint = p0.add(p2).scale(0.5f32).sub(c_mid)
+            let u0 = k.to_f32() * 0.25f32
+            push_sharp_quad(mut out, p0, p1, p2, p3, u0, v0, u0 + 0.25f32, v1, hint)
+        }
+    }
+    // Base cap
+    push_sharp_tri(mut out, ring_pts[0], ring_pts[2], ring_pts[1], pora_math.Vec2.new(0.0f32, 0.0f32), pora_math.Vec2.new(1.0f32, 0.0f32), pora_math.Vec2.new(0.5f32, 1.0f32), t_first.neg())
+    push_sharp_tri(mut out, ring_pts[0], ring_pts[3], ring_pts[2], pora_math.Vec2.new(0.0f32, 0.0f32), pora_math.Vec2.new(0.5f32, 1.0f32), pora_math.Vec2.new(1.0f32, 0.0f32), t_first.neg())
+    // Razor-sharp pyramid tip
+    let lb = (n_st - 1u64) * 4u64
+    let tip_c = spine[n_st - 1u64]
+    for k in 0u64..4u64 {
+        let kn = (k + 1u64) & 3u64
+        let p0 = ring_pts[lb + k]
+        let p1 = ring_pts[lb + kn]
+        let hint = p0.add(p1).add(tip_pos).scale(1.0f32 / 3.0f32).sub(tip_c)
+        push_sharp_tri(mut out, p0, p1, tip_pos, pora_math.Vec2.new(0.0f32, 0.85f32), pora_math.Vec2.new(0.25f32, 0.85f32), pora_math.Vec2.new(0.125f32, 1.0f32), hint)
+    }
+}
+
+/// Crisp chamfered octagonal-profile machined flange / anvil block / plate ridge (split-edge normals!).
+priv fn add_beveled_flange(
+    mut out: OrganicPart,
+    center: pora_math.Vec3,
+    x_dir: pora_math.Vec3,
+    y_dir: pora_math.Vec3,
+    z_dir: pora_math.Vec3,
+    half_ext: pora_math.Vec3,
+    bevel: f32,
+) {
+    let bx = std.f32.min(bevel, half_ext.x * 0.42f32)
+    let by = std.f32.min(bevel, half_ext.y * 0.42f32)
+    let bz = std.f32.min(bevel, half_ext.z * 0.42f32)
+    let cx_o = half_ext.x; let cz_o = half_ext.z
+    let cx_i = half_ext.x - bx; let cz_i = half_ext.z - bz
+    let y_vals: [f32; 4] = [-half_ext.y, -half_ext.y + by, half_ext.y - by, half_ext.y]
+    let sx_vals: [f32; 4] = [0.78f32, 1.0f32, 1.0f32, 0.78f32]
+    let sz_vals: [f32; 4] = [0.78f32, 1.0f32, 1.0f32, 0.78f32]
+    let ox_arr: [f32; 8] = [ cx_i,  cx_o,  cx_o,  cx_i, -cx_i, -cx_o, -cx_o, -cx_i]
+    let oz_arr: [f32; 8] = [-cz_o, -cz_i,  cz_i,  cz_o,  cz_o,  cz_i, -cz_i, -cz_o]
+
+    let rings = Vec.with_capacity<pora_math.Vec3>(32u64)
+    for ry in 0u64..4u64 {
+        let yy = y_vals[ry]
+        let sx = sx_vals[ry]; let sz = sz_vals[ry]
+        for k in 0u64..8u64 {
+            rings.push(center.add(x_dir.scale(ox_arr[k] * sx)).add(y_dir.scale(yy)).add(z_dir.scale(oz_arr[k] * sz)))
+        }
+    }
+    for ry in 0u64..3u64 {
+        let r0 = ry * 8u64
+        let r1 = (ry + 1u64) * 8u64
+        let cm = center.add(y_dir.scale(0.5f32 * (y_vals[ry] + y_vals[ry + 1u64])))
+        for k in 0u64..8u64 {
+            let kn = (k + 1u64) & 7u64
+            let p0 = rings[r0 + k]; let p1 = rings[r0 + kn]
+            let p2 = rings[r1 + kn]; let p3 = rings[r1 + k]
+            let hint = p0.add(p2).scale(0.5f32).sub(cm)
+            push_sharp_quad(mut out, p0, p1, p2, p3, k.to_f32() * 0.25f32, ry.to_f32() * 0.33f32, (k + 1u64).to_f32() * 0.25f32, (ry + 1u64).to_f32() * 0.33f32, hint)
+        }
+    }
+    let bot_c = center.sub(y_dir.scale(half_ext.y))
+    let top_c = center.add(y_dir.scale(half_ext.y))
+    for k in 0u64..8u64 {
+        let kn = (k + 1u64) & 7u64
+        push_sharp_tri(mut out, bot_c, rings[kn], rings[k], pora_math.Vec2.new(0.5f32, 0.5f32), pora_math.Vec2.new(0.0f32, 0.0f32), pora_math.Vec2.new(1.0f32, 0.0f32), y_dir.neg())
+        push_sharp_tri(mut out, top_c, rings[24u64 + k], rings[24u64 + kn], pora_math.Vec2.new(0.5f32, 0.5f32), pora_math.Vec2.new(0.0f32, 0.0f32), pora_math.Vec2.new(1.0f32, 0.0f32), y_dir)
+    }
+}
+
+/// Sharp faceted double-pyramid crystal (`sides = 4` octahedron, `6` hex shard, etc.).
+priv fn add_octa_crystal(
+    mut out: OrganicPart,
+    center: pora_math.Vec3,
+    rx: f32,
+    ry_bot: f32,
+    ry_top: f32,
+    rz: f32,
+    sides: u32,
+    yaw_off: f32,
+) {
+    let ns = std.num.max(3u32, sides)
+    let bot_p = center.add(pora_math.Vec3.new(0.0f32, -ry_bot, 0.0f32))
+    let top_p = center.add(pora_math.Vec3.new(0.0f32, ry_top, 0.0f32))
+    for k in 0u32..ns {
+        let a0 = yaw_off + k.to_f32() * (std.f32.TAU / ns.to_f32())
+        let a1 = yaw_off + (k + 1u32).to_f32() * (std.f32.TAU / ns.to_f32())
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let p0 = center.add(pora_math.Vec3.new(c0 * rx, 0.0f32, s0 * rz))
+        let p1 = center.add(pora_math.Vec3.new(c1 * rx, 0.0f32, s1 * rz))
+        let h_top = p0.add(p1).add(top_p).scale(1.0f32 / 3.0f32).sub(center)
+        let h_bot = p0.add(p1).add(bot_p).scale(1.0f32 / 3.0f32).sub(center)
+        push_sharp_tri(mut out, p0, p1, top_p, pora_math.Vec2.new(0.0f32, 0.5f32), pora_math.Vec2.new(0.35f32, 0.5f32), pora_math.Vec2.new(0.17f32, 1.0f32), h_top)
+        push_sharp_tri(mut out, p1, p0, bot_p, pora_math.Vec2.new(0.35f32, 0.5f32), pora_math.Vec2.new(0.0f32, 0.5f32), pora_math.Vec2.new(0.17f32, 0.0f32), h_bot)
+    }
+}
+
+/// Faceted split-edge Bishop-frame spline tube (crisp spikes, flukes, horns, bone crests, collars).
+priv fn loft_faceted_tube(
+    mut out: OrganicPart,
+    ctrl_pts: [pora_math.Vec3],
+    ctrl_radii: [f32],
+    segs: u32,
+    sides: u32,
+    z_scale: f32,
+    cap_ends: bool,
+) {
+    let nc = ctrl_pts.len()
+    if nc < 2u64 || segs < 1u32 || sides < 3u32 { return }
+    let rings = segs + 1u32
+    let centers = Vec.with_capacity<pora_math.Vec3>(rings.to_u64())
+    let radii = Vec.with_capacity<f32>(rings.to_u64())
+    for r in 0u32..rings {
+        let s01 = r.to_f32() / segs.to_f32()
+        let u = s01 * (nc - 1u64).to_f32()
+        let ic = std.num.min(std.f32.floor(u).to_u64(), nc - 2u64)
+        let lt = std.f32.clamp(u - ic.to_f32(), 0.0f32, 1.0f32)
+        let p0 = ctrl_pts[if ic == 0u64 { 0u64 } else { ic - 1u64 }]
+        let p1 = ctrl_pts[ic]
+        let p2 = ctrl_pts[ic + 1u64]
+        let p3 = ctrl_pts[std.num.min(ic + 2u64, nc - 1u64)]
+        centers.push(catmull_rom(p0, p1, p2, p3, lt))
+        radii.push(std.f32.max(0.002f32, eval_poly_r(ctrl_radii, s01)))
+    }
+    let tangents = Vec.with_capacity<pora_math.Vec3>(rings.to_u64())
+    let nfs = Vec.with_capacity<pora_math.Vec3>(rings.to_u64())
+    let bfs = Vec.with_capacity<pora_math.Vec3>(rings.to_u64())
+    for r in 0u32..rings {
+        let ru = r.to_u64()
+        let prv = if r == 0u32 { 0u64 } else { ru - 1u64 }
+        let nxt = if r + 1u32 == rings { rings.to_u64() - 1u64 } else { ru + 1u64 }
+        let t = centers[nxt].sub(centers[prv]).normalize_or_zero()
+        tangents.push(if t.len_sq() > 1.0e-5f32 { t } else { pora_math.VEC3_UP })
+    }
+    let t0 = tangents[0]
+    let ref_v = if std.f32.abs(t0.y) > 0.88f32 { pora_math.VEC3_RIGHT } else { pora_math.VEC3_UP }
+    let n_cur = ref_v.sub(t0.scale(ref_v.dot(t0))).normalize_or_zero()
+    nfs.push(n_cur); bfs.push(t0.cross(n_cur).normalize_or_zero())
+    for r in 1u32..rings {
+        let ti = tangents[r.to_u64()]
+        let np = n_cur.sub(ti.scale(n_cur.dot(ti))).normalize_or_zero()
+        if np.len_sq() > 1.0e-5f32 { n_cur = np }
+        nfs.push(n_cur); bfs.push(ti.cross(n_cur).normalize_or_zero())
+    }
+    let pts = Vec.with_capacity<pora_math.Vec3>((rings * sides).to_u64())
+    for r in 0u32..rings {
+        let ru = r.to_u64()
+        let cp = centers[ru]; let rad = radii[ru]
+        let nf = nfs[ru]; let bf = bfs[ru]
+        for k in 0u32..sides {
+            let ang = (k.to_f32() / sides.to_f32()) * std.f32.TAU
+            let (sa, ca) = std.f32.sin_cos(ang)
+            pts.push(cp.add(nf.scale(ca * rad)).add(bf.scale(sa * rad * z_scale)))
+        }
+    }
+    for r in 0u32..(rings - 1u32) {
+        let b0 = (r * sides).to_u64()
+        let b1 = ((r + 1u32) * sides).to_u64()
+        let cm = centers[r.to_u64()].add(centers[(r + 1u32).to_u64()]).scale(0.5f32)
+        for k in 0u32..sides {
+            let kn = ((k + 1u32) % sides).to_u64()
+            let ku = k.to_u64()
+            let p0 = pts[b0 + ku]; let p1 = pts[b0 + kn]
+            let p2 = pts[b1 + kn]; let p3 = pts[b1 + ku]
+            push_sharp_quad(mut out, p0, p1, p2, p3, k.to_f32() / sides.to_f32(), r.to_f32() / segs.to_f32(), (k + 1u32).to_f32() / sides.to_f32(), (r + 1u32).to_f32() / segs.to_f32(), p0.add(p2).scale(0.5f32).sub(cm))
+        }
+    }
+    if cap_ends {
+        let p_s = centers[0]
+        for k in 0u32..sides {
+            let kn = ((k + 1u32) % sides).to_u64()
+            push_sharp_tri(mut out, p_s, pts[kn], pts[k.to_u64()], pora_math.Vec2.new(0.5f32, 0.0f32), pora_math.Vec2.new(0.0f32, 0.2f32), pora_math.Vec2.new(1.0f32, 0.2f32), tangents[0].neg())
+        }
+        let lr = rings - 1u32
+        let p_e = centers[lr.to_u64()].add(tangents[lr.to_u64()].scale(radii[lr.to_u64()] * 0.45f32))
+        let lb = (lr * sides).to_u64()
+        for k in 0u32..sides {
+            let kn = ((k + 1u32) % sides).to_u64()
+            push_sharp_tri(mut out, p_e, pts[lb + k.to_u64()], pts[lb + kn], pora_math.Vec2.new(0.5f32, 1.0f32), pora_math.Vec2.new(0.0f32, 0.8f32), pora_math.Vec2.new(1.0f32, 0.8f32), tangents[lr.to_u64()])
+        }
+    }
+}
+
+priv fn add_faceted_collar_ring(
+    mut out: OrganicPart,
+    center: pora_math.Vec3,
+    radius: f32,
+    half_h: f32,
+    sides: u32,
+    z_scale: f32,
+) {
+    let r_p: [f32; 4] = [radius * 0.90f32, radius, radius, radius * 0.90f32]
+    let y_p: [f32; 4] = [-half_h, -half_h * 0.45f32, half_h * 0.45f32, half_h]
+    lathe_harmonic(mut out, r_p, y_p, center, sides, 0.0f32, 2.0f32, z_scale, 0.0f32, true, true)
+}
+
+// =============================================================================
 // Primitives 5 & 6: Seamless `73x73` Warped Terrain Patch & `1,200m` Horizon Skirt
 // =============================================================================
 
@@ -1024,124 +1345,357 @@ priv fn hero_skin_for_region(p: pora_math.Vec3, reg: u32) -> pora_rhi.SkinWeight
     skin1(reg % pora_rhi.W9_HERO_JOINT_COUNT)
 }
 
-priv fn enemy_skin_for_region(p: pora_math.Vec3, reg: u32, pelvis_y: f32) -> pora_rhi.SkinWeightGpu {
+priv fn enemy_joint_pivots(arch_id: u32) -> [pora_math.Vec3; 12] {
+    if arch_id == ARCH_SKIN_ASH_STALKER {
+        [
+            pora_math.Vec3.new( 0.00f32, 0.72f32,  0.40f32), // 0: PELVIS
+            pora_math.Vec3.new( 0.00f32, 0.96f32, -0.08f32), // 1: SPINE
+            pora_math.Vec3.new( 0.00f32, 1.12f32, -0.46f32), // 2: HEAD
+            pora_math.Vec3.new(-0.28f32, 0.98f32, -0.22f32), // 3: L_UPPER_ARM
+            pora_math.Vec3.new(-0.38f32, 0.48f32, -0.44f32), // 4: L_FOREARM
+            pora_math.Vec3.new( 0.28f32, 0.98f32, -0.22f32), // 5: R_UPPER_ARM
+            pora_math.Vec3.new( 0.38f32, 0.48f32, -0.44f32), // 6: R_FOREARM
+            pora_math.Vec3.new(-0.20f32, 0.78f32,  0.28f32), // 7: L_THIGH
+            pora_math.Vec3.new(-0.26f32, 0.36f32,  0.34f32), // 8: L_SHIN
+            pora_math.Vec3.new( 0.20f32, 0.78f32,  0.28f32), // 9: R_THIGH
+            pora_math.Vec3.new( 0.26f32, 0.36f32,  0.34f32), // 10: R_SHIN
+            pora_math.Vec3.new( 0.00f32, 1.00f32, -0.52f32), // 11: JAW_TAIL
+        ]
+    } else if arch_id == ARCH_SKIN_DREAD_RAVAGER {
+        [
+            pora_math.Vec3.new( 0.00f32, 1.08f32,  0.00f32),
+            pora_math.Vec3.new( 0.00f32, 1.56f32, -0.04f32),
+            pora_math.Vec3.new( 0.00f32, 2.04f32, -0.20f32),
+            pora_math.Vec3.new(-0.54f32, 1.76f32, -0.04f32),
+            pora_math.Vec3.new(-0.62f32, 1.18f32, -0.22f32),
+            pora_math.Vec3.new( 0.54f32, 1.76f32, -0.04f32),
+            pora_math.Vec3.new( 0.62f32, 1.18f32, -0.22f32),
+            pora_math.Vec3.new(-0.26f32, 1.00f32,  0.00f32),
+            pora_math.Vec3.new(-0.29f32, 0.50f32, -0.02f32),
+            pora_math.Vec3.new( 0.26f32, 1.00f32,  0.00f32),
+            pora_math.Vec3.new( 0.29f32, 0.50f32, -0.02f32),
+            pora_math.Vec3.new( 0.00f32, 1.92f32, -0.32f32),
+        ]
+    } else if arch_id == ARCH_SKIN_BRIMSTONE_COLOSSUS {
+        [
+            pora_math.Vec3.new( 0.00f32, 1.72f32,  0.00f32),
+            pora_math.Vec3.new( 0.00f32, 2.75f32, -0.10f32),
+            pora_math.Vec3.new( 0.00f32, 3.68f32, -0.40f32),
+            pora_math.Vec3.new(-1.22f32, 2.86f32, -0.06f32),
+            pora_math.Vec3.new(-1.46f32, 1.66f32, -0.34f32),
+            pora_math.Vec3.new( 1.22f32, 2.86f32, -0.06f32),
+            pora_math.Vec3.new( 1.46f32, 1.66f32, -0.34f32),
+            pora_math.Vec3.new(-0.56f32, 1.56f32,  0.00f32),
+            pora_math.Vec3.new(-0.60f32, 0.72f32,  0.02f32),
+            pora_math.Vec3.new( 0.56f32, 1.56f32,  0.00f32),
+            pora_math.Vec3.new( 0.60f32, 0.72f32,  0.02f32),
+            pora_math.Vec3.new( 0.00f32, 3.30f32, -0.56f32),
+        ]
+    } else {
+        // ARCH_SKIN_MIRE_WRAITH
+        [
+            pora_math.Vec3.new( 0.00f32, 1.00f32,  0.00f32),
+            pora_math.Vec3.new( 0.00f32, 1.56f32, -0.04f32),
+            pora_math.Vec3.new( 0.00f32, 1.92f32, -0.12f32),
+            pora_math.Vec3.new(-0.36f32, 1.68f32, -0.04f32),
+            pora_math.Vec3.new(-0.54f32, 1.24f32, -0.44f32),
+            pora_math.Vec3.new( 0.36f32, 1.68f32, -0.04f32),
+            pora_math.Vec3.new( 0.54f32, 1.24f32, -0.44f32),
+            pora_math.Vec3.new(-0.22f32, 0.68f32,  0.00f32),
+            pora_math.Vec3.new(-0.28f32, 0.38f32,  0.12f32),
+            pora_math.Vec3.new( 0.22f32, 0.68f32,  0.00f32),
+            pora_math.Vec3.new( 0.28f32, 0.38f32,  0.12f32),
+            pora_math.Vec3.new( 0.00f32, 0.36f32,  0.18f32),
+        ]
+    }
+}
+
+priv fn seam_blend(
+    p: pora_math.Vec3,
+    pivot: pora_math.Vec3,
+    child_pos: pora_math.Vec3,
+    parent_j: u32,
+    child_j: u32,
+    blend_r: f32,
+) -> pora_rhi.SkinWeightGpu {
+    let dir = child_pos.sub(pivot).normalize_or_zero()
+    let d = if dir.len_sq() > 1.0e-5f32 { p.sub(pivot).dot(dir) } else { 0.0f32 }
+    let t = sstep(-blend_r, blend_r, d)
+    skin2(parent_j, 1.0f32 - t, child_j, t)
+}
+
+priv fn enemy_skin_for_region(p: pora_math.Vec3, reg: u32, arch_id: u32) -> pora_rhi.SkinWeightGpu {
+    if reg == REG_DREAD_CLEAVER {
+        return skin1(pora_rhi.W9_EJOINT_R_FOREARM)
+    }
     let r = reg % pora_rhi.W9_ENEMY_JOINT_COUNT
+    let jp = enemy_joint_pivots(arch_id)
+    let br = if arch_id == ARCH_SKIN_BRIMSTONE_COLOSSUS { 0.28f32 }
+             else if arch_id == ARCH_SKIN_DREAD_RAVAGER { 0.16f32 }
+             else if arch_id == ARCH_SKIN_MIRE_WRAITH { 0.13f32 }
+             else { 0.11f32 }
     if r == pora_rhi.W9_EJOINT_SPINE {
-        let t = sstep(pelvis_y - 0.15f32, pelvis_y + 0.20f32, p.y)
-        return skin2(pora_rhi.W9_EJOINT_PELVIS, 1.0f32 - t, pora_rhi.W9_EJOINT_SPINE, t)
+        let piv = jp[0].lerp(jp[1], 0.50f32)
+        return seam_blend(p, piv, jp[1], pora_rhi.W9_EJOINT_PELVIS, pora_rhi.W9_EJOINT_SPINE, br * 1.15f32)
     }
     if r == pora_rhi.W9_EJOINT_HEAD {
-        return skin2(pora_rhi.W9_EJOINT_HEAD, 0.85f32, pora_rhi.W9_EJOINT_SPINE, 0.15f32)
+        let piv = jp[1].lerp(jp[2], 0.72f32)
+        return seam_blend(p, piv, jp[2], pora_rhi.W9_EJOINT_SPINE, pora_rhi.W9_EJOINT_HEAD, br * 0.75f32)
     }
     if r == pora_rhi.W9_EJOINT_L_UPPER_ARM || r == pora_rhi.W9_EJOINT_R_UPPER_ARM {
-        return skin2(pora_rhi.W9_EJOINT_SPINE, 0.30f32, r, 0.70f32)
+        let ch = if r == pora_rhi.W9_EJOINT_L_UPPER_ARM { 4u64 } else { 6u64 }
+        return seam_blend(p, jp[r.to_u64()], jp[ch], pora_rhi.W9_EJOINT_SPINE, r, br)
     }
     if r == pora_rhi.W9_EJOINT_L_FOREARM || r == pora_rhi.W9_EJOINT_R_FOREARM {
         let par = if r == pora_rhi.W9_EJOINT_L_FOREARM { pora_rhi.W9_EJOINT_L_UPPER_ARM } else { pora_rhi.W9_EJOINT_R_UPPER_ARM }
-        return skin2(par, 0.25f32, r, 0.75f32)
+        let tgt = jp[r.to_u64()].add(jp[r.to_u64()].sub(jp[par.to_u64()]))
+        return seam_blend(p, jp[r.to_u64()], tgt, par, r, br * 0.90f32)
     }
     if r == pora_rhi.W9_EJOINT_L_THIGH || r == pora_rhi.W9_EJOINT_R_THIGH {
-        return skin2(pora_rhi.W9_EJOINT_PELVIS, 0.25f32, r, 0.75f32)
+        let ch = if r == pora_rhi.W9_EJOINT_L_THIGH { 8u64 } else { 10u64 }
+        return seam_blend(p, jp[r.to_u64()], jp[ch], pora_rhi.W9_EJOINT_PELVIS, r, br)
     }
     if r == pora_rhi.W9_EJOINT_L_SHIN || r == pora_rhi.W9_EJOINT_R_SHIN {
         let par = if r == pora_rhi.W9_EJOINT_L_SHIN { pora_rhi.W9_EJOINT_L_THIGH } else { pora_rhi.W9_EJOINT_R_THIGH }
-        return skin2(par, 0.22f32, r, 0.78f32)
+        let tgt = pora_math.Vec3.new(jp[r.to_u64()].x, 0.0f32, jp[r.to_u64()].z)
+        return seam_blend(p, jp[r.to_u64()], tgt, par, r, br * 0.85f32)
     }
     if r == pora_rhi.W9_EJOINT_JAW_TAIL {
-        return skin2(pora_rhi.W9_EJOINT_JAW_TAIL, 0.80f32, pora_rhi.W9_EJOINT_HEAD, 0.20f32)
+        if arch_id == ARCH_SKIN_MIRE_WRAITH {
+            return seam_blend(p, jp[11], pora_math.Vec3.new(0.0f32, 0.08f32, 1.24f32), pora_rhi.W9_EJOINT_PELVIS, pora_rhi.W9_EJOINT_JAW_TAIL, 0.16f32)
+        }
+        return seam_blend(p, jp[11], jp[11].add(pora_math.Vec3.new(0.0f32, -0.06f32, -0.22f32)), pora_rhi.W9_EJOINT_HEAD, pora_rhi.W9_EJOINT_JAW_TAIL, 0.06f32)
     }
     skin1(r)
 }
 
 // =============================================================================
-// 27 High-Craft Organic Dark-Fantasy Meshes (`W9_MESH_ID_0..26`)
+// 27 High-Craft Multi-Material Dark-Fantasy Meshes (`W9_MESH_ID_0..26`)
 // =============================================================================
 
 priv fn sculpt_hero_body() -> OrganicPart {
     let p = OrganicPart.new()
-    // Pelvis & articulated faulds (curved gothic layered tassets)
+    // 1. Slim athletic pelvis, layered gothic steel waist faulds, dark leather belt & split armored thigh tassets
     p.active_region = pora_rhi.W9_JOINT_PELVIS
-    let pelvis_r: [f32; 5] = [0.28f32, 0.25f32, 0.21f32, 0.22f32, 0.20f32]
-    let pelvis_y: [f32; 5] = [0.76f32, 0.86f32, 0.94f32, 1.02f32, 1.08f32]
-    lathe_harmonic(mut p, pelvis_r, pelvis_y, pora_math.VEC3_ZERO, 12u32, 0.09f32, 6.0f32, 0.78f32, 0.0f32, true, true)
-    // Lower spine abdominal plates
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    let pel_r: [f32; 5] = [0.195f32, 0.185f32, 0.170f32, 0.178f32, 0.172f32]
+    let pel_y: [f32; 5] = [0.84f32, 0.91f32, 0.96f32, 1.03f32, 1.08f32]
+    lathe_harmonic(mut p, pel_r, pel_y, pora_math.VEC3_ZERO, 12u32, 0.06f32, 6.0f32, 0.76f32, 0.0f32, true, true)
+    // 3 overlapping stepped gothic steel waist fauld lames + antique-bronze waist trim
+    for fi in 0u32..3u32 {
+        let ff = fi.to_f32()
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+        add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 0.98f32 - ff * 0.062f32, 0.0f32), 0.192f32 + ff * 0.015f32, 0.028f32, 12u32, 0.78f32)
+    }
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 0.84f32, 0.0f32), 0.214f32, 0.010f32, 12u32, 0.78f32)
+    // Split dark armored thigh tassets (3 stepped beveled steel plates left & right + bronze trim — NO boxy red tabard!)
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let t_x = pora_math.Vec3.new(0.90f32, 0.0f32, sgn * 0.44f32).normalize_or_zero()
+        let t_y = pora_math.Vec3.new(sgn * 0.10f32, 0.99f32, -0.08f32).normalize_or_zero()
+        let t_z = t_x.cross(t_y).normalize_or_zero()
+        for li in 0u32..3u32 {
+            let lf = li.to_f32()
+            p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+            add_beveled_flange(
+                mut p,
+                pora_math.Vec3.new(sgn * (0.155f32 + lf * 0.014f32), 0.81f32 - lf * 0.088f32, -0.105f32 - lf * 0.006f32),
+                t_x, t_y, t_z,
+                pora_math.Vec3.new(0.086f32 - lf * 0.008f32, 0.048f32, 0.018f32),
+                0.008f32,
+            )
+        }
+        // Subtle antique-bronze lower tasset edge trim
+        p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+        add_beveled_flange(
+            mut p,
+            pora_math.Vec3.new(sgn * 0.184f32, 0.595f32, -0.118f32),
+            t_x, t_y, t_z,
+            pora_math.Vec3.new(0.068f32, 0.012f32, 0.020f32),
+            0.004f32,
+        )
+        // Rear gothic buttress tasset plate
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+        add_beveled_flange(
+            mut p,
+            pora_math.Vec3.new(sgn * 0.140f32, 0.74f32, 0.125f32),
+            pora_math.Vec3.new(0.92f32, 0.0f32, -sgn * 0.39f32).normalize_or_zero(),
+            pora_math.Vec3.new(sgn * 0.08f32, 0.99f32, 0.10f32).normalize_or_zero(),
+            pora_math.Vec3.new(sgn * 0.39f32, -0.10f32, 0.92f32).normalize_or_zero(),
+            pora_math.Vec3.new(0.085f32, 0.105f32, 0.016f32),
+            0.007f32,
+        )
+    }
+    // Dark leather war-belt + sleek antique-bronze buckle
+    p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.035f32, 0.0f32), 0.194f32, 0.032f32, 12u32, 0.78f32)
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 1.035f32, -0.158f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pora_math.Vec3.new(0.044f32, 0.034f32, 0.016f32), 0.006f32)
+
+    // 2. Lower spine slim tapered fluted plackart
     p.active_region = pora_rhi.W9_JOINT_SPINE_LOWER
-    let ab_r: [f32; 4] = [0.19f32, 0.20f32, 0.23f32, 0.26f32]
-    let ab_y: [f32; 4] = [1.04f32, 1.12f32, 1.22f32, 1.30f32]
-    lathe_harmonic(mut p, ab_r, ab_y, pora_math.VEC3_ZERO, 12u32, 0.07f32, 4.0f32, 0.74f32, 0.0f32, true, true)
-    // Upper cuirass (broad sculpted chest + gorget)
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    let ab_r: [f32; 4] = [0.172f32, 0.176f32, 0.198f32, 0.228f32]
+    let ab_y: [f32; 4] = [1.04f32, 1.13f32, 1.22f32, 1.30f32]
+    lathe_harmonic(mut p, ab_r, ab_y, pora_math.VEC3_ZERO, 12u32, 0.055f32, 4.0f32, 0.70f32, 0.0f32, true, true)
+    p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.16f32, 0.0f32), 0.188f32, 0.018f32, 10u32, 0.72f32)
+
+    // 3. Upper slim V-tapered fluted gothic breastplate (`ch_r` peak 0.255m!) with sharp central keel & bronze trim
     p.active_region = pora_rhi.W9_JOINT_SPINE_UPPER
-    let ch_r: [f32; 5] = [0.25f32, 0.30f32, 0.32f32, 0.24f32, 0.14f32]
-    let ch_y: [f32; 5] = [1.26f32, 1.38f32, 1.48f32, 1.56f32, 1.62f32]
-    lathe_harmonic(mut p, ch_r, ch_y, pora_math.Vec3.new(0.0f32, 0.0f32, -0.01f32), 14u32, 0.08f32, 4.0f32, 0.74f32, 0.0f32, true, true)
-    // Fluted curved shoulder pauldrons (L & R)
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    let ch_r: [f32; 5] = [0.215f32, 0.246f32, 0.255f32, 0.208f32, 0.130f32]
+    let ch_y: [f32; 5] = [1.26f32, 1.38f32, 1.49f32, 1.56f32, 1.63f32]
+    lathe_harmonic(mut p, ch_r, ch_y, pora_math.Vec3.new(0.0f32, 0.0f32, -0.01f32), 14u32, 0.065f32, 4.0f32, 0.74f32, 0.0f32, true, true)
+    // Sharp central gothic keel ridge on cuirass
+    let keel: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 1.24f32, -0.155f32),
+        pora_math.Vec3.new(0.0f32, 1.42f32, -0.212f32),
+        pora_math.Vec3.new(0.0f32, 1.57f32, -0.162f32),
+    ]
+    let keel_w: [f32; 3] = [0.016f32, 0.030f32, 0.015f32]
+    let keel_t: [f32; 3] = [0.015f32, 0.026f32, 0.014f32]
+    loft_diamond_blade(mut p, keel, keel_w, keel_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.60f32, -0.13f32))
+    // Antique-bronze gorget collar & sleek pectoral chevron trim
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.58f32, -0.01f32), 0.146f32, 0.024f32, 12u32, 0.88f32)
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let trim_pts: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(0.0f32, 1.38f32, -0.205f32),
+            pora_math.Vec3.new(sgn * 0.115f32, 1.45f32, -0.192f32),
+            pora_math.Vec3.new(sgn * 0.210f32, 1.52f32, -0.118f32),
+        ]
+        let trim_r: [f32; 3] = [0.012f32, 0.011f32, 0.009f32]
+        loft_faceted_tube(mut p, trim_pts, trim_r, 3u32, 4u32, 0.7f32, true)
+    }
+
+    // 4. Sleek 3-tier overlapping sculpted shoulder pauldrons, couters, vambraces & flared gauntlets
     for si in 0u32..2u32 {
         let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
         p.active_region = if si == 0u32 { pora_rhi.W9_JOINT_L_UPPER_ARM } else { pora_rhi.W9_JOINT_R_UPPER_ARM }
-        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.36f32, 1.49f32, 0.0f32), pora_math.Vec3.new(0.16f32, 0.15f32, 0.18f32), 1u32, 0.0f32, 0.0f32, -sgn * 0.35f32)
-        // Upper arm tube
+        for li in 0u32..3u32 {
+            let lf = li.to_f32()
+            p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+            add_smooth_shell(
+                mut p,
+                pora_math.Vec3.new(sgn * (0.285f32 + lf * 0.032f32), 1.50f32 - lf * 0.052f32, 0.0f32),
+                pora_math.Vec3.new(0.138f32 - lf * 0.010f32, 0.096f32 - lf * 0.008f32, 0.152f32 - lf * 0.012f32),
+                1u32, 0.0f32, 0.0f32, -sgn * (0.30f32 + lf * 0.16f32),
+            )
+            if li == 0u32 {
+                p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+                let rim: [pora_math.Vec3; 3] = [
+                    pora_math.Vec3.new(sgn * 0.258f32, 1.56f32, -0.125f32),
+                    pora_math.Vec3.new(sgn * 0.375f32, 1.54f32,  0.00f32),
+                    pora_math.Vec3.new(sgn * 0.258f32, 1.56f32,  0.125f32),
+                ]
+                let rr: [f32; 3] = [0.012f32, 0.017f32, 0.012f32]
+                loft_faceted_tube(mut p, rim, rr, 3u32, 4u32, 0.85f32, true)
+            }
+        }
+        // Upper arm tube (extended into shoulder & elbow sockets)
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
         let ua_pts: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.34f32, 1.44f32, 0.0f32),
-            pora_math.Vec3.new(sgn * 0.39f32, 1.28f32, 0.03f32),
-            pora_math.Vec3.new(sgn * 0.36f32, 1.14f32, -0.06f32),
+            pora_math.Vec3.new(sgn * 0.275f32, 1.46f32, 0.00f32),
+            pora_math.Vec3.new(sgn * 0.335f32, 1.29f32, 0.02f32),
+            pora_math.Vec3.new(sgn * 0.335f32, 1.13f32, -0.07f32),
         ]
-        let ua_rad: [f32; 3] = [0.095f32, 0.082f32, 0.072f32]
-        loft_bishop_tube(mut p, ua_pts, ua_rad, 5u32, 8u32, 0.06f32, 4.0f32, 0.0f32, 1.0f32, false, true)
-        // Forearm vambrace + gauntlet cuff
+        let ua_rad: [f32; 3] = [0.082f32, 0.070f32, 0.064f32]
+        loft_bishop_tube(mut p, ua_pts, ua_rad, 5u32, 8u32, 0.04f32, 4.0f32, 0.0f32, 1.0f32, false, true)
+        // Articulated elbow couter flange
+        p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+        add_beveled_flange(mut p, pora_math.Vec3.new(sgn * 0.355f32, 1.16f32, -0.04f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.058f32, 0.050f32, 0.054f32), 0.015f32)
+        // Forearm vambrace + flared gothic gauntlet reaching z = -0.33 (weights weapon sockets 14/15!)
         p.active_region = if si == 0u32 { pora_rhi.W9_JOINT_L_FOREARM } else { pora_rhi.W9_JOINT_R_FOREARM }
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
         let fa_pts: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.36f32, 1.14f32, -0.06f32),
-            pora_math.Vec3.new(sgn * 0.32f32, 1.07f32, -0.20f32),
-            pora_math.Vec3.new(sgn * 0.28f32, 1.05f32, -0.32f32),
+            pora_math.Vec3.new(sgn * 0.34f32, 1.18f32, -0.05f32),
+            pora_math.Vec3.new(sgn * 0.335f32, 1.09f32, -0.20f32),
+            pora_math.Vec3.new(sgn * 0.33f32, 1.04f32, -0.33f32),
         ]
-        let fa_rad: [f32; 3] = [0.074f32, 0.068f32, 0.056f32]
-        loft_bishop_tube(mut p, fa_pts, fa_rad, 5u32, 8u32, 0.08f32, 4.0f32, 0.2f32, 0.92f32, false, true)
+        let fa_rad: [f32; 3] = [0.066f32, 0.062f32, 0.052f32]
+        loft_bishop_tube(mut p, fa_pts, fa_rad, 5u32, 8u32, 0.07f32, 4.0f32, 0.2f32, 0.92f32, false, true)
+        p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+        add_faceted_collar_ring(mut p, pora_math.Vec3.new(sgn * 0.335f32, 1.06f32, -0.24f32), 0.064f32, 0.015f32, 8u32, 0.95f32)
     }
-    // Sculpted visored knight helm + swept sagittal crest
+
+    // 5. Sleek curved Gothic sallet/armet close-helm (sharp pointed visor keel + fluted crest + flared neck-tail)
     p.active_region = pora_rhi.W9_JOINT_HEAD
-    add_smooth_shell(mut p, pora_math.Vec3.new(0.0f32, 1.74f32, -0.01f32), pora_math.Vec3.new(0.135f32, 0.165f32, 0.155f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
-    let crest_pts: [pora_math.Vec3; 3] = [
-        pora_math.Vec3.new(0.0f32, 1.79f32, -0.14f32),
-        pora_math.Vec3.new(0.0f32, 1.91f32, -0.02f32),
-        pora_math.Vec3.new(0.0f32, 1.84f32, 0.15f32),
-    ]
-    let crest_r: [f32; 3] = [0.022f32, 0.036f32, 0.018f32]
-    loft_bishop_tube(mut p, crest_pts, crest_r, 5u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 1.6f32, false, true)
-    // Visor brow beak
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    add_smooth_shell(mut p, pora_math.Vec3.new(0.0f32, 1.745f32, -0.01f32), pora_math.Vec3.new(0.116f32, 0.146f32, 0.142f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
+    // Sloped gothic sallet rear neck-tail guard
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 1.665f32, 0.105f32), pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 0.86f32, 0.51f32).normalize_or_zero(), pora_math.Vec3.new(0.0f32, -0.51f32, 0.86f32).normalize_or_zero(), pora_math.Vec3.new(0.106f32, 0.062f32, 0.020f32), 0.008f32)
+    // Sharp curved pointed visor keel / houndskull prow
     let visor_pts: [pora_math.Vec3; 3] = [
-        pora_math.Vec3.new(-0.11f32, 1.72f32, -0.09f32),
-        pora_math.Vec3.new(0.0f32, 1.70f32, -0.18f32),
-        pora_math.Vec3.new(0.11f32, 1.72f32, -0.09f32),
+        pora_math.Vec3.new(0.0f32, 1.745f32, -0.115f32),
+        pora_math.Vec3.new(0.0f32, 1.695f32, -0.195f32),
+        pora_math.Vec3.new(0.0f32, 1.625f32, -0.115f32),
     ]
-    let visor_r: [f32; 3] = [0.028f32, 0.042f32, 0.028f32]
-    loft_bishop_tube(mut p, visor_pts, visor_r, 5u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 0.9f32, false, true)
-    // Articulated sculpted legs (thigh, greave, rounded sabaton sole grounded at y = 0.0)
+    let visor_w: [f32; 3] = [0.095f32, 0.068f32, 0.086f32]
+    let visor_t: [f32; 3] = [0.036f32, 0.044f32, 0.034f32]
+    loft_diamond_blade(mut p, visor_pts, visor_w, visor_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.60f32, -0.09f32))
+    let jaw_keel: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 1.730f32, -0.135f32),
+        pora_math.Vec3.new(0.0f32, 1.692f32, -0.220f32),
+        pora_math.Vec3.new(0.0f32, 1.635f32, -0.145f32),
+    ]
+    let jk_w: [f32; 3] = [0.022f32, 0.026f32, 0.018f32]
+    let jk_t: [f32; 3] = [0.018f32, 0.028f32, 0.016f32]
+    loft_diamond_blade(mut p, jaw_keel, jk_w, jk_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.615f32, -0.115f32))
+    // Sleek fluted dorsal helm crest sweeping smoothly over crown
+    let crest_pts: [pora_math.Vec3; 4] = [
+        pora_math.Vec3.new(0.0f32, 1.785f32, -0.115f32),
+        pora_math.Vec3.new(0.0f32, 1.885f32, -0.025f32),
+        pora_math.Vec3.new(0.0f32, 1.875f32,  0.075f32),
+        pora_math.Vec3.new(0.0f32, 1.775f32,  0.165f32),
+    ]
+    let crest_w: [f32; 4] = [0.012f32, 0.020f32, 0.017f32, 0.010f32]
+    let crest_t: [f32; 4] = [0.020f32, 0.036f32, 0.032f32, 0.014f32]
+    loft_diamond_blade(mut p, crest_pts, crest_w, crest_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.72f32, 0.20f32))
+    // Subtle antique-bronze brow ocular lip
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    let brow_pts: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(-0.105f32, 1.748f32, -0.088f32),
+        pora_math.Vec3.new( 0.00f32,  1.762f32, -0.168f32),
+        pora_math.Vec3.new( 0.105f32, 1.748f32, -0.088f32),
+    ]
+    let brow_r: [f32; 3] = [0.011f32, 0.015f32, 0.011f32]
+    loft_faceted_tube(mut p, brow_pts, brow_r, 3u32, 4u32, 0.75f32, true)
+
+    // 6. Articulated slim athletic legs: cuisses, ridged knee poleyns, tapered greaves, grounded gothic sabatons (y = 0.0!)
     for si in 0u32..2u32 {
         let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
         p.active_region = if si == 0u32 { pora_rhi.W9_JOINT_L_THIGH } else { pora_rhi.W9_JOINT_R_THIGH }
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
         let th_pts: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.16f32, 0.92f32, 0.0f32),
-            pora_math.Vec3.new(sgn * 0.18f32, 0.72f32, -0.03f32),
-            pora_math.Vec3.new(sgn * 0.18f32, 0.52f32, -0.02f32),
+            pora_math.Vec3.new(sgn * 0.14f32, 0.94f32, 0.00f32),
+            pora_math.Vec3.new(sgn * 0.15f32, 0.72f32, -0.03f32),
+            pora_math.Vec3.new(sgn * 0.15f32, 0.49f32, -0.02f32),
         ]
-        let th_r: [f32; 3] = [0.125f32, 0.115f32, 0.092f32]
+        let th_r: [f32; 3] = [0.104f32, 0.092f32, 0.078f32]
         loft_bishop_tube(mut p, th_pts, th_r, 5u32, 8u32, 0.05f32, 4.0f32, 0.0f32, 1.05f32, false, true)
+        // Ridged gothic knee poleyn + bronze boss
         p.active_region = if si == 0u32 { pora_rhi.W9_JOINT_L_SHIN } else { pora_rhi.W9_JOINT_R_SHIN }
+        add_beveled_flange(mut p, pora_math.Vec3.new(sgn * 0.15f32, 0.51f32, -0.058f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pora_math.Vec3.new(0.072f32, 0.066f32, 0.058f32), 0.018f32)
+        p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+        add_octa_crystal(mut p, pora_math.Vec3.new(sgn * 0.15f32, 0.51f32, -0.115f32), 0.022f32, 0.022f32, 0.022f32, 0.018f32, 4u32, 0.785f32)
+        // Tapered greave
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
         let sh_pts: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.18f32, 0.52f32, -0.02f32),
-            pora_math.Vec3.new(sgn * 0.18f32, 0.34f32, 0.03f32),
-            pora_math.Vec3.new(sgn * 0.18f32, 0.13f32, 0.02f32),
+            pora_math.Vec3.new(sgn * 0.15f32, 0.53f32, -0.02f32),
+            pora_math.Vec3.new(sgn * 0.15f32, 0.34f32,  0.02f32),
+            pora_math.Vec3.new(sgn * 0.15f32, 0.11f32,  0.01f32),
         ]
-        let sh_r: [f32; 3] = [0.094f32, 0.088f32, 0.068f32]
-        loft_bishop_tube(mut p, sh_pts, sh_r, 5u32, 8u32, 0.06f32, 4.0f32, 0.0f32, 1.05f32, false, true)
+        let sh_r: [f32; 3] = [0.080f32, 0.072f32, 0.056f32]
+        loft_bishop_tube(mut p, sh_pts, sh_r, 5u32, 8u32, 0.05f32, 4.0f32, 0.0f32, 1.05f32, false, true)
+        p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+        add_faceted_collar_ring(mut p, pora_math.Vec3.new(sgn * 0.15f32, 0.25f32, 0.01f32), 0.068f32, 0.014f32, 8u32, 1.05f32)
+        // Grounded pointed gothic sabaton (bottom exactly y = 0.00!)
         p.active_region = if si == 0u32 { pora_rhi.W9_JOINT_L_FOOT } else { pora_rhi.W9_JOINT_R_FOOT }
-        let ft_pts: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.18f32, 0.085f32, 0.06f32),
-            pora_math.Vec3.new(sgn * 0.18f32, 0.072f32, -0.06f32),
-            pora_math.Vec3.new(sgn * 0.18f32, 0.055f32, -0.17f32),
-        ]
-        let ft_r: [f32; 3] = [0.068f32, 0.072f32, 0.052f32]
-        loft_bishop_tube(mut p, ft_pts, ft_r, 4u32, 7u32, 0.0f32, 2.0f32, 0.0f32, 0.72f32, false, true)
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+        add_beveled_flange(mut p, pora_math.Vec3.new(sgn * 0.15f32, 0.050f32, -0.06f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pora_math.Vec3.new(0.060f32, 0.050f32, 0.130f32), 0.016f32)
     }
     p
 }
@@ -1161,17 +1715,19 @@ priv fn build_hero_cape_inplace() -> (Vec<pora_rhi.VertexGpu>, Vec<u32>, Vec<u32
         let base_v = side * 48u32
         let bmin = pora_math.Vec3.splat(1.0e9f32)
         let bmax = pora_math.Vec3.splat(-1.0e9f32)
+        let tatter_dy: [f32; 6] = [-0.14f32, 0.07f32, -0.16f32, 0.08f32, -0.11f32, 0.04f32]
         for r in 0u32..rows {
             let v01 = r.to_f32() / (rows - 1u32).to_f32()
-            let half_w = std.f32.lerp(0.29f32, 0.50f32, v01)
-            let y = std.f32.lerp(1.50f32, 0.22f32, v01)
+            let half_w = std.f32.lerp(0.27f32, 0.50f32, v01)
+            let y_base = std.f32.lerp(1.50f32, 0.22f32, v01)
             let z_drape = 0.16f32 + v01 * 0.22f32 + v01 * v01 * 0.10f32
             for c in 0u32..cols {
                 let u01 = c.to_f32() / (cols - 1u32).to_f32()
                 let x = std.f32.lerp(-half_w, half_w, u01)
                 let wave = std.f32.sin(u01 * std.f32.TAU * 1.5f32) * 0.04f32 * v01
                 let thick = if is_back { -0.008f32 } else { 0.0f32 }
-                let px = x; let py = y; let pz = z_drape + wave + thick
+                let hem = if r == rows - 1u32 { tatter_dy[c.to_u64()] } else { 0.0f32 }
+                let px = x; let py = y_base + hem; let pz = z_drape + wave + thick
                 let nz = if is_back { -1.0f32 } else { 1.0f32 }
                 verts.push(pora_rhi.VertexGpu {
                     pos_u: std.simd.f32x4.from_array([px, py, pz, u01]),
@@ -1291,373 +1847,1103 @@ priv fn build_grass_reeds_inplace() -> (Vec<pora_rhi.VertexGpu>, Vec<u32>, Vec<u
     (verts, raw_idx, packed_tris, clusters)
 }
 
-// 4 Swappable Weapons (grip origin EXACTLY at `(0,0,0)`, blade/head oriented along `+Y`!)
+// 4 Machined Multi-Material Swappable Weapons (grip origin EXACTLY at `(0,0,0)`, oriented along `+Y`!)
 priv fn sculpt_weapon_greatsword() -> OrganicPart {
     let p = OrganicPart.new()
-    // Leather-wrapped ribbed grip & faceted pear pommel below (0,0,0)
-    let gp_r: [f32; 6] = [0.012f32, 0.048f32, 0.026f32, 0.022f32, 0.028f32, 0.036f32]
-    let gp_y: [f32; 6] = [-0.26f32, -0.21f32, -0.15f32, -0.02f32, 0.08f32, 0.14f32]
-    lathe_harmonic(mut p, gp_r, gp_y, pora_math.VEC3_ZERO, 8u32, 0.10f32, 4.0f32, 0.80f32, 0.0f32, true, true)
-    // Swept S-quillon crossguard
+    // Dark leather spiral-wrapped grip
+    p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+    let gp_r: [f32; 4] = [0.022f32, 0.020f32, 0.023f32, 0.026f32]
+    let gp_y: [f32; 4] = [-0.20f32, -0.08f32, 0.04f32, 0.12f32]
+    lathe_harmonic(mut p, gp_r, gp_y, pora_math.VEC3_ZERO, 8u32, 0.06f32, 4.0f32, 0.80f32, 0.0f32, true, true)
+    // Antique-gold faceted pommel, collars & swept gothic S-crossguard quillons
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, -0.235f32, 0.0f32), 0.044f32, 0.046f32, 0.036f32, 0.034f32, 6u32, 0.0f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, -0.10f32, 0.0f32), 0.026f32, 0.012f32, 8u32, 0.82f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32,  0.05f32, 0.0f32), 0.028f32, 0.012f32, 8u32, 0.82f32)
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 0.135f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.078f32, 0.030f32, 0.026f32), 0.008f32)
     let cg_pts: [pora_math.Vec3; 5] = [
-        pora_math.Vec3.new(-0.24f32, 0.19f32, 0.0f32),
-        pora_math.Vec3.new(-0.12f32, 0.15f32, 0.0f32),
-        pora_math.Vec3.new(0.0f32, 0.14f32, 0.0f32),
-        pora_math.Vec3.new(0.12f32, 0.15f32, 0.0f32),
-        pora_math.Vec3.new(0.24f32, 0.19f32, 0.0f32),
+        pora_math.Vec3.new(-0.24f32, 0.185f32, 0.01f32),
+        pora_math.Vec3.new(-0.12f32, 0.145f32, 0.00f32),
+        pora_math.Vec3.new( 0.00f32, 0.135f32, 0.00f32),
+        pora_math.Vec3.new( 0.12f32, 0.145f32, 0.00f32),
+        pora_math.Vec3.new( 0.24f32, 0.185f32, -0.01f32),
     ]
-    let cg_r: [f32; 5] = [0.022f32, 0.034f32, 0.042f32, 0.034f32, 0.022f32]
-    loft_bishop_tube(mut p, cg_pts, cg_r, 8u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 0.72f32, false, true)
-    // Fullered diamond-section greatsword blade along +Y
+    let cg_r: [f32; 5] = [0.014f32, 0.026f32, 0.034f32, 0.026f32, 0.014f32]
+    loft_faceted_tube(mut p, cg_pts, cg_r, 8u32, 4u32, 0.72f32, true)
+    // Razor-sharp diamond-cross-section Damascus steel greatsword blade along +Y
+    p.active_mat = pora_rhi.NB_MAT_ANISO_STEEL
     let bl_pts: [pora_math.Vec3; 4] = [
         pora_math.Vec3.new(0.0f32, 0.14f32, 0.0f32),
-        pora_math.Vec3.new(0.0f32, 0.56f32, 0.0f32),
-        pora_math.Vec3.new(0.0f32, 1.02f32, 0.0f32),
-        pora_math.Vec3.new(0.0f32, 1.38f32, 0.0f32),
+        pora_math.Vec3.new(0.0f32, 0.50f32, 0.0f32),
+        pora_math.Vec3.new(0.0f32, 0.96f32, 0.0f32),
+        pora_math.Vec3.new(0.0f32, 1.24f32, 0.0f32),
     ]
-    let bl_r: [f32; 4] = [0.072f32, 0.064f32, 0.044f32, 0.008f32]
-    loft_bishop_tube(mut p, bl_pts, bl_r, 8u32, 8u32, 0.24f32, 2.0f32, 0.0f32, 0.28f32, false, true)
+    let bl_w: [f32; 4] = [0.068f32, 0.062f32, 0.046f32, 0.026f32]
+    let bl_t: [f32; 4] = [0.020f32, 0.017f32, 0.013f32, 0.008f32]
+    loft_diamond_blade(mut p, bl_pts, bl_w, bl_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.42f32, 0.0f32))
+    // Crisp beveled ricasso rain-guard collar
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 0.18f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.056f32, 0.036f32, 0.022f32), 0.006f32)
     p
 }
 
 priv fn sculpt_weapon_daggers() -> OrganicPart {
     let p = OrganicPart.new()
-    let gp_r: [f32; 4] = [0.028f32, 0.020f32, 0.024f32, 0.032f32]
-    let gp_y: [f32; 4] = [-0.14f32, -0.05f32, 0.05f32, 0.09f32]
-    lathe_harmonic(mut p, gp_r, gp_y, pora_math.VEC3_ZERO, 8u32, 0.08f32, 4.0f32, 0.8f32, 0.0f32, true, true)
-    // Curved recurve dirk blade
-    let bl_pts: [pora_math.Vec3; 4] = [
-        pora_math.Vec3.new(0.0f32, 0.08f32, 0.0f32),
-        pora_math.Vec3.new(0.02f32, 0.26f32, -0.02f32),
-        pora_math.Vec3.new(-0.02f32, 0.44f32, 0.01f32),
-        pora_math.Vec3.new(0.03f32, 0.60f32, -0.02f32),
-    ]
-    let bl_r: [f32; 4] = [0.044f32, 0.038f32, 0.026f32, 0.006f32]
-    loft_bishop_tube(mut p, bl_pts, bl_r, 8u32, 6u32, 0.22f32, 2.0f32, 0.0f32, 0.26f32, false, true)
-    // Crescent finger-guard ring
+    // Dark leather wrapped grip
+    p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+    let gp_r: [f32; 4] = [0.018f32, 0.019f32, 0.021f32, 0.024f32]
+    let gp_y: [f32; 4] = [-0.12f32, -0.04f32, 0.04f32, 0.08f32]
+    lathe_harmonic(mut p, gp_r, gp_y, pora_math.VEC3_ZERO, 8u32, 0.05f32, 4.0f32, 0.80f32, 0.0f32, true, true)
+    // Ornate gothic crescent finger-guard & faceted pommel
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, -0.145f32, 0.0f32), 0.028f32, 0.030f32, 0.022f32, 0.022f32, 6u32, 0.0f32)
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 0.088f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.042f32, 0.016f32, 0.036f32), 0.005f32)
     let fg_pts: [pora_math.Vec3; 5] = [
-        pora_math.Vec3.new(0.0f32, 0.08f32, -0.04f32),
-        pora_math.Vec3.new(0.0f32, 0.04f32, -0.09f32),
-        pora_math.Vec3.new(0.0f32, -0.02f32, -0.095f32),
-        pora_math.Vec3.new(0.0f32, -0.08f32, -0.07f32),
-        pora_math.Vec3.new(0.0f32, -0.11f32, -0.02f32),
+        pora_math.Vec3.new(0.0f32,  0.085f32, -0.032f32),
+        pora_math.Vec3.new(0.0f32,  0.042f32, -0.086f32),
+        pora_math.Vec3.new(0.0f32, -0.020f32, -0.092f32),
+        pora_math.Vec3.new(0.0f32, -0.078f32, -0.068f32),
+        pora_math.Vec3.new(0.0f32, -0.115f32, -0.020f32),
     ]
-    let fg_r: [f32; 5] = [0.016f32, 0.014f32, 0.013f32, 0.013f32, 0.015f32]
-    loft_bishop_tube(mut p, fg_pts, fg_r, 7u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
+    let fg_r: [f32; 5] = [0.013f32, 0.011f32, 0.010f32, 0.011f32, 0.012f32]
+    loft_faceted_tube(mut p, fg_pts, fg_r, 6u32, 4u32, 1.0f32, true)
+    // Wickedly recurved sharp diamond-profile assassin dirk blade
+    p.active_mat = pora_rhi.NB_MAT_ANISO_STEEL
+    let bl_pts: [pora_math.Vec3; 4] = [
+        pora_math.Vec3.new( 0.00f32, 0.085f32,  0.00f32),
+        pora_math.Vec3.new( 0.022f32, 0.25f32, -0.018f32),
+        pora_math.Vec3.new(-0.018f32, 0.42f32,  0.012f32),
+        pora_math.Vec3.new( 0.016f32, 0.53f32, -0.010f32),
+    ]
+    let bl_w: [f32; 4] = [0.040f32, 0.036f32, 0.026f32, 0.015f32]
+    let bl_t: [f32; 4] = [0.012f32, 0.010f32, 0.008f32, 0.005f32]
+    loft_diamond_blade(mut p, bl_pts, bl_w, bl_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.038f32, 0.62f32, -0.022f32))
     p
 }
 
 priv fn sculpt_weapon_staff() -> OrganicPart {
     let p = OrganicPart.new()
-    // Twisted gnarled Bishop-lofted wooden branch shaft
+    // Twisted organic ancient dark oak shaft
+    p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
     let st_pts: [pora_math.Vec3; 5] = [
-        pora_math.Vec3.new(0.0f32, -0.82f32, 0.0f32),
-        pora_math.Vec3.new(0.02f32, -0.28f32, 0.02f32),
-        pora_math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
-        pora_math.Vec3.new(-0.03f32, 0.56f32, 0.02f32),
-        pora_math.Vec3.new(0.02f32, 0.96f32, -0.02f32),
+        pora_math.Vec3.new( 0.00f32, -0.82f32,  0.00f32),
+        pora_math.Vec3.new( 0.02f32, -0.28f32,  0.02f32),
+        pora_math.Vec3.new( 0.00f32,  0.00f32,  0.00f32),
+        pora_math.Vec3.new(-0.03f32,  0.56f32,  0.02f32),
+        pora_math.Vec3.new( 0.02f32,  0.96f32, -0.02f32),
     ]
     let st_r: [f32; 5] = [0.022f32, 0.030f32, 0.028f32, 0.036f32, 0.048f32]
     loft_bishop_tube(mut p, st_pts, st_r, 10u32, 8u32, 0.14f32, 5.0f32, 1.8f32, 1.0f32, false, true)
-    // Forked crescent cradle grasping a levitating faceted crystal
-    for si in 0u32..2u32 {
-        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+    // 3 curved oak crown prongs cradling the levitating crystal
+    for pi in 0u32..3u32 {
+        let a = pi.to_f32() * (std.f32.TAU / 3.0f32) + 0.35f32
+        let (sa, ca) = std.f32.sin_cos(a)
         let pr_pts: [pora_math.Vec3; 4] = [
-            pora_math.Vec3.new(0.02f32, 0.90f32, -0.02f32),
-            pora_math.Vec3.new(sgn * 0.14f32, 1.02f32, 0.0f32),
-            pora_math.Vec3.new(sgn * 0.16f32, 1.22f32, 0.02f32),
-            pora_math.Vec3.new(sgn * 0.06f32, 1.36f32, 0.0f32),
+            pora_math.Vec3.new(0.02f32 + ca * 0.03f32, 0.90f32, -0.02f32 + sa * 0.03f32),
+            pora_math.Vec3.new(ca * 0.14f32, 1.04f32, sa * 0.14f32),
+            pora_math.Vec3.new(ca * 0.16f32, 1.24f32, sa * 0.16f32),
+            pora_math.Vec3.new(ca * 0.06f32, 1.38f32, sa * 0.06f32),
         ]
-        let pr_r: [f32; 4] = [0.030f32, 0.026f32, 0.020f32, 0.010f32]
+        let pr_r: [f32; 4] = [0.028f32, 0.024f32, 0.018f32, 0.008f32]
         loft_bishop_tube(mut p, pr_pts, pr_r, 7u32, 6u32, 0.08f32, 3.0f32, 0.6f32, 1.0f32, false, true)
     }
-    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 1.18f32, 0.0f32), pora_math.Vec3.new(0.085f32, 0.15f32, 0.085f32), 1u32, 0.16f32, 0.35f32, 0.04f32, false, 443u32)
+    // Hammered antique-bronze rune collar rings
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, -0.78f32, 0.0f32), 0.030f32, 0.032f32, 8u32, 1.0f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, -0.14f32, 0.0f32), 0.036f32, 0.016f32, 8u32, 1.0f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32,  0.14f32, 0.0f32), 0.036f32, 0.016f32, 8u32, 1.0f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.01f32, 0.88f32, -0.01f32), 0.056f32, 0.028f32, 8u32, 1.0f32)
+    // Levitating sharp octahedral arcane crystal + 3 floating shard splinters
+    p.active_mat = pora_rhi.NB_MAT_SPELL_VFX
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, 1.18f32, 0.0f32), 0.072f32, 0.125f32, 0.155f32, 0.072f32, 4u32, 0.4f32)
+    for si in 0u32..3u32 {
+        let a = si.to_f32() * (std.f32.TAU / 3.0f32) + 1.40f32
+        let (sa, ca) = std.f32.sin_cos(a)
+        add_octa_crystal(mut p, pora_math.Vec3.new(ca * 0.135f32, 1.16f32 + si.to_f32() * 0.045f32, sa * 0.135f32), 0.020f32, 0.042f32, 0.052f32, 0.020f32, 4u32, a)
+    }
     p
 }
 
 priv fn sculpt_weapon_war_hammer() -> OrganicPart {
     let p = OrganicPart.new()
-    // Banded gothic shaft
-    let sh_r: [f32; 6] = [0.032f32, 0.026f32, 0.028f32, 0.026f32, 0.034f32, 0.042f32]
-    let sh_y: [f32; 6] = [-0.46f32, -0.30f32, 0.0f32, 0.42f32, 0.78f32, 0.96f32]
-    lathe_harmonic(mut p, sh_r, sh_y, pora_math.VEC3_ZERO, 8u32, 0.08f32, 6.0f32, 1.0f32, 0.0f32, true, true)
-    // 6-flanged gothic crown head
-    let hd_r: [f32; 5] = [0.055f32, 0.125f32, 0.155f32, 0.120f32, 0.024f32]
-    let hd_y: [f32; 5] = [0.76f32, 0.84f32, 0.92f32, 1.00f32, 1.12f32]
-    lathe_harmonic(mut p, hd_r, hd_y, pora_math.VEC3_ZERO, 12u32, 0.28f32, 6.0f32, 1.0f32, 0.0f32, true, true)
-    // Rear curved armor-piercing fluke spike & striking hammer face
-    let sp_pts: [pora_math.Vec3; 3] = [
-        pora_math.Vec3.new(0.0f32, 0.90f32, -0.10f32),
-        pora_math.Vec3.new(0.0f32, 0.90f32, 0.14f32),
-        pora_math.Vec3.new(0.0f32, 0.82f32, 0.30f32),
+    // Dark oak war haft
+    p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+    let sh_r: [f32; 5] = [0.028f32, 0.025f32, 0.026f32, 0.028f32, 0.032f32]
+    let sh_y: [f32; 5] = [-0.46f32, -0.24f32, 0.0f32, 0.45f32, 0.90f32]
+    lathe_harmonic(mut p, sh_r, sh_y, pora_math.VEC3_ZERO, 8u32, 0.04f32, 4.0f32, 1.0f32, 0.0f32, true, true)
+    // Antique-bronze grip collars, pommel cap & steel side-langet straps
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, -0.49f32, 0.0f32), 0.040f32, 0.036f32, 0.028f32, 0.040f32, 6u32, 0.0f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, -0.14f32, 0.0f32), 0.033f32, 0.016f32, 8u32, 1.0f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32,  0.14f32, 0.0f32), 0.033f32, 0.016f32, 8u32, 1.0f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32,  0.76f32, 0.0f32), 0.040f32, 0.022f32, 8u32, 1.0f32)
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        add_beveled_flange(mut p, pora_math.Vec3.new(sgn * 0.030f32, 0.68f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.008f32, 0.22f32, 0.018f32), 0.002f32)
+    }
+    // Gothic Lucerne War Hammer Head (ANISO_STEEL — zero dome/onion!)
+    p.active_mat = pora_rhi.NB_MAT_ANISO_STEEL
+    // Central socket block
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 0.88f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.056f32, 0.072f32, 0.072f32), 0.014f32)
+    // Heavy chamfered octagonal striking anvil face on -Z + 4 sharp corner spikes
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 0.88f32, -0.145f32), pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pora_math.VEC3_UP, pora_math.Vec3.new(0.088f32, 0.080f32, 0.088f32), 0.022f32)
+    for ky in 0u32..2u32 {
+        let sy = if ky == 0u32 { -1.0f32 } else { 1.0f32 }
+        for kx in 0u32..2u32 {
+            let sx = if kx == 0u32 { -1.0f32 } else { 1.0f32 }
+            let sp: [pora_math.Vec3; 2] = [
+                pora_math.Vec3.new(sx * 0.052f32, 0.88f32 + sy * 0.052f32, -0.21f32),
+                pora_math.Vec3.new(sx * 0.056f32, 0.88f32 + sy * 0.056f32, -0.29f32),
+            ]
+            let sr: [f32; 2] = [0.020f32, 0.004f32]
+            loft_faceted_tube(mut p, sp, sr, 2u32, 4u32, 1.0f32, true)
+        }
+    }
+    // Curved sharp armor-piercing crow's-beak fluke on +Z
+    let bk_pts: [pora_math.Vec3; 4] = [
+        pora_math.Vec3.new(0.0f32, 0.885f32, 0.06f32),
+        pora_math.Vec3.new(0.0f32, 0.880f32, 0.16f32),
+        pora_math.Vec3.new(0.0f32, 0.840f32, 0.25f32),
+        pora_math.Vec3.new(0.0f32, 0.770f32, 0.32f32),
     ]
-    let sp_r: [f32; 3] = [0.085f32, 0.048f32, 0.008f32]
-    loft_bishop_tube(mut p, sp_pts, sp_r, 6u32, 6u32, 0.18f32, 4.0f32, 0.0f32, 1.0f32, false, true)
+    let bk_r: [f32; 4] = [0.044f32, 0.032f32, 0.018f32, 0.004f32]
+    loft_faceted_tube(mut p, bk_pts, bk_r, 6u32, 4u32, 0.70f32, true)
+    // Sharp diamond-profile top thrusting spear finial along +Y
+    let fin_pts: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 0.94f32, 0.0f32),
+        pora_math.Vec3.new(0.0f32, 1.10f32, 0.0f32),
+        pora_math.Vec3.new(0.0f32, 1.21f32, 0.0f32),
+    ]
+    let fin_w: [f32; 3] = [0.034f32, 0.022f32, 0.008f32]
+    let fin_t: [f32; 3] = [0.024f32, 0.016f32, 0.006f32]
+    loft_diamond_blade(mut p, fin_pts, fin_w, fin_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.30f32, 0.0f32))
     p
 }
 
 priv fn sculpt_armor_overlay() -> OrganicPart {
     let p = OrganicPart.new()
+    // Gothic Spiked Crown Halo seated flush around sleek sallet helm (NO banana horns!)
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.80f32, -0.01f32), 0.132f32, 0.018f32, 14u32, 1.06f32)
+    for ci in 0u32..7u32 {
+        let ang = std.f32.lerp(-1.15f32, 1.15f32, ci.to_f32() / 6.0f32) - std.f32.PI * 0.5f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let is_ctr = ci == 3u32
+        let ht = if is_ctr { 0.165f32 } else if ci == 2u32 || ci == 4u32 { 0.125f32 } else { 0.090f32 }
+        p.active_mat = if (ci & 1u32) == 0u32 { pora_rhi.NB_MAT_HERO_PLATE } else { pora_rhi.NB_MAT_RUNIC_ALLOY }
+        let sp: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(ca * 0.128f32, 1.81f32, sa * 0.136f32 - 0.01f32),
+            pora_math.Vec3.new(ca * 0.152f32, 1.81f32 + ht, sa * 0.160f32 - 0.01f32),
+        ]
+        let sr: [f32; 2] = [0.018f32, 0.003f32]
+        loft_faceted_tube(mut p, sp, sr, 2u32, 4u32, 0.72f32, true)
+    }
+    // Layered Dragon-Scale Mantle Collar seated flush across slim knight shoulders & upper back
     for si in 0u32..2u32 {
         let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
-        // Curved sweeping horned helm crest
-        let hn_pts: [pora_math.Vec3; 4] = [
-            pora_math.Vec3.new(sgn * 0.11f32, 1.79f32, -0.02f32),
-            pora_math.Vec3.new(sgn * 0.26f32, 1.92f32, 0.04f32),
-            pora_math.Vec3.new(sgn * 0.32f32, 2.08f32, 0.14f32),
-            pora_math.Vec3.new(sgn * 0.22f32, 2.22f32, 0.20f32),
-        ]
-        let hn_r: [f32; 4] = [0.042f32, 0.032f32, 0.020f32, 0.006f32]
-        loft_bishop_tube(mut p, hn_pts, hn_r, 7u32, 7u32, 0.12f32, 4.0f32, 0.8f32, 1.0f32, false, true)
-        // Winged sweeping pauldron plumes
-        let wg_pts: [pora_math.Vec3; 4] = [
-            pora_math.Vec3.new(sgn * 0.34f32, 1.50f32, 0.02f32),
-            pora_math.Vec3.new(sgn * 0.56f32, 1.62f32, 0.10f32),
-            pora_math.Vec3.new(sgn * 0.72f32, 1.78f32, 0.22f32),
-            pora_math.Vec3.new(sgn * 0.68f32, 1.96f32, 0.32f32),
-        ]
-        let wg_r: [f32; 4] = [0.09f32, 0.08f32, 0.055f32, 0.015f32]
-        loft_bishop_tube(mut p, wg_pts, wg_r, 7u32, 7u32, 0.18f32, 3.0f32, 0.0f32, 0.42f32, false, true)
+        for li in 0u32..3u32 {
+            let lf = li.to_f32()
+            p.active_mat = if li == 1u32 { pora_rhi.NB_MAT_RUNIC_ALLOY } else { pora_rhi.NB_MAT_HERO_PLATE }
+            add_beveled_flange(
+                mut p,
+                pora_math.Vec3.new(sgn * (0.245f32 + lf * 0.080f32), 1.60f32 - lf * 0.048f32, 0.03f32 + lf * 0.024f32),
+                pora_math.Vec3.new(0.88f32, -sgn * 0.28f32, -sgn * 0.38f32).normalize_or_zero(),
+                pora_math.Vec3.new(sgn * 0.28f32, 0.94f32, 0.18f32).normalize_or_zero(),
+                pora_math.Vec3.new(0.0f32, -0.18f32, 0.98f32).normalize_or_zero(),
+                pora_math.Vec3.new(0.098f32, 0.026f32, 0.132f32 - lf * 0.011f32),
+                0.009f32,
+            )
+        }
     }
+    // Central high gothic mantle collar spine guard
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 1.63f32, 0.125f32), pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 0.95f32, 0.30f32).normalize_or_zero(), pora_math.Vec3.new(0.0f32, -0.30f32, 0.95f32).normalize_or_zero(), pora_math.Vec3.new(0.145f32, 0.090f32, 0.020f32), 0.008f32)
     p
 }
 
 priv fn sculpt_aura_rune_ring() -> OrganicPart {
+    // Sweeping 220° tapered fiery cleave crescent blade-arc (centered around -Z forward!)
     let p = OrganicPart.new()
-    let ring = Vec.with_capacity<pora_math.Vec3>(12u64)
-    let rads = Vec.with_capacity<f32>(12u64)
-    for i in 0u32..12u32 {
-        let a = i.to_f32() * (std.f32.TAU / 12.0f32)
-        ring.push(pora_math.Vec3.new(std.f32.cos(a) * 1.65f32, 0.05f32, std.f32.sin(a) * 1.65f32))
-        rads.push(if (i % 3u32) == 0u32 { 0.085f32 } else { 0.052f32 })
+    let segs: u32 = 16u32
+    let sweep = 220.0f32 * (std.f32.PI / 180.0f32)
+    let a_start = -std.f32.PI * 0.5f32 - sweep * 0.5f32
+    let v_top = Vec.with_capacity<pora_math.Vec3>((segs + 1u32).to_u64())
+    let v_bot = Vec.with_capacity<pora_math.Vec3>((segs + 1u32).to_u64())
+    let v_edge = Vec.with_capacity<pora_math.Vec3>((segs + 1u32).to_u64())
+    let rad_dirs = Vec.with_capacity<pora_math.Vec3>((segs + 1u32).to_u64())
+
+    for i in 0u32..(segs + 1u32) {
+        let t = i.to_f32() / segs.to_f32()
+        let ang = a_start + t * sweep
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let rdir = pora_math.Vec3.new(ca, 0.0f32, sa)
+        rad_dirs.push(rdir)
+        // Broad blazing belly peaks ahead of midpoint (leading edge sweeps faster & razor-sharp!)
+        let env = std.f32.sin(t * std.f32.PI)
+        let width_env = env * (0.68f32 + 0.44f32 * t)
+        let r_in = 1.15f32 + 0.08f32 * (1.0f32 - env)
+        let r_out = std.f32.max(r_in + 0.045f32, 1.15f32 + 0.50f32 * std.f32.min(1.0f32, width_env))
+        let y_mid = 0.04f32 + 0.30f32 * std.f32.sin(t * std.f32.PI * 0.78f32)
+        let lift_out = 0.055f32 * env
+        let half_h = 0.010f32 + 0.032f32 * env
+        let in_p = rdir.scale(r_in).add(pora_math.Vec3.new(0.0f32, y_mid, 0.0f32))
+        v_top.push(in_p.add(pora_math.Vec3.new(0.0f32, half_h, 0.0f32)))
+        v_bot.push(in_p.add(pora_math.Vec3.new(0.0f32, -half_h, 0.0f32)))
+        v_edge.push(rdir.scale(r_out).add(pora_math.Vec3.new(0.0f32, y_mid + lift_out, 0.0f32)))
     }
-    loft_bishop_tube(mut p, ring.view_of(), rads.view_of(), 24u32, 8u32, 0.12f32, 4.0f32, 0.0f32, 0.65f32, true, false)
+
+    for i in 0u64..segs.to_u64() {
+        let j = i + 1u64
+        let u0 = i.to_f32() / segs.to_f32()
+        let u1 = j.to_f32() / segs.to_f32()
+        let r_mid = rad_dirs[i].add(rad_dirs[j]).scale(-0.5f32)
+        // Top razor-bevel face, bottom razor-bevel face, and inner spine rim
+        push_sharp_quad(mut p, v_top[i], v_top[j], v_edge[j], v_edge[i], u0, 0.0f32, u1, 1.0f32, pora_math.VEC3_UP)
+        push_sharp_quad(mut p, v_edge[i], v_edge[j], v_bot[j], v_bot[i], u0, 1.0f32, u1, 0.0f32, pora_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+        push_sharp_quad(mut p, v_bot[i], v_bot[j], v_top[j], v_top[i], u0, 0.0f32, u1, 0.2f32, r_mid)
+    }
+    let last = segs.to_u64()
+    let t_start = v_edge[1].sub(v_edge[0]).neg()
+    let t_end = v_edge[last].sub(v_edge[last - 1u64])
+    push_sharp_tri(mut p, v_top[0], v_edge[0], v_bot[0], pora_math.Vec2.new(0.0f32, 1.0f32), pora_math.Vec2.new(1.0f32, 0.5f32), pora_math.Vec2.new(0.0f32, 0.0f32), t_start)
+    push_sharp_tri(mut p, v_top[last], v_bot[last], v_edge[last], pora_math.Vec2.new(0.0f32, 1.0f32), pora_math.Vec2.new(0.0f32, 0.0f32), pora_math.Vec2.new(1.0f32, 0.5f32), t_end)
     p
 }
 
-// 4 Organic 12-Joint Skinned Dark-Fantasy Enemies & Boss (`W9_EJOINT_0..11`)
+// 4 Watertight Multi-Material 1:1 Rigged Dark-Fantasy Monsters (`W9_EJOINT_0..11`)
 priv fn sculpt_ash_stalker() -> OrganicPart {
     let p = OrganicPart.new()
+    // Gaunt charred-ash undead draugr silhouette (slim torso & limbs 0.045..0.075m!)
+    p.active_mat = pora_rhi.NB_MAT_CREATURE_FLESH
     p.active_region = pora_rhi.W9_EJOINT_PELVIS
-    let sp_pts: [pora_math.Vec3; 4] = [
-        pora_math.Vec3.new(0.0f32, 0.72f32, 0.48f32),
-        pora_math.Vec3.new(0.0f32, 0.88f32, 0.12f32),
-        pora_math.Vec3.new(0.0f32, 1.04f32, -0.22f32),
-        pora_math.Vec3.new(0.0f32, 1.12f32, -0.50f32),
+    let pel_pts: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 0.72f32, 0.54f32),
+        pora_math.Vec3.new(0.0f32, 0.78f32, 0.34f32),
+        pora_math.Vec3.new(0.0f32, 0.86f32, 0.12f32),
     ]
-    let sp_r: [f32; 4] = [0.16f32, 0.22f32, 0.26f32, 0.14f32]
-    loft_bishop_tube(mut p, sp_pts, sp_r, 8u32, 10u32, 0.14f32, 6.0f32, 0.0f32, 0.85f32, false, true)
-    // Dorsal bone spines
+    let pel_r: [f32; 3] = [0.095f32, 0.132f32, 0.118f32]
+    loft_bishop_tube(mut p, pel_pts, pel_r, 5u32, 8u32, 0.08f32, 5.0f32, 0.0f32, 0.82f32, false, true)
+
     p.active_region = pora_rhi.W9_EJOINT_SPINE
-    for di in 0u32..4u32 {
-        let f = di.to_f32()
-        let ds: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(0.0f32, 0.94f32 + f * 0.06f32, 0.24f32 - f * 0.18f32),
-            pora_math.Vec3.new(0.0f32, 1.18f32 + f * 0.06f32, 0.34f32 - f * 0.18f32),
-            pora_math.Vec3.new(0.0f32, 1.32f32 + f * 0.04f32, 0.42f32 - f * 0.18f32),
-        ]
-        let dr: [f32; 3] = [0.042f32, 0.024f32, 0.006f32]
-        loft_bishop_tube(mut p, ds, dr, 4u32, 5u32, 0.0f32, 2.0f32, 0.0f32, 0.65f32, false, true)
-    }
-    // Snarling predator head + hinged lower jaw
-    p.active_region = pora_rhi.W9_EJOINT_HEAD
-    let hd: [pora_math.Vec3; 3] = [
-        pora_math.Vec3.new(0.0f32, 1.14f32, -0.44f32),
-        pora_math.Vec3.new(0.0f32, 1.12f32, -0.64f32),
-        pora_math.Vec3.new(0.0f32, 1.06f32, -0.82f32),
+    p.active_mat = pora_rhi.NB_MAT_CREATURE_FLESH
+    let sp_pts: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 0.84f32, 0.16f32),
+        pora_math.Vec3.new(0.0f32, 0.99f32, -0.10f32),
+        pora_math.Vec3.new(0.0f32, 1.11f32, -0.42f32),
     ]
-    let hr: [f32; 3] = [0.15f32, 0.12f32, 0.06f32]
-    loft_bishop_tube(mut p, hd, hr, 5u32, 8u32, 0.10f32, 4.0f32, 0.0f32, 0.90f32, false, true)
-    p.active_region = pora_rhi.W9_EJOINT_JAW_TAIL
-    let jw: [pora_math.Vec3; 3] = [
-        pora_math.Vec3.new(0.0f32, 1.02f32, -0.50f32),
-        pora_math.Vec3.new(0.0f32, 0.94f32, -0.66f32),
-        pora_math.Vec3.new(0.0f32, 0.92f32, -0.78f32),
-    ]
-    let jr: [f32; 3] = [0.10f32, 0.075f32, 0.038f32]
-    loft_bishop_tube(mut p, jw, jr, 4u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 0.72f32, false, true)
-    // Digitigrade legs & sickle-claw forelimbs
+    let sp_r: [f32; 3] = [0.125f32, 0.172f32, 0.112f32]
+    loft_bishop_tube(mut p, sp_pts, sp_r, 5u32, 8u32, 0.10f32, 5.0f32, 0.0f32, 0.80f32, false, true)
+    // Hunched muscular shoulder blades (scapulae) framing the upper spine
     for si in 0u32..2u32 {
         let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.145f32, 1.125f32, -0.12f32), pora_math.Vec3.new(0.088f32, 0.095f32, 0.118f32), 1u32, -0.42f32, 0.0f32, sgn * 0.26f32)
+    }
+    // Exposed aged-bone curved ribcage (4 pairs), hunched scapula crests & jagged dorsal spine vertebrae
+    p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let sc: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.155f32, 1.14f32, -0.11f32),
+            pora_math.Vec3.new(sgn * 0.235f32, 1.245f32, 0.07f32),
+        ]
+        let scr: [f32; 2] = [0.030f32, 0.008f32]
+        loft_faceted_tube(mut p, sc, scr, 2u32, 4u32, 0.65f32, true)
+    }
+    for ri in 0u32..4u32 {
+        let rf = ri.to_f32()
+        let z_r = 0.08f32 - rf * 0.12f32
+        let y_r = 0.90f32 + rf * 0.048f32
+        for si in 0u32..2u32 {
+            let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+            let rb: [pora_math.Vec3; 3] = [
+                pora_math.Vec3.new(sgn * 0.04f32, y_r + 0.06f32, z_r + 0.06f32),
+                pora_math.Vec3.new(sgn * 0.17f32, y_r - 0.02f32, z_r - 0.02f32),
+                pora_math.Vec3.new(sgn * 0.05f32, y_r - 0.12f32, z_r - 0.10f32),
+            ]
+            let rbr: [f32; 3] = [0.015f32, 0.014f32, 0.010f32]
+            loft_faceted_tube(mut p, rb, rbr, 2u32, 4u32, 0.65f32, true)
+        }
+    }
+    for di in 0u32..5u32 {
+        let f = di.to_f32()
+        let ds: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(0.0f32, 0.92f32 + f * 0.052f32, 0.28f32 - f * 0.15f32),
+            pora_math.Vec3.new(0.0f32, 1.12f32 + f * 0.052f32, 0.37f32 - f * 0.15f32),
+            pora_math.Vec3.new(0.0f32, 1.24f32 + f * 0.040f32, 0.44f32 - f * 0.15f32),
+        ]
+        let dr: [f32; 3] = [0.024f32, 0.014f32, 0.004f32]
+        loft_faceted_tube(mut p, ds, dr, 2u32, 4u32, 0.58f32, true)
+    }
+
+    // Hollow-cheeked undead skull head with glowing amber eye sockets & skeletal jaw
+    p.active_region = pora_rhi.W9_EJOINT_HEAD
+    p.active_mat = pora_rhi.NB_MAT_CREATURE_FLESH
+    let nk: [pora_math.Vec3; 2] = [
+        pora_math.Vec3.new(0.0f32, 1.10f32, -0.38f32),
+        pora_math.Vec3.new(0.0f32, 1.13f32, -0.50f32),
+    ]
+    let nkr: [f32; 2] = [0.072f32, 0.062f32]
+    loft_bishop_tube(mut p, nk, nkr, 2u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 0.9f32, false, true)
+    p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    add_smooth_shell(mut p, pora_math.Vec3.new(0.0f32, 1.16f32, -0.59f32), pora_math.Vec3.new(0.115f32, 0.122f32, 0.145f32), 1u32, 0.18f32, 0.0f32, 0.0f32)
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 1.11f32, -0.68f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pora_math.Vec3.new(0.088f32, 0.036f32, 0.062f32), 0.014f32)
+    p.active_mat = pora_rhi.NB_MAT_CAMPFIRE_EMBER
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        add_octa_crystal(mut p, pora_math.Vec3.new(sgn * 0.056f32, 1.165f32, -0.715f32), 0.022f32, 0.016f32, 0.018f32, 0.020f32, 4u32, 0.35f32)
+    }
+    p.active_region = pora_rhi.W9_EJOINT_JAW_TAIL
+    p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    let jw: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 1.03f32, -0.50f32),
+        pora_math.Vec3.new(0.0f32, 0.96f32, -0.64f32),
+        pora_math.Vec3.new(0.0f32, 0.94f32, -0.76f32),
+    ]
+    let jr: [f32; 3] = [0.068f32, 0.052f32, 0.030f32]
+    loft_faceted_tube(mut p, jw, jr, 2u32, 4u32, 0.72f32, true)
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let fg: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.036f32, 0.97f32, -0.72f32),
+            pora_math.Vec3.new(sgn * 0.034f32, 1.04f32, -0.74f32),
+        ]
+        let fr: [f32; 2] = [0.012f32, 0.003f32]
+        loft_faceted_tube(mut p, fg, fr, 1u32, 4u32, 1.0f32, true)
+    }
+
+    // Slim gaunt undead limbs w/ hunched deltoid caps & knee/elbow sinew knots + rusted-iron claws!
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        p.active_mat = pora_rhi.NB_MAT_CREATURE_FLESH
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_THIGH } else { pora_rhi.W9_EJOINT_R_THIGH }
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.20f32, 0.78f32, 0.28f32), pora_math.Vec3.new(0.084f32, 0.088f32, 0.088f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
         let lt: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.20f32, 0.78f32, 0.28f32),
-            pora_math.Vec3.new(sgn * 0.28f32, 0.48f32, 0.16f32),
-            pora_math.Vec3.new(sgn * 0.26f32, 0.36f32, 0.34f32),
+            pora_math.Vec3.new(sgn * 0.20f32, 0.82f32, 0.28f32),
+            pora_math.Vec3.new(sgn * 0.26f32, 0.54f32, 0.20f32),
+            pora_math.Vec3.new(sgn * 0.26f32, 0.31f32, 0.36f32),
         ]
-        let lr: [f32; 3] = [0.11f32, 0.082f32, 0.062f32]
-        loft_bishop_tube(mut p, lt, lr, 5u32, 7u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
+        let lr: [f32; 3] = [0.082f32, 0.062f32, 0.052f32]
+        loft_bishop_tube(mut p, lt, lr, 4u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_SHIN } else { pora_rhi.W9_EJOINT_R_SHIN }
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.26f32, 0.36f32, 0.34f32), pora_math.Vec3.new(0.066f32, 0.072f32, 0.078f32), 1u32, 0.22f32, 0.0f32, 0.0f32)
+        let kn_sp: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.26f32, 0.37f32, 0.36f32),
+            pora_math.Vec3.new(sgn * 0.27f32, 0.43f32, 0.45f32),
+        ]
+        let kn_sr: [f32; 2] = [0.028f32, 0.010f32]
+        loft_faceted_tube(mut p, kn_sp, kn_sr, 1u32, 4u32, 0.75f32, true)
         let ls: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.26f32, 0.36f32, 0.34f32),
-            pora_math.Vec3.new(sgn * 0.24f32, 0.16f32, 0.18f32),
-            pora_math.Vec3.new(sgn * 0.24f32, 0.04f32, 0.02f32),
+            pora_math.Vec3.new(sgn * 0.26f32, 0.40f32, 0.36f32),
+            pora_math.Vec3.new(sgn * 0.25f32, 0.18f32, 0.19f32),
+            pora_math.Vec3.new(sgn * 0.24f32, 0.045f32, 0.02f32),
         ]
-        let lsr: [f32; 3] = [0.060f32, 0.048f32, 0.052f32]
-        loft_bishop_tube(mut p, ls, lsr, 5u32, 7u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
+        let lsr: [f32; 3] = [0.056f32, 0.046f32, 0.045f32]
+        loft_bishop_tube(mut p, ls, lsr, 4u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
+
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_UPPER_ARM } else { pora_rhi.W9_EJOINT_R_UPPER_ARM }
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.28f32, 0.99f32, -0.22f32), pora_math.Vec3.new(0.092f32, 0.090f32, 0.095f32), 1u32, -0.25f32, 0.0f32, sgn * 0.20f32)
         let ua: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.28f32, 0.98f32, -0.22f32),
-            pora_math.Vec3.new(sgn * 0.40f32, 0.72f32, -0.34f32),
-            pora_math.Vec3.new(sgn * 0.38f32, 0.48f32, -0.44f32),
+            pora_math.Vec3.new(sgn * 0.24f32, 1.01f32, -0.18f32),
+            pora_math.Vec3.new(sgn * 0.36f32, 0.72f32, -0.34f32),
+            pora_math.Vec3.new(sgn * 0.38f32, 0.45f32, -0.45f32),
         ]
-        let uar: [f32; 3] = [0.095f32, 0.072f32, 0.058f32]
-        loft_bishop_tube(mut p, ua, uar, 5u32, 7u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
+        let uar: [f32; 3] = [0.082f32, 0.060f32, 0.052f32]
+        loft_bishop_tube(mut p, ua, uar, 4u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
+
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_FOREARM } else { pora_rhi.W9_EJOINT_R_FOREARM }
-        let cl: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.38f32, 0.48f32, -0.44f32),
-            pora_math.Vec3.new(sgn * 0.42f32, 0.30f32, -0.66f32),
-            pora_math.Vec3.new(sgn * 0.32f32, 0.16f32, -0.82f32),
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.38f32, 0.48f32, -0.44f32), pora_math.Vec3.new(0.068f32, 0.070f32, 0.078f32), 1u32, 0.30f32, 0.0f32, 0.0f32)
+        let el_sp: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.38f32, 0.49f32, -0.42f32),
+            pora_math.Vec3.new(sgn * 0.42f32, 0.56f32, -0.32f32),
         ]
-        let clr: [f32; 3] = [0.056f32, 0.036f32, 0.008f32]
-        loft_bishop_tube(mut p, cl, clr, 5u32, 6u32, 0.18f32, 2.0f32, 0.0f32, 0.45f32, false, true)
+        let el_sr: [f32; 2] = [0.030f32, 0.009f32]
+        loft_faceted_tube(mut p, el_sp, el_sr, 1u32, 4u32, 0.75f32, true)
+        let fa_f: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.38f32, 0.51f32, -0.41f32),
+            pora_math.Vec3.new(sgn * 0.39f32, 0.36f32, -0.58f32),
+            pora_math.Vec3.new(sgn * 0.36f32, 0.29f32, -0.67f32),
+        ]
+        let faf_r: [f32; 3] = [0.050f32, 0.046f32, 0.045f32]
+        loft_bishop_tube(mut p, fa_f, faf_r, 4u32, 6u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
+        // Twin jagged rusted-iron hand-blades/claws erupting from wrist!
+        p.active_mat = pora_rhi.NB_MAT_ANISO_STEEL
+        for bi in 0u32..2u32 {
+            let off_x = if bi == 0u32 { -0.025f32 } else { 0.028f32 }
+            let off_y = if bi == 0u32 { 0.015f32 } else { -0.015f32 }
+            let bl_s: [pora_math.Vec3; 3] = [
+                pora_math.Vec3.new(sgn * 0.36f32 + off_x, 0.29f32 + off_y, -0.64f32),
+                pora_math.Vec3.new(sgn * 0.37f32 + off_x * 1.4f32, 0.20f32 + off_y, -0.78f32),
+                pora_math.Vec3.new(sgn * 0.32f32 + off_x * 1.6f32, 0.13f32 + off_y, -0.88f32),
+            ]
+            let bl_w: [f32; 3] = [0.022f32, 0.018f32, 0.008f32]
+            let bl_t: [f32; 3] = [0.008f32, 0.007f32, 0.004f32]
+            loft_diamond_blade(mut p, bl_s, bl_w, bl_t, pora_math.VEC3_UP, pora_math.Vec3.new(sgn * 0.28f32 + off_x * 1.8f32, 0.08f32 + off_y, -0.94f32))
+        }
     }
     p
 }
 
 priv fn sculpt_dread_ravager() -> OrganicPart {
     let p = OrganicPart.new()
+    // Heavy dark-fantasy armored executioner: charred-ash muscle under layered blackened iron
     p.active_region = pora_rhi.W9_EJOINT_PELVIS
-    let pel_r: [f32; 4] = [0.38f32, 0.34f32, 0.32f32, 0.34f32]
-    let pel_y: [f32; 4] = [0.92f32, 1.06f32, 1.22f32, 1.32f32]
-    lathe_harmonic(mut p, pel_r, pel_y, pora_math.VEC3_ZERO, 12u32, 0.10f32, 5.0f32, 0.80f32, 0.0f32, true, true)
+    p.active_mat = pora_rhi.NB_MAT_CREATURE_FLESH
+    let pel_r: [f32; 4] = [0.33f32, 0.32f32, 0.30f32, 0.32f32]
+    let pel_y: [f32; 4] = [0.92f32, 1.08f32, 1.24f32, 1.34f32]
+    lathe_harmonic(mut p, pel_r, pel_y, pora_math.VEC3_ZERO, 12u32, 0.07f32, 5.0f32, 0.80f32, 0.0f32, true, true)
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.18f32, 0.0f32), 0.345f32, 0.064f32, 12u32, 0.82f32)
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 1.18f32, -0.29f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pora_math.Vec3.new(0.11f32, 0.088f32, 0.036f32), 0.014f32)
+    // Tattered dark war-kilt (4 split hanging angled cloth panels)
+    p.active_mat = pora_rhi.NB_MAT_WOVEN_CLOAK
+    for ki in 0u32..4u32 {
+        let ang = ki.to_f32() * (std.f32.PI * 0.5f32) + 0.785f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let nx_d = pora_math.Vec3.new(ca, 0.0f32, sa)
+        let rx_d = pora_math.Vec3.new(-sa, 0.0f32, ca)
+        let y_tilt = pora_math.Vec3.new(ca * 0.14f32, 0.99f32, sa * 0.14f32).normalize_or_zero()
+        let z_out = rx_d.cross(y_tilt).normalize_or_zero()
+        let kh = if (ki & 1u32) == 0u32 { 0.28f32 } else { 0.24f32 }
+        add_beveled_flange(mut p, nx_d.scale(0.32f32).add(pora_math.Vec3.new(0.0f32, 0.86f32, 0.0f32)), rx_d, y_tilt, z_out, pora_math.Vec3.new(0.135f32, kh, 0.018f32), 0.006f32)
+    }
+
+    // Sculpted curved Gothic cuirass (tapered V-chest + central sternum keel + segmented faulds) over charred-ash torso
     p.active_region = pora_rhi.W9_EJOINT_SPINE
-    let ch_r: [f32; 4] = [0.36f32, 0.50f32, 0.56f32, 0.32f32]
-    let ch_y: [f32; 4] = [1.28f32, 1.56f32, 1.82f32, 2.02f32]
-    lathe_harmonic(mut p, ch_r, ch_y, pora_math.Vec3.new(0.0f32, 0.0f32, -0.06f32), 14u32, 0.11f32, 4.0f32, 0.78f32, 0.0f32, true, true)
-    // Horned berserker head + jaw
+    p.active_mat = pora_rhi.NB_MAT_CREATURE_FLESH
+    let ch_r: [f32; 4] = [0.29f32, 0.39f32, 0.43f32, 0.26f32]
+    let ch_y: [f32; 4] = [1.26f32, 1.56f32, 1.82f32, 2.02f32]
+    lathe_harmonic(mut p, ch_r, ch_y, pora_math.Vec3.new(0.0f32, 0.0f32, -0.04f32), 12u32, 0.05f32, 4.0f32, 0.74f32, 0.0f32, true, true)
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    let cuir_r: [f32; 6] = [0.370f32, 0.430f32, 0.495f32, 0.515f32, 0.440f32, 0.315f32]
+    let cuir_y: [f32; 6] = [1.46f32, 1.56f32, 1.70f32, 1.82f32, 1.91f32, 1.96f32]
+    lathe_harmonic(mut p, cuir_r, cuir_y, pora_math.Vec3.new(0.0f32, 0.0f32, -0.04f32), 14u32, 0.065f32, 4.0f32, 0.79f32, 0.0f32, true, true)
+    // Beveled central sternum keel down front cuirass
+    let keel_f: [pora_math.Vec3; 4] = [
+        pora_math.Vec3.new(0.0f32, 1.44f32, -0.375f32),
+        pora_math.Vec3.new(0.0f32, 1.62f32, -0.460f32),
+        pora_math.Vec3.new(0.0f32, 1.78f32, -0.498f32),
+        pora_math.Vec3.new(0.0f32, 1.91f32, -0.432f32),
+    ]
+    let kf_w: [f32; 4] = [0.026f32, 0.048f32, 0.046f32, 0.028f32]
+    let kf_t: [f32; 4] = [0.026f32, 0.042f32, 0.044f32, 0.028f32]
+    loft_diamond_blade(mut p, keel_f, kf_w, kf_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.95f32, -0.355f32))
+    // Sculpted dorsal spine keel on back of cuirass
+    let keel_b: [pora_math.Vec3; 4] = [
+        pora_math.Vec3.new(0.0f32, 1.47f32, 0.305f32),
+        pora_math.Vec3.new(0.0f32, 1.65f32, 0.388f32),
+        pora_math.Vec3.new(0.0f32, 1.81f32, 0.422f32),
+        pora_math.Vec3.new(0.0f32, 1.92f32, 0.345f32),
+    ]
+    let kb_w: [f32; 4] = [0.024f32, 0.044f32, 0.042f32, 0.024f32]
+    let kb_t: [f32; 4] = [0.024f32, 0.036f32, 0.038f32, 0.024f32]
+    loft_diamond_blade(mut p, keel_b, kb_w, kb_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.96f32, 0.275f32))
+    // Curved Gothic pectoral rib chevrons sweeping from sternum keel to pauldrons
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let pr_rib: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(0.0f32, 1.67f32, -0.478f32),
+            pora_math.Vec3.new(sgn * 0.23f32, 1.74f32, -0.415f32),
+            pora_math.Vec3.new(sgn * 0.448f32, 1.83f32, -0.275f32),
+        ]
+        let pr_r: [f32; 3] = [0.024f32, 0.020f32, 0.015f32]
+        loft_faceted_tube(mut p, pr_rib, pr_r, 3u32, 4u32, 0.72f32, true)
+    }
+    // Curved segmented lower Gothic fauld bands flaring from waist into war-kilt
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.42f32, -0.03f32), 0.352f32, 0.042f32, 12u32, 0.79f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.34f32, -0.02f32), 0.370f32, 0.042f32, 12u32, 0.80f32)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.26f32, -0.01f32), 0.388f32, 0.042f32, 12u32, 0.81f32)
+    // Heavy riveted iron collar gorget seated cleanly over cuirass neck
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 1.94f32, -0.09f32), 0.325f32, 0.068f32, 12u32, 0.88f32)
+    for ri in 0u32..5u32 {
+        let ang = std.f32.lerp(-1.10f32, 1.10f32, ri.to_f32() / 4.0f32) - std.f32.PI * 0.5f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        add_octa_crystal(mut p, pora_math.Vec3.new(ca * 0.335f32, 1.94f32, -0.09f32 + sa * 0.305f32), 0.024f32, 0.024f32, 0.024f32, 0.024f32, 4u32, 0.0f32)
+    }
+
+    // Curved tapered Gothic executioner barbute/great-helm (pointed visor prow + recessed ember slits + swept bone horns!)
     p.active_region = pora_rhi.W9_EJOINT_HEAD
-    add_smooth_shell(mut p, pora_math.Vec3.new(0.0f32, 2.08f32, -0.22f32), pora_math.Vec3.new(0.20f32, 0.22f32, 0.22f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    let hlm_r: [f32; 7] = [0.195f32, 0.188f32, 0.194f32, 0.192f32, 0.168f32, 0.112f32, 0.032f32]
+    let hlm_y: [f32; 7] = [1.89f32, 1.97f32, 2.08f32, 2.18f32, 2.27f32, 2.33f32, 2.36f32]
+    lathe_harmonic(mut p, hlm_r, hlm_y, pora_math.Vec3.new(0.0f32, 0.0f32, -0.19f32), 14u32, 0.055f32, 2.0f32, 1.10f32, 1.570796f32, true, true)
+    // Pointed Gothic visor ridge prow sweeping down center of barbute face
+    let prow: [pora_math.Vec3; 4] = [
+        pora_math.Vec3.new(0.0f32, 2.29f32, -0.355f32),
+        pora_math.Vec3.new(0.0f32, 2.15f32, -0.435f32),
+        pora_math.Vec3.new(0.0f32, 2.02f32, -0.448f32),
+        pora_math.Vec3.new(0.0f32, 1.91f32, -0.425f32),
+    ]
+    let prw_w: [f32; 4] = [0.022f32, 0.050f32, 0.068f32, 0.045f32]
+    let prw_t: [f32; 4] = [0.028f32, 0.044f32, 0.048f32, 0.038f32]
+    loft_diamond_blade(mut p, prow, prw_w, prw_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.84f32, -0.350f32))
+    // Fluted dorsal helm comb curving from brow over crown to nape
+    let comb: [pora_math.Vec3; 4] = [
+        pora_math.Vec3.new(0.0f32, 2.28f32, -0.31f32),
+        pora_math.Vec3.new(0.0f32, 2.39f32, -0.20f32),
+        pora_math.Vec3.new(0.0f32, 2.34f32, -0.05f32),
+        pora_math.Vec3.new(0.0f32, 2.18f32,  0.03f32),
+    ]
+    let cmb_w: [f32; 4] = [0.016f32, 0.028f32, 0.024f32, 0.014f32]
+    let cmb_t: [f32; 4] = [0.026f32, 0.048f32, 0.040f32, 0.020f32]
+    loft_diamond_blade(mut p, comb, cmb_w, cmb_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 2.08f32, 0.05f32))
+    // Slanted V-brow guard shielding recessed ember eye slits
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let brow: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(0.0f32, 2.11f32, -0.460f32),
+            pora_math.Vec3.new(sgn * 0.115f32, 2.142f32, -0.405f32),
+            pora_math.Vec3.new(sgn * 0.178f32, 2.168f32, -0.315f32),
+        ]
+        let br_r: [f32; 3] = [0.024f32, 0.022f32, 0.016f32]
+        loft_faceted_tube(mut p, brow, br_r, 3u32, 4u32, 0.72f32, true)
+    }
+    // Slanted recessed glowing ember eye-slits curved cleanly beneath the brow overhang
+    p.active_mat = pora_rhi.NB_MAT_CAMPFIRE_EMBER
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let slit: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.046f32, 2.085f32, -0.422f32),
+            pora_math.Vec3.new(sgn * 0.142f32, 2.128f32, -0.360f32),
+        ]
+        let sr_e: [f32; 2] = [0.015f32, 0.010f32]
+        loft_faceted_tube(mut p, slit, sr_e, 1u32, 4u32, 0.52f32, true)
+    }
+    // Pointed tapered executioner bevor/jaw guard + flared rear neck-tail
     p.active_region = pora_rhi.W9_EJOINT_JAW_TAIL
-    add_smooth_shell(mut p, pora_math.Vec3.new(0.0f32, 1.92f32, -0.32f32), pora_math.Vec3.new(0.15f32, 0.10f32, 0.14f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    let bevor: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 2.02f32, -0.39f32),
+        pora_math.Vec3.new(0.0f32, 1.93f32, -0.445f32),
+        pora_math.Vec3.new(0.0f32, 1.85f32, -0.37f32),
+    ]
+    let bv_w: [f32; 3] = [0.135f32, 0.105f32, 0.070f32]
+    let bv_t: [f32; 3] = [0.048f32, 0.054f32, 0.036f32]
+    loft_diamond_blade(mut p, bevor, bv_w, bv_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.81f32, -0.30f32))
+    let nape: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 2.02f32, -0.02f32),
+        pora_math.Vec3.new(0.0f32, 1.94f32,  0.04f32),
+        pora_math.Vec3.new(0.0f32, 1.87f32,  0.09f32),
+    ]
+    let np_w: [f32; 3] = [0.145f32, 0.155f32, 0.125f32]
+    let np_t: [f32; 3] = [0.030f32, 0.032f32, 0.020f32]
+    loft_diamond_blade(mut p, nape, np_w, np_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 1.84f32, 0.11f32))
     for si in 0u32..2u32 {
         let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
         p.active_region = pora_rhi.W9_EJOINT_HEAD
+        p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
         let hn: [pora_math.Vec3; 4] = [
-            pora_math.Vec3.new(sgn * 0.16f32, 2.16f32, -0.18f32),
-            pora_math.Vec3.new(sgn * 0.42f32, 2.28f32, -0.14f32),
-            pora_math.Vec3.new(sgn * 0.56f32, 2.48f32, -0.26f32),
-            pora_math.Vec3.new(sgn * 0.44f32, 2.66f32, -0.38f32),
+            pora_math.Vec3.new(sgn * 0.16f32, 2.18f32, -0.18f32),
+            pora_math.Vec3.new(sgn * 0.42f32, 2.30f32, -0.12f32),
+            pora_math.Vec3.new(sgn * 0.56f32, 2.49f32, -0.24f32),
+            pora_math.Vec3.new(sgn * 0.46f32, 2.66f32, -0.36f32),
         ]
-        let hr: [f32; 4] = [0.068f32, 0.048f32, 0.028f32, 0.008f32]
-        loft_bishop_tube(mut p, hn, hr, 6u32, 6u32, 0.08f32, 3.0f32, 0.9f32, 1.0f32, false, true)
-        // Beast-skull pauldron domes + thick arms
+        let hr: [f32; 4] = [0.062f32, 0.044f32, 0.026f32, 0.008f32]
+        loft_faceted_tube(mut p, hn, hr, 5u32, 5u32, 1.0f32, true)
+        // Spiked layered iron pauldrons + overlapping arms (5 cm socket overlaps!)
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_UPPER_ARM } else { pora_rhi.W9_EJOINT_R_UPPER_ARM }
-        sculpt_voronoi_crag(mut p, pora_math.Vec3.new(sgn * 0.58f32, 1.86f32, -0.04f32), pora_math.Vec3.new(0.24f32, 0.22f32, 0.25f32), 1u32, 0.16f32, 0.22f32, 0.05f32, false, 773u32 + si * 31u32)
-        let ua: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.56f32, 1.78f32, -0.04f32),
-            pora_math.Vec3.new(sgn * 0.66f32, 1.44f32, -0.10f32),
-            pora_math.Vec3.new(sgn * 0.62f32, 1.18f32, -0.22f32),
-        ]
-        let ur: [f32; 3] = [0.15f32, 0.13f32, 0.12f32]
-        loft_bishop_tube(mut p, ua, ur, 5u32, 7u32, 0.06f32, 4.0f32, 0.0f32, 1.0f32, false, true)
-        p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_FOREARM } else { pora_rhi.W9_EJOINT_R_FOREARM }
-        let fa: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.62f32, 1.18f32, -0.22f32),
-            pora_math.Vec3.new(sgn * 0.56f32, 0.96f32, -0.44f32),
-            pora_math.Vec3.new(sgn * 0.52f32, 0.88f32, -0.62f32),
-        ]
-        let fr: [f32; 3] = [0.125f32, 0.14f32, 0.12f32]
-        loft_bishop_tube(mut p, fa, fr, 5u32, 7u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
-        // Right arm wields giant jagged cleaver blade
-        if si == 1u32 {
-            let cv: [pora_math.Vec3; 4] = [
-                pora_math.Vec3.new(0.52f32, 0.88f32, -0.58f32),
-                pora_math.Vec3.new(0.56f32, 0.72f32, -0.96f32),
-                pora_math.Vec3.new(0.50f32, 0.54f32, -1.32f32),
-                pora_math.Vec3.new(0.44f32, 0.42f32, -1.56f32),
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.56f32, 1.84f32, -0.04f32), pora_math.Vec3.new(0.24f32, 0.21f32, 0.25f32), 1u32, 0.0f32, 0.0f32, -sgn * 0.25f32)
+        for spk in 0u32..2u32 {
+            let sf = spk.to_f32()
+            let sp: [pora_math.Vec3; 2] = [
+                pora_math.Vec3.new(sgn * (0.62f32 + sf * 0.06f32), 1.98f32 - sf * 0.06f32, -0.04f32 + (sf - 0.5f32) * 0.14f32),
+                pora_math.Vec3.new(sgn * (0.78f32 + sf * 0.10f32), 2.20f32 - sf * 0.04f32, -0.04f32 + (sf - 0.5f32) * 0.24f32),
             ]
-            let cr: [f32; 4] = [0.06f32, 0.18f32, 0.22f32, 0.03f32]
-            loft_bishop_tube(mut p, cv, cr, 6u32, 6u32, 0.24f32, 2.0f32, 0.0f32, 0.28f32, false, true)
+            let sr: [f32; 2] = [0.042f32, 0.006f32]
+            loft_faceted_tube(mut p, sp, sr, 2u32, 4u32, 1.0f32, true)
         }
-        // Heavy berserker legs
-        p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_THIGH } else { pora_rhi.W9_EJOINT_R_THIGH }
-        let th: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.26f32, 1.00f32, 0.0f32),
-            pora_math.Vec3.new(sgn * 0.29f32, 0.74f32, -0.05f32),
-            pora_math.Vec3.new(sgn * 0.29f32, 0.50f32, -0.02f32),
+        p.active_mat = pora_rhi.NB_MAT_CREATURE_FLESH
+        let ua: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.52f32, 1.80f32, -0.04f32),
+            pora_math.Vec3.new(sgn * 0.64f32, 1.46f32, -0.10f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 1.13f32, -0.24f32),
         ]
-        let tr: [f32; 3] = [0.18f32, 0.16f32, 0.14f32]
+        let ur: [f32; 3] = [0.155f32, 0.135f32, 0.125f32]
+        loft_bishop_tube(mut p, ua, ur, 5u32, 7u32, 0.06f32, 4.0f32, 0.0f32, 1.0f32, false, true)
+        // Armored elbow couter + tapered vambrace + faceted gauntlet cuffs + sculpted fingers
+        p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_FOREARM } else { pora_rhi.W9_EJOINT_R_FOREARM }
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.62f32, 1.18f32, -0.22f32), pora_math.Vec3.new(0.105f32, 0.105f32, 0.105f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+        let couter: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.63f32, 1.21f32, -0.18f32),
+            pora_math.Vec3.new(sgn * 0.72f32, 1.15f32, -0.17f32),
+        ]
+        let ctr_w: [f32; 2] = [0.068f32, 0.026f32]
+        let ctr_t: [f32; 2] = [0.060f32, 0.022f32]
+        loft_diamond_blade(mut p, couter, ctr_w, ctr_t, pora_math.VEC3_UP, pora_math.Vec3.new(sgn * 0.77f32, 1.13f32, -0.17f32))
+        let fa: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.62f32, 1.22f32, -0.19f32),
+            pora_math.Vec3.new(sgn * 0.56f32, 0.98f32, -0.42f32),
+            pora_math.Vec3.new(sgn * 0.525f32, 0.885f32, -0.59f32),
+        ]
+        let fr: [f32; 3] = [0.118f32, 0.102f32, 0.072f32]
+        loft_bishop_tube(mut p, fa, fr, 5u32, 8u32, 0.07f32, 4.0f32, 0.0f32, 1.0f32, false, true)
+        // Flared faceted Gothic gauntlet cuff & wrist lame rings
+        add_faceted_collar_ring(mut p, pora_math.Vec3.new(sgn * 0.545f32, 0.94f32, -0.49f32), 0.095f32, 0.032f32, 8u32, 0.92f32)
+        add_faceted_collar_ring(mut p, pora_math.Vec3.new(sgn * 0.528f32, 0.895f32, -0.575f32), 0.074f32, 0.022f32, 8u32, 0.92f32)
+        if si == 1u32 {
+            // Sculpted right gauntlet palm + 4 curled fingers + thumb gripping REG_DREAD_CLEAVER handle cleanly
+            let g_p0 = pora_math.Vec3.new(0.52f32, 0.88f32, -0.60f32)
+            let g_tip = pora_math.Vec3.new(1.18f32, 1.48f32, -0.92f32)
+            let g_dir = g_tip.sub(g_p0).normalize_or_zero()
+            let g_rh = pora_math.Vec3.new(0.60f32, -0.80f32, 0.0f32)
+            let g_w = g_rh.sub(g_dir.scale(g_rh.dot(g_dir))).normalize_or_zero()
+            let g_n = g_dir.cross(g_w).normalize_or_zero()
+            let palm_pts: [pora_math.Vec3; 2] = [
+                g_p0.add(g_dir.scale(0.055f32)).add(g_w.scale(-0.046f32)).add(g_n.scale(0.020f32)),
+                g_p0.add(g_dir.scale(0.165f32)).add(g_w.scale(-0.046f32)).add(g_n.scale(0.020f32)),
+            ]
+            let palm_r: [f32; 2] = [0.034f32, 0.032f32]
+            loft_faceted_tube(mut p, palm_pts, palm_r, 1u32, 5u32, 0.72f32, true)
+            for fgi in 0u32..4u32 {
+                let s_f = 0.055f32 + fgi.to_f32() * 0.036f32
+                let fc = g_p0.add(g_dir.scale(s_f))
+                let fg_pts: [pora_math.Vec3; 3] = [
+                    fc.add(g_w.scale(-0.044f32)).add(g_n.scale(0.042f32)),
+                    fc.add(g_w.scale( 0.048f32)).add(g_n.scale(0.030f32)),
+                    fc.add(g_w.scale( 0.040f32)).add(g_n.scale(-0.034f32)),
+                ]
+                let fg_r: [f32; 3] = [0.019f32, 0.016f32, 0.012f32]
+                loft_faceted_tube(mut p, fg_pts, fg_r, 2u32, 4u32, 0.90f32, true)
+            }
+            let tc = g_p0.add(g_dir.scale(0.145f32))
+            let th_pts: [pora_math.Vec3; 3] = [
+                tc.add(g_w.scale(-0.050f32)).add(g_n.scale( 0.008f32)),
+                tc.add(g_w.scale(-0.012f32)).add(g_n.scale(-0.052f32)),
+                tc.add(g_w.scale( 0.028f32)).add(g_n.scale(-0.046f32)),
+            ]
+            let th_r: [f32; 3] = [0.021f32, 0.017f32, 0.013f32]
+            loft_faceted_tube(mut p, th_pts, th_r, 2u32, 4u32, 0.90f32, true)
+        } else {
+            // Left off-hand armored palm + 4 menacing curled fingers + thumb
+            let lp_pts: [pora_math.Vec3; 2] = [
+                pora_math.Vec3.new(-0.525f32, 0.885f32, -0.59f32),
+                pora_math.Vec3.new(-0.515f32, 0.840f32, -0.665f32),
+            ]
+            let lp_r: [f32; 2] = [0.066f32, 0.054f32]
+            loft_faceted_tube(mut p, lp_pts, lp_r, 1u32, 6u32, 0.78f32, true)
+            for fgi in 0u32..4u32 {
+                let fx = -0.562f32 + fgi.to_f32() * 0.030f32
+                let fg_pts: [pora_math.Vec3; 3] = [
+                    pora_math.Vec3.new(fx, 0.835f32, -0.668f32),
+                    pora_math.Vec3.new(fx, 0.782f32, -0.728f32),
+                    pora_math.Vec3.new(fx + 0.008f32, 0.725f32, -0.695f32),
+                ]
+                let fg_r: [f32; 3] = [0.017f32, 0.014f32, 0.009f32]
+                loft_faceted_tube(mut p, fg_pts, fg_r, 2u32, 4u32, 0.90f32, true)
+            }
+            let lth_pts: [pora_math.Vec3; 3] = [
+                pora_math.Vec3.new(-0.468f32, 0.848f32, -0.640f32),
+                pora_math.Vec3.new(-0.425f32, 0.810f32, -0.692f32),
+                pora_math.Vec3.new(-0.440f32, 0.768f32, -0.718f32),
+            ]
+            let lth_r: [f32; 3] = [0.019f32, 0.015f32, 0.010f32]
+            loft_faceted_tube(mut p, lth_pts, lth_r, 2u32, 4u32, 0.90f32, true)
+        }
+        // Right gauntlet wields wide flat beveled executioner's cleaver angled outward/upward (100% R_FOREARM weighted!)
+        if si == 1u32 {
+            p.active_region = REG_DREAD_CLEAVER
+            let cl_p0 = pora_math.Vec3.new(0.52f32, 0.88f32, -0.60f32)
+            let cl_tip = pora_math.Vec3.new(1.18f32, 1.48f32, -0.92f32)
+            let cl_dir = cl_tip.sub(cl_p0).normalize_or_zero()
+            // Width axis oriented so flat blade normal faces predominantly toward -Z front/3-4 camera
+            let r_hint = pora_math.Vec3.new(0.60f32, -0.80f32, 0.0f32)
+            let cl_w = r_hint.sub(cl_dir.scale(r_hint.dot(cl_dir))).normalize_or_zero()
+            let cl_n = cl_dir.cross(cl_w).normalize_or_zero()
+
+            p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+            let ch_pts: [pora_math.Vec3; 2] = [cl_p0, cl_p0.lerp(cl_tip, 0.23f32)]
+            let ch_r: [f32; 2] = [0.036f32, 0.040f32]
+            loft_faceted_tube(mut p, ch_pts, ch_r, 2u32, 6u32, 1.0f32, true)
+
+            p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+            add_beveled_flange(mut p, cl_p0.lerp(cl_tip, 0.01f32), cl_w, cl_dir, cl_n, pora_math.Vec3.new(0.052f32, 0.022f32, 0.046f32), 0.008f32)
+            add_beveled_flange(mut p, cl_p0.lerp(cl_tip, 0.215f32), cl_w, cl_dir, cl_n, pora_math.Vec3.new(0.092f32, 0.026f32, 0.042f32), 0.008f32)
+
+            let st_s: [f32; 5] = [0.20f32, 0.42f32, 0.72f32, 0.91f32, 1.00f32]
+            let w_sp_o: [f32; 5] = [-0.058f32, -0.070f32, -0.082f32, -0.074f32, -0.042f32]
+            let w_sp_i: [f32; 5] = [-0.044f32, -0.054f32, -0.066f32, -0.060f32, -0.030f32]
+            let w_seam: [f32; 5] = [ 0.028f32,  0.056f32,  0.076f32,  0.060f32,  0.018f32]
+            let w_bev: [f32; 5]  = [ 0.062f32,  0.158f32,  0.208f32,  0.168f32,  0.056f32]
+            let w_edge: [f32; 5] = [ 0.096f32,  0.204f32,  0.262f32,  0.216f32,  0.086f32]
+            let t_sp_o: [f32; 5] = [ 0.013f32,  0.014f32,  0.014f32,  0.011f32,  0.007f32]
+            let t_sp_i: [f32; 5] = [ 0.025f32,  0.027f32,  0.027f32,  0.021f32,  0.012f32]
+            let t_seam: [f32; 5] = [ 0.022f32,  0.024f32,  0.024f32,  0.018f32,  0.010f32]
+            let t_bev: [f32; 5]  = [ 0.014f32,  0.016f32,  0.016f32,  0.012f32,  0.006f32]
+
+            let sp_pts = Vec.with_capacity<pora_math.Vec3>(30u64)
+            let bl_pts = Vec.with_capacity<pora_math.Vec3>(25u64)
+            for i in 0u64..5u64 {
+                let c = cl_p0.lerp(cl_tip, st_s[i])
+                sp_pts.push(c.add(cl_w.scale(w_sp_o[i])).sub(cl_n.scale(t_sp_o[i])))
+                sp_pts.push(c.add(cl_w.scale(w_sp_i[i])).sub(cl_n.scale(t_sp_i[i])))
+                sp_pts.push(c.add(cl_w.scale(w_seam[i])).sub(cl_n.scale(t_seam[i])))
+                sp_pts.push(c.add(cl_w.scale(w_seam[i])).add(cl_n.scale(t_seam[i])))
+                sp_pts.push(c.add(cl_w.scale(w_sp_i[i])).add(cl_n.scale(t_sp_i[i])))
+                sp_pts.push(c.add(cl_w.scale(w_sp_o[i])).add(cl_n.scale(t_sp_o[i])))
+                bl_pts.push(c.add(cl_w.scale(w_seam[i])).sub(cl_n.scale(t_seam[i])))
+                bl_pts.push(c.add(cl_w.scale(w_bev[i])).sub(cl_n.scale(t_bev[i])))
+                bl_pts.push(c.add(cl_w.scale(w_edge[i])))
+                bl_pts.push(c.add(cl_w.scale(w_bev[i])).add(cl_n.scale(t_bev[i])))
+                bl_pts.push(c.add(cl_w.scale(w_seam[i])).add(cl_n.scale(t_seam[i])))
+            }
+
+            // Closed chamfered dark-plate spine (NB_MAT_HERO_PLATE)
+            p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+            for i in 0u64..4u64 {
+                let b0 = i * 6u64
+                let b1 = (i + 1u64) * 6u64
+                let v0 = i.to_f32() * 0.25f32
+                let v1 = (i + 1u64).to_f32() * 0.25f32
+                for k in 0u64..6u64 {
+                    let kn = (k + 1u64) % 6u64
+                    let sp_hint = if k == 0u64 { cl_w.neg().sub(cl_n) }
+                        else if k == 1u64 { cl_n.neg() }
+                        else if k == 2u64 { cl_w }
+                        else if k == 3u64 { cl_n }
+                        else if k == 4u64 { cl_w.neg().add(cl_n) }
+                        else { cl_w.neg() }
+                    push_sharp_quad(mut p, sp_pts[b0 + k], sp_pts[b0 + kn], sp_pts[b1 + kn], sp_pts[b1 + k], k.to_f32() / 6.0f32, v0, (k + 1u64).to_f32() / 6.0f32, v1, sp_hint)
+                }
+            }
+            for k in 1u64..5u64 {
+                push_sharp_tri(mut p, sp_pts[0], sp_pts[k + 1u64], sp_pts[k], pora_math.Vec2.new(0.0f32, 0.0f32), pora_math.Vec2.new(0.5f32, 0.0f32), pora_math.Vec2.new(0.25f32, 1.0f32), cl_dir.neg())
+                push_sharp_tri(mut p, sp_pts[24u64], sp_pts[24u64 + k], sp_pts[24u64 + k + 1u64], pora_math.Vec2.new(0.0f32, 0.8f32), pora_math.Vec2.new(0.5f32, 0.8f32), pora_math.Vec2.new(0.25f32, 1.0f32), cl_dir)
+            }
+
+            // Closed wide flat beveled forged-steel cutting edge (NB_MAT_ANISO_STEEL)
+            p.active_mat = pora_rhi.NB_MAT_ANISO_STEEL
+            for i in 0u64..4u64 {
+                let b0 = i * 5u64
+                let b1 = (i + 1u64) * 5u64
+                let v0 = i.to_f32() * 0.25f32
+                let v1 = (i + 1u64).to_f32() * 0.25f32
+                for k in 0u64..5u64 {
+                    let kn = (k + 1u64) % 5u64
+                    let bl_hint = if k <= 1u64 { cl_n.neg() }
+                        else if k <= 3u64 { cl_n }
+                        else { cl_w.neg() }
+                    push_sharp_quad(mut p, bl_pts[b0 + k], bl_pts[b0 + kn], bl_pts[b1 + kn], bl_pts[b1 + k], k.to_f32() * 0.20f32, v0, (k + 1u64).to_f32() * 0.20f32, v1, bl_hint)
+                }
+            }
+            for k in 1u64..4u64 {
+                push_sharp_tri(mut p, bl_pts[0], bl_pts[k + 1u64], bl_pts[k], pora_math.Vec2.new(0.0f32, 0.0f32), pora_math.Vec2.new(0.5f32, 0.0f32), pora_math.Vec2.new(0.25f32, 1.0f32), cl_dir.neg())
+                push_sharp_tri(mut p, bl_pts[20u64], bl_pts[20u64 + k], bl_pts[20u64 + k + 1u64], pora_math.Vec2.new(0.0f32, 0.8f32), pora_math.Vec2.new(0.5f32, 0.8f32), pora_math.Vec2.new(0.25f32, 1.0f32), cl_dir)
+            }
+        }
+        // Heavy berserker legs (hip/knee overlaps + grounded feet y = 0.0!)
+        p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_THIGH } else { pora_rhi.W9_EJOINT_R_THIGH }
+        p.active_mat = pora_rhi.NB_MAT_CREATURE_FLESH
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.26f32, 1.00f32, 0.0f32), pora_math.Vec3.new(0.18f32, 0.18f32, 0.18f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
+        let th: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.26f32, 1.04f32, 0.00f32),
+            pora_math.Vec3.new(sgn * 0.29f32, 0.76f32, -0.05f32),
+            pora_math.Vec3.new(sgn * 0.29f32, 0.46f32, -0.02f32),
+        ]
+        let tr: [f32; 3] = [0.18f32, 0.16f32, 0.145f32]
         loft_bishop_tube(mut p, th, tr, 5u32, 8u32, 0.05f32, 4.0f32, 0.0f32, 1.0f32, false, true)
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_SHIN } else { pora_rhi.W9_EJOINT_R_SHIN }
-        let sh: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.29f32, 0.50f32, -0.02f32),
-            pora_math.Vec3.new(sgn * 0.30f32, 0.22f32, 0.02f32),
-            pora_math.Vec3.new(sgn * 0.30f32, 0.06f32, -0.08f32),
+        // Sculpted Gothic knee poleyn + vertical prow keel & outer wing
+        p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.29f32, 0.51f32, -0.075f32), pora_math.Vec3.new(0.128f32, 0.115f32, 0.110f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
+        let kp_k: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.29f32, 0.59f32, -0.145f32),
+            pora_math.Vec3.new(sgn * 0.29f32, 0.50f32, -0.205f32),
+            pora_math.Vec3.new(sgn * 0.29f32, 0.42f32, -0.155f32),
         ]
-        let sr: [f32; 3] = [0.14f32, 0.13f32, 0.16f32]
-        loft_bishop_tube(mut p, sh, sr, 5u32, 8u32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, false, true)
+        let kpk_w: [f32; 3] = [0.022f32, 0.036f32, 0.020f32]
+        let kpk_t: [f32; 3] = [0.022f32, 0.034f32, 0.020f32]
+        loft_diamond_blade(mut p, kp_k, kpk_w, kpk_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(sgn * 0.29f32, 0.39f32, -0.125f32))
+        let kp_w: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.375f32, 0.51f32, -0.06f32),
+            pora_math.Vec3.new(sgn * 0.445f32, 0.51f32, -0.02f32),
+        ]
+        let kpw_w: [f32; 2] = [0.068f32, 0.022f32]
+        let kpw_t: [f32; 2] = [0.044f32, 0.016f32]
+        loft_diamond_blade(mut p, kp_w, kpw_w, kpw_t, pora_math.VEC3_UP, pora_math.Vec3.new(sgn * 0.485f32, 0.51f32, 0.00f32))
+        // Curved tapered Gothic shin greave + front shin-ridge keel + ankle collar
+        let gr_pts: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.29f32, 0.52f32, -0.02f32),
+            pora_math.Vec3.new(sgn * 0.30f32, 0.30f32,  0.00f32),
+            pora_math.Vec3.new(sgn * 0.30f32, 0.12f32, -0.04f32),
+        ]
+        let gr_r: [f32; 3] = [0.150f32, 0.132f32, 0.106f32]
+        loft_bishop_tube(mut p, gr_pts, gr_r, 5u32, 8u32, 0.06f32, 4.0f32, 0.0f32, 1.08f32, false, true)
+        let sh_k: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.295f32, 0.45f32, -0.170f32),
+            pora_math.Vec3.new(sgn * 0.300f32, 0.29f32, -0.165f32),
+            pora_math.Vec3.new(sgn * 0.300f32, 0.14f32, -0.145f32),
+        ]
+        let shk_w: [f32; 3] = [0.022f32, 0.028f32, 0.018f32]
+        let shk_t: [f32; 3] = [0.022f32, 0.026f32, 0.018f32]
+        loft_diamond_blade(mut p, sh_k, shk_w, shk_t, pora_math.VEC3_RIGHT, pora_math.Vec3.new(sgn * 0.300f32, 0.11f32, -0.115f32))
+        add_faceted_collar_ring(mut p, pora_math.Vec3.new(sgn * 0.30f32, 0.135f32, -0.04f32), 0.112f32, 0.022f32, 8u32, 1.06f32)
+        // Sculpted tapered Gothic sabaton (rounded heel counter + pointed articulated toe grounded at y = 0.0!)
+        let hl_r: [f32; 4] = [0.105f32, 0.118f32, 0.105f32, 0.095f32]
+        let hl_y: [f32; 4] = [0.006f32, 0.048f32, 0.105f32, 0.148f32]
+        lathe_harmonic(mut p, hl_r, hl_y, pora_math.Vec3.new(sgn * 0.30f32, 0.0f32, 0.02f32), 8u32, 0.0f32, 2.0f32, 1.12f32, 0.0f32, true, true)
+        let sab_pts: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(sgn * 0.30f32, 0.082f32,  0.03f32),
+            pora_math.Vec3.new(sgn * 0.30f32, 0.070f32, -0.09f32),
+            pora_math.Vec3.new(sgn * 0.30f32, 0.050f32, -0.21f32),
+            pora_math.Vec3.new(sgn * 0.30f32, 0.028f32, -0.32f32),
+        ]
+        let sab_r: [f32; 4] = [0.080f32, 0.068f32, 0.048f32, 0.026f32]
+        loft_faceted_tube(mut p, sab_pts, sab_r, 4u32, 6u32, 1.40f32, true)
+        // Stepped articulated forefoot lame ridges
+        for lm in 0u32..2u32 {
+            let lf = lm.to_f32()
+            let lz = -0.09f32 - lf * 0.085f32
+            let lh = 0.132f32 - lf * 0.026f32
+            let lw = 0.088f32 - lf * 0.018f32
+            let l_arch: [pora_math.Vec3; 3] = [
+                pora_math.Vec3.new(sgn * 0.30f32 - lw, 0.040f32, lz),
+                pora_math.Vec3.new(sgn * 0.30f32,      lh,       lz - 0.02f32),
+                pora_math.Vec3.new(sgn * 0.30f32 + lw, 0.040f32, lz),
+            ]
+            let la_r: [f32; 3] = [0.012f32, 0.015f32, 0.012f32]
+            loft_faceted_tube(mut p, l_arch, la_r, 2u32, 4u32, 0.72f32, true)
+        }
     }
     p
 }
 
 priv fn sculpt_brimstone_colossus() -> OrganicPart {
     let p = OrganicPart.new()
-    // 4.2m volcanic titan carapace (Voronoi obsidian torso + shoulders)
+    // Iconic Branching-Antler Cinder-Demon (Image 1.png): gaunt hunched obsidian-bark titan w/ glowing furnace heart
     p.active_region = pora_rhi.W9_EJOINT_PELVIS
-    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 1.72f32, 0.0f32), pora_math.Vec3.new(0.86f32, 0.68f32, 0.72f32), 2u32, 0.16f32, 0.34f32, 0.08f32, false, 1103u32)
+    p.active_mat = pora_rhi.NB_MAT_VOLCANIC_CRUST
+    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 1.72f32, 0.04f32), pora_math.Vec3.new(0.68f32, 0.56f32, 0.56f32), 1u32, 0.18f32, 0.34f32, 0.07f32, false, 1103u32)
+
+    // Gaunt tapered waist rising into hunched demon torso framing a deeply recessed molten ember core
     p.active_region = pora_rhi.W9_EJOINT_SPINE
-    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 2.75f32, -0.10f32), pora_math.Vec3.new(1.22f32, 0.92f32, 0.88f32), 2u32, 0.18f32, 0.38f32, 0.09f32, false, 1217u32)
-    // Crowned titan skull + volcanic horns + molten jaw
+    p.active_mat = pora_rhi.NB_MAT_VOLCANIC_CRUST
+    let ab_col: [pora_math.Vec3; 3] = [
+        pora_math.Vec3.new(0.0f32, 1.82f32, 0.06f32),
+        pora_math.Vec3.new(0.0f32, 2.28f32, 0.16f32),
+        pora_math.Vec3.new(0.0f32, 2.76f32, 0.22f32),
+    ]
+    let ab_cr: [f32; 3] = [0.54f32, 0.44f32, 0.68f32]
+    loft_bishop_tube(mut p, ab_col, ab_cr, 4u32, 7u32, 0.14f32, 5.0f32, 0.0f32, 0.78f32, false, true)
+    // Deeply recessed glowing molten ember core
+    p.active_mat = pora_rhi.NB_MAT_CAMPFIRE_EMBER
+    add_smooth_shell(mut p, pora_math.Vec3.new(0.0f32, 2.72f32, -0.14f32), pora_math.Vec3.new(0.54f32, 0.52f32, 0.38f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
+    // Hunched obsidian-bark carapace back + 3 sharp dorsal spine thorns
+    p.active_mat = pora_rhi.NB_MAT_VOLCANIC_CRUST
+    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 2.86f32, 0.24f32), pora_math.Vec3.new(0.96f32, 0.78f32, 0.54f32), 1u32, 0.22f32, 0.38f32, 0.08f32, false, 1217u32)
+    for di in 0u32..3u32 {
+        let df = di.to_f32()
+        let ds: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(0.0f32, 2.48f32 + df * 0.38f32, 0.58f32 - df * 0.08f32),
+            pora_math.Vec3.new(0.0f32, 2.66f32 + df * 0.42f32, 0.92f32 - df * 0.12f32),
+        ]
+        let dr: [f32; 2] = [0.095f32, 0.014f32]
+        loft_faceted_tube(mut p, ds, dr, 2u32, 4u32, 0.65f32, true)
+    }
+    // 6 sharp curved dark rib-bars framing the deeply recessed ember heart
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        for ri in 0u32..3u32 {
+            let rf = ri.to_f32()
+            let rib: [pora_math.Vec3; 3] = [
+                pora_math.Vec3.new(sgn * 0.88f32, 2.40f32 + rf * 0.29f32, 0.02f32),
+                pora_math.Vec3.new(sgn * 0.64f32, 2.42f32 + rf * 0.29f32, -0.58f32),
+                pora_math.Vec3.new(sgn * 0.16f32, 2.34f32 + rf * 0.29f32, -0.64f32),
+            ]
+            let rbr: [f32; 3] = [0.115f32, 0.088f32, 0.036f32]
+            loft_faceted_tube(mut p, rib, rbr, 3u32, 4u32, 0.58f32, true)
+        }
+    }
+
+    // Branching dead-tree / charred-obsidian shoulder boughs (2 primary + 6 forked tapered branches reaching y=4.35m!)
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let sb: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.84f32, 3.18f32, 0.08f32),
+            pora_math.Vec3.new(sgn * 1.18f32, 3.74f32, 0.18f32),
+            pora_math.Vec3.new(sgn * 1.38f32, 4.30f32, 0.04f32),
+        ]
+        let sbr: [f32; 3] = [0.125f32, 0.072f32, 0.018f32]
+        loft_faceted_tube(mut p, sb, sbr, 3u32, 4u32, 0.90f32, true)
+        // 3 sharp forked tapered branches per shoulder bough
+        let st1: [pora_math.Vec3; 3] = [pora_math.Vec3.new(sgn * 1.08f32, 3.56f32, 0.14f32), pora_math.Vec3.new(sgn * 1.44f32, 3.82f32, 0.26f32), pora_math.Vec3.new(sgn * 1.56f32, 4.18f32, 0.20f32)]
+        let str1: [f32; 3] = [0.068f32, 0.036f32, 0.012f32]
+        loft_faceted_tube(mut p, st1, str1, 2u32, 4u32, 0.90f32, true)
+        let st2: [pora_math.Vec3; 3] = [pora_math.Vec3.new(sgn * 1.24f32, 3.86f32, 0.14f32), pora_math.Vec3.new(sgn * 1.02f32, 4.12f32, 0.24f32), pora_math.Vec3.new(sgn * 0.96f32, 4.35f32, 0.10f32)]
+        let str2: [f32; 3] = [0.056f32, 0.030f32, 0.011f32]
+        loft_faceted_tube(mut p, st2, str2, 2u32, 4u32, 0.90f32, true)
+        let st3: [pora_math.Vec3; 2] = [pora_math.Vec3.new(sgn * 1.28f32, 4.02f32, 0.10f32), pora_math.Vec3.new(sgn * 1.54f32, 4.35f32, -0.14f32)]
+        let str3: [f32; 2] = [0.044f32, 0.010f32]
+        loft_faceted_tube(mut p, st3, str3, 2u32, 4u32, 0.90f32, true)
+    }
+
+    // Fierce jagged demon skull + slanted glowing ember eyes + furnace jaw + fangs
     p.active_region = pora_rhi.W9_EJOINT_HEAD
-    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 3.68f32, -0.40f32), pora_math.Vec3.new(0.46f32, 0.44f32, 0.48f32), 1u32, 0.18f32, 0.28f32, 0.06f32, false, 1301u32)
+    p.active_mat = pora_rhi.NB_MAT_VOLCANIC_CRUST
+    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 3.66f32, -0.42f32), pora_math.Vec3.new(0.36f32, 0.36f32, 0.40f32), 1u32, 0.20f32, 0.32f32, 0.06f32, false, 1301u32)
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 3.79f32, -0.68f32), pora_math.VEC3_RIGHT, pora_math.Vec3.new(0.0f32, 0.95f32, -0.30f32).normalize_or_zero(), pora_math.Vec3.new(0.0f32, 0.30f32, 0.95f32).normalize_or_zero(), pora_math.Vec3.new(0.28f32, 0.075f32, 0.12f32), 0.022f32)
+    p.active_mat = pora_rhi.NB_MAT_CAMPFIRE_EMBER
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, 3.96f32, -0.36f32), 0.10f32, 0.06f32, 0.16f32, 0.10f32, 4u32, 0.0f32)
+    for si in 0u32..2u32 {
+        let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        let eye_slit: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.085f32, 3.66f32, -0.80f32),
+            pora_math.Vec3.new(sgn * 0.25f32, 3.76f32, -0.69f32),
+        ]
+        let esr: [f32; 2] = [0.036f32, 0.018f32]
+        loft_faceted_tube(mut p, eye_slit, esr, 1u32, 4u32, 0.55f32, true)
+    }
     p.active_region = pora_rhi.W9_EJOINT_JAW_TAIL
-    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 3.30f32, -0.56f32), pora_math.Vec3.new(0.36f32, 0.20f32, 0.30f32), 1u32, 0.14f32, 0.22f32, 0.04f32, false, 1361u32)
+    p.active_mat = pora_rhi.NB_MAT_VOLCANIC_CRUST
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 3.30f32, -0.56f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pora_math.Vec3.new(0.28f32, 0.14f32, 0.22f32), 0.038f32)
+    p.active_mat = pora_rhi.NB_MAT_CAMPFIRE_EMBER
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, 3.44f32, -0.66f32), 0.11f32, 0.05f32, 0.05f32, 0.08f32, 4u32, 0.0f32)
+
+    // Skull-bound primary antler boughs (2 primary + 6 forked tapered branches reaching y=4.35m!) + limbs & 4-fingered claws
     for si in 0u32..2u32 {
         let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
         p.active_region = pora_rhi.W9_EJOINT_HEAD
+        p.active_mat = pora_rhi.NB_MAT_VOLCANIC_CRUST
         let cr: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.32f32, 3.84f32, -0.34f32),
-            pora_math.Vec3.new(sgn * 0.58f32, 4.10f32, -0.22f32),
-            pora_math.Vec3.new(sgn * 0.66f32, 4.32f32, -0.06f32),
+            pora_math.Vec3.new(sgn * 0.22f32, 3.84f32, -0.34f32),
+            pora_math.Vec3.new(sgn * 0.54f32, 4.10f32, -0.22f32),
+            pora_math.Vec3.new(sgn * 0.80f32, 4.34f32, -0.04f32),
         ]
-        let crr: [f32; 3] = [0.14f32, 0.085f32, 0.020f32]
-        loft_bishop_tube(mut p, cr, crr, 6u32, 6u32, 0.20f32, 4.0f32, 0.7f32, 1.0f32, false, true)
+        let crr: [f32; 3] = [0.115f32, 0.068f32, 0.016f32]
+        loft_faceted_tube(mut p, cr, crr, 3u32, 4u32, 0.90f32, true)
+        let ht1: [pora_math.Vec3; 3] = [pora_math.Vec3.new(sgn * 0.44f32, 4.02f32, -0.26f32), pora_math.Vec3.new(sgn * 0.36f32, 4.24f32, -0.44f32), pora_math.Vec3.new(sgn * 0.42f32, 4.35f32, -0.56f32)]
+        let htr1: [f32; 3] = [0.058f32, 0.032f32, 0.010f32]
+        loft_faceted_tube(mut p, ht1, htr1, 2u32, 4u32, 0.90f32, true)
+        let ht2: [pora_math.Vec3; 2] = [pora_math.Vec3.new(sgn * 0.62f32, 4.18f32, -0.16f32), pora_math.Vec3.new(sgn * 0.60f32, 4.35f32, 0.14f32)]
+        let htr2: [f32; 2] = [0.048f32, 0.011f32]
+        loft_faceted_tube(mut p, ht2, htr2, 2u32, 4u32, 0.90f32, true)
+        let ht3: [pora_math.Vec3; 2] = [pora_math.Vec3.new(sgn * 0.66f32, 4.16f32, -0.16f32), pora_math.Vec3.new(sgn * 0.94f32, 4.32f32, -0.28f32)]
+        let htr3: [f32; 2] = [0.042f32, 0.010f32]
+        loft_faceted_tube(mut p, ht3, htr3, 2u32, 4u32, 0.90f32, true)
+
+        // Jagged gaunt shoulder collar + sharp shoulder thorn spurs + sinewy upper arm
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_UPPER_ARM } else { pora_rhi.W9_EJOINT_R_UPPER_ARM }
-        sculpt_voronoi_crag(mut p, pora_math.Vec3.new(sgn * 1.24f32, 3.05f32, -0.04f32), pora_math.Vec3.new(0.54f32, 0.52f32, 0.54f32), 1u32, 0.20f32, 0.35f32, 0.07f32, false, 1409u32 + si * 29u32)
+        sculpt_voronoi_crag(mut p, pora_math.Vec3.new(sgn * 1.18f32, 2.98f32, -0.06f32), pora_math.Vec3.new(0.42f32, 0.38f32, 0.42f32), 1u32, 0.22f32, 0.36f32, 0.07f32, false, 1409u32 + si * 29u32)
+        let ssp: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 1.32f32, 3.12f32, -0.08f32),
+            pora_math.Vec3.new(sgn * 1.62f32, 3.52f32, -0.02f32),
+        ]
+        let sspr: [f32; 2] = [0.078f32, 0.014f32]
+        loft_faceted_tube(mut p, ssp, sspr, 2u32, 4u32, 0.8f32, true)
         let ua: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 1.22f32, 2.86f32, -0.06f32),
-            pora_math.Vec3.new(sgn * 1.48f32, 2.22f32, -0.18f32),
-            pora_math.Vec3.new(sgn * 1.46f32, 1.66f32, -0.34f32),
+            pora_math.Vec3.new(sgn * 1.14f32, 2.86f32, -0.06f32),
+            pora_math.Vec3.new(sgn * 1.44f32, 2.24f32, -0.18f32),
+            pora_math.Vec3.new(sgn * 1.46f32, 1.62f32, -0.34f32),
         ]
-        let uar: [f32; 3] = [0.34f32, 0.28f32, 0.32f32]
-        loft_bishop_tube(mut p, ua, uar, 5u32, 8u32, 0.14f32, 5.0f32, 0.0f32, 1.0f32, false, true)
+        let uar: [f32; 3] = [0.28f32, 0.22f32, 0.24f32]
+        loft_bishop_tube(mut p, ua, uar, 4u32, 7u32, 0.14f32, 5.0f32, 0.0f32, 1.0f32, false, true)
+
+        // Elbow thorn spur + gaunt forearm + 4-fingered clawed demon hand (NO blunt rock mittens!)
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_FOREARM } else { pora_rhi.W9_EJOINT_R_FOREARM }
-        sculpt_voronoi_crag(mut p, pora_math.Vec3.new(sgn * 1.46f32, 1.38f32, -0.44f32), pora_math.Vec3.new(0.48f32, 0.56f32, 0.52f32), 1u32, 0.22f32, 0.40f32, 0.08f32, false, 1511u32 + si * 37u32)
+        let esp: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 1.46f32, 1.68f32, -0.26f32),
+            pora_math.Vec3.new(sgn * 1.64f32, 2.02f32, 0.14f32),
+        ]
+        let espr: [f32; 2] = [0.072f32, 0.014f32]
+        loft_faceted_tube(mut p, esp, espr, 2u32, 4u32, 0.78f32, true)
+        let fa: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 1.46f32, 1.68f32, -0.34f32),
+            pora_math.Vec3.new(sgn * 1.46f32, 1.38f32, -0.44f32),
+        ]
+        let far: [f32; 2] = [0.24f32, 0.18f32]
+        loft_bishop_tube(mut p, fa, far, 3u32, 7u32, 0.10f32, 4.0f32, 0.0f32, 1.0f32, false, true)
+        add_beveled_flange(mut p, pora_math.Vec3.new(sgn * 1.46f32, 1.36f32, -0.46f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pora_math.Vec3.new(0.18f32, 0.13f32, 0.14f32), 0.032f32)
+        // 4 splayed taloned demon fingers (thumb + 3 curved claws)
+        let f_dx: [f32; 4] = [-sgn * 0.22f32, -sgn * 0.12f32, sgn * 0.02f32, sgn * 0.16f32]
+        let f_dz: [f32; 4] = [-0.14f32, -0.22f32, -0.24f32, -0.18f32]
+        let f_len: [f32; 4] = [0.28f32, 0.38f32, 0.42f32, 0.34f32]
+        for fgi in 0u64..4u64 {
+            let fx = sgn * 1.46f32 + f_dx[fgi] * 0.72f32
+            let fz = -0.46f32 + f_dz[fgi] * 0.45f32
+            let fg_pts: [pora_math.Vec3; 3] = [
+                pora_math.Vec3.new(fx, 1.32f32, fz),
+                pora_math.Vec3.new(fx + f_dx[fgi] * 0.55f32, 1.32f32 - f_len[fgi] * 0.52f32, fz + f_dz[fgi] * 0.65f32),
+                pora_math.Vec3.new(fx + f_dx[fgi] * 0.15f32, 1.32f32 - f_len[fgi], fz + f_dz[fgi] * 0.32f32),
+            ]
+            let fgr: [f32; 3] = [0.050f32, 0.032f32, 0.008f32]
+            loft_faceted_tube(mut p, fg_pts, fgr, 2u32, 4u32, 0.85f32, true)
+        }
+
+        // Strong grounded pillar legs + knee spurs + clawed feet (y = 0.0!)
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_THIGH } else { pora_rhi.W9_EJOINT_R_THIGH }
+        sculpt_voronoi_crag(mut p, pora_math.Vec3.new(sgn * 0.56f32, 1.56f32, 0.0f32), pora_math.Vec3.new(0.38f32, 0.36f32, 0.36f32), 1u32, 0.14f32, 0.24f32, 0.05f32, false, 1601u32 + si * 17u32)
         let tl: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.56f32, 1.56f32, 0.0f32),
-            pora_math.Vec3.new(sgn * 0.62f32, 1.12f32, -0.06f32),
-            pora_math.Vec3.new(sgn * 0.60f32, 0.72f32, 0.02f32),
+            pora_math.Vec3.new(sgn * 0.56f32, 1.62f32, 0.00f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 1.14f32, -0.06f32),
+            pora_math.Vec3.new(sgn * 0.60f32, 0.66f32,  0.02f32),
         ]
-        let tlr: [f32; 3] = [0.38f32, 0.34f32, 0.30f32]
-        loft_bishop_tube(mut p, tl, tlr, 5u32, 8u32, 0.14f32, 5.0f32, 0.0f32, 1.0f32, false, true)
+        let tlr: [f32; 3] = [0.34f32, 0.30f32, 0.28f32]
+        loft_bishop_tube(mut p, tl, tlr, 4u32, 7u32, 0.14f32, 5.0f32, 0.0f32, 1.0f32, false, true)
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_SHIN } else { pora_rhi.W9_EJOINT_R_SHIN }
-        let sl: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.60f32, 0.72f32, 0.02f32),
-            pora_math.Vec3.new(sgn * 0.62f32, 0.32f32, 0.04f32),
-            pora_math.Vec3.new(sgn * 0.62f32, 0.04f32, -0.10f32),
+        let ksp: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.60f32, 0.72f32, -0.22f32),
+            pora_math.Vec3.new(sgn * 0.60f32, 0.90f32, -0.52f32),
         ]
-        let slr: [f32; 3] = [0.30f32, 0.34f32, 0.40f32]
-        loft_bishop_tube(mut p, sl, slr, 5u32, 8u32, 0.14f32, 5.0f32, 0.0f32, 1.0f32, false, true)
+        let kspr: [f32; 2] = [0.082f32, 0.016f32]
+        loft_faceted_tube(mut p, ksp, kspr, 2u32, 4u32, 0.85f32, true)
+        let sl: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.60f32, 0.78f32,  0.02f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 0.42f32,  0.04f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 0.22f32, -0.04f32),
+        ]
+        let slr: [f32; 3] = [0.27f32, 0.29f32, 0.24f32]
+        loft_bishop_tube(mut p, sl, slr, 4u32, 7u32, 0.14f32, 5.0f32, 0.0f32, 1.0f32, false, true)
+        // 3 splayed clawed volcanic obsidian demon toes + rear heel talon spur grounded cleanly at y = 0.0!
+        let toe_c: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(sgn * 0.62f32, 0.23f32, -0.08f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 0.14f32, -0.34f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 0.075f32, -0.58f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 0.018f32, -0.76f32),
+        ]
+        let tc_r: [f32; 4] = [0.145f32, 0.112f32, 0.070f32, 0.022f32]
+        loft_faceted_tube(mut p, toe_c, tc_r, 4u32, 5u32, 0.88f32, true)
+        let toe_o: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(sgn * 0.72f32, 0.22f32, -0.05f32),
+            pora_math.Vec3.new(sgn * 0.86f32, 0.13f32, -0.26f32),
+            pora_math.Vec3.new(sgn * 0.95f32, 0.070f32, -0.48f32),
+            pora_math.Vec3.new(sgn * 0.99f32, 0.018f32, -0.65f32),
+        ]
+        let to_r: [f32; 4] = [0.130f32, 0.098f32, 0.062f32, 0.020f32]
+        loft_faceted_tube(mut p, toe_o, to_r, 4u32, 5u32, 0.88f32, true)
+        let toe_i: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(sgn * 0.52f32, 0.22f32, -0.06f32),
+            pora_math.Vec3.new(sgn * 0.39f32, 0.13f32, -0.26f32),
+            pora_math.Vec3.new(sgn * 0.31f32, 0.070f32, -0.46f32),
+            pora_math.Vec3.new(sgn * 0.28f32, 0.018f32, -0.63f32),
+        ]
+        let ti_r: [f32; 4] = [0.125f32, 0.094f32, 0.060f32, 0.020f32]
+        loft_faceted_tube(mut p, toe_i, ti_r, 4u32, 5u32, 0.88f32, true)
+        let heel_sp: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.62f32, 0.22f32, 0.04f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 0.11f32, 0.22f32),
+            pora_math.Vec3.new(sgn * 0.62f32, 0.022f32, 0.36f32),
+        ]
+        let hs_r: [f32; 3] = [0.145f32, 0.095f32, 0.028f32]
+        loft_faceted_tube(mut p, heel_sp, hs_r, 3u32, 5u32, 0.92f32, true)
     }
     p
 }
 
 priv fn sculpt_mire_wraith() -> OrganicPart {
     let p = OrganicPart.new()
-    // Flowing tattered robe skirt
+    // Dark midnight tattered cloak skirt
+    p.active_mat = pora_rhi.NB_MAT_WOVEN_CLOAK
     p.active_region = pora_rhi.W9_EJOINT_PELVIS
     let sk_r: [f32; 6] = [0.58f32, 0.48f32, 0.36f32, 0.28f32, 0.24f32, 0.28f32]
-    let sk_y: [f32; 6] = [0.18f32, 0.46f32, 0.78f32, 1.08f32, 1.32f32, 1.54f32]
+    let sk_y: [f32; 6] = [0.18f32, 0.46f32, 0.78f32, 1.08f32, 1.32f32, 1.56f32]
     lathe_harmonic(mut p, sk_r, sk_y, pora_math.VEC3_ZERO, 14u32, 0.22f32, 7.0f32, 0.88f32, 0.0f32, true, true)
-    // Floating trailing spectral wisp tail
+    // Floating trailing spectral wisp tail (parent = 0 PELVIS!)
     p.active_region = pora_rhi.W9_EJOINT_JAW_TAIL
     let tl: [pora_math.Vec3; 4] = [
-        pora_math.Vec3.new(0.0f32, 0.36f32, 0.18f32),
-        pora_math.Vec3.new(0.08f32, 0.22f32, 0.56f32),
+        pora_math.Vec3.new( 0.00f32, 0.36f32, 0.18f32),
+        pora_math.Vec3.new( 0.08f32, 0.22f32, 0.56f32),
         pora_math.Vec3.new(-0.08f32, 0.12f32, 0.92f32),
-        pora_math.Vec3.new(0.0f32, 0.06f32, 1.24f32),
+        pora_math.Vec3.new( 0.00f32, 0.06f32, 1.24f32),
     ]
     let tr: [f32; 4] = [0.22f32, 0.14f32, 0.07f32, 0.014f32]
     loft_bishop_tube(mut p, tl, tr, 8u32, 7u32, 0.18f32, 3.0f32, 0.5f32, 0.55f32, false, true)
@@ -1665,46 +2951,61 @@ priv fn sculpt_mire_wraith() -> OrganicPart {
     p.active_region = pora_rhi.W9_EJOINT_SPINE
     let sh_r: [f32; 4] = [0.30f32, 0.42f32, 0.34f32, 0.20f32]
     let sh_y: [f32; 4] = [1.44f32, 1.66f32, 1.82f32, 1.94f32]
-    lathe_harmonic(mut p, sh_r, sh_y, pora_math.Vec3.new(0.0f32, 0.0f32, -0.06f32), 12u32, 0.12f32, 4.0f32, 0.85f32, 0.0f32, true, true)
+    lathe_harmonic(mut p, sh_r, sh_y, pora_math.Vec3.new(0.0f32, 0.0f32, -0.04f32), 12u32, 0.12f32, 4.0f32, 0.85f32, 0.0f32, true, true)
+    // Glowing sea-jade spectral core & eyes recessed beneath the hood
     p.active_region = pora_rhi.W9_EJOINT_HEAD
+    p.active_mat = pora_rhi.NB_MAT_SPELL_VFX
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, 1.90f32, -0.18f32), 0.10f32, 0.11f32, 0.11f32, 0.10f32, 6u32, 0.0f32)
+    p.active_mat = pora_rhi.NB_MAT_WOVEN_CLOAK
     let hd: [pora_math.Vec3; 4] = [
         pora_math.Vec3.new(0.0f32, 1.86f32, -0.10f32),
         pora_math.Vec3.new(0.0f32, 2.04f32, -0.22f32),
         pora_math.Vec3.new(0.0f32, 2.20f32, -0.06f32),
-        pora_math.Vec3.new(0.0f32, 2.16f32, 0.22f32),
+        pora_math.Vec3.new(0.0f32, 2.16f32,  0.22f32),
     ]
     let hr: [f32; 4] = [0.22f32, 0.20f32, 0.14f32, 0.025f32]
     loft_bishop_tube(mut p, hd, hr, 7u32, 8u32, 0.10f32, 4.0f32, 0.0f32, 1.0f32, false, true)
-    // Elongated spectral talon arms + lower anchor tendrils so joints 7..10 skin cleanly
+    // Elongated cloak sleeves + pale bone talon claws + lower anchor tendrils (5 cm socket overlap!)
     for si in 0u32..2u32 {
         let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
+        p.active_mat = pora_rhi.NB_MAT_WOVEN_CLOAK
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_UPPER_ARM } else { pora_rhi.W9_EJOINT_R_UPPER_ARM }
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.36f32, 1.68f32, -0.04f32), pora_math.Vec3.new(0.14f32, 0.13f32, 0.14f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
         let ua: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.36f32, 1.68f32, -0.04f32),
+            pora_math.Vec3.new(sgn * 0.34f32, 1.72f32, -0.02f32),
             pora_math.Vec3.new(sgn * 0.56f32, 1.44f32, -0.22f32),
-            pora_math.Vec3.new(sgn * 0.54f32, 1.24f32, -0.44f32),
+            pora_math.Vec3.new(sgn * 0.54f32, 1.20f32, -0.46f32),
         ]
-        let uar: [f32; 3] = [0.11f32, 0.08f32, 0.065f32]
+        let uar: [f32; 3] = [0.115f32, 0.085f32, 0.068f32]
         loft_bishop_tube(mut p, ua, uar, 5u32, 6u32, 0.08f32, 4.0f32, 0.0f32, 1.0f32, false, true)
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_FOREARM } else { pora_rhi.W9_EJOINT_R_FOREARM }
-        let fa: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(sgn * 0.54f32, 1.24f32, -0.44f32),
-            pora_math.Vec3.new(sgn * 0.44f32, 1.12f32, -0.78f32),
-            pora_math.Vec3.new(sgn * 0.34f32, 1.04f32, -1.08f32),
+        add_smooth_shell(mut p, pora_math.Vec3.new(sgn * 0.54f32, 1.24f32, -0.44f32), pora_math.Vec3.new(0.075f32, 0.075f32, 0.075f32), 1u32, 0.0f32, 0.0f32, 0.0f32)
+        let fa_sl: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(sgn * 0.54f32, 1.28f32, -0.40f32),
+            pora_math.Vec3.new(sgn * 0.46f32, 1.15f32, -0.72f32),
         ]
-        let far: [f32; 3] = [0.068f32, 0.044f32, 0.010f32]
-        loft_bishop_tube(mut p, fa, far, 6u32, 6u32, 0.22f32, 3.0f32, 0.0f32, 0.55f32, false, true)
+        let fs_r: [f32; 2] = [0.070f32, 0.056f32]
+        loft_bishop_tube(mut p, fa_sl, fs_r, 3u32, 6u32, 0.14f32, 3.0f32, 0.0f32, 0.85f32, false, true)
+        p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+        let fa: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(sgn * 0.46f32, 1.15f32, -0.70f32),
+            pora_math.Vec3.new(sgn * 0.40f32, 1.08f32, -0.92f32),
+            pora_math.Vec3.new(sgn * 0.34f32, 1.02f32, -1.10f32),
+        ]
+        let far: [f32; 3] = [0.044f32, 0.028f32, 0.005f32]
+        loft_faceted_tube(mut p, fa, far, 5u32, 4u32, 0.50f32, true)
+        p.active_mat = pora_rhi.NB_MAT_WOVEN_CLOAK
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_THIGH } else { pora_rhi.W9_EJOINT_R_THIGH }
         let rt: [pora_math.Vec3; 2] = [
-            pora_math.Vec3.new(sgn * 0.22f32, 0.68f32, 0.0f32),
-            pora_math.Vec3.new(sgn * 0.28f32, 0.38f32, 0.12f32),
+            pora_math.Vec3.new(sgn * 0.22f32, 0.72f32, 0.00f32),
+            pora_math.Vec3.new(sgn * 0.28f32, 0.34f32, 0.13f32),
         ]
         let rtr: [f32; 2] = [0.11f32, 0.075f32]
         loft_bishop_tube(mut p, rt, rtr, 3u32, 6u32, 0.12f32, 3.0f32, 0.0f32, 1.0f32, false, true)
         p.active_region = if si == 0u32 { pora_rhi.W9_EJOINT_L_SHIN } else { pora_rhi.W9_EJOINT_R_SHIN }
         let rs: [pora_math.Vec3; 2] = [
-            pora_math.Vec3.new(sgn * 0.28f32, 0.38f32, 0.12f32),
-            pora_math.Vec3.new(sgn * 0.32f32, 0.10f32, 0.26f32),
+            pora_math.Vec3.new(sgn * 0.28f32, 0.42f32, 0.11f32),
+            pora_math.Vec3.new(sgn * 0.32f32, 0.08f32, 0.26f32),
         ]
         let rsr: [f32; 2] = [0.072f32, 0.020f32]
         loft_bishop_tube(mut p, rs, rsr, 3u32, 6u32, 0.12f32, 3.0f32, 0.0f32, 1.0f32, false, true)
@@ -1730,135 +3031,291 @@ priv fn sculpt_boulder_cluster() -> OrganicPart {
 
 priv fn sculpt_gnarled_pine() -> OrganicPart {
     let p = OrganicPart.new()
-    // Twisted tapering trunk
+    // Authentic dark-fantasy crooked ancient branching pine (NO symmetrical Christmas cones!)
+    p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
     let tr: [pora_math.Vec3; 5] = [
-        pora_math.Vec3.new(0.0f32, -0.15f32, 0.0f32),
-        pora_math.Vec3.new(0.18f32, 2.2f32, 0.10f32),
-        pora_math.Vec3.new(-0.22f32, 4.8f32, -0.16f32),
-        pora_math.Vec3.new(0.14f32, 7.6f32, 0.08f32),
-        pora_math.Vec3.new(-0.08f32, 9.8f32, -0.04f32),
+        pora_math.Vec3.new( 0.00f32, -0.18f32,  0.00f32),
+        pora_math.Vec3.new( 0.32f32,  2.10f32,  0.14f32),
+        pora_math.Vec3.new(-0.38f32,  4.65f32, -0.24f32),
+        pora_math.Vec3.new( 0.28f32,  7.25f32,  0.18f32),
+        pora_math.Vec3.new(-0.18f32,  9.35f32, -0.10f32),
     ]
-    let tr_r: [f32; 5] = [0.68f32, 0.42f32, 0.30f32, 0.18f32, 0.04f32]
-    loft_bishop_tube(mut p, tr, tr_r, 10u32, 9u32, 0.12f32, 5.0f32, 1.6f32, 1.0f32, false, true)
-    // 5 buttress roots gripping terrain
-    for ri in 0u32..5u32 {
-        let a = ri.to_f32() * (std.f32.TAU / 5.0f32)
+    let tr_r: [f32; 5] = [0.64f32, 0.38f32, 0.26f32, 0.15f32, 0.045f32]
+    loft_bishop_tube(mut p, tr, tr_r, 8u32, 8u32, 0.14f32, 5.0f32, 1.8f32, 1.0f32, false, true)
+    // 4 gnarled buttress roots gripping terrain
+    for ri in 0u32..4u32 {
+        let a = ri.to_f32() * (std.f32.TAU / 4.0f32) + 0.32f32
         let (sa, ca) = std.f32.sin_cos(a)
         let rt: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(ca * 0.32f32, 1.05f32, sa * 0.32f32),
-            pora_math.Vec3.new(ca * 1.15f32, 0.25f32, sa * 1.15f32),
-            pora_math.Vec3.new(ca * 1.75f32, -0.15f32, sa * 1.75f32),
+            pora_math.Vec3.new(ca * 0.28f32,  1.15f32, sa * 0.28f32),
+            pora_math.Vec3.new(ca * 1.15f32,  0.24f32, sa * 1.15f32),
+            pora_math.Vec3.new(ca * 1.82f32, -0.18f32, sa * 1.82f32),
         ]
-        let rr: [f32; 3] = [0.24f32, 0.15f32, 0.05f32]
-        loft_bishop_tube(mut p, rt, rr, 5u32, 6u32, 0.08f32, 3.0f32, 0.0f32, 0.85f32, false, true)
+        let rr: [f32; 3] = [0.22f32, 0.14f32, 0.04f32]
+        loft_bishop_tube(mut p, rt, rr, 4u32, 5u32, 0.08f32, 3.0f32, 0.0f32, 0.85f32, false, true)
     }
-    // 4 sweeping scalloped organic needle bough tiers
-    let tiers_y: [f32; 4] = [3.6f32, 5.4f32, 7.2f32, 8.8f32]
-    let tiers_r: [f32; 4] = [3.1f32, 2.55f32, 1.90f32, 1.18f32]
-    for ti in 0u64..4u64 {
-        let br = tiers_r[ti]; let by = tiers_y[ti]
-        let pr: [f32; 4] = [br * 0.12f32, br, br * 0.56f32, br * 0.08f32]
-        let py: [f32; 4] = [by - 0.55f32, by - 0.10f32, by + 0.72f32, by + 1.55f32]
-        lathe_harmonic(mut p, pr, py, pora_math.VEC3_ZERO, 14u32, 0.22f32, 7.0f32, 1.0f32, ti.to_f32() * 0.55f32, true, true)
+    // 6 sharp crooked tapering branches + sparse asymmetric dark gothic foliage tufts
+    let br_y: [f32; 6] = [3.25f32, 4.30f32, 5.20f32, 6.15f32, 7.05f32, 8.00f32]
+    let br_ang: [f32; 6] = [0.35f32, 2.40f32, 4.45f32, 1.25f32, 3.55f32, 5.50f32]
+    let br_len: [f32; 6] = [3.15f32, 2.85f32, 2.55f32, 2.30f32, 1.85f32, 1.45f32]
+    let tuft_rx: [f32; 6] = [1.45f32, 1.32f32, 1.18f32, 1.08f32, 0.96f32, 0.82f32]
+    for bi in 0u64..6u64 {
+        let a = br_ang[bi]
+        let (sa, ca) = std.f32.sin_cos(a)
+        let bl = br_len[bi]
+        let by = br_y[bi]
+        let tip_x = ca * bl
+        let tip_z = sa * bl
+        let tip_y = by + 0.52f32
+        p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+        let bm: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(ca * 0.14f32, by, sa * 0.14f32),
+            pora_math.Vec3.new(ca * (bl * 0.42f32) - sa * 0.22f32, by + 0.18f32, sa * (bl * 0.42f32) + ca * 0.22f32),
+            pora_math.Vec3.new(ca * (bl * 0.78f32) + sa * 0.18f32, by - 0.12f32, sa * (bl * 0.78f32) - ca * 0.18f32),
+            pora_math.Vec3.new(tip_x, tip_y, tip_z),
+        ]
+        let br: [f32; 4] = [0.20f32 - bi.to_f32() * 0.018f32, 0.13f32 - bi.to_f32() * 0.010f32, 0.072f32, 0.022f32]
+        loft_bishop_tube(mut p, bm, br, 5u32, 5u32, 0.08f32, 3.0f32, 0.7f32, 1.0f32, false, true)
+        p.active_mat = pora_rhi.NB_MAT_ORGANIC_FOLIAGE
+        let rx = tuft_rx[bi]
+        sculpt_voronoi_crag(
+            mut p,
+            pora_math.Vec3.new(tip_x * 0.88f32, tip_y + 0.12f32, tip_z * 0.88f32),
+            pora_math.Vec3.new(rx, 0.38f32 + 0.06f32 * (bi % 2u64).to_f32(), rx * 0.74f32),
+            1u32, 0.34f32, 0.46f32, 0.10f32, false, 2411u32 + bi.to_u32() * 37u32,
+        )
     }
+    // Sparse ragged crooked crown tuft
+    p.active_mat = pora_rhi.NB_MAT_ORGANIC_FOLIAGE
+    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(-0.18f32, 9.45f32, -0.08f32), pora_math.Vec3.new(0.95f32, 0.56f32, 0.82f32), 1u32, 0.34f32, 0.46f32, 0.08f32, false, 2503u32)
     p
 }
 
 priv fn sculpt_swamp_cypress() -> OrganicPart {
     let p = OrganicPart.new()
-    // Wide flared buttress wetland trunk
-    let bt_r: [f32; 6] = [1.85f32, 1.18f32, 0.62f32, 0.44f32, 0.34f32, 0.18f32]
-    let bt_y: [f32; 6] = [-0.25f32, 0.90f32, 2.30f32, 4.40f32, 6.80f32, 8.90f32]
-    lathe_harmonic(mut p, bt_r, bt_y, pora_math.VEC3_ZERO, 14u32, 0.26f32, 6.0f32, 1.0f32, 0.0f32, true, true)
-    // 4 curving weeping upper limbs + scalloped moss curtains
-    for bi in 0u32..4u32 {
-        let a = bi.to_f32() * (std.f32.TAU / 4.0f32) + 0.35f32
+    // Crooked wetland ancient cypress splitting into sharp gnarled limbs & ragged hanging tufts (NO smooth banana paddles!)
+    p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+    let tr: [pora_math.Vec3; 5] = [
+        pora_math.Vec3.new( 0.00f32, -0.25f32,  0.00f32),
+        pora_math.Vec3.new(-0.28f32,  1.85f32,  0.18f32),
+        pora_math.Vec3.new( 0.36f32,  4.30f32, -0.22f32),
+        pora_math.Vec3.new(-0.22f32,  6.85f32,  0.16f32),
+        pora_math.Vec3.new( 0.12f32,  9.05f32, -0.08f32),
+    ]
+    let tr_r: [f32; 5] = [1.10f32, 0.56f32, 0.34f32, 0.20f32, 0.06f32]
+    loft_bishop_tube(mut p, tr, tr_r, 8u32, 8u32, 0.22f32, 5.0f32, 1.4f32, 1.0f32, false, true)
+    // 5 wide splayed wetland buttress roots
+    for ri in 0u32..5u32 {
+        let a = ri.to_f32() * (std.f32.TAU / 5.0f32) + 0.20f32
         let (sa, ca) = std.f32.sin_cos(a)
-        let lb: [pora_math.Vec3; 4] = [
-            pora_math.Vec3.new(ca * 0.22f32, 5.8f32 + bi.to_f32() * 0.45f32, sa * 0.22f32),
-            pora_math.Vec3.new(ca * 1.95f32, 7.1f32 + bi.to_f32() * 0.35f32, sa * 1.95f32),
-            pora_math.Vec3.new(ca * 3.45f32, 6.8f32 + bi.to_f32() * 0.20f32, sa * 3.45f32),
-            pora_math.Vec3.new(ca * 4.10f32, 5.2f32, sa * 4.10f32),
+        let rt: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(ca * 0.42f32,  1.55f32, sa * 0.42f32),
+            pora_math.Vec3.new(ca * 1.48f32,  0.34f32, sa * 1.48f32),
+            pora_math.Vec3.new(ca * 2.25f32, -0.24f32, sa * 2.25f32),
         ]
-        let lr: [f32; 4] = [0.28f32, 0.20f32, 0.13f32, 0.05f32]
-        loft_bishop_tube(mut p, lb, lr, 7u32, 7u32, 0.10f32, 4.0f32, 0.8f32, 1.0f32, false, true)
-        let mr: [f32; 4] = [0.15f32, 1.05f32, 0.82f32, 0.10f32]
-        let my: [f32; 4] = [-2.2f32, -0.4f32, 0.45f32, 0.85f32]
-        lathe_harmonic(mut p, mr, my, pora_math.Vec3.new(ca * 2.85f32, 6.8f32, sa * 2.85f32), 10u32, 0.24f32, 5.0f32, 0.85f32, a, true, true)
+        let rr: [f32; 3] = [0.28f32, 0.17f32, 0.05f32]
+        loft_bishop_tube(mut p, rt, rr, 4u32, 5u32, 0.10f32, 3.0f32, 0.0f32, 0.85f32, false, true)
+    }
+    // 5 sharp crooked gnarled branches + ragged asymmetric foliage tufts + slim hanging moss fronds
+    let cb_y: [f32; 5] = [4.65f32, 5.65f32, 6.50f32, 7.35f32, 8.10f32]
+    let cb_ang: [f32; 5] = [0.40f32, 1.92f32, 3.35f32, 4.78f32, 5.85f32]
+    let cb_len: [f32; 5] = [3.65f32, 3.20f32, 2.95f32, 2.45f32, 1.95f32]
+    for bi in 0u64..5u64 {
+        let a = cb_ang[bi]
+        let (sa, ca) = std.f32.sin_cos(a)
+        let bl = cb_len[bi]
+        let by = cb_y[bi]
+        let tx = ca * bl
+        let tz = sa * bl
+        p.active_mat = pora_rhi.NB_MAT_GNARLED_BARK
+        let lb: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(ca * 0.16f32, by, sa * 0.16f32),
+            pora_math.Vec3.new(ca * (bl * 0.45f32) + sa * 0.24f32, by + 0.55f32, sa * (bl * 0.45f32) - ca * 0.24f32),
+            pora_math.Vec3.new(ca * (bl * 0.82f32) - sa * 0.22f32, by + 0.18f32, sa * (bl * 0.82f32) + ca * 0.22f32),
+            pora_math.Vec3.new(tx, by + 0.48f32, tz),
+        ]
+        let lr: [f32; 4] = [0.22f32, 0.15f32, 0.088f32, 0.025f32]
+        loft_bishop_tube(mut p, lb, lr, 5u32, 5u32, 0.10f32, 3.0f32, 0.9f32, 1.0f32, false, true)
+        p.active_mat = pora_rhi.NB_MAT_ORGANIC_FOLIAGE
+        sculpt_voronoi_crag(
+            mut p,
+            pora_math.Vec3.new(tx * 0.84f32, by + 0.52f32, tz * 0.84f32),
+            pora_math.Vec3.new(1.38f32 - bi.to_f32() * 0.12f32, 0.36f32, 1.05f32 - bi.to_f32() * 0.10f32),
+            1u32, 0.36f32, 0.46f32, 0.08f32, false, 2551u32 + bi.to_u32() * 43u32,
+        )
+        // Slim tattered weeping moss frond hanging beneath limb
+        let mx = tx * 0.72f32
+        let mz = tz * 0.72f32
+        let ms: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(mx, by + 0.22f32, mz),
+            pora_math.Vec3.new(mx + sa * 0.16f32, by - 0.85f32, mz - ca * 0.16f32),
+            pora_math.Vec3.new(mx - sa * 0.08f32, by - 1.95f32, mz + ca * 0.08f32),
+        ]
+        let msr: [f32; 3] = [0.18f32, 0.095f32, 0.015f32]
+        loft_faceted_tube(mut p, ms, msr, 2u32, 3u32, 0.55f32, true)
     }
     p
 }
 
 priv fn sculpt_eroded_aqueduct_arch() -> OrganicPart {
+    // Pointed Gothic cathedral rib-vault arch (stepped octagonal plinths, fluted piers, pointed archivolts, keystone & rubble!)
     let p = OrganicPart.new()
-    // Continuous curved stone viaduct arch (Bishop tube with fluted voussoir profile!)
-    let arch_pts = Vec.with_capacity<pora_math.Vec3>(9u64)
-    let arch_r = Vec.with_capacity<f32>(9u64)
-    for i in 0u32..9u32 {
-        let t = i.to_f32() / 8.0f32
-        let ang = std.f32.lerp(std.f32.PI, 0.0f32, t)
-        let x = std.f32.cos(ang) * 4.2f32
-        let y = 2.8f32 + std.f32.sin(ang) * 4.6f32
-        arch_pts.push(pora_math.Vec3.new(x, y, 0.0f32))
-        arch_r.push(0.92f32 - 0.14f32 * std.f32.sin(ang))
-    }
-    loft_bishop_tube(mut p, arch_pts.view_of(), arch_r.view_of(), 16u32, 10u32, 0.14f32, 4.0f32, 0.0f32, 1.35f32, false, true)
-    // Two weathered curved tapering stone piers resting on Voronoi rubble mounds
+    p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    // Two pointed ogive archivolt halves meeting cleanly at apex (0.0, 8.35, 0.0)
     for si in 0u32..2u32 {
         let sgn = if si == 0u32 { -1.0f32 } else { 1.0f32 }
-        let pr: [f32; 5] = [1.38f32, 1.08f32, 0.96f32, 1.06f32, 1.18f32]
-        let py: [f32; 5] = [-0.20f32, 0.55f32, 1.85f32, 2.75f32, 3.10f32]
-        lathe_harmonic(mut p, pr, py, pora_math.Vec3.new(sgn * 4.2f32, 0.0f32, 0.0f32), 10u32, 0.11f32, 4.0f32, 1.25f32, 0.39f32, true, true)
-        sculpt_voronoi_crag(mut p, pora_math.Vec3.new(sgn * 4.2f32, 0.35f32, 0.0f32), pora_math.Vec3.new(1.65f32, 0.72f32, 1.75f32), 1u32, 0.18f32, 0.28f32, 0.06f32, true, 2609u32 + si * 53u32)
+        // Outer main pointed archivolt rib
+        let ao: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(sgn * 4.20f32, 3.05f32, 0.0f32),
+            pora_math.Vec3.new(sgn * 3.65f32, 5.55f32, 0.0f32),
+            pora_math.Vec3.new(sgn * 2.05f32, 7.45f32, 0.0f32),
+            pora_math.Vec3.new(0.0f32, 8.38f32, 0.0f32),
+        ]
+        let aor: [f32; 4] = [0.76f32, 0.72f32, 0.68f32, 0.66f32]
+        loft_bishop_tube(mut p, ao, aor, 8u32, 8u32, 0.14f32, 4.0f32, 0.0f32, 1.40f32, false, true)
+        // Inner molded rib-vault archivolt
+        let ai: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(sgn * 3.72f32, 3.05f32, 0.0f32),
+            pora_math.Vec3.new(sgn * 3.12f32, 5.40f32, 0.0f32),
+            pora_math.Vec3.new(sgn * 1.65f32, 7.12f32, 0.0f32),
+            pora_math.Vec3.new(0.0f32, 7.82f32, 0.0f32),
+        ]
+        let air: [f32; 4] = [0.34f32, 0.30f32, 0.28f32, 0.26f32]
+        loft_faceted_tube(mut p, ai, air, 6u32, 6u32, 1.65f32, true)
+        // Stepped octagonal stone plinth + crisp fluted Gothic stone pier + carved stepped capital
+        let pl_r: [f32; 4] = [1.56f32, 1.48f32, 1.24f32, 1.18f32]
+        let pl_y: [f32; 4] = [-0.20f32, 0.38f32, 0.48f32, 0.92f32]
+        lathe_harmonic(mut p, pl_r, pl_y, pora_math.Vec3.new(sgn * 4.20f32, 0.0f32, 0.0f32), 8u32, 0.0f32, 2.0f32, 1.18f32, 0.392f32, true, true)
+        let pr: [f32; 3] = [0.96f32, 0.90f32, 0.92f32]
+        let py: [f32; 3] = [0.88f32, 1.95f32, 2.75f32]
+        lathe_harmonic(mut p, pr, py, pora_math.Vec3.new(sgn * 4.20f32, 0.0f32, 0.0f32), 16u32, 0.11f32, 8.0f32, 1.22f32, 0.0f32, true, true)
+        // Carved stepped capital molding
+        add_beveled_flange(mut p, pora_math.Vec3.new(sgn * 4.20f32, 2.95f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(1.18f32, 0.24f32, 1.28f32), 0.14f32)
+        // Broken fallen masonry blocks at pier foot
+        add_beveled_flange(mut p, pora_math.Vec3.new(sgn * 2.85f32, 0.28f32, sgn * 0.72f32), pora_math.Vec3.new(0.86f32, 0.0f32, 0.51f32), pora_math.Vec3.new(-0.08f32, 0.99f32, 0.10f32).normalize_or_zero(), pora_math.Vec3.new(-0.51f32, -0.10f32, 0.86f32).normalize_or_zero(), pora_math.Vec3.new(0.54f32, 0.28f32, 0.36f32), 0.06f32)
     }
+    // Beveled gothic apex keystone + pointed pendant boss
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 8.15f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.42f32, 0.64f32, 1.12f32), 0.10f32)
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, 7.36f32, 0.0f32), 0.24f32, 0.32f32, 0.18f32, 0.28f32, 4u32, 0.785f32)
     p
 }
 
 priv fn sculpt_ruined_shrine_pillar() -> OrganicPart {
+    // Tall 16-flute Gothic cathedral column w/ heavy stepped plinth, carved capital, fallen drum & 5 lit candles!
     let p = OrganicPart.new()
-    let pr: [f32; 6] = [1.05f32, 0.78f32, 0.62f32, 0.58f32, 0.54f32, 0.44f32]
-    let py: [f32; 6] = [-0.15f32, 0.42f32, 0.85f32, 2.60f32, 4.10f32, 4.85f32]
-    lathe_harmonic(mut p, pr, py, pora_math.VEC3_ZERO, 16u32, 0.10f32, 12.0f32, 1.0f32, 0.0f32, true, true)
-    // Broken jagged top cap & nestled rounded rubble
-    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.08f32, 4.78f32, -0.05f32), pora_math.Vec3.new(0.56f32, 0.52f32, 0.54f32), 1u32, 0.24f32, 0.38f32, 0.09f32, false, 2801u32)
-    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(1.02f32, 0.28f32, 0.45f32), pora_math.Vec3.new(0.55f32, 0.36f32, 0.48f32), 1u32, 0.20f32, 0.30f32, 0.05f32, true, 2861u32)
-    sculpt_voronoi_crag(mut p, pora_math.Vec3.new(-0.92f32, 0.24f32, -0.38f32), pora_math.Vec3.new(0.46f32, 0.32f32, 0.42f32), 1u32, 0.20f32, 0.28f32, 0.05f32, true, 2909u32)
+    p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    // Heavy stepped octagonal plinth base (generous flat step ledge at y=0.38..0.44 for candles)
+    let bp_r: [f32; 4] = [1.22f32, 1.16f32, 0.80f32, 0.74f32]
+    let bp_y: [f32; 4] = [-0.15f32, 0.38f32, 0.44f32, 0.88f32]
+    lathe_harmonic(mut p, bp_r, bp_y, pora_math.VEC3_ZERO, 8u32, 0.0f32, 2.0f32, 1.0f32, 0.392f32, true, true)
+    // Tall crisp 16-flute Gothic column shaft (`sides = 32` gives exact 16 crests & 16 troughs!)
+    let sh_r: [f32; 4] = [0.62f32, 0.58f32, 0.55f32, 0.52f32]
+    let sh_y: [f32; 4] = [0.84f32, 1.95f32, 3.25f32, 4.28f32]
+    lathe_harmonic(mut p, sh_r, sh_y, pora_math.VEC3_ZERO, 32u32, 0.11f32, 16.0f32, 1.0f32, 0.0f32, true, true)
+    // Weathered carved capital molding + 4 corner corbels + broken top block
+    let cp_r: [f32; 3] = [0.54f32, 0.74f32, 0.82f32]
+    let cp_y: [f32; 3] = [4.24f32, 4.62f32, 4.86f32]
+    lathe_harmonic(mut p, cp_r, cp_y, pora_math.VEC3_ZERO, 8u32, 0.05f32, 4.0f32, 1.0f32, 0.392f32, true, true)
+    for ci in 0u32..4u32 {
+        let a = ci.to_f32() * (std.f32.PI * 0.5f32) + 0.785f32
+        let (sa, ca) = std.f32.sin_cos(a)
+        add_beveled_flange(mut p, pora_math.Vec3.new(ca * 0.64f32, 4.58f32, sa * 0.64f32), pora_math.Vec3.new(-sa, 0.0f32, ca), pora_math.Vec3.new(ca * 0.30f32, 0.95f32, sa * 0.30f32).normalize_or_zero(), pora_math.Vec3.new(ca * 0.95f32, -0.30f32, sa * 0.95f32).normalize_or_zero(), pora_math.Vec3.new(0.18f32, 0.16f32, 0.14f32), 0.035f32)
+    }
+    // Fallen broken fluted column drum resting at plinth foot
+    let drum: [pora_math.Vec3; 2] = [
+        pora_math.Vec3.new(0.92f32, 0.36f32, 0.24f32),
+        pora_math.Vec3.new(1.56f32, 0.30f32, 0.72f32),
+    ]
+    let drum_r: [f32; 2] = [0.42f32, 0.39f32]
+    loft_bishop_tube(mut p, drum, drum_r, 3u32, 12u32, 0.09f32, 6.0f32, 0.0f32, 1.0f32, false, true)
+    // Carved stone candle cluster seated cleanly on the outer plinth step (r = 0.91..0.94m, y = 0.38m)
+    let cx_a: [f32; 5] = [-0.68f32, -0.52f32, -0.36f32, 0.56f32, 0.72f32]
+    let cz_a: [f32; 5] = [-0.62f32, -0.78f32, -0.84f32, -0.74f32, -0.58f32]
+    let ch_a: [f32; 5] = [0.28f32, 0.38f32, 0.20f32, 0.32f32, 0.18f32]
+    for k in 0u64..5u64 {
+        p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+        let cr: [f32; 2] = [0.056f32, 0.048f32]
+        let cy: [f32; 2] = [0.38f32, 0.38f32 + ch_a[k]]
+        lathe_harmonic(mut p, cr, cy, pora_math.Vec3.new(cx_a[k], 0.0f32, cz_a[k]), 6u32, 0.0f32, 2.0f32, 1.0f32, 0.0f32, false, true)
+        p.active_mat = pora_rhi.NB_MAT_CAMPFIRE_EMBER
+        add_octa_crystal(mut p, pora_math.Vec3.new(cx_a[k], 0.38f32 + ch_a[k] + 0.065f32, cz_a[k]), 0.026f32, 0.024f32, 0.072f32, 0.026f32, 4u32, 0.0f32)
+    }
     p
 }
 
 priv fn sculpt_campfire_hearth() -> OrganicPart {
+    // Ornate wrought-iron Gothic tripod Fire Brazier w/ spiked hammered bowl, coals, 7 flame tongues & base candles!
     let p = OrganicPart.new()
-    // Ring of 10 smooth Voronoi river stones
-    for i in 0u32..10u32 {
-        let a = i.to_f32() * (std.f32.TAU / 10.0f32)
+    p.active_mat = pora_rhi.NB_MAT_HERO_PLATE
+    // 3 sweeping curved forged wrought-iron tripod legs + crossbar collar ring
+    for i in 0u32..3u32 {
+        let a = i.to_f32() * (std.f32.TAU / 3.0f32) + 0.35f32
         let (sa, ca) = std.f32.sin_cos(a)
-        let r = 0.88f32 + 0.08f32 * hash3_01(i.to_i32(), 1i32, 2i32, 3001u32)
-        sculpt_voronoi_crag(mut p, pora_math.Vec3.new(ca * r, 0.14f32, sa * r), pora_math.Vec3.new(0.26f32, 0.19f32, 0.22f32), 1u32, 0.16f32, 0.22f32, 0.04f32, true, 3011u32 + i * 19u32)
-    }
-    // 5 crossed charred Bishop-lofted firewood logs
-    for li in 0u32..5u32 {
-        let a = li.to_f32() * (std.f32.TAU / 5.0f32) + 0.25f32
-        let (sa, ca) = std.f32.sin_cos(a)
-        let lg: [pora_math.Vec3; 3] = [
-            pora_math.Vec3.new(ca * 0.62f32, 0.09f32, sa * 0.62f32),
-            pora_math.Vec3.new(ca * 0.22f32, 0.30f32, sa * 0.22f32),
-            pora_math.Vec3.new(-ca * 0.10f32, 0.56f32, -sa * 0.10f32),
+        let lg: [pora_math.Vec3; 4] = [
+            pora_math.Vec3.new(ca * 0.78f32, 0.00f32, sa * 0.78f32),
+            pora_math.Vec3.new(ca * 0.50f32, 0.40f32, sa * 0.50f32),
+            pora_math.Vec3.new(ca * 0.48f32, 0.78f32, sa * 0.48f32),
+            pora_math.Vec3.new(ca * 0.58f32, 1.06f32, sa * 0.58f32),
         ]
-        let lr: [f32; 3] = [0.09f32, 0.075f32, 0.055f32]
-        loft_bishop_tube(mut p, lg, lr, 5u32, 6u32, 0.09f32, 5.0f32, 0.4f32, 1.0f32, false, true)
+        let lgr: [f32; 4] = [0.062f32, 0.048f32, 0.046f32, 0.042f32]
+        loft_faceted_tube(mut p, lg, lgr, 4u32, 4u32, 0.85f32, true)
     }
-    // Glowing domed ember mound at center
-    let er: [f32; 4] = [0.56f32, 0.46f32, 0.28f32, 0.04f32]
-    let ey: [f32; 4] = [0.0f32, 0.12f32, 0.26f32, 0.36f32]
-    lathe_harmonic(mut p, er, ey, pora_math.VEC3_ZERO, 12u32, 0.14f32, 6.0f32, 1.0f32, 0.0f32, true, true)
+    add_faceted_collar_ring(mut p, pora_math.Vec3.new(0.0f32, 0.42f32, 0.0f32), 0.48f32, 0.032f32, 12u32, 1.0f32)
+    // Spiked hammered octagonal iron fire bowl
+    let bw_r: [f32; 4] = [0.18f32, 0.42f32, 0.58f32, 0.56f32]
+    let bw_y: [f32; 4] = [0.66f32, 0.76f32, 0.98f32, 1.08f32]
+    lathe_harmonic(mut p, bw_r, bw_y, pora_math.VEC3_ZERO, 10u32, 0.06f32, 5.0f32, 1.0f32, 0.0f32, true, true)
+    for si in 0u32..6u32 {
+        let a = si.to_f32() * (std.f32.TAU / 6.0f32)
+        let (sa, ca) = std.f32.sin_cos(a)
+        let sp: [pora_math.Vec3; 2] = [
+            pora_math.Vec3.new(ca * 0.56f32, 1.05f32, sa * 0.56f32),
+            pora_math.Vec3.new(ca * 0.65f32, 1.24f32, sa * 0.65f32),
+        ]
+        let spr: [f32; 2] = [0.034f32, 0.008f32]
+        loft_faceted_tube(mut p, sp, spr, 1u32, 4u32, 0.85f32, true)
+    }
+    // Heaped incandescent coals + 7 sculpted licking flame tongues
+    p.active_mat = pora_rhi.NB_MAT_CAMPFIRE_EMBER
+    let coal_r: [f32; 3] = [0.46f32, 0.34f32, 0.12f32]
+    let coal_y: [f32; 3] = [0.92f32, 1.06f32, 1.16f32]
+    lathe_harmonic(mut p, coal_r, coal_y, pora_math.VEC3_ZERO, 10u32, 0.14f32, 5.0f32, 1.0f32, 0.0f32, false, true)
+    for fi in 0u32..7u32 {
+        let is_c = fi == 0u32
+        let a = fi.to_f32() * 1.047f32 + 0.2f32
+        let (sa, ca) = std.f32.sin_cos(a)
+        let rr = if is_c { 0.0f32 } else { 0.24f32 + (fi % 2u32).to_f32() * 0.08f32 }
+        let ht = if is_c { 1.88f32 } else { 1.50f32 + (fi % 3u32).to_f32() * 0.11f32 }
+        let fl: [pora_math.Vec3; 3] = [
+            pora_math.Vec3.new(ca * rr, 1.04f32, sa * rr),
+            pora_math.Vec3.new(ca * rr * 0.7f32 + sa * 0.09f32, 0.5f32 * (1.04f32 + ht), sa * rr * 0.7f32 - ca * 0.09f32),
+            pora_math.Vec3.new(ca * rr * 0.3f32 - sa * 0.06f32, ht, sa * rr * 0.3f32 + ca * 0.06f32),
+        ]
+        let flr: [f32; 3] = [if is_c { 0.12f32 } else { 0.082f32 }, 0.050f32, 0.008f32]
+        loft_faceted_tube(mut p, fl, flr, 2u32, 4u32, 0.65f32, true)
+    }
+    // Melted pillar candle cluster at base
+    let bx_a: [f32; 4] = [-0.46f32, -0.34f32, 0.44f32, 0.56f32]
+    let bz_a: [f32; 4] = [-0.52f32, -0.62f32, -0.46f32, -0.34f32]
+    let bh_a: [f32; 4] = [0.22f32, 0.14f32, 0.26f32, 0.16f32]
+    for k in 0u64..4u64 {
+        p.active_mat = pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+        let cr: [f32; 2] = [0.048f32, 0.042f32]
+        let cy: [f32; 2] = [0.0f32, bh_a[k]]
+        lathe_harmonic(mut p, cr, cy, pora_math.Vec3.new(bx_a[k], 0.0f32, bz_a[k]), 6u32, 0.0f32, 2.0f32, 1.0f32, 0.0f32, false, true)
+        p.active_mat = pora_rhi.NB_MAT_CAMPFIRE_EMBER
+        add_octa_crystal(mut p, pora_math.Vec3.new(bx_a[k], bh_a[k] + 0.055f32, bz_a[k]), 0.022f32, 0.020f32, 0.062f32, 0.022f32, 4u32, 0.0f32)
+    }
     p
 }
 
 priv fn sculpt_biolum_monolith() -> OrganicPart {
     let p = OrganicPart.new()
-    // Tapered organic basalt obsidian spire (~5.8m tall)
+    // Glossy mirror-black carved volcanic obsidian spire (~5.8m tall)
+    p.active_mat = pora_rhi.NB_MAT_BIOLUM_OBSIDIAN
     sculpt_voronoi_crag(mut p, pora_math.Vec3.new(0.0f32, 2.75f32, 0.0f32), pora_math.Vec3.new(1.15f32, 3.05f32, 1.02f32), 2u32, 0.22f32, 0.42f32, 0.09f32, true, 3301u32)
-    // 6 protruding glowing turquoise-jade crystal clusters
+    // 6 protruding sharp crystalline shards
+    p.active_mat = pora_rhi.NB_MAT_SPELL_VFX
     for ci in 0u32..6u32 {
         let a = ci.to_f32() * (std.f32.TAU / 6.0f32) + 0.2f32
         let (sa, ca) = std.f32.sin_cos(a)
@@ -1869,22 +3326,24 @@ priv fn sculpt_biolum_monolith() -> OrganicPart {
             pora_math.Vec3.new(ca * (rad * 1.18f32), y + 0.18f32, sa * (rad * 1.18f32)),
             pora_math.Vec3.new(ca * (rad * 1.48f32), y + 0.58f32, sa * (rad * 1.48f32)),
         ]
-        let crr: [f32; 3] = [0.22f32, 0.16f32, 0.025f32]
-        loft_bishop_tube(mut p, cr, crr, 4u32, 6u32, 0.20f32, 3.0f32, 0.0f32, 1.0f32, false, true)
+        let crr: [f32; 3] = [0.20f32, 0.15f32, 0.020f32]
+        loft_faceted_tube(mut p, cr, crr, 4u32, 6u32, 1.0f32, true)
     }
     p
 }
 
 priv fn sculpt_loot_drop_relic() -> OrganicPart {
     let p = OrganicPart.new()
-    // Ornate revolved relic chalice/coffer
-    let ch_r: [f32; 6] = [0.28f32, 0.14f32, 0.22f32, 0.34f32, 0.26f32, 0.08f32]
-    let ch_y: [f32; 6] = [0.0f32, 0.18f32, 0.38f32, 0.56f32, 0.72f32, 0.84f32]
-    lathe_harmonic(mut p, ch_r, ch_y, pora_math.VEC3_ZERO, 12u32, 0.16f32, 6.0f32, 1.0f32, 0.0f32, true, true)
-    // Tall tapered vertical rarity light-pillar
-    let bm_r: [f32; 4] = [0.16f32, 0.11f32, 0.08f32, 0.03f32]
-    let bm_y: [f32; 4] = [0.78f32, 2.20f32, 4.10f32, 5.80f32]
-    lathe_harmonic(mut p, bm_r, bm_y, pora_math.VEC3_ZERO, 10u32, 0.0f32, 2.0f32, 1.0f32, 0.0f32, true, true)
+    // Compact ornate runic ground coffer/tablet (0.24m wide resting on y=0.0!)
+    p.active_mat = pora_rhi.NB_MAT_RUNIC_ALLOY
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 0.065f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.12f32, 0.065f32, 0.085f32), 0.018f32)
+    add_beveled_flange(mut p, pora_math.Vec3.new(0.0f32, 0.135f32, 0.0f32), pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pora_math.Vec3.new(0.112f32, 0.028f32, 0.078f32), 0.014f32)
+    add_octa_crystal(mut p, pora_math.Vec3.new(0.0f32, 0.145f32, -0.078f32), 0.022f32, 0.022f32, 0.022f32, 0.018f32, 4u32, 0.785f32)
+    // Razor-thin graceful tapered beam (r = 0.024 -> 0.004m, h = 3.2m!)
+    p.active_mat = pora_rhi.NB_MAT_SPELL_VFX
+    let bm_r: [f32; 4] = [0.024f32, 0.016f32, 0.009f32, 0.004f32]
+    let bm_y: [f32; 4] = [0.15f32, 1.15f32, 2.25f32, 3.20f32]
+    lathe_harmonic(mut p, bm_r, bm_y, pora_math.VEC3_ZERO, 6u32, 0.0f32, 2.0f32, 1.0f32, 0.0f32, true, true)
     p
 }
 
@@ -1917,7 +3376,7 @@ priv fn push_organic_part_to_pool(
     meter_space: bool,
     dom_mat: u32,
     skin_mode: u32, // 0=static, 1=hero16, 2=enemy12
-    pelvis_y: f32,
+    arch_skin_id: u32,
     force_scale: Option<pora_math.Vec3>,
     force_center: Option<pora_math.Vec3>,
 ) -> (pora_math.Vec3, pora_math.Vec3, u32, u8) {
@@ -1950,8 +3409,9 @@ priv fn push_organic_part_to_pool(
     }
     let inv_s = pora_math.Vec3.new(1.0f32 / nat_scale.x, 1.0f32 / nat_scale.y, 1.0f32 / nat_scale.z)
     let nv = part.positions.len()
+    let is_skinned = skin_mode > 0u32 && nv > 0u64
     let verts = Vec.with_capacity<pora_rhi.VertexGpu>(nv)
-    let skin_w = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if skin_mode > 0u32 { nv } else { 0u64 })
+    let skin_w = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if is_skinned { nv } else { 0u64 })
     for vi in 0u64..nv {
         let pm = part.positions[vi]
         let nm = part.normals[vi]
@@ -1975,12 +3435,147 @@ priv fn push_organic_part_to_pool(
         if skin_mode == 1u32 {
             skin_w.push(hero_skin_for_region(pm, part.regions[vi]))
         } else if skin_mode == 2u32 {
-            skin_w.push(enemy_skin_for_region(pm, part.regions[vi], pelvis_y))
+            skin_w.push(enemy_skin_for_region(pm, part.regions[vi], arch_skin_id))
         }
     }
-    let mat_flags = 1u32 << (dom_mat & 31u32)
-    let (_, tris, lod) = register_raw_mesh_in_pool_skinned(mut pool, verts.view_of(), part.indices.view_of(), skin_w.view_of(), mat_flags, dom_mat)
-    (nat_scale, nat_center, tris, lod)
+
+    let n_tris = part.indices.len() / 3u64
+    let has_tri_mats = part.tri_mats.len() == n_tris && n_tris > 0u64
+    let distinct_mats = Vec.with_capacity<u32>(4u64)
+    let mat_flags: u32 = 0u32
+    if has_tri_mats {
+        for ti in 0u64..n_tris {
+            let raw_m = part.tri_mats[ti]
+            let m = if raw_m == MAT_DEFAULT { dom_mat & 31u32 } else { raw_m & 31u32 }
+            let found = false
+            for di in 0u64..distinct_mats.len() {
+                if distinct_mats[di] == m { found = true; break }
+            }
+            if !found {
+                distinct_mats.push(m)
+                mat_flags = mat_flags | (1u32 << m)
+            }
+        }
+    }
+    if distinct_mats.len() == 0u64 {
+        distinct_mats.push(dom_mat & 31u32)
+        mat_flags = 1u32 << (dom_mat & 31u32)
+    }
+
+    if distinct_mats.len() == 1u64 {
+        let (_, tris, lod) = register_raw_mesh_in_pool_skinned(
+            mut pool, verts.view_of(), part.indices.view_of(), skin_w.view_of(), mat_flags, distinct_mats[0],
+        )
+        return (nat_scale, nat_center, tris, lod)
+    }
+
+    // True per-cluster multi-material Nanite DAG concatenation into ONE unified mesh_id!
+    let next_mesh_id = pool.mesh_count()
+    let ordered_raw_idxs = Vec.with_capacity<u32>(part.indices.len())
+    let leaf_meshlets = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(16u64)
+    let cat_verts = Vec.with_capacity<pora_rhi.VertexGpu>(nv * 2u64)
+    let cat_sw = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if is_skinned { nv * 2u64 } else { 0u64 })
+    let cat_tris = Vec.with_capacity<u32>(n_tris * 2u64)
+    let cat_clusters = Vec.with_capacity<pora_rhi.NaniteClusterGpu>(32u64)
+    let remap = Vec.filled<u32>(nv, 0xFFFF_FFFFu32)
+    let used_v = Vec.with_capacity<u32>(nv)
+    let v_base: u32 = 0u32
+    let t_base: u32 = 0u32
+    let g_base: u32 = 0u32
+    let max_sub_lod: u8 = 0u8
+
+    for di in 0u64..distinct_mats.len() {
+        let m_slot = distinct_mats[di]
+        used_v.clear()
+        let sub_verts = Vec.with_capacity<pora_rhi.VertexGpu>(64u64)
+        let sub_sw = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if is_skinned { 64u64 } else { 0u64 })
+        let sub_idxs = Vec.with_capacity<u32>(192u64)
+        let sub_idx_start = ordered_raw_idxs.len().to_u32()
+
+        for ti in 0u64..n_tris {
+            let raw_m = part.tri_mats[ti]
+            let m = if raw_m == MAT_DEFAULT { dom_mat & 31u32 } else { raw_m & 31u32 }
+            if m != m_slot { continue }
+            for k in 0u64..3u64 {
+                let gv = part.indices[ti * 3u64 + k]
+                ordered_raw_idxs.push(gv)
+                let gvu = gv.to_u64()
+                let lv = remap[gvu]
+                if lv == 0xFFFF_FFFFu32 {
+                    lv = sub_verts.len().to_u32()
+                    remap[gvu] = lv
+                    used_v.push(gv)
+                    sub_verts.push(verts[gvu])
+                    if is_skinned { sub_sw.push(skin_w[gvu]) }
+                }
+                sub_idxs.push(lv)
+            }
+        }
+        for ui in 0u64..used_v.len() { remap[used_v[ui].to_u64()] = 0xFFFF_FFFFu32 }
+        if sub_idxs.len() < 3u64 { continue }
+
+        let nanite = build_nanite_dag_skinned(
+            sub_verts.view_of(), sub_sw.view_of(), sub_idxs.view_of(),
+            next_mesh_id, m_slot, is_skinned,
+        )
+        if nanite.clusters.len() == 0u64 { continue }
+        if nanite.max_lod > max_sub_lod { max_sub_lod = nanite.max_lod }
+
+        // Append leaf meshlets referencing ordered_raw_idxs range for this material slot
+        let sub_idx_len = sub_idxs.len().to_u32()
+        let sub_cursor: u32 = 0u32
+        for li in 0u64..nanite.leaf_count.to_u64() {
+            let nc = nanite.clusters[li]
+            let t_cnt = nc.counts_lod_page & 0xFFu32
+            let want_idx = t_cnt * 3u32
+            let rem = if sub_cursor < sub_idx_len { sub_idx_len - sub_cursor } else { 0u32 }
+            let take_idx = if li + 1u64 == nanite.leaf_count.to_u64() { rem } else { std.num.min(want_idx, rem) }
+            if take_idx >= 3u32 {
+                let cs = std.simd.f32x4.to_array(nc.cull_sphere)
+                leaf_meshlets.push(pora_rhi.MeshletClusterGpu {
+                    bound_sphere: nc.cull_sphere,
+                    cone_axis_cutoff: nc.cone_axis_cutoff,
+                    lod_parent_sphere: std.simd.f32x4.from_array([cs[0], cs[1], cs[2], NANITE_ROOT_PARENT_ERR]),
+                    index_lod_err: std.simd.f32x4.from_array([(sub_idx_start + sub_cursor).to_f32(), take_idx.to_f32(), 0.0f32, 0.0f32]),
+                })
+                sub_cursor += take_idx
+            }
+        }
+
+        // Concatenate sub-DAG geometry & clusters shifting first_vertex, first_tri, group_id
+        for i in 0u64..nanite.vertices.len() {
+            cat_verts.push(nanite.vertices[i])
+            if is_skinned { cat_sw.push(nanite.skin_weights[i]) }
+        }
+        for i in 0u64..nanite.packed_tris.len() {
+            cat_tris.push(nanite.packed_tris[i])
+        }
+        for i in 0u64..nanite.clusters.len() {
+            let c = nanite.clusters[i]
+            cat_clusters.push(pora_rhi.NaniteClusterGpu {
+                cull_sphere: c.cull_sphere,
+                cone_axis_cutoff: c.cone_axis_cutoff,
+                lod_sphere_err: c.lod_sphere_err,
+                parent_sphere_err: c.parent_sphere_err,
+                first_vertex: v_base + c.first_vertex,
+                first_tri: t_base + c.first_tri,
+                counts_lod_page: c.counts_lod_page,
+                radii_f16_packed: c.radii_f16_packed,
+                group_id: g_base + c.group_id,
+                material_slot_tag: m_slot,
+                mesh_id: next_mesh_id,
+                cluster_flags: c.cluster_flags,
+            })
+        }
+        v_base += nanite.vertices.len().to_u32()
+        t_base += nanite.packed_tris.len().to_u32()
+        g_base += nanite.group_count
+    }
+
+    let id = pool.register_mesh(verts.view_of(), ordered_raw_idxs.view_of(), leaf_meshlets.view_of(), mat_flags)
+    if is_skinned { pool.set_mesh_skin_weights(id, skin_w.view_of()) }
+    pool.set_mesh_nanite_dag_skinned(id, cat_verts.view_of(), cat_sw.view_of(), cat_tris.view_of(), cat_clusters.view_of())
+    (nat_scale, nat_center, (ordered_raw_idxs.len() / 3u64).to_u32(), max_sub_lod)
 }
 
 priv fn push_inplace_mesh_to_pool(
@@ -2012,10 +3607,10 @@ priv fn push_inplace_mesh_to_pool(
 }
 
 /// Cooks ALL 27 organic Wave 9 dark-fantasy meshes (`W9_MESH_ID_0..26`) into a single unified
-/// `GpuMeshPool` with crack-free boundary-locked QEM Nanite DAGs (static + skinned) and zero-copy
-/// `set_mesh_nanite_dag_inplace` dynamic aliasing for `HERO_CAPE_XPBD` (5) & `SWAYING_GRASS_REEDS` (20).
+/// `GpuMeshPool` with crack-free multi-material boundary-locked QEM Nanite DAGs (static + skinned)
+/// and zero-copy `set_mesh_nanite_dag_inplace` dynamic aliasing for `HERO_CAPE_XPBD` (5) & `SWAYING_GRASS_REEDS` (20).
 pub fn cook_wave9_organic_pool() -> Wave9AssetCatalog {
-    let pool = pora_rhi.GpuMeshPool.new(65536u64, 131072u64, 4096u64)
+    let pool = pora_rhi.GpuMeshPool.new(65536u64, 196608u64, 8192u64)
     let scales = Vec.with_capacity<pora_math.Vec3>(pora_rhi.W9_MESH_ASSET_COUNT.to_u64())
     let centers = Vec.with_capacity<pora_math.Vec3>(pora_rhi.W9_MESH_ASSET_COUNT.to_u64())
     let total_tris: u32 = 0u32
@@ -2023,16 +3618,16 @@ pub fn cook_wave9_organic_pool() -> Wave9AssetCatalog {
 
     for mid in 0u32..pora_rhi.W9_MESH_ASSET_COUNT {
         let (sc, ct, tris, lod) = if mid == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE {
-            push_organic_part_to_pool(mut pool, sculpt_terrain_patch(pora_math.BIOME_ASHEN_HIGHLANDS), true, pora_rhi.NB_MAT_HIGHLAND_GRASS, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_terrain_patch(pora_math.BIOME_ASHEN_HIGHLANDS), true, pora_rhi.NB_MAT_HIGHLAND_GRASS, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER {
-            push_organic_part_to_pool(mut pool, sculpt_horizon_skirt(pora_math.BIOME_ASHEN_HIGHLANDS), true, pora_rhi.NB_MAT_CLIFF_ROCK, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_horizon_skirt(pora_math.BIOME_ASHEN_HIGHLANDS), true, pora_rhi.NB_MAT_CLIFF_ROCK, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE {
-            push_organic_part_to_pool(mut pool, sculpt_terrain_patch(pora_math.BIOME_SUNKEN_MIRE), true, pora_rhi.NB_MAT_MUDDY_TRAIL, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_terrain_patch(pora_math.BIOME_SUNKEN_MIRE), true, pora_rhi.NB_MAT_MUDDY_TRAIL, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE {
-            push_organic_part_to_pool(mut pool, sculpt_water_plane(), true, pora_rhi.NB_MAT_MIRROR_WATER, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_water_plane(), true, pora_rhi.NB_MAT_MIRROR_WATER, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_HERO_BODY {
             push_organic_part_to_pool(
-                mut pool, sculpt_hero_body(), false, pora_rhi.NB_MAT_HERO_PLATE, 1u32, 0.96f32,
+                mut pool, sculpt_hero_body(), false, pora_rhi.NB_MAT_HERO_PLATE, 1u32, ARCH_SKIN_NONE,
                 .Some(pora_math.Vec3.new(pora_rhi.W9_HERO_SCALE_X, pora_rhi.W9_HERO_SCALE_Y, pora_rhi.W9_HERO_SCALE_Z)),
                 .Some(pora_math.Vec3.new(0.0f32, pora_rhi.W9_HERO_CENTER_Y, 0.0f32)),
             )
@@ -2040,48 +3635,64 @@ pub fn cook_wave9_organic_pool() -> Wave9AssetCatalog {
             let (cv, ci, cpt, ccl) = build_hero_cape_inplace()
             push_inplace_mesh_to_pool(mut pool, cv.view_of(), ci.view_of(), cpt.view_of(), ccl.view_of(), pora_rhi.NB_MAT_WOVEN_CLOAK)
         } else if mid == pora_rhi.W9_MESH_ID_WEAPON_GREATSWORD {
-            push_organic_part_to_pool(mut pool, sculpt_weapon_greatsword(), true, pora_rhi.NB_MAT_ANISO_STEEL, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_weapon_greatsword(), true, pora_rhi.NB_MAT_ANISO_STEEL, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_WEAPON_TWIN_DAGGERS {
-            push_organic_part_to_pool(mut pool, sculpt_weapon_daggers(), true, pora_rhi.NB_MAT_ANISO_STEEL, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_weapon_daggers(), true, pora_rhi.NB_MAT_ANISO_STEEL, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_WEAPON_ARCANE_STAFF {
-            push_organic_part_to_pool(mut pool, sculpt_weapon_staff(), true, pora_rhi.NB_MAT_GNARLED_BARK, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_weapon_staff(), true, pora_rhi.NB_MAT_GNARLED_BARK, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_WEAPON_WAR_HAMMER {
-            push_organic_part_to_pool(mut pool, sculpt_weapon_war_hammer(), true, pora_rhi.NB_MAT_ANISO_STEEL, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_weapon_war_hammer(), true, pora_rhi.NB_MAT_ANISO_STEEL, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_HERO_ARMOR_HEAVY_OVERLAY {
-            push_organic_part_to_pool(mut pool, sculpt_armor_overlay(), false, pora_rhi.NB_MAT_HERO_PLATE, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_armor_overlay(), false, pora_rhi.NB_MAT_HERO_PLATE, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_HERO_AURA_RUNE_RING {
-            push_organic_part_to_pool(mut pool, sculpt_aura_rune_ring(), false, pora_rhi.NB_MAT_SPELL_VFX, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_aura_rune_ring(), false, pora_rhi.NB_MAT_SPELL_VFX, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_ENEMY_ASH_STALKER {
-            push_organic_part_to_pool(mut pool, sculpt_ash_stalker(), false, pora_rhi.NB_MAT_CREATURE_FLESH, 2u32, 0.78f32, .None, .None)
+            push_organic_part_to_pool(
+                mut pool, sculpt_ash_stalker(), false, pora_rhi.NB_MAT_CREATURE_FLESH, 2u32, ARCH_SKIN_ASH_STALKER,
+                .Some(pora_math.Vec3.new(1.00f32, 1.40f32, 1.65f32)),
+                .Some(pora_math.Vec3.new(0.00f32, 0.70f32, -0.15f32)),
+            )
         } else if mid == pora_rhi.W9_MESH_ID_ENEMY_DREAD_RAVAGER {
-            push_organic_part_to_pool(mut pool, sculpt_dread_ravager(), false, pora_rhi.NB_MAT_CREATURE_FLESH, 2u32, 1.06f32, .None, .None)
+            push_organic_part_to_pool(
+                mut pool, sculpt_dread_ravager(), false, pora_rhi.NB_MAT_CREATURE_FLESH, 2u32, ARCH_SKIN_DREAD_RAVAGER,
+                .Some(pora_math.Vec3.new(1.65f32, 2.70f32, 2.00f32)),
+                .Some(pora_math.Vec3.new(0.00f32, 1.35f32, -0.50f32)),
+            )
         } else if mid == pora_rhi.W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS {
-            push_organic_part_to_pool(mut pool, sculpt_brimstone_colossus(), false, pora_rhi.NB_MAT_VOLCANIC_CRUST, 2u32, 1.72f32, .None, .None)
+            push_organic_part_to_pool(
+                mut pool, sculpt_brimstone_colossus(), false, pora_rhi.NB_MAT_VOLCANIC_CRUST, 2u32, ARCH_SKIN_BRIMSTONE_COLOSSUS,
+                .Some(pora_math.Vec3.new(3.50f32, 4.40f32, 2.50f32)),
+                .Some(pora_math.Vec3.new(0.00f32, 2.20f32, -0.15f32)),
+            )
         } else if mid == pora_rhi.W9_MESH_ID_ENEMY_MIRE_WRAITH {
-            push_organic_part_to_pool(mut pool, sculpt_mire_wraith(), false, pora_rhi.NB_MAT_WOVEN_CLOAK, 2u32, 1.08f32, .None, .None)
+            push_organic_part_to_pool(
+                mut pool, sculpt_mire_wraith(), false, pora_rhi.NB_MAT_WOVEN_CLOAK, 2u32, ARCH_SKIN_MIRE_WRAITH,
+                .Some(pora_math.Vec3.new(1.40f32, 2.30f32, 2.40f32)),
+                .Some(pora_math.Vec3.new(0.00f32, 1.15f32, 0.08f32)),
+            )
         } else if mid == pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE {
-            push_organic_part_to_pool(mut pool, sculpt_cliff_crag(), false, pora_rhi.NB_MAT_CLIFF_ROCK, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_cliff_crag(), false, pora_rhi.NB_MAT_CLIFF_ROCK, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_BOULDER_CLUSTER {
-            push_organic_part_to_pool(mut pool, sculpt_boulder_cluster(), false, pora_rhi.NB_MAT_MOSSY_RUIN_STONE, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_boulder_cluster(), false, pora_rhi.NB_MAT_MOSSY_RUIN_STONE, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_GNARLED_PINE_TREE {
-            push_organic_part_to_pool(mut pool, sculpt_gnarled_pine(), false, pora_rhi.NB_MAT_GNARLED_BARK, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_gnarled_pine(), false, pora_rhi.NB_MAT_GNARLED_BARK, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_SWAMP_CYPRESS_TREE {
-            push_organic_part_to_pool(mut pool, sculpt_swamp_cypress(), false, pora_rhi.NB_MAT_GNARLED_BARK, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_swamp_cypress(), false, pora_rhi.NB_MAT_GNARLED_BARK, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_SWAYING_GRASS_REEDS {
             let (gv, gi, gpt, gcl) = build_grass_reeds_inplace()
             push_inplace_mesh_to_pool(mut pool, gv.view_of(), gi.view_of(), gpt.view_of(), gcl.view_of(), pora_rhi.NB_MAT_ORGANIC_FOLIAGE)
         } else if mid == pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH {
-            push_organic_part_to_pool(mut pool, sculpt_eroded_aqueduct_arch(), false, pora_rhi.NB_MAT_MOSSY_RUIN_STONE, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_eroded_aqueduct_arch(), false, pora_rhi.NB_MAT_MOSSY_RUIN_STONE, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR {
-            push_organic_part_to_pool(mut pool, sculpt_ruined_shrine_pillar(), false, pora_rhi.NB_MAT_MOSSY_RUIN_STONE, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_ruined_shrine_pillar(), false, pora_rhi.NB_MAT_MOSSY_RUIN_STONE, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH {
-            push_organic_part_to_pool(mut pool, sculpt_campfire_hearth(), false, pora_rhi.NB_MAT_CAMPFIRE_EMBER, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_campfire_hearth(), false, pora_rhi.NB_MAT_CAMPFIRE_EMBER, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH {
-            push_organic_part_to_pool(mut pool, sculpt_biolum_monolith(), false, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_biolum_monolith(), false, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else if mid == pora_rhi.W9_MESH_ID_LOOT_DROP_RELIC {
-            push_organic_part_to_pool(mut pool, sculpt_loot_drop_relic(), false, pora_rhi.NB_MAT_SPELL_VFX, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_loot_drop_relic(), false, pora_rhi.NB_MAT_SPELL_VFX, 0u32, ARCH_SKIN_NONE, .None, .None)
         } else {
-            push_organic_part_to_pool(mut pool, sculpt_projectile_spell_orb(), false, pora_rhi.NB_MAT_SPELL_VFX, 0u32, 0.0f32, .None, .None)
+            push_organic_part_to_pool(mut pool, sculpt_projectile_spell_orb(), false, pora_rhi.NB_MAT_SPELL_VFX, 0u32, ARCH_SKIN_NONE, .None, .None)
         }
         scales.push(sc)
         centers.push(ct)

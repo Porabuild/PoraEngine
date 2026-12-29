@@ -1,6 +1,6 @@
 /// Wave 5 AI-Agent Superpower Tools (`pora_scene_mutate`, `pora_net_inspect`, `pora_compare_renders`).
 /// Built 100% in Pure Blood against frozen Phase 5.0 contracts (`pora_scene.SceneMutationHistory`,
-/// `pora_net.LobbySession` / `RollbackPeer`, and `uidiff` + Pure-Blood PNG fallback).
+/// `pora_rpg.ArpgRollbackPeer` / `pora_net.LobbySession`, and `uidiff` + Pure-Blood PNG fallback).
 namespace pora_cli
 
 pub fn format_hex_u64(v: u64) -> str {
@@ -140,7 +140,7 @@ pub fn run_scene_mutate_json_v7(
         if session.quality != .UltraAAA {
             session.push_level_undo(history.current)
             session.quality = .UltraAAA
-            history.current = pora_scene.SceneMutationConfig.default_eday()
+            history.current = pora_scene.ashen_highlands_default_mutation()
         } else {
             history.reset()
             session.record_mutate_undo()
@@ -198,23 +198,18 @@ pub fn run_scene_mutate_json_v7(
                 return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
             }
         }
-        let g_res = try pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, 240u32)
-        match move g_res {
-            .Err(e) => return "{\"ok\":false,\"error\":\"preview init failed: ${json_escape("$e")}\"}"
-            .Ok(g) => {
-                for t in 0..req.ticks {
-                    let angle = t.to_f32() * 0.055f32
-                    let (sn, cs) = std.f32.sin_cos(angle)
-                    g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-                }
-                let diag = parse_diag_mode_any(req.mode)
-                let fractured_chunks = apply_level_to_arena_game(mut g, session.spec, cfg, session.quality, w, h, diag)
-                match render_extracted_frame(g, w, h, out_p, req.backend) {
-                    .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
-                    .Ok(res) => {
-                        preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(res.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${res.stats.width},\"height\":${res.stats.height},\"gpu_time_us\":${res.stats.gpu_time_us},\"fractured_chunks\":$fractured_chunks,\"render_flags\":${res.stats.render_flags}}"
-                    }
-                }
+        let g = pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, 240u32)
+        for t in 0..req.ticks {
+            let angle = t.to_f32() * 0.055f32
+            let (sn, cs) = std.f32.sin_cos(angle)
+            g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+        }
+        let diag = parse_diag_mode_any(req.mode)
+        let fractured_chunks = apply_level_to_arena_game(mut g, session.spec, cfg, session.quality, w, h, diag)
+        match render_extracted_frame(g, w, h, out_p, req.backend) {
+            .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Ok(res) => {
+                preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(res.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${res.stats.width},\"height\":${res.stats.height},\"gpu_time_us\":${res.stats.gpu_time_us},\"fractured_chunks\":$fractured_chunks,\"render_flags\":${res.stats.render_flags}}"
             }
         }
     }
@@ -280,9 +275,10 @@ pub fn run_net_inspect_json(
         }
     }
 
-    // 2. Deterministic 2-peer rollback simulation under configured RTT / jitter / packet loss
-    let p0 = pora_net.RollbackPeer.new_seeded(0u8, seed)
-    let p1 = pora_net.RollbackPeer.new_seeded(1u8, seed)
+    // 2. Deterministic 2-peer Wave 9 Action-RPG rollback simulation under configured RTT / jitter / packet loss
+    let biome_id = pora_math.BIOME_ASHEN_HIGHLANDS
+    let p0 = pora_rpg.ArpgRollbackPeer.new_seeded(0u8, 2u8, seed, biome_id)
+    let p1 = pora_rpg.ArpgRollbackPeer.new_seeded(1u8, 2u8, seed, biome_id)
     let rng = pora_math.Rng.new(seed ^ 0xA5A5_1234u64)
     let queue = Vec.with_capacity<DelayedWirePacket>(128u64)
     let base_one_way_ticks = std.num.clamp(((rtt_ms * 0.5f32) / 16.66667f32).to_u32(), 0u32, 12u32)
@@ -309,15 +305,15 @@ pub fn run_net_inspect_json(
             }
         }
 
-        // Advance both peers with distinct deterministic combat inputs
+        // Advance both peers with distinct deterministic ARPG combat inputs
         let ang0 = t.to_f32() * 0.08f32
         let (s0, c0) = std.f32.sin_cos(ang0)
         let b0_mask: u16 = (if (t % 40u32) == 10u32 { pora_net.BTN_SKILL_1 } else { 0u16 }) | (if (t % 12u32) == 0u32 { pora_net.BTN_LMB_ATTACK } else { 0u16 })
-        let in0 = pora_net.NetInputFrame.from_analog(t, c0, s0, b0_mask, 0.0f32)
+        let in0 = pora_net.NetInputFrame.from_arpg(t, c0, s0, ang0, 6.0f32, b0_mask, pora_net.RPG_CMD_NONE, 0u8)
         let ang1 = t.to_f32() * -0.07f32 + 1.2f32
         let (s1, c1) = std.f32.sin_cos(ang1)
         let b1_mask: u16 = (if (t % 45u32) == 22u32 { pora_net.BTN_SKILL_1 } else { 0u16 }) | (if (t % 14u32) == 5u32 { pora_net.BTN_LMB_ATTACK } else { 0u16 })
-        let in1 = pora_net.NetInputFrame.from_analog(t, c1, s1, b1_mask, 0.0f32)
+        let in1 = pora_net.NetInputFrame.from_arpg(t, c1, s1, ang1, 6.0f32, b1_mask, pora_net.RPG_CMD_NONE, 0u8)
 
         let pkt0 = p0.advance_local_tick(in0)
         let pkt1 = p1.advance_local_tick(in1)
@@ -376,7 +372,7 @@ pub fn run_net_inspect_json(
         p0.receive_remote_packet_with_ack(final1, p1.confirmed_tick)
     }
 
-    // 3. Wire-encoded ChecksumAuditPacket zero-desync verification at common confirmed tick
+    // 3. Wire-encoded ChecksumAuditPacket.from_raw / verify_raw_checksum zero-desync verification
     let common_tick = std.num.min(p0.confirmed_tick, p1.confirmed_tick)
     let p0_conf = match p0.state_at_tick(common_tick) {
         .Some(s) => s
@@ -386,12 +382,26 @@ pub fn run_net_inspect_json(
         .Some(s) => s
         .None => p1.confirmed_state()
     }
-    let audit1 = pora_net.ChecksumAuditPacket.from_state(p1_conf)
+    let cs0_raw = p0_conf.checksum_u64()
+    let cs1_raw = p1_conf.checksum_u64()
+    let p0_score = p0_conf.total_kills * 100u32 + p0_conf.heroes[0].xp
+    let p1_score = p1_conf.total_kills * 100u32 + p1_conf.heroes[0].xp
+    let audit1 = pora_net.ChecksumAuditPacket.from_raw(
+        p1_conf.tick, cs1_raw,
+        p1_conf.heroes[0].x, p1_conf.heroes[0].z,
+        p1_conf.heroes[1].x, p1_conf.heroes[1].z,
+        p1_score, p1_conf.boss_kills,
+    )
     let audit_bytes = [0u8; 32]
     let a_n = pora_net.encode_checksum_audit(audit1, mut audit_bytes)
     let status_s = "pending"
     if pora_net.decode_checksum_audit(audit_bytes[0u64..a_n.to_u64()]) is .Some(dec_a) {
-        let ver = host_sess.verify_remote_checksum(p0, dec_a)
+        let ver = host_sess.verify_raw_checksum(
+            p0_conf.tick, cs0_raw,
+            p0_conf.heroes[0].x, p0_conf.heroes[0].z,
+            p0_conf.heroes[1].x, p0_conf.heroes[1].z,
+            p0_score, dec_a,
+        )
         status_s = match ver {
             .Match { .. } => "match"
             .Pending { .. } => "pending"
@@ -401,17 +411,19 @@ pub fn run_net_inspect_json(
 
     let metrics = p0.metrics(
         transport,
-        host_sess.connected_peers,
         host_sess.pacer.ewma_rtt_ms,
         host_sess.pacer.jitter_ms,
         host_sess.estimated_loss_pct(),
     )
-    let cs0 = metrics.checksum_u64()
-    let cs1 = p1_conf.checksum()
+    let cs0 = cs0_raw
+    let cs1 = cs1_raw
     let phase_s = "${host_sess.phase}"
     let room_s = room.to_str()
+    let arpg_enemies = count_active_arpg_enemies(p0_conf)
+    let loc_s = location_canonical_name(p0_conf.active_biome)
+    let wk_s = weapon_canonical_name(p0_conf.heroes[0].weapon_kind())
 
-    "{\"ok\":true,\"room_code\":\"$room_s\",\"room_seed\":$seed,\"transport\":\"$transport_name\",\"phase\":\"${json_escape(phase_s)}\",\"peer_count\":${metrics.connected_peers},\"local_tick\":${metrics.local_tick},\"confirmed_tick\":${metrics.confirmed_tick},\"rtt_ms\":${metrics.rtt_ms},\"jitter_ms\":${metrics.jitter_ms},\"loss_pct\":${metrics.loss_pct},\"clock_rate_scale\":${host_sess.pacer.clock_rate_scale},\"rollback_count\":${metrics.rollback_count},\"max_rollback_depth\":${metrics.max_rollback_depth},\"peer1_rollback_count\":${p1.rollbacks_executed},\"checksum_hex\":\"${format_hex_u64(cs0)}\",\"checksum_lo\":${metrics.checksum_lo},\"checksum_hi\":${metrics.checksum_hi},\"peer0_checksum_hex\":\"${format_hex_u64(cs0)}\",\"peer1_checksum_hex\":\"${format_hex_u64(cs1)}\",\"verified_audits\":${host_sess.verified_audits},\"desync_count\":${host_sess.desync_count},\"desync_status\":\"$status_s\",\"coop_score\":${p0_conf.coop_score},\"coop_kills\":${p0_conf.coop_kills}}"
+    "{\"ok\":true,\"room_code\":\"$room_s\",\"room_seed\":$seed,\"transport\":\"$transport_name\",\"location\":\"$loc_s\",\"weapon\":\"$wk_s\",\"arpg_level\":${p0_conf.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"phase\":\"${json_escape(phase_s)}\",\"peer_count\":${metrics.connected_peers},\"local_tick\":${metrics.local_tick},\"confirmed_tick\":${metrics.confirmed_tick},\"rtt_ms\":${metrics.rtt_ms},\"jitter_ms\":${metrics.jitter_ms},\"loss_pct\":${metrics.loss_pct},\"clock_rate_scale\":${host_sess.pacer.clock_rate_scale},\"rollback_count\":${metrics.rollback_count},\"max_rollback_depth\":${metrics.max_rollback_depth},\"peer1_rollback_count\":${p1.rollbacks_executed},\"checksum_hex\":\"${format_hex_u64(cs0)}\",\"checksum_lo\":${(cs0 & 0xFFFF_FFFFu64).to_u32()},\"checksum_hi\":${((cs0 >> 32u64) & 0xFFFF_FFFFu64).to_u32()},\"peer0_checksum_hex\":\"${format_hex_u64(cs0)}\",\"peer1_checksum_hex\":\"${format_hex_u64(cs1)}\",\"verified_audits\":${host_sess.verified_audits},\"desync_count\":${host_sess.desync_count},\"desync_status\":\"$status_s\",\"coop_score\":$p0_score,\"coop_kills\":${p0_conf.total_kills}}"
 }
 
 priv fn abs_i32(x: i32) -> i32 {

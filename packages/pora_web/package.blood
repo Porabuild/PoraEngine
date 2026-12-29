@@ -4,7 +4,6 @@ Package {
     caps: []
     deps: [
         Dep { name: "pora_game_survivors" }
-        Dep { name: "pora_assets" }
         Dep { name: "pora_net" }
         Dep { name: "pora_rpg" }
         Dep { name: "pora_rhi" }

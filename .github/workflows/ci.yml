@@ -40,7 +40,7 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Compile Wave 8 Slang shaders (13 modules, 35 entry points -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6 + smoothstep lint & SPIR-V cap isolation)
+      - name: Compile Wave 9 Slang shaders (12 core + isolated rt_hw_query -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6 + smoothstep lint & SPIR-V cap isolation)
         shell: bash
         run: |
           mkdir -p out
@@ -54,7 +54,7 @@ jobs:
           done
           test -s "out/shaders/rt_hw_query.spv"
           test -s "out/shaders/rt_hw_query_cs.hlsl"
-      - name: Blood check, lint, guarded tests & TSan (Nanite QEM DAG, 8:1 NB-SVT, 4096B NVMe Pages, 4T MT Jobs, Metal/Vulkan/DX12, MCP)
+      - name: Blood check, lint, guarded tests & TSan (27-mesh Organic Nanite DAG, 513 KiB 16-mat NB-SVT, Motion Matching + 2-Bone IK, ARPG, 4T MT Jobs, Metal/Vulkan/DX12, MCP)
         shell: bash
         run: |
           blood pkg lock
@@ -66,14 +66,16 @@ jobs:
           else
             blood test pora_jobs --tsan
           fi
-      - name: Blood VM deterministic fuzz tests (16 suites x 40 cases = 640 VM runs)
+      - name: Blood VM deterministic fuzz tests (20 suites x 40 cases = 800 VM runs)
         shell: bash
         run: |
           blood test --tag vm_fuzz --engine vm --fuzz 40
-      - name: Wave 8 --export-rt build, 18-tool 32-check MCP streaming, Linux WASM32 (<=256KB), Nanite VisBuffer + NB-SVT + TSR 1080p render
+      - name: Wave 9 --export-rt build, cook-web-assets, 20-tool 38-check MCP streaming, Linux WASM32 (<=256KB), Nanite VisBuffer + 513 KiB NB-SVT + TSR 1080p render
         shell: bash
         run: |
           blood build pora_cli.main --export-rt --release -o out/pora
+          ./out/pora cook-web-assets web/wave9_assets.ppak
+          test -s web/wave9_assets.ppak
           ./out/pora emit-abi shaders
           cmp -s shaders/pora_abi_gen.h packages/pora_vulkan/linux/pora_abi_gen.h
           cmp -s shaders/pora_abi_gen.h packages/pora_dx12/win/pora_abi_gen.h
@@ -85,13 +87,19 @@ jobs:
           if [ "$(uname -s)" = "Darwin" ]; then
             RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_metal.png 1920 1080 beauty 90 metal)"
             echo "$RENDER_OUT"
-            echo "$RENDER_OUT" | grep -q '"render_flags":118783'
+            echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
+            echo "$RENDER_OUT" | grep -q '"render_flags":118687'
             echo "$RENDER_OUT" | grep -q '"rt_mode":1'
-            echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":257'
-            CRYPT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave8_sunken_crypt_metal.png 1280 720 beauty 60 metal --biome sunken_crypt)"
-            echo "$CRYPT_OUT" | grep -q '"biome":"sunken_crypt"'
-            echo "$CRYPT_OUT" | grep -q '"render_flags":118783'
-            COMP_OUT="$(./out/pora render out/wave8_competitive_metal.png 1280 720 beauty 60 metal --preset competitive)"
+            echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
+            echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
+            MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave9_sunken_mire_metal.png 1280 720 beauty 60 metal --location sunken_mire)"
+            echo "$MIRE_OUT"
+            echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
+            echo "$MIRE_OUT" | grep -q '"render_flags":118687'
+            echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
+            echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
+            COMP_OUT="$(./out/pora render out/wave9_competitive_metal.png 1280 720 beauty 60 metal --preset competitive)"
+            echo "$COMP_OUT"
             echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
             echo "$COMP_OUT" | grep -q '"rt_mode":0'
           else
@@ -102,13 +110,19 @@ jobs:
             node --check web/lobby_server.mjs web/net_client.js web/pora_webgpu.js
             RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/arena_1080p_vulkan.png 1920 1080 beauty 90 vulkan)"
             echo "$RENDER_OUT"
-            echo "$RENDER_OUT" | grep -q '"render_flags":118783'
+            echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
+            echo "$RENDER_OUT" | grep -q '"render_flags":118687'
             echo "$RENDER_OUT" | grep -q '"rt_mode":1'
-            echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":257'
-            CRYPT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave8_sunken_crypt_vulkan.png 1280 720 beauty 60 vulkan --biome sunken_crypt)"
-            echo "$CRYPT_OUT" | grep -q '"biome":"sunken_crypt"'
-            echo "$CRYPT_OUT" | grep -q '"render_flags":118783'
-            COMP_OUT="$(./out/pora render out/wave8_competitive_vulkan.png 1280 720 beauty 60 vulkan --preset competitive)"
+            echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
+            echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
+            MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave9_sunken_mire_vulkan.png 1280 720 beauty 60 vulkan --location sunken_mire)"
+            echo "$MIRE_OUT"
+            echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
+            echo "$MIRE_OUT" | grep -q '"render_flags":118687'
+            echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
+            echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
+            COMP_OUT="$(./out/pora render out/wave9_competitive_vulkan.png 1280 720 beauty 60 vulkan --preset competitive)"
+            echo "$COMP_OUT"
             echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
             echo "$COMP_OUT" | grep -q '"rt_mode":0'
             PLAY_OUT="$(PORA_HEADLESS=1 ./out/pora play 640 360 5 beauty --backend vulkan)"
@@ -141,7 +155,7 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Compile all 35 Wave 8 Slang HLSL -> DXIL SM 6.6 entry points (incl. Nanite VisBuffer, NB-SVT, TSR & rt_hw_query_cs), run checks & render 1080p on DX12 WARP
+      - name: Compile all 35 Wave 9 Slang HLSL -> DXIL SM 6.6 entry points (incl. Nanite VisBuffer, 513 KiB NB-SVT, TSR & rt_hw_query_cs), run checks & render 1080p on DX12 WARP
         shell: bash
         run: |
           mkdir -p out/shaders
@@ -168,13 +182,19 @@ jobs:
           blood build pora_cli.main --export-rt --release -o out/pora.exe
           RENDER_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/arena_1080p_dx12.png 1920 1080 beauty 90 dx12)"
           echo "$RENDER_OUT"
-          echo "$RENDER_OUT" | grep -q '"render_flags":118783'
+          echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
+          echo "$RENDER_OUT" | grep -q '"render_flags":118687'
           echo "$RENDER_OUT" | grep -q '"rt_mode":1'
-          echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":257'
-          CRYPT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/wave8_sunken_crypt_dx12.png 1280 720 beauty 60 dx12 --biome sunken_crypt)"
-          echo "$CRYPT_OUT" | grep -q '"biome":"sunken_crypt"'
-          echo "$CRYPT_OUT" | grep -q '"render_flags":118783'
-          COMP_OUT="$(./out/pora.exe render out/wave8_competitive_dx12.png 1280 720 beauty 60 dx12 --preset competitive)"
+          echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
+          echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
+          MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/wave9_sunken_mire_dx12.png 1280 720 beauty 60 dx12 --location sunken_mire)"
+          echo "$MIRE_OUT"
+          echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
+          echo "$MIRE_OUT" | grep -q '"render_flags":118687'
+          echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
+          echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
+          COMP_OUT="$(./out/pora.exe render out/wave9_competitive_dx12.png 1280 720 beauty 60 dx12 --preset competitive)"
+          echo "$COMP_OUT"
           echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
           echo "$COMP_OUT" | grep -q '"rt_mode":0'
           PLAY_OUT="$(PORA_HEADLESS=1 ./out/pora.exe play 640 360 5 beauty --backend dx12)"
@@ -194,7 +214,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Compare macOS Metal 4 1080p vs Linux Vulkan 1.4 Lavapipe & Windows DX12 WARP via uidiff (strict Wave 8 Nanite boxes=[])
+      - name: Compare macOS Metal 4 1080p vs Linux Vulkan 1.4 Lavapipe & Windows DX12 WARP via uidiff (strict Wave 9 Nanite boxes=[])
         shell: bash
         run: |
           curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/Porabuild/uidiff/releases/download/v1.0.4/uidiff-linux-x64" -o /tmp/uidiff

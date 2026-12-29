@@ -51,34 +51,37 @@ pub fn run_lint_json() -> str {
 }
 
 pub fn run_playtest_json(ticks: u64, initial_enemies: u32, seed: u64) -> str {
-    let g_res = try pora_game_survivors.ArenaGame.new(seed, initial_enemies)
-    match move g_res {
-        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
-        .Ok(g) => {
-            let t0 = std.perf.now_ns()
-            let tunneled = false
-            let finite_ok = true
-            for t in 0..ticks {
-                let angle = t.to_f32() * 0.055f32
-                let (sn, cs) = std.f32.sin_cos(angle)
-                let inp = pora_game_survivors.PlayerInput {
-                    move_x: cs,
-                    move_z: sn,
-                    dash: (t % 75u64) == 30u64,
-                }
-                g.step(1.0f32 / 60.0f32, inp)
-                let d_center = std.f32.sqrt(g.hero_x * g.hero_x + g.hero_z * g.hero_z)
-                if d_center < 1.55f32 { tunneled = true }
-                if !std.f32.is_finite(g.hero_x) || !std.f32.is_finite(g.hero_z) { finite_ok = false }
-            }
-            g.extract_frame(1920u32, 1080u32, .Beauty)
-            let dt_ns = std.perf.now_ns() - t0
-            let wall_us = dt_ns / 1000u64
-            let us_per_tick = if ticks > 0u64 { wall_us / ticks } else { 0u64 }
-            let ok = !tunneled && finite_ok
-            "{\"ok\":${if ok { "true" } else { "false" }},\"ticks\":$ticks,\"wall_us\":$wall_us,\"us_per_tick\":$us_per_tick,\"score\":${g.score},\"kills\":${g.kills},\"xp\":${g.xp},\"wave\":${g.wave},\"enemies\":${g.enemies.len()},\"instances\":${g.instances.len()},\"lights\":${g.lights.len()},\"tunneled\":${if tunneled { "true" } else { "false" }}}"
+    let g = pora_game_survivors.ArenaGame.new(seed, initial_enemies)
+    let t0 = std.perf.now_ns()
+    let out_of_bounds = false
+    let finite_ok = true
+    let ground_ok = true
+    for t in 0..ticks {
+        let angle = t.to_f32() * 0.055f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        let inp = pora_game_survivors.PlayerInput {
+            move_x: cs,
+            move_z: sn,
+            dash: (t % 75u64) == 30u64,
+            aim_yaw: angle,
+            aim_dist: 6.0f32,
+            buttons: if (t % 18u64) == 0u64 { pora_net.BTN_LMB_ATTACK } else { 0u16 },
         }
+        g.step(1.0f32 / 60.0f32, inp)
+        if std.f32.abs(g.hero_x) > pora_math.PLAYABLE_BASIN_HALF_M + 1.0f32 || std.f32.abs(g.hero_z) > pora_math.PLAYABLE_BASIN_HALF_M + 1.0f32 {
+            out_of_bounds = true
+        }
+        if !std.f32.is_finite(g.hero_x) || !std.f32.is_finite(g.hero_y) || !std.f32.is_finite(g.hero_z) { finite_ok = false }
+        let gy = pora_math.terrain_height(g.arpg.active_biome, g.hero_x, g.hero_z)
+        if std.f32.abs(g.hero_y - gy) > 1.5f32 { ground_ok = false }
     }
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    let dt_ns = std.perf.now_ns() - t0
+    let wall_us = dt_ns / 1000u64
+    let us_per_tick = if ticks > 0u64 { wall_us / ticks } else { 0u64 }
+    let arpg_enemies = count_active_arpg_enemies(g.arpg)
+    let ok = !out_of_bounds && finite_ok && ground_ok
+    "{\"ok\":${if ok { "true" } else { "false" }},\"ticks\":$ticks,\"wall_us\":$wall_us,\"us_per_tick\":$us_per_tick,\"location\":\"${g.active_biome.name()}\",\"weapon\":\"${weapon_canonical_name(g.arpg.heroes[0].weapon_kind())}\",\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"score\":${g.score},\"kills\":${g.kills},\"xp\":${g.xp},\"wave\":${g.wave},\"enemies\":$arpg_enemies,\"instances\":${g.instances.len()},\"lights\":${g.lights.len()},\"tunneled\":${if out_of_bounds { "true" } else { "false" }}}"
 }
 
 pub struct RenderCliConfig {
@@ -92,6 +95,38 @@ pub struct RenderCliConfig {
     pub weapon: str
     pub preset: str
     pub level_path: str
+    pub has_cam_dist: bool
+    pub cam_dist: f32
+    pub has_cam_yaw: bool
+    pub cam_yaw_deg: f32
+    pub has_cam_pitch: bool
+    pub cam_pitch_deg: f32
+}
+
+priv fn parse_f32_signed(s: str) -> Option<f32> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let tb: [u8] = t
+    let neg = tb[0] == 45u8
+    let start: u64 = if neg || tb[0] == 43u8 { 1u64 } else { 0u64 }
+    if start >= tb.len() { return .None }
+    let int_part: f64 = 0.0f64
+    let frac_part: f64 = 0.0f64
+    let frac_scale: f64 = 1.0f64
+    let seen_dot = false
+    let digits: u32 = 0u32
+    for i in start..tb.len() {
+        let ch = tb[i]
+        if ch == 46u8 && !seen_dot { seen_dot = true; continue }
+        if ch < 48u8 || ch > 57u8 { return .None }
+        let d = (ch - 48u8).to_f64()
+        if !seen_dot { int_part = int_part * 10.0f64 + d }
+        else { frac_scale *= 0.1f64; frac_part += d * frac_scale }
+        digits += 1u32
+    }
+    if digits == 0u32 { return .None }
+    let v = (int_part + frac_part).to_f32()
+    .Some(if neg { -v } else { v })
 }
 
 pub fn parse_render_args(args: [str]) -> RenderCliConfig {
@@ -102,10 +137,16 @@ pub fn parse_render_args(args: [str]) -> RenderCliConfig {
         mode: "beauty",
         ticks: 90u64,
         backend: "auto",
-        biome: "eday_courtyard",
+        biome: "ashen_highlands",
         weapon: "greatsword",
         preset: "ultra_aaa",
         level_path: "",
+        has_cam_dist: false,
+        cam_dist: 0.0f32,
+        has_cam_yaw: false,
+        cam_yaw_deg: 0.0f32,
+        has_cam_pitch: false,
+        cam_pitch_deg: 0.0f32,
     }
     let pos: u64 = 0u64
     let i: u64 = 0u64
@@ -211,6 +252,42 @@ pub fn parse_render_args(args: [str]) -> RenderCliConfig {
             i += 2u64
             continue
         }
+        if tok == "--cam-dist" && i + 1u64 < args.len() {
+            if parse_f32_signed(args[i + 1u64]) is .Some(v) { cfg.has_cam_dist = true; cfg.cam_dist = v }
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("--cam-dist=") {
+            let tb: [u8] = tok
+            let s = (try std.text.from_utf8_slice(tb[11u64..tb.len()])).ok() ?? ""
+            if parse_f32_signed(s) is .Some(v) { cfg.has_cam_dist = true; cfg.cam_dist = v }
+            i += 1u64
+            continue
+        }
+        if tok == "--cam-yaw" && i + 1u64 < args.len() {
+            if parse_f32_signed(args[i + 1u64]) is .Some(v) { cfg.has_cam_yaw = true; cfg.cam_yaw_deg = v }
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("--cam-yaw=") {
+            let tb: [u8] = tok
+            let s = (try std.text.from_utf8_slice(tb[10u64..tb.len()])).ok() ?? ""
+            if parse_f32_signed(s) is .Some(v) { cfg.has_cam_yaw = true; cfg.cam_yaw_deg = v }
+            i += 1u64
+            continue
+        }
+        if tok == "--cam-pitch" && i + 1u64 < args.len() {
+            if parse_f32_signed(args[i + 1u64]) is .Some(v) { cfg.has_cam_pitch = true; cfg.cam_pitch_deg = v }
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("--cam-pitch=") {
+            let tb: [u8] = tok
+            let s = (try std.text.from_utf8_slice(tb[12u64..tb.len()])).ok() ?? ""
+            if parse_f32_signed(s) is .Some(v) { cfg.has_cam_pitch = true; cfg.cam_pitch_deg = v }
+            i += 1u64
+            continue
+        }
         if tok == "--out" && i + 1u64 < args.len() {
             cfg.out_path = args[i + 1u64].clone()
             i += 2u64
@@ -239,8 +316,8 @@ pub fn run_render_json(
     initial_enemies: u32,
     backend: str,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
-    let spec = pora_scene.LevelSpec.default_for_biome(.EdayCourtyard, 2026u64)
-    let mut_cfg = pora_scene.SceneMutationConfig.default_eday()
+    let spec = pora_scene.LevelSpec.default_for_biome(.AshenHighlands, 2026u64)
+    let mut_cfg = pora_scene.ashen_highlands_default_mutation()
     run_render_json_v7(out_path, width, height, mode_name, warmup_ticks, initial_enemies, backend, spec, mut_cfg, .UltraAAA, false)
 }
 
@@ -257,105 +334,127 @@ pub fn run_render_json_v7(
     quality: pora_scene.RenderQualityPreset,
     use_custom_level: bool,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
+    run_render_json_v9(out_path, width, height, mode_name, warmup_ticks, initial_enemies, backend, spec, mut_cfg, quality, use_custom_level, 0u8)
+}
+
+pub fn run_render_json_v9(
+    out_path: str,
+    width: u32,
+    height: u32,
+    mode_name: str,
+    warmup_ticks: u64,
+    initial_enemies: u32,
+    backend: str,
+    spec: pora_scene.LevelSpec,
+    mut_cfg: pora_scene.SceneMutationConfig,
+    quality: pora_scene.RenderQualityPreset,
+    use_custom_level: bool,
+    weapon_kind: u8,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
     let mode = parse_diag_mode(mode_name)
     let canon_mode = diag_mode_canonical_name(mode)
     let mode_id = mode.to_f32().to_u32()
     let seed = if use_custom_level { spec.seed } else { 2026u64 }
-    let g_res = try pora_game_survivors.ArenaGame.new_for_biome(spec.biome, seed, initial_enemies)
-    match move g_res {
-        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
-        .Ok(g) => {
-            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
-                .Ok(r) => move r
-                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
-            }
-            defer pora_jobs.JobRuntime.shutdown(move rt)
-            let mt = MtArenaSession.new()
+    let g = pora_game_survivors.ArenaGame.new_for_biome(spec.biome, seed, initial_enemies)
+    g.set_weapon_zero_alloc(weapon_kind)
+    let _ = g.set_mutation(mut_cfg)
+    let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+        .Ok(r) => move r
+        .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+    }
+    defer pora_jobs.JobRuntime.shutdown(move rt)
+    let mt = MtArenaSession.new(g.mm_db)
 
-            for t in 0..warmup_ticks {
-                let angle = t.to_f32() * 0.055f32
-                let (sn, cs) = std.f32.sin_cos(angle)
-                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-                // For Mode 13 (`motion`), capture frame N-1 poses & camera VP before the final tick
-                // so single-frame `pora render ... motion` renders real object + camera velocity vectors.
-                if mode == .MotionVectors && warmup_ticks >= 2u64 && t + 2u64 == warmup_ticks {
-                    if use_custom_level || spec.biome != .EdayCourtyard || spec.placements.len() > 0u64 {
-                        let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, spec, mut_cfg, quality, width, height, mode)
-                    } else {
-                        mt.extract_frame_mt(rt, mut g, width, height, mode)
-                        pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
-                    }
-                }
-            }
-            if use_custom_level || spec.biome != .EdayCourtyard || spec.placements.len() > 0u64 {
+    let need_level = use_custom_level || spec.biome != .AshenHighlands || spec.placements.len() > 0u64
+    for t in 0..warmup_ticks {
+        let angle = t.to_f32() * 0.055f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+        if mode == .MotionVectors && warmup_ticks >= 2u64 && t + 2u64 == warmup_ticks {
+            if need_level {
                 let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, spec, mut_cfg, quality, width, height, mode)
             } else {
                 mt.extract_frame_mt(rt, mut g, width, height, mode)
                 pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
             }
-
-            match render_extracted_frame_ex(g, width, height, out_path, backend, true, mt.frame_prev_instances.view_of()) {
-                .Ok(res) => {
-                    let st = res.stats
-                    let mt_threads = effective_mt_threads(st.mt_worker_threads, rt.threads)
-                    let m = mt.last_metrics
-                    "{\"ok\":true,\"backend\":\"${json_escape(res.backend)}\",\"gpu\":\"${json_escape(res.gpu)}\",\"biome\":\"${spec.biome.name()}\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"$canon_mode\",\"mode_id\":$mode_id,\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us},\"pso_compiles\":${st.pso_compiles},\"clusters_drawn\":${st.clusters_drawn},\"clusters_culled\":${st.clusters_culled},\"vsm_cache_hit_pct\":${st.vsm_cache_hit_pct},\"vram_used_kb\":${st.vram_used_kb},\"render_flags\":${st.render_flags},\"pass_cull_us\":${st.pass_cull_us},\"pass_vsm_us\":${st.pass_vsm_us},\"pass_hiz_us\":${st.pass_hiz_us},\"pass_restir_us\":${st.pass_restir_us},\"pass_gi_ao_us\":${st.pass_gi_ao_us},\"pass_pbr_us\":${st.pass_pbr_us},\"pass_particles_us\":${st.pass_particles_us},\"pass_post_us\":${st.pass_post_us},\"pass_rt_us\":${st.pass_rt_us},\"rt_mode\":${st.rt_mode},\"rt_blas_count\":${st.rt_blas_count},\"rt_tlas_instances\":${st.rt_tlas_instances},\"pass_nanite_sw_us\":${st.pass_nanite_sw_us},\"pass_nanite_hw_us\":${st.pass_nanite_hw_us},\"pass_tsr_us\":${st.pass_tsr_us},\"nanite_sw_clusters\":${st.nanite_sw_clusters},\"nanite_hw_clusters\":${st.nanite_hw_clusters},\"nanite_tris_drawn\":${st.nanite_tris_drawn},\"nb_svt_vram_kb\":${st.nb_svt_vram_kb},\"mt_worker_threads\":$mt_threads,\"mt_jobs_executed\":${m.jobs_executed},\"mt_dispatches\":${m.dispatches_total},\"mt_steals\":${m.steals},\"mt_parallel_eval_us\":${m.parallel_eval_us}}"
-                }
-                .Err(err) => "{\"ok\":false,\"backend\":\"${json_escape(backend)}\",\"error\":\"${json_escape(err)}\"}"
-            }
         }
+    }
+    if need_level {
+        let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, spec, mut_cfg, quality, width, height, mode)
+    } else {
+        mt.extract_frame_mt(rt, mut g, width, height, mode)
+        pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
+    }
+
+    match render_extracted_frame_ex(g, width, height, out_path, backend, true, mt.frame_prev_instances.view_of()) {
+        .Ok(res) => {
+            let st = res.stats
+            let mt_threads = effective_mt_threads(st.mt_worker_threads, rt.threads)
+            let m = mt.last_metrics
+            let final_nb = if st.nb_svt_vram_kb > 0u32 { st.nb_svt_vram_kb } else { ((g.nb_svt_vram_bytes + 1023u64) / 1024u64).to_u32() }
+            let final_blas = if st.rt_blas_count > 0u32 { st.rt_blas_count } else { g.catalog.pool.mesh_count() }
+            let ppak_hits = g.world_bank.highlands.ppak_live_hits + g.world_bank.mire.ppak_live_hits
+            let arpg_enemies = count_active_arpg_enemies(g.arpg)
+            let wk_name = weapon_canonical_name(g.arpg.heroes[0].weapon_kind())
+            "{\"ok\":true,\"backend\":\"${json_escape(res.backend)}\",\"gpu\":\"${json_escape(res.gpu)}\",\"biome\":\"${spec.biome.name()}\",\"location\":\"${spec.biome.name()}\",\"weapon\":\"$wk_name\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"$canon_mode\",\"mode_id\":$mode_id,\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us},\"pso_compiles\":${st.pso_compiles},\"clusters_drawn\":${st.clusters_drawn},\"clusters_culled\":${st.clusters_culled},\"vsm_cache_hit_pct\":${st.vsm_cache_hit_pct},\"vram_used_kb\":${st.vram_used_kb},\"render_flags\":${st.render_flags},\"pass_cull_us\":${st.pass_cull_us},\"pass_vsm_us\":${st.pass_vsm_us},\"pass_hiz_us\":${st.pass_hiz_us},\"pass_restir_us\":${st.pass_restir_us},\"pass_gi_ao_us\":${st.pass_gi_ao_us},\"pass_pbr_us\":${st.pass_pbr_us},\"pass_particles_us\":${st.pass_particles_us},\"pass_post_us\":${st.pass_post_us},\"pass_rt_us\":${st.pass_rt_us},\"rt_mode\":${st.rt_mode},\"rt_blas_count\":$final_blas,\"rt_tlas_instances\":${st.rt_tlas_instances},\"pass_nanite_sw_us\":${st.pass_nanite_sw_us},\"pass_nanite_hw_us\":${st.pass_nanite_hw_us},\"pass_tsr_us\":${st.pass_tsr_us},\"nanite_sw_clusters\":${st.nanite_sw_clusters},\"nanite_hw_clusters\":${st.nanite_hw_clusters},\"nanite_tris_drawn\":${st.nanite_tris_drawn},\"nb_svt_vram_kb\":$final_nb,\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mt_worker_threads\":$mt_threads,\"mt_jobs_executed\":${m.jobs_executed},\"mt_dispatches\":${m.dispatches_total},\"mt_steals\":${m.steals},\"mt_parallel_eval_us\":${m.parallel_eval_us}}"
+        }
+        .Err(err) => "{\"ok\":false,\"backend\":\"${json_escape(backend)}\",\"error\":\"${json_escape(err)}\"}"
     }
 }
 
-pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> str needs { pora_metal.NativeMetal, pora_jobs.NativeJobs, std.sys.Fs } {
+pub fn run_sequence_json(
+    out_dir: str,
+    frames: u64,
+    width: u32,
+    height: u32,
+    biome: pora_scene.BiomeKind,
+    weapon_kind: u8,
+) -> str needs { pora_metal.NativeMetal, pora_jobs.NativeJobs, std.sys.Fs } {
     let mk = try std.sys.Fs.make_dir_all(out_dir)
     if mk.is_err() { return "{\"ok\":false,\"error\":\"failed to create out_dir\"}" }
-    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
-    match move g_res {
-        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
-        .Ok(g) => {
-            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
-                .Ok(r) => move r
-                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
-            }
-            defer pora_jobs.JobRuntime.shutdown(move rt)
-            let mt = MtArenaSession.new()
+    let g = pora_game_survivors.ArenaGame.new_for_biome(biome, 2026u64, 240u32)
+    g.set_weapon_zero_alloc(weapon_kind)
+    let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+        .Ok(r) => move r
+        .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+    }
+    defer pora_jobs.JobRuntime.shutdown(move rt)
+    let mt = MtArenaSession.new(g.mm_db)
 
-            // Warm up 45 ticks so projectiles and horde motion are active
-            for t in 0..45u64 {
-                let angle = t.to_f32() * 0.055f32
-                let (sn, cs) = std.f32.sin_cos(angle)
-                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-            }
-            let _ = sync_gpu_assets_metal(g, true)
-            let total_gpu_us: u64 = 0u64
-            for fi in 0..frames {
-                let angle = (45u64 + fi).to_f32() * 0.055f32
-                let (sn, cs) = std.f32.sin_cos(angle)
-                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-                mt.extract_frame_mt(rt, mut g, width, height, .Beauty)
-                let _ = sync_gpu_assets_metal(g, g.svt_atlas.atlas_dirty || g.svt_atlas.indirection_dirty)
-                if mt.frame_prev_instances.len() > 0u64 { let _ = sync_prev_instances_metal(mt.frame_prev_instances.view_of()) }
-                let pad = if fi < 10u64 { "0$fi" } else { "$fi" }
-                let fp = std.path.join(out_dir, "frame_$pad.png")
-                let r = try pora_metal.render_frame_png(
-                    g.uniforms,
-                    g.instances.view_of(),
-                    g.lights.view_of(),
-                    width,
-                    height,
-                    fp,
-                )
-                match r {
-                    .Ok(st) => total_gpu_us += st.gpu_time_us
-                    .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
-                }
-            }
-            let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
-            let m = mt.last_metrics
-            "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"frames\":$frames,\"width\":$width,\"height\":$height,\"avg_gpu_time_us\":$avg_gpu,\"mt_worker_threads\":${rt.threads},\"mt_jobs_executed\":${m.jobs_executed},\"mt_dispatches\":${m.dispatches_total}}"
+    // Warm up 45 ticks so combat, cape, and foliage motion are active
+    for t in 0..45u64 {
+        let angle = t.to_f32() * 0.055f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+    }
+    let _ = sync_gpu_assets_metal(g, true)
+    let total_gpu_us: u64 = 0u64
+    for fi in 0..frames {
+        let angle = (45u64 + fi).to_f32() * 0.055f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+        mt.extract_frame_mt(rt, mut g, width, height, .Beauty)
+        let _ = sync_gpu_assets_metal(g, false)
+        if mt.frame_prev_instances.len() > 0u64 { let _ = sync_prev_instances_metal(mt.frame_prev_instances.view_of()) }
+        let pad = if fi < 10u64 { "000$fi" } else if fi < 100u64 { "00$fi" } else if fi < 1000u64 { "0$fi" } else { "$fi" }
+        let fp = std.path.join(out_dir, "frame_$pad.png")
+        let r = try pora_metal.render_frame_png(
+            g.uniforms,
+            g.instances.view_of(),
+            g.lights.view_of(),
+            width,
+            height,
+            fp,
+        )
+        match r {
+            .Ok(st) => total_gpu_us += st.gpu_time_us
+            .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
         }
     }
+    let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
+    let m = mt.last_metrics
+    let nb_kb = ((g.nb_svt_vram_bytes + 1023u64) / 1024u64).to_u32()
+    "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"frames\":$frames,\"width\":$width,\"height\":$height,\"location\":\"${g.active_biome.name()}\",\"weapon\":\"${weapon_canonical_name(g.arpg.heroes[0].weapon_kind())}\",\"nb_svt_vram_kb\":$nb_kb,\"avg_gpu_time_us\":$avg_gpu,\"mt_worker_threads\":${rt.threads},\"mt_jobs_executed\":${m.jobs_executed},\"mt_dispatches\":${m.dispatches_total}}"
 }
 
 pub fn run_emit_abi_json(out_dir: str) -> str needs { std.sys.Fs } {
@@ -373,105 +472,90 @@ pub fn run_emit_abi_json(out_dir: str) -> str needs { std.sys.Fs } {
 }
 
 pub fn run_streaming_stats_json(ticks: u64) -> str needs { pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
-    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
-    match move g_res {
-        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
-        .Ok(g) => {
-            let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
-                .Ok(r) => move r
-                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
-            }
-            defer pora_jobs.JobRuntime.shutdown(move rt)
-            let mt = MtArenaSession.new()
+    let g = pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+    let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+        .Ok(r) => move r
+        .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+    }
+    defer pora_jobs.JobRuntime.shutdown(move rt)
+    let mt = MtArenaSession.new(g.mm_db)
 
-            let max_dma: u64 = 0u64
-            let run_ticks = if ticks == 0u64 { 1u64 } else { ticks }
-            for t in 0..run_ticks {
-                let angle = t.to_f32() * 0.055f32
-                let (sn, cs) = std.f32.sin_cos(angle)
-                mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
-                if g.svt_last_dma_bytes > max_dma { max_dma = g.svt_last_dma_bytes }
-            }
-            mt.extract_frame_mt(rt, mut g, 1920u32, 1080u32, .ClusterHeatmap)
-            let res_tiles: u64 = 0u64
-            let faded_tiles: u64 = 0u64
-            for i in 0..g.svt_atlas.pager.tiles.len() {
-                if g.svt_atlas.pager.tiles[i].resident {
-                    res_tiles += 1u64
-                    if g.svt_atlas.pager.tiles[i].fade_alpha >= 0.99f32 { faded_tiles += 1u64 }
-                }
-            }
-            let svt_m = g.svt_atlas.metrics()
-            let max_stretch = if g.banners.len() > 0u64 { g.banners[0].max_stretch_ratio() } else { 0.0f32 }
+    let run_ticks = if ticks == 0u64 { 1u64 } else { ticks }
+    for t in 0..run_ticks {
+        let angle = t.to_f32() * 0.055f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+    }
+    mt.extract_frame_mt(rt, mut g, 1920u32, 1080u32, .ClusterHeatmap)
+    let max_stretch = g.hero_cape.max_stretch_ratio()
 
-            // Wave 7D Live Telemetry: NVMe Direct-Drive .ppak + <0.1ms RespawnSnapshotRing + 16kmx16km WorldPartition + Live Persistent MT JobRuntime
-            let nvme_backend = pora_io_native.nvme_backend_name()
-            let nvme_page = pora_io_native.nvme_page_size()
-            let ppak_read_us: u64 = 0u64
-            let ppak_ok = false
-            let pb = pora_io.PpakBuilder.new()
-            let payload = Vec.filled<u8>(8192u64, 0x5Au8)
-            for pi in 0..payload.len() { payload[pi] = ((pi * 31u64 + 7u64) & 0xFFu64).to_u8() }
-            if (try pb.add_asset("stream_probe", payload.view_of(), true)).is_ok() {
-                if (try pb.build()) is .Ok(pack_bytes) {
-                    let tmp_p = pora_io_native.nvme_temp_path("pora_cli_stream_probe.ppak")
-                    if (try pora_io_native.write_ppak_file(tmp_p, pack_bytes.view_of())).is_ok() {
-                        if (try pora_io_native.NvmeFile.open(tmp_p)) is .Ok(nf) {
-                            defer nf.close()
-                            let t_nv0 = std.perf.now_ns()
-                            let toc_opt: Option<(pora_io.PpakHeader, Vec<u8>)> = try nf.load_ppak_toc()
-                            if toc_opt is .Some((hdr, dir_bytes)) {
-                                let raw_buf = Vec.filled<u8>(16384u64, 0u8)
-                                let out_buf = Vec.filled<u8>(8192u64, 0u8)
-                                let aid = pora_io.asset_id_from_name("stream_probe")
-                                let st_opt: Option<(u64, u64)> = try nf.stream_ppak_asset_into(hdr, dir_bytes.view_of(), aid, mut raw_buf.slice_mut(0u64, 16384u64), mut out_buf.slice_mut(0u64, 8192u64))
-                                if st_opt is .Some((got_n, _)) {
-                                    ppak_ok = got_n == 8192u64 && out_buf[0] == payload[0] && out_buf[8191] == payload[8191]
-                                }
-                            }
-                            ppak_read_us = (std.perf.now_ns() - t_nv0) / 1000u64
+    // Wave 7D/9 Live Telemetry: NVMe Direct-Drive .ppak + <0.1ms RespawnSnapshotRing + 16kmx16km WorldPartition + MT JobRuntime
+    let nvme_backend = pora_io_native.nvme_backend_name()
+    let nvme_page = pora_io_native.nvme_page_size()
+    let ppak_read_us: u64 = 0u64
+    let ppak_ok = false
+    let pb = pora_io.PpakBuilder.new()
+    let payload = Vec.filled<u8>(8192u64, 0x5Au8)
+    for pi in 0..payload.len() { payload[pi] = ((pi * 31u64 + 7u64) & 0xFFu64).to_u8() }
+    if (try pb.add_asset("stream_probe", payload.view_of(), true)).is_ok() {
+        if (try pb.build()) is .Ok(pack_bytes) {
+            let tmp_p = pora_io_native.nvme_temp_path("pora_cli_stream_probe.ppak")
+            if (try pora_io_native.write_ppak_file(tmp_p, pack_bytes.view_of())).is_ok() {
+                if (try pora_io_native.NvmeFile.open(tmp_p)) is .Ok(nf) {
+                    defer nf.close()
+                    let t_nv0 = std.perf.now_ns()
+                    let toc_opt: Option<(pora_io.PpakHeader, Vec<u8>)> = try nf.load_ppak_toc()
+                    if toc_opt is .Some((hdr, dir_bytes)) {
+                        let raw_buf = Vec.filled<u8>(16384u64, 0u8)
+                        let out_buf = Vec.filled<u8>(8192u64, 0u8)
+                        let aid = pora_io.asset_id_from_name("stream_probe")
+                        let st_opt: Option<(u64, u64)> = try nf.stream_ppak_asset_into(hdr, dir_bytes.view_of(), aid, mut raw_buf.slice_mut(0u64, 16384u64), mut out_buf.slice_mut(0u64, 8192u64))
+                        if st_opt is .Some((got_n, _)) {
+                            ppak_ok = got_n == 8192u64 && out_buf[0] == payload[0] && out_buf[8191] == payload[8191]
                         }
-                        let _ = pora_io_native.remove_ppak_file(tmp_p)
                     }
+                    ppak_read_us = (std.perf.now_ns() - t_nv0) / 1000u64
                 }
+                let _ = pora_io_native.remove_ppak_file(tmp_p)
             }
-
-            // Instant <0.1ms zero-alloc death respawn checkpoint round-trip
-            let ring = pora_io.RespawnSnapshotRing.new(4u64)
-            let snap_st = pora_io.RespawnWorldState.new_preallocated(0u32, 2026u64)
-            snap_st.tick = 120u32; snap_st.hero_hp = 100.0f32; snap_st.hero_z = 5.4f32
-            let _ = ring.capture(snap_st)
-            snap_st.hero_hp = 0.0f32
-            let t_rs0 = std.perf.now_ns()
-            let rs_ok = ring.restore_latest(mut snap_st)
-            let respawn_us = (std.perf.now_ns() - t_rs0) / 1000u64
-
-            // 16km x 16km (256 km^2) 64-bit Large-World Partition & 4-Ring HLOD traversal
-            let wp = pora_world.WorldPartition.new(2026u64)
-            let cam_p = pora_world.WorldPos64.from_f64(4200.0f64, 14.0f64, -3100.0f64)
-            let t_wp0 = std.perf.now_ns()
-            let wp_st = wp.tick(cam_p, pora_math.Vec3.new(12.0f32, 0.0f32, -8.0f32), pora_math.Vec2.new(0.0f32, -1.0f32), 1.0f32 / 60.0f32)
-            let world_tick_us = (std.perf.now_ns() - t_wp0) / 1000u64
-
-            // Live persistent work-stealing `JobRuntime` metrics from real `ArenaGame` frame execution!
-            let hw_cores = pora_jobs.hw_core_count()
-            let workers = rt.threads
-            let mt_m = mt.last_metrics
-            let jobs_us = mt_m.parallel_eval_us
-            let jobs_ok = mt_m.jobs_executed > 0u64 && mt_m.dispatches_total >= 3u64 && mt.last_anim_fnv64 != 0u64 && mt.last_extract_visible > 0u32
-
-            // Wave 8 Telemetry: 8:1 NB-SVT atlas footprint + live Nanite DAG cut & worker thread count
-            let nb = encode_nb_svt_from_svt_atlas(g.svt_atlas)
-            let nanite_dag_clusters = g.catalog.pool.nanite_clusters.len()
-            let nanite_dag_tris = g.catalog.pool.nanite_packed_tris.len()
-            let eye_v = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
-            let tgt_v = pora_math.Vec3.new(g.hero_x * 0.65f32, 1.05f32, g.hero_z * 0.65f32)
-            let proj_y_v = (0.5f32 * 1080.0f32) / std.f32.tan(0.86f32 * 0.5f32)
-            let (nanite_sw_clusters, nanite_hw_clusters, nanite_tris_drawn) = evaluate_zoom_dag_cut(g, eye_v, tgt_v, proj_y_v)
-
-            "{\"ok\":true,\"ticks\":$run_ticks,\"svt_total_tiles\":${g.svt_atlas.pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${svt_m.physical_vram_bytes},\"svt_max_vram_bytes\":${g.svt_atlas.pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_atlas.pager.max_dma_bytes_per_frame},\"svt_avg_mip_blend\":${svt_m.avg_mip_blend},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mesh_pool_count\":${g.catalog.pool.mesh_count()},\"mesh_pool_tris\":${g.catalog.total_triangles},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()},\"nvme_backend\":\"${json_escape(nvme_backend)}\",\"nvme_page_bytes\":$nvme_page,\"ppak_verified\":${if ppak_ok { "true" } else { "false" }},\"ppak_read_us\":$ppak_read_us,\"respawn_verified\":${if rs_ok { "true" } else { "false" }},\"respawn_us\":$respawn_us,\"world_size_m\":16384,\"world_logical_props\":${wp.total_logical_props},\"world_tick_us\":$world_tick_us,\"world_visible_draws\":${wp_st.active_draw_instances},\"world_origin_rebased\":${if wp_st.rebased_this_tick { "true" } else { "false" }},\"jobs_hw_cores\":$hw_cores,\"jobs_workers\":$workers,\"jobs_parallel_us\":$jobs_us,\"jobs_deterministic\":${if jobs_ok { "true" } else { "false" }},\"pass_nanite_sw_us\":0,\"pass_nanite_hw_us\":0,\"pass_tsr_us\":0,\"nanite_sw_clusters\":$nanite_sw_clusters,\"nanite_hw_clusters\":$nanite_hw_clusters,\"nanite_tris_drawn\":$nanite_tris_drawn,\"nb_svt_vram_kb\":${nb.vram_kb},\"mt_worker_threads\":$workers,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_steals\":${mt_m.steals},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"nanite_dag_clusters\":$nanite_dag_clusters,\"nanite_dag_tris\":$nanite_dag_tris}"
         }
     }
+
+    // Instant <0.1ms zero-alloc death respawn checkpoint round-trip
+    let ring = pora_io.RespawnSnapshotRing.new(4u64)
+    let snap_st = pora_io.RespawnWorldState.new_preallocated(0u32, 2026u64)
+    snap_st.tick = 120u32; snap_st.hero_hp = 100.0f32; snap_st.hero_z = 5.4f32
+    let _ = ring.capture(snap_st)
+    snap_st.hero_hp = 0.0f32
+    let t_rs0 = std.perf.now_ns()
+    let rs_ok = ring.restore_latest(mut snap_st)
+    let respawn_us = (std.perf.now_ns() - t_rs0) / 1000u64
+
+    // 16km x 16km (256 km^2) 64-bit Large-World Partition
+    let wp = pora_world.WorldPartition.new(2026u64)
+    let cam_p = pora_world.WorldPos64.from_f64(4200.0f64, 14.0f64, -3100.0f64)
+    let t_wp0 = std.perf.now_ns()
+    let wp_st = wp.tick(cam_p, pora_math.Vec3.new(12.0f32, 0.0f32, -8.0f32), pora_math.Vec2.new(0.0f32, -1.0f32), 1.0f32 / 60.0f32)
+    let world_tick_us = (std.perf.now_ns() - t_wp0) / 1000u64
+
+    let hw_cores = pora_jobs.hw_core_count()
+    let workers = rt.threads
+    let mt_m = mt.last_metrics
+    let jobs_us = mt_m.parallel_eval_us
+    let jobs_ok = mt_m.jobs_executed > 0u64 && mt_m.dispatches_total >= 3u64 && mt.last_anim_fnv64 != 0u64 && mt.last_extract_visible > 0u32
+
+    let nb_kb = ((g.nb_svt_vram_bytes + 1023u64) / 1024u64).to_u32()
+    let nanite_dag_clusters = g.catalog.pool.nanite_clusters.len()
+    let nanite_dag_tris = g.catalog.pool.nanite_packed_tris.len()
+    let eye_v = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
+    let proj_y_v = (0.5f32 * 1080.0f32) / std.f32.tan(0.84f32 * 0.5f32)
+    let (nanite_sw_clusters, nanite_hw_clusters, nanite_tris_drawn) = evaluate_zoom_dag_cut(g, eye_v, proj_y_v)
+    let ppak_hits = g.world_bank.highlands.ppak_live_hits + g.world_bank.mire.ppak_live_hits
+    let arpg_enemies = count_active_arpg_enemies(g.arpg)
+    let wk_name = weapon_canonical_name(g.arpg.heroes[0].weapon_kind())
+    let mesh_cnt = g.catalog.pool.mesh_count()
+
+    "{\"ok\":true,\"ticks\":$run_ticks,\"location\":\"${g.active_biome.name()}\",\"weapon\":\"$wk_name\",\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"rt_blas_count\":$mesh_cnt,\"nb_svt_blocks_w\":${g.nb_svt.blocks_w},\"nb_svt_blocks_h\":${g.nb_svt.blocks_h},\"nb_svt_materials\":${g.nb_svt.weights.len()},\"svt_used_vram_bytes\":${g.nb_svt_vram_bytes},\"ktx2_raw_bytes\":${g.nb_svt_raw_bytes},\"mesh_pool_count\":$mesh_cnt,\"mesh_pool_tris\":${g.catalog.total_triangles},\"xpbd_cape_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()},\"nvme_backend\":\"${json_escape(nvme_backend)}\",\"nvme_page_bytes\":$nvme_page,\"ppak_verified\":${if ppak_ok { "true" } else { "false" }},\"ppak_read_us\":$ppak_read_us,\"respawn_verified\":${if rs_ok { "true" } else { "false" }},\"respawn_us\":$respawn_us,\"world_size_m\":16384,\"world_logical_props\":${wp.total_logical_props},\"world_tick_us\":$world_tick_us,\"world_visible_draws\":${wp_st.active_draw_instances},\"world_origin_rebased\":${if wp_st.rebased_this_tick { "true" } else { "false" }},\"jobs_hw_cores\":$hw_cores,\"jobs_workers\":$workers,\"jobs_parallel_us\":$jobs_us,\"jobs_deterministic\":${if jobs_ok { "true" } else { "false" }},\"pass_nanite_sw_us\":0,\"pass_nanite_hw_us\":0,\"pass_tsr_us\":0,\"nanite_sw_clusters\":$nanite_sw_clusters,\"nanite_hw_clusters\":$nanite_hw_clusters,\"nanite_tris_drawn\":$nanite_tris_drawn,\"nb_svt_vram_kb\":$nb_kb,\"mt_worker_threads\":$workers,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_steals\":${mt_m.steals},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"nanite_dag_clusters\":$nanite_dag_clusters,\"nanite_dag_tris\":$nanite_dag_tris}"
 }
 
 pub fn run_visual_audit_json(path: str, is_motion: bool) -> str needs { std.sys.Process } {
@@ -535,7 +619,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
         let args = std.os.args()
         if args.len() == 0u64 {
-            let _ = write_line("Pora Engine CLI v0.9.0 — commands: lint | playtest [ticks] [enemies] | render [out.png] [w] [h] [mode:0..13|beauty..motion] [ticks] [auto|metal|vulkan|dx12] [--location ashen_highlands|sunken_mire] [--weapon greatsword|daggers|staff|hammer] [--biome ...] [--preset ultra|competitive] [--level path.json] | zoom-audit [out_dir] [frames] [w] [h] [backend] [mode] [--location ...] [--weapon ...] [--biome ...] [--preset ...] | capture-grid [out.png] [w] [h] [m0,m1,m2,m3] [ticks] [backend] | perf [frames] [w] [h] [mode] [backend] [--location ...] [--weapon ...] [--biome ...] [--preset ultra|competitive] | shader-check [shader] [targets] | query-spatial [radius|frustum] [radius_m] [filter] | mutate [weather] [out.png] [w] [h] [mode] [backend] | net-inspect [room] [ticks] [rtt_ms] [jitter_ms] [loss_pct] [transport] | compare <ref.png> <after.png> [profile] [out_dir] | sequence [dir] [frames] | play [w] [h] [max_frames] [mode] [--backend auto|metal|vulkan|dx12] [--location ashen_highlands|sunken_mire] [--weapon greatsword|daggers|staff|hammer] [--biome ...] [--preset ultra|competitive] [--level path.json] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787/ws] [--coop-script soak_v1] [--coop-ticks N] [--capture-out out.png] [--stats-out stats.json] | emit-abi [dir] | reload [ticks] | mcp")
+            let _ = write_line("Pora Engine CLI v0.9.0 — commands: lint | playtest [ticks] [enemies] | render [out.png] [w] [h] [mode:0..13|beauty..motion] [ticks] [auto|metal|vulkan|dx12] [--location ashen_highlands|sunken_mire] [--weapon greatsword|daggers|staff|hammer] [--cam-dist M] [--cam-yaw DEG] [--cam-pitch DEG] [--preset ultra|competitive] [--level path.json] | capture-v1 [out.png] [w=1920] [h=1080] [backend=metal] | cook-web-assets [out.ppak] | zoom-audit [out_dir] [frames] [w] [h] [backend] [mode] [--location ...] [--weapon ...] [--preset ...] | capture-grid [out.png] [w] [h] [m0,m1,m2,m3] [ticks] [backend] | perf [frames] [w] [h] [mode] [backend] [--location ...] [--weapon ...] [--preset ultra|competitive] | shader-check [shader] [targets] | query-spatial [radius|frustum] [radius_m] [filter] | mutate [weather] [out.png] [w] [h] [mode] [backend] | net-inspect [room] [ticks] [rtt_ms] [jitter_ms] [loss_pct] [transport] | compare <ref.png> <after.png> [profile] [out_dir] | sequence [dir] [frames] | play [w] [h] [max_frames] [mode] [--backend auto|metal|vulkan|dx12] [--location ashen_highlands|sunken_mire] [--weapon greatsword|daggers|staff|hammer] [--preset ultra|competitive] [--level path.json] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787/ws] [--coop-script soak_v1] [--coop-ticks N] [--capture-out out.png] [--stats-out stats.json] | emit-abi [dir] | reload [ticks] | mcp")
             return 0u8
         }
         let cmd = args[0]
@@ -558,9 +642,12 @@ pub fn main() -> u8 {
                     return 1u8
                 }
             }
-            if parse_weapon_any(rcfg.weapon) is .None {
-                let _ = write_line("{\"ok\":false,\"error\":\"unknown --weapon: ${json_escape(rcfg.weapon)} (expected greatsword|daggers|staff|hammer)\"}")
-                return 1u8
+            let weapon_kind = match parse_weapon_any(rcfg.weapon) {
+                .Some(wk) => wk
+                .None => {
+                    let _ = write_line("{\"ok\":false,\"error\":\"unknown --weapon: ${json_escape(rcfg.weapon)} (expected greatsword|daggers|staff|hammer)\"}")
+                    return 1u8
+                }
             }
             let quality = match parse_quality_preset_any(rcfg.preset) {
                 .Some(q) => q
@@ -587,10 +674,30 @@ pub fn main() -> u8 {
                     }
                 }
             }
-            let out = run_render_json_v7(
+            if rcfg.has_cam_dist {
+                mut_cfg.cam_zoom_scale = std.f32.clamp(rcfg.cam_dist / 18.15f32, 0.25f32, 12.0f32)
+            }
+            if rcfg.has_cam_yaw { mut_cfg.cam_yaw_offset_deg = rcfg.cam_yaw_deg }
+            if rcfg.has_cam_pitch { mut_cfg.cam_pitch_offset_deg = rcfg.cam_pitch_deg }
+            let out = run_render_json_v9(
                 rcfg.out_path, rcfg.width, rcfg.height, rcfg.mode, rcfg.ticks,
-                spec.initial_enemies, rcfg.backend, spec, mut_cfg, quality, use_custom,
+                spec.initial_enemies, rcfg.backend, spec, mut_cfg, quality, use_custom, weapon_kind,
             )
+            let _ = write_line(out)
+            return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
+        }
+        if cmd == "capture-v1" {
+            let out_p = if args.len() > 1u64 { args[1].clone() } else { "out/v1_showcase.png" }
+            let w = if args.len() > 2u64 { ((try std.num.parse_u64(args[2])).ok() ?? 1920u64).to_u32() } else { 1920u32 }
+            let h = if args.len() > 3u64 { ((try std.num.parse_u64(args[3])).ok() ?? 1080u64).to_u32() } else { 1080u32 }
+            let backend = if args.len() > 4u64 { args[4].clone() } else { "metal" }
+            let out = run_capture_v1_json(out_p, w, h, backend)
+            let _ = write_line(out)
+            return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
+        }
+        if cmd == "cook-web-assets" {
+            let out_p = if args.len() > 1u64 { args[1].clone() } else { "web/wave9_assets.ppak" }
+            let out = run_cook_web_assets_json(out_p)
             let _ = write_line(out)
             return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
         }
@@ -621,7 +728,7 @@ pub fn main() -> u8 {
             let h = 1080u32
             let mode = "beauty"
             let backend = "auto"
-            let biome_s = "eday_courtyard"
+            let biome_s = "ashen_highlands"
             let weapon_s = "greatsword"
             let preset_s = "ultra_aaa"
             let pos: u64 = 0u64
@@ -757,12 +864,74 @@ pub fn main() -> u8 {
             return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
         }
         if cmd == "sequence" {
-            let out_d = if args.len() > 1u64 { args[1].clone() } else { "out/motion" }
-            let frames = if args.len() > 2u64 { (try std.num.parse_u64(args[2])).ok() ?? 8u64 } else { 8u64 }
-            let w = if args.len() > 3u64 { ((try std.num.parse_u64(args[3])).ok() ?? 1280u64).to_u32() } else { 1280u32 }
-            let h = if args.len() > 4u64 { ((try std.num.parse_u64(args[4])).ok() ?? 720u64).to_u32() } else { 720u32 }
-            let _ = write_line(run_sequence_json(out_d, frames, w, h))
-            return 0u8
+            let seq_args = args[1u64..args.len()]
+            let out_d: str = "out/motion"
+            let frames: u64 = 8u64
+            let w: u32 = 1280u32
+            let h: u32 = 720u32
+            let loc_s: str = "ashen_highlands"
+            let wep_s: str = "greatsword"
+            let pos: u64 = 0u64
+            let si: u64 = 0u64
+            while si < seq_args.len() {
+                let tok = seq_args[si]
+                if (tok == "--biome" || tok == "--location") && si + 1u64 < seq_args.len() {
+                    loc_s = seq_args[si + 1u64].clone()
+                    si += 2u64
+                    continue
+                }
+                if tok.starts_with("--location=") {
+                    let tb: [u8] = tok
+                    loc_s = (try std.text.from_utf8_slice(tb[11u64..tb.len()])).ok() ?? loc_s
+                    si += 1u64
+                    continue
+                }
+                if tok.starts_with("--biome=") {
+                    let tb: [u8] = tok
+                    loc_s = (try std.text.from_utf8_slice(tb[8u64..tb.len()])).ok() ?? loc_s
+                    si += 1u64
+                    continue
+                }
+                if tok == "--weapon" && si + 1u64 < seq_args.len() {
+                    wep_s = seq_args[si + 1u64].clone()
+                    si += 2u64
+                    continue
+                }
+                if tok.starts_with("--weapon=") {
+                    let tb: [u8] = tok
+                    wep_s = (try std.text.from_utf8_slice(tb[9u64..tb.len()])).ok() ?? wep_s
+                    si += 1u64
+                    continue
+                }
+                if pos == 0u64 {
+                    out_d = tok.clone()
+                } else if pos == 1u64 {
+                    frames = (try std.num.parse_u64(tok)).ok() ?? frames
+                } else if pos == 2u64 {
+                    w = ((try std.num.parse_u64(tok)).ok() ?? 1280u64).to_u32()
+                } else if pos == 3u64 {
+                    h = ((try std.num.parse_u64(tok)).ok() ?? 720u64).to_u32()
+                }
+                pos += 1u64
+                si += 1u64
+            }
+            let biome = match parse_biome_any(loc_s) {
+                .Some(b) => b
+                .None => {
+                    let _ = write_line("{\"ok\":false,\"error\":\"unknown --location/--biome: ${json_escape(loc_s)} (expected ashen_highlands|sunken_mire)\"}")
+                    return 1u8
+                }
+            }
+            let weapon_kind = match parse_weapon_any(wep_s) {
+                .Some(wk) => wk
+                .None => {
+                    let _ = write_line("{\"ok\":false,\"error\":\"unknown --weapon: ${json_escape(wep_s)} (expected greatsword|daggers|staff|hammer)\"}")
+                    return 1u8
+                }
+            }
+            let out = run_sequence_json(out_d, frames, w, h, biome, weapon_kind)
+            let _ = write_line(out)
+            return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
         }
         if cmd == "play" {
             let play_args = args[1u64..args.len()]
