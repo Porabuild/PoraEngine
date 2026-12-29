@@ -85,7 +85,6 @@ float3 rt_reconstruct_normal(
     if (len_n < 1e-6) return float3(0.0, 1.0, 0.0);
     n /= len_n;
     if (dot(n, u.camera_pos_time.xyz - center_p) < 0.0) n = -n;
-    if (abs(center_p.y) < 0.14 && n.y > 0.80) return float3(0.0, 1.0, 0.0);
     return n;
 }
 
@@ -143,9 +142,9 @@ float trace_sdf_sun_shadow(float3 origin, float3 sunL, uint occ_cnt) {
     if (occ_cnt == 0u) return 1.0;
     float vis = 1.0;
     float t = 0.16;
-    const float t_max = 24.0;
+    const float t_max = 48.0;
     const float k_soft = 11.0;
-    for (uint s = 0u; s < 10u; s++) {
+    for (uint s = 0u; s < 14u; s++) {
         float3 sp = origin + sunL * t;
         int hidx = -1;
         float d = eval_scene_sdf(sp, occ_cnt, hidx);
@@ -219,17 +218,17 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
         rt_shadow = trace_sdf_sun_shadow(P + N * 0.07 + sunL * 0.07, sunL, occ_cnt) * sun_facing;
     }
 
-    // 2. Ray-Traced Glossy Reflection (Cone-Traced SDF + Floor Plane + Prev-HDR Tint + Point-Light Glints)
+    // 2. Ray-Traced Glossy Reflection (Cone-Traced SDF + Open-World Water/Wet Plane + Prev-HDR Tint + Point-Light Glints)
     float3 refl_origin = P + N * 0.08;
     float t = 0.18;
-    const float t_max = 28.0;
+    const float t_max = 84.0;
     float hit_cov = 0.0;
     int hit_idx = -1;
     float hit_t = t_max;
     float3 hit_p = refl_origin + R * t_max;
 
     if (occ_cnt > 0u) {
-        for (uint s = 0u; s < 12u; s++) {
+        for (uint s = 0u; s < 18u; s++) {
             float3 sp = refl_origin + R * t;
             int hidx = -1;
             float d = eval_scene_sdf(sp, occ_cnt, hidx);
@@ -250,14 +249,16 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // Also intersect horizontal courtyard basalt plane y = 0 when reflecting downward
+    // Intersect open-world water/wet-basin horizon plane y = 0.0 across [-256m, +256m]^2
     bool hit_floor = false;
     if (R.y < -0.015 && refl_origin.y > 0.08) {
         float tf = -refl_origin.y / R.y;
         if (tf > 0.12 && tf < hit_t && tf < t_max) {
             float3 fp = refl_origin + R * tf;
-            if (abs(fp.x) < 36.0 && abs(fp.z) < 36.0) {
-                float fcov = (1.0 - smoothstep(-0.06, -0.015, R.y));
+            float basin_edge = max(abs(fp.x), abs(fp.z));
+            if (basin_edge < 256.0) {
+                float edge_fade = 1.0 - smoothstep(180.0, 256.0, basin_edge);
+                float fcov = (1.0 - smoothstep(-0.06, -0.015, R.y)) * edge_fade;
                 if (fcov > hit_cov) {
                     hit_cov = fcov;
                     hit_floor = true;
@@ -299,9 +300,9 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
                 hit_albedo = lerp(float3(0.12, 0.12, 0.14), float3(0.26, 0.25, 0.27), grime);
             }
         } else {
-            // Wet basalt courtyard floor reflection
-            float checker = sin(hit_p.x * 1.8) * cos(hit_p.z * 1.8) * 0.12 + 0.88;
-            hit_albedo = float3(0.10, 0.11, 0.14) * checker;
+            // Open-world dark obsidian-water / wet-shore reflection
+            float wave = sin(hit_p.x * 0.42 + hit_p.z * 0.31) * cos(hit_p.z * 0.37) * 0.08 + 0.92;
+            hit_albedo = float3(0.032, 0.068, 0.085) * wave;
         }
 
         float ndl = max(dot(hit_n, sunL), 0.0);
@@ -342,7 +343,7 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
             }
         }
 
-        float fog_t = saturate(1.0 - exp(-hit_t * 0.028));
+        float fog_t = saturate(1.0 - exp(-hit_t * 0.012));
         float3 surf_col = lerp(hit_rad, sky_col, fog_t);
         rt_refl = lerp(sky_col, surf_col, hit_cov);
     }

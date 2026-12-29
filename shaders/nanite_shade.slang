@@ -340,6 +340,7 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
     float mesh_id_f = inst.scale_mesh.w;
 
     // 3. Per-Pixel Object + Camera Motion Vector (`RGBA16F`: mv_u, mv_v, reactive, disocclusion)
+    float reactive_base = saturate(emissive * 0.25 + flash * 0.90);
     float2 mv = float2(0.0, 0.0);
     if (want_motion) {
         float4 curr_unlit_clip = u0 * bary.x + u1 * bary.y + u2 * bary.z;
@@ -372,8 +373,13 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
         } else {
             disocc = 1.0;
         }
-        float reactive = saturate(emissive * 0.25 + flash * 0.90);
-        motion_out.Store(tid.xy, float4(mv.x, mv.y, reactive, disocc));
+        // Delay motion_out store slightly until MAT_SHADE_LOOT_BEAM flag is decoded? No: pre-tag VFX meshes too,
+        // and rewrite with final reactive mask right after NB-SVT decode when shade_flags requests it!
+        uint mid_mv = (uint)round(max(mesh_id_f, 0.0));
+        float reactive_mv = (mid_mv == W9_MESH_ID_HERO_AURA_RUNE_RING || mid_mv == W9_MESH_ID_LOOT_DROP_RELIC || mid_mv == W9_MESH_ID_PROJECTILE_SPELL_ORB)
+            ? max(reactive_base, 0.85)
+            : reactive_base;
+        motion_out.Store(tid.xy, float4(mv.x, mv.y, reactive_mv, disocc));
     }
 
     // 4. Early-Exit Authentic Wave 8 Nanite Diagnostic Modes (`5`, `11`, `12`, `13`)
@@ -417,36 +423,118 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    // 5. Open MIT 8:1 Neural-Block SVT (`NB-SVT`) On-GPU Micro-MLP Decoder (`PORA_FLAG_NB_SVT`)
-    bool is_floor_mesh = (mesh_id_f > 4.5 && mesh_id_f < 5.5);
-    float2 v_uv_raw = is_floor_mesh ? (world_pos.xz * 0.125) : surf_uv;
+    // 5. Open MIT 8:1 Neural-Block SVT (`NB-SVT`) 4x4 16-Material Tile Decoder & Wave 9 Shading Flags
+    //    (ZERO extra storage buffers — stays strictly 8/8 WebGPU Core safe!)
+    uint mid_u = (uint)round(max(mesh_id_f, 0.0));
+    bool is_terrain_mesh = (mid_u <= W9_MESH_ID_TERRAIN_MIRE_CORE);
+    bool is_water_mesh = (mid_u == W9_MESH_ID_WATER_SURFACE_PLANE);
+    float2 v_uv_raw = is_terrain_mesh ? (world_pos.xz * 0.14) : (is_water_mesh ? (world_pos.xz * 0.09) : surf_uv);
 
     float nb_svt_active = 0.0;
     uint nb_mat_diag = 0u;
+    uint shade_flags = 0u;
+    float3 geom_N = N;
+    float3 aniso_T = float3(1.0, 0.0, 0.0);
+    float3 aniso_B = float3(0.0, 0.0, 1.0);
+    bool has_tangent = false;
+
     if ((flags & PORA_FLAG_NB_SVT) != 0u && nb_weights_u.atlas_dims.x > 0u && nb_weights_u.atlas_dims.y > 0u) {
         uint bw = nb_weights_u.atlas_dims.x;
         uint bh = nb_weights_u.atlas_dims.y;
         uint tex_w = bw * 4u;
         uint tex_h = bh * 4u;
-        float2 v_uv = frac(v_uv_raw + float2(1e-4, 1e-4));
-        uint tx = min((uint)(v_uv.x * (float)tex_w), tex_w - 1u);
-        uint ty = min((uint)(v_uv.y * (float)tex_h), tex_h - 1u);
-        NbSvtBlockGpu blk = nb_svt_blocks[(ty >> 2u) * bw + (tx >> 2u)];
-        uint mat_id = (blk.pbr_mlp_meta >> 24u) & 0xFu;
         uint w_cnt = max(nb_weights_u.atlas_dims.z, 1u);
-        NbSvtWeightsGpu mw = nb_weights_u.mats[min(mat_id, min(w_cnt, MAX_NB_SVT_MATERIALS) - 1u)];
-        float3 nb_alb;
-        float nb_rough;
-        float3 nb_ts_n;
-        float nb_cav;
-        float nb_wear;
-        decode_nb_svt_block(blk, mw, tx & 3u, ty & 3u, nb_alb, nb_rough, nb_ts_n, nb_cav, nb_wear);
+        bool is_grid_16 = (w_cnt >= 16u && bw >= 4u && bh >= 4u);
+        uint mat_slot = cl.material_slot_tag & 0xFu;
 
-        albedo = albedo * lerp(float3(1.0, 1.0, 1.0), nb_alb * 1.15, 0.42);
-        albedo *= lerp(0.58, 1.0, nb_cav);
-        roughness = clamp(lerp(roughness, nb_rough, 0.38), 0.05, 0.99);
-        if (!is_esports && abs(nb_ts_n.x) + abs(nb_ts_n.y) > 0.015) {
-            // Lazy analytic partial derivatives (only computed when NB-SVT micro-normal perturbs N -> halves VGPRs!)
+        float3 nb_alb = float3(1.0, 1.0, 1.0);
+        float nb_rough = roughness;
+        float3 nb_ts_n = float3(0.0, 0.0, 1.0);
+        float nb_cav = 1.0;
+        float nb_wear = 0.0;
+
+        if (is_grid_16 && (is_terrain_mesh || (unpack_nb_shade_flags(nb_weights_u.mats[mat_slot].layer0_bias.w) & MAT_SHADE_TERRAIN_TRIPLANAR) != 0u)) {
+            // MAT_SHADE_TERRAIN_TRIPLANAR: slope/elevation/wetness triplanar blend across Grass(0), Rock(1), Mud(2)
+            uint tile_w = tex_w >> 2u;
+            uint tile_h = tex_h >> 2u;
+            float3 tri_w = pow(max(abs(geom_N), float3(1e-4, 1e-4, 1e-4)), float3(4.0, 4.0, 4.0));
+            tri_w /= max(tri_w.x + tri_w.y + tri_w.z, 1e-5);
+            float2 uv_top = frac(world_pos.xz * 0.14 + float2(1e-4, 1e-4));
+            float2 uv_side = (tri_w.x >= tri_w.z)
+                ? frac(world_pos.zy * 0.16 + float2(1e-4, 1e-4))
+                : frac(world_pos.xy * 0.16 + float2(1e-4, 1e-4));
+
+            float slope = 1.0 - saturate(geom_N.y);
+            float rock_k = saturate(smoothstep(0.14, 0.38, slope) + smoothstep(10.5, 22.0, world_pos.y) * 0.65);
+            float shore_k = 1.0 - smoothstep(-1.4, 0.65, world_pos.y);
+            if (mid_u == W9_MESH_ID_TERRAIN_MIRE_CORE) {
+                shore_k = max(shore_k, 1.0 - smoothstep(-0.1, 1.05, world_pos.y));
+            }
+            float mud_k = saturate(shore_k * (1.0 - rock_k * 0.65));
+            float grass_k = max(0.0, 1.0 - rock_k - mud_k);
+            float wk_sum = max(grass_k + rock_k + mud_k, 1e-4);
+            grass_k /= wk_sum; rock_k /= wk_sum; mud_k /= wk_sum;
+
+            // Sample Grass(0) top, Rock(1) triplanar dominant side, Mud(2) top -> max 3 block decodes!
+            uint g_tx = min((uint)(uv_top.x * (float)tile_w), tile_w - 1u);
+            uint g_ty = min((uint)(uv_top.y * (float)tile_h), tile_h - 1u);
+            float3 g_alb; float g_ro; float3 g_n; float g_c; float g_w;
+            decode_nb_svt_block(nb_svt_blocks[(g_ty >> 2u) * bw + (g_tx >> 2u)], nb_weights_u.mats[NB_MAT_HIGHLAND_GRASS], g_tx & 3u, g_ty & 3u, g_alb, g_ro, g_n, g_c, g_w);
+
+            uint r_tx = tile_w + min((uint)(uv_side.x * (float)tile_w), tile_w - 1u);
+            uint r_ty = min((uint)(uv_side.y * (float)tile_h), tile_h - 1u);
+            float3 r_alb; float r_ro; float3 r_n; float r_c; float r_w;
+            decode_nb_svt_block(nb_svt_blocks[(r_ty >> 2u) * bw + (r_tx >> 2u)], nb_weights_u.mats[NB_MAT_CLIFF_ROCK], r_tx & 3u, r_ty & 3u, r_alb, r_ro, r_n, r_c, r_w);
+
+            uint m_tx = (tile_w * 2u) + min((uint)(uv_top.x * (float)tile_w), tile_w - 1u);
+            uint m_ty = min((uint)(uv_top.y * (float)tile_h), tile_h - 1u);
+            float3 m_alb; float m_ro; float3 m_n; float m_c; float m_w;
+            decode_nb_svt_block(nb_svt_blocks[(m_ty >> 2u) * bw + (m_tx >> 2u)], nb_weights_u.mats[NB_MAT_MUDDY_TRAIL], m_tx & 3u, m_ty & 3u, m_alb, m_ro, m_n, m_c, m_w);
+
+            nb_alb = g_alb * grass_k + r_alb * rock_k + m_alb * mud_k;
+            nb_rough = g_ro * grass_k + r_ro * rock_k + m_ro * mud_k;
+            nb_cav = g_c * grass_k + r_c * rock_k + m_c * mud_k;
+            nb_wear = g_w * grass_k + r_w * rock_k + m_w * mud_k;
+            nb_ts_n = normalize(g_n * grass_k + r_n * rock_k + m_n * mud_k);
+            // Wet shoreline darkening on mud/rock near water basin
+            float wet_k = (1.0 - smoothstep(-1.7, 0.25, world_pos.y)) * ((mid_u == W9_MESH_ID_TERRAIN_MIRE_CORE) ? 0.85 : 0.45);
+            nb_alb *= lerp(1.0, 0.56, wet_k);
+            nb_rough = lerp(nb_rough, 0.14, wet_k * 0.72);
+            shade_flags = MAT_SHADE_TERRAIN_TRIPLANAR | ((rock_k > 0.35 || wet_k > 0.25) ? MAT_SHADE_CLEARCOAT_RAIN : 0u);
+            nb_mat_diag = (rock_k > grass_k && rock_k > mud_k) ? NB_MAT_CLIFF_ROCK : ((mud_k > grass_k) ? NB_MAT_MUDDY_TRAIL : NB_MAT_HIGHLAND_GRASS);
+            albedo = lerp(nb_alb * 1.15, albedo * nb_alb * 1.25, 0.35);
+            albedo *= lerp(0.55, 1.0, nb_cav);
+            roughness = clamp(nb_rough, 0.06, 0.99);
+            nb_svt_active = 1.0;
+        } else {
+            float2 v_uv = frac(v_uv_raw + float2(1e-4, 1e-4));
+            uint tx = 0u;
+            uint ty = 0u;
+            if (is_grid_16) {
+                uint tile_w = tex_w >> 2u;
+                uint tile_h = tex_h >> 2u;
+                uint tile_x0 = (mat_slot & 3u) * tile_w;
+                uint tile_y0 = (mat_slot >> 2u) * tile_h;
+                tx = tile_x0 + min((uint)(v_uv.x * (float)tile_w), tile_w - 1u);
+                ty = tile_y0 + min((uint)(v_uv.y * (float)tile_h), tile_h - 1u);
+            } else {
+                tx = min((uint)(v_uv.x * (float)tex_w), tex_w - 1u);
+                ty = min((uint)(v_uv.y * (float)tex_h), tex_h - 1u);
+            }
+            NbSvtBlockGpu blk = nb_svt_blocks[(ty >> 2u) * bw + (tx >> 2u)];
+            uint mat_id = is_grid_16 ? mat_slot : ((blk.pbr_mlp_meta >> 24u) & 0xFu);
+            NbSvtWeightsGpu mw = nb_weights_u.mats[min(mat_id, min(w_cnt, MAX_NB_SVT_MATERIALS) - 1u)];
+            shade_flags = unpack_nb_shade_flags(mw.layer0_bias.w);
+            decode_nb_svt_block(blk, mw, tx & 3u, ty & 3u, nb_alb, nb_rough, nb_ts_n, nb_cav, nb_wear);
+
+            albedo = albedo * lerp(float3(1.0, 1.0, 1.0), nb_alb * 1.15, 0.48);
+            albedo *= lerp(0.56, 1.0, nb_cav);
+            roughness = clamp(lerp(roughness, nb_rough, 0.44), 0.05, 0.99);
+            nb_svt_active = 1.0;
+            nb_mat_diag = mat_id;
+        }
+
+        if (!is_esports && (abs(nb_ts_n.x) + abs(nb_ts_n.y) > 0.015 || (shade_flags & MAT_SHADE_ANISO_STEEL) != 0u)) {
             float2 dl0_ndc = float2(p1.y - p2.y, p2.x - p1.x) * inv_det;
             float2 dl1_ndc = float2(p2.y - p0.y, p0.x - p2.x) * inv_det;
             float2 d_ndc_px = float2(2.0 / vp_dim.x, -2.0 / vp_dim.y);
@@ -457,119 +545,113 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
             float3 dbary_dy = (dw_dy - bary * (dw_dy.x + dw_dy.y + dw_dy.z)) * inv_w_sum;
             float3 dpdx_w = wp0 * dbary_dx.x + wp1 * dbary_dx.y + wp2 * dbary_dx.z;
             float3 dpdy_w = wp0 * dbary_dy.x + wp1 * dbary_dy.y + wp2 * dbary_dy.z;
-            float2 duvdx_w = is_floor_mesh ? (dpdx_w.xz * 0.125) : (uv0 * dbary_dx.x + uv1 * dbary_dx.y + uv2 * dbary_dx.z);
-            float2 duvdy_w = is_floor_mesh ? (dpdy_w.xz * 0.125) : (uv0 * dbary_dy.x + uv1 * dbary_dy.y + uv2 * dbary_dy.z);
-            N = perturb_normal_analytic(N, dpdx_w, dpdy_w, duvdx_w, duvdy_w, nb_ts_n);
+            float2 duvdx_w = is_terrain_mesh ? (dpdx_w.xz * 0.14) : (uv0 * dbary_dx.x + uv1 * dbary_dx.y + uv2 * dbary_dx.z);
+            float2 duvdy_w = is_terrain_mesh ? (dpdy_w.xz * 0.14) : (uv0 * dbary_dy.x + uv1 * dbary_dy.y + uv2 * dbary_dy.z);
+            float3 dp2perp = cross(dpdy_w, N);
+            float3 dp1perp = cross(N, dpdx_w);
+            float3 T_raw = dp2perp * duvdx_w.x + dp1perp * duvdy_w.x;
+            float3 B_raw = dp2perp * duvdx_w.y + dp1perp * duvdy_w.y;
+            float invmax_sq = max(dot(T_raw, T_raw), dot(B_raw, B_raw));
+            if (invmax_sq >= 1e-10) {
+                float invmax = rsqrt(invmax_sq);
+                aniso_T = normalize(T_raw * invmax);
+                aniso_B = normalize(B_raw * invmax);
+            } else {
+                float3 up_r = (abs(N.y) > 0.92) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+                aniso_T = normalize(cross(up_r, N));
+                aniso_B = cross(N, aniso_T);
+            }
+            has_tangent = true;
+            if (abs(nb_ts_n.x) + abs(nb_ts_n.y) > 0.015) {
+                N = normalize(aniso_T * nb_ts_n.x + aniso_B * nb_ts_n.y + N * nb_ts_n.z);
+            }
         }
-        nb_svt_active = 1.0;
-        nb_mat_diag = mat_id;
     }
 
-    // 6. Procedural E-Day / Sunken Crypt Architectural & Combatant Surface Micro-Detail (1:1 with `arena_fs`)
+    // 6. Wave 9 Organic Surface Models & Character/Biome Accents (keyed to W9_MESH_ID_* & MAT_SHADE_*)
     float floor_emissive = 0.0;
     float3 floor_emit_col = float3(0.0, 0.0, 0.0);
     float puddle_ssr = 0.0;
+    float t_now = u.camera_pos_time.w;
+    bool is_water_shade = is_water_mesh || ((shade_flags & MAT_SHADE_WATER_MIRROR) != 0u);
+    bool is_loot_beam = ((shade_flags & MAT_SHADE_LOOT_BEAM) != 0u);
 
-    if (mesh_id_f > 4.5 && mesh_id_f < 5.5) {
-        float edge_m = max(abs(world_pos.x), abs(world_pos.z));
-        if (edge_m > 23.85) {
-            float ash_n = sin(world_pos.x * 0.35 + cos(world_pos.z * 0.28)) * 0.5 + 0.5;
-            albedo = lerp(float3(0.032, 0.035, 0.044), float3(0.062, 0.058, 0.064), ash_n);
-            roughness = lerp(0.76, 0.92, ash_n);
-            metallic = 0.04;
-        } else {
-            float2 stone_uv = world_pos.xz * 0.55;
-            float row_idx = floor(stone_uv.y);
-            stone_uv.x += fmod(abs(row_idx), 2.0) * 0.5;
-            float2 f = frac(stone_uv);
-            float dx_b = smoothstep(0.0, 0.08, f.x) - (1.0 - smoothstep(0.92, 1.0, f.x));
-            float dz_b = smoothstep(0.0, 0.08, f.y) - (1.0 - smoothstep(0.92, 1.0, f.y));
-            float seam = smoothstep(0.018, 0.052, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
-            float2 tid_f = floor(stone_uv);
-            uint th = pcg_hash((uint)((int)tid_f.x * 73856093 ^ (int)tid_f.y * 19349663));
-            float tile_var = 0.80 + 0.34 * ((float)(th & 255u) / 255.0);
-            float micro = sin(world_pos.x * 3.7 + cos(world_pos.z * 4.1)) * 0.5 + 0.5;
-            albedo = albedo * tile_var * lerp(0.86, 1.12, micro) * lerp(0.32, 1.0, seam);
-
-            float p_wave = sin(world_pos.x * 0.27 + sin(world_pos.z * 0.23) * 1.6)
-                         * cos(world_pos.z * 0.29 - cos(world_pos.x * 0.21) * 1.4);
-            float puddle = smoothstep(0.24, 0.58, p_wave * 0.5 + 0.5) * seam;
-            puddle_ssr = puddle;
-
-            float bevel_scale = (1.0 - puddle * 0.92) * 0.22;
-            N = normalize(N + float3(-dx_b * bevel_scale, 0.0, -dz_b * bevel_scale));
-            albedo *= lerp(1.0, 0.58, puddle);
-            float dry_r = roughness * (0.85 + 0.28 * ((float)((th >> 8u) & 255u) / 255.0));
-            roughness = clamp(lerp(lerp(0.92, dry_r, seam), 0.06, puddle), 0.05, 0.98);
-            metallic = lerp(metallic, 0.16, puddle);
-
-            float r_dist = length(world_pos.xz);
-            float ring = exp(-pow((r_dist - 8.4) * 7.0, 2.0)) + exp(-pow((r_dist - 15.6) * 6.0, 2.0));
-            float3 ring_col = (inst.albedo_rough.g > inst.albedo_rough.r * 2.0) ? float3(0.18, 0.56, 0.48) : float3(0.56, 0.41, 0.20);
-            albedo = lerp(albedo, ring_col, ring * 0.68);
-            metallic = lerp(metallic, 0.86, ring * 0.68);
-            roughness = lerp(roughness, 0.24, ring * 0.68);
-            puddle_ssr = max(puddle_ssr, ring * 0.45);
-
-            float hd = length(world_pos.xz - u.player_pos_aura.xz);
-            float aura = exp(-pow((hd - u.player_pos_aura.w) * 5.2, 2.0));
-            floor_emissive = aura * 1.15;
-            floor_emit_col = float3(0.14, 0.80, 1.0);
+    if (is_water_shade) {
+        // MAT_SHADE_WATER_MIRROR: multi-octave animated ripples + dark wetland absorption + crisp mirror mask
+        float2 p = world_pos.xz;
+        float r1 = sin(p.x * 1.15 + p.y * 0.85 + t_now * 1.6);
+        float r2 = cos(p.x * 1.95 - p.y * 1.55 - t_now * 2.1);
+        float r3 = sin(p.x * 3.40 + p.y * 2.80 + t_now * 2.9);
+        float r4 = cos(p.x * 0.55 - p.y * 0.62 + t_now * 0.9);
+        N = normalize(float3(r1 * 0.022 + r2 * 0.016 + r3 * 0.010, 1.0, r2 * 0.020 - r1 * 0.014 + r4 * 0.018));
+        float f_water = 0.02 + 0.98 * nanite_pow5(1.0 - max(dot(N, V), 0.0));
+        albedo = lerp(float3(0.018, 0.048, 0.062), float3(0.045, 0.095, 0.115), saturate(f_water * 1.4));
+        roughness = 0.045;
+        metallic = 0.0;
+        puddle_ssr = 0.96;
+    } else if (mid_u == W9_MESH_ID_HERO_BODY) {
+        float visor_slit = smoothstep(1.67, 1.71, world_pos.y) * (1.0 - smoothstep(1.74, 1.78, world_pos.y));
+        float front_face = pow(saturate(dot(N, float3(0.0, 0.15, -1.0)) * 0.65 + 0.35), 2.2);
+        float accent = saturate(visor_slit * front_face * 1.25);
+        albedo = lerp(albedo * 0.78, float3(0.18, 0.88, 1.0), accent * 0.90);
+        roughness = lerp(roughness, 0.12, accent);
+        emissive = max(emissive, accent * 3.4);
+    } else if (mid_u == W9_MESH_ID_HERO_AURA_RUNE_RING || mid_u == W9_MESH_ID_LOOT_DROP_RELIC || mid_u == W9_MESH_ID_PROJECTILE_SPELL_ORB || is_loot_beam) {
+        // MAT_SHADE_LOOT_BEAM: Fresnel-boosted vertical rarity beam / rune emissive + TSR reactive mask
+        float fres = pow(1.0 - max(dot(N, V), 0.0), 1.65);
+        float pulse = 0.88 + 0.24 * sin(t_now * 3.5 + world_pos.y * 2.2);
+        emissive = max(emissive, (0.65 + fres * 2.8) * pulse);
+        if (want_motion) {
+            motion_out.Store(tid.xy, float4(mv.x, mv.y, max(reactive_base, 0.88), 0.0));
         }
-    } else if (mesh_id_f > 0.5 && mesh_id_f < 1.5) {
-        float vein = sin(world_pos.y * 2.8 + sin(world_pos.x * 3.5 + world_pos.z * 3.5) * 1.4) * 0.5 + 0.5;
-        float course = smoothstep(0.03, 0.09, abs(frac(world_pos.y * 0.85) - 0.5));
-        albedo *= lerp(0.82, 1.06, vein) * lerp(0.66, 1.0, course);
-        float base_grime = smoothstep(0.0, 1.65, world_pos.y);
-        albedo *= lerp(0.56, 1.0, base_grime);
-        roughness = lerp(0.88, roughness, base_grime);
-    } else if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
-        float visor_slit = smoothstep(1.66, 1.71, world_pos.y) * (1.0 - smoothstep(1.75, 1.80, world_pos.y));
-        float chest_slit = smoothstep(1.15, 1.20, world_pos.y) * (1.0 - smoothstep(1.24, 1.29, world_pos.y));
-        float front_face = pow(saturate(dot(N, float3(0.0, 0.18, 1.0)) * 0.65 + 0.35), 2.4);
-        float accent = saturate(visor_slit * 1.15 + chest_slit * 0.65) * front_face;
-        albedo = lerp(albedo * 0.68, float3(0.14, 0.92, 1.0), accent * 0.92);
-        roughness = lerp(roughness, 0.10, accent);
-        emissive = lerp(0.02, 3.6, accent);
-    } else if (mesh_id_f > 3.5 && mesh_id_f < 4.5) {
-        float edge = pow(1.0 - max(dot(N, V), 0.0), 1.85);
-        float band = 1.0 - smoothstep(0.0, 0.24, abs(sin(world_pos.y * 5.2 + sin(surf_uv.x * 12.566) * 0.45)));
-        float energy = saturate(band * 0.78 + edge * 0.58);
-        albedo = lerp(float3(0.05, 0.17, 0.28), float3(0.16, 0.88, 1.0), energy);
-        roughness = lerp(0.18, 0.07, energy);
-        emissive = 0.35 + energy * 2.55;
-    } else if (mesh_id_f > 5.5 && mesh_id_f < 6.5) {
-        float chitin = smoothstep(0.22, 0.82, abs(sin(world_pos.y * 9.5 + surf_uv.x * 10.0)));
-        albedo = lerp(float3(0.09, 0.035, 0.042), float3(0.30, 0.062, 0.072), chitin);
-        roughness = lerp(0.26, 0.44, chitin);
-        metallic = 0.24;
-        emissive = (1.0 - chitin) * 0.16;
-    } else if (mesh_id_f > 6.5 && mesh_id_f < 7.5) {
-        float3 fp = world_pos * 2.65 + float3(0.0, u.camera_pos_time.w * 0.22, 0.0);
-        float w1 = sin(fp.x + sin(fp.z * 1.45 + fp.y * 1.2)) + 0.45 * cos(fp.y * 1.85 - fp.z * 1.3);
-        float w2 = cos(fp.z * 1.25 - sin(fp.x * 1.6 - fp.y * 1.1)) + 0.35 * sin(fp.x * 1.9 + fp.y * 1.4);
-        float crack1 = 1.0 - smoothstep(0.0, 0.19, abs(w1));
-        float crack2 = 1.0 - smoothstep(0.0, 0.14, abs(w2));
-        float core_band = smoothstep(0.55, 1.20, world_pos.y) * (1.0 - smoothstep(1.22, 1.88, world_pos.y));
-        float rim_f = pow(1.0 - max(dot(N, V), 0.0), 2.1);
-        float magma_mask = saturate(max(crack1, crack2 * 0.80) * 0.88 + core_band * rim_f * 0.48);
-        albedo = lerp(float3(0.095, 0.062, 0.058), float3(1.0, 0.36, 0.05), magma_mask);
-        roughness = lerp(0.50, 0.16, magma_mask);
-        metallic = lerp(0.36, 0.05, magma_mask);
-        emissive = emissive * magma_mask * 0.68;
-    } else if (mesh_id_f > 7.5 && mesh_id_f < 10.5) {
-        float streak = sin(world_pos.x * 2.4 + world_pos.z * 2.4) * 0.5 + 0.5;
-        float course = smoothstep(0.03, 0.08, abs(frac(world_pos.y * 0.72) - 0.5));
-        float grime = smoothstep(0.0, 2.2, world_pos.y);
-        albedo *= lerp(0.58, 1.02, grime) * lerp(0.84, 1.08, streak) * lerp(0.72, 1.0, course);
-        roughness = clamp(lerp(0.90, roughness, grime), 0.25, 0.98);
-    } else if (mesh_id_f > 10.5 && mesh_id_f < 11.5) {
-        float bowl = smoothstep(1.05, 1.38, world_pos.y) * smoothstep(0.05, 0.45, N.y);
-        float3 bowl_col = (inst.albedo_rough.g > inst.albedo_rough.r) ? float3(0.14, 0.96, 0.74) : float3(1.0, 0.40, 0.08);
-        albedo = lerp(albedo, bowl_col, bowl);
-        metallic = lerp(metallic, 0.04, bowl);
-        roughness = lerp(roughness, 0.22, bowl);
-        emissive = emissive + bowl * 4.8;
+    } else if (mid_u == W9_MESH_ID_ENEMY_ASH_STALKER) {
+        float sinew = smoothstep(0.20, 0.78, abs(sin(world_pos.y * 10.0 + surf_uv.x * 8.0)));
+        albedo = lerp(albedo * 0.55, albedo * 1.15, sinew);
+        emissive = max(emissive, (1.0 - sinew) * 0.18);
+    } else if (mid_u == W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS) {
+        float3 fp = world_pos * 1.45 + float3(0.0, t_now * 0.24, 0.0);
+        float w1 = sin(fp.x + sin(fp.z * 1.35 + fp.y * 1.1)) + 0.45 * cos(fp.y * 1.65 - fp.z * 1.2);
+        float crack = 1.0 - smoothstep(0.0, 0.22, abs(w1));
+        float rim_f = pow(1.0 - max(dot(N, V), 0.0), 2.0);
+        float magma = saturate(crack * 0.92 + rim_f * 0.30);
+        albedo = lerp(float3(0.075, 0.055, 0.058), float3(1.0, 0.34, 0.05), magma);
+        roughness = lerp(0.62, 0.16, magma);
+        metallic = lerp(0.28, 0.04, magma);
+        emissive = max(emissive, magma * 3.8);
+    } else if (mid_u == W9_MESH_ID_GNARLED_PINE_TREE || mid_u == W9_MESH_ID_SWAMP_CYPRESS_TREE) {
+        // Blend dark gnarled bark lower trunk -> SSS forest needle/moss canopy on upper lobes
+        float canopy_k = smoothstep(0.30, 0.58, surf_uv.y) * smoothstep(-0.15, 0.65, N.y);
+        albedo = lerp(albedo, float3(0.07, 0.16, 0.065), canopy_k * 0.68);
+        if (canopy_k > 0.25) {
+            shade_flags |= MAT_SHADE_SSS_ORGANIC;
+        }
+    } else if (mid_u == W9_MESH_ID_CAMPFIRE_HEARTH) {
+        float ember = smoothstep(0.25, 0.68, N.y) * (0.75 + 0.25 * sin(t_now * 7.5 + world_pos.x * 5.0));
+        albedo = lerp(albedo, float3(1.0, 0.42, 0.08), ember * 0.72);
+        emissive = max(emissive, ember * 5.2);
+    } else if (mid_u == W9_MESH_ID_BIOLUM_MONOLITH) {
+        float vein = 1.0 - smoothstep(0.0, 0.24, abs(sin(world_pos.y * 2.8 + world_pos.x * 2.2 + world_pos.z * 2.0)));
+        float pulse = 0.85 + 0.15 * sin(t_now * 2.4 + world_pos.y * 1.3);
+        float jade = saturate(vein * pulse);
+        albedo = lerp(float3(0.04, 0.055, 0.075), float3(0.12, 0.92, 0.74), jade);
+        roughness = lerp(0.22, 0.08, jade);
+        emissive = max(emissive, jade * 3.1);
+    }
+
+    // Hero aura ring ground illumination subtly tinted onto rolling terrain around player
+    if (is_terrain_mesh) {
+        float hd = length(world_pos.xz - u.player_pos_aura.xz);
+        float aura = exp(-pow((hd - u.player_pos_aura.w) * 4.5, 2.0));
+        floor_emissive = aura * 0.85;
+        floor_emit_col = float3(0.14, 0.80, 1.0);
+    }
+
+    // MAT_SHADE_CLEARCOAT_RAIN: wet clearcoat darkening on rain-exposed upward surfaces
+    bool has_clearcoat = ((shade_flags & MAT_SHADE_CLEARCOAT_RAIN) != 0u) && !is_water_shade;
+    if (has_clearcoat) {
+        float rain_up = smoothstep(0.35, 0.90, N.y);
+        albedo *= lerp(1.0, 0.78, rain_up * 0.65);
+        roughness = lerp(roughness, 0.14, rain_up * 0.35);
     }
 
     if (mode > 0.5 && mode < 1.5) {
@@ -664,21 +746,55 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    // 8. Combine Direct Sun PBR + GI/GTAO + RT/Procedural Specular IBL + Active MegaLights
+    // 8. Combine Direct Sun PBR (SSS / Anisotropic GGX / Rain Clearcoat) + GI/GTAO + RT/IBL + MegaLights
     float combined_shadow = has_rt ? min(shadow_vis, lerp(1.0, saturate(rt_sr.a), 0.85)) : shadow_vis;
-    float sun_ndl = max(dot(N, sunL), 0.0);
-    float3 direct = (sun_ndl > 0.0 && combined_shadow > 1e-4)
-        ? eval_nanite_ggx_pre(N, V, sunL, sun_ndl, albedo, F0, NdotV, a2, k_smith, metallic)
-          * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w * combined_shadow)
-        : float3(0.0, 0.0, 0.0);
+    float sun_ndl_raw = dot(N, sunL);
+    float sun_ndl = max(sun_ndl_raw, 0.0);
+    float3 direct = float3(0.0, 0.0, 0.0);
+    if (sun_ndl > 0.0 && combined_shadow > 1e-4) {
+        direct = eval_nanite_ggx_pre(N, V, sunL, sun_ndl, albedo, F0, NdotV, a2, k_smith, metallic)
+               * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w * combined_shadow);
+        // MAT_SHADE_ANISO_STEEL: anisotropic GGX lobe along analytical VisBuffer tangent frame (T, B)
+        if ((shade_flags & MAT_SHADE_ANISO_STEEL) != 0u && has_tangent) {
+            float3 H = normalize(V + sunL);
+            float NdotH = max(dot(N, H), 0.0);
+            float TdotH = dot(aniso_T, H);
+            float BdotH = dot(aniso_B, H);
+            float ax = max(a_ggx * 0.45, 0.02);
+            float ay = max(a_ggx * 1.95, 0.06);
+            float d_an = (TdotH * TdotH) / (ax * ax) + (BdotH * BdotH) / (ay * ay) + NdotH * NdotH;
+            float D_aniso = 1.0 / max(3.14159265 * ax * ay * d_an * d_an, 1e-5);
+            direct += F0 * (D_aniso * 0.14 * sun_ndl) * u.sun_color_ambient.rgb * u.sun_dir_intensity.w * combined_shadow;
+        }
+        // MAT_SHADE_CLEARCOAT_RAIN: secondary dielectric GGX clearcoat (F0 = 0.04, roughness = 0.075)
+        if (has_clearcoat) {
+            float cc_rain = smoothstep(0.35, 0.90, N.y);
+            float3 Hc = normalize(V + sunL);
+            float ndh = max(dot(N, Hc), 0.0);
+            float cc_a2 = 0.0056 * 0.0056;
+            float cd = ndh * ndh * (cc_a2 - 1.0) + 1.0;
+            float cc_D = cc_a2 / max(3.14159265 * cd * cd, 1e-5);
+            float cc_F = 0.04 + 0.96 * nanite_pow5(1.0 - max(dot(V, Hc), 0.0));
+            direct += u.sun_color_ambient.rgb * (u.sun_dir_intensity.w * combined_shadow * cc_D * cc_F * 0.22 * cc_rain * sun_ndl);
+        }
+    }
+    // MAT_SHADE_SSS_ORGANIC: wrapped diffuse + backlit translucency
+    if ((shade_flags & MAT_SHADE_SSS_ORGANIC) != 0u) {
+        float wrap = saturate((sun_ndl_raw + 0.35) / 1.35);
+        float back = pow(saturate(dot(V, normalize(-sunL + N * 0.35))), 3.0);
+        float3 sss_tint = lerp(albedo, float3(0.45, 0.65, 0.22), (mid_u == W9_MESH_ID_SWAYING_GRASS_REEDS || mid_u == W9_MESH_ID_GNARLED_PINE_TREE) ? 0.55 : 0.22);
+        direct += sss_tint * u.sun_color_ambient.rgb * (u.sun_dir_intensity.w * (wrap * 0.14 + back * 0.38) * lerp(0.35, 1.0, combined_shadow));
+    }
     float3 ambient = indirect_gi * albedo * (1.0 - metallic * 0.65) * gtao;
     float3 spec_ibl = eval_nanite_spec_ibl(N, V, F0, NdotV, roughness, sunL) * (0.38 + 0.62 * gtao);
     if (has_rt) {
         float rt_refl_str = unpack_rt_refl_strength(u.reserved0.w);
-        float3 F_rt = F0 + (max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), F0) - F0) * nanite_pow5(1.0 - NdotV);
+        float3 F_rt = is_water_shade
+            ? float3(0.02 + 0.98 * nanite_pow5(1.0 - NdotV), 0.02 + 0.98 * nanite_pow5(1.0 - NdotV), 0.02 + 0.98 * nanite_pow5(1.0 - NdotV))
+            : (F0 + (max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), F0) - F0) * nanite_pow5(1.0 - NdotV));
         float smooth_rt = (1.0 - roughness) * (1.0 - roughness);
-        float rt_blend = saturate(max(puddle_ssr * 0.92, smooth_rt) * rt_refl_str);
-        float3 rt_spec = rt_sr.rgb * F_rt * (0.45 + 0.55 * gtao);
+        float rt_blend = saturate(max(puddle_ssr * (is_water_shade ? 1.0 : 0.92), smooth_rt) * (is_water_shade ? 1.0 : rt_refl_str));
+        float3 rt_spec = rt_sr.rgb * F_rt * (is_water_shade ? 1.08 : (0.45 + 0.55 * gtao));
         spec_ibl = lerp(spec_ibl, rt_spec, rt_blend);
     }
     float fresnel_base = 1.0 - NdotV;

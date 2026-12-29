@@ -88,12 +88,8 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     float gl = length(gn);
     float3 N = (gl > 1e-6) ? (gn / gl) : float3(0.0, 1.0, 0.0);
     if (dot(N, u.camera_pos_time.xyz - P) < 0.0) N = -N;
-    if (abs(P.y) < 0.14 && N.y > 0.80) {
-        N = float3(0.0, 1.0, 0.0);
-    }
-    // Restrict screen-space depth-derivative SSR to upward-facing planar surfaces (wet puddles,
-    // inlaid bronze rings, dais steps); Wave 6 RT reflections (t10) handle glossy vertical fins/bevels
-    // cleanly without depth-derivative self-hits or 1-ULP cross-GPU ray divergence.
+    // Restrict screen-space depth-derivative SSR to upward-facing planar surfaces (mirror water, wet puddles,
+    // inlaid rims); Wave 6/9 RT reflections handle glossy vertical/organic curves cleanly!
     float horiz_fade = smoothstep(0.45, 0.82, N.y);
     if (horiz_fade <= 0.001) {
         bloom_out.Store(tid.xy, float4(0.0, 0.0, 0.0, 0.0));
@@ -166,7 +162,7 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     float3 hit_col = min(hdr_scene.SampleLevel(linear_clamp, hit_uv, 0.0).rgb, float3(7.5, 7.5, 7.5));
     float2 edge = min(hit_uv, float2(1.0, 1.0) - hit_uv);
     float edge_fade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
-    float dist_fade = 1.0 - smoothstep(10.0, 22.0, t_cur);
+    float dist_fade = 1.0 - smoothstep(18.0, 64.0, t_cur);
     float fresnel = 0.14 + 0.86 * pow(1.0 - max(dot(N, V), 0.0), 3.6);
     float conf = saturate(ssr_mask * edge_fade * dist_fade * fresnel * horiz_fade);
 
@@ -377,7 +373,7 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
     float3 ray_vec = world_p - cam_pos;
     float ray_len = length(ray_vec);
     float3 ray_dir = ray_vec / max(ray_len, 1e-4);
-    float march_dist = (depth01 >= 0.9992) ? 46.0 : min(ray_len, 52.0);
+    float march_dist = (depth01 >= 0.9992) ? 85.0 : min(ray_len, 85.0);
 
     float base_fog_d = max(u.sky_zenith_fog.w, 0.004) * 0.55;
     float height_falloff = max(u.post_params.w, 0.16);
@@ -400,7 +396,7 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
         float t_step = (float)s + jitter;
         float t = t_step * step_dt;
         float3 sp = cam_pos + ray_dir * t;
-        float dist_fade = smoothstep(7.5, 25.0, t);
+        float dist_fade = smoothstep(10.0, 52.0, t);
         float h_density = exp(-max(sp.y + 0.2, 0.0) * (height_falloff * 1.35));
         float sigma = base_fog_d * (0.25 + 1.15 * h_density) * (0.35 + 0.65 * dist_fade);
 

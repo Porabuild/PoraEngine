@@ -219,91 +219,116 @@ test "glb_multi_mesh_multi_primitive_trs_matrix_color0_uv_roundtrip" {
     assert((try parse_glb_scene(cyc_glb.view_of())).is_err())
 }
 
-test "cooked_eday_17_assets_glb_roundtrip_outward_winding_and_cluster_dags" {
-    let cat = cook_eday_courtyard_pool()
-    assert(cat.pool.mesh_count() == COOKED_MESH_ASSET_COUNT)
-    assert(cat.natural_scales.len() == COOKED_MESH_ASSET_COUNT.to_u64())
-    assert(cat.total_triangles >= 4000u32)
-    assert(cat.total_clusters >= 60u32)
-    assert(cat.max_lod >= 1u8)
-    // Compact GPU mesh pool fits comfortably in VRAM & WASM budgets
-    assert(cat.pool.gpu_bytes() < 4u64 * 1024u64 * 1024u64)
+test "wave9_organic_27_meshes_pool_seams_skinning_and_dynamic_aliasing" {
+    let cat = cook_wave9_organic_pool()
+    assert(cat.pool.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT)
+    assert(cat.natural_scales.len() == pora_rhi.W9_MESH_ASSET_COUNT.to_u64())
+    assert(cat.natural_centers.len() == pora_rhi.W9_MESH_ASSET_COUNT.to_u64())
+    assert(cat.total_triangles >= 25_000u32)
+    assert(cat.total_clusters >= 100u32 && cat.total_clusters <= 65_535u32)
+    assert(cat.max_lod >= 2u8)
+    assert(cat.pool.total_skin_weights() == cat.pool.total_vertices())
 
-    // Verify every single one of the 17 cooked assets:
-    //  1) Round-trips through real multi-primitive Khronos .glb
-    //  2) Has >= 2 distinct material/part primitives (no bare capsules/boxes!)
-    //  3) Is unit-normalized in Y [-0.5, +0.5] so ground anchoring never floats
-    //  4) Has finite unit normals, finite UVs, valid AO, and 100% outward CCW triangle winding!
-    for mid in 0..COOKED_MESH_ASSET_COUNT {
-        let glb = cook_asset_glb(mid)
-        let parsed = parse_glb_scene(glb.view_of())?
-        assert(parsed.primitives.len() >= 2u64)
-        assert(std.f32.abs(parsed.bounds.min.y - (-0.5f32)) < 0.01f32)
-        assert(std.f32.abs(parsed.bounds.max.y - 0.5f32) < 0.01f32)
+    // 1. Verify Terrain Core (0) vs Horizon Skirt (1) exact border alignment (0 cracks!) and central spacing (~1.78m)
+    let core_d = cat.pool.meshes[pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE.to_u64()]
+    let outer_d = cat.pool.meshes[pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER.to_u64()]
+    let c_center = std.simd.f32x4.to_array(cat.pool.vertices[core_d.first_vertex.to_u64() + (36u64 * 73u64 + 36u64)].pos_u)
+    let c_next = std.simd.f32x4.to_array(cat.pool.vertices[core_d.first_vertex.to_u64() + (36u64 * 73u64 + 37u64)].pos_u)
+    let center_dx = c_next[0] - c_center[0]
+    assert(center_dx > 1.70f32 && center_dx < 1.85f32)
+    // Verify all 288 Ring-0 horizon skirt vertices lie strictly on ±256m border and match Core terrain height!
+    for pi in 0u64..288u64 {
+        let ov = std.simd.f32x4.to_array(cat.pool.vertices[outer_d.first_vertex.to_u64() + pi].pos_u)
+        let edge_max = std.f32.max(std.f32.abs(ov[0]), std.f32.abs(ov[2]))
+        assert(std.f32.abs(edge_max - pora_math.PLAYABLE_BASIN_HALF_M) < 1.0e-3f32)
+        let exact_h = pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, ov[0], ov[2])
+        assert(std.f32.abs(ov[1] - exact_h) < 1.0e-3f32)
+    }
 
-        for pi in 0..parsed.primitives.len() {
-            let pr = parsed.primitives[pi]
-            assert(pr.positions.len() > 0u64)
-            assert(pr.indices.len() >= 3u64 && (pr.indices.len() % 3u64) == 0u64)
-            for vi in 0..pr.positions.len() {
-                assert(pr.positions[vi].is_finite())
-                assert(pr.normals[vi].is_finite())
-                let nl = pr.normals[vi].len()
-                assert(nl > 0.95f32 && nl < 1.05f32)
-                assert(std.f32.is_finite(pr.uvs[vi].x) && std.f32.is_finite(pr.uvs[vi].y))
-                assert(pr.vertex_ao[vi] >= 0.14f32 && pr.vertex_ao[vi] <= 1.01f32)
-            }
-            // Verify CCW outward triangle winding agrees with stored outward normals
-            let n_tris = pr.indices.len() / 3u64
-            for t in 0..n_tris {
-                let ia = pr.indices[t * 3u64].to_u64()
-                let ib = pr.indices[t * 3u64 + 1u64].to_u64()
-                let ic = pr.indices[t * 3u64 + 2u64].to_u64()
-                let fn_v = pr.positions[ib].sub(pr.positions[ia]).cross(pr.positions[ic].sub(pr.positions[ia]))
-                let avg_n = pr.normals[ia].add(pr.normals[ib]).add(pr.normals[ic])
-                assert(fn_v.dot(avg_n) > 0.0f32)
-            }
+    // 2. Verify Hero Cape XPBD (5) dynamic inplace aliasing: exact 96v/140t = 2x 48v/70t DOUBLE_SIDED clusters!
+    let cape_d = cat.pool.meshes[pora_rhi.W9_MESH_ID_HERO_CAPE_XPBD.to_u64()]
+    assert(cape_d.vertex_count == pora_rhi.W9_CAPE_VERTS)
+    assert(cape_d.index_count == 140u32 * 3u32)
+    let cape_fc = pora_rhi.unpack_nanite_first_cluster(cape_d.pad0)
+    let cape_cc = pora_rhi.unpack_nanite_cluster_count(cape_d.pad0)
+    assert(cape_cc == 2u32)
+    for ci in 0u64..2u64 {
+        let cl = cat.pool.nanite_clusters[cape_fc.to_u64() + ci]
+        assert(cl.first_vertex == cape_d.first_vertex + (ci.to_u32() * 48u32))
+        assert((cl.counts_lod_page & 0xFFu32) == 70u32)
+        assert(((cl.counts_lod_page >> 8u32) & 0xFFu32) == 48u32)
+        assert((cl.cluster_flags & pora_rhi.NANITE_CLUSTER_DOUBLE_SIDED) != 0u32)
+    }
+
+    // 3. Verify Swaying Grass Reeds (20) dynamic inplace aliasing: exact 448v/320t = 8x 56v/40t DOUBLE_SIDED clusters!
+    let reed_d = cat.pool.meshes[pora_rhi.W9_MESH_ID_SWAYING_GRASS_REEDS.to_u64()]
+    assert(reed_d.vertex_count == pora_rhi.W9_FOLIAGE_VERTS)
+    assert(reed_d.index_count == 320u32 * 3u32)
+    let reed_fc = pora_rhi.unpack_nanite_first_cluster(reed_d.pad0)
+    let reed_cc = pora_rhi.unpack_nanite_cluster_count(reed_d.pad0)
+    assert(reed_cc == 8u32)
+    for ci in 0u64..8u64 {
+        let cl = cat.pool.nanite_clusters[reed_fc.to_u64() + ci]
+        assert(cl.first_vertex == reed_d.first_vertex + (ci.to_u32() * 56u32))
+        assert((cl.counts_lod_page & 0xFFu32) == 40u32)
+        assert(((cl.counts_lod_page >> 8u32) & 0xFFu32) == 56u32)
+        assert((cl.cluster_flags & pora_rhi.NANITE_CLUSTER_DOUBLE_SIDED) != 0u32)
+    }
+
+    // 4. Verify all 4 Weapons (6..9) keep grip origin at (0,0,0) in meter-space!
+    for wid in pora_rhi.W9_MESH_ID_WEAPON_GREATSWORD..(pora_rhi.W9_MESH_ID_WEAPON_WAR_HAMMER + 1u32) {
+        let wd = cat.pool.meshes[wid.to_u64()]
+        assert(cat.natural_centers[wid.to_u64()].len() < 1.0e-5f32)
+        let min_y = 99.0f32; let max_y = -99.0f32
+        for vi in 0u64..wd.vertex_count.to_u64() {
+            let p = std.simd.f32x4.to_array(cat.pool.vertices[wd.first_vertex.to_u64() + vi].pos_u)
+            if p[1] < min_y { min_y = p[1] }
+            if p[1] > max_y { max_y = p[1] }
         }
+        assert(min_y < -0.05f32 && max_y > 0.45f32)
+    }
 
-        // Verify GpuMeshPool descriptor & MeshletClusterGpu invariants for this mesh:
-        // - `desc.index_count` equals exact LOD 0 triangle indices (`parsed_tris * 3`, zero LOD 1..N Z-fighting!)
-        // - Every LOD 0..N cluster slice lies cleanly within `pool.total_indices()`
-        let (_, parsed_tris) = parsed.stats()
+    // 5. Verify Hero (4) 16-joint & Enemies/Boss (12..15) 12-joint normalized skinning & Nanite DAG invariants!
+    let hero_s = cat.natural_scales[pora_rhi.W9_MESH_ID_HERO_BODY.to_u64()]
+    assert(std.f32.abs(hero_s.x - pora_rhi.W9_HERO_SCALE_X) < 1.0e-4f32)
+    assert(std.f32.abs(hero_s.y - pora_rhi.W9_HERO_SCALE_Y) < 1.0e-4f32)
+    assert(std.f32.abs(hero_s.z - pora_rhi.W9_HERO_SCALE_Z) < 1.0e-4f32)
+    assert(std.f32.abs(cat.natural_centers[pora_rhi.W9_MESH_ID_HERO_BODY.to_u64()].y - pora_rhi.W9_HERO_CENTER_Y) < 1.0e-4f32)
+
+    for mid in 0u32..pora_rhi.W9_MESH_ASSET_COUNT {
         let desc = cat.pool.meshes[mid.to_u64()]
-        assert(desc.vertex_count > 0u32 && desc.index_count == parsed_tris * 3u32 && desc.cluster_count >= 1u32)
-        assert(desc.first_index + desc.index_count <= cat.pool.total_indices())
-        assert(desc.first_cluster + desc.cluster_count <= cat.pool.total_clusters())
-        // Verify Wave 8 NaniteClusterGpu DAG is populated and linked via `desc.pad0`!
+        assert(desc.vertex_count > 0u32 && desc.index_count >= 3u32)
         let nc_first = pora_rhi.unpack_nanite_first_cluster(desc.pad0)
         let nc_cnt = pora_rhi.unpack_nanite_cluster_count(desc.pad0)
         assert(nc_cnt >= 1u32 && nc_first + nc_cnt <= cat.pool.total_nanite_clusters())
-        let lod0_nanite_tris: u32 = 0u32
         for ci in 0u64..nc_cnt.to_u64() {
             let nc = cat.pool.nanite_clusters[nc_first.to_u64() + ci]
             let tc = nc.counts_lod_page & 0xFFu32
             let vc = (nc.counts_lod_page >> 8u32) & 0xFFu32
-            let lod = (nc.counts_lod_page >> 16u32) & 0xFu32
             let ls = std.simd.f32x4.to_array(nc.lod_sphere_err)
             let ps = std.simd.f32x4.to_array(nc.parent_sphere_err)
             assert(tc >= 1u32 && tc <= pora_rhi.MAX_NANITE_TRIS_PER_CLUSTER)
             assert(vc >= 3u32 && vc <= pora_rhi.MAX_NANITE_VERTS_PER_CLUSTER)
             assert(ps[3] > ls[3])
-            assert(nc.first_vertex + vc <= cat.pool.total_vertices())
-            assert(nc.first_tri + tc <= cat.pool.total_nanite_tris())
-            if lod == 0u32 { lod0_nanite_tris += tc }
         }
-        assert(lod0_nanite_tris > 0u32 && lod0_nanite_tris <= parsed_tris)
-        for ci in 0..desc.cluster_count.to_u64() {
-            let cl = cat.pool.clusters[desc.first_cluster.to_u64() + ci]
-            let bs = std.simd.f32x4.to_array(cl.bound_sphere)
-            let ps = std.simd.f32x4.to_array(cl.lod_parent_sphere)
-            let meta = std.simd.f32x4.to_array(cl.index_lod_err)
-            let cl_first = meta[0].to_u32()
-            let cl_cnt = meta[1].to_u32()
-            assert(bs[3] > 0.0f32)
-            assert(ps[3] > meta[3]) // monotone parent_error > self_error
-            assert(cl_cnt >= 3u32 && (cl_cnt % 3u32) == 0u32)
-            assert(cl_first >= desc.first_index && cl_first + cl_cnt <= cat.pool.total_indices())
+        let jc = if mid == pora_rhi.W9_MESH_ID_HERO_BODY {
+            pora_rhi.W9_HERO_JOINT_COUNT
+        } else if mid >= pora_rhi.W9_MESH_ID_ENEMY_ASH_STALKER && mid <= pora_rhi.W9_MESH_ID_ENEMY_MIRE_WRAITH {
+            pora_rhi.W9_ENEMY_JOINT_COUNT
+        } else {
+            0u32
+        }
+        if jc > 0u32 {
+            let used = Vec.filled<bool>(jc.to_u64(), false)
+            for vi in 0u64..desc.vertex_count.to_u64() {
+                let sw = cat.pool.skin_weights[desc.first_vertex.to_u64() + vi]
+                let w = std.simd.f32x4.to_array(sw.weights)
+                assert(sw.j0 < jc && sw.j1 < jc && sw.j2 < jc && sw.j3 < jc)
+                assert(std.f32.abs(w[0] + w[1] + w[2] + w[3] - 1.0f32) < 1.0e-4f32)
+                if w[0] > 0.0f32 { used[sw.j0.to_u64()] = true }
+                if w[1] > 0.0f32 { used[sw.j1.to_u64()] = true }
+            }
+            for j in 0u64..jc.to_u64() { assert(used[j]) }
         }
     }
 }
@@ -601,85 +626,11 @@ test "svt_paired_normal_cavity_soot_moss_atlas_vram_and_zero_alloc" {
     }
     assert(perturbed > 4000u64)
 
-    // 4. Verify Wave 5 dark gunmetal-ceramite Vanguard Hero contrast (no pale baby-blue wash!)
-    let hero_glb = cook_asset_glb(MESH_ID_VANGUARD_HERO)
-    let hero = parse_glb_scene(hero_glb.view_of())?
-    assert(hero.materials.len() == 3u64)
-    assert(hero.materials[0].base_color.x < 0.14f32 && hero.materials[0].base_color.z < 0.18f32)
-    assert(hero.materials[0].metallic >= 0.75f32)
-    assert(hero.materials[2].emissive.y >= 0.85f32 && hero.materials[2].emissive.z >= 0.95f32)
-}
-
-test "wave6_cooked_character_skin_weights_aligned_normalized_and_anatomical" {
-    let cat = cook_eday_courtyard_pool()
-    // 1:1 vertex <-> SkinWeightGpu alignment invariant across the entire 17-mesh GpuMeshPool!
-    assert(cat.pool.total_skin_weights() == cat.pool.total_vertices())
-    assert(cat.pool.total_skin_weights() > 0u32)
-
-    for mid in 0..COOKED_MESH_ASSET_COUNT {
-        let desc = cat.pool.meshes[mid.to_u64()]
-        let jc = cooked_mesh_joint_count(mid)
-        let fv = desc.first_vertex.to_u64()
-        let vc = desc.vertex_count.to_u64()
-
-        if jc == 0u32 {
-            // Static architectural meshes (0..2, 4..5, 8..16) carry clean zero-weight unskinned entries
-            for i in 0..vc {
-                let sw = cat.pool.skin_weights[fv + i]
-                let w = std.simd.f32x4.to_array(sw.weights)
-                assert(sw.j0 == 0u32 && sw.j1 == 0u32 && sw.j2 == 0u32 && sw.j3 == 0u32)
-                assert(w[0] == 0.0f32 && w[1] == 0.0f32 && w[2] == 0.0f32 && w[3] == 0.0f32)
-            }
-        } else {
-            // Skinned character meshes (Hero=3, Swarm=6, Brute=7): normalized weights, valid indices,
-            // smooth multi-bone joint blending, and 100% joint coverage (zero dead joints!)
-            let used = Vec.filled<bool>(jc.to_u64(), false)
-            let blended_verts: u32 = 0u32
-            for i in 0..vc {
-                let sw = cat.pool.skin_weights[fv + i]
-                let w = std.simd.f32x4.to_array(sw.weights)
-                assert(sw.j0 < jc && sw.j1 < jc && sw.j2 < jc && sw.j3 < jc)
-                assert(w[0] >= 0.0f32 && w[1] >= 0.0f32 && w[2] >= 0.0f32 && w[3] >= 0.0f32)
-                let sum = w[0] + w[1] + w[2] + w[3]
-                assert(std.f32.abs(sum - 1.0f32) < 1.0e-4f32)
-                if w[0] > 0.0f32 { used[sw.j0.to_u64()] = true }
-                if w[1] > 0.0f32 { used[sw.j1.to_u64()] = true }
-                if w[2] > 0.0f32 { used[sw.j2.to_u64()] = true }
-                if w[3] > 0.0f32 { used[sw.j3.to_u64()] = true }
-                if w[0] > 0.05f32 && w[1] > 0.05f32 {
-                    blended_verts += 1u32
-                }
-            }
-            for j in 0..jc.to_u64() {
-                assert(used[j])
-            }
-            assert(blended_verts >= 24u32)
-
-            // ALSO verify 100% of this skinned character's NaniteClusterGpu DAG vertices carry
-            // normalized, in-range 1:1 `SkinWeightGpu` entries across ALL LOD 0..N clusters!
-            let nc_first = pora_rhi.unpack_nanite_first_cluster(desc.pad0)
-            let nc_cnt = pora_rhi.unpack_nanite_cluster_count(desc.pad0)
-            assert(nc_cnt >= 2u32)
-            for ci in 0u64..nc_cnt.to_u64() {
-                let nc = cat.pool.nanite_clusters[nc_first.to_u64() + ci]
-                assert((nc.cluster_flags & pora_rhi.NANITE_CLUSTER_SKINNED) != 0u32)
-                let nfv = nc.first_vertex.to_u64()
-                let nvc = ((nc.counts_lod_page >> 8u32) & 0xFFu32).to_u64()
-                for vi in 0u64..nvc {
-                    let sw = cat.pool.skin_weights[nfv + vi]
-                    let w = std.simd.f32x4.to_array(sw.weights)
-                    assert(sw.j0 < jc && sw.j1 < jc && sw.j2 < jc && sw.j3 < jc)
-                    let sum = w[0] + w[1] + w[2] + w[3]
-                    assert(std.f32.abs(sum - 1.0f32) < 1.0e-4f32)
-                }
-            }
-        }
-    }
-
-    // Verify raw u32 WASM->WebGPU export matches total_skin_weights cleanly
-    let raw_words = Vec.filled<u32>(cat.pool.total_skin_weights().to_u64() * 8u64, 0u32)
-    let copied = cat.pool.copy_skin_weights_raw_u32(mut raw_words.slice_mut(0u64, raw_words.len()))
-    assert(copied == cat.pool.total_vertices())
+    // 4. Verify Wave 9 organic pool raw skin-weight WASM->WebGPU export stays aligned 1:1
+    let w9_cat = cook_wave9_organic_pool()
+    let raw_words = Vec.filled<u32>(w9_cat.pool.total_skin_weights().to_u64() * 8u64, 0u32)
+    let copied = w9_cat.pool.copy_skin_weights_raw_u32(mut raw_words.slice_mut(0u64, raw_words.len()))
+    assert(copied == w9_cat.pool.total_vertices())
 }
 
 test "wave8_open_mit_8to1_nb_svt_encoder_psnr_mae_vram_and_shader_decode_parity" {
@@ -732,4 +683,57 @@ test "wave8_open_mit_8to1_nb_svt_encoder_psnr_mae_vram_and_shader_decode_parity"
     assert(dec.rough >= 0.04f32 && dec.rough <= 0.99f32)
     assert(dec.cavity >= 0.0f32 && dec.cavity <= 1.0f32)
     assert(dec.wear >= 0.0f32 && dec.wear <= 1.0f32)
+}
+
+test "wave9_16_material_nb_svt_atlas_and_packed_shade_flags_parity" {
+    let w9_w = default_wave9_nb_svt_weights()
+    assert(w9_w.len() == 16u64)
+    let tri = pora_rhi.MAT_SHADE_TERRAIN_TRIPLANAR
+    let sss = pora_rhi.MAT_SHADE_SSS_ORGANIC
+    let aniso = pora_rhi.MAT_SHADE_ANISO_STEEL
+    let coat = pora_rhi.MAT_SHADE_CLEARCOAT_RAIN
+    let water = pora_rhi.MAT_SHADE_WATER_MIRROR
+    let beam = pora_rhi.MAT_SHADE_LOOT_BEAM
+    let expected: [u32; 16] = [
+        tri, tri | coat, tri | coat, water | coat,
+        coat, 0u32, sss, aniso | coat,
+        aniso | coat, sss, sss, sss,
+        coat, 0u32, aniso, beam,
+    ]
+    for m in 0u64..16u64 {
+        let bi = std.simd.f32x4.to_array(w9_w[m].layer0_bias)
+        assert(pora_rhi.unpack_nb_shade_flags(bi[3]) == expected[m])
+        assert(std.f32.abs(pora_rhi.unpack_nb_bias_w(bi[3])) <= 0.181f32)
+    }
+
+    // Verify critical CPU/GPU bug fix: packed `MAT_SHADE_*` bits NEVER leak into decoded wear channel!
+    let blk_test = pora_rhi.NbSvtBlockGpu {
+        albedo_ep0_ep1: pora_rhi.pack_rgb565(0.2f32, 0.3f32, 0.4f32) | (pora_rhi.pack_rgb565(0.25f32, 0.35f32, 0.45f32) << 16u32),
+        weights_2bpp: 0u32,
+        normal_ep_i8x4: pora_rhi.pack_normal_ep_i8x4(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        pbr_mlp_meta: pora_rhi.pack_nb_svt_meta(4u32, 4u32, 8u32, 8u32, 3u32, 3u32, pora_rhi.NB_MAT_MIRROR_WATER, 0u32),
+    }
+    let mw_water = w9_w[pora_rhi.NB_MAT_MIRROR_WATER.to_u64()]
+    let dec_w = decode_nb_svt_block_cpu(blk_test, mw_water, 0u32, 0u32)
+    assert(std.f32.abs(dec_w.wear - 0.20f32) < 0.02f32) // 3/15 = 0.20, NOT saturated 1.0!
+
+    // Verify all 16 materials encode with high PSNR, low MAE, zero NaN, and >= 7.5x compression!
+    for m in 0u32..16u32 {
+        let rep = evaluate_wave9_nb_svt_material_accuracy(m, 128u32)
+        assert(!rep.any_non_finite)
+        assert(rep.compression_ratio >= 7.5f32)
+        assert(rep.albedo_psnr_db >= 25.0f32)
+        assert(rep.albedo_mae <= 0.050f32)
+        assert(rep.rough_mae <= 0.085f32)
+        assert(rep.normal_mae <= 0.16f32)
+        assert(rep.cavity_mae <= 0.085f32)
+        assert(rep.wear_mae <= 0.085f32)
+    }
+
+    let atlas = build_wave9_organic_nb_svt_atlas()
+    assert(atlas.weights.len() == 16u64)
+    assert(atlas.width == 1024u32 && atlas.height == 512u32)
+    assert(atlas.blocks_w == 256u32 && atlas.blocks_h == 128u32)
+    assert(atlas.vram_bytes() == 525_312u64)
+    assert(atlas.vram_bytes() <= 514u64 * 1024u64)
 }

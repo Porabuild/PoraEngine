@@ -34,7 +34,7 @@
 
 #define PORA_BUILTIN_MESH_COUNT  6u
 #define PORA_MAX_MESH_SLOTS      64u
-#define PORA_MAX_POOL_CLUSTERS   1024u
+#define PORA_MAX_POOL_CLUSTERS   4096u
 #define PORA_MAX_INSTANCES       4096u
 #define PORA_MAX_LIGHTS          1024u
 #define PORA_MAX_INDIRECT_CMDS   4096u
@@ -179,8 +179,13 @@ static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t n) {
 }
 
 static inline bool is_dynamic_mesh_id(uint32_t m) {
-    // Dynamic actors, enemies, bobbing obelisk (4), rotating crown (13), shards (15), projectiles (2), cloth & foliage (>=17)
-    return (m == 2u || m == 3u || m == 4u || m == 6u || m == 7u || m == 13u || m == 15u || m >= 17u);
+    // Wave 9 dynamic meshes: Hero/Cape/Weapons/Overlay/Aura (4..11), Enemies/Boss (12..15), Grass (20), Loot/Orb (25..26)
+    return (m >= 4u && m <= 15u) || m == 20u || m == 25u || m == 26u;
+}
+
+static inline bool is_vsm_skip_mesh_id(uint32_t m) {
+    // Skip Water plane (3), Aura rune ring (11), Loot relic beam (25), and Spell orb (26); Hero Cape (5) casts shadows!
+    return (m == 3u || m == 11u || m == 25u || m == 26u);
 }
 
 // =============================================================================
@@ -1717,7 +1722,7 @@ static int encode_wave5_frame(
                     if (counts[m] == 0u) continue;
                     uint32_t bidx = ctx->rt_blas_mesh_to_idx[m];
                     if (bidx == UINT32_MAX) continue;
-                    uint32_t mask = (m == 5u) ? 1u : 3u;
+                    uint32_t mask = is_vsm_skip_mesh_id(m) ? 0x01u : 0x03u;
                     for (uint32_t k = 0; k < counts[m] && ti < PORA_MAX_INSTANCES; k++) {
                         uint32_t inst_idx = offsets[m] + k;
                         const PoraDrawInstance *inst = &dst_insts[inst_idx];
@@ -1873,7 +1878,7 @@ static int encode_wave5_frame(
     static_vsm_hash = fnv1a_bytes(static_vsm_hash, &ctx->pool_gen, sizeof(ctx->pool_gen));
     static_vsm_hash = fnv1a_bytes(static_vsm_hash, &mesh_count, sizeof(mesh_count));
     for (uint32_t m = 0; m < mesh_count; m++) {
-        if (counts[m] == 0u || m == 5u || is_dynamic_mesh_id(m) || mesh_has_skinned[m]) continue;
+        if (counts[m] == 0u || is_vsm_skip_mesh_id(m) || is_dynamic_mesh_id(m) || mesh_has_skinned[m]) continue;
         static_vsm_hash = fnv1a_bytes(static_vsm_hash, &m, sizeof(m));
         static_vsm_hash = fnv1a_bytes(static_vsm_hash, &counts[m], sizeof(counts[m]));
         for (uint32_t k = 0; k < counts[m]; k++) {
@@ -2195,7 +2200,7 @@ static int encode_wave5_frame(
         bool has_dynamic = false;
         if (!is_esports) {
             for (uint32_t m = 0; m < mesh_count; m++) {
-                if (counts[m] > 0u && (is_dynamic_mesh_id(m) || mesh_has_skinned[m])) {
+                if (counts[m] > 0u && !is_vsm_skip_mesh_id(m) && (is_dynamic_mesh_id(m) || mesh_has_skinned[m])) {
                     has_dynamic = true; break;
                 }
             }
@@ -2222,7 +2227,7 @@ static int encode_wave5_frame(
             [enc setVertexTexture:ts->scene_depth_tex atIndex:3];
             [enc setVertexBuffer:slot->vsm_page_flags_buf offset:0 atIndex:4];
             for (uint32_t m = 0; m < mesh_count; m++) {
-                if (counts[m] == 0u || m == 5u || is_dynamic_mesh_id(m) || mesh_has_skinned[m]) continue;
+                if (counts[m] == 0u || is_vsm_skip_mesh_id(m) || is_dynamic_mesh_id(m) || mesh_has_skinned[m]) continue;
                 [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
                 [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                  indexType:MTLIndexTypeUInt32
@@ -2276,9 +2281,9 @@ static int encode_wave5_frame(
                     [enc setVertexTexture:ts->scene_depth_tex atIndex:3];
                     [enc setVertexBuffer:slot->vsm_page_flags_buf offset:0 atIndex:4];
                     for (uint32_t m = 0; m < mesh_count; m++) {
-                        if (counts[m] == 0u) continue;
+                        if (counts[m] == 0u || is_vsm_skip_mesh_id(m)) continue;
                         if (is_esports) {
-                            if (m != 3u && m != 4u && m != 7u) continue;
+                            if (m != 4u && m != 5u && (m < 12u || m > 15u)) continue;
                         } else if (!is_dynamic_mesh_id(m) && !mesh_has_skinned[m]) {
                             continue;
                         }
@@ -2434,8 +2439,8 @@ static int encode_wave5_frame(
         for (uint32_t pass_ord = 0u; pass_ord < 2u; pass_ord++) {
             for (uint32_t m = 0; m < mesh_count; m++) {
                 if (counts[m] == 0u) continue;
-                bool is_floor = (m == 5u);
-                if ((pass_ord == 0u && is_floor) || (pass_ord == 1u && !is_floor)) continue;
+                bool is_terrain = (m <= 3u);
+                if ((pass_ord == 0u && is_terrain) || (pass_ord == 1u && !is_terrain)) continue;
                 [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
                 [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                  indexType:MTLIndexTypeUInt32
@@ -2705,13 +2710,13 @@ static int encode_wave5_frame(
         [enc setFrontFacingWinding:MTLWindingCounterClockwise];
         [enc setVertexBuffer:active_vbuf offset:0 atIndex:10];
 
-        // Draw foreground geometry (m != 5) FIRST and huge floor/skirt (m == 5) LAST so Apple TBDR Early-Z / HSR
-        // rejects occluded floor pixels BEFORE running `arena_fs`! (100% bit-identical output!)
+        // Draw foreground geometry (m > 3) FIRST and terrain/water (m <= 3) LAST so Apple TBDR Early-Z / HSR
+        // rejects occluded terrain pixels BEFORE running `arena_fs`! (100% bit-identical output!)
         for (uint32_t pass_ord = 0u; pass_ord < 2u; pass_ord++) {
             for (uint32_t m = 0; m < mesh_count; m++) {
                 if (counts[m] == 0u) continue;
-                bool is_floor = (m == 5u);
-                if ((pass_ord == 0u && is_floor) || (pass_ord == 1u && !is_floor)) continue;
+                bool is_terrain = (m <= 3u);
+                if ((pass_ord == 0u && is_terrain) || (pass_ord == 1u && !is_terrain)) continue;
                 [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
                 // Use GPU-built per-mesh LOD 0 indirect args (matching Vulkan/DX12/WebGPU) for bit-exact cross-backend geometry!
                 [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
