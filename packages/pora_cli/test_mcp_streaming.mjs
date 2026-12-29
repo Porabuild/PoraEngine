@@ -68,12 +68,12 @@ async function run() {
   try {
     // 1. Request #1 replies IMMEDIATELY while stdin stays open (proves EOF deadlock is fixed)
     const r1 = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    if (r1.msg.result?.protocolVersion !== "2025-03-26" || r1.msg.result?.serverInfo?.version !== "0.5.0") {
+    if (r1.msg.result?.protocolVersion !== "2025-03-26" || r1.msg.result?.serverInfo?.version !== "0.7.0") {
       throw new Error("Unexpected initialize result: " + JSON.stringify(r1.msg));
     }
-    console.log(`[1] initialize (${r1.ms}ms): ok v0.5.0 (stdin still open)`);
+    console.log(`[1] initialize (${r1.ms}ms): ok v0.7.0 (stdin still open)`);
 
-    // 2. Request #2 on SAME open pipe -> verify all 14 tools registered
+    // 2. Request #2 on SAME open pipe -> verify all 17 tools registered
     const r2 = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const names = r2.msg.result.tools.map((t) => t.name);
     const expected = [
@@ -91,14 +91,17 @@ async function run() {
       "pora_scene_mutate",
       "pora_net_inspect",
       "pora_compare_renders",
+      "pora_load_level",
+      "pora_spawn_prefab",
+      "pora_export_scene",
     ];
     for (const reqTool of expected) {
       if (!names.includes(reqTool)) {
         throw new Error(`Missing expected MCP tool: ${reqTool} (got: ${names.join(", ")})`);
       }
     }
-    if (names.length !== 14) {
-      throw new Error(`Expected exactly 14 MCP tools, got ${names.length}: ${names.join(", ")}`);
+    if (names.length !== 17) {
+      throw new Error(`Expected exactly 17 MCP tools, got ${names.length}: ${names.join(", ")}`);
     }
     console.log(`[2] tools/list (${r2.ms}ms): all ${names.length} tools verified`);
 
@@ -347,13 +350,153 @@ async function run() {
     }
     console.log(`[22-23] pora_render_frame + 9-pass RT timings & mode 10 (rt) (${r22.ms}ms/${r23.ms}ms): gpu_us=${rf.gpu_time_us} rt_mode=${rf.rt_mode} mode10=${rfRt.mode}(${rfRt.mode_id})`);
 
+    // 24..31: Wave 7 Tools #15-#17 (`pora_load_level`, `pora_spawn_prefab`, `pora_export_scene` round-trip)
+    // plus `preset: "competitive"` on `pora_scene_mutate` & `pora_perf_report` on the SAME live open pipe!
+    const cryptPreviewOut = "out/test_mcp_sunken_crypt.png";
+    const exportedLevelPath = "out/test_mcp_exported_level.json";
+    cleanupFiles.push(cryptPreviewOut, exportedLevelPath);
+
+    const r24 = await rpc({
+      jsonrpc: "2.0", id: 24, method: "tools/call",
+      params: {
+        name: "pora_load_level",
+        arguments: {
+          biome: "sunken_crypt",
+          render_preview: true,
+          out_path: cryptPreviewOut,
+          width: 640,
+          height: 360,
+          ticks: 20,
+        },
+      },
+    }, 120000);
+    const ll1 = r24.msg.result.structuredContent;
+    if (!ll1.ok || ll1.biome !== "sunken_crypt" || ll1.pso_compiles !== 0 || !ll1.summary?.lint_passed || ll1.summary.reachable_landmarks !== 4 || !ll1.preview?.ok || !fs.existsSync(cryptPreviewOut)) {
+      throw new Error("pora_load_level sunken_crypt failed: " + JSON.stringify(ll1));
+    }
+    console.log(`[24] pora_load_level sunken_crypt + preview (${r24.ms}ms): pso_compiles=${ll1.pso_compiles} props=${ll1.summary.prop_count} landmarks=${ll1.summary.reachable_landmarks}/${ll1.summary.total_landmarks}`);
+
+    const r25 = await rpc({
+      jsonrpc: "2.0", id: 25, method: "tools/call",
+      params: {
+        name: "pora_spawn_prefab",
+        arguments: {
+          kind: "crypt_lantern",
+          x: 4.2,
+          z: -4.2,
+          yaw_deg: 45,
+          scale: [0.9, 2.3, 0.9],
+          material: "aether_shard",
+        },
+      },
+    });
+    const sp1 = r25.msg.result.structuredContent;
+    if (!sp1.ok || sp1.status !== "ok" || sp1.kind !== "crypt_lantern" || sp1.placement_count !== 1 || !sp1.snapped_to_ground) {
+      throw new Error("pora_spawn_prefab crypt_lantern failed: " + JSON.stringify(sp1));
+    }
+
+    const r26 = await rpc({
+      jsonrpc: "2.0", id: 26, method: "tools/call",
+      params: {
+        name: "pora_spawn_prefab",
+        arguments: { kind: "magma_brute", x: -4.5, z: -4.5, yaw_deg: 180 },
+      },
+    });
+    const sp2 = r26.msg.result.structuredContent;
+    if (!sp2.ok || sp2.kind !== "magma_brute" || !sp2.is_enemy || sp2.placement_count !== 2) {
+      throw new Error("pora_spawn_prefab magma_brute failed: " + JSON.stringify(sp2));
+    }
+
+    // Negative bounds & overlap validation checks: cleanly rejected without crashing MCP server
+    const r27 = await rpc({
+      jsonrpc: "2.0", id: 27, method: "tools/call",
+      params: {
+        name: "pora_spawn_prefab",
+        arguments: { kind: "fluted_column", x: 95.0, z: -95.0 },
+      },
+    });
+    const spBad = r27.msg.result.structuredContent;
+    if (spBad.ok !== false || spBad.status !== "out_of_bounds" || spBad.placement_count !== 2) {
+      throw new Error("pora_spawn_prefab should reject out-of-bounds coordinates: " + JSON.stringify(spBad));
+    }
+    const r27b = await rpc({
+      jsonrpc: "2.0", id: 271, method: "tools/call",
+      params: {
+        name: "pora_spawn_prefab",
+        arguments: { kind: "fluted_column", x: 0.0, z: 0.0 },
+      },
+    });
+    const spOv = r27b.msg.result.structuredContent;
+    if (spOv.ok !== false || spOv.status !== "overlap_rejected" || spOv.overlap_depth_m <= 0 || spOv.placement_count !== 2) {
+      throw new Error("pora_spawn_prefab should reject overlap at central dais (0,0): " + JSON.stringify(spOv));
+    }
+    console.log(`[25-27] pora_spawn_prefab (${r25.ms}ms/${r26.ms}ms/${r27.ms}ms/${r27b.ms}ms): spawned 2 prefabs + rejected out_of_bounds & overlap_rejected (${spOv.overlap_depth_m.toFixed(2)}m) cleanly`);
+
+    // Switch live quality preset to CompetitiveEsports via `pora_scene_mutate`
+    const r28 = await rpc({
+      jsonrpc: "2.0", id: 28, method: "tools/call",
+      params: { name: "pora_scene_mutate", arguments: { preset: "competitive", blast_cover_mask: 5 } },
+    });
+    const mutComp = r28.msg.result.structuredContent;
+    if (!mutComp.ok || mutComp.preset !== "competitive_esports" || mutComp.quality_id !== 1 || mutComp.config.blast_cover_mask !== 5) {
+      throw new Error("pora_scene_mutate preset=competitive failed: " + JSON.stringify(mutComp));
+    }
+
+    // `pora_export_scene` -> switch biome away -> `pora_load_level(level_json)` -> re-export exact round-trip!
+    const r29 = await rpc({
+      jsonrpc: "2.0", id: 29, method: "tools/call",
+      params: { name: "pora_export_scene", arguments: { out_path: exportedLevelPath } },
+    });
+    const exp1 = r29.msg.result.structuredContent;
+    if (!exp1.ok || exp1.version !== 1 || exp1.biome !== "sunken_crypt" || exp1.preset !== "competitive_esports" || exp1.cover_mask !== 5 || exp1.level_spec?.placements?.length !== 2 || !fs.existsSync(exportedLevelPath)) {
+      throw new Error("pora_export_scene failed: " + JSON.stringify(exp1));
+    }
+
+    const r30a = await rpc({
+      jsonrpc: "2.0", id: 301, method: "tools/call",
+      params: { name: "pora_load_level", arguments: { biome: "eday_courtyard", preset: "ultra" } },
+    });
+    if (!r30a.msg.result.structuredContent.ok || r30a.msg.result.structuredContent.biome !== "eday_courtyard" || r30a.msg.result.structuredContent.pso_compiles !== 0) {
+      throw new Error("pora_load_level switch to eday_courtyard failed");
+    }
+
+    const r30b = await rpc({
+      jsonrpc: "2.0", id: 302, method: "tools/call",
+      params: { name: "pora_load_level", arguments: { level_json: exp1.level_spec } },
+    });
+    const reloaded = r30b.msg.result.structuredContent;
+    if (!reloaded.ok || reloaded.biome !== "sunken_crypt" || reloaded.preset !== "competitive_esports" || reloaded.placement_count !== 2 || reloaded.cover_mask !== 5 || reloaded.pso_compiles !== 0) {
+      throw new Error("pora_load_level level_json round-trip failed: " + JSON.stringify(reloaded));
+    }
+
+    const r30c = await rpc({
+      jsonrpc: "2.0", id: 303, method: "tools/call",
+      params: { name: "pora_export_scene", arguments: {} },
+    });
+    const exp2 = r30c.msg.result.structuredContent;
+    if (JSON.stringify(exp1.level_spec) !== JSON.stringify(exp2.level_spec)) {
+      throw new Error(`pora_export_scene -> pora_load_level round-trip drift!\nexp1=${JSON.stringify(exp1.level_spec)}\nexp2=${JSON.stringify(exp2.level_spec)}`);
+    }
+    console.log(`[28-30] pora_scene_mutate(competitive) + pora_export_scene -> pora_load_level deterministic round-trip (${r29.ms}ms/${r30b.ms}ms): exact match, pso_compiles=0`);
+
+    // `pora_perf_report` with `preset: "competitive"`
+    const r31 = await rpc({
+      jsonrpc: "2.0", id: 31, method: "tools/call",
+      params: { name: "pora_perf_report", arguments: { frames: 3, width: 1280, height: 720, mode: "beauty", preset: "competitive" } },
+    }, 120000);
+    const perfComp = r31.msg.result.structuredContent;
+    if (!perfComp.ok || perfComp.preset !== "competitive_esports" || perfComp.quality_id !== 1 || perfComp.target_gpu_budget_us !== 2000) {
+      throw new Error("pora_perf_report preset=competitive failed: " + JSON.stringify(perfComp));
+    }
+    console.log(`[31] pora_perf_report preset=competitive (${r31.ms}ms): gpu_p50=${perfComp.gpu_p50_ms}ms budget=${perfComp.target_gpu_budget_us}us`);
+
     // Close stdin cleanly and confirm graceful exit code 0
     proc.stdin.end();
     const exitCode = await new Promise((resolve) => proc.on("close", resolve));
     if (exitCode !== 0) {
       throw new Error(`pora mcp exited with code ${exitCode}; stderr=${stderrBuf}`);
     }
-    console.log("ALL 23 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 14 TOOLS + WAVE 6 RT) PASSED (exit=0)!");
+    console.log("ALL 31 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 17 TOOLS + WAVE 7 LEVEL/COMPETITIVE) PASSED (exit=0)!");
   } catch (err) {
     proc.kill("SIGKILL");
     throw err;

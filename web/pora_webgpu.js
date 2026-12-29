@@ -27,6 +27,7 @@ const PORA_FLAG_CLUSTER_INDIRECT = 512;
 const PORA_FLAG_GPU_SKINNING = 1024;
 const PORA_FLAG_RT_SHADOWS_REFL = 2048;
 const PORA_FLAG_HW_RT_ACTIVE = 4096;
+const PORA_FLAG_COMPETITIVE_ESPORTS = 8192;
 const MAX_GPU_PARTICLES = 4096;
 const MAX_PARTICLE_EMITTERS = 16;
 const MAX_SKIN_BONES = 4096;
@@ -52,7 +53,7 @@ function formatHex64(lo, hi) {
 }
 
 function setOverlayVisible(visible) {
-  for (const id of ["hud", "diag", "controls", "coop-panel"]) {
+  for (const id of ["hud", "diag", "scene-controls", "controls", "coop-panel"]) {
     const el = document.getElementById(id);
     if (el) el.style.display = visible ? "" : "none";
   }
@@ -826,8 +827,9 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       let bloomDown = [], bloomUp = [];
       let hizBg = null, vsmFbBg = null, partSimBg = null, partDrawBg = null;
       let rcGtaoBg = [null, null, null], rcMergeBg = null, rtSdfBg = [null, null, null], pbrBg = null;
-      let ssrBgs = [null, null], bloomDownBgs = [[], []], bloomUpBgs = [], postBgs = [null, null];
+      let ssrBgs = [null, null], bloomDownBgs = [[], []], bloomUpBgs = [], postBgs = [null, null], postCompBgs = [null, null];
       let hdrSlot = 0, hasPrevFrame = false, frameSeq = 0;
+      let lastCompetitiveMode = false, lastRenderFlags = 0;
 
       const bucketByteOffsets = new Uint32Array(MAX_MESH_ASSETS);
       const bucketedInstBuf = new Float32Array(instBufBytes / 4);
@@ -848,6 +850,8 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
         hasGpuSkinning: hasArenaSkinSlots,
         hasRtSdfPass,
         rtMode: hasRtSdfPass ? 1 : 0,
+        get lastCompetitiveMode() { return lastCompetitiveMode; },
+        get lastRenderFlags() { return lastRenderFlags; },
         uniformBuf,
         instBuf,
         lightBuf,
@@ -1099,24 +1103,52 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
               pEntries.push({ binding: 7, resource: (ssrTex || fallbackBlack16f).createView() });
             }
             postBgs[s] = device.createBindGroup({ layout: postBgl, entries: pEntries });
+
+            // CompetitiveEsports fast-path post bind group: neutral black bloom & SSR (0 bloom/SSR compute passes!)
+            const cEntries = [
+              { binding: 0, resource: { buffer: uniformBuf } },
+              { binding: 1, resource: hdrTex[s].createView() },
+              { binding: 2, resource: sceneDepthTex.createView() },
+              { binding: 3, resource: fallbackBlack16f.createView() },
+              { binding: 4, resource: linearClamp },
+              { binding: 5, resource: vsmAtlasTex.createView() },
+            ];
+            if (hasSsrPass) {
+              cEntries.push({ binding: 7, resource: fallbackBlack16f.createView() });
+            }
+            postCompBgs[s] = device.createBindGroup({ layout: postBgl, entries: cEntries });
           }
         },
         render(ctx, uView, sortedScratch, copiedInst, lView, counts, offsets, emitterView = null, emitterCount = 0, boneView = null, boneCount = 0, sdfView = null, sdfCount = 0) {
-          // Stamp exact active Wave 4/5/6 render_flags matching Metal 4 / Vulkan 1.4 / DX12
-          const activeFlags = PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR
-            | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST
-            | (svtAtlas ? PORA_FLAG_SVT_ATLAS : 0)
-            | (hasSvtNormalSlot && svtAtlas?.normalTex ? PORA_FLAG_SVT_NORMAL : 0)
-            | (hasParticlesPass ? PORA_FLAG_GPU_PARTICLES : 0)
-            | (hasSsrPass ? PORA_FLAG_SSR : 0)
-            | (hasArenaSkinSlots ? PORA_FLAG_GPU_SKINNING : 0)
-            | (hasRtSdfPass ? PORA_FLAG_RT_SHADOWS_REFL : 0);
+          // Wave 7: unpack bit-2 CompetitiveEsports from FrameUniforms.reserved0.z (uView[78])
+          const zInt = uView[78] >= 0 ? Math.floor(uView[78]) : 0;
+          const isCompetitive = ((zInt >>> 2) & 1) !== 0;
+
+          // Stamp exact active Wave 4/5/6/7 render_flags matching Metal 4 / Vulkan 1.4 / DX12
+          // UltraAAA (!isCompetitive) remains 100% bit-identical to Wave 6 (preserving boxes=[] parity!).
+          const activeFlags = isCompetitive
+            ? (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_HDR_POST
+              | (svtAtlas ? PORA_FLAG_SVT_ATLAS : 0)
+              | (hasSvtNormalSlot && svtAtlas?.normalTex ? PORA_FLAG_SVT_NORMAL : 0)
+              | (hasArenaSkinSlots ? PORA_FLAG_GPU_SKINNING : 0)
+              | PORA_FLAG_COMPETITIVE_ESPORTS)
+            : (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR
+              | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST
+              | (svtAtlas ? PORA_FLAG_SVT_ATLAS : 0)
+              | (hasSvtNormalSlot && svtAtlas?.normalTex ? PORA_FLAG_SVT_NORMAL : 0)
+              | (hasParticlesPass ? PORA_FLAG_GPU_PARTICLES : 0)
+              | (hasSsrPass ? PORA_FLAG_SSR : 0)
+              | (hasArenaSkinSlots ? PORA_FLAG_GPU_SKINNING : 0)
+              | (hasRtSdfPass ? PORA_FLAG_RT_SHADOWS_REFL : 0));
+          lastCompetitiveMode = isCompetitive;
+          lastRenderFlags = activeFlags;
+
           const clampedBones = Math.min(boneCount, MAX_SKIN_BONES);
           if (boneView && clampedBones > 0) {
             device.queue.writeBuffer(bonePaletteBuf, 0, boneView, 0, clampedBones * 12);
           }
-          const clampedSdf = Math.min(sdfCount, MAX_SDF_OCCLUDERS);
-          if (sdfView && clampedSdf > 0) {
+          const clampedSdf = isCompetitive ? 0 : Math.min(sdfCount, MAX_SDF_OCCLUDERS);
+          if (!isCompetitive && sdfView && clampedSdf > 0) {
             device.queue.writeBuffer(sdfOccluderBuf, 0, sdfView, 0, clampedSdf * 8);
           }
 
@@ -1128,7 +1160,12 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             uCopy[73] = svtAtlas.tilePx;
           }
           uCopy[75] = activeFlags;
-          if (hasRtSdfPass) {
+          if (isCompetitive) {
+            uCopy[66] = 0.0;  // bloom_intensity = 0
+            uCopy[76] = 0.0;  // ssr_strength = 0
+            uCopy[77] = 0.38; // godray_strength = 0, crisp RCAS sharpen = 0.38
+            uCopy[79] = meshPool.meshCount;
+          } else if (hasRtSdfPass) {
             const origR0w = uCopy[79] >= 0 ? (Math.round(uCopy[79]) >>> 0) : 0;
             const reflQIn = (origR0w >>> 16) & 0xFF;
             const rtReflQ = reflQIn > 0 ? reflQIn : (Math.round(0.72 * 255) & 0xFF);
@@ -1140,7 +1177,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
 
           const clampedEmitters = Math.min(emitterCount, MAX_PARTICLE_EMITTERS);
           const activeParticles = clampedEmitters > 6 ? MAX_GPU_PARTICLES : 2048;
-          if (hasParticlesPass && partEmitterBuf && partSimUniformBuf && partAliveBuf) {
+          if (!isCompetitive && hasParticlesPass && partEmitterBuf && partSimUniformBuf && partAliveBuf) {
             if (emitterView && clampedEmitters > 0) {
               device.queue.writeBuffer(partEmitterBuf, 0, emitterView, 0, clampedEmitters * 8);
             }
@@ -1224,7 +1261,8 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           }
           vsmPass.end();
 
-          // Pass 2: 1x D32F Primary Depth Prepass + Hi-Z Downsample + VSM Feedback
+          // Pass 2..4B: Depth Prepass + Hi-Z + VSM Feedback + ReSTIR DI + RC GI/GTAO + SW SDF RT
+          // In CompetitiveEsports mode, skip heavy GI/ReSTIR/Hi-Z/RT compute passes entirely (0 draw clear on sceneDepthTex).
           const dpPass = enc.beginRenderPass({
             colorAttachments: [],
             depthStencilAttachment: {
@@ -1234,55 +1272,59 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
               depthClearValue: 1.0,
             },
           });
-          dpPass.setPipeline(dpPso);
-          dpPass.setVertexBuffer(0, meshPool.vBuf);
-          dpPass.setIndexBuffer(meshPool.idxBuf, "uint32");
-          for (let m = 0; m < meshPool.meshCount; m++) {
-            if (counts[m] === 0) continue;
-            dpPass.setBindGroup(0, dpBg, [bucketByteOffsets[m]]);
-            dpPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
+          if (!isCompetitive) {
+            dpPass.setPipeline(dpPso);
+            dpPass.setVertexBuffer(0, meshPool.vBuf);
+            dpPass.setIndexBuffer(meshPool.idxBuf, "uint32");
+            for (let m = 0; m < meshPool.meshCount; m++) {
+              if (counts[m] === 0) continue;
+              dpPass.setBindGroup(0, dpBg, [bucketByteOffsets[m]]);
+              dpPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
+            }
           }
           dpPass.end();
 
-          const c2 = enc.beginComputePass();
-          c2.setPipeline(hizPso);
-          c2.setBindGroup(0, hizBg);
-          c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
+          if (!isCompetitive) {
+            const c2 = enc.beginComputePass();
+            c2.setPipeline(hizPso);
+            c2.setBindGroup(0, hizBg);
+            c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
 
-          c2.setPipeline(vsmFbPso);
-          c2.setBindGroup(0, vsmFbBg);
-          c2.dispatchWorkgroups(Math.ceil(Math.ceil(rtW / 4) / 8), Math.ceil(Math.ceil(rtH / 4) / 8), 1);
+            c2.setPipeline(vsmFbPso);
+            c2.setBindGroup(0, vsmFbBg);
+            c2.dispatchWorkgroups(Math.ceil(Math.ceil(rtW / 4) / 8), Math.ceil(Math.ceil(rtH / 4) / 8), 1);
 
-          // Pass 3: 2-Pass GPU ReSTIR DI MegaLights
-          c2.setPipeline(restirPso);
-          c2.setBindGroup(0, restirBgA);
-          c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
-          c2.setBindGroup(0, restirBgB);
-          c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
+            // Pass 3: 2-Pass GPU ReSTIR DI MegaLights
+            c2.setPipeline(restirPso);
+            c2.setBindGroup(0, restirBgA);
+            c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
+            c2.setBindGroup(0, restirBgB);
+            c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
 
-          // Pass 4: 4-Cascade Radiance Cascades GI + 4-Dir Screen-Space GTAO
-          const gw = Math.ceil(Math.max(1, rtW >> 1) / 8);
-          const gh = Math.ceil(Math.max(1, rtH >> 1) / 8);
-          const prevHdrIdx = hasPrevFrame ? (1 - hdrSlot) + 1 : 0;
-          c2.setPipeline(rcGtaoPso);
-          c2.setBindGroup(0, rcGtaoBg[prevHdrIdx]);
-          c2.dispatchWorkgroups(gw, gh, 1);
+            // Pass 4: 4-Cascade Radiance Cascades GI + 4-Dir Screen-Space GTAO
+            const gw = Math.ceil(Math.max(1, rtW >> 1) / 8);
+            const gh = Math.ceil(Math.max(1, rtH >> 1) / 8);
+            const prevHdrIdx = hasPrevFrame ? (1 - hdrSlot) + 1 : 0;
+            c2.setPipeline(rcGtaoPso);
+            c2.setBindGroup(0, rcGtaoBg[prevHdrIdx]);
+            c2.dispatchWorkgroups(gw, gh, 1);
 
-          c2.setPipeline(rcMergePso);
-          c2.setBindGroup(0, rcMergeBg);
-          c2.dispatchWorkgroups(gw, gh, 1);
+            c2.setPipeline(rcMergePso);
+            c2.setBindGroup(0, rcMergeBg);
+            c2.dispatchWorkgroups(gw, gh, 1);
 
-          // Pass 4B (Wave 6): Deterministic Software SDF RT Shadows & Glossy Reflections (half-res)
-          if (hasRtSdfPass && rtSdfPso && rtSdfBg[prevHdrIdx] && rtShadowReflTex) {
-            c2.setPipeline(rtSdfPso);
-            c2.setBindGroup(0, rtSdfBg[prevHdrIdx]);
-            c2.dispatchWorkgroups(
-              Math.ceil(rtShadowReflTex.width / 8),
-              Math.ceil(rtShadowReflTex.height / 8),
-              1,
-            );
+            // Pass 4B (Wave 6): Deterministic Software SDF RT Shadows & Glossy Reflections (half-res)
+            if (hasRtSdfPass && rtSdfPso && rtSdfBg[prevHdrIdx] && rtShadowReflTex) {
+              c2.setPipeline(rtSdfPso);
+              c2.setBindGroup(0, rtSdfBg[prevHdrIdx]);
+              c2.dispatchWorkgroups(
+                Math.ceil(rtShadowReflTex.width / 8),
+                Math.ceil(rtShadowReflTex.height / 8),
+                1,
+              );
+            }
+            c2.end();
           }
-          c2.end();
 
           // Pass 5: 4x MSAA FP16 HDR Primary PBR Pass
           const pbrPass = enc.beginRenderPass({
@@ -1314,9 +1356,9 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           }
           pbrPass.end();
 
-          // Pass 5B (Wave 5): GPU Compute Particles + Soft-Depth Additive HDR Billboards (Beauty mode only)
+          // Pass 5B (Wave 5): GPU Compute Particles + Soft-Depth Additive HDR Billboards (Beauty UltraAAA only)
           const diagMode = uCopy[55];
-          if (hasParticlesPass && partSimPso && partDrawPso && diagMode <= 0.5) {
+          if (!isCompetitive && hasParticlesPass && partSimPso && partDrawPso && diagMode <= 0.5) {
             const cp = enc.beginComputePass();
             cp.setPipeline(partSimPso);
             cp.setBindGroup(0, partSimBg);
@@ -1336,8 +1378,8 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             pp.end();
           }
 
-          // Pass 6: Half-Res Hi-Z SSR (Wave 5) + 5-Mip Dual-Kawase Bloom (Beauty mode only) + Volumetrics + AgX + RCAS
-          if (diagMode <= 0.5) {
+          // Pass 6: Half-Res Hi-Z SSR + 5-Mip Dual-Kawase Bloom (UltraAAA Beauty only) + Direct AgX + RCAS
+          if (!isCompetitive && diagMode <= 0.5) {
             const c6 = enc.beginComputePass();
             if (hasSsrPass && ssrPso && ssrBgs[hdrSlot]) {
               c6.setPipeline(ssrPso);
@@ -1368,13 +1410,15 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             }],
           });
           postPass.setPipeline(postPso);
-          postPass.setBindGroup(0, postBgs[hdrSlot]);
+          postPass.setBindGroup(0, isCompetitive ? postCompBgs[hdrSlot] : postBgs[hdrSlot]);
           postPass.draw(3, 1, 0, 0);
           postPass.end();
 
-          // Preserve temporal history buffers for live next frame
-          enc.copyBufferToBuffer(hizBuf, 0, prevHizBuf, 0, RESTIR_TILES * 4);
-          enc.copyBufferToBuffer(restirCurBuf, 0, restirPrevBuf, 0, RESTIR_TILES * 32);
+          // Preserve temporal history buffers for live next frame (UltraAAA only)
+          if (!isCompetitive) {
+            enc.copyBufferToBuffer(hizBuf, 0, prevHizBuf, 0, RESTIR_TILES * 4);
+            enc.copyBufferToBuffer(restirCurBuf, 0, restirPrevBuf, 0, RESTIR_TILES * 32);
+          }
 
           device.queue.submit([enc.finish()]);
           hdrSlot = 1 - hdrSlot;
@@ -1517,6 +1561,10 @@ async function boot() {
   const initialDiagMode = Number.isNaN(Number(modeParam))
     ? (MODE_NAMES[modeParam.toLowerCase()] ?? 0)
     : Number(modeParam);
+  const biomeParam = (params.get("biome") || "eday_courtyard").trim().toLowerCase();
+  const initialBiomeId = (biomeParam === "sunken_crypt" || biomeParam === "sunken" || biomeParam === "crypt" || biomeParam === "catacombs" || biomeParam === "1") ? 1 : 0;
+  const presetParam = (params.get("preset") || params.get("quality") || "ultra").trim().toLowerCase();
+  const initialQualityPreset = (presetParam === "competitive" || presetParam === "competitive_esports" || presetParam === "esports" || presetParam === "fast" || presetParam === "1") ? 1 : 0;
   const forcedW = Number(params.get("w") ?? 0);
   const forcedH = Number(params.get("h") ?? 0);
 
@@ -1637,12 +1685,27 @@ async function boot() {
 
   const keys = new Set();
   let diagMode = initialDiagMode;
+  let biomeId = initialBiomeId;
+  let qualityPreset = initialQualityPreset;
+  const packedDiagMode = () => ((diagMode & 0xF) | ((qualityPreset & 1) << 4) | ((biomeId & 1) << 5)) >>> 0;
   const setDiag = (m) => {
     diagMode = m;
     document.querySelectorAll("#diag button").forEach((b) => b.classList.toggle("active", Number(b.dataset.mode) === m));
   };
+  const setBiome = (bId) => {
+    biomeId = bId ? 1 : 0;
+    document.querySelectorAll("#biome-toggle button").forEach((b) => b.classList.toggle("active", Number(b.dataset.biome) === biomeId));
+  };
+  const setPreset = (qId) => {
+    qualityPreset = qId ? 1 : 0;
+    document.querySelectorAll("#preset-toggle button").forEach((b) => b.classList.toggle("active", Number(b.dataset.preset) === qualityPreset));
+  };
   setDiag(initialDiagMode);
+  setBiome(initialBiomeId);
+  setPreset(initialQualityPreset);
   document.querySelectorAll("#diag button").forEach((b) => b.addEventListener("click", () => setDiag(Number(b.dataset.mode))));
+  document.querySelectorAll("#biome-toggle button").forEach((b) => b.addEventListener("click", () => setBiome(Number(b.dataset.biome))));
+  document.querySelectorAll("#preset-toggle button").forEach((b) => b.addEventListener("click", () => setPreset(Number(b.dataset.preset))));
   window.addEventListener("keydown", (e) => {
     if (document.activeElement && document.activeElement.tagName === "INPUT") return;
     audio.unlock();
@@ -1728,14 +1791,15 @@ async function boot() {
   if (captureMode) {
     ensureSize();
     const dt = Math.fround(1.0 / 60.0);
+    const pMode = packedDiagMode();
     for (let t = 0; t < captureTicks; t++) {
       const angle = Math.fround(t * 0.055);
       const sn = Math.fround(Math.sin(angle));
       const cs = Math.fround(Math.cos(angle));
-      ex.pora_web_step(game, dt, cs, sn, 0, curW, curH, diagMode);
+      ex.pora_web_step(game, dt, cs, sn, 0, curW, curH, pMode);
     }
     if (captureTicks === 0) {
-      ex.pora_web_step(game, 0.0, 0.0, 0.0, 0, curW, curH, diagMode);
+      ex.pora_web_step(game, 0.0, 0.0, 0.0, 0, curW, curH, pMode);
     }
     const { copiedInst, copiedLights, sView } = renderSoloState();
     await device.queue.onSubmittedWorkDone();
@@ -1745,6 +1809,12 @@ async function boot() {
       height: curH,
       ticks: captureTicks,
       mode: diagMode,
+      biome: biomeId === 1 ? "sunken_crypt" : "eday_courtyard",
+      biomeId,
+      preset: qualityPreset === 1 ? "competitive_esports" : "ultra_aaa",
+      qualityId: qualityPreset,
+      competitiveMode: Boolean(backend.lastCompetitiveMode),
+      activeRenderFlags: backend.lastRenderFlags || 0,
       instances: copiedInst,
       lights: copiedLights,
       score: sView[0],
@@ -1758,7 +1828,7 @@ async function boot() {
       v6Pipeline: Boolean(backend.isV6),
       hasGpuSkinning: Boolean(backend.hasGpuSkinning),
       hasRtSdfPass: Boolean(backend.hasRtSdfPass),
-      rtMode: backend.rtMode || 0,
+      rtMode: backend.lastCompetitiveMode ? 0 : (backend.rtMode || 0),
     };
     return;
   }
@@ -1997,7 +2067,7 @@ async function boot() {
   const renderCoopNow = (useConfirmed = false) => {
     if (!coopActive || coopHandle === 0n) return;
     ensureSize();
-    ex.pora_web_coop_extract_frame(coopHandle, curW, curH, diagMode, useConfirmed ? 1 : 0);
+    ex.pora_web_coop_extract_frame(coopHandle, curW, curH, packedDiagMode(), useConfirmed ? 1 : 0);
     syncDynamicMeshes(coopHandle, true);
     ex.pora_web_coop_copy_uniforms(coopHandle, uPtr, UNIFORM_FLOATS);
     const copiedInst = ex.pora_web_coop_copy_instances(coopHandle, iPtr, MAX_INSTANCES * 16) >>> 0;
@@ -2179,7 +2249,7 @@ async function boot() {
       const mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
       const dash = keys.has("Space") ? 1 : 0;
 
-      ex.pora_web_step(game, dt, mx, mz, dash, curW, curH, diagMode);
+      ex.pora_web_step(game, dt, mx, mz, dash, curW, curH, packedDiagMode());
       if (typeof ex.pora_web_copy_audio_events === "function") {
         const nEv = ex.pora_web_copy_audio_events(game, aPtr, 64 * 4) >>> 0;
         if (nEv > 0) {

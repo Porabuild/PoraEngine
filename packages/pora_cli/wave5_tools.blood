@@ -76,6 +76,8 @@ pub struct SceneMutateRequest {
     pub cam_zoom_scale: f32
     pub has_blast_cover_mask: bool
     pub blast_cover_mask: u32
+    pub has_preset: bool
+    pub preset: pora_scene.RenderQualityPreset
     pub render_preview: bool
     pub out_path: str
     pub width: u32
@@ -102,6 +104,7 @@ pub fn SceneMutateRequest.empty(action: str) -> SceneMutateRequest {
         has_cam_pitch: false, cam_pitch_offset_deg: 0.0f32,
         has_cam_zoom: false, cam_zoom_scale: 1.0f32,
         has_blast_cover_mask: false, blast_cover_mask: 0u32,
+        has_preset: false, preset: .UltraAAA,
         render_preview: false,
         out_path: "out/mcp_mutated_preview.png",
         width: 1280u32,
@@ -113,18 +116,35 @@ pub fn SceneMutateRequest.empty(action: str) -> SceneMutateRequest {
 }
 
 /// 12. `pora_scene_mutate`: Applies weather/atmosphere/sun/exposure/SSR/god-ray/sharpen/camera/cover
-/// mutations with persistent bounded undo history (`SceneMutationHistory`) + optional 1-call preview PNG.
+/// & `RenderQualityPreset` (`ultra` | `competitive`) mutations with persistent bounded undo history
+/// (`SceneMutationHistory` + `McpLevelSession`) + optional 1-call preview PNG.
 pub fn run_scene_mutate_json(
     mut history: pora_scene.SceneMutationHistory,
+    req: SceneMutateRequest,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+    let sess = McpLevelSession.new()
+    run_scene_mutate_json_v7(mut history, mut sess, req)
+}
+
+pub fn run_scene_mutate_json_v7(
+    mut history: pora_scene.SceneMutationHistory,
+    mut session: McpLevelSession,
     req: SceneMutateRequest,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
     let act = req.action.trim()
     let undone = false
 
     if act == "undo" {
-        undone = history.undo()
+        undone = session.pop_unified_undo(mut history)
     } else if act == "reset" {
-        history.reset()
+        if session.quality != .UltraAAA {
+            session.push_level_undo(history.current)
+            session.quality = .UltraAAA
+            history.current = pora_scene.SceneMutationConfig.default_eday()
+        } else {
+            history.reset()
+            session.record_mutate_undo()
+        }
     } else if act != "get" {
         let next = if req.has_weather {
             let base = pora_scene.SceneMutationConfig.from_weather(req.weather)
@@ -150,13 +170,22 @@ pub fn run_scene_mutate_json(
         if req.has_cam_pitch { next.cam_pitch_offset_deg = req.cam_pitch_offset_deg }
         if req.has_cam_zoom { next.cam_zoom_scale = req.cam_zoom_scale }
         if req.has_blast_cover_mask { next.blast_cover_mask = req.blast_cover_mask }
-        history.push_and_apply(next)
+
+        if req.has_preset {
+            session.push_level_undo(history.current)
+            session.quality = req.preset
+            history.current = next.clamped()
+        } else {
+            history.push_and_apply(next)
+            session.record_mutate_undo()
+        }
+        session.spec.weather = history.current.weather
     }
 
     let cfg = history.current.clone_cfg()
     let atm = cfg.weather.atmosphere()
     let sun = cfg.sun_direction().normalize_or_zero()
-    let depth = history.depth()
+    let depth = session.total_undo_depth(history)
 
     let preview_json = "null"
     if req.render_preview {
@@ -179,7 +208,7 @@ pub fn run_scene_mutate_json(
                     g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
                 }
                 let diag = parse_diag_mode_any(req.mode)
-                let fractured_chunks = apply_scene_mutation_to_game(mut g, cfg, w, h, diag)
+                let fractured_chunks = apply_level_to_arena_game(mut g, session.spec, cfg, session.quality, w, h, diag)
                 match render_extracted_frame(g, w, h, out_p, req.backend) {
                     .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
                     .Ok(res) => {
@@ -191,7 +220,7 @@ pub fn run_scene_mutate_json(
     }
 
     let act_out = if act.is_empty() { "mutate" } else { act }
-    "{\"ok\":true,\"action\":\"${json_escape(act_out)}\",\"undone\":${if undone { "true" } else { "false" }},\"undo_depth\":$depth,\"config\":{\"weather\":\"${cfg.weather.to_name()}\",\"sun_azimuth_deg\":${cfg.sun_azimuth_deg},\"sun_elevation_deg\":${cfg.sun_elevation_deg},\"fog_density\":${cfg.fog_density},\"exposure_ev\":${cfg.exposure_ev},\"bloom_intensity\":${cfg.bloom_intensity},\"ssr_strength\":${cfg.ssr_strength},\"wetness\":${cfg.wetness},\"godray_strength\":${cfg.godray_strength},\"sharpen_strength\":${cfg.sharpen_strength},\"cam_yaw_offset_deg\":${cfg.cam_yaw_offset_deg},\"cam_pitch_offset_deg\":${cfg.cam_pitch_offset_deg},\"cam_zoom_scale\":${cfg.cam_zoom_scale},\"blast_cover_mask\":${cfg.blast_cover_mask},\"packed_godray_sharpen\":${cfg.packed_godray_sharpen()}},\"atmosphere\":{\"sun_dir\":[${sun.x},${sun.y},${sun.z}],\"sun_color\":[${atm.sun_color_r},${atm.sun_color_g},${atm.sun_color_b}],\"sun_intensity\":${atm.sun_intensity},\"sky_zenith\":[${atm.sky_zenith_r},${atm.sky_zenith_g},${atm.sky_zenith_b}],\"sky_horizon\":[${atm.sky_horizon_r},${atm.sky_horizon_g},${atm.sky_horizon_b}],\"ambient_strength\":${atm.ambient_strength}},\"preview\":$preview_json}"
+    "{\"ok\":true,\"action\":\"${json_escape(act_out)}\",\"undone\":${if undone { "true" } else { "false" }},\"undo_depth\":$depth,\"biome\":\"${session.spec.biome.name()}\",\"preset\":\"${session.quality.name()}\",\"quality_id\":${session.quality.to_u32()},\"placement_count\":${session.spec.placements.len()},\"config\":{\"weather\":\"${cfg.weather.to_name()}\",\"preset\":\"${session.quality.name()}\",\"sun_azimuth_deg\":${cfg.sun_azimuth_deg},\"sun_elevation_deg\":${cfg.sun_elevation_deg},\"fog_density\":${cfg.fog_density},\"exposure_ev\":${cfg.exposure_ev},\"bloom_intensity\":${cfg.bloom_intensity},\"ssr_strength\":${cfg.ssr_strength},\"wetness\":${cfg.wetness},\"godray_strength\":${cfg.godray_strength},\"sharpen_strength\":${cfg.sharpen_strength},\"cam_yaw_offset_deg\":${cfg.cam_yaw_offset_deg},\"cam_pitch_offset_deg\":${cfg.cam_pitch_offset_deg},\"cam_zoom_scale\":${cfg.cam_zoom_scale},\"blast_cover_mask\":${cfg.blast_cover_mask},\"packed_godray_sharpen\":${cfg.packed_godray_sharpen()}},\"atmosphere\":{\"sun_dir\":[${sun.x},${sun.y},${sun.z}],\"sun_color\":[${atm.sun_color_r},${atm.sun_color_g},${atm.sun_color_b}],\"sun_intensity\":${atm.sun_intensity},\"sky_zenith\":[${atm.sky_zenith_r},${atm.sky_zenith_g},${atm.sky_zenith_b}],\"sky_horizon\":[${atm.sky_horizon_r},${atm.sky_horizon_g},${atm.sky_horizon_b}],\"ambient_strength\":${atm.ambient_strength}},\"preview\":$preview_json}"
 }
 
 priv fn parse_transport_kind(s: str) -> (pora_net.TransportKind, str) {

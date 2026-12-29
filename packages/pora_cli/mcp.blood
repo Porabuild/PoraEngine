@@ -20,7 +20,7 @@ priv fn mcp_tool_result(id_json: str, payload_json: str) -> str {
 }
 
 priv fn mcp_tools_list_json(id_json: str) -> str {
-    let tools = "[{\"name\":\"pora_scene_lint\",\"description\":\"Run 3D spatial constraint solver, overlap, floating, light budget, and navmesh reachability linter on Pora Arena.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"pora_playtest\",\"description\":\"Run deterministic fixed-step headless playtest and check zero-tunneling & performance invariants.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"enemies\":{\"type\":\"integer\"}}}},{\"name\":\"pora_render_frame\",\"description\":\"Render a 1080p 3D frame on native GPU (modes 0..10: beauty, albedo, normals, depth, lights, clusters, vsm, gi, ao, svt, rt) with per-pass GPU timings and RT telemetry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_visual_audit\",\"description\":\"Run uidiff reference-free inspect or animation motion/teleport audit on rendered frames.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"motion\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_emit_abi\",\"description\":\"Emit byte-verified C11, Metal, WGSL, HLSL, and Mega Geometry GPU ABI headers directly from Blood structs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\"}}}},{\"name\":\"pora_reload\",\"description\":\"Compile pora_hot_tick via blood build --dev --emit dylib --state-type pora_game_survivors.ArenaGame and hot-reload into the live session without losing ArenaGame state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"rebuild\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_streaming_stats\",\"description\":\"Report live KTX2 SVT tile streaming, VRAM/DMA caps, glTF Mega Geometry DAG culling, XPBD cloth banner stability, and MegaLights telemetry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"}}}},{\"name\":\"pora_perf_report\",\"description\":\"Measure real multi-frame CPU/GPU p50 & p99 ms, 9 per-pass hardware GPU timings (pass_cull_us, pass_vsm_us, pass_hiz_us, pass_restir_us, pass_gi_ao_us, pass_rt_us, pass_pbr_us, pass_particles_us, pass_post_us), rt_mode, rt_blas_count, rt_tlas_instances, VSM cache hit %, clusters culled/drawn, VRAM KB, PSO compiles, and SVT ratios.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_shader_check\",\"description\":\"Compile and validate Khronos Slang shaders across SPIR-V 1.6, Metal MSL, WebGPU WGSL, and DX12 HLSL SM 6.6, returning structured error and warning JSON.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"shader\":{\"type\":\"string\"},\"targets\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]}}}},{\"name\":\"pora_query_spatial\",\"description\":\"Query entities, cover/pillars, lights, destructibles, enemies, and cloth banners within a 3D radius or live camera frustum with exact coordinates and state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"enum\":[\"radius\",\"frustum\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"},\"radius\":{\"type\":\"number\"},\"filter\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"max_results\":{\"type\":\"integer\"}}}},{\"name\":\"pora_capture_grid\",\"description\":\"Render 4 diagnostic passes on the exact same frame (default: beauty, vsm, gi, clusters) and stitch a 2x2 1080p diagnostic contact sheet in Pure-Blood PNG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"modes\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_scene_mutate\",\"description\":\"Mutate live E-Day scene weather presets (StormDusk, BloodEclipse, OvercastRain, AshDawn), sun azimuth/elevation, fog, exposure, bloom, SSR, wetness, god-rays, sharpen, camera orbit/zoom, and cover fracture mask with persistent 32-step undo history and optional 1-call preview PNG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"mutate\",\"undo\",\"reset\",\"get\"]},\"undo\":{\"type\":\"boolean\"},\"weather\":{\"type\":\"string\"},\"sun_azimuth_deg\":{\"type\":\"number\"},\"sun_elevation_deg\":{\"type\":\"number\"},\"fog_density\":{\"type\":\"number\"},\"exposure_ev\":{\"type\":\"number\"},\"bloom_intensity\":{\"type\":\"number\"},\"ssr_strength\":{\"type\":\"number\"},\"wetness\":{\"type\":\"number\"},\"godray_strength\":{\"type\":\"number\"},\"sharpen_strength\":{\"type\":\"number\"},\"cam_yaw_offset_deg\":{\"type\":\"number\"},\"cam_pitch_offset_deg\":{\"type\":\"number\"},\"cam_zoom_scale\":{\"type\":\"number\"},\"blast_cover_mask\":{\"type\":\"integer\"},\"fracture_cover_index\":{\"type\":\"integer\"},\"render_preview\":{\"type\":\"boolean\"},\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_net_inspect\",\"description\":\"Inspect live/deterministic pora_net 2-peer rollback and lobby session telemetry: room code, peer count, RTT, jitter, packet loss, rollback count/max depth, 64-bit FNV-1a checksums, and zero-desync audit status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"room_code\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"rtt_ms\":{\"type\":\"number\"},\"jitter_ms\":{\"type\":\"number\"},\"loss_pct\":{\"type\":\"number\"},\"transport\":{\"type\":\"string\"}}}},{\"name\":\"pora_compare_renders\",\"description\":\"Compare two rendered PNGs via uidiff (--profile render-tolerant --format json) with built-in Pure-Blood PNG MAE/IoU fallback, returning {pass, fg_iou, whole_mae, active_diff_px, diff_summary}.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ref_path\":{\"type\":\"string\"},\"after_path\":{\"type\":\"string\"},\"profile\":{\"type\":\"string\"},\"max_mae\":{\"type\":\"number\"},\"min_iou\":{\"type\":\"number\"},\"out_dir\":{\"type\":\"string\"},\"force_pure_blood\":{\"type\":\"boolean\"}},\"required\":[\"ref_path\",\"after_path\"]}}]"
+    let tools = "[{\"name\":\"pora_scene_lint\",\"description\":\"Run 3D spatial constraint solver, overlap, floating, light budget, and navmesh reachability linter on Pora Arena.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"pora_playtest\",\"description\":\"Run deterministic fixed-step headless playtest and check zero-tunneling & performance invariants.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"enemies\":{\"type\":\"integer\"}}}},{\"name\":\"pora_render_frame\",\"description\":\"Render a 1080p 3D frame on native GPU (modes 0..10: beauty, albedo, normals, depth, lights, clusters, vsm, gi, ao, svt, rt) with per-pass GPU timings, biome, competitive preset, and RT telemetry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"},\"biome\":{\"type\":\"string\",\"enum\":[\"eday_courtyard\",\"sunken_crypt\"]},\"preset\":{\"type\":\"string\",\"enum\":[\"ultra\",\"competitive\",\"ultra_aaa\",\"competitive_esports\"]},\"quality\":{\"type\":\"string\"}}}},{\"name\":\"pora_visual_audit\",\"description\":\"Run uidiff reference-free inspect or animation motion/teleport audit on rendered frames.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"motion\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_emit_abi\",\"description\":\"Emit byte-verified C11, Metal, WGSL, HLSL, and Mega Geometry GPU ABI headers directly from Blood structs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\"}}}},{\"name\":\"pora_reload\",\"description\":\"Compile pora_hot_tick via blood build --dev --emit dylib --state-type pora_game_survivors.ArenaGame and hot-reload into the live session without losing ArenaGame state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"rebuild\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_streaming_stats\",\"description\":\"Report live KTX2 SVT tile streaming, VRAM/DMA caps, glTF Mega Geometry DAG culling, XPBD cloth banner stability, and MegaLights telemetry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"}}}},{\"name\":\"pora_perf_report\",\"description\":\"Measure real multi-frame CPU/GPU p50 & p99 ms, 9 per-pass hardware GPU timings, rt_mode, rt_blas_count, rt_tlas_instances, VSM cache hit %, clusters culled/drawn, VRAM KB, PSO compiles, SVT ratios, and Ultra vs Competitive Esports presets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"backend\":{\"type\":\"string\"},\"biome\":{\"type\":\"string\",\"enum\":[\"eday_courtyard\",\"sunken_crypt\"]},\"preset\":{\"type\":\"string\",\"enum\":[\"ultra\",\"competitive\",\"ultra_aaa\",\"competitive_esports\"]},\"quality\":{\"type\":\"string\"}}}},{\"name\":\"pora_shader_check\",\"description\":\"Compile and validate Khronos Slang shaders across SPIR-V 1.6, Metal MSL, WebGPU WGSL, and DX12 HLSL SM 6.6, returning structured error and warning JSON.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"shader\":{\"type\":\"string\"},\"targets\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]}}}},{\"name\":\"pora_query_spatial\",\"description\":\"Query entities, cover/pillars, lights, destructibles, enemies, and cloth banners within a 3D radius or live camera frustum with exact coordinates and state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"enum\":[\"radius\",\"frustum\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"},\"radius\":{\"type\":\"number\"},\"filter\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"max_results\":{\"type\":\"integer\"}}}},{\"name\":\"pora_capture_grid\",\"description\":\"Render 4 diagnostic passes on the exact same frame (default: beauty, vsm, gi, clusters) and stitch a 2x2 1080p diagnostic contact sheet in Pure-Blood PNG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"modes\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_scene_mutate\",\"description\":\"Mutate live scene weather presets (StormDusk, BloodEclipse, OvercastRain, AshDawn), render quality preset (ultra|competitive), sun azimuth/elevation, fog, exposure, bloom, SSR, wetness, god-rays, sharpen, camera orbit/zoom, and cover fracture mask with persistent 32-step undo history and optional 1-call preview PNG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"mutate\",\"undo\",\"reset\",\"get\"]},\"undo\":{\"type\":\"boolean\"},\"weather\":{\"type\":\"string\"},\"preset\":{\"type\":\"string\",\"enum\":[\"ultra\",\"competitive\",\"ultra_aaa\",\"competitive_esports\"]},\"quality\":{\"type\":\"string\"},\"sun_azimuth_deg\":{\"type\":\"number\"},\"sun_elevation_deg\":{\"type\":\"number\"},\"fog_density\":{\"type\":\"number\"},\"exposure_ev\":{\"type\":\"number\"},\"bloom_intensity\":{\"type\":\"number\"},\"ssr_strength\":{\"type\":\"number\"},\"wetness\":{\"type\":\"number\"},\"godray_strength\":{\"type\":\"number\"},\"sharpen_strength\":{\"type\":\"number\"},\"cam_yaw_offset_deg\":{\"type\":\"number\"},\"cam_pitch_offset_deg\":{\"type\":\"number\"},\"cam_zoom_scale\":{\"type\":\"number\"},\"blast_cover_mask\":{\"type\":\"integer\"},\"fracture_cover_index\":{\"type\":\"integer\"},\"render_preview\":{\"type\":\"boolean\"},\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_net_inspect\",\"description\":\"Inspect live/deterministic pora_net 2-peer rollback and lobby session telemetry: room code, peer count, RTT, jitter, packet loss, rollback count/max depth, 64-bit FNV-1a checksums, and zero-desync audit status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"room_code\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"rtt_ms\":{\"type\":\"number\"},\"jitter_ms\":{\"type\":\"number\"},\"loss_pct\":{\"type\":\"number\"},\"transport\":{\"type\":\"string\"}}}},{\"name\":\"pora_compare_renders\",\"description\":\"Compare two rendered PNGs via uidiff (--profile render-tolerant --format json) with built-in Pure-Blood PNG MAE/IoU fallback, returning {pass, fg_iou, whole_mae, active_diff_px, diff_summary}.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ref_path\":{\"type\":\"string\"},\"after_path\":{\"type\":\"string\"},\"profile\":{\"type\":\"string\"},\"max_mae\":{\"type\":\"number\"},\"min_iou\":{\"type\":\"number\"},\"out_dir\":{\"type\":\"string\"},\"force_pure_blood\":{\"type\":\"boolean\"}},\"required\":[\"ref_path\",\"after_path\"]}},{\"name\":\"pora_load_level\",\"description\":\"Switch live MCP session biome (eday_courtyard | sunken_crypt) or load a declarative LevelSpec v1 JSON payload/file with zero-stutter pso_compiles=0, spatial linting, and optional 1-call preview PNG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"biome\":{\"type\":\"string\",\"enum\":[\"eday_courtyard\",\"sunken_crypt\"]},\"level_path\":{\"type\":\"string\"},\"level_json\":{\"oneOf\":[{\"type\":\"object\"},{\"type\":\"string\"}]},\"weather\":{\"type\":\"string\"},\"seed\":{\"type\":\"integer\"},\"preset\":{\"type\":\"string\",\"enum\":[\"ultra\",\"competitive\",\"ultra_aaa\",\"competitive_esports\"]},\"quality\":{\"type\":\"string\"},\"render_preview\":{\"type\":\"boolean\"},\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_spawn_prefab\",\"description\":\"Spawn any of the 11 frozen PrefabKinds (fluted_column, gothic_arch, ornate_brazier, cover_wall, banner_standard, runic_obelisk, crypt_lantern, perimeter_battlement, skyline_spire, blight_swarm, magma_brute) into the live MCP LevelSpec + undo stack with bounds & overlap validation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"fluted_column\",\"gothic_arch\",\"ornate_brazier\",\"cover_wall\",\"banner_standard\",\"runic_obelisk\",\"crypt_lantern\",\"perimeter_battlement\",\"skyline_spire\",\"blight_swarm\",\"magma_brute\"]},\"x\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"yaw_deg\":{\"type\":\"number\"},\"yaw\":{\"type\":\"number\"},\"scale\":{\"oneOf\":[{\"type\":\"number\"},{\"type\":\"array\",\"items\":{\"type\":\"number\"}}]},\"material\":{\"type\":\"string\"},\"light\":{\"oneOf\":[{\"type\":\"boolean\"},{\"type\":\"object\"}]},\"snap_ground\":{\"type\":\"boolean\"},\"allow_overlap\":{\"type\":\"boolean\"},\"tag_id\":{\"type\":\"integer\"},\"render_preview\":{\"type\":\"boolean\"},\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}},\"required\":[\"kind\",\"x\",\"z\"]}},{\"name\":\"pora_export_scene\",\"description\":\"Export the complete current live MCP scene as canonical LevelSpec v1 JSON (biome, preset, weather, prefabs, lights, cover_mask) that round-trips deterministically back into pora_load_level.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"include_base_props\":{\"type\":\"boolean\"}}}}]"
     "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":$tools}}"
 }
 
@@ -61,6 +61,18 @@ priv fn parse_scene_mutate_request(
                 match parse_weather_preset_any(ws) {
                     .Some(wp) => { req.has_weather = true; req.weather = wp }
                     .None => return .Err("unknown weather preset: $ws (expected StormDusk|BloodEclipse|OvercastRain|AshDawn)")
+                }
+            }
+        }
+        let preset_v = match a.get_view("preset") {
+            .Some(v) => Option<view std.json.Value>.Some(v)
+            .None => a.get_view("quality")
+        }
+        if preset_v is .Some(qv) {
+            if qv.as_str() is .Some(qs) {
+                match parse_quality_preset_any(qs) {
+                    .Some(qp) => { req.has_preset = true; req.preset = qp }
+                    .None => return .Err("unknown quality preset: $qs (expected ultra|competitive)")
                 }
             }
         }
@@ -212,10 +224,174 @@ priv fn json_grid_modes(args: Option<view std.json.Value>) -> GridLabels {
     GridLabels { top_left: m0, top_right: m1, bottom_left: m2, bottom_right: m3 }
 }
 
+priv fn parse_load_level_request(args: Option<view std.json.Value>) -> Result<LoadLevelRequest, str> {
+    let req = LoadLevelRequest.empty()
+    if args is .Some(a) {
+        if a.get_view("biome") is .Some(bv) {
+            if bv.as_str() is .Some(bs) {
+                match parse_biome_any(bs) {
+                    .Some(bk) => { req.has_biome = true; req.biome = bk }
+                    .None => return .Err("unknown biome: $bs (expected eday_courtyard|sunken_crypt)")
+                }
+            }
+        }
+        if a.get_view("level_path") is .Some(pv) {
+            if pv.as_str() is .Some(ps) { req.level_path = ps }
+        }
+        if a.get_view("level_json") is .Some(jv) {
+            if jv.is_str() {
+                req.level_json_str = jv.as_str() ?? ""
+            } else {
+                req.level_json_str = jv.encode()
+            }
+        }
+        if a.get_view("weather") is .Some(wv) {
+            if wv.as_str() is .Some(ws) {
+                match parse_weather_preset_any(ws) {
+                    .Some(wp) => { req.has_weather = true; req.weather = wp }
+                    .None => return .Err("unknown weather preset: $ws")
+                }
+            }
+        }
+        if a.get_view("seed") is .Some(sv) {
+            if sv.as_u64() is .Some(sd) { req.has_seed = true; req.seed = sd }
+        }
+        let preset_v = match a.get_view("preset") {
+            .Some(v) => Option<view std.json.Value>.Some(v)
+            .None => a.get_view("quality")
+        }
+        if preset_v is .Some(qv) {
+            if qv.as_str() is .Some(qs) {
+                match parse_quality_preset_any(qs) {
+                    .Some(qp) => { req.has_preset = true; req.preset = qp }
+                    .None => return .Err("unknown quality preset: $qs (expected ultra|competitive)")
+                }
+            }
+        }
+        let has_explicit_preview = false
+        if a.get_view("render_preview") is .Some(rv) {
+            if rv.as_bool() is .Some(b) { req.render_preview = b; has_explicit_preview = true }
+        }
+        if a.get_view("out_path") is .Some(ov) {
+            if ov.as_str() is .Some(os) {
+                if !os.trim().is_empty() {
+                    req.out_path = os
+                    if !has_explicit_preview { req.render_preview = true }
+                }
+            }
+        }
+        if a.get_view("width") is .Some(wv) { req.width = (wv.as_u64() ?? 1280u64).to_u32() }
+        if a.get_view("height") is .Some(hv) { req.height = (hv.as_u64() ?? 720u64).to_u32() }
+        if a.get_view("mode") is .Some(mv) { req.mode = mv.as_str() ?? "beauty" }
+        if a.get_view("ticks") is .Some(tv) { req.ticks = tv.as_u64() ?? 45u64 }
+        if a.get_view("backend") is .Some(bv) { req.backend = bv.as_str() ?? "auto" }
+    }
+    .Ok(move req)
+}
+
+priv fn parse_spawn_prefab_request(args: Option<view std.json.Value>) -> Result<SpawnPrefabRequest, str> {
+    let req = SpawnPrefabRequest.empty()
+    if args is .Some(a) {
+        if a.get_view("kind") is .Some(kv) {
+            req.kind_str = kv.as_str() ?? ""
+        }
+        let (x, hx) = json_arg_f32(args, "x", 0.0f32)
+        req.x = x; req.has_x = hx
+        let (y, hy) = json_arg_f32(args, "y", 0.0f32)
+        req.y = y; req.has_y = hy
+        let (z, hz) = json_arg_f32(args, "z", 0.0f32)
+        req.z = z; req.has_z = hz
+        let (yaw_d, hyaw) = json_arg_f32(args, "yaw_deg", 0.0f32)
+        if hyaw {
+            req.yaw_deg = yaw_d
+        } else {
+            let (yaw2, hyaw2) = json_arg_f32(args, "yaw", 0.0f32)
+            if hyaw2 { req.yaw_deg = yaw2 }
+        }
+        if a.get_view("scale") is .Some(scv) {
+            if scv.is_array() {
+                let sx = match scv.at_view(0u64) { .Some(v) => v.as_f64() ?? (match v.as_i64() { .Some(i) => i.to_f64(), .None => -1.0f64 }), .None => -1.0f64 }
+                let sy = match scv.at_view(1u64) { .Some(v) => v.as_f64() ?? (match v.as_i64() { .Some(i) => i.to_f64(), .None => -1.0f64 }), .None => -1.0f64 }
+                let sz = match scv.at_view(2u64) { .Some(v) => v.as_f64() ?? (match v.as_i64() { .Some(i) => i.to_f64(), .None => -1.0f64 }), .None => -1.0f64 }
+                req.has_scale = true
+                req.scale_x = sx.to_f32(); req.scale_y = sy.to_f32(); req.scale_z = sz.to_f32()
+            } else {
+                let (uni, h_uni) = json_arg_f32(args, "scale", 1.0f32)
+                if h_uni {
+                    match pora_scene.PrefabKind.from_name(req.kind_str) {
+                        .Some(k) => {
+                            let d = k.default_scale()
+                            req.has_scale = true
+                            req.scale_x = d.x * uni; req.scale_y = d.y * uni; req.scale_z = d.z * uni
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        if a.get_view("material") is .Some(mv) {
+            if mv.as_str() is .Some(ms) { req.material_str = ms }
+            else if mv.as_u64() is .Some(mn) { req.material_str = "$mn" }
+        }
+        if a.get_view("light") is .Some(lv) {
+            if lv.as_bool() is .Some(lb) {
+                if !lb { req.disable_light = true }
+            } else {
+                req.has_light_override = true
+                if lv.get_view("color") is .Some(cv) {
+                    if cv.is_array() {
+                        if cv.at_view(0u64) is .Some(c0) { req.light_r = (c0.as_f64() ?? 1.0f64).to_f32() }
+                        if cv.at_view(1u64) is .Some(c1) { req.light_g = (c1.as_f64() ?? 0.8f64).to_f32() }
+                        if cv.at_view(2u64) is .Some(c2) { req.light_b = (c2.as_f64() ?? 0.6f64).to_f32() }
+                    }
+                }
+                if lv.get_view("intensity") is .Some(iv) {
+                    req.light_intensity = (iv.as_f64() ?? (match iv.as_i64() { .Some(i) => i.to_f64(), .None => 12.0f64 })).to_f32()
+                } else {
+                    req.light_intensity = 12.0f32
+                }
+                if lv.get_view("radius") is .Some(rv) {
+                    req.light_radius = (rv.as_f64() ?? (match rv.as_i64() { .Some(i) => i.to_f64(), .None => 12.0f64 })).to_f32()
+                } else {
+                    req.light_radius = 12.0f32
+                }
+            }
+        }
+        if a.get_view("snap_ground") is .Some(sv) {
+            if sv.as_bool() is .Some(b) { req.snap_ground = b; req.has_explicit_snap = true }
+        }
+        if a.get_view("allow_overlap") is .Some(ov) {
+            req.allow_overlap = ov.as_bool() ?? false
+        }
+        if a.get_view("tag_id") is .Some(tv) {
+            if tv.as_u64() is .Some(tid) { req.has_tag_id = true; req.tag_id = tid.to_u32() }
+        }
+        let has_explicit_preview = false
+        if a.get_view("render_preview") is .Some(rv) {
+            if rv.as_bool() is .Some(b) { req.render_preview = b; has_explicit_preview = true }
+        }
+        if a.get_view("out_path") is .Some(ov) {
+            if ov.as_str() is .Some(os) {
+                if !os.trim().is_empty() {
+                    req.out_path = os
+                    if !has_explicit_preview { req.render_preview = true }
+                }
+            }
+        }
+        if a.get_view("width") is .Some(wv) { req.width = (wv.as_u64() ?? 1280u64).to_u32() }
+        if a.get_view("height") is .Some(hv) { req.height = (hv.as_u64() ?? 720u64).to_u32() }
+        if a.get_view("mode") is .Some(mv) { req.mode = mv.as_str() ?? "beauty" }
+        if a.get_view("ticks") is .Some(tv) { req.ticks = tv.as_u64() ?? 30u64 }
+        if a.get_view("backend") is .Some(bv) { req.backend = bv.as_str() ?? "auto" }
+    }
+    .Ok(move req)
+}
+
 pub fn handle_mcp_line(
     line: str,
     mut hot: McpHotSession,
     mut history: pora_scene.SceneMutationHistory,
+    mut level_sess: McpLevelSession,
 ) -> Option<str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
@@ -235,7 +411,7 @@ pub fn handle_mcp_line(
                 return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}")
             }
             if method == "initialize" {
-                return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"pora-engine\",\"version\":\"0.5.0\"}}}")
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"pora-engine\",\"version\":\"0.7.0\"}}}")
             }
             if method == "tools/list" {
                 return .Some(mcp_tools_list_json(id_json))
@@ -295,7 +471,39 @@ pub fn handle_mcp_line(
                         .Some(a) => match a.get_view("backend") { .Some(v) => v.as_str() ?? "auto", .None => "auto" }
                         .None => "auto"
                     }
-                    return .Some(mcp_tool_result(id_json, run_render_json(out_p, w, h, mode, ticks, 260u32, backend)))
+                    let use_spec = clone_level_spec(level_sess.spec)
+                    let use_quality = level_sess.quality
+                    let use_mut = history.current.clone_cfg()
+                    if args is .Some(a) {
+                        if a.get_view("biome") is .Some(bv) {
+                            if bv.as_str() is .Some(bs) {
+                                match parse_biome_any(bs) {
+                                    .Some(bk) => {
+                                        use_spec.biome = bk
+                                        use_mut = pora_scene.SceneMutationConfig.from_weather(bk.default_weather())
+                                    }
+                                    .None => return .Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown biome: ${json_escape(bs)}\"}"))
+                                }
+                            }
+                        }
+                        let pv_opt = match a.get_view("preset") {
+                            .Some(v) => Option<view std.json.Value>.Some(v)
+                            .None => a.get_view("quality")
+                        }
+                        if pv_opt is .Some(qv) {
+                            if qv.as_str() is .Some(qs) {
+                                match parse_quality_preset_any(qs) {
+                                    .Some(qp) => use_quality = qp
+                                    .None => return .Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown preset: ${json_escape(qs)}\"}"))
+                                }
+                            }
+                        }
+                    }
+                    let is_custom = use_spec.biome != .EdayCourtyard || use_spec.placements.len() > 0u64
+                    return .Some(mcp_tool_result(
+                        id_json,
+                        run_render_json_v7(out_p, w, h, mode, ticks, use_spec.initial_enemies, backend, use_spec, use_mut, use_quality, is_custom),
+                    ))
                 }
                 if tool_name == "pora_visual_audit" {
                     let p = match args {
@@ -354,7 +562,31 @@ pub fn handle_mcp_line(
                         .Some(a) => match a.get_view("backend") { .Some(v) => v.as_str() ?? "auto", .None => "auto" }
                         .None => "auto"
                     }
-                    return .Some(mcp_tool_result(id_json, run_perf_report_json(frames, w, h, mode, backend)))
+                    let use_biome = level_sess.spec.biome
+                    let use_quality = level_sess.quality
+                    if args is .Some(a) {
+                        if a.get_view("biome") is .Some(bv) {
+                            if bv.as_str() is .Some(bs) {
+                                match parse_biome_any(bs) {
+                                    .Some(bk) => use_biome = bk
+                                    .None => return .Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown biome: ${json_escape(bs)}\"}"))
+                                }
+                            }
+                        }
+                        let pv_opt = match a.get_view("preset") {
+                            .Some(v) => Option<view std.json.Value>.Some(v)
+                            .None => a.get_view("quality")
+                        }
+                        if pv_opt is .Some(qv) {
+                            if qv.as_str() is .Some(qs) {
+                                match parse_quality_preset_any(qs) {
+                                    .Some(qp) => use_quality = qp
+                                    .None => return .Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown preset: ${json_escape(qs)}\"}"))
+                                }
+                            }
+                        }
+                    }
+                    return .Some(mcp_tool_result(id_json, run_perf_report_json_v7(frames, w, h, mode, backend, use_biome, use_quality)))
                 }
                 if tool_name == "pora_shader_check" {
                     let shader = match args {
@@ -416,7 +648,7 @@ pub fn handle_mcp_line(
                 }
                 if tool_name == "pora_scene_mutate" {
                     let payload = match parse_scene_mutate_request(args, history.current.blast_cover_mask) {
-                        .Ok(req) => run_scene_mutate_json(mut history, req)
+                        .Ok(req) => run_scene_mutate_json_v7(mut history, mut level_sess, req)
                         .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
                     }
                     return .Some(mcp_tool_result(id_json, payload))
@@ -470,6 +702,34 @@ pub fn handle_mcp_line(
                         run_compare_renders_json(ref_p, after_p, prof, max_mae, min_iou, out_d, force_pb),
                     ))
                 }
+                if tool_name == "pora_load_level" {
+                    let payload = match parse_load_level_request(args) {
+                        .Ok(req) => run_load_level_json(mut level_sess, mut history, req)
+                        .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+                    }
+                    return .Some(mcp_tool_result(id_json, payload))
+                }
+                if tool_name == "pora_spawn_prefab" {
+                    let payload = match parse_spawn_prefab_request(args) {
+                        .Ok(req) => run_spawn_prefab_json(mut level_sess, history, req)
+                        .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+                    }
+                    return .Some(mcp_tool_result(id_json, payload))
+                }
+                if tool_name == "pora_export_scene" {
+                    let out_p = match args {
+                        .Some(a) => match a.get_view("out_path") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        .None => ""
+                    }
+                    let inc_base = match args {
+                        .Some(a) => match a.get_view("include_base_props") { .Some(v) => v.as_bool() ?? false, .None => false }
+                        .None => false
+                    }
+                    return .Some(mcp_tool_result(
+                        id_json,
+                        run_export_scene_json(level_sess, history, out_p, inc_base),
+                    ))
+                }
                 return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Unknown tool: ${json_escape(tool_name)}\"}}")
             }
             .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Unknown method: ${json_escape(method)}\"}}")
@@ -497,6 +757,7 @@ pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_vulka
     let hot = McpHotSession.new("out/pora_hot_tick.dylib")
     defer McpHotSession.close(move hot)
     let history = pora_scene.SceneMutationHistory.new()
+    let level_sess = McpLevelSession.new()
 
     let running = true
     while running {
@@ -523,7 +784,7 @@ pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_vulka
         match next_res {
             .None => running = false
             .Some(line) => {
-                let resp = handle_mcp_line(line, mut hot, mut history)
+                let resp = handle_mcp_line(line, mut hot, mut history, mut level_sess)
                 if resp is .Some(out) {
                     if !write_mcp_response(out) {
                         running = false
