@@ -106,6 +106,12 @@ Frozen in `packages/pora_rhi/rhi.blood` and mirrored 1:1 in `shaders/pora_common
 - `WEAPON_KIND_GREATSWORD = 0`, `WEAPON_KIND_TWIN_DAGGERS = 1`, `WEAPON_KIND_ARCANE_STAFF = 2`, `WEAPON_KIND_WAR_HAMMER = 3`.
 - `ACTION_TAG_LOCOMOTION = 0`, `ACTION_TAG_DODGE = 1`, `ACTION_TAG_COMBO_1 = 2`, `ACTION_TAG_COMBO_2 = 3`, `ACTION_TAG_COMBO_3 = 4`, `ACTION_TAG_HEAVY_RMB = 5`, `ACTION_TAG_SKILL_DASH = 6`, `ACTION_TAG_SKILL_FROST_NOVA = 7`, `ACTION_TAG_SKILL_METEOR = 8`, `ACTION_TAG_SKILL_WARCRY = 9`, `ACTION_TAG_HIT_FLINCH = 10`, `ACTION_TAG_REVIVE = 11`, `ACTION_TAG_DEATH = 12`.
 
+### 3.4 Phase 9.0.1 Frozen Rig Joints, Dynamic Nanite Aliasing & `rpg_sim.blood` Ownership
+- **16-Joint Hero Rig (`pora_rhi.W9_HERO_JOINT_COUNT = 16`):** `0=PELVIS, 1=SPINE_LOWER, 2=SPINE_UPPER, 3=HEAD, 4=L_UPPER_ARM, 5=L_FOREARM, 6=R_UPPER_ARM, 7=R_FOREARM, 8=L_THIGH, 9=L_SHIN, 10=L_FOOT, 11=R_THIGH, 12=R_SHIN, 13=R_FOOT, 14=R_WEAPON_SOCKET, 15=L_WEAPON_SOCKET`. Canonical meter bounds: `W9_HERO_SCALE_X=1.10, Y=1.92, Z=0.90, CENTER_Y=0.96, FOOT_SOLE_Y=0.10`.
+- **12-Joint Enemy Rig (`pora_rhi.W9_ENEMY_JOINT_COUNT = 12`):** `0=PELVIS, 1=SPINE, 2=HEAD, 3=L_UPPER_ARM, 4=L_FOREARM, 5=R_UPPER_ARM, 6=R_FOREARM, 7=L_THIGH, 8=L_SHIN, 9=R_THIGH, 10=R_SHIN, 11=JAW_TAIL`.
+- **Dynamic Mesh Aliasing (`GpuMeshPool.set_mesh_nanite_dag_inplace`):** `W9_MESH_ID_HERO_CAPE_XPBD (5)` (`6×8`, `96` double-sided verts, 2× `48v/70t` clusters) and `W9_MESH_ID_SWAYING_GRASS_REEDS (20)` (`64` tufts, `448` verts, 8× `56v/40t` clusters) alias `meshes[id].first_vertex` directly so one zero-alloc vertex write drives both VSM shadows and Nanite VisBuffer.
+- **`packages/pora_rpg/rpg_sim.blood` (WS-9C):** `CoopArpgState.initial_seeded` and `CoopArpgState.step_tick` live in non-frozen `rpg_sim.blood` (exclusive WS-9C ownership); `rpg_abi.blood` freezes POD layouts, `@repr(C)` `ArpgHudSnapshot` (`140 B`), full-state `checksum_u64()` (covering `hazards[32]` and all deterministic fields), and `armor_visual_tier()` (slots `1..4`, excluding Amulet `5`).
+
 ---
 
 ## 4. Modernized `NetInputFrame` (`12 B` Struct / `8 B` Wire) & Extended `PoraWindowInput` (`52 B`)

@@ -1227,9 +1227,11 @@ pub fn run_play_with_config(
                             let cur_ws = std.mem.replace(mut ws_opt, .None)
                             match move cur_ws {
                                 .Some(ws_ref) => {
-                                    for _ in 0..run_steps.to_u64() {
+                                    for sub in 0..run_steps.to_u64() {
                                         let btns: u16 = (win_inp.buttons & 0x0FFFu32).to_u16() | (if win_inp.dash != 0u32 { pora_net.BTN_SKILL_1 } else { 0u16 })
                                         let aim_yaw = std.f32.atan2(win_inp.cursor_ndc_x, -win_inp.cursor_ndc_y)
+                                        let cmd_op = if sub == 0u64 { (win_inp.rpg_cmd_op & 0x0Fu32).to_u8() } else { 0u8 }
+                                        let cmd_arg = if sub == 0u64 { (win_inp.rpg_cmd_arg & 0xFFu32).to_u8() } else { 0u8 }
                                         let net_inp = pora_net.NetInputFrame.from_arpg(
                                             net_peer.current_tick,
                                             win_inp.move_x,
@@ -1237,8 +1239,8 @@ pub fn run_play_with_config(
                                             aim_yaw,
                                             6.0f32,
                                             btns,
-                                            (win_inp.rpg_cmd_op & 0x0Fu32).to_u8(),
-                                            (win_inp.rpg_cmd_arg & 0xFFu32).to_u8(),
+                                            cmd_op,
+                                            cmd_arg,
                                         )
                                         let pkt = net_peer.advance_local_tick(net_inp)
                                         let n = pora_net.encode_redundant_packet(
@@ -1278,9 +1280,11 @@ pub fn run_play_with_config(
                                     replace_ws_opt(mut ws_opt, move .Some(move ws_ref))
                                 }
                                 .None => {
-                                    for _ in 0..run_steps.to_u64() {
+                                    for sub in 0..run_steps.to_u64() {
                                         let btns: u16 = (win_inp.buttons & 0x0FFFu32).to_u16() | (if win_inp.dash != 0u32 { pora_net.BTN_SKILL_1 } else { 0u16 })
                                         let aim_yaw = std.f32.atan2(win_inp.cursor_ndc_x, -win_inp.cursor_ndc_y)
+                                        let cmd_op = if sub == 0u64 { (win_inp.rpg_cmd_op & 0x0Fu32).to_u8() } else { 0u8 }
+                                        let cmd_arg = if sub == 0u64 { (win_inp.rpg_cmd_arg & 0xFFu32).to_u8() } else { 0u8 }
                                         let net_inp = pora_net.NetInputFrame.from_arpg(
                                             net_peer.current_tick,
                                             win_inp.move_x,
@@ -1288,8 +1292,8 @@ pub fn run_play_with_config(
                                             aim_yaw,
                                             6.0f32,
                                             btns,
-                                            (win_inp.rpg_cmd_op & 0x0Fu32).to_u8(),
-                                            (win_inp.rpg_cmd_arg & 0xFFu32).to_u8(),
+                                            cmd_op,
+                                            cmd_arg,
                                         )
                                         let _ = net_peer.advance_local_tick(net_inp)
                                     }

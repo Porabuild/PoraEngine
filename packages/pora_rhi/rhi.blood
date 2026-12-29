@@ -131,6 +131,51 @@ pub const ACTION_TAG_HIT_FLINCH: u32 = 10u32
 pub const ACTION_TAG_REVIVE: u32 = 11u32
 pub const ACTION_TAG_DEATH: u32 = 12u32
 
+// Wave 9 Phase 9.0.1 Frozen 16-Joint Hero / 12-Joint Enemy Rig & Dynamic Mesh Aliasing Contracts.
+pub const W9_HERO_JOINT_COUNT: u32 = 16u32
+pub const W9_ENEMY_JOINT_COUNT: u32 = 12u32
+pub const W9_JOINT_PELVIS: u32 = 0u32
+pub const W9_JOINT_SPINE_LOWER: u32 = 1u32
+pub const W9_JOINT_SPINE_UPPER: u32 = 2u32
+pub const W9_JOINT_HEAD: u32 = 3u32
+pub const W9_JOINT_L_UPPER_ARM: u32 = 4u32
+pub const W9_JOINT_L_FOREARM: u32 = 5u32
+pub const W9_JOINT_R_UPPER_ARM: u32 = 6u32
+pub const W9_JOINT_R_FOREARM: u32 = 7u32
+pub const W9_JOINT_L_THIGH: u32 = 8u32
+pub const W9_JOINT_L_SHIN: u32 = 9u32
+pub const W9_JOINT_L_FOOT: u32 = 10u32
+pub const W9_JOINT_R_THIGH: u32 = 11u32
+pub const W9_JOINT_R_SHIN: u32 = 12u32
+pub const W9_JOINT_R_FOOT: u32 = 13u32
+pub const W9_JOINT_R_WEAPON_SOCKET: u32 = 14u32
+pub const W9_JOINT_L_WEAPON_SOCKET: u32 = 15u32
+
+pub const W9_HERO_SCALE_X: f32 = 1.10f32
+pub const W9_HERO_SCALE_Y: f32 = 1.92f32
+pub const W9_HERO_SCALE_Z: f32 = 0.90f32
+pub const W9_HERO_CENTER_Y: f32 = 0.96f32
+pub const W9_HERO_FOOT_SOLE_Y: f32 = 0.10f32
+
+pub const W9_EJOINT_PELVIS: u32 = 0u32
+pub const W9_EJOINT_SPINE: u32 = 1u32
+pub const W9_EJOINT_HEAD: u32 = 2u32
+pub const W9_EJOINT_L_UPPER_ARM: u32 = 3u32
+pub const W9_EJOINT_L_FOREARM: u32 = 4u32
+pub const W9_EJOINT_R_UPPER_ARM: u32 = 5u32
+pub const W9_EJOINT_R_FOREARM: u32 = 6u32
+pub const W9_EJOINT_L_THIGH: u32 = 7u32
+pub const W9_EJOINT_L_SHIN: u32 = 8u32
+pub const W9_EJOINT_R_THIGH: u32 = 9u32
+pub const W9_EJOINT_R_SHIN: u32 = 10u32
+pub const W9_EJOINT_JAW_TAIL: u32 = 11u32
+
+pub const W9_CAPE_GRID_COLS: u32 = 6u32
+pub const W9_CAPE_GRID_ROWS: u32 = 8u32
+pub const W9_CAPE_VERTS: u32 = 96u32
+pub const W9_FOLIAGE_TUFT_COUNT: u32 = 64u32
+pub const W9_FOLIAGE_VERTS: u32 = 448u32
+
 /// Packs Wave 9 `MAT_SHADE_*` bitmask (`0..63`) + micro-MLP `bias_w` (`[-0.18, +0.18]`) into
 /// `NbSvtWeightsGpu.layer0_bias.w` with 100% bit-exact preservation of Wave 8 `shade_flags == 0`.
 pub fn pack_nb_shade_bias_w(shade_flags: u32, bias_w: f32) -> f32 {

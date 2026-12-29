@@ -38,7 +38,9 @@ priv fn hash2_u32(ix: i32, iz: i32, seed: u32) -> u32 {
     h ^ (h >> 16u32)
 }
 
-@inline priv fn value_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
+@inline
+@overflow(wrap)
+priv fn value_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
     let fx = std.f32.floor(x)
     let fz = std.f32.floor(z)
     let ix = fx.to_i32()
@@ -131,10 +133,12 @@ priv fn mire_causeway_mask(x: f32, z: f32) -> f32 {
 
 /// Evaluates the continuous C¹ rolling open-world terrain height (meters, Y-up) at `(x, z)`.
 /// Bit-deterministic across Native Metal/Vulkan/DX12, WASM32, and Blood VM; 0 heap allocations.
-pub fn terrain_height(biome_id: u32, x: f32, z: f32) -> f32 {
-    if !std.f32.is_finite(x) || !std.f32.is_finite(z) {
+pub fn terrain_height(biome_id: u32, x_in: f32, z_in: f32) -> f32 {
+    if !std.f32.is_finite(x_in) || !std.f32.is_finite(z_in) {
         return 0.0f32
     }
+    let x = std.f32.clamp(x_in, -100000.0f32, 100000.0f32)
+    let z = std.f32.clamp(z_in, -100000.0f32, 100000.0f32)
     let r = std.f32.sqrt(x * x + z * z)
 
     if biome_id == BIOME_SUNKEN_MIRE {
@@ -184,10 +188,12 @@ pub fn terrain_height(biome_id: u32, x: f32, z: f32) -> f32 {
 }
 
 /// Evaluates the exact unit surface normal (`y > 0`) at `(x, z)` via symmetric central differences.
-pub fn terrain_normal(biome_id: u32, x: f32, z: f32) -> Vec3 {
-    if !std.f32.is_finite(x) || !std.f32.is_finite(z) {
+pub fn terrain_normal(biome_id: u32, x_in: f32, z_in: f32) -> Vec3 {
+    if !std.f32.is_finite(x_in) || !std.f32.is_finite(z_in) {
         return VEC3_UP
     }
+    let x = std.f32.clamp(x_in, -100000.0f32, 100000.0f32)
+    let z = std.f32.clamp(z_in, -100000.0f32, 100000.0f32)
     let eps = 0.15f32
     let hx0 = terrain_height(biome_id, x - eps, z)
     let hx1 = terrain_height(biome_id, x + eps, z)
@@ -201,10 +207,12 @@ pub fn terrain_normal(biome_id: u32, x: f32, z: f32) -> Vec3 {
 
 /// Computes normalized triplanar material weights `(grass, rock, mud, water_depth)` at `(x, z)`.
 /// `grass + rock + mud == 1.0`, `water_depth = max(0.0, water_level - height)`.
-pub fn terrain_splat_weights(biome_id: u32, x: f32, z: f32) -> Vec4 {
-    if !std.f32.is_finite(x) || !std.f32.is_finite(z) {
+pub fn terrain_splat_weights(biome_id: u32, x_in: f32, z_in: f32) -> Vec4 {
+    if !std.f32.is_finite(x_in) || !std.f32.is_finite(z_in) {
         return Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
+    let x = std.f32.clamp(x_in, -100000.0f32, 100000.0f32)
+    let z = std.f32.clamp(z_in, -100000.0f32, 100000.0f32)
     let h = terrain_height(biome_id, x, z)
     let n = terrain_normal(biome_id, x, z)
     let wl = terrain_water_level(biome_id)

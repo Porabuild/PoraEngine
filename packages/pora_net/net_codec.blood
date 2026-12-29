@@ -176,6 +176,16 @@ pub fn dequantize_coord16(q: u32) -> f32 {
     ((q & 0xFFFFu32).to_f32() / 65535.0f32) * 128.0f32 - 64.0f32
 }
 
+/// Quantizes Wave 9 open-world basin coordinate in `[-256.0, +256.0]` meters to signed `i16` (~7.8 mm precision).
+pub fn quantize_world_coord16(v: f32) -> i16 {
+    let clamped = std.f32.clamp(v, -256.0f32, 256.0f32)
+    std.f32.round(clamped * (32767.0f32 / 256.0f32)).to_i16()
+}
+
+pub fn dequantize_world_coord16(q: i16) -> f32 {
+    q.to_f32() * (256.0f32 / 32767.0f32)
+}
+
 /// Quantized entity snapshot state (16 bytes raw -> 1 bit if unchanged, 49 bits if moved!).
 @derive(Copy, Eq)
 pub struct NetEntityPose {

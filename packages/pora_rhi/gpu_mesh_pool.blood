@@ -214,6 +214,54 @@ pub fn GpuMeshPool.set_mesh_nanite_dag(
     pool.set_mesh_nanite_dag_skinned(mesh_id, dag_verts, [], dag_tris, dag_clusters)
 }
 
+/// Registers Nanite clusters that alias an already-registered mesh's vertex slice directly
+/// (`pool.meshes[mesh_id].first_vertex + c.first_vertex`) without duplicating vertices!
+/// Allows dynamic CPU-deformed meshes (`W9_MESH_ID_HERO_CAPE_XPBD = 5`, `W9_MESH_ID_SWAYING_GRASS_REEDS = 20`)
+/// to drive BOTH VSM shadows and Nanite HW/SW VisBuffer from one single zero-alloc vertex write.
+pub fn GpuMeshPool.set_mesh_nanite_dag_inplace(
+    mut pool: GpuMeshPool,
+    mesh_id: u32,
+    dag_tris: [u32],
+    dag_clusters: [NaniteClusterGpu],
+) {
+    if mesh_id.to_u64() >= pool.meshes.len() || dag_clusters.len() == 0u64 { return }
+    let old = pool.meshes[mesh_id.to_u64()]
+    let vert_base = old.first_vertex
+    let tri_base = pool.nanite_packed_tris.len().to_u32()
+    let cl_base = pool.nanite_clusters.len().to_u32()
+    for i in 0..dag_tris.len() {
+        pool.nanite_packed_tris.push(dag_tris[i])
+    }
+    for i in 0..dag_clusters.len() {
+        let c = dag_clusters[i]
+        pool.nanite_clusters.push(NaniteClusterGpu {
+            cull_sphere: c.cull_sphere,
+            cone_axis_cutoff: c.cone_axis_cutoff,
+            lod_sphere_err: c.lod_sphere_err,
+            parent_sphere_err: c.parent_sphere_err,
+            first_vertex: vert_base + c.first_vertex,
+            first_tri: tri_base + c.first_tri,
+            counts_lod_page: c.counts_lod_page,
+            radii_f16_packed: c.radii_f16_packed,
+            group_id: c.group_id,
+            material_slot_tag: c.material_slot_tag,
+            mesh_id,
+            cluster_flags: c.cluster_flags,
+        })
+    }
+    pool.meshes[mesh_id.to_u64()] = MeshDescriptorGpu {
+        first_vertex: old.first_vertex,
+        vertex_count: old.vertex_count,
+        first_index: old.first_index,
+        index_count: old.index_count,
+        first_cluster: old.first_cluster,
+        cluster_count: old.cluster_count,
+        material_flags: old.material_flags,
+        pad0: pack_nanite_mesh_range(cl_base, dag_clusters.len().to_u32()),
+    }
+    pool.version += 1u64
+}
+
 pub fn GpuMeshPool.gpu_bytes(pool: GpuMeshPool) -> u64 {
     pool.vertices.len() * 32u64
         + pool.skin_weights.len() * 32u64
