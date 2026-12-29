@@ -128,3 +128,84 @@ test "jolt_deterministic_replay_matches_bit_for_bit" {
         assert(p1.x == p2.x && p1.y == p2.y && p1.z == p2.z)
     }
 }
+
+test "jolt_destructible_masonry_fracture_blast_bounce_and_sleep" {
+    provide { NativeJolt } {
+        let jw = JoltWorld.new(-9.81f32, 0.0f32, 512u32)?
+        defer JoltWorld.destroy(move jw)
+
+        // Intact static masonry cover pillar
+        let pillar = jw.add_body(
+            .Static,
+            .Box { hx: 0.6f32, hy: 1.5f32, hz: 0.6f32 },
+            pora_math.Vec3.new(3.0f32, 1.5f32, 0.0f32),
+            0.0f32,
+            0.25f32,
+            false,
+        )
+        assert(jw.body_count() == 2u32) // floor + pillar
+
+        // Fracture intact pillar into 2x3x2 = 12 dynamic masonry chunks with radial blast
+        let chunk_ids = Vec.filled<u32>(16u64, 0u32)
+        let spawned = jw.fracture_masonry(
+            .Some(pillar),
+            pora_math.Vec3.new(3.0f32, 1.5f32, 0.0f32),
+            pora_math.Vec3.new(0.6f32, 1.5f32, 0.6f32),
+            2u32, 3u32, 2u32,
+            pora_math.Vec3.new(1.8f32, 0.8f32, 0.0f32),
+            20.0f32,
+            4.5f32,
+            2026u64,
+            mut chunk_ids.slice_mut(0u64, 16u64),
+        )
+        assert(spawned == 12u32)
+        // Intact pillar removed, replaced by 12 dynamic chunks (+ 1 floor = 13 bodies)
+        assert(jw.body_count() == 13u32)
+
+        // Simulate 4.5 seconds so chunks scatter, bounce on floor, and settle via friction & sleep
+        for _ in 0..270u64 {
+            assert(jw.step(1.0f32 / 60.0f32) == 0i32)
+        }
+
+        let states = Vec.filled<JoltBodyState>(
+            12u64,
+            JoltBodyState { px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, active: 0u32 },
+        )
+        let read_n = jw.get_chunk_states(chunk_ids.view_of()[0u64..12u64], mut states.slice_mut(0u64, 12u64))
+        assert(read_n == 12u32)
+        let scattered_far = 0u32
+        for i in 0..12u64 {
+            let st = states[i]
+            assert(std.f32.is_finite(st.px) && std.f32.is_finite(st.py) && std.f32.is_finite(st.pz))
+            // Grounded above floor_y = 0
+            assert(st.py >= -0.05f32 && st.py <= 3.5f32)
+            // Blast pushed chunks generally toward +X away from (1.8, 0.8, 0)
+            if st.px > 3.2f32 { scattered_far += 1u32 }
+        }
+        assert(scattered_far >= 4u32)
+
+        // Settled debris sleep check (Jolt native sleeping + settle_debris threshold)
+        let slept = jw.settle_debris(chunk_ids.view_of()[0u64..12u64], 0.35f32, 0.65f32)
+        assert(slept >= 10u32)
+
+        // Second radial explosion right next to debris wakes sleeping chunks and flings them!
+        let avg_x = 0.0f32
+        for i in 0..12u64 { avg_x = avg_x + states[i].px }
+        avg_x = avg_x / 12.0f32
+        let blasted = jw.apply_radial_explosion(
+            chunk_ids.view_of()[0u64..12u64],
+            pora_math.Vec3.new(avg_x, 0.25f32, 0.0f32),
+            10.0f32,
+            26.0f32,
+            10.0f32,
+        )
+        assert(blasted >= 4u32)
+        let awake_after = 0u32
+        for i in 0..12u64 {
+            if jw.is_body_active(pora_physics.BodyHandle { index: chunk_ids[i], gen: 1u32 }) {
+                awake_after += 1u32
+            }
+        }
+        assert(awake_after >= 4u32)
+    }
+}

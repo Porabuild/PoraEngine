@@ -1,4 +1,9 @@
-/// Native stdio JSON-RPC 2.0 MCP Server (2025-03-26) for AI Coding Agents (Claude Code, Codex, Cursor, Antigravity).
+/// Native Streaming stdio JSON-RPC 2.0 MCP Server (2025-03-26) for AI Coding Agents
+/// (Claude Code, Codex, Cursor, Antigravity).
+///
+/// Uses incremental line-buffered stdin streaming (`std.io.StdinLineReader`) and immediate
+/// per-response stdout flushing (`std.sys.Stdio.write_out_or_broken_pipe`) so persistent
+/// live MCP clients receive immediate replies without closing stdin (zero EOF deadlock!).
 namespace pora_cli
 
 priv fn mcp_id_json(req: std.json.Value) -> str {
@@ -15,11 +20,98 @@ priv fn mcp_tool_result(id_json: str, payload_json: str) -> str {
 }
 
 priv fn mcp_tools_list_json(id_json: str) -> str {
-    let tools = "[{\"name\":\"pora_scene_lint\",\"description\":\"Run 3D spatial constraint solver, overlap, floating, light budget, and navmesh reachability linter on Pora Arena.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"pora_playtest\",\"description\":\"Run deterministic fixed-step headless playtest and check zero-tunneling & performance invariants.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"enemies\":{\"type\":\"integer\"}}}},{\"name\":\"pora_render_frame\",\"description\":\"Render a 1080p 3D frame on native GPU (modes: beauty, albedo, normals, depth, lights, clusters, vsm, gi, ao, svt).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"}}}},{\"name\":\"pora_visual_audit\",\"description\":\"Run uidiff reference-free inspect or animation motion/teleport audit on rendered frames.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"motion\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_emit_abi\",\"description\":\"Emit byte-verified C11, Metal, WGSL, HLSL, and Mega Geometry GPU ABI headers directly from Blood structs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\"}}}},{\"name\":\"pora_reload\",\"description\":\"Compile pora_hot_tick via blood build --dev --emit dylib --state-type pora_game_survivors.ArenaGame and hot-reload into the live session without losing ArenaGame state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"rebuild\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_streaming_stats\",\"description\":\"Report live KTX2 SVT tile streaming, VRAM/DMA caps, glTF Mega Geometry DAG culling, XPBD cloth banner stability, and MegaLights telemetry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"}}}}]"
+    let tools = "[{\"name\":\"pora_scene_lint\",\"description\":\"Run 3D spatial constraint solver, overlap, floating, light budget, and navmesh reachability linter on Pora Arena.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"pora_playtest\",\"description\":\"Run deterministic fixed-step headless playtest and check zero-tunneling & performance invariants.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"enemies\":{\"type\":\"integer\"}}}},{\"name\":\"pora_render_frame\",\"description\":\"Render a 1080p 3D frame on native GPU (modes 0..9: beauty, albedo, normals, depth, lights, clusters, vsm, gi, ao, svt).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_visual_audit\",\"description\":\"Run uidiff reference-free inspect or animation motion/teleport audit on rendered frames.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"motion\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_emit_abi\",\"description\":\"Emit byte-verified C11, Metal, WGSL, HLSL, and Mega Geometry GPU ABI headers directly from Blood structs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\"}}}},{\"name\":\"pora_reload\",\"description\":\"Compile pora_hot_tick via blood build --dev --emit dylib --state-type pora_game_survivors.ArenaGame and hot-reload into the live session without losing ArenaGame state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"rebuild\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_streaming_stats\",\"description\":\"Report live KTX2 SVT tile streaming, VRAM/DMA caps, glTF Mega Geometry DAG culling, XPBD cloth banner stability, and MegaLights telemetry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"}}}},{\"name\":\"pora_perf_report\",\"description\":\"Measure real multi-frame CPU/GPU p50 & p99 ms, VSM cache hit %, clusters culled/drawn, VRAM KB, PSO compiles, and SVT compression/residency/DMA ratios.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"backend\":{\"type\":\"string\"}}}},{\"name\":\"pora_shader_check\",\"description\":\"Compile and validate Khronos Slang shaders across SPIR-V 1.6, Metal MSL, WebGPU WGSL, and DX12 HLSL SM 6.6, returning structured error and warning JSON.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"shader\":{\"type\":\"string\"},\"targets\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]}}}},{\"name\":\"pora_query_spatial\",\"description\":\"Query entities, cover/pillars, lights, destructibles, enemies, and cloth banners within a 3D radius or live camera frustum with exact coordinates and state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"enum\":[\"radius\",\"frustum\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"},\"radius\":{\"type\":\"number\"},\"filter\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"},\"max_results\":{\"type\":\"integer\"}}}},{\"name\":\"pora_capture_grid\",\"description\":\"Render 4 diagnostic passes on the exact same frame (default: beauty, vsm, gi, clusters) and stitch a 2x2 1080p diagnostic contact sheet in Pure-Blood PNG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"modes\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"ticks\":{\"type\":\"integer\"},\"backend\":{\"type\":\"string\"}}}}]"
     "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":$tools}}"
 }
 
-priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
+priv fn json_arg_f32(args: Option<view std.json.Value>, key: str, fallback: f32) -> (f32, bool) {
+    match args {
+        .Some(a) => match a.get_view(key) {
+            .Some(v) => match v.as_f64() {
+                .Some(n) => (n.to_f32(), true)
+                .None => match v.as_i64() {
+                    .Some(i) => (i.to_f32(), true)
+                    .None => (fallback, false)
+                }
+            }
+            .None => (fallback, false)
+        }
+        .None => (fallback, false)
+    }
+}
+
+priv fn json_targets_csv(args: Option<view std.json.Value>) -> str {
+    match args {
+        .Some(a) => match a.get_view("targets") {
+            .Some(v) => {
+                if v.is_str() {
+                    return v.as_str() ?? "spirv,metal,wgsl,hlsl"
+                }
+                if v.is_array() {
+                    let out = std.bytes.Bytes.with_capacity(64u64)
+                    let n = v.len()
+                    let wrote: u64 = 0u64
+                    for i in 0..n {
+                        if v.at_view(i) is .Some(el) {
+                            if el.as_str() is .Some(s) {
+                                if wrote > 0u64 { out.push_byte(44u8) }
+                                out.push_str(s)
+                                wrote += 1u64
+                            }
+                        }
+                    }
+                    return try { out.to_str()? } catch { std.Malformed { .. } => "spirv,metal,wgsl,hlsl" }
+                }
+                "spirv,metal,wgsl,hlsl"
+            }
+            .None => "spirv,metal,wgsl,hlsl"
+        }
+        .None => "spirv,metal,wgsl,hlsl"
+    }
+}
+
+priv fn json_grid_modes(args: Option<view std.json.Value>) -> GridLabels {
+    let m0 = "beauty"
+    let m1 = "vsm"
+    let m2 = "gi"
+    let m3 = "clusters"
+    if args is .Some(a) {
+        if a.get_view("modes") is .Some(v) {
+            if v.is_array() {
+                if v.at_view(0u64) is .Some(e0) { m0 = e0.as_str() ?? m0 }
+                if v.at_view(1u64) is .Some(e1) { m1 = e1.as_str() ?? m1 }
+                if v.at_view(2u64) is .Some(e2) { m2 = e2.as_str() ?? m2 }
+                if v.at_view(3u64) is .Some(e3) { m3 = e3.as_str() ?? m3 }
+            } else if v.is_str() {
+                let raw = v.as_str() ?? ""
+                let parts = Vec.with_capacity<str>(4u64)
+                let b: [u8] = raw
+                let st: u64 = 0u64
+                for i in 0..(b.len() + 1u64) {
+                    if i == b.len() || b[i] == 44u8 {
+                        if i > st {
+                            let tok_opt: Option<str> = try std.text.from_utf8_slice(b[st..i])
+                            if tok_opt is .Some(tok) {
+                                if !tok.trim().is_empty() { parts.push(tok.trim()) }
+                            }
+                        }
+                        st = i + 1u64
+                    }
+                }
+                if parts.len() > 0u64 { m0 = parts[0].clone() }
+                if parts.len() > 1u64 { m1 = parts[1].clone() }
+                if parts.len() > 2u64 { m2 = parts[2].clone() }
+                if parts.len() > 3u64 { m3 = parts[3].clone() }
+            }
+        }
+    }
+    GridLabels { top_left: m0, top_right: m1, bottom_left: m2, bottom_right: m3 }
+}
+
+pub fn handle_mcp_line(
+    line: str,
+    mut hot: McpHotSession,
+) -> Option<str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
     let parsed = try std.json.Value.parse(trimmed)
@@ -34,8 +126,11 @@ priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs 
             if method == "notifications/initialized" || method == "notifications/cancelled" {
                 return .None
             }
+            if method == "ping" {
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}")
+            }
             if method == "initialize" {
-                return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"pora-engine\",\"version\":\"0.1.0\"}}}")
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"pora-engine\",\"version\":\"0.4.0\"}}}")
             }
             if method == "tools/list" {
                 return .Some(mcp_tools_list_json(id_json))
@@ -78,14 +173,24 @@ priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs 
                         .None => 1080u32
                     }
                     let mode = match args {
-                        .Some(a) => match a.get_view("mode") { .Some(v) => v.as_str() ?? "beauty", .None => "beauty" }
+                        .Some(a) => match a.get_view("mode") {
+                            .Some(v) => match v.as_str() {
+                                .Some(s) => s
+                                .None => match v.as_u64() { .Some(n) => "$n", .None => "beauty" }
+                            }
+                            .None => "beauty"
+                        }
                         .None => "beauty"
                     }
                     let ticks = match args {
                         .Some(a) => match a.get_view("ticks") { .Some(v) => v.as_u64() ?? 90u64, .None => 90u64 }
                         .None => 90u64
                     }
-                    return .Some(mcp_tool_result(id_json, run_render_json(out_p, w, h, mode, ticks, 260u32, "auto")))
+                    let backend = match args {
+                        .Some(a) => match a.get_view("backend") { .Some(v) => v.as_str() ?? "auto", .None => "auto" }
+                        .None => "auto"
+                    }
+                    return .Some(mcp_tool_result(id_json, run_render_json(out_p, w, h, mode, ticks, 260u32, backend)))
                 }
                 if tool_name == "pora_visual_audit" {
                     let p = match args {
@@ -123,6 +228,87 @@ priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs 
                     }
                     return .Some(mcp_tool_result(id_json, run_streaming_stats_json(ticks)))
                 }
+                if tool_name == "pora_perf_report" {
+                    let frames = match args {
+                        .Some(a) => match a.get_view("frames") { .Some(v) => v.as_u64() ?? 8u64, .None => 8u64 }
+                        .None => 8u64
+                    }
+                    let w = match args {
+                        .Some(a) => match a.get_view("width") { .Some(v) => (v.as_u64() ?? 1920u64).to_u32(), .None => 1920u32 }
+                        .None => 1920u32
+                    }
+                    let h = match args {
+                        .Some(a) => match a.get_view("height") { .Some(v) => (v.as_u64() ?? 1080u64).to_u32(), .None => 1080u32 }
+                        .None => 1080u32
+                    }
+                    let mode = match args {
+                        .Some(a) => match a.get_view("mode") { .Some(v) => v.as_str() ?? "beauty", .None => "beauty" }
+                        .None => "beauty"
+                    }
+                    let backend = match args {
+                        .Some(a) => match a.get_view("backend") { .Some(v) => v.as_str() ?? "auto", .None => "auto" }
+                        .None => "auto"
+                    }
+                    return .Some(mcp_tool_result(id_json, run_perf_report_json(frames, w, h, mode, backend)))
+                }
+                if tool_name == "pora_shader_check" {
+                    let shader = match args {
+                        .Some(a) => match a.get_view("shader") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        .None => ""
+                    }
+                    let targets = json_targets_csv(args)
+                    return .Some(mcp_tool_result(id_json, run_shader_check_json(shader, targets)))
+                }
+                if tool_name == "pora_query_spatial" {
+                    let qkind = match args {
+                        .Some(a) => match a.get_view("query") { .Some(v) => v.as_str() ?? "radius", .None => "radius" }
+                        .None => "radius"
+                    }
+                    let (qx, has_x) = json_arg_f32(args, "x", 0.0f32)
+                    let (qy, has_y) = json_arg_f32(args, "y", 1.0f32)
+                    let (qz, has_z) = json_arg_f32(args, "z", 0.0f32)
+                    let (rad, _) = json_arg_f32(args, "radius", 12.0f32)
+                    let filter = match args {
+                        .Some(a) => match a.get_view("filter") { .Some(v) => v.as_str() ?? "all", .None => "all" }
+                        .None => "all"
+                    }
+                    let ticks = match args {
+                        .Some(a) => match a.get_view("ticks") { .Some(v) => v.as_u64() ?? 60u64, .None => 60u64 }
+                        .None => 60u64
+                    }
+                    let max_r = match args {
+                        .Some(a) => match a.get_view("max_results") { .Some(v) => v.as_u64() ?? 64u64, .None => 64u64 }
+                        .None => 64u64
+                    }
+                    return .Some(mcp_tool_result(
+                        id_json,
+                        run_query_spatial_json(qkind, qx, qy, qz, has_x || has_y || has_z, rad, filter, ticks, max_r),
+                    ))
+                }
+                if tool_name == "pora_capture_grid" {
+                    let out_p = match args {
+                        .Some(a) => match a.get_view("out_path") { .Some(v) => v.as_str() ?? "out/mcp_contact_grid_1080p.png", .None => "out/mcp_contact_grid_1080p.png" }
+                        .None => "out/mcp_contact_grid_1080p.png"
+                    }
+                    let w = match args {
+                        .Some(a) => match a.get_view("width") { .Some(v) => (v.as_u64() ?? 1920u64).to_u32(), .None => 1920u32 }
+                        .None => 1920u32
+                    }
+                    let h = match args {
+                        .Some(a) => match a.get_view("height") { .Some(v) => (v.as_u64() ?? 1080u64).to_u32(), .None => 1080u32 }
+                        .None => 1080u32
+                    }
+                    let grid_modes = json_grid_modes(args)
+                    let ticks = match args {
+                        .Some(a) => match a.get_view("ticks") { .Some(v) => v.as_u64() ?? 90u64, .None => 90u64 }
+                        .None => 90u64
+                    }
+                    let backend = match args {
+                        .Some(a) => match a.get_view("backend") { .Some(v) => v.as_str() ?? "auto", .None => "auto" }
+                        .None => "auto"
+                    }
+                    return .Some(mcp_tool_result(id_json, run_capture_grid_json(out_p, w, h, grid_modes, ticks, backend)))
+                }
                 return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Unknown tool: ${json_escape(tool_name)}\"}}")
             }
             .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Unknown method: ${json_escape(method)}\"}}")
@@ -130,16 +316,58 @@ priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs 
     }
 }
 
+priv fn write_mcp_response(out: str) -> bool needs { std.sys.Stdio } {
+    try {
+        // Direct unbuffered write to stdout fd with SIGPIPE/EPIPE safety -> immediate client delivery
+        std.sys.Stdio.write_out_or_broken_pipe("$out\n")?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// True incremental line-buffered stdio JSON-RPC 2.0 loop.
+/// Reads one newline-delimited request at a time via `std.io.StdinLineReader` (single `read_in`
+/// per chunk, NEVER waits for EOF!) and flushes each JSON-RPC response line immediately.
 pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
-    let all = try { std.sys.Stdio.read_all_bytes(16_777_216u64)? } catch { std.sys.IoError { .. } => return }
-    let text = try { all.to_str()? } catch { std.Malformed { .. } => return }
+    let reader = std.io.StdinLineReader.new(std.io.Options {
+        max_line_bytes: 4_194_304u64,
+        buffer_bytes: 16_384u64,
+    })
     let hot = McpHotSession.new("out/pora_hot_tick.dylib")
     defer McpHotSession.close(move hot)
-    let lines = text.lines()
-    for i in 0..lines.len() {
-        let resp = handle_mcp_line(lines[i], mut hot)
-        if resp is .Some(out) {
-            let _ = try { std.sys.Stdio.write_out("$out\n")? } catch { std.sys.IoError { .. } => return }
+
+    let running = true
+    while running {
+        let next_res: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => {
+                running = false
+                .None
+            }
+            std.Malformed { .. } => {
+                if !write_mcp_response("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Invalid UTF-8 in JSON-RPC request\"}}") {
+                    running = false
+                }
+                continue
+            }
+            std.io.TooLong { .. } => {
+                if !write_mcp_response("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"JSON-RPC line exceeds 4 MiB limit\"}}") {
+                    running = false
+                }
+                continue
+            }
+        }
+        match next_res {
+            .None => running = false
+            .Some(line) => {
+                let resp = handle_mcp_line(line, mut hot)
+                if resp is .Some(out) {
+                    if !write_mcp_response(out) {
+                        running = false
+                    }
+                }
+            }
         }
     }
 }

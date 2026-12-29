@@ -1,5 +1,6 @@
 // Pora Engine — Jolt Physics (`joltc`, MIT) C23 Native Backend Shim
-// Compiled with CROSS_PLATFORM_DETERMINISTIC=ON for bit-consistent rigid-body + CCD simulation.
+// Compiled with CROSS_PLATFORM_DETERMINISTIC=ON for bit-consistent rigid-body, CCD,
+// destructible masonry fracture chunks, radial explosion impulses, and settled-debris sleep.
 #include "joltc.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -7,6 +8,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+_Static_assert(sizeof(JPH_BodyID) == sizeof(uint32_t), "JPH_BodyID must be 32-bit");
 
 enum {
     PORA_LAYER_STATIC = 0,
@@ -20,6 +23,24 @@ typedef struct {
     float z;
     float pad;
 } PoraJoltVec3;
+
+typedef struct {
+    float x;
+    float y;
+    float z;
+    float w;
+} PoraJoltQuat;
+
+typedef struct {
+    float px;
+    float py;
+    float pz;
+    float qx;
+    float qy;
+    float qz;
+    float qw;
+    uint32_t active;
+} PoraJoltBodyState;
 
 typedef struct {
     uint32_t hit;
@@ -43,6 +64,7 @@ typedef struct {
     JPH_PhysicsSystem *system;
     JPH_BodyInterface *body_if;
     JPH_BodyID floor_id;
+    float floor_y;
     uint32_t has_floor;
     uint32_t dirty_broadphase;
 } PoraJoltWorld;
@@ -60,6 +82,27 @@ static void pora_jolt_ensure_init(void) {
         while (atomic_load(&g_jolt_init_state) != 2) {
         }
     }
+}
+
+static uint64_t pora_splitmix64(uint64_t *state) {
+    *state += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = *state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static float pora_rng_range(uint64_t *state, float lo, float hi) {
+    uint32_t bits = (uint32_t)(pora_splitmix64(state) >> 40);
+    float u = (float)bits * (1.0f / 16777216.0f);
+    return lo + (hi - lo) * u;
+}
+
+static float pora_clampf(float v, float lo, float hi) {
+    if (!isfinite(v)) return lo;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
 }
 
 uint64_t pora_jolt_world_create(float gravity_y, float floor_y, uint32_t max_bodies) {
@@ -123,11 +166,12 @@ uint64_t pora_jolt_world_create(float gravity_y, float floor_y, uint32_t max_bod
         NULL,
         JPH_MotionType_Static,
         PORA_LAYER_STATIC);
-    JPH_BodyCreationSettings_SetFriction(floor_cfg, 0.45f);
-    JPH_BodyCreationSettings_SetRestitution(floor_cfg, 0.5f);
+    JPH_BodyCreationSettings_SetFriction(floor_cfg, 0.60f);
+    JPH_BodyCreationSettings_SetRestitution(floor_cfg, 0.40f);
     w->floor_id = JPH_BodyInterface_CreateAndAddBody(w->body_if, floor_cfg, JPH_Activation_DontActivate);
     JPH_BodyCreationSettings_Destroy(floor_cfg);
     JPH_Shape_Destroy((JPH_Shape *)floor_shape);
+    w->floor_y = floor_y;
     w->has_floor = 1;
     w->dirty_broadphase = 1;
 
@@ -232,6 +276,263 @@ uint32_t pora_jolt_add_body(
     return (uint32_t)id;
 }
 
+void pora_jolt_remove_body(uint64_t handle, uint32_t body_id) {
+    if (handle == 0 || body_id == 0xFFFFFFFFu) return;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+    JPH_BodyID bid = (JPH_BodyID)body_id;
+    if (JPH_BodyInterface_IsAdded(w->body_if, bid)) {
+        JPH_BodyInterface_RemoveAndDestroyBody(w->body_if, bid);
+        w->dirty_broadphase = 1;
+    }
+}
+
+uint32_t pora_jolt_add_debris_chunk(
+    uint64_t handle,
+    float hx,
+    float hy,
+    float hz,
+    float x,
+    float y,
+    float z,
+    float mass,
+    float friction,
+    float restitution,
+    float lin_damp,
+    float ang_damp
+) {
+    if (handle == 0) return 0xFFFFFFFFu;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+
+    JPH_Vec3 he = {
+        pora_clampf(hx, 0.04f, 4.0f),
+        pora_clampf(hy, 0.04f, 4.0f),
+        pora_clampf(hz, 0.04f, 4.0f),
+    };
+    float min_e = he.x < he.y ? he.x : he.y;
+    if (he.z < min_e) min_e = he.z;
+    float convex_r = min_e < JPH_DEFAULT_CONVEX_RADIUS ? min_e * 0.25f : JPH_DEFAULT_CONVEX_RADIUS;
+    JPH_Shape *shape = (JPH_Shape *)JPH_BoxShape_Create(&he, convex_r);
+    if (!shape) return 0xFFFFFFFFu;
+
+    JPH_RVec3 pos = { x, y, z };
+    JPH_BodyCreationSettings *cfg = JPH_BodyCreationSettings_Create3(
+        shape, &pos, NULL, JPH_MotionType_Dynamic, PORA_LAYER_MOVING);
+    JPH_BodyCreationSettings_SetFriction(cfg, pora_clampf(friction, 0.05f, 1.5f));
+    JPH_BodyCreationSettings_SetRestitution(cfg, pora_clampf(restitution, 0.0f, 0.9f));
+    JPH_BodyCreationSettings_SetLinearDamping(cfg, pora_clampf(lin_damp, 0.0f, 2.0f));
+    JPH_BodyCreationSettings_SetAngularDamping(cfg, pora_clampf(ang_damp, 0.0f, 3.0f));
+    JPH_BodyCreationSettings_SetAllowSleeping(cfg, true);
+    JPH_BodyCreationSettings_SetMaxLinearVelocity(cfg, 40.0f);
+    JPH_BodyCreationSettings_SetMaxAngularVelocity(cfg, 20.0f);
+
+    float m = pora_clampf(mass, 0.25f, 50.0f);
+    JPH_MassProperties mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.mass = m;
+    JPH_BodyCreationSettings_SetOverrideMassProperties(cfg, JPH_OverrideMassProperties_CalculateInertia);
+    JPH_BodyCreationSettings_SetMassPropertiesOverride(cfg, &mp);
+
+    JPH_BodyID id = JPH_BodyInterface_CreateAndAddBody(w->body_if, cfg, JPH_Activation_Activate);
+    JPH_BodyCreationSettings_Destroy(cfg);
+    JPH_Shape_Destroy(shape);
+    w->dirty_broadphase = 1;
+    return (uint32_t)id;
+}
+
+uint32_t pora_jolt_fracture_box(
+    uint64_t handle,
+    uint32_t source_body_id,
+    float cx,
+    float cy,
+    float cz,
+    float hx,
+    float hy,
+    float hz,
+    uint32_t nx,
+    uint32_t ny,
+    uint32_t nz,
+    float blast_ox,
+    float blast_oy,
+    float blast_oz,
+    float blast_impulse,
+    float upward_bias,
+    uint64_t seed,
+    uint32_t *out_ids,
+    size_t out_cap
+) {
+    if (handle == 0 || !out_ids || out_cap == 0u) return 0u;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+
+    if (source_body_id != 0xFFFFFFFFu && JPH_BodyInterface_IsAdded(w->body_if, (JPH_BodyID)source_body_id)) {
+        JPH_BodyInterface_RemoveAndDestroyBody(w->body_if, (JPH_BodyID)source_body_id);
+        w->dirty_broadphase = 1;
+    }
+
+    uint32_t gx = nx < 1u ? 1u : (nx > 4u ? 4u : nx);
+    uint32_t gy = ny < 1u ? 1u : (ny > 4u ? 4u : ny);
+    uint32_t gz = nz < 1u ? 1u : (nz > 4u ? 4u : nz);
+    float safe_hx = pora_clampf(hx, 0.1f, 10.0f);
+    float safe_hy = pora_clampf(hy, 0.1f, 10.0f);
+    float safe_hz = pora_clampf(hz, 0.1f, 10.0f);
+    float safe_imp = pora_clampf(blast_impulse, 0.0f, 80.0f);
+    float safe_up = pora_clampf(upward_bias, 0.0f, 16.0f);
+
+    float cell_hx = safe_hx / (float)gx;
+    float cell_hy = safe_hy / (float)gy;
+    float cell_hz = safe_hz / (float)gz;
+    uint64_t rng = seed == 0ULL ? 0x9E3779B97F4A7C15ULL : seed;
+    uint32_t spawned = 0u;
+
+    for (uint32_t iy = 0; iy < gy; iy++) {
+        for (uint32_t ix = 0; ix < gx; ix++) {
+            for (uint32_t iz = 0; iz < gz; iz++) {
+                if ((size_t)spawned >= out_cap) break;
+
+                float fx = (((float)ix + 0.5f) / (float)gx) * 2.0f - 1.0f;
+                float fy = (((float)iy + 0.5f) / (float)gy) * 2.0f - 1.0f;
+                float fz = (((float)iz + 0.5f) / (float)gz) * 2.0f - 1.0f;
+
+                float jx = pora_rng_range(&rng, -0.14f, 0.14f) * cell_hx;
+                float jy = pora_rng_range(&rng, -0.10f, 0.10f) * cell_hy;
+                float jz = pora_rng_range(&rng, -0.14f, 0.14f) * cell_hz;
+
+                float chx = pora_clampf(cell_hx * pora_rng_range(&rng, 0.76f, 0.94f), 0.06f, 4.0f);
+                float chy = pora_clampf(cell_hy * pora_rng_range(&rng, 0.76f, 0.94f), 0.06f, 4.0f);
+                float chz = pora_clampf(cell_hz * pora_rng_range(&rng, 0.76f, 0.94f), 0.06f, 4.0f);
+
+                float px = cx + fx * (safe_hx - cell_hx) + jx;
+                float py = cy + fy * (safe_hy - cell_hy) + jy;
+                float min_py = w->floor_y + chy + 0.02f;
+                if (py < min_py) py = min_py;
+                float pz = cz + fz * (safe_hz - cell_hz) + jz;
+
+                float vol = (chx * 2.0f) * (chy * 2.0f) * (chz * 2.0f);
+                float mass = pora_clampf(vol * 18.0f, 0.6f, 16.0f);
+
+                uint32_t bid = pora_jolt_add_debris_chunk(
+                    handle, chx, chy, chz, px, py, pz,
+                    mass, 0.68f, 0.26f, 0.22f, 0.35f);
+                if (bid == 0xFFFFFFFFu) continue;
+
+                float dx = px - blast_ox;
+                float dy = py - blast_oy;
+                float dz = pz - blast_oz;
+                float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                float dir_x = 0.0f, dir_y = 1.0f, dir_z = 0.0f;
+                if (dist > 1.0e-3f) {
+                    dir_x = dx / dist;
+                    dir_y = dy / dist;
+                    dir_z = dz / dist;
+                } else {
+                    float ox = px - cx;
+                    float oy = py - cy;
+                    float oz = pz - cz;
+                    float ol = sqrtf(ox * ox + oy * oy + oz * oz);
+                    if (ol > 1.0e-3f) {
+                        dir_x = ox / ol;
+                        dir_y = oy / ol;
+                        dir_z = oz / ol;
+                    }
+                }
+                float falloff = 1.0f / (1.0f + 0.25f * dist);
+                float inv_m = 1.0f / mass;
+                JPH_Vec3 v = {
+                    dir_x * safe_imp * inv_m * falloff + pora_rng_range(&rng, -1.4f, 1.4f),
+                    dir_y * safe_imp * inv_m * falloff + safe_up * falloff + pora_rng_range(&rng, 0.4f, 2.0f),
+                    dir_z * safe_imp * inv_m * falloff + pora_rng_range(&rng, -1.4f, 1.4f),
+                };
+                JPH_BodyInterface_SetLinearVelocity(w->body_if, (JPH_BodyID)bid, &v);
+
+                JPH_Vec3 av = {
+                    pora_rng_range(&rng, -7.0f, 7.0f),
+                    pora_rng_range(&rng, -6.0f, 6.0f),
+                    pora_rng_range(&rng, -7.0f, 7.0f),
+                };
+                JPH_BodyInterface_SetAngularVelocity(w->body_if, (JPH_BodyID)bid, &av);
+
+                out_ids[spawned++] = bid;
+            }
+        }
+    }
+    return spawned;
+}
+
+uint32_t pora_jolt_apply_radial_explosion(
+    uint64_t handle,
+    const uint32_t *body_ids,
+    size_t body_count,
+    float ox,
+    float oy,
+    float oz,
+    float radius,
+    float impulse,
+    float upward_bias
+) {
+    if (handle == 0 || !isfinite(radius) || radius <= 0.05f) return 0u;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+
+    float safe_imp = pora_clampf(impulse, 0.0f, 120.0f);
+    float safe_up = pora_clampf(upward_bias, 0.0f, 40.0f);
+
+    JPH_BodyID *all_ids = NULL;
+    const uint32_t *ids_ptr = body_ids;
+    size_t count = body_count;
+
+    if (!ids_ptr || count == 0u) {
+        uint32_t n = JPH_PhysicsSystem_GetNumBodies(w->system);
+        if (n == 0u) return 0u;
+        all_ids = (JPH_BodyID *)malloc((size_t)n * sizeof(JPH_BodyID));
+        if (!all_ids) return 0u;
+        JPH_PhysicsSystem_GetBodies(w->system, all_ids, n);
+        ids_ptr = (const uint32_t *)all_ids;
+        count = (size_t)n;
+    }
+
+    uint32_t affected = 0u;
+    for (size_t i = 0; i < count; i++) {
+        JPH_BodyID bid = (JPH_BodyID)ids_ptr[i];
+        if (!JPH_BodyInterface_IsAdded(w->body_if, bid)) continue;
+        if (JPH_BodyInterface_GetMotionType(w->body_if, bid) != JPH_MotionType_Dynamic) continue;
+
+        JPH_RVec3 p = { 0.0f, 0.0f, 0.0f };
+        JPH_BodyInterface_GetCenterOfMassPosition(w->body_if, bid, &p);
+        float dx = p.x - ox;
+        float dy = p.y - oy;
+        float dz = p.z - oz;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dist >= radius) continue;
+
+        float atten = 1.0f - (dist / radius);
+        float falloff = atten * atten;
+        float dir_x = 0.0f, dir_y = 1.0f, dir_z = 0.0f;
+        if (dist > 1.0e-3f) {
+            dir_x = dx / dist;
+            dir_y = dy / dist;
+            dir_z = dz / dist;
+        }
+
+        JPH_BodyInterface_ActivateBody(w->body_if, bid);
+        JPH_Vec3 imp = {
+            dir_x * safe_imp * falloff,
+            dir_y * safe_imp * falloff + safe_up * falloff,
+            dir_z * safe_imp * falloff,
+        };
+        JPH_BodyInterface_AddImpulse(w->body_if, bid, &imp);
+
+        // Cross(UP, dir) = (dir_z, 0, -dir_x) produces natural outward tumble spin
+        JPH_Vec3 ang_imp = {
+            dir_z * safe_imp * 0.14f * falloff,
+            0.0f,
+            -dir_x * safe_imp * 0.14f * falloff,
+        };
+        JPH_BodyInterface_AddAngularImpulse(w->body_if, bid, &ang_imp);
+        affected++;
+    }
+
+    if (all_ids) free(all_ids);
+    return affected;
+}
+
 void pora_jolt_set_velocity(uint64_t handle, uint32_t body_id, float vx, float vy, float vz) {
     if (handle == 0) return;
     PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
@@ -268,6 +569,105 @@ void pora_jolt_get_vel(uint64_t handle, uint32_t body_id, PoraJoltVec3 *out) {
     out->x = v.x;
     out->y = v.y;
     out->z = v.z;
+}
+
+void pora_jolt_get_rot(uint64_t handle, uint32_t body_id, PoraJoltQuat *out) {
+    if (!out) return;
+    out->x = 0.0f;
+    out->y = 0.0f;
+    out->z = 0.0f;
+    out->w = 1.0f;
+    if (handle == 0) return;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+    JPH_BodyID bid = (JPH_BodyID)body_id;
+    if (!JPH_BodyInterface_IsAdded(w->body_if, bid)) return;
+    JPH_Quat q = { 0.0f, 0.0f, 0.0f, 1.0f };
+    JPH_BodyInterface_GetRotation(w->body_if, bid, &q);
+    out->x = q.x;
+    out->y = q.y;
+    out->z = q.z;
+    out->w = q.w;
+}
+
+uint32_t pora_jolt_is_active(uint64_t handle, uint32_t body_id) {
+    if (handle == 0 || body_id == 0xFFFFFFFFu) return 0u;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+    JPH_BodyID bid = (JPH_BodyID)body_id;
+    if (!JPH_BodyInterface_IsAdded(w->body_if, bid)) return 0u;
+    return JPH_BodyInterface_IsActive(w->body_if, bid) ? 1u : 0u;
+}
+
+uint32_t pora_jolt_settle_debris(
+    uint64_t handle,
+    const uint32_t *body_ids,
+    size_t body_count,
+    float lin_thresh,
+    float ang_thresh
+) {
+    if (handle == 0 || !body_ids || body_count == 0u) return 0u;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+    float l2_max = lin_thresh * lin_thresh;
+    float a2_max = ang_thresh * ang_thresh;
+    uint32_t sleeping = 0u;
+
+    for (size_t i = 0; i < body_count; i++) {
+        JPH_BodyID bid = (JPH_BodyID)body_ids[i];
+        if (!JPH_BodyInterface_IsAdded(w->body_if, bid)) continue;
+        if (!JPH_BodyInterface_IsActive(w->body_if, bid)) {
+            sleeping++;
+            continue;
+        }
+        JPH_Vec3 v = { 0.0f, 0.0f, 0.0f };
+        JPH_Vec3 av = { 0.0f, 0.0f, 0.0f };
+        JPH_BodyInterface_GetLinearVelocity(w->body_if, bid, &v);
+        JPH_BodyInterface_GetAngularVelocity(w->body_if, bid, &av);
+        float l2 = v.x * v.x + v.y * v.y + v.z * v.z;
+        float a2 = av.x * av.x + av.y * av.y + av.z * av.z;
+        if (l2 <= l2_max && a2 <= a2_max) {
+            JPH_Vec3 zero = { 0.0f, 0.0f, 0.0f };
+            JPH_BodyInterface_SetLinearVelocity(w->body_if, bid, &zero);
+            JPH_BodyInterface_SetAngularVelocity(w->body_if, bid, &zero);
+            JPH_BodyInterface_DeactivateBody(w->body_if, bid);
+            sleeping++;
+        }
+    }
+    return sleeping;
+}
+
+uint32_t pora_jolt_get_chunk_states(
+    uint64_t handle,
+    const uint32_t *body_ids,
+    size_t body_count,
+    PoraJoltBodyState *out_states,
+    size_t out_cap
+) {
+    if (handle == 0 || !body_ids || !out_states) return 0u;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+    size_t n = body_count < out_cap ? body_count : out_cap;
+    uint32_t written = 0u;
+
+    for (size_t i = 0; i < n; i++) {
+        JPH_BodyID bid = (JPH_BodyID)body_ids[i];
+        PoraJoltBodyState st;
+        memset(&st, 0, sizeof(st));
+        st.qw = 1.0f;
+        if (JPH_BodyInterface_IsAdded(w->body_if, bid)) {
+            JPH_RVec3 p = { 0.0f, 0.0f, 0.0f };
+            JPH_Quat q = { 0.0f, 0.0f, 0.0f, 1.0f };
+            JPH_BodyInterface_GetCenterOfMassPosition(w->body_if, bid, &p);
+            JPH_BodyInterface_GetRotation(w->body_if, bid, &q);
+            st.px = p.x;
+            st.py = p.y;
+            st.pz = p.z;
+            st.qx = q.x;
+            st.qy = q.y;
+            st.qz = q.z;
+            st.qw = q.w;
+            st.active = JPH_BodyInterface_IsActive(w->body_if, bid) ? 1u : 0u;
+        }
+        out_states[written++] = st;
+    }
+    return written;
 }
 
 int32_t pora_jolt_step(uint64_t handle, float dt, uint32_t collision_steps) {

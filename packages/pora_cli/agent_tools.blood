@@ -1,0 +1,1039 @@
+/// Wave 4 AI-Agent Superpower Tools (`pora_perf_report`, `pora_shader_check`, `pora_query_spatial`,
+/// `pora_capture_grid`) shared between `pora` CLI subcommands and streaming `pora mcp`.
+namespace pora_cli
+
+@derive(Copy)
+pub struct UnifiedRenderTelemetry {
+    pub gpu_time_us: u64
+    pub cpu_time_us: u64
+    pub instances_drawn: u32
+    pub lights_active: u32
+    pub width: u32
+    pub height: u32
+    pub pso_compiles: u32
+    pub clusters_drawn: u32
+    pub clusters_culled: u32
+    pub vsm_cache_hit_pct: u32
+    pub vram_used_kb: u32
+    pub svt_resident_pages: u32
+    pub render_flags: u32
+}
+
+pub struct BackendRenderResult {
+    pub backend: str
+    pub gpu: str
+    pub stats: UnifiedRenderTelemetry
+}
+
+pub fn diag_mode_canonical_name(m: pora_rhi.DiagnosticMode) -> str {
+    match m {
+        .Beauty => "beauty"
+        .Albedo => "albedo"
+        .WorldNormals => "normals"
+        .Depth => "depth"
+        .LightHeatmap => "lights"
+        .ClusterHeatmap => "clusters"
+        .ShadowMask => "vsm"
+        .GiRadiance => "gi"
+        .AmbientOcclusion => "ao"
+        .SvtHeatmap => "svt"
+    }
+}
+
+/// Parses any of the 10 diagnostic modes (`0..9` or canonical name / alias).
+pub fn parse_diag_mode_any(s: str) -> pora_rhi.DiagnosticMode {
+    let t = s.trim()
+    let parsed_n: Option<u64> = try std.num.parse_u64(t)
+    if parsed_n is .Some(n) {
+        return pora_rhi.DiagnosticMode.from_u32(n.to_u32())
+    }
+    pora_rhi.DiagnosticMode.from_name(t)
+}
+
+/// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend).
+pub fn render_extracted_frame(
+    g: pora_game_survivors.ArenaGame,
+    width: u32,
+    height: u32,
+    out_path: str,
+    backend: str,
+) -> Result<BackendRenderResult, str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+    if backend == "vulkan" {
+        let dev = pora_vulkan.gpu_device_name()
+        let r = try pora_vulkan.render_frame_png(
+            g.uniforms, g.instances.view_of(), g.lights.view_of(),
+            width, height, "out/shaders/arena_pbr.spv", out_path,
+        )
+        return match r {
+            .Ok(st) => .Ok(BackendRenderResult {
+                backend: "vulkan",
+                gpu: dev,
+                stats: UnifiedRenderTelemetry {
+                    gpu_time_us: st.gpu_time_us,
+                    cpu_time_us: st.cpu_time_us,
+                    instances_drawn: st.instances_drawn,
+                    lights_active: st.lights_active,
+                    width: st.width,
+                    height: st.height,
+                    pso_compiles: st.pso_compiles,
+                    clusters_drawn: st.clusters_drawn,
+                    clusters_culled: st.clusters_culled,
+                    vsm_cache_hit_pct: st.vsm_cache_hit_pct,
+                    vram_used_kb: st.vram_used_kb,
+                    svt_resident_pages: st.svt_resident_pages,
+                    render_flags: st.render_flags,
+                },
+            })
+            .Err(err) => .Err("vulkan render failed: $err")
+        }
+    }
+    if backend == "dx12" {
+        let dev = pora_dx12.gpu_device_name()
+        let r = try pora_dx12.render_frame_png(
+            g.uniforms, g.instances.view_of(), g.lights.view_of(),
+            width, height, "out/shaders", out_path,
+        )
+        return match r {
+            .Ok(st) => .Ok(BackendRenderResult {
+                backend: "dx12",
+                gpu: dev,
+                stats: UnifiedRenderTelemetry {
+                    gpu_time_us: st.gpu_time_us,
+                    cpu_time_us: st.cpu_time_us,
+                    instances_drawn: st.instances_drawn,
+                    lights_active: st.lights_active,
+                    width: st.width,
+                    height: st.height,
+                    pso_compiles: st.pso_compiles,
+                    clusters_drawn: st.clusters_drawn,
+                    clusters_culled: st.clusters_culled,
+                    vsm_cache_hit_pct: st.vsm_cache_hit_pct,
+                    vram_used_kb: st.vram_used_kb,
+                    svt_resident_pages: st.svt_resident_pages,
+                    render_flags: st.render_flags,
+                },
+            })
+            .Err(err) => .Err("dx12 render failed: $err")
+        }
+    }
+
+    // Default ("auto" or "metal"): Metal -> Vulkan -> DX12
+    let dev_m = pora_metal.gpu_device_name()
+    let r_m = try pora_metal.render_frame_png(
+        g.uniforms, g.instances.view_of(), g.lights.view_of(),
+        width, height, out_path,
+    )
+    match r_m {
+        .Ok(st) => .Ok(BackendRenderResult {
+            backend: "metal",
+            gpu: dev_m,
+            stats: UnifiedRenderTelemetry {
+                gpu_time_us: st.gpu_time_us,
+                cpu_time_us: st.cpu_time_us,
+                instances_drawn: st.instances_drawn,
+                lights_active: st.lights_active,
+                width: st.width,
+                height: st.height,
+                pso_compiles: st.pso_compiles,
+                clusters_drawn: st.clusters_drawn,
+                clusters_culled: st.clusters_culled,
+                vsm_cache_hit_pct: st.vsm_cache_hit_pct,
+                vram_used_kb: st.vram_used_kb,
+                svt_resident_pages: st.svt_resident_pages,
+                render_flags: st.render_flags,
+            },
+        })
+        .Err(err) => {
+            if backend == "metal" {
+                return .Err("metal render failed: $err")
+            }
+            let dev_v = pora_vulkan.gpu_device_name()
+            let r_v = try pora_vulkan.render_frame_png(
+                g.uniforms, g.instances.view_of(), g.lights.view_of(),
+                width, height, "out/shaders/arena_pbr.spv", out_path,
+            )
+            match r_v {
+                .Ok(st) => .Ok(BackendRenderResult {
+                    backend: "vulkan",
+                    gpu: dev_v,
+                    stats: UnifiedRenderTelemetry {
+                        gpu_time_us: st.gpu_time_us,
+                        cpu_time_us: st.cpu_time_us,
+                        instances_drawn: st.instances_drawn,
+                        lights_active: st.lights_active,
+                        width: st.width,
+                        height: st.height,
+                        pso_compiles: st.pso_compiles,
+                        clusters_drawn: st.clusters_drawn,
+                        clusters_culled: st.clusters_culled,
+                        vsm_cache_hit_pct: st.vsm_cache_hit_pct,
+                        vram_used_kb: st.vram_used_kb,
+                        svt_resident_pages: st.svt_resident_pages,
+                        render_flags: st.render_flags,
+                    },
+                })
+                .Err(_) => {
+                    let dev_d = pora_dx12.gpu_device_name()
+                    let r_d = try pora_dx12.render_frame_png(
+                        g.uniforms, g.instances.view_of(), g.lights.view_of(),
+                        width, height, "out/shaders", out_path,
+                    )
+                    match r_d {
+                        .Ok(st) => .Ok(BackendRenderResult {
+                            backend: "dx12",
+                            gpu: dev_d,
+                            stats: UnifiedRenderTelemetry {
+                                gpu_time_us: st.gpu_time_us,
+                                cpu_time_us: st.cpu_time_us,
+                                instances_drawn: st.instances_drawn,
+                                lights_active: st.lights_active,
+                                width: st.width,
+                                height: st.height,
+                                pso_compiles: st.pso_compiles,
+                                clusters_drawn: st.clusters_drawn,
+                                clusters_culled: st.clusters_culled,
+                                vsm_cache_hit_pct: st.vsm_cache_hit_pct,
+                                vram_used_kb: st.vram_used_kb,
+                                svt_resident_pages: st.svt_resident_pages,
+                                render_flags: st.render_flags,
+                            },
+                        })
+                        .Err(ed) => .Err("no GPU backend available (dx12: $ed)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sort_u64_asc(mut xs: Vec<u64>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn percentile_u64(sorted: [u64], pct: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let idx = ((sorted.len() - 1u64) * pct + 50u64) / 100u64
+    let clamped = if idx >= sorted.len() { sorted.len() - 1u64 } else { idx }
+    sorted[clamped]
+}
+
+priv fn try_remove_temp(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn slice_to_utf8_opt(bytes: [u8]) -> Option<str> {
+    try std.text.from_utf8_slice(bytes)
+}
+
+/// 1. `pora_perf_report`: Measures real multi-frame CPU/GPU p50 & p99 ms, VSM cache hit %,
+/// cluster cull/draw counts, VRAM usage, PSO compiles, and SVT compression/residency/DMA ratios.
+pub fn run_perf_report_json(
+    frames_in: u64,
+    width: u32,
+    height: u32,
+    mode_name: str,
+    backend: str,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+    let frames = std.num.clamp(frames_in, 1u64, 30u64)
+    let w = if width == 0u32 { 1920u32 } else { width }
+    let h = if height == 0u32 { 1080u32 } else { height }
+    let mode = parse_diag_mode_any(mode_name)
+    if (try std.sys.Fs.make_dir_all("out")).is_err() {
+        return "{\"ok\":false,\"error\":\"failed to create out dir\"}"
+    }
+
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+    match move g_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(g) => {
+            // Warm up 45 ticks so horde, projectiles, cloth, and SVT paging reach steady state
+            let peak_dma: u64 = 0u64
+            for t in 0..45u64 {
+                let angle = t.to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                if g.svt_last_dma_bytes > peak_dma { peak_dma = g.svt_last_dma_bytes }
+            }
+
+            let cpu_samples = Vec.with_capacity<u64>(frames)
+            let gpu_samples = Vec.with_capacity<u64>(frames)
+            let probe_path = "out/.pora_perf_probe.png"
+            let used_backend = backend.clone()
+            let gpu_name = "CPU-Sim"
+            let gpu_available = true
+            let last_stats = UnifiedRenderTelemetry {
+                gpu_time_us: 0u64, cpu_time_us: 0u64,
+                instances_drawn: 0u32, lights_active: 0u32,
+                width: w, height: h, pso_compiles: 0u32,
+                clusters_drawn: 0u32, clusters_culled: 0u32,
+                vsm_cache_hit_pct: 0u32, vram_used_kb: 0u32,
+                svt_resident_pages: 0u32, render_flags: 0u32,
+            }
+            let total_pso_compiles: u32 = 0u32
+
+            for fi in 0..frames {
+                let t_cpu0 = std.perf.now_ns()
+                let angle = (45u64 + fi).to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                if g.svt_last_dma_bytes > peak_dma { peak_dma = g.svt_last_dma_bytes }
+                g.extract_frame(w, h, mode)
+                let sim_cpu_us = (std.perf.now_ns() - t_cpu0) / 1000u64
+
+                if gpu_available {
+                    match render_extracted_frame(g, w, h, probe_path, backend) {
+                        .Ok(res) => {
+                            used_backend = res.backend
+                            gpu_name = res.gpu
+                            last_stats = res.stats
+                            total_pso_compiles += res.stats.pso_compiles
+                            cpu_samples.push(sim_cpu_us + res.stats.cpu_time_us)
+                            gpu_samples.push(res.stats.gpu_time_us)
+                        }
+                        .Err(_) => {
+                            gpu_available = false
+                            used_backend = "sim_only"
+                            cpu_samples.push(sim_cpu_us)
+                            gpu_samples.push(0u64)
+                        }
+                    }
+                } else {
+                    cpu_samples.push(sim_cpu_us)
+                    gpu_samples.push(0u64)
+                }
+            }
+            let _ = try_remove_temp(probe_path)
+
+            let cpu_sum: u64 = 0u64
+            let gpu_sum: u64 = 0u64
+            for i in 0..cpu_samples.len() {
+                cpu_sum += cpu_samples[i]
+                gpu_sum += gpu_samples[i]
+            }
+            sort_u64_asc(mut cpu_samples)
+            sort_u64_asc(mut gpu_samples)
+
+            let cpu_p50_us = percentile_u64(cpu_samples.view_of(), 50u64)
+            let cpu_p99_us = percentile_u64(cpu_samples.view_of(), 99u64)
+            let gpu_p50_us = percentile_u64(gpu_samples.view_of(), 50u64)
+            let gpu_p99_us = percentile_u64(gpu_samples.view_of(), 99u64)
+            let cpu_avg_us = cpu_sum / frames
+            let gpu_avg_us = gpu_sum / frames
+
+            let cpu_p50_ms = cpu_p50_us.to_f64() / 1000.0f64
+            let cpu_p99_ms = cpu_p99_us.to_f64() / 1000.0f64
+            let gpu_p50_ms = gpu_p50_us.to_f64() / 1000.0f64
+            let gpu_p99_ms = gpu_p99_us.to_f64() / 1000.0f64
+            let cpu_avg_ms = cpu_avg_us.to_f64() / 1000.0f64
+            let gpu_avg_ms = gpu_avg_us.to_f64() / 1000.0f64
+
+            // SVT metrics & ratios
+            let res_tiles: u64 = 0u64
+            let fade_sum = 0.0f32
+            let total_tiles = g.svt_pager.tiles.len()
+            for i in 0..total_tiles {
+                if g.svt_pager.tiles[i].resident {
+                    res_tiles += 1u64
+                    fade_sum = fade_sum + g.svt_pager.tiles[i].fade_alpha
+                }
+            }
+            let svt_residency_ratio = if total_tiles > 0u64 { res_tiles.to_f64() / total_tiles.to_f64() } else { 0.0f64 }
+            let svt_compression_ratio = if g.svt_ktx2_disk_bytes > 0u64 {
+                g.svt_ktx2_raw_bytes.to_f64() / g.svt_ktx2_disk_bytes.to_f64()
+            } else {
+                1.0f64
+            }
+            let svt_dma_budget_ratio = if g.svt_pager.max_dma_bytes_per_frame > 0u64 {
+                peak_dma.to_f64() / g.svt_pager.max_dma_bytes_per_frame.to_f64()
+            } else {
+                0.0f64
+            }
+            let svt_mip_blend = if res_tiles > 0u64 { fade_sum / res_tiles.to_f32() } else { 0.0f32 }
+
+            // Prefer backend GPU cluster/VRAM counters when populated; fall back to live DAG/SVT counters
+            let dag_culled = g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled
+            let clusters_drawn = if last_stats.clusters_drawn > 0u32 { last_stats.clusters_drawn } else { g.monument_cull.emitted_draws }
+            let clusters_culled = if last_stats.clusters_culled > 0u32 { last_stats.clusters_culled } else { dag_culled }
+            let svt_pages = if last_stats.svt_resident_pages > 0u32 { last_stats.svt_resident_pages } else { res_tiles.to_u32() }
+            let rt_kb = (w.to_u64() * h.to_u64() * 8u64) / 1024u64
+            let svt_kb = g.svt_pager.used_vram_bytes / 1024u64
+            let vram_used_kb = if last_stats.vram_used_kb > 0u32 { last_stats.vram_used_kb } else { (rt_kb + svt_kb).to_u32() }
+            let inst_drawn = if last_stats.instances_drawn > 0u32 { last_stats.instances_drawn } else { g.instances.len().to_u32() }
+            let lights_act = if last_stats.lights_active > 0u32 { last_stats.lights_active } else { g.lights.len().to_u32() }
+
+            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags}}"
+        }
+    }
+}
+
+/// Discovers `[shader("...")]` entry point function names in a Slang source file
+/// (handles both multi-line and inline `[shader("...")] float4 fn(...)` declarations).
+priv fn extract_slang_entries(src: str) -> Vec<str> {
+    let entries = Vec.with_capacity<str>(8u64)
+    let lines = src.lines()
+    let pending = false
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        let b_raw: [u8] = ln
+        let scan_from: u64 = 0u64
+        if ln.contains("[shader(\"") {
+            pending = true
+            // Skip past all `[...]` attributes on this line in case the function header is inline
+            let depth: u32 = 0u32
+            let last_close: u64 = std.u64.MAX
+            for k in 0..b_raw.len() {
+                if b_raw[k] == 91u8 { depth += 1u32 } // '['
+                else if b_raw[k] == 93u8 && depth > 0u32 { // ']'
+                    depth -= 1u32
+                    if depth == 0u32 { last_close = k + 1u64 }
+                }
+            }
+            if last_close == std.u64.MAX || last_close >= b_raw.len() {
+                continue
+            }
+            // Check whether non-whitespace remains after the closing `]`
+            let rem = last_close
+            while rem < b_raw.len() && (b_raw[rem] == 32u8 || b_raw[rem] == 9u8) { rem += 1u64 }
+            if rem >= b_raw.len() { continue }
+            scan_from = rem
+        }
+        if !pending { continue }
+        if scan_from == 0u64 && (ln.is_empty() || ln.starts_with("[") || ln.starts_with("//")) { continue }
+        // Function header slice looks like: `void mega_cull_cs(...)` or `float4 arena_fs(...) : SV_Target`
+        let paren: u64 = std.u64.MAX
+        for k in scan_from..b_raw.len() {
+            if b_raw[k] == 40u8 { // '('
+                paren = k
+                break
+            }
+        }
+        if paren != std.u64.MAX && paren > scan_from {
+            let end = paren
+            while end > scan_from && (b_raw[end - 1u64] == 32u8 || b_raw[end - 1u64] == 9u8) {
+                end -= 1u64
+            }
+            let start = end
+            while start > scan_from {
+                let ch = b_raw[start - 1u64]
+                let is_id = (ch >= 97u8 && ch <= 122u8)
+                    || (ch >= 65u8 && ch <= 90u8)
+                    || (ch >= 48u8 && ch <= 57u8)
+                    || ch == 95u8
+                if !is_id { break }
+                start -= 1u64
+            }
+            if end > start {
+                if slice_to_utf8_opt(b_raw[start..end]) is .Some(name) {
+                    if !name.is_empty() {
+                        entries.push(name)
+                    }
+                }
+            }
+        }
+        pending = false
+    }
+    entries
+}
+
+/// Parses Slang diagnostics into structured JSON error & warning arrays.
+priv fn append_slang_diagnostics(text: str, mut errs_json: std.bytes.Bytes, mut warns_json: std.bytes.Bytes, mut err_cnt: u32, mut warn_cnt: u32) {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let is_err = ln.contains(": error ") || ln.contains("error ") || ln.contains("fatal error")
+        let is_warn = !is_err && (ln.contains(": warning ") || ln.contains("warning "))
+        if !is_err && !is_warn { continue }
+
+        // Parse optional `path(line): ...` format emitted by slangc
+        let file_s = ""
+        let line_no: u64 = 0u64
+        let b: [u8] = ln
+        let lp = std.u64.MAX
+        let rp = std.u64.MAX
+        for k in 0..b.len() {
+            if b[k] == 40u8 && lp == std.u64.MAX { lp = k }
+            else if b[k] == 41u8 && lp != std.u64.MAX && rp == std.u64.MAX { rp = k; break }
+        }
+        if lp != std.u64.MAX && rp != std.u64.MAX && rp > lp + 1u64 {
+            if slice_to_utf8_opt(b[0u64..lp]) is .Some(fs) { file_s = fs }
+            if slice_to_utf8_opt(b[(lp + 1u64)..rp]) is .Some(num_s) {
+                line_no = (try std.num.parse_u64(num_s)).ok() ?? 0u64
+            }
+        }
+
+        let item = "{\"file\":\"${json_escape(file_s)}\",\"line\":$line_no,\"message\":\"${json_escape(ln)}\"}"
+        if is_err {
+            if err_cnt > 0u32 { errs_json.push_byte(44u8) }
+            errs_json.push_str(item)
+            err_cnt += 1u32
+        } else {
+            if warn_cnt > 0u32 { warns_json.push_byte(44u8) }
+            warns_json.push_str(item)
+            warn_cnt += 1u32
+        }
+    }
+}
+
+priv fn find_slangc() -> str needs { std.sys.Fs } {
+    let local = ".tools/slang/bin/slangc"
+    if (try std.sys.Fs.exists(local)).ok() ?? false {
+        return local
+    }
+    let local_win = ".tools/slang/bin/slangc.exe"
+    if (try std.sys.Fs.exists(local_win)).ok() ?? false {
+        return local_win
+    }
+    "slangc"
+}
+
+priv fn run_slang_compile_step(
+    slangc: str,
+    shader_path: str,
+    target: str,
+    entries: [str],
+    out_dir: str,
+) -> (bool, u64, str) needs { std.sys.Process } {
+    let t0 = std.perf.now_ns()
+    if target == "hlsl" {
+        // HLSL compiles one entry point per output file
+        let combined = std.bytes.Bytes.with_capacity(256u64)
+        let all_ok = true
+        for ei in 0..entries.len() {
+            let argv = Vec.with_capacity<str>(14u64)
+            argv.push(slangc.clone())
+            argv.push(shader_path.clone())
+            argv.push("-I")
+            argv.push("shaders")
+            argv.push("-target")
+            argv.push("hlsl")
+            argv.push("-profile")
+            argv.push("sm_6_6")
+            argv.push("-entry")
+            argv.push(entries[ei].clone())
+            argv.push("-o")
+            argv.push(std.path.join(out_dir, "${entries[ei]}.hlsl"))
+            let cmd = std.sys.argv_command(argv)
+            let res = try std.sys.Process.run_status(cmd)
+            match move res {
+                .Err(e) => {
+                    all_ok = false
+                    combined.push_str("error: failed to spawn slangc: $e\n")
+                }
+                .Ok(out) => {
+                    let code = match out.status { .Code { code } => code, .Signal { .. } | .Unknown => 1u8 }
+                    if code != 0u8 { all_ok = false }
+                    if !out.stderr.trim().is_empty() { combined.push_str(out.stderr); combined.push_byte(10u8) }
+                    if !out.stdout.trim().is_empty() { combined.push_str(out.stdout); combined.push_byte(10u8) }
+                }
+            }
+        }
+        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        let msg = combined.into_str_lossy()
+        return (all_ok, ms, msg)
+    }
+
+    let argv = Vec.with_capacity<str>(26u64)
+    argv.push(slangc.clone())
+    argv.push(shader_path.clone())
+    argv.push("-I")
+    argv.push("shaders")
+    argv.push("-target")
+    let ext = if target == "spirv" {
+        argv.push("spirv")
+        argv.push("-profile")
+        argv.push("spirv_1_6")
+        argv.push("-emit-spirv-directly")
+        "spv"
+    } else if target == "metal" {
+        argv.push("metal")
+        "metal"
+    } else if target == "wgsl" {
+        argv.push("wgsl")
+        "wgsl"
+    } else {
+        argv.push(target.clone())
+        target.clone()
+    }
+    for ei in 0..entries.len() {
+        argv.push("-entry")
+        argv.push(entries[ei].clone())
+    }
+    argv.push("-o")
+    argv.push(std.path.join(out_dir, "check_out.$ext"))
+
+    let cmd = std.sys.argv_command(argv)
+    let res = try std.sys.Process.run_status(cmd)
+    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    match move res {
+        .Err(e) => (false, ms, "error: failed to spawn slangc: $e")
+        .Ok(out) => {
+            let code = match out.status { .Code { code } => code, .Signal { .. } | .Unknown => 1u8 }
+            let combined = "${out.stderr}\n${out.stdout}"
+            (code == 0u8, ms, combined)
+        }
+    }
+}
+
+/// 2. `pora_shader_check`: Compiles & validates `.slang` shaders across SPIR-V 1.6, Metal MSL,
+/// WebGPU WGSL, and DX12 HLSL SM 6.6 and returns structured per-target error/warning JSON.
+pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let slangc = find_slangc()
+    let ver_res = try std.sys.Process.run_status(std.sys.argv_command([slangc.clone(), "-version"]))
+    let slang_ver = match move ver_res {
+        .Ok(out) => {
+            let v = if !out.stdout.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+            v
+        }
+        .Err(e) => return "{\"ok\":false,\"slangc\":\"${json_escape(slangc)}\",\"error\":\"slangc unavailable: ${json_escape("$e")}\"}"
+    }
+
+    // Resolve shader file list
+    let explicit_shader = !shader_opt.trim().is_empty()
+    let shaders = Vec.with_capacity<str>(8u64)
+    if explicit_shader {
+        shaders.push(shader_opt.trim())
+    } else {
+        let dir_res = try std.sys.Fs.list("shaders")
+        if move dir_res is .Ok(ents) {
+            for i in 0..ents.len() {
+                if ents[i].name.ends_with(".slang") {
+                    shaders.push(std.path.join("shaders", ents[i].name))
+                }
+            }
+        }
+    }
+    if shaders.len() == 0u64 {
+        return "{\"ok\":false,\"error\":\"no .slang shaders found\"}"
+    }
+
+    // Parse comma-separated targets (default: spirv,metal,wgsl,hlsl)
+    let targets = Vec.with_capacity<str>(4u64)
+    let t_src = if targets_csv.trim().is_empty() { "spirv,metal,wgsl,hlsl" } else { targets_csv.trim() }
+    let tb: [u8] = t_src
+    let seg_start: u64 = 0u64
+    for i in 0..(tb.len() + 1u64) {
+        if i == tb.len() || tb[i] == 44u8 {
+            if i > seg_start {
+                if slice_to_utf8_opt(tb[seg_start..i]) is .Some(tok) {
+                    let clean = tok.trim()
+                    if !clean.is_empty() { targets.push(clean) }
+                }
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if targets.len() == 0u64 {
+        targets.push("spirv"); targets.push("metal"); targets.push("wgsl"); targets.push("hlsl")
+    }
+
+    let tmp_dir = "out/.shader_check_tmp"
+    if (try std.sys.Fs.make_dir_all(tmp_dir)).is_err() {
+        return "{\"ok\":false,\"error\":\"failed to create shader_check temp dir\"}"
+    }
+
+    let results_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let checked_count: u32 = 0u32
+    let passed_count: u32 = 0u32
+    let skipped_headers: u32 = 0u32
+    let total_errors: u32 = 0u32
+    let total_warnings: u32 = 0u32
+
+    for si in 0..shaders.len() {
+        let sp = shaders[si]
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(sp)
+        let entries = match move txt_opt {
+            .Some(src) => extract_slang_entries(src)
+            .None => {
+                if checked_count > 0u32 { results_buf.push_byte(44u8) }
+                results_buf.push_str("{\"shader\":\"${json_escape(sp)}\",\"target\":\"read\",\"ok\":false,\"compile_ms\":0,\"errors\":[{\"file\":\"${json_escape(sp)}\",\"line\":0,\"message\":\"failed to read shader file\"}],\"warnings\":[]}")
+                checked_count += 1u32
+                total_errors += 1u32
+                continue
+            }
+        }
+        if entries.len() == 0u64 {
+            if !explicit_shader {
+                // Skip shared `#include` shader libraries (e.g. `shaders/pora_common.slang`) during auto-scan
+                skipped_headers += 1u32
+                continue
+            }
+            if checked_count > 0u32 { results_buf.push_byte(44u8) }
+            results_buf.push_str("{\"shader\":\"${json_escape(sp)}\",\"target\":\"parse\",\"ok\":false,\"compile_ms\":0,\"errors\":[{\"file\":\"${json_escape(sp)}\",\"line\":0,\"message\":\"no [shader(...)] entry points found\"}],\"warnings\":[]}")
+            checked_count += 1u32
+            total_errors += 1u32
+            continue
+        }
+
+        for ti in 0..targets.len() {
+            let tgt = targets[ti]
+            let (ok, ms, diag) = run_slang_compile_step(slangc, sp, tgt, entries.view_of(), tmp_dir)
+            let errs_j = std.bytes.Bytes.with_capacity(128u64)
+            let warns_j = std.bytes.Bytes.with_capacity(128u64)
+            let ec: u32 = 0u32
+            let wc: u32 = 0u32
+            append_slang_diagnostics(diag, mut errs_j, mut warns_j, mut ec, mut wc)
+            if !ok && ec == 0u32 {
+                errs_j.push_str("{\"file\":\"${json_escape(sp)}\",\"line\":0,\"message\":\"${json_escape(diag.trim())}\"}")
+                ec = 1u32
+            }
+            let errs_s = errs_j.into_str_lossy()
+            let warns_s = warns_j.into_str_lossy()
+
+            if checked_count > 0u32 { results_buf.push_byte(44u8) }
+            results_buf.push_str("{\"shader\":\"${json_escape(sp)}\",\"target\":\"${json_escape(tgt)}\",\"entries\":${entries.len()},\"ok\":${if ok { "true" } else { "false" }},\"compile_ms\":$ms,\"errors\":[$errs_s],\"warnings\":[$warns_s]}")
+            checked_count += 1u32
+            if ok { passed_count += 1u32 }
+            total_errors += ec
+            total_warnings += wc
+        }
+    }
+
+    let results_s = results_buf.into_str_lossy()
+    let all_ok = checked_count > 0u32 && passed_count == checked_count && total_errors == 0u32
+    "{\"ok\":${if all_ok { "true" } else { "false" }},\"slangc\":\"${json_escape(slangc)}\",\"slang_version\":\"${json_escape(slang_ver)}\",\"checked_count\":$checked_count,\"passed_count\":$passed_count,\"skipped_headers\":$skipped_headers,\"error_count\":$total_errors,\"warning_count\":$total_warnings,\"results\":[$results_s]}"
+}
+
+priv fn point_in_frustum(vp: pora_math.Mat4, p: pora_math.Vec3, pad_m: f32) -> bool {
+    let clip = vp.mul_vec4(pora_math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+    let w_pad = clip.w + pad_m * 2.0f32
+    clip.w > -pad_m
+        && clip.x >= -w_pad && clip.x <= w_pad
+        && clip.y >= -w_pad && clip.y <= w_pad
+        && clip.z >= -pad_m && clip.z <= w_pad
+}
+
+priv struct SpatialHitItem {
+    pub dist_m: f32
+    pub json: str
+}
+
+/// 3. `pora_query_spatial`: Queries entities, cover/pillars, lights, destructibles, enemies, and
+/// cloth banners within a 3D spherical `radius` or camera `frustum` with exact world coordinates & state.
+pub fn run_query_spatial_json(
+    query_kind: str,
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    use_explicit_origin: bool,
+    radius_m: f32,
+    filter_in: str,
+    ticks: u64,
+    max_results_in: u64,
+) -> str {
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+    let scene_res = try pora_game_survivors.build_arena_scene()
+    match move g_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(g) => {
+            for t in 0..ticks {
+                let angle = t.to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+            }
+            g.extract_frame(1920u32, 1080u32, .Beauty)
+
+            let origin = if use_explicit_origin {
+                pora_math.Vec3.new(qx, qy, qz)
+            } else {
+                pora_math.Vec3.new(g.hero_x, 1.0f32, g.hero_z)
+            }
+            let rad = std.f32.clamp(radius_m, 0.5f32, 120.0f32)
+            let is_frustum = query_kind == "frustum"
+            let filt = if filter_in.trim().is_empty() { "all" } else { filter_in.trim() }
+            let max_res = std.num.clamp(max_results_in, 1u64, 256u64)
+
+            // Reconstruct exact camera VP used by ArenaGame
+            let eye = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
+            let target = pora_math.Vec3.new(g.hero_x * 0.65f32, 0.9f32, g.hero_z * 0.65f32)
+            let vp = pora_math.Mat4.perspective_rh_zo(0.86f32, 16.0f32 / 9.0f32, 0.2f32, 160.0f32)
+                .mul(pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP))
+
+            // Populate deterministic courtyard destructibles matching arena cover/columns
+            let dw = pora_physics.DestructionWorld.new(-9.81f32, 0.0f32, g.arena_half, 16u64, 64u64)
+            for ci in 0..4u32 {
+                let ang = (ci.to_f32() / 4.0f32) * std.f32.TAU + 0.785398f32
+                let (sa, ca) = std.f32.sin_cos(ang)
+                let _ = dw.add_prop(
+                    .CoverWall,
+                    pora_math.Vec3.new(ca * 6.5f32, 0.65f32, sa * 6.5f32),
+                    pora_math.Vec3.new(1.0f32, 0.65f32, 0.35f32),
+                    100.0f32,
+                    100u64 + ci.to_u64(),
+                )
+            }
+            for ci in 0..12u32 {
+                let ang = (ci.to_f32() / 12.0f32) * std.f32.TAU
+                let (sa, ca) = std.f32.sin_cos(ang)
+                let _ = dw.add_prop(
+                    .StonePillar,
+                    pora_math.Vec3.new(ca * 15.5f32, 2.6f32, sa * 15.5f32),
+                    pora_math.Vec3.new(0.58f32, 2.6f32, 0.58f32),
+                    240.0f32,
+                    200u64 + ci.to_u64(),
+                )
+            }
+
+            let items = Vec.with_capacity<SpatialHitItem>(128u64)
+            let want_entities = filt == "all" || filt == "entities" || filt == "hero"
+            let want_enemies = filt == "all" || filt == "entities" || filt == "enemies"
+            let want_cover = filt == "all" || filt == "cover"
+            let want_lights = filt == "all" || filt == "lights"
+            let want_dest = filt == "all" || filt == "destructibles" || filt == "cover"
+            let want_banners = filt == "all" || filt == "banners" || filt == "entities"
+
+            // 1. Hero entity
+            if want_entities {
+                let hp = pora_math.Vec3.new(g.hero_x, 0.95f32, g.hero_z)
+                let d = hp.dist(origin)
+                let vis = point_in_frustum(vp, hp, 0.9f32)
+                if (is_frustum && vis) || (!is_frustum && d <= rad) {
+                    items.push(SpatialHitItem {
+                        dist_m: d,
+                        json: "{\"category\":\"entity\",\"name\":\"hero\",\"pos\":[${hp.x},${hp.y},${hp.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"hp\":${g.hero_hp},\"yaw\":${g.hero_yaw},\"dash_cd\":${g.dash_cd},\"score\":${g.score},\"wave\":${g.wave}}}",
+                    })
+                }
+            }
+
+            // 2. Named cover & architectural props from ResolvedScene
+            if want_cover {
+                if move scene_res is .Ok(scene) {
+                    for i in 0..scene.nodes.len() {
+                        let n = scene.nodes[i]
+                        if !(n.role is .SolidProp) { continue }
+                        let d = n.center.dist(origin)
+                        let pad = std.f32.max(n.scale.x, std.f32.max(n.scale.y, n.scale.z)) * 0.5f32
+                        let vis = point_in_frustum(vp, n.center, pad)
+                        if (is_frustum && vis) || (!is_frustum && d <= rad) {
+                            let col_r = std.f32.max(n.scale.x, n.scale.z) * 0.55f32
+                            items.push(SpatialHitItem {
+                                dist_m: d,
+                                json: "{\"category\":\"cover\",\"name\":\"${json_escape(n.name)}\",\"pos\":[${n.center.x},${n.center.y},${n.center.z}],\"scale\":[${n.scale.x},${n.scale.y},${n.scale.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"solid\":true,\"collider_radius\":$col_r}}",
+                            })
+                        }
+                    }
+                }
+            }
+
+            // 3. Destructibles (masonry cover walls & stone pillars)
+            if want_dest {
+                for i in 0..dw.props.len() {
+                    let p = dw.props[i]
+                    let d = p.center.dist(origin)
+                    let pad = std.f32.max(p.half_extents.x, std.f32.max(p.half_extents.y, p.half_extents.z))
+                    let vis = point_in_frustum(vp, p.center, pad)
+                    if (is_frustum && vis) || (!is_frustum && d <= rad) {
+                        let k_s = "${p.kind}"
+                        items.push(SpatialHitItem {
+                            dist_m: d,
+                            json: "{\"category\":\"destructible\",\"name\":\"destructible_${p.id}\",\"kind\":\"${json_escape(k_s)}\",\"pos\":[${p.center.x},${p.center.y},${p.center.z}],\"half_extents\":[${p.half_extents.x},${p.half_extents.y},${p.half_extents.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"hp\":${p.hp},\"max_hp\":${p.max_hp},\"fractured\":${if p.fractured { "true" } else { "false" }}}}",
+                        })
+                    }
+                }
+            }
+
+            // 4. Active MegaLights
+            if want_lights {
+                for i in 0..g.lights.len() {
+                    let pr = std.simd.f32x4.to_array(g.lights[i].pos_radius)
+                    let ci = std.simd.f32x4.to_array(g.lights[i].color_intensity)
+                    let lp = pora_math.Vec3.new(pr[0], pr[1], pr[2])
+                    let d = lp.dist(origin)
+                    let vis = point_in_frustum(vp, lp, pr[3] * 0.25f32)
+                    if (is_frustum && vis) || (!is_frustum && d <= rad) {
+                        items.push(SpatialHitItem {
+                            dist_m: d,
+                            json: "{\"category\":\"light\",\"name\":\"light_$i\",\"pos\":[${lp.x},${lp.y},${lp.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"radius_m\":${pr[3]},\"intensity\":${ci[3]},\"color\":[${ci[0]},${ci[1]},${ci[2]}]}}",
+                        })
+                    }
+                }
+            }
+
+            // 5. Enemies (read directly from public extracted DrawInstance slice right after static_props + hero)
+            if want_enemies {
+                let en_start = g.static_props.len() + 1u64
+                let en_end = std.num.min(en_start + g.enemies.len(), g.instances.len())
+                for idx in en_start..en_end {
+                    let i = idx - en_start
+                    let py = std.simd.f32x4.to_array(g.instances[idx].pos_yaw)
+                    let sm = std.simd.f32x4.to_array(g.instances[idx].scale_mesh)
+                    let ep = pora_math.Vec3.new(py[0], py[1], py[2])
+                    let d = ep.dist(origin)
+                    let vis = point_in_frustum(vp, ep, 0.8f32)
+                    if (is_frustum && vis) || (!is_frustum && d <= rad) {
+                        let elite = sm[3] > 3.5f32
+                        items.push(SpatialHitItem {
+                            dist_m: d,
+                            json: "{\"category\":\"enemy\",\"name\":\"enemy_$i\",\"pos\":[${ep.x},${ep.y},${ep.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"yaw\":${py[3]},\"elite\":${if elite { "true" } else { "false" }}}}",
+                        })
+                    }
+                }
+            }
+
+            // 6. XPBD Cloth Banners
+            if want_banners {
+                for bi in 0..g.banners.len() {
+                    let b = g.banners[bi]
+                    let d = b.anchor.dist(origin)
+                    let vis = point_in_frustum(vp, b.anchor, 1.5f32)
+                    if (is_frustum && vis) || (!is_frustum && d <= rad) {
+                        let stretch = b.max_stretch_ratio()
+                        items.push(SpatialHitItem {
+                            dist_m: d,
+                            json: "{\"category\":\"banner\",\"name\":\"banner_$bi\",\"pos\":[${b.anchor.x},${b.anchor.y},${b.anchor.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"cols\":${b.cols},\"rows\":${b.rows},\"max_stretch\":$stretch}}",
+                        })
+                    }
+                }
+            }
+
+            // Sort matching spatial items by ascending distance
+            let n_items = items.len()
+            for i in 1..n_items {
+                let j = i
+                while j > 0u64 && items[j - 1u64].dist_m > items[j].dist_m {
+                    let tmp_d = items[j - 1u64].dist_m
+                    let tmp_s = items[j - 1u64].json.clone()
+                    items[j - 1u64].dist_m = items[j].dist_m
+                    items[j - 1u64].json = items[j].json.clone()
+                    items[j].dist_m = tmp_d
+                    items[j].json = tmp_s
+                    j -= 1u64
+                }
+            }
+
+            let emitted = std.num.min(n_items, max_res)
+            let arr = std.bytes.Bytes.with_capacity(2048u64)
+            for i in 0..emitted {
+                if i > 0u64 { arr.push_byte(44u8) }
+                arr.push_str(items[i].json)
+            }
+            let arr_s = arr.into_str_lossy()
+            let q_mode_s = if is_frustum { "frustum" } else { "radius" }
+            "{\"ok\":true,\"query\":\"$q_mode_s\",\"filter\":\"${json_escape(filt)}\",\"origin\":[${origin.x},${origin.y},${origin.z}],\"radius_m\":$rad,\"total_matches\":$n_items,\"returned\":$emitted,\"items\":[$arr_s]}"
+        }
+    }
+}
+
+/// 4. `pora_capture_grid`: Renders 4 diagnostic passes (default: `beauty`, `vsm`, `gi`, `clusters`)
+/// on the exact same frozen frame, decodes & stitches them into a single 2x2 1080p diagnostic
+/// contact sheet PNG in 100% Pure Blood!
+pub fn run_capture_grid_json(
+    out_path: str,
+    width_in: u32,
+    height_in: u32,
+    grid_modes: GridLabels,
+    ticks: u64,
+    backend: str,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let raw_w = if width_in < 128u32 { 1920u32 } else { width_in }
+    let raw_h = if height_in < 128u32 { 1080u32 } else { height_in }
+    let tile_w = raw_w / 2u32
+    let tile_h = raw_h / 2u32
+    let full_w = tile_w * 2u32
+    let full_h = tile_h * 2u32
+
+    let dm0 = parse_diag_mode_any(if grid_modes.top_left.trim().is_empty() { "beauty" } else { grid_modes.top_left })
+    let dm1 = parse_diag_mode_any(if grid_modes.top_right.trim().is_empty() { "vsm" } else { grid_modes.top_right })
+    let dm2 = parse_diag_mode_any(if grid_modes.bottom_left.trim().is_empty() { "gi" } else { grid_modes.bottom_left })
+    let dm3 = parse_diag_mode_any(if grid_modes.bottom_right.trim().is_empty() { "clusters" } else { grid_modes.bottom_right })
+    let modes = [dm0, dm1, dm2, dm3]
+    let names = [
+        diag_mode_canonical_name(dm0),
+        diag_mode_canonical_name(dm1),
+        diag_mode_canonical_name(dm2),
+        diag_mode_canonical_name(dm3),
+    ]
+
+    if (try std.sys.Fs.make_dir_all("out")).is_err() {
+        return "{\"ok\":false,\"error\":\"failed to create out dir\"}"
+    }
+    let pdir_opt: Option<str> = try std.path.parent(out_path)
+    if pdir_opt is .Some(pdir) {
+        if !pdir.is_empty() && (try std.sys.Fs.make_dir_all(pdir)).is_err() {
+            return "{\"ok\":false,\"error\":\"failed to create output parent dir\"}"
+        }
+    }
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+    match move g_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(g) => {
+            for t in 0..ticks {
+                let angle = t.to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+            }
+
+            let tile_paths = [
+                "out/.grid_tile_0.png",
+                "out/.grid_tile_1.png",
+                "out/.grid_tile_2.png",
+                "out/.grid_tile_3.png",
+            ]
+            let tile_gpu_us = [0u64, 0u64, 0u64, 0u64]
+            let tile_cpu_us = [0u64, 0u64, 0u64, 0u64]
+            let used_backend = backend.clone()
+            let gpu_name = ""
+
+            for qi in 0..4u64 {
+                g.extract_frame(tile_w, tile_h, modes[qi])
+                match render_extracted_frame(g, tile_w, tile_h, tile_paths[qi], backend) {
+                    .Err(err) => {
+                        for cj in 0..qi { let _ = try_remove_temp(tile_paths[cj]) }
+                        return "{\"ok\":false,\"error\":\"quadrant $qi (${names[qi]}) render failed: ${json_escape(err)}\"}"
+                    }
+                    .Ok(res) => {
+                        used_backend = res.backend
+                        gpu_name = res.gpu
+                        tile_gpu_us[qi] = res.stats.gpu_time_us
+                        tile_cpu_us[qi] = res.stats.cpu_time_us
+                    }
+                }
+            }
+
+            // Decode all 4 tile PNGs in Pure Blood and clean up temp tile files
+            let decoded = Vec.with_capacity<RgbaImage>(4u64)
+            for qi in 0..4u64 {
+                let raw_res = try std.sys.Fs.read(tile_paths[qi])
+                let _ = try_remove_temp(tile_paths[qi])
+                match move raw_res {
+                    .Err(e) => return "{\"ok\":false,\"error\":\"failed to read tile $qi: ${json_escape("$e")}\"}"
+                    .Ok(png_bytes) => {
+                        match png_decode_rgba(png_bytes.view_of()) {
+                            .Err(err) => return "{\"ok\":false,\"error\":\"failed to decode tile $qi PNG: ${json_escape(err)}\"}"
+                            .Ok(img) => decoded.push(img)
+                        }
+                    }
+                }
+            }
+
+            let sheet = stitch_contact_sheet_2x2(
+                decoded[0], decoded[1], decoded[2], decoded[3],
+                GridLabels {
+                    top_left: names[0].clone(),
+                    top_right: names[1].clone(),
+                    bottom_left: names[2].clone(),
+                    bottom_right: names[3].clone(),
+                },
+            )
+            let encoded = png_encode_rgba(sheet)
+            let png_bytes_len = encoded.len()
+            let w_res = try std.sys.Fs.write_atomic(out_path, encoded.view_of())
+            if move w_res is .Err(e) {
+                return "{\"ok\":false,\"error\":\"failed to write contact sheet: ${json_escape("$e")}\"}"
+            }
+
+            let total_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"out_path\":\"${json_escape(out_path)}\",\"width\":$full_w,\"height\":$full_h,\"tile_width\":$tile_w,\"tile_height\":$tile_h,\"png_bytes\":$png_bytes_len,\"total_ms\":$total_ms,\"modes\":[\"${names[0]}\",\"${names[1]}\",\"${names[2]}\",\"${names[3]}\"],\"quadrants\":[{\"slot\":\"top_left\",\"mode\":\"${names[0]}\",\"gpu_time_us\":${tile_gpu_us[0]},\"cpu_time_us\":${tile_cpu_us[0]}},{\"slot\":\"top_right\",\"mode\":\"${names[1]}\",\"gpu_time_us\":${tile_gpu_us[1]},\"cpu_time_us\":${tile_cpu_us[1]}},{\"slot\":\"bottom_left\",\"mode\":\"${names[2]}\",\"gpu_time_us\":${tile_gpu_us[2]},\"cpu_time_us\":${tile_cpu_us[2]}},{\"slot\":\"bottom_right\",\"mode\":\"${names[3]}\",\"gpu_time_us\":${tile_gpu_us[3]},\"cpu_time_us\":${tile_cpu_us[3]}}]}"
+        }
+    }
+}

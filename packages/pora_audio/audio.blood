@@ -1,6 +1,7 @@
-/// Pora Engine — `miniaudio` (MIT-0) Native Procedural & Spatial 3D Audio Engine (`pora_audio`).
-/// Provides lock-free 32-voice stereo spatialized procedural SFX for native macOS/Linux/Windows
-/// alongside deterministic offline PCM rendering for guarded CI verification.
+/// Pora Engine — `miniaudio` (MIT-0) Native Procedural, Occluded & Reverberant Spatial 3D Audio Engine (`pora_audio`).
+/// Provides lock-free 32-voice stereo spatialized procedural SFX with free-slot-first + quietest/oldest
+/// voice stealing, 1st-order pillar/wall ray occlusion low-pass damping, and 4-line Hadamard FDN stone
+/// courtyard reverb across native macOS/Linux/Windows alongside deterministic headless PCM rendering.
 namespace pora_audio
 
 @derive(Copy, Eq, Show)
@@ -11,6 +12,8 @@ pub enum SfxKind {
     XpPickup
     HeroDash
     HeroDamage
+    MasonryShatter
+    AmbientRumble
 }
 
 pub fn SfxKind.to_u32(k: SfxKind) -> u32 {
@@ -21,6 +24,8 @@ pub fn SfxKind.to_u32(k: SfxKind) -> u32 {
         .XpPickup => 4u32
         .HeroDash => 5u32
         .HeroDamage => 6u32
+        .MasonryShatter => 7u32
+        .AmbientRumble => 8u32
     }
 }
 
@@ -33,9 +38,23 @@ pub extern service NativeAudio {
     fn create(sample_rate: u32, headless: u32) -> u64 = "pora_audio_create"
     fn destroy(handle: u64) = "pora_audio_destroy"
     fn set_listener(handle: u64, x: f32, y: f32, z: f32, yaw: f32) = "pora_audio_set_listener"
+    fn set_reverb(handle: u64, wet_mix: f32, decay: f32, damping: f32, room_scale: f32) = "pora_audio_set_reverb"
     fn play_spatial(handle: u64, kind: u32, x: f32, y: f32, z: f32, gain: f32, pitch: f32) = "pora_audio_play_spatial"
+    fn play_spatial_ex(
+        handle: u64,
+        kind: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+        gain: f32,
+        pitch: f32,
+        occlusion: f32,
+        lowpass_hz: f32,
+        reverb_send: f32,
+    ) = "pora_audio_play_spatial_ex"
     fn render_pcm(handle: u64, mut out_stereo: [f32]) -> u32 = "pora_audio_render_pcm"
     fn active_voices(handle: u64) -> u32 = "pora_audio_active_voices"
+    fn voices_stolen(handle: u64) -> u32 = "pora_audio_voices_stolen"
     fn has_hardware_device(handle: u64) -> u32 = "pora_audio_has_hardware_device"
 }
 
@@ -58,6 +77,10 @@ pub fn AudioEngine.set_listener(a: AudioEngine, pos: pora_math.Vec3, yaw: f32) n
     NativeAudio.set_listener(a.handle, pos.x, pos.y, pos.z, yaw)
 }
 
+pub fn AudioEngine.set_courtyard_reverb(a: AudioEngine, params: FdnReverbParams) needs { NativeAudio } {
+    NativeAudio.set_reverb(a.handle, params.wet_mix, params.decay, params.damping, params.room_scale)
+}
+
 pub fn AudioEngine.play_spatial(a: AudioEngine, kind: SfxKind, pos: pora_math.Vec3, gain: f32, pitch: f32) needs { NativeAudio } {
     NativeAudio.play_spatial(a.handle, kind.to_u32(), pos.x, pos.y, pos.z, gain, pitch)
 }
@@ -66,12 +89,57 @@ pub fn AudioEngine.play_spatial_raw(a: AudioEngine, kind_id: u32, x: f32, y: f32
     NativeAudio.play_spatial(a.handle, kind_id, x, y, z, gain, pitch)
 }
 
+pub fn AudioEngine.play_spatial_ex(
+    a: AudioEngine,
+    kind: SfxKind,
+    pos: pora_math.Vec3,
+    gain: f32,
+    pitch: f32,
+    occlusion: f32,
+    lowpass_hz: f32,
+    reverb_send: f32,
+) needs { NativeAudio } {
+    NativeAudio.play_spatial_ex(
+        a.handle,
+        kind.to_u32(),
+        pos.x, pos.y, pos.z,
+        gain, pitch,
+        occlusion, lowpass_hz, reverb_send,
+    )
+}
+
+/// Traces 1st-order stone pillar/wall occlusion between `listener_pos` and `source_pos`
+/// and plays the spatial sound with physically damped low-pass filtering & courtyard reverb send.
+pub fn AudioEngine.play_spatial_occluded(
+    a: AudioEngine,
+    scene: AcousticScene,
+    listener_pos: pora_math.Vec3,
+    kind: SfxKind,
+    source_pos: pora_math.Vec3,
+    gain: f32,
+    pitch: f32,
+) -> OcclusionResult needs { NativeAudio } {
+    let occ = scene.trace_occlusion(listener_pos, source_pos)
+    NativeAudio.play_spatial_ex(
+        a.handle,
+        kind.to_u32(),
+        source_pos.x, source_pos.y, source_pos.z,
+        gain, pitch,
+        occ.occlusion, occ.lowpass_hz, occ.reverb_send,
+    )
+    occ
+}
+
 pub fn AudioEngine.render_pcm(a: AudioEngine, mut out_stereo: [f32]) -> u32 needs { NativeAudio } {
     NativeAudio.render_pcm(a.handle, mut out_stereo)
 }
 
 pub fn AudioEngine.active_voices(a: AudioEngine) -> u32 needs { NativeAudio } {
     NativeAudio.active_voices(a.handle)
+}
+
+pub fn AudioEngine.voices_stolen(a: AudioEngine) -> u32 needs { NativeAudio } {
+    NativeAudio.voices_stolen(a.handle)
 }
 
 pub fn AudioEngine.has_hardware_output(a: AudioEngine) -> bool needs { NativeAudio } {

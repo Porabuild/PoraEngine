@@ -1,0 +1,354 @@
+/// Pure-Blood Spatial Courtyard Acoustics: 1st-Order Pillar/Wall Ray Occlusion, Low-Pass Damping,
+/// and Lightweight 4-Line Hadamard FDN Stone Courtyard Reverb (`pora_audio`).
+/// 100% Pure Blood (zero FFI deps inside this module; shares exact FDN parameters with `pora_audio.c`
+/// and runs bit-identically in WASM32 / WebAudio AudioWorklet / Blood VM tests with 0 allocs on query).
+namespace pora_audio
+
+@derive(Copy, Eq, Show)
+pub enum OccluderShape {
+    Box { min: pora_math.Vec3, max: pora_math.Vec3 }
+    Cylinder { cx: f32, cz: f32, radius: f32, min_y: f32, max_y: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AcousticOccluder {
+    pub shape: OccluderShape
+    /// Sound transmission absorption factor in [0.0, 0.98] (stone masonry ~0.78, metal ~0.88).
+    pub absorption: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct OcclusionResult {
+    /// Total acoustic occlusion in [0.0, 1.0] (0.0 = clear LOS, 1.0 = heavily blocked).
+    pub occlusion: f32
+    pub occluder_count: u32
+    /// Target low-pass filter cutoff frequency in Hz (18000 Hz open air -> ~680 Hz behind stone).
+    pub lowpass_hz: f32
+    /// Direct path amplitude multiplier in [0.24, 1.0].
+    pub gain_scale: f32
+    /// Stone courtyard reverb bus send level in [0.22, 0.62].
+    pub reverb_send: f32
+}
+
+/// 4-channel Hadamard Feedback Delay Network (FDN) stone courtyard reverb configuration.
+@derive(Copy, Eq, Show)
+pub struct FdnReverbParams {
+    pub wet_mix: f32
+    pub decay: f32
+    pub damping: f32
+    pub room_scale: f32
+    pub rt60_s: f32
+    pub delay_ms: [f32; 4]
+}
+
+/// Computes physically tuned 4-line Hadamard FDN parameters for a stone courtyard of size `size_m`.
+pub fn FdnReverbParams.stone_courtyard(size_m: f32, rt60_s: f32, wet_mix: f32) -> FdnReverbParams {
+    let safe_size = std.f32.clamp(size_m, 8.0f32, 80.0f32)
+    let scale = std.f32.clamp(safe_size / 36.0f32, 0.5f32, 1.8f32)
+    let rt = std.f32.clamp(rt60_s, 0.25f32, 4.5f32)
+    let wet = std.f32.clamp(wet_mix, 0.0f32, 0.85f32)
+    // Mean delay ~32ms * scale; decay g = 10^(-3 * mean_delay / rt60) -> exp(-6.907755 * mean_delay / rt60)
+    let mean_delay_s = 0.0324f32 * scale
+    let decay = std.f32.clamp(std.f32.exp(-6.907755f32 * mean_delay_s / rt), 0.15f32, 0.90f32)
+    FdnReverbParams {
+        wet_mix: wet,
+        decay,
+        damping: 0.42f32,
+        room_scale: scale,
+        rt60_s: rt,
+        delay_ms: [19.35f32 * scale, 27.10f32 * scale, 35.90f32 * scale, 47.27f32 * scale],
+    }
+}
+
+pub fn FdnReverbParams.default_courtyard() -> FdnReverbParams {
+    FdnReverbParams.stone_courtyard(36.0f32, 1.35f32, 0.26f32)
+}
+
+pub struct AcousticScene {
+    pub occluders: Vec<AcousticOccluder>
+    pub reverb: FdnReverbParams
+}
+
+pub fn AcousticScene.new(cap: u64, reverb: FdnReverbParams) -> AcousticScene {
+    AcousticScene {
+        occluders: Vec.with_capacity<AcousticOccluder>(cap),
+        reverb,
+    }
+}
+
+pub fn AcousticScene.add_pillar(
+    mut s: AcousticScene,
+    cx: f32,
+    cz: f32,
+    radius: f32,
+    height: f32,
+    absorption: f32,
+) {
+    s.occluders.push(AcousticOccluder {
+        shape: .Cylinder {
+            cx,
+            cz,
+            radius: std.f32.max(0.05f32, radius),
+            min_y: 0.0f32,
+            max_y: std.f32.max(0.2f32, height),
+        },
+        absorption: std.f32.clamp(absorption, 0.05f32, 0.98f32),
+    })
+}
+
+pub fn AcousticScene.add_wall_box(
+    mut s: AcousticScene,
+    center: pora_math.Vec3,
+    half_extents: pora_math.Vec3,
+    absorption: f32,
+) {
+    s.occluders.push(AcousticOccluder {
+        shape: .Box {
+            min: center.sub(half_extents),
+            max: center.add(half_extents),
+        },
+        absorption: std.f32.clamp(absorption, 0.05f32, 0.98f32),
+    })
+}
+
+/// Populates acoustic occluders matching the Pora Arena courtyard (12 columns, 4 braziers, central plinth).
+pub fn AcousticScene.for_courtyard_arena() -> AcousticScene {
+    let s = AcousticScene.new(24u64, FdnReverbParams.default_courtyard())
+    // 12 ringed marble colonnade pillars
+    for i in 0..12u32 {
+        let ang = (i.to_f32() / 12.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        s.add_pillar(ca * 15.5f32, sa * 15.5f32, 0.58f32, 5.2f32, 0.78f32)
+    }
+    // 4 inner brass braziers
+    for i in 0..4u32 {
+        let ang = (i.to_f32() / 4.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        s.add_wall_box(
+            pora_math.Vec3.new(ca * 8.5f32, 0.68f32, sa * 8.5f32),
+            pora_math.Vec3.new(0.45f32, 0.68f32, 0.45f32),
+            0.55f32,
+        )
+    }
+    // Central obsidian dais + obelisk
+    s.add_wall_box(
+        pora_math.Vec3.new(0.0f32, 0.35f32, 0.0f32),
+        pora_math.Vec3.new(1.1f32, 0.35f32, 1.1f32),
+        0.82f32,
+    )
+    s.add_pillar(0.0f32, 0.0f32, 0.45f32, 3.9f32, 0.72f32)
+    s
+}
+
+/// Exact segment-vs-AABB intersection in parametric range `t in (0.02, 0.98)`.
+priv fn segment_hits_aabb(a: pora_math.Vec3, d: pora_math.Vec3, bmin: pora_math.Vec3, bmax: pora_math.Vec3) -> bool {
+    let tmin = 0.02f32
+    let tmax = 0.98f32
+
+    if std.f32.abs(d.x) < 1.0e-6f32 {
+        if a.x < bmin.x || a.x > bmax.x { return false }
+    } else {
+        let inv = 1.0f32 / d.x
+        let t1 = (bmin.x - a.x) * inv
+        let t2 = (bmax.x - a.x) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    if std.f32.abs(d.y) < 1.0e-6f32 {
+        if a.y < bmin.y || a.y > bmax.y { return false }
+    } else {
+        let inv = 1.0f32 / d.y
+        let t1 = (bmin.y - a.y) * inv
+        let t2 = (bmax.y - a.y) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    if std.f32.abs(d.z) < 1.0e-6f32 {
+        if a.z < bmin.z || a.z > bmax.z { return false }
+    } else {
+        let inv = 1.0f32 / d.z
+        let t1 = (bmin.z - a.z) * inv
+        let t2 = (bmax.z - a.z) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    tmax >= tmin
+}
+
+/// Exact vertical finite cylinder segment intersection in parametric range `t in (0.02, 0.98)`.
+priv fn segment_hits_cylinder(
+    a: pora_math.Vec3,
+    d: pora_math.Vec3,
+    cx: f32,
+    cz: f32,
+    radius: f32,
+    min_y: f32,
+    max_y: f32,
+) -> bool {
+    let ox = a.x - cx
+    let oz = a.z - cz
+    let qa = d.x * d.x + d.z * d.z
+    if qa < 1.0e-7f32 {
+        // Purely vertical segment
+        if ox * ox + oz * oz > radius * radius { return false }
+        let y0 = std.f32.min(a.y, a.y + d.y)
+        let y1 = std.f32.max(a.y, a.y + d.y)
+        return y1 >= min_y && y0 <= max_y
+    }
+    let qb = 2.0f32 * (ox * d.x + oz * d.z)
+    let qc = ox * ox + oz * oz - radius * radius
+    let disc = qb * qb - 4.0f32 * qa * qc
+    if disc < 0.0f32 { return false }
+    let sq = std.f32.sqrt(disc)
+    let inv2a = 0.5f32 / qa
+    let t0 = (-qb - sq) * inv2a
+    let t1 = (-qb + sq) * inv2a
+    let lo = std.f32.max(0.02f32, std.f32.min(t0, t1))
+    let hi = std.f32.min(0.98f32, std.f32.max(t0, t1))
+    if hi < lo { return false }
+    let y_lo = a.y + d.y * lo
+    let y_hi = a.y + d.y * hi
+    let seg_min_y = std.f32.min(y_lo, y_hi)
+    let seg_max_y = std.f32.max(y_lo, y_hi)
+    seg_max_y >= min_y && seg_min_y <= max_y
+}
+
+/// Traces 1st-order ray occlusion between `listener_pos` and `source_pos` against every stone pillar
+/// and masonry wall in the scene. Strictly 0 heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn AcousticScene.trace_occlusion(
+    s: AcousticScene,
+    listener_pos: pora_math.Vec3,
+    source_pos: pora_math.Vec3,
+) -> OcclusionResult {
+    let d = source_pos.sub(listener_pos)
+    if d.len_sq() < 1.0e-5f32 {
+        return OcclusionResult {
+            occlusion: 0.0f32,
+            occluder_count: 0u32,
+            lowpass_hz: 18000.0f32,
+            gain_scale: 1.0f32,
+            reverb_send: 0.24f32,
+        }
+    }
+
+    let transmittance = 1.0f32
+    let hits: u32 = 0u32
+    for i in 0..s.occluders.len() {
+        let occ = s.occluders[i]
+        let hit = match occ.shape {
+            .Box { min, max } => segment_hits_aabb(listener_pos, d, min, max)
+            .Cylinder { cx, cz, radius, min_y, max_y } => segment_hits_cylinder(listener_pos, d, cx, cz, radius, min_y, max_y)
+        }
+        if hit {
+            transmittance = transmittance * (1.0f32 - occ.absorption)
+            hits += 1u32
+        }
+    }
+
+    let occlusion = std.f32.clamp(1.0f32 - transmittance, 0.0f32, 1.0f32)
+    // Perceptually logarithmic low-pass cutoff sweep: ln(18000) = 9.7981 -> ln(680) = 6.5221
+    let log_hz = std.f32.lerp(9.798127f32, 6.522093f32, occlusion)
+    let lowpass_hz = std.f32.exp(log_hz)
+    let gain_scale = std.f32.lerp(1.0f32, 0.26f32, occlusion)
+    let reverb_send = std.f32.lerp(0.24f32, 0.56f32, occlusion)
+
+    OcclusionResult {
+        occlusion,
+        occluder_count: hits,
+        lowpass_hz,
+        gain_scale,
+        reverb_send,
+    }
+}
+
+/// Pure-Blood deterministic 4-line Hadamard FDN stereo courtyard reverb processor.
+/// Mirrors `pora_audio.c`'s lock-free DSP for WASM32/AudioWorklet & pure-Blood verification.
+pub struct FdnReverbState {
+    pub params: FdnReverbParams
+    pub lengths: [u64; 4]
+    pub cursors: [u64; 4]
+    pub lp_state: [f32; 4]
+    pub line0: Vec<f32>
+    pub line1: Vec<f32>
+    pub line2: Vec<f32>
+    pub line3: Vec<f32>
+}
+
+pub fn FdnReverbState.new(sample_rate: u32, params: FdnReverbParams) -> FdnReverbState {
+    let sr = if sample_rate < 16000u32 { 48000u32 } else { sample_rate }
+    let sr_f = sr.to_f32() * 0.001f32
+    let l0 = std.num.clamp((params.delay_ms[0] * sr_f).to_u64(), 64u64, 4095u64)
+    let l1 = std.num.clamp((params.delay_ms[1] * sr_f).to_u64(), 64u64, 4095u64)
+    let l2 = std.num.clamp((params.delay_ms[2] * sr_f).to_u64(), 64u64, 4095u64)
+    let l3 = std.num.clamp((params.delay_ms[3] * sr_f).to_u64(), 64u64, 4095u64)
+    FdnReverbState {
+        params,
+        lengths: [l0, l1, l2, l3],
+        cursors: [0u64, 0u64, 0u64, 0u64],
+        lp_state: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        line0: Vec.filled<f32>(l0, 0.0f32),
+        line1: Vec.filled<f32>(l1, 0.0f32),
+        line2: Vec.filled<f32>(l2, 0.0f32),
+        line3: Vec.filled<f32>(l3, 0.0f32),
+    }
+}
+
+/// Processes interleaved stereo PCM in-place adding 4-line Hadamard FDN stone courtyard reverb (0 heap allocs).
+pub fn FdnReverbState.process_stereo_inplace(mut r: FdnReverbState, mut stereo: [f32]) {
+    let frames = stereo.len() / 2u64
+    let g = r.params.decay
+    let damp = r.params.damping
+    let keep = 1.0f32 - damp
+    let wet = r.params.wet_mix
+
+    for f in 0..frames {
+        let in_l = stereo[f * 2u64 + 0u64]
+        let in_r = stereo[f * 2u64 + 1u64]
+        let mono_in = (in_l + in_r) * 0.5f32
+
+        let c0 = r.cursors[0]
+        let c1 = r.cursors[1]
+        let c2 = r.cursors[2]
+        let c3 = r.cursors[3]
+
+        let d0 = r.line0[c0]
+        let d1 = r.line1[c1]
+        let d2 = r.line2[c2]
+        let d3 = r.line3[c3]
+
+        // 1-pole HF air/stone damping on each feedback tap
+        r.lp_state[0] = d0 * keep + r.lp_state[0] * damp
+        r.lp_state[1] = d1 * keep + r.lp_state[1] * damp
+        r.lp_state[2] = d2 * keep + r.lp_state[2] * damp
+        r.lp_state[3] = d3 * keep + r.lp_state[3] * damp
+
+        let s0 = r.lp_state[0]
+        let s1 = r.lp_state[1]
+        let s2 = r.lp_state[2]
+        let s3 = r.lp_state[3]
+
+        // Orthogonal 4x4 Hadamard matrix (0.5 factor preserves energy strictly)
+        let h0 = 0.5f32 * (s0 + s1 + s2 + s3)
+        let h1 = 0.5f32 * (s0 - s1 + s2 - s3)
+        let h2 = 0.5f32 * (s0 + s1 - s2 - s3)
+        let h3 = 0.5f32 * (s0 - s1 - s2 + s3)
+
+        r.line0[c0] = mono_in * 0.35f32 + h0 * g
+        r.line1[c1] = mono_in * 0.35f32 + h1 * g
+        r.line2[c2] = mono_in * 0.35f32 + h2 * g
+        r.line3[c3] = mono_in * 0.35f32 + h3 * g
+
+        r.cursors[0] = (c0 + 1u64) % r.lengths[0]
+        r.cursors[1] = (c1 + 1u64) % r.lengths[1]
+        r.cursors[2] = (c2 + 1u64) % r.lengths[2]
+        r.cursors[3] = (c3 + 1u64) % r.lengths[3]
+
+        let wet_l = (s0 - s1 + s2 - s3) * 0.35f32 * wet
+        let wet_r = (s0 + s1 - s2 - s3) * 0.35f32 * wet
+        stereo[f * 2u64 + 0u64] = std.f32.clamp(in_l + wet_l, -1.0f32, 1.0f32)
+        stereo[f * 2u64 + 1u64] = std.f32.clamp(in_r + wet_r, -1.0f32, 1.0f32)
+    }
+}
