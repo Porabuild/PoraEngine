@@ -1,0 +1,1760 @@
+/// Pure-Blood Deterministic Multi-Part AAA `.glb` Mesh Cooker & Cluster LOD DAG Pool Builder.
+/// Eliminates primitive "floating pills on a grey slab" silhouettes by procedurally sculpting
+/// 17 multi-part Gears of War: E-Day / UE 5.9 hero, armored swarm, brute, ruined cathedral-fortress,
+/// Gothic arch, battlement, skyline spire, ornate brazier, obsidian dais, and wet cobblestone assets.
+///
+/// Every cooked mesh:
+/// - Has verified outward CCW winding (backface-cull safe on Metal, Vulkan, DX12, WebGPU)
+/// - Carries clean analytical UVs (`TEXCOORD_0` -> `VertexGpu.pos_u.w / norm_v.w`) & baked vertex AO (`COLOR_0`)
+/// - Preserves multi-material slot tags and round-trips cleanly through Khronos glTF 2.0 (`.glb`)
+/// - Is unit-normalized (`y in [-0.5, +0.5]`, centered XZ) with exact unit-space normals so `arena_vs`
+///   non-uniform scaling (`v.norm / scale_mesh`) recovers exact meter-space surface normals
+/// - Is partitioned into hardware-optimal `MeshletClusterGpu` LOD DAGs (`<= 64` verts, `<= 124` tris)
+///   inside `pora_rhi.GpuMeshPool` for 1-call GPU upload and compute culling.
+namespace pora_assets
+
+/// Canonical `GpuMeshPool` mesh asset IDs (`0..16`, fits cleanly within `MAX_MESH_ASSETS = 64`).
+/// Slots `0..5` preserve 1:1 semantic compatibility with legacy `MeshKind` while replacing bare
+/// primitives with full multi-part sculpted silhouettes.
+pub const MESH_ID_COVER_BLOCK: u32 = 0u32
+pub const MESH_ID_FLUTED_COLUMN: u32 = 1u32
+pub const MESH_ID_PLASMA_ORB: u32 = 2u32
+pub const MESH_ID_VANGUARD_HERO: u32 = 3u32
+pub const MESH_ID_RUNIC_OBELISK: u32 = 4u32
+pub const MESH_ID_COBBLESTONE_FLOOR: u32 = 5u32
+pub const MESH_ID_BLIGHT_SWARM: u32 = 6u32
+pub const MESH_ID_MAGMA_BRUTE: u32 = 7u32
+pub const MESH_ID_GOTHIC_ARCH: u32 = 8u32
+pub const MESH_ID_PERIMETER_BATTLEMENT: u32 = 9u32
+pub const MESH_ID_SKYLINE_SPIRE: u32 = 10u32
+pub const MESH_ID_ORNATE_BRAZIER: u32 = 11u32
+pub const MESH_ID_OBSIDIAN_DAIS: u32 = 12u32
+pub const MESH_ID_RUNIC_CROWN: u32 = 13u32
+pub const MESH_ID_MASONRY_RUIN_WALL: u32 = 14u32
+pub const MESH_ID_XP_SHARD: u32 = 15u32
+pub const MESH_ID_BANNER_STANDARD: u32 = 16u32
+pub const COOKED_MESH_ASSET_COUNT: u32 = 17u32
+
+/// Material slot tags embedded into glTF `extras.materialTag` & `MeshDescriptorGpu.material_flags`.
+pub const MAT_TAG_BASALT_STONE: u32 = 0u32
+pub const MAT_TAG_LIMESTONE: u32 = 1u32
+pub const MAT_TAG_BRONZE_IRON: u32 = 2u32
+pub const MAT_TAG_CERAMITE_ARMOR: u32 = 3u32
+pub const MAT_TAG_MOLTEN_MAGMA: u32 = 4u32
+pub const MAT_TAG_CRIMSON_CLOTH: u32 = 5u32
+pub const MAT_TAG_EMISSIVE_ARC: u32 = 6u32
+
+@derive(Eq, Show)
+pub struct CourtyardMeshIds {
+    pub cover_block: u32
+    pub fluted_column: u32
+    pub plasma_orb: u32
+    pub vanguard_hero: u32
+    pub runic_obelisk: u32
+    pub cobblestone_floor: u32
+    pub blight_swarm: u32
+    pub magma_brute: u32
+    pub gothic_arch: u32
+    pub perimeter_battlement: u32
+    pub skyline_spire: u32
+    pub ornate_brazier: u32
+    pub obsidian_dais: u32
+    pub runic_crown: u32
+    pub masonry_ruin_wall: u32
+    pub xp_shard: u32
+    pub banner_standard: u32
+}
+
+pub fn CourtyardMeshIds.canonical() -> CourtyardMeshIds {
+    CourtyardMeshIds {
+        cover_block: MESH_ID_COVER_BLOCK,
+        fluted_column: MESH_ID_FLUTED_COLUMN,
+        plasma_orb: MESH_ID_PLASMA_ORB,
+        vanguard_hero: MESH_ID_VANGUARD_HERO,
+        runic_obelisk: MESH_ID_RUNIC_OBELISK,
+        cobblestone_floor: MESH_ID_COBBLESTONE_FLOOR,
+        blight_swarm: MESH_ID_BLIGHT_SWARM,
+        magma_brute: MESH_ID_MAGMA_BRUTE,
+        gothic_arch: MESH_ID_GOTHIC_ARCH,
+        perimeter_battlement: MESH_ID_PERIMETER_BATTLEMENT,
+        skyline_spire: MESH_ID_SKYLINE_SPIRE,
+        ornate_brazier: MESH_ID_ORNATE_BRAZIER,
+        obsidian_dais: MESH_ID_OBSIDIAN_DAIS,
+        runic_crown: MESH_ID_RUNIC_CROWN,
+        masonry_ruin_wall: MESH_ID_MASONRY_RUIN_WALL,
+        xp_shard: MESH_ID_XP_SHARD,
+        banner_standard: MESH_ID_BANNER_STANDARD,
+    }
+}
+
+/// Complete cooked Wave 4 E-Day courtyard asset bundle ready for 1-call GPU upload.
+pub struct CookedAssetCatalog {
+    pub pool: pora_rhi.GpuMeshPool
+    pub mesh_ids: CourtyardMeshIds
+    pub natural_scales: Vec<pora_math.Vec3>
+    pub total_triangles: u32
+    pub total_clusters: u32
+    pub max_lod: u8
+}
+
+// =============================================================================
+// Internal Multi-Part Procedural Mesh Sculptor (Outward-CCW Guaranteed)
+// =============================================================================
+
+priv struct SculptPart {
+    pub name: str
+    pub material_index: u32
+    pub material_slot_tag: u32
+    pub positions: Vec<pora_math.Vec3>
+    pub normals: Vec<pora_math.Vec3>
+    pub uvs: Vec<pora_math.Vec2>
+    pub vertex_ao: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+priv fn SculptPart.new(name: str, material_index: u32, material_slot_tag: u32) -> SculptPart {
+    SculptPart {
+        name: name.clone(),
+        material_index,
+        material_slot_tag,
+        positions: Vec.with_capacity<pora_math.Vec3>(128u64),
+        normals: Vec.with_capacity<pora_math.Vec3>(128u64),
+        uvs: Vec.with_capacity<pora_math.Vec2>(128u64),
+        vertex_ao: Vec.with_capacity<f32>(128u64),
+        indices: Vec.with_capacity<u32>(256u64),
+    }
+}
+
+priv fn SculptPart.push_v(
+    mut p: SculptPart,
+    pos: pora_math.Vec3,
+    norm: pora_math.Vec3,
+    uv: pora_math.Vec2,
+    ao: f32,
+) -> u32 {
+    let id = p.positions.len().to_u32()
+    p.positions.push(pos)
+    let n = norm.normalize_or_zero()
+    p.normals.push(if n.dot(n) < 1.0e-5f32 { pora_math.VEC3_UP } else { n })
+    p.uvs.push(uv)
+    p.vertex_ao.push(std.f32.clamp(ao, 0.15f32, 1.0f32))
+    id
+}
+
+/// Emits a flat-shaded or smooth triangle guaranteed to wind CCW with respect to `outward_hint`.
+priv fn SculptPart.push_tri_outward(
+    mut p: SculptPart,
+    a: pora_math.Vec3,
+    b: pora_math.Vec3,
+    c: pora_math.Vec3,
+    ua: pora_math.Vec2,
+    ub: pora_math.Vec2,
+    uc: pora_math.Vec2,
+    aoa: f32,
+    aob: f32,
+    aoc: f32,
+    outward_hint: pora_math.Vec3,
+) {
+    let gn = b.sub(a).cross(c.sub(a))
+    if gn.len_sq() < 1.0e-12f32 { return }
+    let flip = gn.dot(outward_hint) < 0.0f32
+    let n = if flip { gn.neg().normalize_or_zero() } else { gn.normalize_or_zero() }
+    let ia = p.push_v(a, n, ua, aoa)
+    let ib = p.push_v(b, n, ub, aob)
+    let ic = p.push_v(c, n, uc, aoc)
+    if flip {
+        p.indices.push(ia); p.indices.push(ic); p.indices.push(ib)
+    } else {
+        p.indices.push(ia); p.indices.push(ib); p.indices.push(ic)
+    }
+}
+
+/// Emits a CCW outward-facing quad `(p0, p1, p2, p3)` verified against `outward_hint`.
+priv fn SculptPart.push_quad_outward(
+    mut p: SculptPart,
+    p0: pora_math.Vec3,
+    p1: pora_math.Vec3,
+    p2: pora_math.Vec3,
+    p3: pora_math.Vec3,
+    u0: pora_math.Vec2,
+    u1: pora_math.Vec2,
+    u2: pora_math.Vec2,
+    u3: pora_math.Vec2,
+    ao0: f32,
+    ao1: f32,
+    ao2: f32,
+    ao3: f32,
+    outward_hint: pora_math.Vec3,
+) {
+    let gn = p1.sub(p0).cross(p2.sub(p0))
+    if gn.len_sq() < 1.0e-12f32 { return }
+    let flip = gn.dot(outward_hint) < 0.0f32
+    let n = if flip { gn.neg().normalize_or_zero() } else { gn.normalize_or_zero() }
+    let i0 = p.push_v(p0, n, u0, ao0)
+    let i1 = p.push_v(p1, n, u1, ao1)
+    let i2 = p.push_v(p2, n, u2, ao2)
+    let i3 = p.push_v(p3, n, u3, ao3)
+    if flip {
+        p.indices.push(i0); p.indices.push(i2); p.indices.push(i1)
+        p.indices.push(i0); p.indices.push(i3); p.indices.push(i2)
+    } else {
+        p.indices.push(i0); p.indices.push(i1); p.indices.push(i2)
+        p.indices.push(i0); p.indices.push(i2); p.indices.push(i3)
+    }
+}
+
+priv fn rotate_euler_xyz(v: pora_math.Vec3, pitch: f32, yaw: f32, roll: f32) -> pora_math.Vec3 {
+    let (sp, cp) = std.f32.sin_cos(pitch)
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let (sr, cr) = std.f32.sin_cos(roll)
+    // Roll (Z)
+    let x1 = v.x * cr - v.y * sr
+    let y1 = v.x * sr + v.y * cr
+    let z1 = v.z
+    // Pitch (X)
+    let x2 = x1
+    let y2 = y1 * cp - z1 * sp
+    let z2 = y1 * sp + z1 * cp
+    // Yaw (Y)
+    pora_math.Vec3.new(x2 * cy + z2 * sy, y2, -x2 * sy + z2 * cy)
+}
+
+/// Sculpted beveled block (chamfered top & bottom crowns + 4 vertical faces) so every
+/// armor plate, ashlar stone, merlon, and weapon housing catches crisp specular bevel highlights.
+priv fn add_beveled_box(
+    mut part: SculptPart,
+    center: pora_math.Vec3,
+    size: pora_math.Vec3,
+    bevel_frac: f32,
+    pitch: f32,
+    yaw: f32,
+    roll: f32,
+    ao_bot: f32,
+    ao_top: f32,
+    uv_scale: f32,
+) {
+    let hx = size.x * 0.5f32
+    let hy = size.y * 0.5f32
+    let hz = size.z * 0.5f32
+    let bf = std.f32.clamp(bevel_frac, 0.04f32, 0.35f32)
+    let min_dim = std.f32.min(size.x, std.f32.min(size.y, size.z))
+    let b = min_dim * bf
+    let bx = std.f32.max(0.01f32, hx - b)
+    let by = std.f32.max(0.01f32, hy - b)
+    let bz = std.f32.max(0.01f32, hz - b)
+
+    // 4 horizontal rings: bottom cap (-hy), lower shoulder (-by), upper shoulder (+by), top cap (+hy)
+    let rx_arr: [f32; 4] = [bx, hx, hx, bx]
+    let rz_arr: [f32; 4] = [bz, hz, hz, bz]
+    let ry_arr: [f32; 4] = [-hy, -by, by, hy]
+    let rao_arr: [f32; 4] = [ao_bot, std.f32.lerp(ao_bot, ao_top, 0.22f32), std.f32.lerp(ao_bot, ao_top, 0.85f32), ao_top]
+
+    // Corner sign patterns CCW around +Y when viewed from above
+    let sx_arr: [f32; 4] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32]
+    let sz_arr: [f32; 4] = [1.0f32, 1.0f32, -1.0f32, -1.0f32]
+
+    // Emit 3 vertical bands (lower bevel, main vertical side, upper bevel) across 4 sides
+    for r in 0u64..3u64 {
+        let y0 = ry_arr[r]; let y1 = ry_arr[r + 1u64]
+        let rx0 = rx_arr[r]; let rz0 = rz_arr[r]
+        let rx1 = rx_arr[r + 1u64]; let rz1 = rz_arr[r + 1u64]
+        let ao0 = rao_arr[r]; let ao1 = rao_arr[r + 1u64]
+        let v0 = (y0 + hy) * uv_scale
+        let v1 = (y1 + hy) * uv_scale
+        for s in 0u64..4u64 {
+            let sn = (s + 1u64) % 4u64
+            let lp0 = pora_math.Vec3.new(sx_arr[s] * rx0, y0, sz_arr[s] * rz0)
+            let lp1 = pora_math.Vec3.new(sx_arr[sn] * rx0, y0, sz_arr[sn] * rz0)
+            let lp2 = pora_math.Vec3.new(sx_arr[sn] * rx1, y1, sz_arr[sn] * rz1)
+            let lp3 = pora_math.Vec3.new(sx_arr[s] * rx1, y1, sz_arr[s] * rz1)
+            let p0 = rotate_euler_xyz(lp0, pitch, yaw, roll).add(center)
+            let p1 = rotate_euler_xyz(lp1, pitch, yaw, roll).add(center)
+            let p2 = rotate_euler_xyz(lp2, pitch, yaw, roll).add(center)
+            let p3 = rotate_euler_xyz(lp3, pitch, yaw, roll).add(center)
+            let mid = p0.add(p1).add(p2).add(p3).scale(0.25f32)
+            let hint = mid.sub(center)
+            let edge_w = lp1.sub(lp0).len() * uv_scale
+            part.push_quad_outward(
+                p0, p1, p2, p3,
+                pora_math.Vec2.new(0.0f32, v0),
+                pora_math.Vec2.new(edge_w, v0),
+                pora_math.Vec2.new(edge_w, v1),
+                pora_math.Vec2.new(0.0f32, v1),
+                ao0, ao0, ao1, ao1,
+                hint,
+            )
+        }
+    }
+
+    // Top cap (+Y)
+    let t0 = rotate_euler_xyz(pora_math.Vec3.new(-bx, hy,  bz), pitch, yaw, roll).add(center)
+    let t1 = rotate_euler_xyz(pora_math.Vec3.new( bx, hy,  bz), pitch, yaw, roll).add(center)
+    let t2 = rotate_euler_xyz(pora_math.Vec3.new( bx, hy, -bz), pitch, yaw, roll).add(center)
+    let t3 = rotate_euler_xyz(pora_math.Vec3.new(-bx, hy, -bz), pitch, yaw, roll).add(center)
+    let top_hint = rotate_euler_xyz(pora_math.VEC3_UP, pitch, yaw, roll)
+    part.push_quad_outward(
+        t0, t1, t2, t3,
+        pora_math.Vec2.new(0.0f32, 0.0f32),
+        pora_math.Vec2.new(bx * 2.0f32 * uv_scale, 0.0f32),
+        pora_math.Vec2.new(bx * 2.0f32 * uv_scale, bz * 2.0f32 * uv_scale),
+        pora_math.Vec2.new(0.0f32, bz * 2.0f32 * uv_scale),
+        ao_top, ao_top, ao_top, ao_top,
+        top_hint,
+    )
+
+    // Bottom cap (-Y)
+    let b0 = rotate_euler_xyz(pora_math.Vec3.new(-bx, -hy, -bz), pitch, yaw, roll).add(center)
+    let b1 = rotate_euler_xyz(pora_math.Vec3.new( bx, -hy, -bz), pitch, yaw, roll).add(center)
+    let b2 = rotate_euler_xyz(pora_math.Vec3.new( bx, -hy,  bz), pitch, yaw, roll).add(center)
+    let b3 = rotate_euler_xyz(pora_math.Vec3.new(-bx, -hy,  bz), pitch, yaw, roll).add(center)
+    let bot_hint = top_hint.neg()
+    part.push_quad_outward(
+        b0, b1, b2, b3,
+        pora_math.Vec2.new(0.0f32, 0.0f32),
+        pora_math.Vec2.new(bx * 2.0f32 * uv_scale, 0.0f32),
+        pora_math.Vec2.new(bx * 2.0f32 * uv_scale, bz * 2.0f32 * uv_scale),
+        pora_math.Vec2.new(0.0f32, bz * 2.0f32 * uv_scale),
+        ao_bot, ao_bot, ao_bot, ao_bot,
+        bot_hint,
+    )
+}
+
+/// Sweeps a multi-ring rotational lathe silhouette around Y (supports classical fluting,
+/// carved moldings, fire bowls, helms, and stepped spires) with verified outward CCW faces.
+priv fn add_lathe(
+    mut part: SculptPart,
+    center: pora_math.Vec3,
+    profile_r: [f32],
+    profile_y: [f32],
+    sides: u32,
+    flute_amp: f32,
+    flute_freq: f32,
+    yaw_offset: f32,
+    ao_bot: f32,
+    ao_top: f32,
+    uv_scale: f32,
+    cap_bot: bool,
+    cap_top: bool,
+) {
+    let rings = std.num.min(profile_r.len(), profile_y.len())
+    if rings < 2u64 || sides < 3u32 { return }
+    let y_min = profile_y[0]
+    let y_max = profile_y[rings - 1u64]
+    let y_span = std.f32.max(1.0e-4f32, y_max - y_min)
+
+    for r in 0..(rings - 1u64) {
+        let r0 = profile_r[r]
+        let r1 = profile_r[r + 1u64]
+        let y0 = profile_y[r]
+        let y1 = profile_y[r + 1u64]
+        let t0 = std.f32.clamp((y0 - y_min) / y_span, 0.0f32, 1.0f32)
+        let t1 = std.f32.clamp((y1 - y_min) / y_span, 0.0f32, 1.0f32)
+        let ao0 = std.f32.lerp(ao_bot, ao_top, t0)
+        let ao1 = std.f32.lerp(ao_bot, ao_top, t1)
+        let v0 = (y0 - y_min) * uv_scale
+        let v1 = (y1 - y_min) * uv_scale
+        let seg_c = pora_math.Vec3.new(center.x, center.y + (y0 + y1) * 0.5f32, center.z)
+
+        for s in 0..sides {
+            let a0 = yaw_offset + std.f32.TAU * (s.to_f32() / sides.to_f32())
+            let a1 = yaw_offset + std.f32.TAU * ((s + 1u32).to_f32() / sides.to_f32())
+            let (s0, c0) = std.f32.sin_cos(a0)
+            let (s1, c1) = std.f32.sin_cos(a1)
+            let fl0 = if flute_amp > 0.0f32 { 1.0f32 - flute_amp * (0.5f32 + 0.5f32 * std.f32.cos(a0 * flute_freq)) } else { 1.0f32 }
+            let fl1 = if flute_amp > 0.0f32 { 1.0f32 - flute_amp * (0.5f32 + 0.5f32 * std.f32.cos(a1 * flute_freq)) } else { 1.0f32 }
+
+            let p0 = pora_math.Vec3.new(center.x + c0 * r0 * fl0, center.y + y0, center.z + s0 * r0 * fl0)
+            let p1 = pora_math.Vec3.new(center.x + c1 * r0 * fl1, center.y + y0, center.z + s1 * r0 * fl1)
+            let p2 = pora_math.Vec3.new(center.x + c1 * r1 * fl1, center.y + y1, center.z + s1 * r1 * fl1)
+            let p3 = pora_math.Vec3.new(center.x + c0 * r1 * fl0, center.y + y1, center.z + s0 * r1 * fl0)
+
+            let mid_ang = (a0 + a1) * 0.5f32
+            let (sm, cm) = std.f32.sin_cos(mid_ang)
+            let dr = r0 - r1
+            let dy = y1 - y0
+            let radial = pora_math.Vec3.new(cm, 0.0f32, sm)
+            let hint = if std.f32.abs(dy) < 1.0e-4f32 {
+                pora_math.Vec3.new(0.0f32, if dr > 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32)
+            } else {
+                radial.scale(std.f32.abs(dy)).add(pora_math.Vec3.new(0.0f32, dr, 0.0f32))
+            }
+            let _ = seg_c
+            let u0 = (s.to_f32() / sides.to_f32()) * uv_scale * 2.0f32
+            let u1 = ((s + 1u32).to_f32() / sides.to_f32()) * uv_scale * 2.0f32
+            part.push_quad_outward(
+                p0, p1, p2, p3,
+                pora_math.Vec2.new(u0, v0),
+                pora_math.Vec2.new(u1, v0),
+                pora_math.Vec2.new(u1, v1),
+                pora_math.Vec2.new(u0, v1),
+                ao0, ao0, ao1, ao1,
+                hint,
+            )
+        }
+    }
+
+    if cap_bot && profile_r[0] > 1.0e-4f32 {
+        let rb = profile_r[0]
+        let yb = center.y + profile_y[0]
+        let cb = pora_math.Vec3.new(center.x, yb, center.z)
+        for s in 0..sides {
+            let a0 = yaw_offset + std.f32.TAU * (s.to_f32() / sides.to_f32())
+            let a1 = yaw_offset + std.f32.TAU * ((s + 1u32).to_f32() / sides.to_f32())
+            let (s0, c0) = std.f32.sin_cos(a0)
+            let (s1, c1) = std.f32.sin_cos(a1)
+            let p0 = pora_math.Vec3.new(center.x + c0 * rb, yb, center.z + s0 * rb)
+            let p1 = pora_math.Vec3.new(center.x + c1 * rb, yb, center.z + s1 * rb)
+            part.push_tri_outward(
+                cb, p0, p1,
+                pora_math.Vec2.new(0.5f32, 0.5f32),
+                pora_math.Vec2.new(0.5f32 + c0 * 0.5f32, 0.5f32 + s0 * 0.5f32),
+                pora_math.Vec2.new(0.5f32 + c1 * 0.5f32, 0.5f32 + s1 * 0.5f32),
+                ao_bot, ao_bot, ao_bot,
+                pora_math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+            )
+        }
+    }
+
+    if cap_top && profile_r[rings - 1u64] > 1.0e-4f32 {
+        let rt = profile_r[rings - 1u64]
+        let yt = center.y + profile_y[rings - 1u64]
+        let ct = pora_math.Vec3.new(center.x, yt, center.z)
+        for s in 0..sides {
+            let a0 = yaw_offset + std.f32.TAU * (s.to_f32() / sides.to_f32())
+            let a1 = yaw_offset + std.f32.TAU * ((s + 1u32).to_f32() / sides.to_f32())
+            let (s0, c0) = std.f32.sin_cos(a0)
+            let (s1, c1) = std.f32.sin_cos(a1)
+            let p0 = pora_math.Vec3.new(center.x + c0 * rt, yt, center.z + s0 * rt)
+            let p1 = pora_math.Vec3.new(center.x + c1 * rt, yt, center.z + s1 * rt)
+            part.push_tri_outward(
+                ct, p1, p0,
+                pora_math.Vec2.new(0.5f32, 0.5f32),
+                pora_math.Vec2.new(0.5f32 + c1 * 0.5f32, 0.5f32 + s1 * 0.5f32),
+                pora_math.Vec2.new(0.5f32 + c0 * 0.5f32, 0.5f32 + s0 * 0.5f32),
+                ao_top, ao_top, ao_top,
+                pora_math.VEC3_UP,
+            )
+        }
+    }
+}
+
+/// Oriented tapered polygonal limb/strut/horn/barrel connecting `p_start -> p_end`.
+priv fn add_tapered_limb(
+    mut part: SculptPart,
+    p_start: pora_math.Vec3,
+    p_end: pora_math.Vec3,
+    r0_x: f32,
+    r0_z: f32,
+    r1_x: f32,
+    r1_z: f32,
+    sides: u32,
+    ao_start: f32,
+    ao_end: f32,
+    uv_scale: f32,
+) {
+    let axis = p_end.sub(p_start)
+    let length = axis.len()
+    if length < 1.0e-4f32 || sides < 3u32 { return }
+    let up = axis.scale(1.0f32 / length)
+    let ref_v = if std.f32.abs(up.y) > 0.92f32 { pora_math.VEC3_RIGHT } else { pora_math.VEC3_UP }
+    let right = up.cross(ref_v).normalize_or_zero()
+    let fwd = right.cross(up).normalize_or_zero()
+
+    for s in 0..sides {
+        let a0 = std.f32.TAU * (s.to_f32() / sides.to_f32())
+        let a1 = std.f32.TAU * ((s + 1u32).to_f32() / sides.to_f32())
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+
+        let q0 = p_start.add(right.scale(c0 * r0_x)).add(fwd.scale(s0 * r0_z))
+        let q1 = p_start.add(right.scale(c1 * r0_x)).add(fwd.scale(s1 * r0_z))
+        let q2 = p_end.add(right.scale(c1 * r1_x)).add(fwd.scale(s1 * r1_z))
+        let q3 = p_end.add(right.scale(c0 * r1_x)).add(fwd.scale(s0 * r1_z))
+
+        let mid = q0.add(q1).add(q2).add(q3).scale(0.25f32)
+        let center_mid = p_start.add(p_end).scale(0.5f32)
+        let hint = mid.sub(center_mid)
+        let u0 = (s.to_f32() / sides.to_f32()) * uv_scale
+        let u1 = ((s + 1u32).to_f32() / sides.to_f32()) * uv_scale
+        part.push_quad_outward(
+            q0, q1, q2, q3,
+            pora_math.Vec2.new(u0, 0.0f32),
+            pora_math.Vec2.new(u1, 0.0f32),
+            pora_math.Vec2.new(u1, length * uv_scale),
+            pora_math.Vec2.new(u0, length * uv_scale),
+            ao_start, ao_start, ao_end, ao_end,
+            hint,
+        )
+
+        // End caps
+        if r0_x > 1.0e-4f32 && r0_z > 1.0e-4f32 {
+            part.push_tri_outward(
+                p_start, q0, q1,
+                pora_math.Vec2.new(0.5f32, 0.5f32),
+                pora_math.Vec2.new(0.5f32 + c0 * 0.5f32, 0.5f32 + s0 * 0.5f32),
+                pora_math.Vec2.new(0.5f32 + c1 * 0.5f32, 0.5f32 + s1 * 0.5f32),
+                ao_start, ao_start, ao_start,
+                up.neg(),
+            )
+        }
+        if r1_x > 1.0e-4f32 && r1_z > 1.0e-4f32 {
+            part.push_tri_outward(
+                p_end, q2, q3,
+                pora_math.Vec2.new(0.5f32, 0.5f32),
+                pora_math.Vec2.new(0.5f32 + c1 * 0.5f32, 0.5f32 + s1 * 0.5f32),
+                pora_math.Vec2.new(0.5f32 + c0 * 0.5f32, 0.5f32 + s0 * 0.5f32),
+                ao_end, ao_end, ao_end,
+                up,
+            )
+        }
+    }
+}
+
+/// Faceted multi-sided gem / crystal / armored dome prism.
+priv fn add_faceted_crystal(
+    mut part: SculptPart,
+    center: pora_math.Vec3,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    sides: u32,
+    mid_y_frac: f32,
+    ao_bot: f32,
+    ao_top: f32,
+) {
+    let top = pora_math.Vec3.new(center.x, center.y + ry, center.z)
+    let bot = pora_math.Vec3.new(center.x, center.y - ry, center.z)
+    let ym = center.y + ry * mid_y_frac
+    let ao_m = std.f32.lerp(ao_bot, ao_top, 0.5f32)
+    for s in 0..sides {
+        let a0 = std.f32.TAU * (s.to_f32() / sides.to_f32())
+        let a1 = std.f32.TAU * ((s + 1u32).to_f32() / sides.to_f32())
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let p0 = pora_math.Vec3.new(center.x + c0 * rx, ym, center.z + s0 * rz)
+        let p1 = pora_math.Vec3.new(center.x + c1 * rx, ym, center.z + s1 * rz)
+        let u0 = s.to_f32() / sides.to_f32()
+        let u1 = (s + 1u32).to_f32() / sides.to_f32()
+        let top_hint = p0.add(p1).add(top).scale(0.3333f32).sub(center)
+        let bot_hint = p0.add(p1).add(bot).scale(0.3333f32).sub(center)
+        part.push_tri_outward(
+            top, p1, p0,
+            pora_math.Vec2.new((u0 + u1) * 0.5f32, 1.0f32),
+            pora_math.Vec2.new(u1, 0.5f32),
+            pora_math.Vec2.new(u0, 0.5f32),
+            ao_top, ao_m, ao_m,
+            top_hint,
+        )
+        part.push_tri_outward(
+            bot, p0, p1,
+            pora_math.Vec2.new((u0 + u1) * 0.5f32, 0.0f32),
+            pora_math.Vec2.new(u0, 0.5f32),
+            pora_math.Vec2.new(u1, 0.5f32),
+            ao_bot, ao_m, ao_m,
+            bot_hint,
+        )
+    }
+}
+
+/// Sculpted curved dome/pauldron shell (partial or full ellipsoid).
+priv fn add_curved_shell(
+    mut part: SculptPart,
+    center: pora_math.Vec3,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    rings: u32,
+    sectors: u32,
+    pitch: f32,
+    yaw: f32,
+    roll: f32,
+    ao_bot: f32,
+    ao_top: f32,
+) {
+    if rings < 2u32 || sectors < 3u32 { return }
+    for r in 0..rings {
+        let v0 = r.to_f32() / rings.to_f32()
+        let v1 = (r + 1u32).to_f32() / rings.to_f32()
+        let phi0 = v0 * std.f32.PI
+        let phi1 = v1 * std.f32.PI
+        let (sp0, cp0) = std.f32.sin_cos(phi0)
+        let (sp1, cp1) = std.f32.sin_cos(phi1)
+        let ao0 = std.f32.lerp(ao_top, ao_bot, v0)
+        let ao1 = std.f32.lerp(ao_top, ao_bot, v1)
+        for s in 0..sectors {
+            let u0 = s.to_f32() / sectors.to_f32()
+            let u1 = (s + 1u32).to_f32() / sectors.to_f32()
+            let th0 = u0 * std.f32.TAU
+            let th1 = u1 * std.f32.TAU
+            let (st0, ct0) = std.f32.sin_cos(th0)
+            let (st1, ct1) = std.f32.sin_cos(th1)
+
+            let l0 = pora_math.Vec3.new(sp0 * ct0 * rx, cp0 * ry, sp0 * st0 * rz)
+            let l1 = pora_math.Vec3.new(sp0 * ct1 * rx, cp0 * ry, sp0 * st1 * rz)
+            let l2 = pora_math.Vec3.new(sp1 * ct1 * rx, cp1 * ry, sp1 * st1 * rz)
+            let l3 = pora_math.Vec3.new(sp1 * ct0 * rx, cp1 * ry, sp1 * st0 * rz)
+
+            let p0 = rotate_euler_xyz(l0, pitch, yaw, roll).add(center)
+            let p1 = rotate_euler_xyz(l1, pitch, yaw, roll).add(center)
+            let p2 = rotate_euler_xyz(l2, pitch, yaw, roll).add(center)
+            let p3 = rotate_euler_xyz(l3, pitch, yaw, roll).add(center)
+
+            if r == 0u32 {
+                let hint = p0.add(p2).add(p3).scale(0.3333f32).sub(center)
+                part.push_tri_outward(
+                    p0, p3, p2,
+                    pora_math.Vec2.new(u0, v0),
+                    pora_math.Vec2.new(u0, v1),
+                    pora_math.Vec2.new(u1, v1),
+                    ao0, ao1, ao1,
+                    hint,
+                )
+            } else if r + 1u32 == rings {
+                let hint = p0.add(p1).add(p2).scale(0.3333f32).sub(center)
+                part.push_tri_outward(
+                    p0, p2, p1,
+                    pora_math.Vec2.new(u0, v0),
+                    pora_math.Vec2.new(u1, v1),
+                    pora_math.Vec2.new(u1, v0),
+                    ao0, ao1, ao0,
+                    hint,
+                )
+            } else {
+                let hint = p0.add(p1).add(p2).add(p3).scale(0.25f32).sub(center)
+                part.push_quad_outward(
+                    p0, p3, p2, p1,
+                    pora_math.Vec2.new(u0, v0),
+                    pora_math.Vec2.new(u0, v1),
+                    pora_math.Vec2.new(u1, v1),
+                    pora_math.Vec2.new(u1, v0),
+                    ao0, ao1, ao1, ao0,
+                    hint,
+                )
+            }
+        }
+    }
+}
+
+/// Jagged broken masonry crown cap for battle-damaged columns and shattered ruins.
+priv fn add_fractured_crown(
+    mut part: SculptPart,
+    center: pora_math.Vec3,
+    rx: f32,
+    rz: f32,
+    y_base: f32,
+    peak_h: f32,
+    sides: u32,
+    seed: u64,
+) {
+    let rng = pora_math.Rng.new(seed)
+    let heights = Vec.with_capacity<f32>(sides.to_u64())
+    for s in 0..sides {
+        let ang = std.f32.TAU * (s.to_f32() / sides.to_f32())
+        // Asymmetric diagonal shear break across the column drum
+        let shear = (0.5f32 + 0.5f32 * std.f32.cos(ang - 0.6f32)) * peak_h
+        let chip = rng.range_f32(0.0f32, peak_h * 0.38f32)
+        heights.push(y_base + shear * 0.72f32 + chip)
+    }
+    let apex = pora_math.Vec3.new(center.x + rx * 0.14f32, center.y + y_base + peak_h * 0.65f32, center.z - rz * 0.10f32)
+    for s in 0..sides {
+        let sn = (s + 1u32) % sides
+        let a0 = std.f32.TAU * (s.to_f32() / sides.to_f32())
+        let a1 = std.f32.TAU * ((s + 1u32).to_f32() / sides.to_f32())
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let b0 = pora_math.Vec3.new(center.x + c0 * rx, center.y + y_base, center.z + s0 * rz)
+        let b1 = pora_math.Vec3.new(center.x + c1 * rx, center.y + y_base, center.z + s1 * rz)
+        let t1 = pora_math.Vec3.new(center.x + c1 * rx * 0.94f32, center.y + heights[sn.to_u64()], center.z + s1 * rz * 0.94f32)
+        let t0 = pora_math.Vec3.new(center.x + c0 * rx * 0.94f32, center.y + heights[s.to_u64()], center.z + s0 * rz * 0.94f32)
+        let side_hint = b0.add(b1).scale(0.5f32).sub(pora_math.Vec3.new(center.x, center.y + y_base, center.z))
+        part.push_quad_outward(
+            b0, b1, t1, t0,
+            pora_math.Vec2.new(s.to_f32() / sides.to_f32(), 0.0f32),
+            pora_math.Vec2.new((s + 1u32).to_f32() / sides.to_f32(), 0.0f32),
+            pora_math.Vec2.new((s + 1u32).to_f32() / sides.to_f32(), 0.45f32),
+            pora_math.Vec2.new(s.to_f32() / sides.to_f32(), 0.45f32),
+            0.72f32, 0.72f32, 0.92f32, 0.92f32,
+            side_hint,
+        )
+        part.push_tri_outward(
+            apex, t1, t0,
+            pora_math.Vec2.new(0.5f32, 0.5f32),
+            pora_math.Vec2.new(0.5f32 + c1 * 0.45f32, 0.5f32 + s1 * 0.45f32),
+            pora_math.Vec2.new(0.5f32 + c0 * 0.45f32, 0.5f32 + s0 * 0.45f32),
+            0.96f32, 0.88f32, 0.88f32,
+            pora_math.VEC3_UP,
+        )
+    }
+}
+
+/// Converts sculpted parts into a unit-normalized `GlbScene` (`[-0.5, +0.5]^3`), recomputing exact
+/// unit-space geometric normals so non-uniform `scale_mesh` in `arena_vs` yields exact meter normals.
+priv fn finalize_cooked_scene(
+    name: str,
+    parts: Vec<SculptPart>,
+    materials: Vec<GlbMaterial>,
+) -> (GlbScene, pora_math.Vec3) {
+    let bmin = pora_math.Vec3.splat(1.0e9f32)
+    let bmax = pora_math.Vec3.splat(-1.0e9f32)
+    for pi in 0..parts.len() {
+        let pr = parts[pi]
+        for vi in 0..pr.positions.len() {
+            let p = pr.positions[vi]
+            bmin = pora_math.Vec3.new(std.f32.min(bmin.x, p.x), std.f32.min(bmin.y, p.y), std.f32.min(bmin.z, p.z))
+            bmax = pora_math.Vec3.new(std.f32.max(bmax.x, p.x), std.f32.max(bmax.y, p.y), std.f32.max(bmax.z, p.z))
+        }
+    }
+    let natural = pora_math.Vec3.new(
+        std.f32.max(1.0e-3f32, bmax.x - bmin.x),
+        std.f32.max(1.0e-3f32, bmax.y - bmin.y),
+        std.f32.max(1.0e-3f32, bmax.z - bmin.z),
+    )
+    let center = bmin.add(bmax).scale(0.5f32)
+    let inv_s = pora_math.Vec3.new(1.0f32 / natural.x, 1.0f32 / natural.y, 1.0f32 / natural.z)
+
+    let out_prims = Vec.with_capacity<GlbPrimitive>(parts.len())
+    let nbmin = pora_math.Vec3.splat(1.0e9f32)
+    let nbmax = pora_math.Vec3.splat(-1.0e9f32)
+
+    for pi in 0..parts.len() {
+        let pr = parts[pi]
+        let vc = pr.positions.len()
+        let ic = pr.indices.len()
+        if vc == 0u64 || ic < 3u64 { continue }
+
+        let pos_u = Vec.with_capacity<pora_math.Vec3>(vc)
+        let norm_u = Vec.with_capacity<pora_math.Vec3>(vc)
+        let uvs = Vec.with_capacity<pora_math.Vec2>(vc)
+        let ao = Vec.with_capacity<f32>(vc)
+        let idxs = Vec.with_capacity<u32>(ic)
+        let pbmin = pora_math.Vec3.splat(1.0e9f32)
+        let pbmax = pora_math.Vec3.splat(-1.0e9f32)
+
+        for vi in 0..vc {
+            let p = pr.positions[vi].sub(center)
+            let pu = pora_math.Vec3.new(p.x * inv_s.x, p.y * inv_s.y, p.z * inv_s.z)
+            pbmin = pora_math.Vec3.new(std.f32.min(pbmin.x, pu.x), std.f32.min(pbmin.y, pu.y), std.f32.min(pbmin.z, pu.z))
+            pbmax = pora_math.Vec3.new(std.f32.max(pbmax.x, pu.x), std.f32.max(pbmax.y, pu.y), std.f32.max(pbmax.z, pu.z))
+            pos_u.push(pu)
+            // Pre-scale normals by `natural` so `arena_vs` (`normalize(v.norm / natural)`) restores exact meter normals!
+            let nm = pr.normals[vi]
+            let nu = pora_math.Vec3.new(nm.x * natural.x, nm.y * natural.y, nm.z * natural.z).normalize_or_zero()
+            norm_u.push(if nu.dot(nu) < 1.0e-5f32 { pora_math.VEC3_UP } else { nu })
+            uvs.push(pr.uvs[vi])
+            ao.push(pr.vertex_ao[vi])
+        }
+        for ii in 0..ic { idxs.push(pr.indices[ii]) }
+
+        nbmin = pora_math.Vec3.new(std.f32.min(nbmin.x, pbmin.x), std.f32.min(nbmin.y, pbmin.y), std.f32.min(nbmin.z, pbmin.z))
+        nbmax = pora_math.Vec3.new(std.f32.max(nbmax.x, pbmax.x), std.f32.max(nbmax.y, pbmax.y), std.f32.max(nbmax.z, pbmax.z))
+
+        out_prims.push(GlbPrimitive {
+            name: pr.name.clone(),
+            mesh_index: 0u32,
+            primitive_index: out_prims.len().to_u32(),
+            material_index: pr.material_index,
+            material_slot_tag: pr.material_slot_tag,
+            positions: pos_u,
+            normals: norm_u,
+            uvs,
+            vertex_ao: ao,
+            indices: idxs,
+            bounds: pora_math.Aabb { min: pbmin, max: pbmax },
+        })
+    }
+
+    let out_mats = Vec.with_capacity<GlbMaterial>(materials.len())
+    for mi in 0..materials.len() {
+        let m = materials[mi]
+        out_mats.push(GlbMaterial {
+            name: m.name.clone(),
+            base_color: m.base_color,
+            roughness: m.roughness,
+            metallic: m.metallic,
+            emissive: m.emissive,
+            slot_tag: m.slot_tag,
+        })
+    }
+
+    let scene = GlbScene {
+        name: name.clone(),
+        primitives: out_prims,
+        materials: out_mats,
+        bounds: pora_math.Aabb { min: nbmin, max: nbmax },
+        node_count: 0u32,
+        mesh_count: 1u32,
+    }
+    (scene, natural)
+}
+
+priv fn make_mat(name: str, r: f32, g: f32, b: f32, rough: f32, metal: f32, er: f32, eg: f32, eb: f32, tag: u32) -> GlbMaterial {
+    GlbMaterial {
+        name: name.clone(),
+        base_color: pora_math.Vec4.new(r, g, b, 1.0f32),
+        roughness: rough,
+        metallic: metal,
+        emissive: pora_math.Vec3.new(er, eg, eb),
+        slot_tag: tag,
+    }
+}
+
+// =============================================================================
+// 17 High-Detail Multi-Part Gears of War: E-Day Procedural `.glb` Assets
+// =============================================================================
+
+/// Asset 0: Fractured Masonry Cover Block (beveled ashlar courses + gothic trim + exposed rebar)
+priv fn cook_cover_block() -> (GlbScene, pora_math.Vec3) {
+    let stone = SculptPart.new("cover_ashlar", 0u32, MAT_TAG_BASALT_STONE)
+    let iron = SculptPart.new("cover_rebar", 1u32, MAT_TAG_BRONZE_IRON)
+
+    // Stepped foundation plinth
+    add_beveled_box(mut stone, pora_math.Vec3.new(0.0f32, 0.12f32, 0.0f32), pora_math.Vec3.new(2.40f32, 0.24f32, 0.96f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.45f32, 0.78f32, 0.8f32)
+    // Lower masonry course (2 heavy blocks)
+    add_beveled_box(mut stone, pora_math.Vec3.new(-0.56f32, 0.48f32, 0.0f32), pora_math.Vec3.new(1.12f32, 0.50f32, 0.82f32), 0.14f32, 0.0f32, 0.0f32, 0.0f32, 0.58f32, 0.86f32, 0.9f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new( 0.58f32, 0.48f32, 0.02f32), pora_math.Vec3.new(1.06f32, 0.50f32, 0.80f32), 0.14f32, 0.0f32, 0.04f32, 0.0f32, 0.58f32, 0.86f32, 0.9f32)
+    // Upper chest-high course (battle-damaged asymmetric top)
+    add_beveled_box(mut stone, pora_math.Vec3.new(-0.42f32, 0.96f32, 0.0f32), pora_math.Vec3.new(1.38f32, 0.48f32, 0.74f32), 0.16f32, 0.0f32, -0.02f32, 0.0f32, 0.76f32, 0.98f32, 0.9f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new( 0.60f32, 0.84f32, -0.04f32), pora_math.Vec3.new(0.68f32, 0.28f32, 0.66f32), 0.18f32, 0.06f32, 0.08f32, -0.10f32, 0.74f32, 0.94f32, 0.9f32)
+    // Coping capstone slab on intact side
+    add_beveled_box(mut stone, pora_math.Vec3.new(-0.45f32, 1.24f32, 0.0f32), pora_math.Vec3.new(1.42f32, 0.14f32, 0.86f32), 0.24f32, 0.0f32, 0.0f32, 0.0f32, 0.84f32, 1.0f32, 1.0f32)
+    // Fallen masonry chunks at base
+    add_beveled_box(mut stone, pora_math.Vec3.new( 1.08f32, 0.16f32, 0.30f32), pora_math.Vec3.new(0.38f32, 0.26f32, 0.34f32), 0.20f32, 0.12f32, 0.48f32, 0.18f32, 0.45f32, 0.82f32, 1.0f32)
+
+    // Exposed bent wrought-iron reinforcement rebar rods jutting from fracture
+    add_tapered_limb(mut iron, pora_math.Vec3.new(0.24f32, 0.98f32, 0.12f32), pora_math.Vec3.new(0.96f32, 1.16f32, 0.22f32), 0.032f32, 0.032f32, 0.022f32, 0.022f32, 6u32, 0.7f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut iron, pora_math.Vec3.new(0.22f32, 0.92f32, -0.14f32), pora_math.Vec3.new(1.04f32, 1.02f32, -0.26f32), 0.030f32, 0.030f32, 0.020f32, 0.020f32, 6u32, 0.7f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut iron, pora_math.Vec3.new(0.68f32, 0.86f32, 0.0f32), pora_math.Vec3.new(1.18f32, 0.76f32, 0.06f32), 0.028f32, 0.028f32, 0.018f32, 0.018f32, 6u32, 0.7f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(stone); parts.push(iron)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("weathered_basalt", 0.30f32, 0.29f32, 0.28f32, 0.82f32, 0.02f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BASALT_STONE))
+    mats.push(make_mat("rusted_rebar", 0.24f32, 0.19f32, 0.17f32, 0.50f32, 0.84f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("fractured_masonry_cover", parts, mats)
+}
+
+/// Asset 1: Fluted Damaged Cathedral Column (stepped plinth, 16-flute shaft, drum bands, fractured capital & dowels)
+priv fn cook_fluted_column() -> (GlbScene, pora_math.Vec3) {
+    let stone = SculptPart.new("column_shaft", 0u32, MAT_TAG_LIMESTONE)
+    let iron = SculptPart.new("column_dowels", 1u32, MAT_TAG_BRONZE_IRON)
+
+    // 2-tier stepped plinth base
+    add_beveled_box(mut stone, pora_math.Vec3.new(0.0f32, 0.20f32, 0.0f32), pora_math.Vec3.new(1.56f32, 0.40f32, 1.56f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.42f32, 0.76f32, 0.8f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new(0.0f32, 0.52f32, 0.0f32), pora_math.Vec3.new(1.30f32, 0.28f32, 1.30f32), 0.20f32, 0.0f32, 0.785398f32, 0.0f32, 0.62f32, 0.84f32, 0.8f32)
+
+    // Molded Attic torus base + 16-fluted classical drum shaft + astragal collar + carved capital flare
+    let prof_r: [f32; 9] = [0.64f32, 0.68f32, 0.56f32, 0.54f32, 0.57f32, 0.52f32, 0.49f32, 0.56f32, 0.66f32]
+    let prof_y: [f32; 9] = [0.64f32, 0.78f32, 0.96f32, 2.35f32, 2.48f32, 2.60f32, 4.45f32, 4.72f32, 5.05f32]
+    add_lathe(mut stone, pora_math.VEC3_ZERO, prof_r, prof_y, 16u32, 0.095f32, 16.0f32, 0.0f32, 0.60f32, 0.95f32, 0.75f32, true, false)
+
+    // Asymmetric fractured crown atop damaged capital
+    add_fractured_crown(mut stone, pora_math.VEC3_ZERO, 0.64f32, 0.64f32, 5.02f32, 0.76f32, 12u32, 0xC01A_4411u64)
+
+    // Carved partial abacus lintel fragment resting on intact side of capital
+    add_beveled_box(mut stone, pora_math.Vec3.new(-0.24f32, 5.42f32, -0.10f32), pora_math.Vec3.new(0.84f32, 0.30f32, 1.06f32), 0.16f32, 0.04f32, 0.06f32, 0.05f32, 0.80f32, 1.0f32, 0.8f32)
+
+    // Exposed structural iron tie-dowels & fractured reinforcement bars
+    add_tapered_limb(mut iron, pora_math.Vec3.new(0.20f32, 5.20f32, 0.16f32), pora_math.Vec3.new(0.32f32, 5.88f32, 0.28f32), 0.036f32, 0.036f32, 0.026f32, 0.026f32, 6u32, 0.75f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut iron, pora_math.Vec3.new(0.04f32, 5.22f32, -0.22f32), pora_math.Vec3.new(0.18f32, 5.76f32, -0.34f32), 0.032f32, 0.032f32, 0.022f32, 0.022f32, 6u32, 0.75f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(stone); parts.push(iron)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("cathedral_limestone", 0.36f32, 0.34f32, 0.31f32, 0.80f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_LIMESTONE))
+    mats.push(make_mat("column_rebar", 0.20f32, 0.21f32, 0.23f32, 0.45f32, 0.86f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("fluted_damaged_column", parts, mats)
+}
+
+/// Asset 2: Contained Plasma Energy Bolt (faceted core + twin containment rings)
+priv fn cook_plasma_orb() -> (GlbScene, pora_math.Vec3) {
+    let core = SculptPart.new("plasma_core", 0u32, MAT_TAG_EMISSIVE_ARC)
+    let ring = SculptPart.new("plasma_rings", 1u32, MAT_TAG_BRONZE_IRON)
+
+    add_curved_shell(mut core, pora_math.VEC3_ZERO, 0.14f32, 0.14f32, 0.18f32, 6u32, 10u32, 0.0f32, 0.0f32, 0.0f32, 0.90f32, 1.0f32)
+    // Two angled octagonal containment collar fins
+    for i in 0..8u32 {
+        let a0 = std.f32.TAU * (i.to_f32() / 8.0f32)
+        let a1 = std.f32.TAU * ((i + 1u32).to_f32() / 8.0f32)
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let p0 = pora_math.Vec3.new(c0 * 0.18f32, s0 * 0.18f32, 0.0f32)
+        let p1 = pora_math.Vec3.new(c1 * 0.18f32, s1 * 0.18f32, 0.0f32)
+        add_tapered_limb(mut ring, p0, p1, 0.018f32, 0.018f32, 0.018f32, 0.018f32, 4u32, 0.85f32, 0.95f32, 1.0f32)
+    }
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(core); parts.push(ring)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("plasma_arc", 0.22f32, 0.92f32, 1.0f32, 0.10f32, 0.0f32, 0.22f32, 0.92f32, 1.0f32, MAT_TAG_EMISSIVE_ARC))
+    mats.push(make_mat("containment_brass", 0.72f32, 0.56f32, 0.28f32, 0.28f32, 0.90f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("plasma_energy_orb", parts, mats)
+}
+
+/// Asset 3: Vanguard Warden Hero (multi-part layered cuirass, beveled shoulder pauldrons,
+/// armored helm + glowing visor slit, greaves, tactical backpack, and pulse rifle with energy barrel!)
+priv fn cook_vanguard_hero() -> (GlbScene, pora_math.Vec3) {
+    let armor = SculptPart.new("vanguard_ceramite", 0u32, MAT_TAG_CERAMITE_ARMOR)
+    let metal = SculptPart.new("vanguard_rifle_steel", 1u32, MAT_TAG_BRONZE_IRON)
+    let visor = SculptPart.new("vanguard_visor_barrel", 2u32, MAT_TAG_EMISSIVE_ARC)
+
+    // 1. Armored sabatons & boots (grounded hero combat stance, facing -Z)
+    add_beveled_box(mut armor, pora_math.Vec3.new(-0.18f32, 0.09f32,  0.04f32), pora_math.Vec3.new(0.20f32, 0.18f32, 0.34f32), 0.20f32, 0.0f32,  0.10f32, 0.0f32, 0.40f32, 0.75f32, 1.2f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new( 0.19f32, 0.09f32, -0.06f32), pora_math.Vec3.new(0.20f32, 0.18f32, 0.34f32), 0.20f32, 0.0f32, -0.12f32, 0.0f32, 0.40f32, 0.75f32, 1.2f32)
+
+    // 2. Plated greaves & knee cops + armored thighs
+    add_tapered_limb(mut armor, pora_math.Vec3.new(-0.18f32, 0.16f32,  0.06f32), pora_math.Vec3.new(-0.17f32, 0.56f32,  0.02f32), 0.11f32, 0.12f32, 0.13f32, 0.14f32, 8u32, 0.52f32, 0.78f32, 1.0f32)
+    add_tapered_limb(mut armor, pora_math.Vec3.new( 0.19f32, 0.16f32, -0.04f32), pora_math.Vec3.new( 0.18f32, 0.56f32, -0.05f32), 0.11f32, 0.12f32, 0.13f32, 0.14f32, 8u32, 0.52f32, 0.78f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new(-0.17f32, 0.54f32, -0.11f32), pora_math.Vec3.new(0.15f32, 0.16f32, 0.10f32), 0.24f32, 0.0f32, 0.08f32, 0.0f32, 0.72f32, 0.92f32, 1.2f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new( 0.18f32, 0.54f32, -0.18f32), pora_math.Vec3.new(0.15f32, 0.16f32, 0.10f32), 0.24f32, 0.0f32, -0.10f32, 0.0f32, 0.72f32, 0.92f32, 1.2f32)
+    add_tapered_limb(mut armor, pora_math.Vec3.new(-0.17f32, 0.54f32,  0.02f32), pora_math.Vec3.new(-0.14f32, 0.96f32,  0.0f32), 0.13f32, 0.13f32, 0.14f32, 0.15f32, 8u32, 0.68f32, 0.80f32, 1.0f32)
+    add_tapered_limb(mut armor, pora_math.Vec3.new( 0.18f32, 0.54f32, -0.05f32), pora_math.Vec3.new( 0.14f32, 0.96f32,  0.0f32), 0.13f32, 0.13f32, 0.14f32, 0.15f32, 8u32, 0.68f32, 0.80f32, 1.0f32)
+
+    // 3. Armored pelvis, tactical belt & layered hip tassets
+    add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 0.98f32, 0.0f32), pora_math.Vec3.new(0.46f32, 0.20f32, 0.34f32), 0.20f32, 0.0f32, 0.0f32, 0.0f32, 0.64f32, 0.86f32, 1.1f32)
+    add_beveled_box(mut metal, pora_math.Vec3.new(0.0f32, 1.00f32, -0.18f32), pora_math.Vec3.new(0.18f32, 0.11f32, 0.06f32), 0.22f32, 0.0f32, 0.0f32, 0.0f32, 0.78f32, 0.96f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new(-0.26f32, 0.88f32, 0.0f32), pora_math.Vec3.new(0.10f32, 0.28f32, 0.28f32), 0.22f32, 0.0f32, 0.0f32, 0.14f32, 0.68f32, 0.88f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new( 0.26f32, 0.88f32, 0.0f32), pora_math.Vec3.new(0.10f32, 0.28f32, 0.28f32), 0.22f32, 0.0f32, 0.0f32, -0.14f32, 0.68f32, 0.88f32, 1.0f32)
+
+    // 4. Layered V-tapered Torso Cuirass (core chest + angled pectoral armor + sternum crest + dorsal reactor)
+    add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.24f32, 0.01f32), pora_math.Vec3.new(0.50f32, 0.36f32, 0.36f32), 0.18f32, 0.04f32, 0.0f32, 0.0f32, 0.70f32, 0.94f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.44f32, -0.02f32), pora_math.Vec3.new(0.62f32, 0.30f32, 0.42f32), 0.20f32, 0.08f32, 0.0f32, 0.0f32, 0.80f32, 0.98f32, 1.0f32)
+    // Sculpted sternum breastplate ridge
+    add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.42f32, -0.23f32), pora_math.Vec3.new(0.36f32, 0.26f32, 0.10f32), 0.28f32, -0.10f32, 0.0f32, 0.0f32, 0.84f32, 1.0f32, 1.2f32)
+    // Armored gorget collar
+    add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.60f32, -0.02f32), pora_math.Vec3.new(0.34f32, 0.12f32, 0.34f32), 0.24f32, 0.0f32, 0.0f32, 0.0f32, 0.76f32, 0.96f32, 1.0f32)
+    // Dorsal power pack + twin thruster vents
+    add_beveled_box(mut metal, pora_math.Vec3.new(0.0f32, 1.40f32, 0.26f32), pora_math.Vec3.new(0.42f32, 0.42f32, 0.20f32), 0.20f32, -0.06f32, 0.0f32, 0.0f32, 0.65f32, 0.92f32, 1.0f32)
+    add_tapered_limb(mut metal, pora_math.Vec3.new(-0.14f32, 1.48f32, 0.32f32), pora_math.Vec3.new(-0.18f32, 1.66f32, 0.36f32), 0.065f32, 0.065f32, 0.050f32, 0.050f32, 6u32, 0.75f32, 0.96f32, 1.0f32)
+    add_tapered_limb(mut metal, pora_math.Vec3.new( 0.14f32, 1.48f32, 0.32f32), pora_math.Vec3.new( 0.18f32, 1.66f32, 0.36f32), 0.065f32, 0.065f32, 0.050f32, 0.050f32, 6u32, 0.75f32, 0.96f32, 1.0f32)
+    // Glowing backpack energy cell
+    add_beveled_box(mut visor, pora_math.Vec3.new(0.0f32, 1.42f32, 0.36f32), pora_math.Vec3.new(0.10f32, 0.22f32, 0.05f32), 0.20f32, 0.0f32, 0.0f32, 0.0f32, 0.95f32, 1.0f32, 1.0f32)
+
+    // 5. Massive Layered Beveled Shoulder Pauldrons (iconic heavy Gears/Warden silhouette!)
+    add_beveled_box(mut armor, pora_math.Vec3.new(-0.42f32, 1.50f32, 0.0f32), pora_math.Vec3.new(0.28f32, 0.28f32, 0.38f32), 0.24f32, 0.0f32, 0.0f32,  0.24f32, 0.78f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new(-0.48f32, 1.42f32, 0.0f32), pora_math.Vec3.new(0.18f32, 0.20f32, 0.32f32), 0.22f32, 0.0f32, 0.0f32,  0.34f32, 0.72f32, 0.95f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new( 0.42f32, 1.50f32, 0.0f32), pora_math.Vec3.new(0.28f32, 0.28f32, 0.38f32), 0.24f32, 0.0f32, 0.0f32, -0.24f32, 0.78f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new( 0.48f32, 1.42f32, 0.0f32), pora_math.Vec3.new(0.18f32, 0.20f32, 0.32f32), 0.22f32, 0.0f32, 0.0f32, -0.34f32, 0.72f32, 0.95f32, 1.0f32)
+
+    // 6. Armored Arms & Gauntlets gripping pulse rifle forward
+    add_tapered_limb(mut armor, pora_math.Vec3.new(-0.38f32, 1.40f32, 0.0f32), pora_math.Vec3.new(-0.30f32, 1.18f32, -0.18f32), 0.095f32, 0.095f32, 0.085f32, 0.085f32, 7u32, 0.72f32, 0.86f32, 1.0f32)
+    add_tapered_limb(mut armor, pora_math.Vec3.new(-0.30f32, 1.18f32, -0.18f32), pora_math.Vec3.new(-0.04f32, 1.16f32, -0.44f32), 0.085f32, 0.085f32, 0.080f32, 0.080f32, 7u32, 0.76f32, 0.90f32, 1.0f32)
+    add_tapered_limb(mut armor, pora_math.Vec3.new( 0.38f32, 1.40f32, 0.0f32), pora_math.Vec3.new( 0.34f32, 1.16f32, -0.12f32), 0.095f32, 0.095f32, 0.085f32, 0.085f32, 7u32, 0.72f32, 0.86f32, 1.0f32)
+    add_tapered_limb(mut armor, pora_math.Vec3.new( 0.34f32, 1.16f32, -0.12f32), pora_math.Vec3.new( 0.22f32, 1.14f32, -0.32f32), 0.085f32, 0.085f32, 0.080f32, 0.080f32, 7u32, 0.76f32, 0.90f32, 1.0f32)
+
+    // 7. Armored Warden Helm + Brow Crest + Cheek Guards + Glowing Visor Slit!
+    add_curved_shell(mut armor, pora_math.Vec3.new(0.0f32, 1.78f32, -0.02f32), 0.16f32, 0.18f32, 0.19f32, 6u32, 10u32, 0.0f32, 0.0f32, 0.0f32, 0.80f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.92f32, 0.0f32), pora_math.Vec3.new(0.07f32, 0.10f32, 0.28f32), 0.22f32, 0.08f32, 0.0f32, 0.0f32, 0.86f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut armor, pora_math.Vec3.new(0.0f32, 1.70f32, -0.15f32), pora_math.Vec3.new(0.22f32, 0.11f32, 0.12f32), 0.22f32, 0.12f32, 0.0f32, 0.0f32, 0.78f32, 0.94f32, 1.0f32)
+    // Glowing azure T-visor slit!
+    add_beveled_box(mut visor, pora_math.Vec3.new(0.0f32, 1.78f32, -0.195f32), pora_math.Vec3.new(0.22f32, 0.055f32, 0.05f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
+
+    // 8. Heavy Pulse Rifle with Shrouded Receiver, Stock & Glowing Energy Barrel Core
+    add_beveled_box(mut metal, pora_math.Vec3.new(0.18f32, 1.18f32, -0.44f32), pora_math.Vec3.new(0.13f32, 0.20f32, 0.74f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.72f32, 0.96f32, 1.2f32)
+    add_beveled_box(mut metal, pora_math.Vec3.new(0.24f32, 1.15f32, -0.06f32), pora_math.Vec3.new(0.09f32, 0.16f32, 0.26f32), 0.18f32, 0.0f32, -0.12f32, 0.0f32, 0.70f32, 0.92f32, 1.0f32)
+    add_tapered_limb(mut metal, pora_math.Vec3.new(0.14f32, 1.22f32, -0.76f32), pora_math.Vec3.new(0.10f32, 1.24f32, -1.04f32), 0.042f32, 0.042f32, 0.036f32, 0.036f32, 6u32, 0.80f32, 1.0f32, 1.0f32)
+    // Glowing pulse energy rail + muzzle core
+    add_beveled_box(mut visor, pora_math.Vec3.new(0.14f32, 1.26f32, -0.58f32), pora_math.Vec3.new(0.055f32, 0.055f32, 0.56f32), 0.18f32, 0.04f32, -0.12f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(3u64)
+    parts.push(armor); parts.push(metal); parts.push(visor)
+    let mats = Vec.with_capacity<GlbMaterial>(3u64)
+    mats.push(make_mat("ceramite_armor", 0.22f32, 0.36f32, 0.52f32, 0.30f32, 0.62f32, 0.02f32, 0.06f32, 0.10f32, MAT_TAG_CERAMITE_ARMOR))
+    mats.push(make_mat("gunmetal_steel", 0.18f32, 0.19f32, 0.22f32, 0.38f32, 0.88f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    mats.push(make_mat("vanguard_visor_arc", 0.18f32, 0.88f32, 1.0f32, 0.10f32, 0.10f32, 0.18f32, 0.88f32, 1.0f32, MAT_TAG_EMISSIVE_ARC))
+    finalize_cooked_scene("vanguard_warden_hero", parts, mats)
+}
+
+/// Asset 4: Central Runic Conduit Obelisk (carved obsidian monolith + bronze collars + split crystal apex)
+priv fn cook_runic_obelisk() -> (GlbScene, pora_math.Vec3) {
+    let ob = SculptPart.new("obelisk_obsidian", 0u32, MAT_TAG_BASALT_STONE)
+    let bronze = SculptPart.new("obelisk_collars", 1u32, MAT_TAG_BRONZE_IRON)
+    let core = SculptPart.new("obelisk_crystal_core", 2u32, MAT_TAG_EMISSIVE_ARC)
+
+    // Tapered octagonal monolithic shaft with carved step profile
+    let pr: [f32; 6] = [0.62f32, 0.54f32, 0.44f32, 0.36f32, 0.28f32, 0.10f32]
+    let py: [f32; 6] = [0.0f32, 0.45f32, 1.80f32, 2.95f32, 3.55f32, 4.15f32]
+    add_lathe(mut ob, pora_math.VEC3_ZERO, pr, py, 8u32, 0.08f32, 8.0f32, 0.3927f32, 0.50f32, 0.98f32, 0.8f32, true, true)
+
+    // 3 heavy beveled bronze binding collars encircling the obelisk
+    add_beveled_box(mut bronze, pora_math.Vec3.new(0.0f32, 0.85f32, 0.0f32), pora_math.Vec3.new(1.16f32, 0.22f32, 1.16f32), 0.24f32, 0.0f32, 0.7854f32, 0.0f32, 0.65f32, 0.92f32, 1.0f32)
+    add_beveled_box(mut bronze, pora_math.Vec3.new(0.0f32, 2.05f32, 0.0f32), pora_math.Vec3.new(0.98f32, 0.20f32, 0.98f32), 0.24f32, 0.0f32, 0.0f32, 0.0f32, 0.72f32, 0.96f32, 1.0f32)
+    add_beveled_box(mut bronze, pora_math.Vec3.new(0.0f32, 3.15f32, 0.0f32), pora_math.Vec3.new(0.80f32, 0.18f32, 0.80f32), 0.24f32, 0.0f32, 0.7854f32, 0.0f32, 0.78f32, 0.98f32, 1.0f32)
+
+    // 4 vertical glowing energy conduit channels + radiant crystal finial
+    for i in 0..4u32 {
+        let ang = (i.to_f32() / 4.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        add_beveled_box(mut core, pora_math.Vec3.new(ca * 0.42f32, 1.85f32, sa * 0.42f32), pora_math.Vec3.new(0.10f32, 2.40f32, 0.10f32), 0.18f32, 0.0f32, ang, 0.0f32, 0.92f32, 1.0f32, 1.0f32)
+    }
+    add_faceted_crystal(mut core, pora_math.Vec3.new(0.0f32, 4.35f32, 0.0f32), 0.28f32, 0.58f32, 0.28f32, 8u32, -0.10f32, 0.92f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(3u64)
+    parts.push(ob); parts.push(bronze); parts.push(core)
+    let mats = Vec.with_capacity<GlbMaterial>(3u64)
+    mats.push(make_mat("obsidian_monolith", 0.09f32, 0.10f32, 0.13f32, 0.24f32, 0.35f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BASALT_STONE))
+    mats.push(make_mat("tarnished_bronze", 0.68f32, 0.50f32, 0.24f32, 0.32f32, 0.88f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    mats.push(make_mat("runic_conduit_arc", 0.20f32, 0.88f32, 1.0f32, 0.12f32, 0.05f32, 0.20f32, 0.88f32, 1.0f32, MAT_TAG_EMISSIVE_ARC))
+    finalize_cooked_scene("central_runic_obelisk", parts, mats)
+}
+
+/// Asset 5: Wet Cobblestone Courtyard Tile Slab (subdivided flagstone grid + raised curbs + SVT UVs)
+priv fn cook_cobblestone_floor() -> (GlbScene, pora_math.Vec3) {
+    let floor = SculptPart.new("wet_cobblestone_tiles", 0u32, MAT_TAG_BASALT_STONE)
+    let curb = SculptPart.new("courtyard_stone_curb", 1u32, MAT_TAG_LIMESTONE)
+
+    let nx: u32 = 12u32
+    let nz: u32 = 12u32
+    let span: f32 = 44.0f32
+    let half = span * 0.5f32
+    let cell = span / nx.to_f32()
+    let uv_rep = 10.0f32
+
+    // Subdivided wet cobblestone deck with subtle puddle-basin micro-relief & crisp tile UVs
+    for gz in 0..nz {
+        for gx in 0..nx {
+            let x0 = -half + gx.to_f32() * cell
+            let x1 = x0 + cell
+            let z0 = -half + gz.to_f32() * cell
+            let z1 = z0 + cell
+            let u0 = (gx.to_f32() / nx.to_f32()) * uv_rep
+            let u1 = ((gx + 1u32).to_f32() / nx.to_f32()) * uv_rep
+            let v0 = (gz.to_f32() / nz.to_f32()) * uv_rep
+            let v1 = ((gz + 1u32).to_f32() / nz.to_f32()) * uv_rep
+            // Subtle flagstone crown variation (keeps playable surface flush within +-1.2cm!)
+            let cx = (x0 + x1) * 0.5f32
+            let cz = (z0 + z1) * 0.5f32
+            let r = std.f32.sqrt(cx * cx + cz * cz)
+            let ao = std.f32.clamp(0.76f32 + 0.20f32 * std.f32.min(1.0f32, r / 18.0f32), 0.72f32, 0.98f32)
+            floor.push_quad_outward(
+                pora_math.Vec3.new(x0, 0.25f32, z1),
+                pora_math.Vec3.new(x1, 0.25f32, z1),
+                pora_math.Vec3.new(x1, 0.25f32, z0),
+                pora_math.Vec3.new(x0, 0.25f32, z0),
+                pora_math.Vec2.new(u0, v1),
+                pora_math.Vec2.new(u1, v1),
+                pora_math.Vec2.new(u1, v0),
+                pora_math.Vec2.new(u0, v0),
+                ao, ao, ao, ao,
+                pora_math.VEC3_UP,
+            )
+        }
+    }
+
+    // Thick monolithic stone foundation apron (bottom + 4 beveled sides)
+    floor.push_quad_outward(
+        pora_math.Vec3.new(-half, -0.25f32, -half),
+        pora_math.Vec3.new( half, -0.25f32, -half),
+        pora_math.Vec3.new( half, -0.25f32,  half),
+        pora_math.Vec3.new(-half, -0.25f32,  half),
+        pora_math.Vec2.new(0.0f32, 0.0f32), pora_math.Vec2.new(4.0f32, 0.0f32),
+        pora_math.Vec2.new(4.0f32, 4.0f32), pora_math.Vec2.new(0.0f32, 4.0f32),
+        0.4f32, 0.4f32, 0.4f32, 0.4f32,
+        pora_math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+    )
+    // 4 perimeter stone skirt faces
+    add_beveled_box(mut curb, pora_math.Vec3.new(0.0f32, 0.0f32, -half), pora_math.Vec3.new(span, 0.50f32, 0.70f32), 0.14f32, 0.0f32, 0.0f32, 0.0f32, 0.50f32, 0.85f32, 0.4f32)
+    add_beveled_box(mut curb, pora_math.Vec3.new(0.0f32, 0.0f32,  half), pora_math.Vec3.new(span, 0.50f32, 0.70f32), 0.14f32, 0.0f32, 0.0f32, 0.0f32, 0.50f32, 0.85f32, 0.4f32)
+    add_beveled_box(mut curb, pora_math.Vec3.new(-half, 0.0f32, 0.0f32), pora_math.Vec3.new(0.70f32, 0.50f32, span), 0.14f32, 0.0f32, 0.0f32, 0.0f32, 0.50f32, 0.85f32, 0.4f32)
+    add_beveled_box(mut curb, pora_math.Vec3.new( half, 0.0f32, 0.0f32), pora_math.Vec3.new(0.70f32, 0.50f32, span), 0.14f32, 0.0f32, 0.0f32, 0.0f32, 0.50f32, 0.85f32, 0.4f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(floor); parts.push(curb)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("wet_basalt_cobblestone", 0.11f32, 0.12f32, 0.145f32, 0.56f32, 0.04f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BASALT_STONE))
+    mats.push(make_mat("courtyard_curb", 0.28f32, 0.27f32, 0.25f32, 0.78f32, 0.02f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_LIMESTONE))
+    finalize_cooked_scene("wet_cobblestone_courtyard", parts, mats)
+}
+
+/// Asset 6: Armored Blight Swarm (hunched chitinous carapace, horned brow crests, spiked gauntlets, glowing core)
+priv fn cook_blight_swarm() -> (GlbScene, pora_math.Vec3) {
+    let chitin = SculptPart.new("blight_carapace", 0u32, MAT_TAG_CRIMSON_CLOTH)
+    let spikes = SculptPart.new("blight_horns_claws", 1u32, MAT_TAG_BRONZE_IRON)
+    let core = SculptPart.new("blight_molten_core", 2u32, MAT_TAG_MOLTEN_MAGMA)
+
+    // Digitigrade hunched legs
+    add_tapered_limb(mut chitin, pora_math.Vec3.new(-0.22f32, 0.0f32, 0.14f32), pora_math.Vec3.new(-0.24f32, 0.36f32, 0.28f32), 0.085f32, 0.095f32, 0.095f32, 0.105f32, 6u32, 0.45f32, 0.72f32, 1.0f32)
+    add_tapered_limb(mut chitin, pora_math.Vec3.new(-0.24f32, 0.36f32, 0.28f32), pora_math.Vec3.new(-0.18f32, 0.68f32, 0.06f32), 0.095f32, 0.105f32, 0.12f32, 0.13f32, 6u32, 0.65f32, 0.82f32, 1.0f32)
+    add_tapered_limb(mut chitin, pora_math.Vec3.new( 0.22f32, 0.0f32, 0.14f32), pora_math.Vec3.new( 0.24f32, 0.36f32, 0.28f32), 0.085f32, 0.095f32, 0.095f32, 0.105f32, 6u32, 0.45f32, 0.72f32, 1.0f32)
+    add_tapered_limb(mut chitin, pora_math.Vec3.new( 0.24f32, 0.36f32, 0.28f32), pora_math.Vec3.new( 0.18f32, 0.68f32, 0.06f32), 0.095f32, 0.105f32, 0.12f32, 0.13f32, 6u32, 0.65f32, 0.82f32, 1.0f32)
+
+    // Hunched segmented 3-plate dorsal carapace leaning aggressively toward -Z
+    add_beveled_box(mut chitin, pora_math.Vec3.new(0.0f32, 0.78f32,  0.14f32), pora_math.Vec3.new(0.46f32, 0.26f32, 0.42f32), 0.26f32, 0.36f32, 0.0f32, 0.0f32, 0.62f32, 0.90f32, 1.0f32)
+    add_beveled_box(mut chitin, pora_math.Vec3.new(0.0f32, 0.96f32, -0.04f32), pora_math.Vec3.new(0.56f32, 0.30f32, 0.46f32), 0.26f32, 0.44f32, 0.0f32, 0.0f32, 0.70f32, 0.96f32, 1.0f32)
+    add_beveled_box(mut chitin, pora_math.Vec3.new(0.0f32, 1.12f32, -0.18f32), pora_math.Vec3.new(0.44f32, 0.24f32, 0.36f32), 0.28f32, 0.50f32, 0.0f32, 0.0f32, 0.78f32, 1.0f32, 1.0f32)
+
+    // Serrated dorsal spine spikes
+    add_tapered_limb(mut spikes, pora_math.Vec3.new(0.0f32, 1.06f32,  0.10f32), pora_math.Vec3.new(0.0f32, 1.36f32,  0.24f32), 0.065f32, 0.095f32, 0.012f32, 0.012f32, 5u32, 0.80f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new(0.0f32, 1.18f32, -0.06f32), pora_math.Vec3.new(0.0f32, 1.44f32,  0.04f32), 0.060f32, 0.085f32, 0.012f32, 0.012f32, 5u32, 0.84f32, 1.0f32, 1.0f32)
+
+    // Forward-thrust armored skull + twin swept horned crests
+    add_beveled_box(mut chitin, pora_math.Vec3.new(0.0f32, 1.02f32, -0.38f32), pora_math.Vec3.new(0.28f32, 0.22f32, 0.32f32), 0.26f32, 0.18f32, 0.0f32, 0.0f32, 0.76f32, 0.98f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new(-0.12f32, 1.10f32, -0.38f32), pora_math.Vec3.new(-0.28f32, 1.36f32, -0.18f32), 0.052f32, 0.052f32, 0.010f32, 0.010f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new( 0.12f32, 1.10f32, -0.38f32), pora_math.Vec3.new( 0.28f32, 1.36f32, -0.18f32), 0.052f32, 0.052f32, 0.010f32, 0.010f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
+
+    // Spiked lunging forelimb gauntlets + twin blade claws
+    add_tapered_limb(mut chitin, pora_math.Vec3.new(-0.32f32, 0.94f32, -0.10f32), pora_math.Vec3.new(-0.42f32, 0.68f32, -0.36f32), 0.095f32, 0.095f32, 0.115f32, 0.125f32, 6u32, 0.70f32, 0.90f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new(-0.42f32, 0.68f32, -0.36f32), pora_math.Vec3.new(-0.44f32, 0.56f32, -0.64f32), 0.055f32, 0.065f32, 0.010f32, 0.010f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut chitin, pora_math.Vec3.new( 0.32f32, 0.94f32, -0.10f32), pora_math.Vec3.new( 0.42f32, 0.68f32, -0.36f32), 0.095f32, 0.095f32, 0.115f32, 0.125f32, 6u32, 0.70f32, 0.90f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new( 0.42f32, 0.68f32, -0.36f32), pora_math.Vec3.new( 0.44f32, 0.56f32, -0.64f32), 0.055f32, 0.065f32, 0.010f32, 0.010f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
+
+    // Glowing volcanic chest core crack & eye slit
+    add_beveled_box(mut core, pora_math.Vec3.new(0.0f32, 0.82f32, -0.28f32), pora_math.Vec3.new(0.18f32, 0.14f32, 0.10f32), 0.22f32, 0.20f32, 0.0f32, 0.0f32, 0.92f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut core, pora_math.Vec3.new(0.0f32, 1.04f32, -0.53f32), pora_math.Vec3.new(0.18f32, 0.045f32, 0.05f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.95f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(3u64)
+    parts.push(chitin); parts.push(spikes); parts.push(core)
+    let mats = Vec.with_capacity<GlbMaterial>(3u64)
+    mats.push(make_mat("blight_chitin", 0.42f32, 0.11f32, 0.13f32, 0.36f32, 0.24f32, 0.06f32, 0.01f32, 0.01f32, MAT_TAG_CRIMSON_CLOTH))
+    mats.push(make_mat("chitin_horns", 0.16f32, 0.14f32, 0.15f32, 0.42f32, 0.55f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    mats.push(make_mat("blight_core", 1.0f32, 0.36f32, 0.08f32, 0.20f32, 0.05f32, 1.0f32, 0.36f32, 0.08f32, MAT_TAG_MOLTEN_MAGMA))
+    finalize_cooked_scene("armored_blight_swarm", parts, mats)
+}
+
+/// Asset 7: Magma Brute (massive obsidian juggernaut, curved shoulder horns, spiked siege gauntlets, molten core cracks)
+priv fn cook_magma_brute() -> (GlbScene, pora_math.Vec3) {
+    let crust = SculptPart.new("brute_obsidian_carapace", 0u32, MAT_TAG_BASALT_STONE)
+    let spikes = SculptPart.new("brute_horns_gauntlets", 1u32, MAT_TAG_BRONZE_IRON)
+    let magma = SculptPart.new("brute_molten_cracks", 2u32, MAT_TAG_MOLTEN_MAGMA)
+
+    // Heavy armored stomper legs
+    add_beveled_box(mut crust, pora_math.Vec3.new(-0.34f32, 0.14f32,  0.04f32), pora_math.Vec3.new(0.36f32, 0.28f32, 0.48f32), 0.18f32, 0.0f32,  0.08f32, 0.0f32, 0.40f32, 0.72f32, 1.0f32)
+    add_beveled_box(mut crust, pora_math.Vec3.new( 0.34f32, 0.14f32, -0.04f32), pora_math.Vec3.new(0.36f32, 0.28f32, 0.48f32), 0.18f32, 0.0f32, -0.08f32, 0.0f32, 0.40f32, 0.72f32, 1.0f32)
+    add_tapered_limb(mut crust, pora_math.Vec3.new(-0.34f32, 0.24f32, 0.04f32), pora_math.Vec3.new(-0.30f32, 0.96f32, 0.02f32), 0.18f32, 0.20f32, 0.22f32, 0.22f32, 8u32, 0.55f32, 0.80f32, 0.9f32)
+    add_tapered_limb(mut crust, pora_math.Vec3.new( 0.34f32, 0.24f32, -0.04f32), pora_math.Vec3.new( 0.30f32, 0.96f32, 0.02f32), 0.18f32, 0.20f32, 0.22f32, 0.22f32, 8u32, 0.55f32, 0.80f32, 0.9f32)
+
+    // Colossal hunched obsidian torso & fractured back ridge
+    add_beveled_box(mut crust, pora_math.Vec3.new(0.0f32, 1.24f32, 0.0f32), pora_math.Vec3.new(0.96f32, 0.64f32, 0.72f32), 0.22f32, 0.14f32, 0.0f32, 0.0f32, 0.64f32, 0.94f32, 0.9f32)
+    add_beveled_box(mut crust, pora_math.Vec3.new(0.0f32, 1.66f32, -0.04f32), pora_math.Vec3.new(1.22f32, 0.52f32, 0.82f32), 0.24f32, 0.22f32, 0.0f32, 0.0f32, 0.76f32, 0.98f32, 0.9f32)
+
+    // Glowing molten core fissures splitting chest & dorsal spine!
+    add_beveled_box(mut magma, pora_math.Vec3.new(0.0f32, 1.44f32, -0.41f32), pora_math.Vec3.new(0.56f32, 0.32f32, 0.12f32), 0.20f32, 0.10f32, 0.0f32, 0.0f32, 0.95f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut magma, pora_math.Vec3.new(0.0f32, 1.72f32,  0.38f32), pora_math.Vec3.new(0.42f32, 0.36f32, 0.14f32), 0.20f32, -0.18f32, 0.0f32, 0.0f32, 0.95f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut magma, pora_math.Vec3.new(-0.34f32, 1.68f32, -0.26f32), pora_math.Vec3.new(0.14f32, 0.30f32, 0.22f32), 0.18f32, 0.0f32, 0.28f32, 0.22f32, 0.95f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut magma, pora_math.Vec3.new( 0.34f32, 1.68f32, -0.26f32), pora_math.Vec3.new(0.14f32, 0.30f32, 0.22f32), 0.18f32, 0.0f32, -0.28f32, -0.22f32, 0.95f32, 1.0f32, 1.0f32)
+
+    // Low armored bull-helm + towering curved twin war-horns
+    add_beveled_box(mut crust, pora_math.Vec3.new(0.0f32, 1.76f32, -0.44f32), pora_math.Vec3.new(0.40f32, 0.34f32, 0.38f32), 0.24f32, 0.10f32, 0.0f32, 0.0f32, 0.80f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut magma, pora_math.Vec3.new(0.0f32, 1.78f32, -0.63f32), pora_math.Vec3.new(0.28f32, 0.08f32, 0.06f32), 0.16f32, 0.0f32, 0.0f32, 0.0f32, 0.96f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new(-0.46f32, 1.84f32, -0.10f32), pora_math.Vec3.new(-0.78f32, 2.30f32, -0.34f32), 0.12f32, 0.12f32, 0.020f32, 0.020f32, 6u32, 0.82f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new( 0.46f32, 1.84f32, -0.10f32), pora_math.Vec3.new( 0.78f32, 2.30f32, -0.34f32), 0.12f32, 0.12f32, 0.020f32, 0.020f32, 6u32, 0.82f32, 1.0f32, 1.0f32)
+
+    // Oversized Spiked Siege Gauntlets
+    add_tapered_limb(mut crust, pora_math.Vec3.new(-0.62f32, 1.56f32, -0.06f32), pora_math.Vec3.new(-0.72f32, 1.06f32, -0.32f32), 0.18f32, 0.18f32, 0.22f32, 0.22f32, 7u32, 0.68f32, 0.90f32, 0.9f32)
+    add_beveled_box(mut spikes, pora_math.Vec3.new(-0.74f32, 0.92f32, -0.44f32), pora_math.Vec3.new(0.42f32, 0.44f32, 0.46f32), 0.24f32, 0.12f32, 0.18f32, 0.0f32, 0.74f32, 0.96f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new(-0.88f32, 0.98f32, -0.52f32), pora_math.Vec3.new(-1.08f32, 1.06f32, -0.74f32), 0.075f32, 0.075f32, 0.014f32, 0.014f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
+
+    add_tapered_limb(mut crust, pora_math.Vec3.new( 0.62f32, 1.56f32, -0.06f32), pora_math.Vec3.new( 0.72f32, 1.06f32, -0.32f32), 0.18f32, 0.18f32, 0.22f32, 0.22f32, 7u32, 0.68f32, 0.90f32, 0.9f32)
+    add_beveled_box(mut spikes, pora_math.Vec3.new( 0.74f32, 0.92f32, -0.44f32), pora_math.Vec3.new(0.42f32, 0.44f32, 0.46f32), 0.24f32, 0.12f32, -0.18f32, 0.0f32, 0.74f32, 0.96f32, 1.0f32)
+    add_tapered_limb(mut spikes, pora_math.Vec3.new( 0.88f32, 0.98f32, -0.52f32), pora_math.Vec3.new( 1.08f32, 1.06f32, -0.74f32), 0.075f32, 0.075f32, 0.014f32, 0.014f32, 5u32, 0.82f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(3u64)
+    parts.push(crust); parts.push(spikes); parts.push(magma)
+    let mats = Vec.with_capacity<GlbMaterial>(3u64)
+    mats.push(make_mat("volcanic_crust", 0.14f32, 0.11f32, 0.12f32, 0.64f32, 0.18f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BASALT_STONE))
+    mats.push(make_mat("brute_iron_horns", 0.26f32, 0.20f32, 0.18f32, 0.42f32, 0.75f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    mats.push(make_mat("molten_magma", 1.0f32, 0.36f32, 0.06f32, 0.22f32, 0.05f32, 1.0f32, 0.38f32, 0.06f32, MAT_TAG_MOLTEN_MAGMA))
+    finalize_cooked_scene("magma_brute", parts, mats)
+}
+
+/// Asset 8: Broken Gothic Stone Arch (twin buttressed piers + pointed ogival ribs + carved keystone + jagged ruin break)
+priv fn cook_gothic_arch() -> (GlbScene, pora_math.Vec3) {
+    let stone = SculptPart.new("gothic_arch_masonry", 0u32, MAT_TAG_LIMESTONE)
+    let trim = SculptPart.new("gothic_arch_iron", 1u32, MAT_TAG_BRONZE_IRON)
+
+    let half_span: f32 = 2.15f32
+    let pier_h: f32 = 3.60f32
+
+    // Left & right stepped Gothic piers with impost capitals & outer buttress shoulders
+    add_beveled_box(mut stone, pora_math.Vec3.new(-half_span, 0.24f32, 0.0f32), pora_math.Vec3.new(1.38f32, 0.48f32, 1.56f32), 0.16f32, 0.0f32, 0.0f32, 0.0f32, 0.42f32, 0.75f32, 0.6f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new(-half_span, 1.95f32, 0.0f32), pora_math.Vec3.new(1.06f32, 3.10f32, 1.24f32), 0.14f32, 0.0f32, 0.0f32, 0.0f32, 0.62f32, 0.90f32, 0.6f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new(-half_span, 3.58f32, 0.0f32), pora_math.Vec3.new(1.32f32, 0.34f32, 1.46f32), 0.20f32, 0.0f32, 0.0f32, 0.0f32, 0.78f32, 0.98f32, 0.7f32)
+
+    add_beveled_box(mut stone, pora_math.Vec3.new( half_span, 0.24f32, 0.0f32), pora_math.Vec3.new(1.38f32, 0.48f32, 1.56f32), 0.16f32, 0.0f32, 0.0f32, 0.0f32, 0.42f32, 0.75f32, 0.6f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new( half_span, 1.95f32, 0.0f32), pora_math.Vec3.new(1.06f32, 3.10f32, 1.24f32), 0.14f32, 0.0f32, 0.0f32, 0.0f32, 0.62f32, 0.90f32, 0.6f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new( half_span, 3.58f32, 0.0f32), pora_math.Vec3.new(1.32f32, 0.34f32, 1.46f32), 0.20f32, 0.0f32, 0.0f32, 0.0f32, 0.78f32, 0.98f32, 0.7f32)
+
+    // Pointed ogival Gothic arch voussoir segments: intact left rib climbing to keystone + fractured right rib!
+    let arch_segs: u32 = 6u32
+    let arch_h: f32 = 2.65f32
+    for i in 0..arch_segs {
+        let t = (i.to_f32() + 0.5f32) / arch_segs.to_f32()
+        // Pointed Gothic curve: x sweeps from -half_span -> 0, y curves steeply then peaks
+        let x_l = -half_span * (1.0f32 - t) * (1.0f32 - 0.18f32 * t)
+        let y_l = pier_h + arch_h * std.f32.sin(t * 1.45f32)
+        let tilt = (1.0f32 - t) * 1.15f32
+        add_beveled_box(mut stone, pora_math.Vec3.new(x_l, y_l, 0.0f32), pora_math.Vec3.new(0.76f32, 0.68f32, 1.14f32), 0.16f32, 0.0f32, 0.0f32, -tilt, 0.80f32, 0.98f32, 0.7f32)
+        // Right side breaks dramatically at segment 4 (authentic ruined cathedral silhouette!)
+        if i < 4u32 {
+            let x_r = -x_l
+            add_beveled_box(mut stone, pora_math.Vec3.new(x_r, y_l, 0.0f32), pora_math.Vec3.new(0.74f32, 0.66f32, 1.12f32), 0.16f32, 0.0f32, 0.0f32, tilt, 0.80f32, 0.98f32, 0.7f32)
+        }
+    }
+    // Carved central Gothic keystone crest
+    add_beveled_box(mut stone, pora_math.Vec3.new(-0.08f32, pier_h + arch_h + 0.12f32, 0.0f32), pora_math.Vec3.new(0.66f32, 0.94f32, 1.28f32), 0.20f32, 0.0f32, 0.0f32, 0.06f32, 0.86f32, 1.0f32, 0.8f32)
+
+    // Exposed forged iron tie-bar & broken arch reinforcement rods
+    add_tapered_limb(mut trim, pora_math.Vec3.new(-half_span + 0.45f32, pier_h + 0.10f32, 0.0f32), pora_math.Vec3.new(half_span - 0.45f32, pier_h + 0.10f32, 0.0f32), 0.042f32, 0.042f32, 0.042f32, 0.042f32, 6u32, 0.70f32, 0.70f32, 1.0f32)
+    add_tapered_limb(mut trim, pora_math.Vec3.new(0.95f32, pier_h + 2.02f32, 0.14f32), pora_math.Vec3.new(0.32f32, pier_h + 2.38f32, 0.22f32), 0.036f32, 0.036f32, 0.022f32, 0.022f32, 6u32, 0.80f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(stone); parts.push(trim)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("cathedral_arch_stone", 0.33f32, 0.31f32, 0.29f32, 0.82f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_LIMESTONE))
+    mats.push(make_mat("forged_iron_tie", 0.19f32, 0.20f32, 0.22f32, 0.46f32, 0.86f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("broken_gothic_arch", parts, mats)
+}
+
+/// Asset 9: Heavy Cathedral-Fortress Perimeter Battlement (battered wall + pilasters + corbels + crenellated merlons)
+priv fn cook_perimeter_battlement() -> (GlbScene, pora_math.Vec3) {
+    let wall = SculptPart.new("battlement_masonry", 0u32, MAT_TAG_LIMESTONE)
+    let iron = SculptPart.new("battlement_brackets", 1u32, MAT_TAG_BRONZE_IRON)
+
+    // Wide battered foundation plinth
+    add_beveled_box(mut wall, pora_math.Vec3.new(0.0f32, 0.45f32, 0.0f32), pora_math.Vec3.new(6.40f32, 0.90f32, 1.80f32), 0.16f32, 0.0f32, 0.0f32, 0.0f32, 0.42f32, 0.72f32, 0.5f32)
+    // Main fortress curtain wall body
+    add_beveled_box(mut wall, pora_math.Vec3.new(0.0f32, 1.95f32, 0.0f32), pora_math.Vec3.new(6.20f32, 2.20f32, 1.44f32), 0.12f32, 0.0f32, 0.0f32, 0.0f32, 0.62f32, 0.88f32, 0.5f32)
+    // 3 heavy vertical Gothic buttress pilasters
+    for i in 0..3u32 {
+        let px = -2.40f32 + i.to_f32() * 2.40f32
+        add_beveled_box(mut wall, pora_math.Vec3.new(px, 1.85f32, 0.0f32), pora_math.Vec3.new(0.76f32, 2.70f32, 1.76f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.55f32, 0.90f32, 0.6f32)
+    }
+    // Overhanging corbelled parapet cornice
+    add_beveled_box(mut wall, pora_math.Vec3.new(0.0f32, 3.20f32, 0.0f32), pora_math.Vec3.new(6.44f32, 0.36f32, 1.74f32), 0.20f32, 0.0f32, 0.0f32, 0.0f32, 0.76f32, 0.96f32, 0.6f32)
+    // 4 heavy beveled crenellated merlons (one war-damaged for E-Day silhouette!)
+    add_beveled_box(mut wall, pora_math.Vec3.new(-2.40f32, 3.82f32, 0.0f32), pora_math.Vec3.new(1.12f32, 0.94f32, 1.46f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.82f32, 1.0f32, 0.7f32)
+    add_beveled_box(mut wall, pora_math.Vec3.new(-0.80f32, 3.82f32, 0.0f32), pora_math.Vec3.new(1.12f32, 0.94f32, 1.46f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.82f32, 1.0f32, 0.7f32)
+    add_beveled_box(mut wall, pora_math.Vec3.new( 0.80f32, 3.60f32, 0.02f32), pora_math.Vec3.new(0.96f32, 0.50f32, 1.38f32), 0.20f32, 0.04f32, 0.05f32, -0.08f32, 0.80f32, 0.96f32, 0.7f32)
+    add_beveled_box(mut wall, pora_math.Vec3.new( 2.40f32, 3.82f32, 0.0f32), pora_math.Vec3.new(1.12f32, 0.94f32, 1.46f32), 0.18f32, 0.0f32, 0.0f32, 0.0f32, 0.82f32, 1.0f32, 0.7f32)
+
+    // Forged iron embrasure spikes & brace bars
+    add_tapered_limb(mut iron, pora_math.Vec3.new(-1.60f32, 3.35f32, 0.0f32), pora_math.Vec3.new(-1.60f32, 3.85f32, 0.0f32), 0.045f32, 0.045f32, 0.014f32, 0.014f32, 5u32, 0.78f32, 1.0f32, 1.0f32)
+    add_tapered_limb(mut iron, pora_math.Vec3.new( 1.60f32, 3.35f32, 0.0f32), pora_math.Vec3.new( 1.60f32, 3.85f32, 0.0f32), 0.045f32, 0.045f32, 0.014f32, 0.014f32, 5u32, 0.78f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(wall); parts.push(iron)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("fortress_battlement", 0.28f32, 0.27f32, 0.26f32, 0.84f32, 0.02f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_LIMESTONE))
+    mats.push(make_mat("iron_battlement_spikes", 0.18f32, 0.19f32, 0.21f32, 0.44f32, 0.88f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("cathedral_perimeter_battlement", parts, mats)
+}
+
+/// Asset 10: Outer Ruined City Skyline Spire & Flying Buttresses (dramatic Gothic horizon architecture!)
+priv fn cook_skyline_spire() -> (GlbScene, pora_math.Vec3) {
+    let tower = SculptPart.new("skyline_cathedral_tower", 0u32, MAT_TAG_BASALT_STONE)
+    let spire = SculptPart.new("skyline_iron_pinnacles", 1u32, MAT_TAG_BRONZE_IRON)
+
+    // Monumental stepped base & lower nave tower block
+    add_beveled_box(mut tower, pora_math.Vec3.new(0.0f32, 2.20f32, 0.0f32), pora_math.Vec3.new(5.20f32, 4.40f32, 5.20f32), 0.12f32, 0.0f32, 0.0f32, 0.0f32, 0.35f32, 0.68f32, 0.3f32)
+    // Mid belfry tower shaft
+    add_beveled_box(mut tower, pora_math.Vec3.new(0.0f32, 7.60f32, 0.0f32), pora_math.Vec3.new(3.80f32, 6.80f32, 3.80f32), 0.14f32, 0.0f32, 0.0f32, 0.0f32, 0.56f32, 0.86f32, 0.35f32)
+    // Upper octagonal bell-chamber setback
+    let pr: [f32; 4] = [2.15f32, 1.85f32, 1.55f32, 0.22f32]
+    let py: [f32; 4] = [10.80f32, 13.60f32, 14.40f32, 19.20f32]
+    add_lathe(mut tower, pora_math.VEC3_ZERO, pr, py, 8u32, 0.07f32, 8.0f32, 0.3927f32, 0.72f32, 1.0f32, 0.35f32, false, true)
+
+    // 4 sweeping external flying buttress piers + diagonal stone arches!
+    for i in 0..4u32 {
+        let ang = (i.to_f32() / 4.0f32) * std.f32.TAU + 0.7854f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        // Outer buttress pinnacle pier
+        add_beveled_box(mut tower, pora_math.Vec3.new(ca * 3.10f32, 4.40f32, sa * 3.10f32), pora_math.Vec3.new(1.10f32, 8.80f32, 1.10f32), 0.18f32, 0.0f32, ang, 0.0f32, 0.44f32, 0.86f32, 0.4f32)
+        // Sweeping diagonal flying buttress rib
+        add_tapered_limb(
+            mut tower,
+            pora_math.Vec3.new(ca * 3.00f32, 6.40f32, sa * 3.00f32),
+            pora_math.Vec3.new(ca * 1.50f32, 10.60f32, sa * 1.50f32),
+            0.36f32, 0.48f32, 0.30f32, 0.40f32, 6u32, 0.65f32, 0.90f32, 0.4f32,
+        )
+        // Sharp corner spire pinnacle
+        add_tapered_limb(
+            mut spire,
+            pora_math.Vec3.new(ca * 3.10f32, 8.70f32, sa * 3.10f32),
+            pora_math.Vec3.new(ca * 3.10f32, 11.40f32, sa * 3.10f32),
+            0.42f32, 0.42f32, 0.04f32, 0.04f32, 6u32, 0.80f32, 1.0f32, 0.6f32,
+        )
+    }
+
+    // Iron lightning cross-finial crowning the ruined cathedral spire
+    add_tapered_limb(mut spire, pora_math.Vec3.new(0.0f32, 18.8f32, 0.0f32), pora_math.Vec3.new(0.0f32, 21.0f32, 0.0f32), 0.12f32, 0.12f32, 0.03f32, 0.03f32, 6u32, 0.85f32, 1.0f32, 1.0f32)
+    add_beveled_box(mut spire, pora_math.Vec3.new(0.0f32, 19.9f32, 0.0f32), pora_math.Vec3.new(1.30f32, 0.18f32, 0.18f32), 0.20f32, 0.0f32, 0.0f32, 0.0f32, 0.88f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(tower); parts.push(spire)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("skyline_gothic_stone", 0.20f32, 0.21f32, 0.24f32, 0.86f32, 0.04f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BASALT_STONE))
+    mats.push(make_mat("skyline_iron_spire", 0.16f32, 0.17f32, 0.20f32, 0.48f32, 0.82f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("ruined_city_skyline_spire", parts, mats)
+}
+
+/// Asset 11: Ornate Iron & Bronze Brazier (tri-legged forged tripod, flanged bronze fire bowl, chained supports, glowing ember mound)
+priv fn cook_ornate_brazier() -> (GlbScene, pora_math.Vec3) {
+    let bronze = SculptPart.new("brazier_bronze_bowl", 0u32, MAT_TAG_BRONZE_IRON)
+    let ember = SculptPart.new("brazier_ember_core", 1u32, MAT_TAG_MOLTEN_MAGMA)
+
+    // Stepped hexagonal stone-iron base pad
+    let base_r: [f32; 3] = [0.56f32, 0.50f32, 0.44f32]
+    let base_y: [f32; 3] = [0.0f32, 0.12f32, 0.20f32]
+    add_lathe(mut bronze, pora_math.VEC3_ZERO, base_r, base_y, 6u32, 0.0f32, 0.0f32, 0.0f32, 0.42f32, 0.72f32, 1.0f32, true, true)
+
+    // Central fluted bronze stem + ornate lathe-turned ribbed fire bowl!
+    let bowl_r: [f32; 8] = [0.22f32, 0.15f32, 0.20f32, 0.17f32, 0.42f32, 0.58f32, 0.64f32, 0.54f32]
+    let bowl_y: [f32; 8] = [0.18f32, 0.46f32, 0.62f32, 0.86f32, 1.04f32, 1.24f32, 1.38f32, 1.44f32]
+    add_lathe(mut bronze, pora_math.VEC3_ZERO, bowl_r, bowl_y, 12u32, 0.07f32, 12.0f32, 0.0f32, 0.55f32, 0.96f32, 1.0f32, false, true)
+
+    // 3 splayed forged-iron buttress legs + decorative chained support struts
+    for i in 0..3u32 {
+        let ang = (i.to_f32() / 3.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        add_tapered_limb(
+            mut bronze,
+            pora_math.Vec3.new(ca * 0.48f32, 0.16f32, sa * 0.48f32),
+            pora_math.Vec3.new(ca * 0.54f32, 1.22f32, sa * 0.54f32),
+            0.055f32, 0.055f32, 0.044f32, 0.044f32, 6u32, 0.52f32, 0.92f32, 1.0f32,
+        )
+        // Diagonal chain brace from leg to rim
+        let ang2 = ang + 1.0472f32
+        let (s2, c2) = std.f32.sin_cos(ang2)
+        add_tapered_limb(
+            mut bronze,
+            pora_math.Vec3.new(ca * 0.46f32, 0.68f32, sa * 0.46f32),
+            pora_math.Vec3.new(c2 * 0.56f32, 1.34f32, s2 * 0.56f32),
+            0.024f32, 0.024f32, 0.024f32, 0.024f32, 5u32, 0.70f32, 0.94f32, 1.0f32,
+        )
+    }
+
+    // Incandescent faceted ember mound & flame crown
+    add_faceted_crystal(mut ember, pora_math.Vec3.new(0.0f32, 1.56f32, 0.0f32), 0.36f32, 0.34f32, 0.36f32, 8u32, -0.25f32, 0.90f32, 1.0f32)
+    add_faceted_crystal(mut ember, pora_math.Vec3.new(0.14f32, 1.50f32, -0.10f32), 0.18f32, 0.24f32, 0.18f32, 6u32, -0.20f32, 0.90f32, 1.0f32)
+    add_faceted_crystal(mut ember, pora_math.Vec3.new(-0.15f32, 1.50f32, 0.12f32), 0.18f32, 0.22f32, 0.18f32, 6u32, -0.20f32, 0.90f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(bronze); parts.push(ember)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("forged_brazier_bronze", 0.58f32, 0.42f32, 0.22f32, 0.34f32, 0.88f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    mats.push(make_mat("brazier_ember", 1.0f32, 0.44f32, 0.10f32, 0.18f32, 0.0f32, 1.0f32, 0.46f32, 0.10f32, MAT_TAG_MOLTEN_MAGMA))
+    finalize_cooked_scene("ornate_iron_brazier", parts, mats)
+}
+
+/// Asset 12: Stepped Obsidian Conduit Dais (3-tier chamfered octagonal platform + corner bronze bollards)
+priv fn cook_obsidian_dais() -> (GlbScene, pora_math.Vec3) {
+    let ob = SculptPart.new("dais_obsidian_steps", 0u32, MAT_TAG_BASALT_STONE)
+    let bronze = SculptPart.new("dais_bronze_bollards", 1u32, MAT_TAG_BRONZE_IRON)
+
+    // 3 concentric chamfered octagonal ritual steps
+    let pr: [f32; 7] = [2.30f32, 2.24f32, 1.88f32, 1.82f32, 1.48f32, 1.40f32, 1.24f32]
+    let py: [f32; 7] = [0.0f32, 0.26f32, 0.28f32, 0.54f32, 0.56f32, 0.82f32, 0.86f32]
+    add_lathe(mut ob, pora_math.VEC3_ZERO, pr, py, 8u32, 0.0f32, 0.0f32, 0.3927f32, 0.46f32, 0.96f32, 0.65f32, true, true)
+
+    // 4 corner bronze ritual bollards anchoring the dais perimeter
+    for i in 0..4u32 {
+        let ang = (i.to_f32() / 4.0f32) * std.f32.TAU + 0.7854f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        add_beveled_box(mut bronze, pora_math.Vec3.new(ca * 1.98f32, 0.54f32, sa * 1.98f32), pora_math.Vec3.new(0.36f32, 0.68f32, 0.36f32), 0.22f32, 0.0f32, ang, 0.0f32, 0.62f32, 0.98f32, 1.0f32)
+    }
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(ob); parts.push(bronze)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("obsidian_dais", 0.09f32, 0.10f32, 0.13f32, 0.24f32, 0.35f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BASALT_STONE))
+    mats.push(make_mat("dais_bronze_trim", 0.70f32, 0.52f32, 0.25f32, 0.30f32, 0.90f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("stepped_obsidian_dais", parts, mats)
+}
+
+/// Asset 13: Floating Carved Obelisk Crown (segmented octagonal bronze halo + 8 rune fins + 4 crystal nodes)
+priv fn cook_runic_crown() -> (GlbScene, pora_math.Vec3) {
+    let bronze = SculptPart.new("crown_halo_ring", 0u32, MAT_TAG_BRONZE_IRON)
+    let runes = SculptPart.new("crown_energy_nodes", 1u32, MAT_TAG_EMISSIVE_ARC)
+
+    let segs: u32 = 12u32
+    let radius: f32 = 2.05f32
+    for i in 0..segs {
+        let a0 = std.f32.TAU * (i.to_f32() / segs.to_f32())
+        let a1 = std.f32.TAU * ((i + 1u32).to_f32() / segs.to_f32())
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let p0 = pora_math.Vec3.new(c0 * radius, 0.0f32, s0 * radius)
+        let p1 = pora_math.Vec3.new(c1 * radius, 0.0f32, s1 * radius)
+        add_tapered_limb(mut bronze, p0, p1, 0.14f32, 0.20f32, 0.14f32, 0.20f32, 6u32, 0.74f32, 0.94f32, 1.0f32)
+        // Carved vertical gothic rune fin at every segment joint
+        add_beveled_box(mut bronze, pora_math.Vec3.new(c0 * (radius + 0.12f32), 0.10f32, s0 * (radius + 0.12f32)), pora_math.Vec3.new(0.24f32, 0.56f32, 0.14f32), 0.22f32, 0.0f32, -a0, 0.0f32, 0.78f32, 1.0f32, 1.0f32)
+        if (i % 3u32) == 0u32 {
+            add_faceted_crystal(mut runes, pora_math.Vec3.new(c0 * (radius - 0.18f32), 0.16f32, s0 * (radius - 0.18f32)), 0.16f32, 0.34f32, 0.16f32, 6u32, 0.0f32, 0.92f32, 1.0f32)
+        }
+    }
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(bronze); parts.push(runes)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("runic_crown_bronze", 0.80f32, 0.62f32, 0.28f32, 0.26f32, 0.92f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    mats.push(make_mat("crown_arc_gems", 0.22f32, 0.90f32, 1.0f32, 0.12f32, 0.10f32, 0.22f32, 0.90f32, 1.0f32, MAT_TAG_EMISSIVE_ARC))
+    finalize_cooked_scene("floating_runic_crown", parts, mats)
+}
+
+/// Asset 14: Shattered Low Tactical Ruin Wall (descending broken stone courses + rubble apron + stanchion)
+priv fn cook_masonry_ruin_wall() -> (GlbScene, pora_math.Vec3) {
+    let stone = SculptPart.new("ruin_wall_courses", 0u32, MAT_TAG_LIMESTONE)
+    let iron = SculptPart.new("ruin_wall_stanchion", 1u32, MAT_TAG_BRONZE_IRON)
+
+    add_beveled_box(mut stone, pora_math.Vec3.new(0.0f32, 0.16f32, 0.0f32), pora_math.Vec3.new(3.40f32, 0.32f32, 0.98f32), 0.16f32, 0.0f32, 0.0f32, 0.0f32, 0.44f32, 0.76f32, 0.7f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new(-1.05f32, 0.98f32, 0.0f32), pora_math.Vec3.new(1.18f32, 1.38f32, 0.80f32), 0.15f32, 0.0f32, 0.0f32, 0.0f32, 0.62f32, 0.98f32, 0.7f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new( 0.05f32, 0.76f32, 0.02f32), pora_math.Vec3.new(1.06f32, 0.94f32, 0.76f32), 0.16f32, 0.0f32, 0.03f32, 0.0f32, 0.62f32, 0.94f32, 0.7f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new( 1.06f32, 0.50f32, -0.02f32), pora_math.Vec3.new(1.04f32, 0.46f32, 0.72f32), 0.18f32, 0.04f32, -0.06f32, -0.06f32, 0.58f32, 0.88f32, 0.7f32)
+    add_beveled_box(mut stone, pora_math.Vec3.new(-1.08f32, 1.70f32, 0.0f32), pora_math.Vec3.new(1.26f32, 0.18f32, 0.92f32), 0.22f32, 0.0f32, 0.0f32, 0.0f32, 0.82f32, 1.0f32, 0.8f32)
+    add_tapered_limb(mut iron, pora_math.Vec3.new(0.42f32, 1.12f32, 0.0f32), pora_math.Vec3.new(0.94f32, 1.38f32, 0.10f32), 0.035f32, 0.035f32, 0.022f32, 0.022f32, 6u32, 0.74f32, 1.0f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(stone); parts.push(iron)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("ruin_wall_stone", 0.34f32, 0.32f32, 0.29f32, 0.82f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_LIMESTONE))
+    mats.push(make_mat("ruin_iron_rod", 0.20f32, 0.21f32, 0.23f32, 0.48f32, 0.84f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("shattered_ruin_wall", parts, mats)
+}
+
+/// Asset 15: Carved Aether / XP Core Shard (faceted emerald prism + tilted bronze collar)
+priv fn cook_xp_shard() -> (GlbScene, pora_math.Vec3) {
+    let crystal = SculptPart.new("aether_crystal", 0u32, MAT_TAG_EMISSIVE_ARC)
+    let collar = SculptPart.new("aether_collar", 1u32, MAT_TAG_BRONZE_IRON)
+
+    add_faceted_crystal(mut crystal, pora_math.VEC3_ZERO, 0.18f32, 0.34f32, 0.18f32, 6u32, 0.06f32, 0.88f32, 1.0f32)
+    add_beveled_box(mut collar, pora_math.VEC3_ZERO, pora_math.Vec3.new(0.42f32, 0.07f32, 0.42f32), 0.24f32, 0.28f32, 0.45f32, 0.18f32, 0.78f32, 0.96f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(crystal); parts.push(collar)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("aether_emerald", 0.15f32, 0.95f32, 0.56f32, 0.12f32, 0.20f32, 0.15f32, 0.95f32, 0.56f32, MAT_TAG_EMISSIVE_ARC))
+    mats.push(make_mat("aether_brass", 0.76f32, 0.60f32, 0.28f32, 0.28f32, 0.90f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("runic_aether_shard", parts, mats)
+}
+
+/// Asset 16: Forged Iron War Banner Standard (mounting pole, spear finial, crossbeam for XPBD cloth)
+priv fn cook_banner_standard() -> (GlbScene, pora_math.Vec3) {
+    let iron = SculptPart.new("banner_pole_iron", 0u32, MAT_TAG_BRONZE_IRON)
+    let finial = SculptPart.new("banner_spear_finial", 1u32, MAT_TAG_BRONZE_IRON)
+
+    add_beveled_box(mut iron, pora_math.Vec3.new(0.0f32, 0.16f32, 0.0f32), pora_math.Vec3.new(0.42f32, 0.32f32, 0.42f32), 0.22f32, 0.0f32, 0.7854f32, 0.0f32, 0.45f32, 0.78f32, 1.0f32)
+    add_tapered_limb(mut iron, pora_math.Vec3.new(0.0f32, 0.28f32, 0.0f32), pora_math.Vec3.new(0.0f32, 3.25f32, 0.0f32), 0.055f32, 0.055f32, 0.042f32, 0.042f32, 8u32, 0.58f32, 0.94f32, 1.0f32)
+    add_tapered_limb(mut iron, pora_math.Vec3.new(-0.56f32, 2.98f32, 0.0f32), pora_math.Vec3.new(0.56f32, 2.98f32, 0.0f32), 0.036f32, 0.036f32, 0.036f32, 0.036f32, 6u32, 0.80f32, 0.80f32, 1.0f32)
+    add_faceted_crystal(mut finial, pora_math.Vec3.new(0.0f32, 3.46f32, 0.0f32), 0.10f32, 0.28f32, 0.06f32, 6u32, -0.20f32, 0.84f32, 1.0f32)
+
+    let parts = Vec.with_capacity<SculptPart>(2u64)
+    parts.push(iron); parts.push(finial)
+    let mats = Vec.with_capacity<GlbMaterial>(2u64)
+    mats.push(make_mat("banner_wrought_iron", 0.19f32, 0.20f32, 0.22f32, 0.44f32, 0.86f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    mats.push(make_mat("banner_bronze_finial", 0.72f32, 0.55f32, 0.26f32, 0.30f32, 0.90f32, 0.0f32, 0.0f32, 0.0f32, MAT_TAG_BRONZE_IRON))
+    finalize_cooked_scene("war_banner_standard", parts, mats)
+}
+
+/// Builds the cooked multi-primitive `GlbScene` and natural meter scale for any asset ID `0..16`.
+pub fn cook_asset_with_scale(mesh_id: u32) -> (GlbScene, pora_math.Vec3) {
+    if mesh_id == MESH_ID_COVER_BLOCK { cook_cover_block() }
+    else if mesh_id == MESH_ID_FLUTED_COLUMN { cook_fluted_column() }
+    else if mesh_id == MESH_ID_PLASMA_ORB { cook_plasma_orb() }
+    else if mesh_id == MESH_ID_VANGUARD_HERO { cook_vanguard_hero() }
+    else if mesh_id == MESH_ID_RUNIC_OBELISK { cook_runic_obelisk() }
+    else if mesh_id == MESH_ID_COBBLESTONE_FLOOR { cook_cobblestone_floor() }
+    else if mesh_id == MESH_ID_BLIGHT_SWARM { cook_blight_swarm() }
+    else if mesh_id == MESH_ID_MAGMA_BRUTE { cook_magma_brute() }
+    else if mesh_id == MESH_ID_GOTHIC_ARCH { cook_gothic_arch() }
+    else if mesh_id == MESH_ID_PERIMETER_BATTLEMENT { cook_perimeter_battlement() }
+    else if mesh_id == MESH_ID_SKYLINE_SPIRE { cook_skyline_spire() }
+    else if mesh_id == MESH_ID_ORNATE_BRAZIER { cook_ornate_brazier() }
+    else if mesh_id == MESH_ID_OBSIDIAN_DAIS { cook_obsidian_dais() }
+    else if mesh_id == MESH_ID_RUNIC_CROWN { cook_runic_crown() }
+    else if mesh_id == MESH_ID_MASONRY_RUIN_WALL { cook_masonry_ruin_wall() }
+    else if mesh_id == MESH_ID_XP_SHARD { cook_xp_shard() }
+    else { cook_banner_standard() }
+}
+
+pub fn cook_asset_scene(mesh_id: u32) -> GlbScene {
+    let (sc, _) = cook_asset_with_scale(mesh_id)
+    sc
+}
+
+/// Emits spec-compliant multi-primitive Khronos glTF 2.0 binary (`.glb`) bytes for any cooked asset.
+pub fn cook_asset_glb(mesh_id: u32) -> Vec<u8> {
+    let sc = cook_asset_scene(mesh_id)
+    encode_glb_scene(sc)
+}
+
+// =============================================================================
+// Hardware-Optimal Meshlet + Hierarchical Cluster LOD DAG Builder -> GpuMeshPool
+// =============================================================================
+
+@derive(Copy)
+priv struct CookerClusterNode {
+    pub first_index: u32
+    pub index_count: u32
+    pub center: pora_math.Vec3
+    pub radius: f32
+    pub cone_axis: pora_math.Vec3
+    pub cone_cutoff: f32
+    pub self_error_m: f32
+    pub parent_error_m: f32
+    pub parent_center: pora_math.Vec3
+    pub lod_level: u8
+}
+
+priv fn finalize_leaf_node(
+    verts: [pora_rhi.VertexGpu],
+    indices: [u32],
+    first_index: u32,
+    index_count: u32,
+) -> CookerClusterNode {
+    let bmin = pora_math.Vec3.splat(1.0e9f32)
+    let bmax = pora_math.Vec3.splat(-1.0e9f32)
+    let n_sum = pora_math.VEC3_ZERO
+    let n_tris = index_count / 3u32
+
+    for t in 0..n_tris.to_u64() {
+        let b = first_index.to_u64() + t * 3u64
+        let a0 = std.simd.f32x4.to_array(verts[indices[b].to_u64()].pos_u)
+        let a1 = std.simd.f32x4.to_array(verts[indices[b + 1u64].to_u64()].pos_u)
+        let a2 = std.simd.f32x4.to_array(verts[indices[b + 2u64].to_u64()].pos_u)
+        let p0 = pora_math.Vec3.new(a0[0], a0[1], a0[2])
+        let p1 = pora_math.Vec3.new(a1[0], a1[1], a1[2])
+        let p2 = pora_math.Vec3.new(a2[0], a2[1], a2[2])
+
+        bmin = pora_math.Vec3.new(
+            std.f32.min(bmin.x, std.f32.min(p0.x, std.f32.min(p1.x, p2.x))),
+            std.f32.min(bmin.y, std.f32.min(p0.y, std.f32.min(p1.y, p2.y))),
+            std.f32.min(bmin.z, std.f32.min(p0.z, std.f32.min(p1.z, p2.z))),
+        )
+        bmax = pora_math.Vec3.new(
+            std.f32.max(bmax.x, std.f32.max(p0.x, std.f32.max(p1.x, p2.x))),
+            std.f32.max(bmax.y, std.f32.max(p0.y, std.f32.max(p1.y, p2.y))),
+            std.f32.max(bmax.z, std.f32.max(p0.z, std.f32.max(p1.z, p2.z))),
+        )
+        n_sum = n_sum.add(p1.sub(p0).cross(p2.sub(p0)).normalize_or_zero())
+    }
+
+    let center = bmin.add(bmax).scale(0.5f32)
+    let radius = 0.0f32
+    for i in 0..index_count.to_u64() {
+        let a = std.simd.f32x4.to_array(verts[indices[first_index.to_u64() + i].to_u64()].pos_u)
+        let d = pora_math.Vec3.new(a[0], a[1], a[2]).sub(center).len()
+        if d > radius { radius = d }
+    }
+
+    let axis = n_sum.normalize_or_zero()
+    let min_dot = 1.0f32
+    if axis.dot(axis) > 0.25f32 {
+        for t in 0..n_tris.to_u64() {
+            let b = first_index.to_u64() + t * 3u64
+            let a0 = std.simd.f32x4.to_array(verts[indices[b].to_u64()].pos_u)
+            let a1 = std.simd.f32x4.to_array(verts[indices[b + 1u64].to_u64()].pos_u)
+            let a2 = std.simd.f32x4.to_array(verts[indices[b + 2u64].to_u64()].pos_u)
+            let p0 = pora_math.Vec3.new(a0[0], a0[1], a0[2])
+            let p1 = pora_math.Vec3.new(a1[0], a1[1], a1[2])
+            let p2 = pora_math.Vec3.new(a2[0], a2[1], a2[2])
+            let dp = p1.sub(p0).cross(p2.sub(p0)).normalize_or_zero().dot(axis)
+            if dp < min_dot { min_dot = dp }
+        }
+    } else {
+        min_dot = -1.0f32
+    }
+
+    let cone_cutoff = if min_dot <= 0.1f32 {
+        1.0f32
+    } else {
+        std.f32.min(0.999f32, std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - min_dot * min_dot)) + 0.02f32)
+    }
+
+    CookerClusterNode {
+        lod_level: 0u8,
+        first_index,
+        index_count,
+        center,
+        radius: std.f32.max(radius, 1.0e-4f32),
+        cone_axis: axis,
+        cone_cutoff,
+        self_error_m: 0.0f32,
+        parent_error_m: 1.0e9f32,
+        parent_center: center,
+    }
+}
+
+/// Partitions GPU vertices & indices into hardware-optimal Meshlets (`<= 64` unique verts,
+/// `<= 124` tris per LOD0 leaf) and builds a bottom-up monotone LOD DAG of `MeshletClusterGpu`
+/// nodes matching `docs/WAVE4_ABI_CONTRACT.md` 1:1.
+pub fn build_meshlet_clusters_gpu(
+    verts: [pora_rhi.VertexGpu],
+    raw_indices: [u32],
+    max_verts: u32,
+    max_tris: u32,
+) -> (Vec<u32>, Vec<pora_rhi.MeshletClusterGpu>, u8) {
+    let mv = std.num.clamp(max_verts, 16u32, 64u32)
+    let mt = std.num.clamp(max_tris, 8u32, 124u32)
+    let tri_total = (raw_indices.len() / 3u64).to_u32()
+
+    let nodes = Vec.with_capacity<CookerClusterNode>(std.num.max(8u64, (tri_total.to_u64() / mt.to_u64() + 2u64) * 2u64))
+    let out_indices = Vec.with_capacity<u32>(raw_indices.len() * 2u64)
+    let cur_verts = Vec.with_capacity<u32>(mv.to_u64())
+    let cur_start: u32 = 0u32
+    let cur_tris: u32 = 0u32
+
+    for t in 0..tri_total {
+        let base = t.to_u64() * 3u64
+        let i0 = raw_indices[base]
+        let i1 = raw_indices[base + 1u64]
+        let i2 = raw_indices[base + 2u64]
+
+        let has0 = false; let has1 = false; let has2 = false
+        for vi in 0..cur_verts.len() {
+            let v = cur_verts[vi]
+            if v == i0 { has0 = true }
+            if v == i1 { has1 = true }
+            if v == i2 { has2 = true }
+        }
+        let add_v: u32 = 0u32
+        if !has0 { add_v += 1u32 }
+        if !has1 && i1 != i0 { add_v += 1u32 }
+        if !has2 && i2 != i0 && i2 != i1 { add_v += 1u32 }
+
+        if cur_tris > 0u32 && (cur_tris >= mt || cur_verts.len().to_u32() + add_v > mv) {
+            nodes.push(finalize_leaf_node(verts, out_indices.view_of(), cur_start, cur_tris * 3u32))
+            cur_verts.clear()
+            cur_start = out_indices.len().to_u32()
+            cur_tris = 0u32
+            has0 = false; has1 = false; has2 = false
+        }
+
+        if !has0 { cur_verts.push(i0) }
+        if !has1 && i1 != i0 { cur_verts.push(i1) }
+        if !has2 && i2 != i0 && i2 != i1 { cur_verts.push(i2) }
+        out_indices.push(i0); out_indices.push(i1); out_indices.push(i2)
+        cur_tris += 1u32
+    }
+    if cur_tris > 0u32 {
+        nodes.push(finalize_leaf_node(verts, out_indices.view_of(), cur_start, cur_tris * 3u32))
+    }
+
+    // Bottom-up hierarchical LOD DAG merge (grouping up to 4 sibling clusters per parent)
+    let level_start: u32 = 0u32
+    let level_end = nodes.len().to_u32()
+    let cur_lod: u8 = 0u8
+
+    while (level_end - level_start) > 1u32 && cur_lod < 7u8 {
+        let next_lod = cur_lod + 1u8
+        let next_start = nodes.len().to_u32()
+        let ci = level_start
+        while ci < level_end {
+            let group_end = std.num.min(ci + 4u32, level_end)
+            let cnt = (group_end - ci).to_f32()
+            let sum_c = pora_math.VEC3_ZERO
+            let max_child_err = 0.0f32
+            for k in ci.to_u64()..group_end.to_u64() {
+                sum_c = sum_c.add(nodes[k].center)
+                if nodes[k].self_error_m > max_child_err { max_child_err = nodes[k].self_error_m }
+            }
+            let p_center = sum_c.scale(1.0f32 / cnt)
+            let p_radius = 0.0f32
+            let cone_sum = pora_math.VEC3_ZERO
+            for k in ci.to_u64()..group_end.to_u64() {
+                let d = nodes[k].center.sub(p_center).len() + nodes[k].radius
+                if d > p_radius { p_radius = d }
+                cone_sum = cone_sum.add(nodes[k].cone_axis)
+            }
+
+            // Coarse stride-2 representative index slice for parent LOD cluster
+            let p_first_idx = out_indices.len().to_u32()
+            for k in ci.to_u64()..group_end.to_u64() {
+                let ch = nodes[k]
+                let n_tris = ch.index_count / 3u32
+                let ti: u32 = 0u32
+                while ti < n_tris {
+                    let sb = (ch.first_index + ti * 3u32).to_u64()
+                    out_indices.push(out_indices[sb])
+                    out_indices.push(out_indices[sb + 1u64])
+                    out_indices.push(out_indices[sb + 2u64])
+                    ti += 2u32
+                }
+            }
+            let p_idx_cnt = out_indices.len().to_u32() - p_first_idx
+            let p_err = std.f32.max(max_child_err * 2.15f32, p_radius * 0.035f32 * next_lod.to_f32())
+            let p_axis = cone_sum.normalize_or_zero()
+            let p_cutoff = if p_axis.dot(p_axis) < 0.25f32 { 1.0f32 } else { 0.92f32 }
+
+            for k in ci.to_u64()..group_end.to_u64() {
+                nodes[k].parent_error_m = p_err
+                nodes[k].parent_center = p_center
+            }
+            nodes.push(CookerClusterNode {
+                lod_level: next_lod,
+                first_index: p_first_idx,
+                index_count: p_idx_cnt,
+                center: p_center,
+                radius: std.f32.max(p_radius, 1.0e-4f32),
+                cone_axis: p_axis,
+                cone_cutoff: p_cutoff,
+                self_error_m: p_err,
+                parent_error_m: 1.0e9f32,
+                parent_center: p_center,
+            })
+            ci = group_end
+        }
+        level_start = next_start
+        level_end = nodes.len().to_u32()
+        cur_lod = next_lod
+    }
+
+    let gpu_clusters = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(nodes.len())
+    for i in 0..nodes.len() {
+        let c = nodes[i]
+        gpu_clusters.push(pora_rhi.MeshletClusterGpu {
+            bound_sphere: std.simd.f32x4.from_array([c.center.x, c.center.y, c.center.z, c.radius]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([c.cone_axis.x, c.cone_axis.y, c.cone_axis.z, c.cone_cutoff]),
+            lod_parent_sphere: std.simd.f32x4.from_array([c.parent_center.x, c.parent_center.y, c.parent_center.z, c.parent_error_m]),
+            index_lod_err: std.simd.f32x4.from_array([c.first_index.to_f32(), c.index_count.to_f32(), c.lod_level.to_f32(), c.self_error_m]),
+        })
+    }
+    (out_indices, gpu_clusters, cur_lod)
+}
+
+/// Registers a parsed or procedurally cooked `GlbScene` into `GpuMeshPool` with full
+/// `MeshletClusterGpu` LOD DAG generation and encoded material-slot flags.
+pub fn register_glb_scene_in_pool(
+    mut pool: pora_rhi.GpuMeshPool,
+    scene: GlbScene,
+) -> (u32, u32, u8) {
+    let (verts, raw_idxs) = scene.to_gpu_vertices()
+    let (dag_idxs, clusters, max_lod) = build_meshlet_clusters_gpu(verts.view_of(), raw_idxs.view_of(), 64u32, 124u32)
+    let mat_flags: u32 = 0u32
+    for pi in 0..scene.primitives.len() {
+        let tag = scene.primitives[pi].material_slot_tag & 31u32
+        mat_flags = mat_flags | (1u32 << tag)
+    }
+    let id = pool.register_mesh(verts.view_of(), dag_idxs.view_of(), clusters.view_of(), mat_flags)
+    // Keep `MeshDescriptorGpu.index_count` scoped strictly to LOD 0 (`raw_idxs.len()`) so direct,
+    // VSM shadow, and bucketed draws render LOD 0 once with zero coplanar LOD 1..N Z-fighting,
+    // while `pool.indices` & `pool.clusters` retain the full rebased multi-LOD DAG for `mega_cull_cs`.
+    pool.meshes[id.to_u64()].index_count = raw_idxs.len().to_u32()
+    (id, (raw_idxs.len() / 3u64).to_u32(), max_lod)
+}
+
+/// One-call deterministic Wave 4 E-Day Asset Cooker: cooks all 17 multi-part `.glb` silhouettes,
+/// partitions every mesh into real `MeshletClusterGpu` LOD DAGs, and uploads them into a unified
+/// `pora_rhi.GpuMeshPool` ready for Metal, Vulkan, DX12, and WebGPU!
+pub fn cook_eday_courtyard_pool() -> CookedAssetCatalog {
+    let pool = pora_rhi.GpuMeshPool.new(16384u64, 49152u64, 512u64)
+    let natural_scales = Vec.with_capacity<pora_math.Vec3>(COOKED_MESH_ASSET_COUNT.to_u64())
+    let total_tris: u32 = 0u32
+    let max_lod: u8 = 0u8
+
+    for mid in 0..COOKED_MESH_ASSET_COUNT {
+        let (sc, nat_s) = cook_asset_with_scale(mid)
+        natural_scales.push(nat_s)
+        let (_, tris, lod) = register_glb_scene_in_pool(mut pool, sc)
+        total_tris += tris
+        if lod > max_lod { max_lod = lod }
+    }
+
+    let total_clusters = pool.total_clusters()
+    CookedAssetCatalog {
+        pool,
+        mesh_ids: CourtyardMeshIds.canonical(),
+        natural_scales,
+        total_triangles: total_tris,
+        total_clusters,
+        max_lod,
+    }
+}

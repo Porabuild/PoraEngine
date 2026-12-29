@@ -218,3 +218,230 @@ pub fn VirtualTexturePager.step_frame(mut p: VirtualTexturePager, dt_s: f32, fad
 
     dma_used
 }
+
+/// Hard Wave 4 VRAM & DMA streaming budgets for GPU Sparse Virtual Texturing.
+pub const SVT_MAX_ATLAS_VRAM_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const SVT_NATIVE_DMA_BUDGET_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+pub const SVT_WEBGPU_DMA_BUDGET_BYTES: u64 = 512u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct SvtStreamingStats {
+    pub tracked_tiles: u32
+    pub resident_tiles: u32
+    pub fading_tiles: u32
+    pub used_vram_bytes: u64
+    pub max_vram_bytes: u64
+    pub last_dma_bytes: u64
+    pub max_dma_bytes: u64
+    pub avg_mip_blend: f32
+}
+
+/// Native desktop SVT pager preset: <= 16 MiB physical atlas VRAM, <= 2 MiB/frame DMA cap.
+pub fn VirtualTexturePager.native_desktop_16mb(tile_cap: u64) -> VirtualTexturePager {
+    VirtualTexturePager.new(SVT_MAX_ATLAS_VRAM_BYTES, SVT_NATIVE_DMA_BUDGET_BYTES, tile_cap)
+}
+
+/// Browser WebGPU SVT pager preset: <= 8 MiB physical atlas VRAM, <= 512 KiB/frame DMA cap.
+pub fn VirtualTexturePager.webgpu_8mb(tile_cap: u64) -> VirtualTexturePager {
+    VirtualTexturePager.new(8u64 * 1024u64 * 1024u64, SVT_WEBGPU_DMA_BUDGET_BYTES, tile_cap)
+}
+
+/// Zero-alloc bounded tile request: updates existing tile priority, inserts into pre-allocated
+/// capacity (`tiles.len() < max_entries`), or recycles the lowest-priority non-resident slot.
+/// Never grows `p.tiles` beyond `max_entries`, guaranteeing `@budget(max_heap_allocs: 0)` on hot tick.
+pub fn VirtualTexturePager.request_tile_bounded(
+    mut p: VirtualTexturePager,
+    asset_id: u32,
+    mip_level: u8,
+    page_x: u16,
+    page_y: u16,
+    byte_size: u32,
+    priority: u32,
+    max_entries: u64,
+) -> bool {
+    let clamped_bytes = std.num.min(byte_size.to_u64(), p.max_dma_bytes_per_frame).to_u32()
+    for i in 0..p.tiles.len() {
+        let t = p.tiles[i]
+        if t.asset_id == asset_id && t.mip_level == mip_level && t.page_x == page_x && t.page_y == page_y {
+            if priority > t.priority { p.tiles[i].priority = priority }
+            return true
+        }
+    }
+    if p.tiles.len() < max_entries {
+        p.tiles.push(VirtualTile {
+            asset_id,
+            mip_level,
+            page_x,
+            page_y,
+            byte_size: clamped_bytes,
+            priority,
+            resident: false,
+            fade_alpha: 0.0f32,
+        })
+        return true
+    }
+    // Recycle lowest-priority non-resident slot so hot-path feedback never heap-allocates
+    let victim = std.u64.MAX
+    let low_prio = priority
+    for i in 0..p.tiles.len() {
+        let t = p.tiles[i]
+        if !t.resident && t.priority < low_prio {
+            victim = i
+            low_prio = t.priority
+        }
+    }
+    if victim != std.u64.MAX {
+        p.tiles[victim] = VirtualTile {
+            asset_id,
+            mip_level,
+            page_x,
+            page_y,
+            byte_size: clamped_bytes,
+            priority,
+            resident: false,
+            fade_alpha: 0.0f32,
+        }
+        return true
+    }
+    false
+}
+
+/// Zero-alloc ingestion of GPU sampler-feedback requests (`SvtFeedbackGpu`) into the pager.
+/// Tail mips receive elevated priority so geometry always retains smooth coarse coverage while
+/// fine mips stream incrementally and cross-fade via `fade_alpha`.
+pub fn VirtualTexturePager.ingest_gpu_feedback(
+    mut p: VirtualTexturePager,
+    feedback: [SvtFeedbackGpu],
+    tile_byte_size: u32,
+    base_priority: u32,
+    max_entries: u64,
+) -> u32 {
+    let accepted: u32 = 0u32
+    for i in 0..feedback.len() {
+        let fb = feedback[i]
+        let mip = std.num.min(fb.mip_level, 15u32).to_u8()
+        let px = std.num.min(fb.tile_x, 65535u32).to_u16()
+        let py = std.num.min(fb.tile_y, 65535u32).to_u16()
+        // Coarser mips get a priority boost so base coverage never stalls behind fine detail
+        let prio = base_priority + mip.to_u32() * 64u32 + 32u32
+        if p.request_tile_bounded(fb.asset_id, mip, px, py, tile_byte_size, prio, max_entries) {
+            accepted += 1u32
+        }
+    }
+    accepted
+}
+
+/// Predictive velocity lookahead prefetcher (`cam_pos + velocity * lookahead_s`) eliminating
+/// traversal pop-in before the camera reaches new courtyard tiles. Zero heap allocations.
+pub fn VirtualTexturePager.predict_velocity_prefetch(
+    mut p: VirtualTexturePager,
+    cam_x: f32,
+    cam_z: f32,
+    vel_x: f32,
+    vel_z: f32,
+    lookahead_s: f32,
+    world_span_m: f32,
+    grid_dim: u16,
+    asset_id: u32,
+    mip_level: u8,
+    tile_byte_size: u32,
+    base_priority: u32,
+    max_entries: u64,
+) -> u32 {
+    if grid_dim == 0u16 || world_span_m <= 1.0e-3f32 { return 0u32 }
+    let pred_x = cam_x + vel_x * lookahead_s
+    let pred_z = cam_z + vel_z * lookahead_s
+    let half = world_span_m * 0.5f32
+    let u = std.f32.clamp((pred_x + half) / world_span_m, 0.0f32, 0.9999f32)
+    let v = std.f32.clamp((pred_z + half) / world_span_m, 0.0f32, 0.9999f32)
+    let g = grid_dim.to_i64()
+    let cx = std.num.clamp((u * grid_dim.to_f32()).to_i64(), 0, g - 1)
+    let cy = std.num.clamp((v * grid_dim.to_f32()).to_i64(), 0, g - 1)
+
+    let requested: u32 = 0u32
+    // Prefetch 3x3 neighborhood around predicted camera cell
+    for dzu in 0u64..3u64 {
+        let dz = dzu.to_i64() - 1
+        for dxu in 0u64..3u64 {
+            let dx = dxu.to_i64() - 1
+            let tx = cx + dx
+            let ty = cy + dz
+            if tx >= 0 && tx < g && ty >= 0 && ty < g {
+                let dist_bonus: u32 = if dx == 0 && dz == 0 { 48u32 } else { 16u32 }
+                if p.request_tile_bounded(
+                    asset_id,
+                    mip_level,
+                    tx.to_u16(),
+                    ty.to_u16(),
+                    tile_byte_size,
+                    base_priority + dist_bonus,
+                    max_entries,
+                ) {
+                    requested += 1u32
+                }
+            }
+        }
+    }
+    requested
+}
+
+/// Computes the aggregate smooth `mip_blend` factor in `[0.0, 1.0]` across all resident tiles.
+pub fn VirtualTexturePager.compute_mip_blend(p: VirtualTexturePager) -> f32 {
+    let sum = 0.0f32
+    let cnt: u32 = 0u32
+    for i in 0..p.tiles.len() {
+        if p.tiles[i].resident {
+            sum = sum + p.tiles[i].fade_alpha
+            cnt += 1u32
+        }
+    }
+    if cnt > 0u32 { std.f32.clamp(sum / cnt.to_f32(), 0.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+pub fn VirtualTexturePager.resident_tile_count(p: VirtualTexturePager) -> u32 {
+    let cnt: u32 = 0u32
+    for i in 0..p.tiles.len() {
+        if p.tiles[i].resident { cnt += 1u32 }
+    }
+    cnt
+}
+
+pub fn VirtualTexturePager.tile_fade_alpha(
+    p: VirtualTexturePager,
+    asset_id: u32,
+    mip_level: u8,
+    page_x: u16,
+    page_y: u16,
+) -> f32 {
+    for i in 0..p.tiles.len() {
+        let t = p.tiles[i]
+        if t.asset_id == asset_id && t.mip_level == mip_level && t.page_x == page_x && t.page_y == page_y {
+            return if t.resident { t.fade_alpha } else { 0.0f32 }
+        }
+    }
+    0.0f32
+}
+
+pub fn VirtualTexturePager.snapshot_stats(p: VirtualTexturePager, last_dma_bytes: u64) -> SvtStreamingStats {
+    let resident: u32 = 0u32
+    let fading: u32 = 0u32
+    let fade_sum = 0.0f32
+    for i in 0..p.tiles.len() {
+        let t = p.tiles[i]
+        if t.resident {
+            resident += 1u32
+            fade_sum = fade_sum + t.fade_alpha
+            if t.fade_alpha < 0.999f32 { fading += 1u32 }
+        }
+    }
+    SvtStreamingStats {
+        tracked_tiles: p.tiles.len().to_u32(),
+        resident_tiles: resident,
+        fading_tiles: fading,
+        used_vram_bytes: p.used_vram_bytes,
+        max_vram_bytes: p.max_vram_bytes,
+        last_dma_bytes,
+        max_dma_bytes: p.max_dma_bytes_per_frame,
+        avg_mip_blend: if resident > 0u32 { fade_sum / resident.to_f32() } else { 0.0f32 },
+    }
+}

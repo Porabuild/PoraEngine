@@ -4,5 +4,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "pora_math" }
+        Dep { name: "pora_rhi" }
+        Dep { name: "pora_assets" }
     ]
 }

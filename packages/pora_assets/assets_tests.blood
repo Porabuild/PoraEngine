@@ -53,9 +53,264 @@ test "glb_roundtrip_mesh_and_auto_normals" {
     assert((try parse_glb(bad)).is_err())
 }
 
+test "glb_multi_mesh_multi_primitive_trs_matrix_color0_uv_roundtrip" {
+    // Build a 2-mesh, 3-primitive scene with distinct UVs, COLOR_0 vertex AO, material slot tags,
+    // plus a hierarchical parent TRS -> child 16-float matrix node graph!
+    let p0_pos = Vec.with_capacity<pora_math.Vec3>(3u64)
+    p0_pos.push(pora_math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    p0_pos.push(pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    p0_pos.push(pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let p0_norm = Vec.filled<pora_math.Vec3>(3u64, pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    let p0_uv = Vec.with_capacity<pora_math.Vec2>(3u64)
+    p0_uv.push(pora_math.Vec2.new(0.125f32, 0.25f32))
+    p0_uv.push(pora_math.Vec2.new(0.875f32, 0.25f32))
+    p0_uv.push(pora_math.Vec2.new(0.500f32, 0.75f32))
+    let p0_ao = Vec.with_capacity<f32>(3u64)
+    p0_ao.push(0.35f32); p0_ao.push(0.70f32); p0_ao.push(0.95f32)
+    let p0_idx = Vec.with_capacity<u32>(3u64)
+    p0_idx.push(0u32); p0_idx.push(1u32); p0_idx.push(2u32)
+
+    let p1_pos = Vec.with_capacity<pora_math.Vec3>(3u64)
+    p1_pos.push(pora_math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    p1_pos.push(pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    p1_pos.push(pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let p1_norm = Vec.filled<pora_math.Vec3>(3u64, pora_math.Vec3.new(-1.0f32, 0.0f32, 0.0f32))
+    let p1_uv = Vec.with_capacity<pora_math.Vec2>(3u64)
+    p1_uv.push(pora_math.Vec2.new(0.0f32, 0.0f32))
+    p1_uv.push(pora_math.Vec2.new(1.0f32, 0.0f32))
+    p1_uv.push(pora_math.Vec2.new(0.5f32, 1.0f32))
+    let p1_ao = Vec.filled<f32>(3u64, 0.60f32)
+    let p1_idx = Vec.with_capacity<u32>(3u64)
+    p1_idx.push(0u32); p1_idx.push(1u32); p1_idx.push(2u32)
+
+    let p2_pos = Vec.with_capacity<pora_math.Vec3>(3u64)
+    p2_pos.push(pora_math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    p2_pos.push(pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    p2_pos.push(pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    let p2_norm = Vec.filled<pora_math.Vec3>(3u64, pora_math.VEC3_UP)
+    let p2_uv = Vec.with_capacity<pora_math.Vec2>(3u64)
+    p2_uv.push(pora_math.Vec2.new(0.2f32, 0.3f32))
+    p2_uv.push(pora_math.Vec2.new(0.8f32, 0.3f32))
+    p2_uv.push(pora_math.Vec2.new(0.2f32, 0.9f32))
+    let p2_ao = Vec.filled<f32>(3u64, 0.85f32)
+    let p2_idx = Vec.with_capacity<u32>(3u64)
+    p2_idx.push(0u32); p2_idx.push(1u32); p2_idx.push(2u32)
+
+    let prims = Vec.with_capacity<GlbPrimitive>(3u64)
+    prims.push(GlbPrimitive {
+        name: "m0_p0", mesh_index: 0u32, primitive_index: 0u32, material_index: 0u32, material_slot_tag: MAT_TAG_CERAMITE_ARMOR,
+        positions: p0_pos, normals: p0_norm, uvs: p0_uv, vertex_ao: p0_ao, indices: p0_idx,
+        bounds: pora_math.Aabb { min: pora_math.VEC3_ZERO, max: pora_math.Vec3.new(1.0f32, 1.0f32, 0.0f32) },
+    })
+    prims.push(GlbPrimitive {
+        name: "m0_p1", mesh_index: 0u32, primitive_index: 1u32, material_index: 1u32, material_slot_tag: MAT_TAG_BRONZE_IRON,
+        positions: p1_pos, normals: p1_norm, uvs: p1_uv, vertex_ao: p1_ao, indices: p1_idx,
+        bounds: pora_math.Aabb { min: pora_math.VEC3_ZERO, max: pora_math.Vec3.new(0.0f32, 1.0f32, 1.0f32) },
+    })
+    prims.push(GlbPrimitive {
+        name: "m1_p0", mesh_index: 1u32, primitive_index: 0u32, material_index: 2u32, material_slot_tag: MAT_TAG_EMISSIVE_ARC,
+        positions: p2_pos, normals: p2_norm, uvs: p2_uv, vertex_ao: p2_ao, indices: p2_idx,
+        bounds: pora_math.Aabb { min: pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), max: pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) },
+    })
+
+    let mats = Vec.with_capacity<GlbMaterial>(3u64)
+    mats.push(GlbMaterial { name: "ceramite", base_color: pora_math.Vec4.new(0.2f32, 0.4f32, 0.6f32, 1.0f32), roughness: 0.30f32, metallic: 0.65f32, emissive: pora_math.VEC3_ZERO, slot_tag: MAT_TAG_CERAMITE_ARMOR })
+    mats.push(GlbMaterial { name: "bronze", base_color: pora_math.Vec4.new(0.7f32, 0.5f32, 0.25f32, 1.0f32), roughness: 0.32f32, metallic: 0.90f32, emissive: pora_math.VEC3_ZERO, slot_tag: MAT_TAG_BRONZE_IRON })
+    mats.push(GlbMaterial { name: "visor", base_color: pora_math.Vec4.new(0.2f32, 0.9f32, 1.0f32, 1.0f32), roughness: 0.10f32, metallic: 0.10f32, emissive: pora_math.Vec3.new(0.2f32, 0.9f32, 1.0f32), slot_tag: MAT_TAG_EMISSIVE_ARC })
+
+    let scene = GlbScene {
+        name: "multi_part_rig",
+        primitives: prims,
+        materials: mats,
+        bounds: pora_math.Aabb { min: pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), max: pora_math.Vec3.new(1.0f32, 1.0f32, 1.0f32) },
+        node_count: 2u32,
+        mesh_count: 2u32,
+    }
+
+    // Parent node (TRS: translate (10, 2, -4), scale (2, 2, 2)) -> Child node (matrix translate (0, 3, 0))
+    let parent = GlbNode.from_trs(
+        "root_trs",
+        .Some(0u32),
+        pora_math.Vec3.new(10.0f32, 2.0f32, -4.0f32),
+        pora_math.QUAT_IDENTITY,
+        pora_math.Vec3.new(2.0f32, 2.0f32, 2.0f32),
+    )
+    parent.children.push(1u32)
+
+    let child_m = pora_math.Mat4 {
+        c0: pora_math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        c1: pora_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+        c2: pora_math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        c3: pora_math.Vec4.new(0.0f32, 3.0f32, 0.0f32, 1.0f32),
+    }
+    let child = GlbNode.from_matrix("child_mat", .Some(1u32), child_m)
+    let nodes = Vec.with_capacity<GlbNode>(2u64)
+    nodes.push(parent); nodes.push(child)
+
+    let glb = encode_glb_scene_with_nodes(scene, nodes.view_of())
+    let parsed = parse_glb_scene(glb.view_of())?
+    assert(parsed.name == "multi_part_rig")
+    assert(parsed.mesh_count == 2u32)
+    assert(parsed.node_count == 2u32)
+    assert(parsed.primitives.len() == 3u64)
+    assert(parsed.materials.len() == 3u64)
+
+    // Verify material slot tags preserved across all 3 primitives
+    assert(parsed.primitives[0].material_slot_tag == MAT_TAG_CERAMITE_ARMOR)
+    assert(parsed.primitives[1].material_slot_tag == MAT_TAG_BRONZE_IRON)
+    assert(parsed.primitives[2].material_slot_tag == MAT_TAG_EMISSIVE_ARC)
+
+    // Verify parent TRS transform applied to mesh 0: (1, 0, 0) * 2 + (10, 2, -4) = (12, 2, -4)
+    let p0_v1 = parsed.primitives[0].positions[1]
+    assert(std.f32.abs(p0_v1.x - 12.0f32) < 1.0e-4f32)
+    assert(std.f32.abs(p0_v1.y - 2.0f32) < 1.0e-4f32)
+    assert(std.f32.abs(p0_v1.z - (-4.0f32)) < 1.0e-4f32)
+
+    // Verify hierarchical parent * child matrix transform applied to mesh 1:
+    // child local (0, 0, 0) -> child (0, 3, 0) -> parent *2 + (10, 2, -4) = (10, 8, -4)
+    let p2_v0 = parsed.primitives[2].positions[0]
+    assert(std.f32.abs(p2_v0.x - 10.0f32) < 1.0e-4f32)
+    assert(std.f32.abs(p2_v0.y - 8.0f32) < 1.0e-4f32)
+    assert(std.f32.abs(p2_v0.z - (-4.0f32)) < 1.0e-4f32)
+
+    // Verify COLOR_0 vertex AO preserved
+    assert(std.f32.abs(parsed.primitives[0].vertex_ao[0] - 0.35f32) < 1.0e-3f32)
+    assert(std.f32.abs(parsed.primitives[0].vertex_ao[1] - 0.70f32) < 1.0e-3f32)
+    assert(std.f32.abs(parsed.primitives[0].vertex_ao[2] - 0.95f32) < 1.0e-3f32)
+
+    // Verify TEXCOORD_0 packed cleanly into VertexGpu.pos_u.w & norm_v.w and registered into GpuMeshPool
+    let pool = pora_rhi.GpuMeshPool.new(32u64, 32u64, 8u64)
+    let (mid, tris, _) = register_glb_scene_in_pool(mut pool, parsed)
+    assert(mid == 0u32 && tris == 3u32)
+    assert(pool.total_vertices() == 9u32)
+    assert(pool.total_clusters() >= 1u32)
+    let v0_pu = std.simd.f32x4.to_array(pool.vertices[0].pos_u)
+    let v0_nv = std.simd.f32x4.to_array(pool.vertices[0].norm_v)
+    assert(std.f32.abs(v0_pu[3] - 0.125f32) < 1.0e-4f32)
+    assert(std.f32.abs(v0_nv[3] - 0.25f32) < 1.0e-4f32)
+
+    // Verify negative-scale mirror node flips triangle winding & preserves outward normal consistency!
+    let mirror_node = GlbNode.from_trs(
+        "mirror_x",
+        .Some(0u32),
+        pora_math.VEC3_ZERO,
+        pora_math.QUAT_IDENTITY,
+        pora_math.Vec3.new(-1.0f32, 1.0f32, 1.0f32),
+    )
+    let mirror_nodes = Vec.with_capacity<GlbNode>(1u64)
+    mirror_nodes.push(mirror_node)
+    let mirror_glb = encode_glb_scene_with_nodes(scene, mirror_nodes.view_of())
+    let mirror_parsed = parse_glb_scene(mirror_glb.view_of())?
+    let mp = mirror_parsed.primitives[0]
+    let mfn = mp.positions[mp.indices[1].to_u64()].sub(mp.positions[mp.indices[0].to_u64()])
+        .cross(mp.positions[mp.indices[2].to_u64()].sub(mp.positions[mp.indices[0].to_u64()]))
+    assert(mfn.dot(mp.normals[mp.indices[0].to_u64()]) > 0.0f32)
+
+    // Verify cyclic node hierarchy is deterministically rejected with AssetError (zero infinite loop!)
+    let cyc_a = GlbNode.from_trs("a", .Some(0u32), pora_math.VEC3_ZERO, pora_math.QUAT_IDENTITY, pora_math.Vec3.splat(1.0f32))
+    let cyc_b = GlbNode.from_trs("b", .Some(1u32), pora_math.VEC3_ZERO, pora_math.QUAT_IDENTITY, pora_math.Vec3.splat(1.0f32))
+    cyc_a.children.push(1u32)
+    cyc_b.children.push(0u32)
+    let cyc_nodes = Vec.with_capacity<GlbNode>(2u64)
+    cyc_nodes.push(cyc_a); cyc_nodes.push(cyc_b)
+    let cyc_glb = encode_glb_scene_with_nodes(scene, cyc_nodes.view_of())
+    assert((try parse_glb_scene(cyc_glb.view_of())).is_err())
+}
+
+test "cooked_eday_17_assets_glb_roundtrip_outward_winding_and_cluster_dags" {
+    let cat = cook_eday_courtyard_pool()
+    assert(cat.pool.mesh_count() == COOKED_MESH_ASSET_COUNT)
+    assert(cat.natural_scales.len() == COOKED_MESH_ASSET_COUNT.to_u64())
+    assert(cat.total_triangles >= 4000u32)
+    assert(cat.total_clusters >= 60u32)
+    assert(cat.max_lod >= 1u8)
+    // Compact GPU mesh pool fits comfortably in VRAM & WASM budgets
+    assert(cat.pool.gpu_bytes() < 4u64 * 1024u64 * 1024u64)
+
+    // Verify every single one of the 17 cooked assets:
+    //  1) Round-trips through real multi-primitive Khronos .glb
+    //  2) Has >= 2 distinct material/part primitives (no bare capsules/boxes!)
+    //  3) Is unit-normalized in Y [-0.5, +0.5] so ground anchoring never floats
+    //  4) Has finite unit normals, finite UVs, valid AO, and 100% outward CCW triangle winding!
+    for mid in 0..COOKED_MESH_ASSET_COUNT {
+        let glb = cook_asset_glb(mid)
+        let parsed = parse_glb_scene(glb.view_of())?
+        assert(parsed.primitives.len() >= 2u64)
+        assert(std.f32.abs(parsed.bounds.min.y - (-0.5f32)) < 0.01f32)
+        assert(std.f32.abs(parsed.bounds.max.y - 0.5f32) < 0.01f32)
+
+        for pi in 0..parsed.primitives.len() {
+            let pr = parsed.primitives[pi]
+            assert(pr.positions.len() > 0u64)
+            assert(pr.indices.len() >= 3u64 && (pr.indices.len() % 3u64) == 0u64)
+            for vi in 0..pr.positions.len() {
+                assert(pr.positions[vi].is_finite())
+                assert(pr.normals[vi].is_finite())
+                let nl = pr.normals[vi].len()
+                assert(nl > 0.95f32 && nl < 1.05f32)
+                assert(std.f32.is_finite(pr.uvs[vi].x) && std.f32.is_finite(pr.uvs[vi].y))
+                assert(pr.vertex_ao[vi] >= 0.14f32 && pr.vertex_ao[vi] <= 1.01f32)
+            }
+            // Verify CCW outward triangle winding agrees with stored outward normals
+            let n_tris = pr.indices.len() / 3u64
+            for t in 0..n_tris {
+                let ia = pr.indices[t * 3u64].to_u64()
+                let ib = pr.indices[t * 3u64 + 1u64].to_u64()
+                let ic = pr.indices[t * 3u64 + 2u64].to_u64()
+                let fn_v = pr.positions[ib].sub(pr.positions[ia]).cross(pr.positions[ic].sub(pr.positions[ia]))
+                let avg_n = pr.normals[ia].add(pr.normals[ib]).add(pr.normals[ic])
+                assert(fn_v.dot(avg_n) > 0.0f32)
+            }
+        }
+
+        // Verify GpuMeshPool descriptor & MeshletClusterGpu invariants for this mesh:
+        // - `desc.index_count` equals exact LOD 0 triangle indices (`parsed_tris * 3`, zero LOD 1..N Z-fighting!)
+        // - Every LOD 0..N cluster slice lies cleanly within `pool.total_indices()`
+        let (_, parsed_tris) = parsed.stats()
+        let desc = cat.pool.meshes[mid.to_u64()]
+        assert(desc.vertex_count > 0u32 && desc.index_count == parsed_tris * 3u32 && desc.cluster_count >= 1u32)
+        assert(desc.first_index + desc.index_count <= cat.pool.total_indices())
+        assert(desc.first_cluster + desc.cluster_count <= cat.pool.total_clusters())
+        let lod0_idx_sum: u32 = 0u32
+        for ci in 0..desc.cluster_count.to_u64() {
+            let cl = cat.pool.clusters[desc.first_cluster.to_u64() + ci]
+            let bs = std.simd.f32x4.to_array(cl.bound_sphere)
+            let ps = std.simd.f32x4.to_array(cl.lod_parent_sphere)
+            let meta = std.simd.f32x4.to_array(cl.index_lod_err)
+            let cl_first = meta[0].to_u32()
+            let cl_cnt = meta[1].to_u32()
+            let cl_lod = meta[2].to_u32()
+            assert(bs[3] > 0.0f32)
+            assert(ps[3] > meta[3]) // monotone parent_error > self_error
+            assert(cl_cnt >= 3u32 && (cl_cnt % 3u32) == 0u32)
+            assert(cl_first >= desc.first_index && cl_first + cl_cnt <= cat.pool.total_indices())
+            if cl_lod == 0u32 {
+                assert(cl_first + cl_cnt <= desc.first_index + desc.index_count)
+                lod0_idx_sum += cl_cnt
+            } else {
+                assert(cl_first >= desc.first_index + desc.index_count)
+            }
+        }
+        assert(lod0_idx_sum == desc.index_count)
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn step_svt_zero_alloc(mut pager: pora_rhi.VirtualTexturePager) -> u64 {
     pager.step_frame(1.0f32 / 60.0f32, 0.15f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_svt_atlas_zero_alloc(
+    mut atlas: SvtGpuAtlas,
+    feedback: [pora_rhi.SvtFeedbackGpu],
+    dt_s: f32,
+) -> u64 {
+    let _ = atlas.pager.predict_velocity_prefetch(
+        0.0f32, 5.0f32, 4.0f32, -3.0f32, 1.5f32, 48.0f32, 4u16,
+        SVT_ASSET_WET_BASALT, 0u8, atlas.cfg.tile_rgba_bytes(), 280u32, atlas.cfg.max_tracked_tiles,
+    )
+    atlas.step_streaming(feedback, dt_s)
 }
 
 test "ktx2_basisu_streams_into_svt_pager_zero_stutter_zero_pop_zero_alloc" {
@@ -102,4 +357,123 @@ test "ktx2_basisu_streams_into_svt_pager_zero_stutter_zero_pop_zero_alloc" {
         }
     }
     assert(fully_faded > 0u64)
+}
+
+test "svt_gpu_atlas_zero_alloc_streaming_feedback_mip_blend_and_ktx2_roundtrip" {
+    // 1. Verify procedural KTX2 mip-chained tile generation & parsing for all 6 OpenPBR materials
+    for mat_id in 0..SVT_MATERIAL_COUNT {
+        let ktx_raw = encode_procedural_ktx2_material(mat_id, 64u32, 4u32)
+        let parsed = parse_ktx2(ktx_raw.view_of())?
+        assert(parsed.width == 64u32 && parsed.height == 64u32)
+        assert(parsed.levels.len() == 4u64)
+        assert(parsed.compression is .UncompressedRgba8)
+    }
+
+    // Verify wet basalt cobblestone procedural generator produces real puddle-gloss vs matte-stone contrast
+    let min_rough: u8 = 255u8
+    let max_rough: u8 = 0u8
+    for gy in 0..16u32 {
+        for gx in 0..16u32 {
+            let (_, _, _, a) = sample_procedural_svt_rgba(SVT_ASSET_WET_BASALT, 0u8, gx.to_f32() / 16.0f32, gy.to_f32() / 16.0f32)
+            if a < min_rough { min_rough = a }
+            if a > max_rough { max_rough = a }
+        }
+    }
+    assert(max_rough > min_rough + 60u8)
+
+    // 2. Verify hard VRAM ceiling constants (<= 16 MiB physical atlas, <= 2 MiB native / <= 512 KiB WebGPU)
+    assert(SvtAtlasConfig.webgpu_512().physical_vram_bytes() <= pora_rhi.SVT_MAX_ATLAS_VRAM_BYTES)
+    assert(SvtAtlasConfig.native_1024().physical_vram_bytes() <= pora_rhi.SVT_MAX_ATLAS_VRAM_BYTES)
+    assert(SvtAtlasConfig.native_2048_max().physical_vram_bytes() == pora_rhi.SVT_MAX_ATLAS_VRAM_BYTES)
+    assert(SvtAtlasConfig.webgpu_512().max_dma_bytes_per_frame <= 512u64 * 1024u64)
+    assert(SvtAtlasConfig.native_1024().max_dma_bytes_per_frame <= 2u64 * 1024u64 * 1024u64)
+
+    // 3. Stream live GPU SvtFeedbackGpu requests under WebGPU 512 KiB/frame DMA cap with 0 heap allocs!
+    let atlas = SvtGpuAtlas.new(SvtAtlasConfig.webgpu_512())
+    let fb = Vec.with_capacity<pora_rhi.SvtFeedbackGpu>(8u64)
+    for asset_id in 0..SVT_MATERIAL_COUNT {
+        fb.push(pora_rhi.SvtFeedbackGpu { asset_id, mip_level: 2u32, tile_x: 0u32, tile_y: 0u32 })
+    }
+    fb.push(pora_rhi.SvtFeedbackGpu { asset_id: SVT_ASSET_WET_BASALT, mip_level: 0u32, tile_x: 1u32, tile_y: 1u32 })
+    fb.push(pora_rhi.SvtFeedbackGpu { asset_id: SVT_ASSET_MOLTEN_MAGMA, mip_level: 1u32, tile_x: 0u32, tile_y: 1u32 })
+
+    let saw_intermediate_blend = false
+    let prev_blend = 0.0f32
+    for f in 0..24u64 {
+        let dma = step_svt_atlas_zero_alloc(mut atlas, fb.view_of(), 1.0f32 / 60.0f32)
+        assert(dma <= pora_rhi.SVT_WEBGPU_DMA_BUDGET_BYTES)
+        let m = atlas.metrics()
+        assert(m.physical_vram_bytes <= pora_rhi.SVT_MAX_ATLAS_VRAM_BYTES)
+        if m.avg_mip_blend > 0.05f32 && m.avg_mip_blend < 0.95f32 {
+            saw_intermediate_blend = true
+        }
+        if f > 6u64 {
+            assert(m.avg_mip_blend >= prev_blend - 0.15f32)
+        }
+        prev_blend = m.avg_mip_blend
+    }
+
+    let final_m = atlas.metrics()
+    assert(saw_intermediate_blend) // proves smooth gradual mip_blend cross-fade (zero pop-in!)
+    assert(final_m.resident_pages >= SVT_MATERIAL_COUNT)
+    assert(final_m.avg_mip_blend >= 0.90f32)
+    assert(final_m.total_pages_uploaded >= SVT_MATERIAL_COUNT.to_u64())
+
+    // Verify non-zero textured pixels in physical RGBA8 atlas & full-coverage normalized indirection table
+    let non_zero_atlas: u64 = 0u64
+    for i in 0..atlas.physical_rgba.len() {
+        if atlas.physical_rgba[i] > 0u8 { non_zero_atlas += 1u64 }
+    }
+    let valid_ind: u64 = 0u64
+    let distinct_r: u64 = 0u64
+    let first_r = atlas.indirection_rgba[0]
+    for i in 0..(atlas.indirection_rgba.len() / 4u64) {
+        let base = i * 4u64
+        let ir = atlas.indirection_rgba[base]
+        let ia = atlas.indirection_rgba[base + 3u64]
+        if ia >= 200u8 { valid_ind += 1u64 }
+        if ir != first_r { distinct_r += 1u64 }
+    }
+    assert(non_zero_atlas > 10_000u64)
+    // Every indirection pixel has valid resident fallback or high-res entry (zero black holes!)
+    assert(valid_ind == atlas.indirection_rgba.len() / 4u64)
+    // Multiple distinct physical atlas columns are addressed via normalized [0..255] coordinates
+    assert(distinct_r > 0u64)
+
+    // 4. Verify physical-slot LRU/priority eviction under tight 4-slot (64 KiB) VRAM ceiling with 0 allocs!
+    let tiny_cfg = SvtAtlasConfig {
+        atlas_width: 128u32,
+        atlas_height: 128u32,
+        tile_px: 64u32,
+        indirection_width: 8u32,
+        indirection_height: 8u32,
+        max_dma_bytes_per_frame: 32u64 * 1024u64, // max 2 tiles/frame
+        max_tracked_tiles: 32u64,
+        fade_duration_s: 0.12f32,
+    }
+    let tiny = SvtGpuAtlas.new(tiny_cfg)
+    // Fill all 4 physical slots with low-priority tiles
+    for i in 0..4u32 {
+        let _ = tiny.pager.request_tile_bounded(i, 0u8, 0u16, 0u16, tiny_cfg.tile_rgba_bytes(), 100u32 + i, 32u64)
+    }
+    let empty_fb: [pora_rhi.SvtFeedbackGpu] = []
+    for _ in 0..4u64 {
+        let d = step_svt_atlas_zero_alloc(mut tiny, empty_fb, 1.0f32 / 60.0f32)
+        assert(d <= tiny_cfg.max_dma_bytes_per_frame)
+    }
+    assert(tiny.metrics().resident_pages == 4u32)
+
+    // Now burst 2 higher-priority feedback tiles -> must evict 2 older slots cleanly without exceeding 4 slots!
+    let hi_fb = Vec.with_capacity<pora_rhi.SvtFeedbackGpu>(2u64)
+    hi_fb.push(pora_rhi.SvtFeedbackGpu { asset_id: SVT_ASSET_MOLTEN_MAGMA, mip_level: 2u32, tile_x: 1u32, tile_y: 0u32 })
+    hi_fb.push(pora_rhi.SvtFeedbackGpu { asset_id: SVT_ASSET_CRIMSON_CLOTH, mip_level: 2u32, tile_x: 0u32, tile_y: 1u32 })
+    for _ in 0..6u64 {
+        let d = step_svt_atlas_zero_alloc(mut tiny, hi_fb.view_of(), 1.0f32 / 60.0f32)
+        assert(d <= tiny_cfg.max_dma_bytes_per_frame)
+        assert(tiny.metrics().resident_pages <= 4u32)
+    }
+    let tm = tiny.metrics()
+    assert(tm.total_pages_evicted >= 2u64)
+    assert(tm.resident_pages == 4u32)
+    assert(tm.physical_vram_bytes == 64u64 * 1024u64)
 }

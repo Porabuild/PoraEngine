@@ -1,0 +1,448 @@
+/// Ruined Cathedral-Fortress Courtyard Architecture & One-Call Wave 4 Asset Bundle Loader.
+/// Replaces Wave 3's "floating pills on a grey checkerboard slab in an empty void" with a
+/// dense, zero-overlap, Gears of War: E-Day Gothic fortress arena:
+///   - Wet cobblestone courtyard deck (`48m x 48m`) mapped to KTX2 SVT + puddle roughness masks
+///   - Central 3-tier stepped obsidian dais + runic conduit obelisk + floating carved bronze crown
+///   - 4 ornate iron & bronze braziers + forged iron war banner standards (with cloth anchor points)
+///   - 8 tactical fractured masonry cover blocks & shattered ruin walls (destructible-ready!)
+///   - 12 fluted damaged cathedral columns on the grand colonnade ring
+///   - 4 broken Gothic stone arches framing the cardinal portals
+///   - 12 heavy crenellated perimeter battlements encircling the fortress walls
+///   - 16 towering outer ruined city skyline spires & flying buttresses surrounding the 360° horizon
+///
+/// Phase 4.5 (`packages/pora_game_survivors/arena.blood`) loads the entire E-Day courtyard,
+/// unified `GpuMeshPool`, OpenPBR materials, `SvtGpuAtlas`, lights, and colliders in ONE call:
+///   `let bundle = pora_scene.load_eday_courtyard_default()?`
+namespace pora_scene
+
+/// Resolved static architectural prop placement ready for `ArenaGame` & GPU `DrawInstance` extraction.
+@derive(Eq, Show)
+pub struct CourtyardPropPlacement {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub yaw: f32
+    pub mesh_id: u32
+    pub mat: OpenPbrMaterial
+    pub collider_radius: f32
+    pub is_solid: bool
+    pub is_destructible_cover: bool
+    pub is_skyline: bool
+    pub light_r: f32
+    pub light_g: f32
+    pub light_b: f32
+    pub light_intensity: f32
+    pub light_radius: f32
+}
+
+/// Complete 1-call Wave 4 E-Day Cathedral-Fortress bundle returned to `arena.blood`.
+pub struct EdayCourtyardBundle {
+    pub scene: ResolvedScene
+    pub lint: LintReport
+    pub props: Vec<CourtyardPropPlacement>
+    pub catalog: pora_assets.CookedAssetCatalog
+    pub svt_atlas: pora_assets.SvtGpuAtlas
+    pub hero_spawn: pora_math.Vec3
+    pub arena_half_m: f32
+    pub banner_anchors: Vec<pora_math.Vec3>
+    pub cover_positions: Vec<pora_math.Vec3>
+    pub skyline_count: u32
+}
+
+priv fn add_prop_record(
+    mut props: Vec<CourtyardPropPlacement>,
+    node: ResolvedNode,
+    mesh_id: u32,
+    mat: OpenPbrMaterial,
+    is_destructible_cover: bool,
+    is_skyline: bool,
+) {
+    let is_solid = node.role is .SolidProp
+    let col_r = if is_solid {
+        std.f32.max(node.scale.x, node.scale.z) * 0.48f32
+    } else {
+        0.0f32
+    }
+    props.push(CourtyardPropPlacement {
+        cx: node.center.x,
+        cy: node.center.y,
+        cz: node.center.z,
+        sx: node.scale.x,
+        sy: node.scale.y,
+        sz: node.scale.z,
+        yaw: node.yaw_rad,
+        mesh_id,
+        mat,
+        collider_radius: col_r,
+        is_solid,
+        is_destructible_cover,
+        is_skyline,
+        light_r: node.light_color.x,
+        light_g: node.light_color.y,
+        light_b: node.light_color.z,
+        light_intensity: node.light_intensity,
+        light_radius: node.light_radius,
+    })
+}
+
+/// Builds and resolves the deterministic E-Day Ruined Cathedral-Fortress Scene IR
+/// alongside exact cooked mesh IDs, OpenPBR materials, cloth banner anchors, and cover positions.
+pub fn build_eday_courtyard_scene(seed: u64) -> (
+    ResolvedScene,
+    Vec<CourtyardPropPlacement>,
+    pora_math.Vec3,
+    Vec<pora_math.Vec3>,
+    Vec<pora_math.Vec3>,
+    u32,
+) fails { ResolveError } {
+    let rng = pora_math.Rng.new(seed)
+    let b = SceneBuilder.new()
+
+    // Parallel metadata arrays aligned 1:1 with SceneBuilder node IDs
+    let node_mesh_ids = Vec.with_capacity<u32>(96u64)
+    let node_mats = Vec.with_capacity<OpenPbrMaterial>(96u64)
+    let node_is_cover = Vec.with_capacity<bool>(96u64)
+    let node_is_skyline = Vec.with_capacity<bool>(96u64)
+
+    // 1. Wet Basalt Cobblestone Courtyard Deck (48m x 48m, top flush at y = 0.0)
+    let floor = b.add(
+        "courtyard_cobblestone_floor",
+        .Ground,
+        pora_math.Vec3.new(48.0f32, 0.5f32, 48.0f32),
+        0.0f32,
+        OPENPBR_WET_BASALT_COBBLESTONE.to_material_def(),
+        .AtWorld { x: 0.0f32, y: -0.25f32, z: 0.0f32 },
+        .Ground,
+    )
+    node_mesh_ids.push(pora_assets.MESH_ID_COBBLESTONE_FLOOR)
+    node_mats.push(OPENPBR_WET_BASALT_COBBLESTONE)
+    node_is_cover.push(false)
+    node_is_skyline.push(false)
+
+    // 2. Central Stepped Obsidian Conduit Dais + Runic Obelisk + Floating Carved Crown
+    let dais = b.add(
+        "center_obsidian_dais",
+        .Box,
+        pora_math.Vec3.new(4.4f32, 0.85f32, 4.4f32),
+        0.0f32,
+        OPENPBR_OBSIDIAN_MONOLITH.to_material_def(),
+        .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 0.0f32 },
+        .SolidProp,
+    )
+    node_mesh_ids.push(pora_assets.MESH_ID_OBSIDIAN_DAIS)
+    node_mats.push(OPENPBR_OBSIDIAN_MONOLITH)
+    node_is_cover.push(false)
+    node_is_skyline.push(false)
+
+    let obelisk = b.add(
+        "center_runic_obelisk",
+        .Crystal,
+        pora_math.Vec3.new(1.25f32, 4.20f32, 1.25f32),
+        0.3927f32,
+        OPENPBR_VANGUARD_VISOR_ARC.to_material_def(),
+        .OnTopOf { target_id: dais, offset_x: 0.0f32, offset_z: 0.0f32 },
+        .Decoration,
+    )
+    b.attach_light(obelisk, pora_math.Vec3.new(0.22f32, 0.86f32, 1.0f32), 26.0f32, 20.0f32)
+    node_mesh_ids.push(pora_assets.MESH_ID_RUNIC_OBELISK)
+    node_mats.push(OPENPBR_VANGUARD_VISOR_ARC)
+    node_is_cover.push(false)
+    node_is_skyline.push(false)
+
+    let _crown = b.add(
+        "center_runic_crown",
+        .Crystal,
+        pora_math.Vec3.new(4.4f32, 0.85f32, 4.4f32),
+        0.0f32,
+        OPENPBR_TARNISHED_BRONZE.to_material_def(),
+        .AtWorld { x: 0.0f32, y: 4.95f32, z: 0.0f32 },
+        .Decoration,
+    )
+    node_mesh_ids.push(pora_assets.MESH_ID_RUNIC_CROWN)
+    node_mats.push(OPENPBR_TARNISHED_BRONZE)
+    node_is_cover.push(false)
+    node_is_skyline.push(false)
+
+    // 3. 4 Ornate Iron & Bronze Braziers on the 8.4m diagonal ring (45°/135°/225°/315°)
+    //    plus 4 paired Forged Iron War Banner Standards at r = 10.5m
+    let banner_anchors = Vec.with_capacity<pora_math.Vec3>(5u64)
+    banner_anchors.push(pora_math.Vec3.new(0.0f32, 3.85f32, -0.68f32))
+
+    for i in 0..4u32 {
+        let ang = (i.to_f32() * 0.25f32 + 0.125f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let bx = ca * 8.4f32
+        let bz = sa * 8.4f32
+        let bid = b.add(
+            "ornate_brazier_$i",
+            .Box,
+            pora_math.Vec3.new(1.15f32, 1.65f32, 1.15f32),
+            ang,
+            OPENPBR_TARNISHED_BRONZE.to_material_def(),
+            .OnTopOf { target_id: floor, offset_x: bx, offset_z: bz },
+            .SolidProp,
+        )
+        b.attach_light(bid, pora_math.Vec3.new(1.0f32, 0.48f32, 0.14f32), 22.0f32, 16.0f32)
+        node_mesh_ids.push(pora_assets.MESH_ID_ORNATE_BRAZIER)
+        node_mats.push(OPENPBR_TARNISHED_BRONZE)
+        node_is_cover.push(false)
+        node_is_skyline.push(false)
+
+        // Paired Forged Iron Banner Standard just behind each brazier
+        let sx = ca * 10.5f32
+        let sz = sa * 10.5f32
+        let _std_id = b.add(
+            "war_banner_standard_$i",
+            .Box,
+            pora_math.Vec3.new(1.05f32, 3.60f32, 0.35f32),
+            -ang + 1.5707963f32,
+            OPENPBR_FORGED_IRON.to_material_def(),
+            .OnTopOf { target_id: floor, offset_x: sx, offset_z: sz },
+            .SolidProp,
+        )
+        node_mesh_ids.push(pora_assets.MESH_ID_BANNER_STANDARD)
+        node_mats.push(OPENPBR_FORGED_IRON)
+        node_is_cover.push(false)
+        node_is_skyline.push(false)
+        banner_anchors.push(pora_math.Vec3.new(sx, 2.98f32, sz))
+    }
+
+    // 4. 8 Tactical Fractured Masonry Cover Blocks & Shattered Ruin Walls (r = 11.4m, intermediate octants)
+    let cover_positions = Vec.with_capacity<pora_math.Vec3>(8u64)
+    for i in 0..8u32 {
+        let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let cx = ca * 11.4f32
+        let cz = sa * 11.4f32
+        let is_wall = (i & 1u32) == 1u32
+        let scale = if is_wall {
+            pora_math.Vec3.new(3.10f32, 1.55f32, 0.88f32)
+        } else {
+            pora_math.Vec3.new(2.35f32, 1.22f32, 0.92f32)
+        }
+        let mesh_id = if is_wall { pora_assets.MESH_ID_MASONRY_RUIN_WALL } else { pora_assets.MESH_ID_COVER_BLOCK }
+        let mat = if is_wall { OPENPBR_WEATHERED_LIMESTONE } else { OPENPBR_WET_BASALT_COBBLESTONE }
+        let _cov = b.add(
+            "tactical_cover_$i",
+            .Box,
+            scale,
+            -ang + 1.5707963f32,
+            mat.to_material_def(),
+            .OnTopOf { target_id: floor, offset_x: cx, offset_z: cz },
+            .SolidProp,
+        )
+        node_mesh_ids.push(mesh_id)
+        node_mats.push(mat)
+        node_is_cover.push(true)
+        node_is_skyline.push(false)
+        cover_positions.push(pora_math.Vec3.new(cx, 0.0f32, cz))
+    }
+
+    // 5. 12 Fluted Damaged Cathedral Columns on the 15.6m grand colonnade ring (15° offset keeps cardinal arches open!)
+    for i in 0..12u32 {
+        let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / 12.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let col_h = 5.35f32 + rng.range_f32(0.0f32, 1.05f32)
+        let col_yaw = rng.range_f32(0.0f32, std.f32.TAU)
+        let cid = b.add(
+            "cathedral_column_$i",
+            .Column,
+            pora_math.Vec3.new(1.45f32, col_h, 1.45f32),
+            col_yaw,
+            OPENPBR_WEATHERED_LIMESTONE.to_material_def(),
+            .OnTopOf { target_id: floor, offset_x: ca * 15.6f32, offset_z: sa * 15.6f32 },
+            .SolidProp,
+        )
+        b.attach_light(cid, pora_math.Vec3.new(0.96f32, 0.58f32, 0.24f32), 3.8f32, 8.0f32)
+        node_mesh_ids.push(pora_assets.MESH_ID_FLUTED_COLUMN)
+        node_mats.push(OPENPBR_WEATHERED_LIMESTONE)
+        node_is_cover.push(false)
+        node_is_skyline.push(false)
+    }
+
+    // 6. 4 Broken Gothic Stone Arches framing the North / South / East / West cardinal gates (r = 19.2m)
+    let arch_angles: [f32; 4] = [0.0f32, 1.5707963f32, 3.1415926f32, 4.712389f32]
+    for i in 0u64..4u64 {
+        let ang = arch_angles[i]
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let aid = b.add(
+            "gothic_portal_arch_$i",
+            .Box,
+            pora_math.Vec3.new(5.40f32, 6.40f32, 1.50f32),
+            -ang + 1.5707963f32,
+            OPENPBR_WEATHERED_LIMESTONE.to_material_def(),
+            .OnTopOf { target_id: floor, offset_x: ca * 19.2f32, offset_z: sa * 19.2f32 },
+            .SolidProp,
+        )
+        b.attach_light(aid, pora_math.Vec3.new(0.98f32, 0.52f32, 0.18f32), 7.5f32, 11.0f32)
+        node_mesh_ids.push(pora_assets.MESH_ID_GOTHIC_ARCH)
+        node_mats.push(OPENPBR_WEATHERED_LIMESTONE)
+        node_is_cover.push(false)
+        node_is_skyline.push(false)
+    }
+
+    // 7. 12 Heavy Crenellated Perimeter Battlements encircling the courtyard walls (r = 21.2m)
+    let bat_deg: [f32; 12] = [
+        18.0f32, 45.0f32, 72.0f32,
+        108.0f32, 135.0f32, 162.0f32,
+        198.0f32, 225.0f32, 252.0f32,
+        288.0f32, 315.0f32, 342.0f32,
+    ]
+    for i in 0u64..12u64 {
+        let ang = bat_deg[i] * (std.f32.PI / 180.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let _bat = b.add(
+            "perimeter_battlement_$i",
+            .Box,
+            pora_math.Vec3.new(5.60f32, 4.10f32, 1.65f32),
+            -ang + 1.5707963f32,
+            OPENPBR_WEATHERED_LIMESTONE.to_material_def(),
+            .OnTopOf { target_id: floor, offset_x: ca * 21.2f32, offset_z: sa * 21.2f32 },
+            .SolidProp,
+        )
+        node_mesh_ids.push(pora_assets.MESH_ID_PERIMETER_BATTLEMENT)
+        node_mats.push(OPENPBR_WEATHERED_LIMESTONE)
+        node_is_cover.push(false)
+        node_is_skyline.push(false)
+    }
+
+    // 8. 16 Towering Outer Ruined City Skyline Spires & Flying Buttresses (360° horizon backdrop!)
+    let skyline_count: u32 = 16u32
+    for i in 0..skyline_count {
+        let is_outer = (i & 1u32) == 1u32
+        let ang = (i.to_f32() / skyline_count.to_f32()) * std.f32.TAU + (if is_outer { 0.08f32 } else { -0.05f32 })
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let radius = if is_outer { 40.0f32 + rng.range_f32(-1.5f32, 2.5f32) } else { 32.0f32 + rng.range_f32(-1.0f32, 1.5f32) }
+        let width_m = if is_outer { 6.6f32 + rng.range_f32(0.0f32, 1.4f32) } else { 5.2f32 + rng.range_f32(0.0f32, 1.0f32) }
+        let height_m = if is_outer { 25.0f32 + rng.range_f32(0.0f32, 7.5f32) } else { 18.5f32 + rng.range_f32(0.0f32, 5.5f32) }
+        let yaw = -ang + rng.range_f32(-0.35f32, 0.35f32)
+        // Planted 1.8m below courtyard elevation so horizon silhouettes rise cleanly from ground mist
+        let _sp = b.add(
+            "ruined_skyline_spire_$i",
+            .Column,
+            pora_math.Vec3.new(width_m, height_m, width_m),
+            yaw,
+            OPENPBR_OBSIDIAN_MONOLITH.to_material_def(),
+            .AtWorld { x: ca * radius, y: height_m * 0.5f32 - 1.8f32, z: sa * radius },
+            .Decoration,
+        )
+        node_mesh_ids.push(pora_assets.MESH_ID_SKYLINE_SPIRE)
+        node_mats.push(OPENPBR_OBSIDIAN_MONOLITH)
+        node_is_cover.push(false)
+        node_is_skyline.push(true)
+    }
+
+    // 9. Vanguard Hero Spawn Point (clear of central dais, braziers & cover!) + 4 Navmesh Landmarks
+    let hero_spawn_id = b.add(
+        "vanguard_hero_spawn",
+        .Capsule,
+        pora_math.Vec3.new(1.12f32, 1.96f32, 1.05f32),
+        0.0f32,
+        OPENPBR_CERAMITE_ARMOR.to_material_def(),
+        .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 5.4f32 },
+        .SpawnPoint,
+    )
+    let _ = hero_spawn_id
+    node_mesh_ids.push(pora_assets.MESH_ID_VANGUARD_HERO)
+    node_mats.push(OPENPBR_CERAMITE_ARMOR)
+    node_is_cover.push(false)
+    node_is_skyline.push(false)
+
+    let lm_coords: [(str, f32, f32); 4] = [
+        ("landmark_north_gate", 0.0f32, -13.0f32),
+        ("landmark_south_gate", 0.0f32,  13.0f32),
+        ("landmark_east_gate",  13.0f32,  0.0f32),
+        ("landmark_west_gate", -13.0f32,  0.0f32),
+    ]
+    for i in 0u64..4u64 {
+        let (lname, lx, lz) = lm_coords[i]
+        let _lm = b.add(
+            lname,
+            .Box,
+            pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32),
+            0.0f32,
+            OPENPBR_WEATHERED_LIMESTONE.to_material_def(),
+            .OnTopOf { target_id: floor, offset_x: lx, offset_z: lz },
+            .Landmark,
+        )
+        node_mesh_ids.push(pora_assets.MESH_ID_COVER_BLOCK)
+        node_mats.push(OPENPBR_WEATHERED_LIMESTONE)
+        node_is_cover.push(false)
+        node_is_skyline.push(false)
+    }
+
+    let resolved = b.resolve()?
+    let props = Vec.with_capacity<CourtyardPropPlacement>(resolved.nodes.len())
+    let hero_spawn = pora_math.Vec3.new(0.0f32, 0.0f32, 5.4f32)
+
+    for i in 0..resolved.nodes.len() {
+        let n = resolved.nodes[i]
+        if n.role is .SpawnPoint {
+            hero_spawn = pora_math.Vec3.new(n.center.x, n.aabb.min.y, n.center.z)
+            continue
+        }
+        if n.role is .Landmark { continue }
+        add_prop_record(mut props, n, node_mesh_ids[i], node_mats[i], node_is_cover[i], node_is_skyline[i])
+    }
+
+    (resolved, props, hero_spawn, banner_anchors, cover_positions, skyline_count)
+}
+
+/// Verifies zero XZ pairwise overlaps among outer horizon skyline spires (beyond `lint_scene`'s
+/// inner `SolidProp` AABB audit). Returns the number of overlapping skyline pairs (0 == clean).
+pub fn count_skyline_overlaps(props: [CourtyardPropPlacement]) -> u32 {
+    let overlaps: u32 = 0u32
+    for i in 0..props.len() {
+        if !props[i].is_skyline { continue }
+        let a = props[i]
+        let ra = std.f32.max(a.sx, a.sz) * 0.5f32
+        for j in (i + 1u64)..props.len() {
+            if !props[j].is_skyline { continue }
+            let b = props[j]
+            let rb = std.f32.max(b.sx, b.sz) * 0.5f32
+            let dx = a.cx - b.cx
+            let dz = a.cz - b.cz
+            let min_d = ra + rb
+            if dx * dx + dz * dz < min_d * min_d {
+                overlaps += 1u32
+            }
+        }
+    }
+    overlaps
+}
+
+/// One-function-call Wave 4 E-Day Cathedral-Fortress loader for Phase 4.5 (`arena.blood`).
+/// Deterministically resolves and lints the entire courtyard scene, cooks all 17 multi-part `.glb`
+/// meshes into `GpuMeshPool` with `MeshletClusterGpu` LOD DAGs, and pre-warms the GPU KTX2 SVT
+/// Physical Page Atlas + Indirection Table under strict DMA & VRAM budgets.
+pub fn load_eday_courtyard(
+    seed: u64,
+    atlas_cfg: pora_assets.SvtAtlasConfig,
+) -> EdayCourtyardBundle fails { ResolveError } {
+    let (scene, props, hero_spawn, banner_anchors, cover_positions, skyline_count) = build_eday_courtyard_scene(seed)?
+    let lint = lint_scene(scene, 64u32, 0.50f32)
+    let catalog = pora_assets.cook_eday_courtyard_pool()
+    let svt_atlas = pora_assets.SvtGpuAtlas.new(atlas_cfg)
+    svt_atlas.seed_courtyard_materials(12u32)
+
+    EdayCourtyardBundle {
+        scene,
+        lint,
+        props,
+        catalog,
+        svt_atlas,
+        hero_spawn,
+        arena_half_m: 19.4f32,
+        banner_anchors,
+        cover_positions,
+        skyline_count,
+    }
+}
+
+/// Default 1-call E-Day Courtyard loader (canonical seed `0xED47_2026`, compact 512x512 WebGPU-safe SVT atlas).
+pub fn load_eday_courtyard_default() -> EdayCourtyardBundle fails { ResolveError } {
+    load_eday_courtyard(0xED47_2026u64, pora_assets.SvtAtlasConfig.webgpu_512())?
+}
