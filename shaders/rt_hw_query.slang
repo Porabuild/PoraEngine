@@ -62,7 +62,6 @@ float3 reconstruct_hw_rt_normal(
     float nlen = length(N);
     N = (nlen > 1e-6) ? (N / nlen) : float3(0.0, 1.0, 0.0);
     if (dot(N, u.camera_pos_time.xyz - center_p) < 0.0) N = -N;
-    if (abs(center_p.y) < 0.14 && N.y > 0.80) N = float3(0.0, 1.0, 0.0);
     return N;
 }
 
@@ -108,7 +107,7 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
         s_ray.Origin = P + N * 0.07 + sunL * 0.04;
         s_ray.TMin = 0.06;
         s_ray.Direction = s_dir;
-        s_ray.TMax = 24.0;
+        s_ray.TMax = 48.0;
 
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
         sq.TraceRayInline(tlas, RAY_FLAG_NONE, 0x2u, s_ray);
@@ -120,7 +119,7 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
     float3 R = reflect(-V, N);
     float3 sky_col = eval_hw_rt_sky(R, sunL);
     float3 rt_refl = sky_col;
-    float hit_t = 28.0;
+    float hit_t = 84.0;
     uint light_count = min((uint)u.viewport_counts.z, 1024u);
     uint mesh_pool_cnt = max(unpack_mesh_pool_count(u.reserved0.w), 1u);
 
@@ -128,7 +127,7 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
     r_ray.Origin = P + N * 0.07;
     r_ray.TMin = 0.08;
     r_ray.Direction = R;
-    r_ray.TMax = 28.0;
+    r_ray.TMax = 84.0;
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
     rq.TraceRayInline(tlas, RAY_FLAG_NONE, 0x3u, r_ray);
@@ -163,15 +162,19 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
 
         float3 hit_albedo = hinst.albedo_rough.rgb;
         float3 hit_emit = hit_albedo * hinst.metal_emit_flash.y;
-        if (mid == 4u) {
-            hit_albedo = float3(0.08, 0.34, 0.52);
-            hit_emit = float3(0.16, 0.88, 1.0) * 2.1;
-        } else if (mid == 11u && hit_p.y > 1.05) {
-            hit_emit += float3(1.0, 0.40, 0.08) * 3.2;
-        } else if (mid == 7u) {
-            hit_emit = float3(1.0, 0.34, 0.06) * 0.55;
-        } else if (mid == 5u) {
-            hit_albedo *= 0.65;
+        if (mid == W9_MESH_ID_TERRAIN_HIGHLANDS_CORE || mid == W9_MESH_ID_TERRAIN_MIRE_CORE) {
+            hit_albedo *= 0.72;
+        } else if (mid == W9_MESH_ID_WATER_SURFACE_PLANE) {
+            hit_albedo = float3(0.03, 0.07, 0.09);
+        } else if (mid == W9_MESH_ID_BOSS_BRIMSTONE_COLOSSUS) {
+            hit_emit += float3(1.0, 0.34, 0.06) * 0.85;
+        } else if (mid == W9_MESH_ID_CAMPFIRE_HEARTH) {
+            hit_emit += float3(1.0, 0.42, 0.08) * 3.2;
+        } else if (mid == W9_MESH_ID_BIOLUM_MONOLITH) {
+            hit_albedo = float3(0.06, 0.28, 0.24);
+            hit_emit += float3(0.12, 0.92, 0.74) * 2.2;
+        } else if (mid == W9_MESH_ID_HERO_AURA_RUNE_RING || mid == W9_MESH_ID_LOOT_DROP_RELIC || mid == W9_MESH_ID_PROJECTILE_SPELL_ORB) {
+            hit_emit += hit_albedo * 2.1;
         }
 
         float ndl = max(dot(hit_n, sunL), 0.0);
@@ -210,7 +213,7 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
             }
         }
 
-        float fog_t = saturate(1.0 - exp(-hit_t * 0.025));
+        float fog_t = saturate(1.0 - exp(-hit_t * 0.012));
         rt_refl = lerp(hit_rad, sky_col, fog_t);
     }
 

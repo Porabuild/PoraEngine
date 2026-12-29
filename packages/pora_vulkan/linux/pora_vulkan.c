@@ -2389,7 +2389,7 @@ static int32_t vk_render_frame_core(
             d.transform.matrix[1][0] = 0.0f;     d.transform.matrix[1][1] = sy_s; d.transform.matrix[1][2] = 0.0f;    d.transform.matrix[1][3] = instances[i].pos_yaw[1];
             d.transform.matrix[2][0] = -sx * sy; d.transform.matrix[2][1] = 0.0f; d.transform.matrix[2][2] = sz * cy; d.transform.matrix[2][3] = instances[i].pos_yaw[2];
             d.instanceCustomIndex = ti & 0xFFFFFFu;
-            d.mask = (mk == 5) ? 0x01u : 0x03u;
+            d.mask = (mk == 3 || mk == 11 || mk == 25 || mk == 26) ? 0x01u : 0x03u;
             d.instanceShaderBindingTableRecordOffset = 0u;
             d.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
             d.accelerationStructureReference = rt_blas_addr[mk];
@@ -3254,7 +3254,7 @@ static int32_t vk_render_frame_core(
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1u);
     }
 
-    // PASS 1: D32F VSM Shadow Atlas Depth Pass (2048^2 UltraAAA, 1024^2 CompetitiveEsports; skip floor mesh m == 5u)
+    // PASS 1: D32F VSM Shadow Atlas Depth Pass (2048^2 UltraAAA, 1024^2 CompetitiveEsports; skip water/VFX 3,11,25,26)
     if (vsm_pso) {
         sampled_pass_mask |= (1u << 1);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 2u);
@@ -3278,7 +3278,7 @@ static int32_t vk_render_frame_core(
         vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf.buf, &vb_off);
         vkCmdBindIndexBuffer(cmd, ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
         for (uint32_t m = 0; m < mesh_count; m++) {
-            if (counts[m] == 0u || m == 5u) continue;
+            if (counts[m] == 0u || m == 3u || m == 11u || m == 25u || m == 26u) continue;
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vsm_playout, 0, 1, &vsm_dsets[m], 0, NULL);
             vkCmdDrawIndexedIndirect(cmd, indirect_buf.buf, (VkDeviceSize)m * sizeof(VkDrawIndexedIndirectCommand), 1, sizeof(VkDrawIndexedIndirectCommand));
         }

@@ -356,13 +356,83 @@ test "wave8_nanite_qem_dag_formal_zero_cracks_zero_overlaps_1x_coverage_all_cuts
     assert(grid_rep.saw_mixed_lod_cut)
     assert(grid_rep.near_tris > grid_rep.far_tris)
 
-    // 4. ALL 17 real cooked E-Day sculpted assets (including skinned Hero, Blight Swarm & Magma Brute!):
-    //    Prove 0 boundary cracks, 0 overlapping tris, bit-exact group spheres & 1x coverage on EVERY asset!
-    for mid in 0u32..pora_assets.COOKED_MESH_ASSET_COUNT {
-        let glb = pora_assets.cook_asset_glb(mid)
-        let parsed = pora_assets.parse_glb_scene(glb.view_of())?
-        let empty_sw: [pora_rhi.SkinWeightGpu] = []
-        let dag = build_nanite_dag_from_scene(parsed, empty_sw, mid)
+    // 4. ALL 27 Wave 9 organic sculpted meshes (incl. 73x73 terrains, 1,200m skirt, water, 16-joint Hero,
+    //    inplace XPBD cape & swaying grass, 4 weapons, 12-joint enemies/boss, Voronoi crags & props):
+    //    Prove 0 boundary cracks, 0 overlapping tris, bit-exact group spheres & 1x coverage on EVERY mesh!
+    let w9 = pora_assets.cook_wave9_organic_pool()
+    assert(w9.pool.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT)
+    for mid in 0u32..pora_rhi.W9_MESH_ASSET_COUNT {
+        let desc = w9.pool.meshes[mid.to_u64()]
+        let nc_first = pora_rhi.unpack_nanite_first_cluster(desc.pad0).to_u64()
+        let nc_cnt = pora_rhi.unpack_nanite_cluster_count(desc.pad0).to_u64()
+        assert(nc_cnt >= 1u64)
+
+        // Extract standalone local `NaniteDag` slice for formal cut proof
+        let l_verts = Vec.with_capacity<pora_rhi.VertexGpu>(256u64)
+        let l_sw = Vec.with_capacity<pora_rhi.SkinWeightGpu>(0u64)
+        let l_tris = Vec.with_capacity<u32>(512u64)
+        let l_clusters = Vec.with_capacity<pora_rhi.NaniteClusterGpu>(nc_cnt)
+        let l_pg = Vec.filled<u32>(nc_cnt, 0xFFFF_FFFFu32)
+        let leaf_c: u32 = 0u32
+        let max_g: u32 = 0u32
+        let max_l: u8 = 0u8
+        let orig_t: u32 = 0u32
+        for ci in 0u64..nc_cnt {
+            let gc = w9.pool.nanite_clusters[nc_first + ci]
+            let tc = gc.counts_lod_page & 0xFFu32
+            let vc = (gc.counts_lod_page >> 8u32) & 0xFFu32
+            let lod = ((gc.counts_lod_page >> 16u32) & 0xFu32).to_u8()
+            if lod == 0u8 { leaf_c += 1u32; orig_t += tc }
+            if lod > max_l { max_l = lod }
+            if gc.group_id + 1u32 > max_g { max_g = gc.group_id + 1u32 }
+            let fv_l = l_verts.len().to_u32()
+            let ft_l = l_tris.len().to_u32()
+            for vi in 0u64..vc.to_u64() { l_verts.push(w9.pool.vertices[gc.first_vertex.to_u64() + vi]) }
+            for ti in 0u64..tc.to_u64() { l_tris.push(w9.pool.nanite_packed_tris[gc.first_tri.to_u64() + ti]) }
+            l_clusters.push(pora_rhi.NaniteClusterGpu {
+                cull_sphere: gc.cull_sphere,
+                cone_axis_cutoff: gc.cone_axis_cutoff,
+                lod_sphere_err: gc.lod_sphere_err,
+                parent_sphere_err: gc.parent_sphere_err,
+                first_vertex: fv_l,
+                first_tri: ft_l,
+                counts_lod_page: gc.counts_lod_page,
+                radii_f16_packed: gc.radii_f16_packed,
+                group_id: gc.group_id,
+                material_slot_tag: gc.material_slot_tag,
+                mesh_id: mid,
+                cluster_flags: gc.cluster_flags,
+            })
+        }
+        // Recover parent_group link from exact shared-group sphere bits
+        for ci in 0u64..nc_cnt {
+            let ps = std.simd.f32x4.to_array(l_clusters[ci].parent_sphere_err)
+            if ps[3] >= pora_assets.NANITE_ROOT_PARENT_ERR * 0.5f32 { continue }
+            for pi in 0u64..nc_cnt {
+                let pls = std.simd.f32x4.to_array(l_clusters[pi].lod_sphere_err)
+                if ps[0].to_bits() == pls[0].to_bits()
+                    && ps[1].to_bits() == pls[1].to_bits()
+                    && ps[2].to_bits() == pls[2].to_bits()
+                    && ps[3].to_bits() == pls[3].to_bits()
+                {
+                    l_pg[ci] = l_clusters[pi].group_id
+                    break
+                }
+            }
+        }
+        let dag = NaniteDag {
+            mesh_name: "w9_mesh",
+            mesh_id: mid,
+            vertices: l_verts,
+            skin_weights: l_sw,
+            packed_tris: l_tris,
+            clusters: l_clusters,
+            cluster_parent_group: l_pg,
+            leaf_count: leaf_c,
+            group_count: max_g,
+            max_lod: max_l,
+            original_tris: orig_t,
+        }
         let rep = verify_nanite_dag_all_cuts(dag)
         assert(rep.all_hw_limits_ok)
         assert(rep.all_bit_exact_spheres)

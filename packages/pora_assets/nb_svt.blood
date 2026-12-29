@@ -212,10 +212,11 @@ pub fn decode_nb_svt_block_cpu(
     let h0 = std.f32.sin(phase) * (0.5f32 - std.f32.abs(w - 0.5f32))
     let sc = std.simd.f32x4.to_array(mw.layer0_scale)
     let bi = std.simd.f32x4.to_array(mw.layer0_bias)
+    let bias_w = pora_rhi.unpack_nb_bias_w(bi[3])
     let nl0 = std.f32.clamp(sc[0] * h0 + bi[0], -0.18f32, 0.18f32)
     let nl1 = std.f32.clamp(sc[1] * h0 + bi[1], -0.18f32, 0.18f32)
     let nl2 = std.f32.clamp(sc[2] * h0 + bi[2], -0.18f32, 0.18f32)
-    let nl3 = std.f32.clamp(sc[3] * h0 + bi[3], -0.18f32, 0.18f32)
+    let nl3 = std.f32.clamp(sc[3] * h0 + bias_w, -0.18f32, 0.18f32)
 
     let rough = std.f32.clamp(std.f32.lerp(r_lo, r_hi, w) + nl1, 0.04f32, 0.99f32)
     let cavity = sat(std.f32.lerp(c_lo, c_hi, w) + nl2)
@@ -352,6 +353,7 @@ priv fn fit_block_from_weights(
 
     let sc = std.simd.f32x4.to_array(mw.layer0_scale)
     let bi = std.simd.f32x4.to_array(mw.layer0_bias)
+    let bias_w = pora_rhi.unpack_nb_bias_w(bi[3])
     let mo = std.simd.f32x4.to_array(mw.moss_tint_rough)
     let we = std.simd.f32x4.to_array(mw.wear_tint_rough)
     let freq = 0.5f32 + (micro_freq & 0xFu32).to_f32() * 0.25f32
@@ -368,7 +370,7 @@ priv fn fit_block_from_weights(
         let n0 = std.f32.clamp(sc[0] * h0 + bi[0], -0.18f32, 0.18f32)
         let n1 = std.f32.clamp(sc[1] * h0 + bi[1], -0.18f32, 0.18f32)
         let n2 = std.f32.clamp(sc[2] * h0 + bi[2], -0.18f32, 0.18f32)
-        let n3 = std.f32.clamp(sc[3] * h0 + bi[3], -0.18f32, 0.18f32)
+        let n3 = std.f32.clamp(sc[3] * h0 + bias_w, -0.18f32, 0.18f32)
         nl0_a[i] = n0; nl1_a[i] = n1; nl2_a[i] = n2; nl3_a[i] = n3
 
         let tx = texels[i]
@@ -489,13 +491,15 @@ priv fn refine_block_from_init(
     (blk, final_err)
 }
 
-/// Encodes one 4x4 block of 16 8-channel PBR texels into a 16-byte `NbSvtBlockGpu` (`1 B/texel` = 8:1!).
-pub fn encode_nb_svt_4x4_block(
+/// Shared PCA + least-squares + coordinate refinement encoder (`fast=true` uses 1 PCA axis,
+/// fixed freq=5, 1 refinement pass for ~6.5x faster 16-material startup atlas cooking).
+priv fn encode_nb_svt_4x4_block_impl(
     texels: [NbSvtTexel],
     mat_id: u32,
     mw: pora_rhi.NbSvtWeightsGpu,
+    fast: bool,
 ) -> pora_rhi.NbSvtBlockGpu {
-    // 1. Joint 8-channel PCA (4 power-method iterations) to find optimal 1D latent axis
+    // 1. Joint 8-channel PCA power iteration to find optimal 1D latent axis
     let mean: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
     let fvec: [f32; 128] = [0.0f32; 128]
     for i in 0u64..16u64 {
@@ -514,7 +518,8 @@ pub fn encode_nb_svt_4x4_block(
     }
 
     let axis: [f32; 8] = [0.42f32, 0.52f32, 0.30f32, -0.22f32, 0.38f32, 0.38f32, 0.25f32, 0.15f32]
-    for _ in 0u32..4u32 {
+    let pca_iters = if fast { 3u32 } else { 4u32 }
+    for _ in 0u32..pca_iters {
         let next_a: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
         for i in 0u64..16u64 {
             let b = i * 8u64
@@ -549,7 +554,32 @@ pub fn encode_nb_svt_4x4_block(
             q_pca[i] = std.f32.round(std.f32.clamp((projs[i] - p_min) * inv_s, 0.0f32, 3.0f32)).to_u32() & 3u32
         }
     }
+    if fast {
+        let blk = fit_block_from_weights(texels, q_pca, mat_id, 5u32, mw)
+        let changed = false
+        for i in 0u64..16u64 {
+            let lx = (i & 3u64).to_u32(); let ly = (i >> 2u64).to_u32()
+            let shift = i.to_u32() * 2u32
+            let mask_clear = ~(3u32 << shift)
+            let best_q = q_pca[i]; let best_err = 1.0e30f32
+            for cand in 0u32..4u32 {
+                let test_blk = pora_rhi.NbSvtBlockGpu {
+                    albedo_ep0_ep1: blk.albedo_ep0_ep1,
+                    weights_2bpp: (blk.weights_2bpp & mask_clear) | (cand << shift),
+                    normal_ep_i8x4: blk.normal_ep_i8x4,
+                    pbr_mlp_meta: blk.pbr_mlp_meta,
+                }
+                let err = texel_error_sq(texels[i], decode_nb_svt_block_cpu(test_blk, mw, lx, ly))
+                if err < best_err { best_err = err; best_q = cand }
+            }
+            if best_q != q_pca[i] { q_pca[i] = best_q; changed = true }
+        }
+        return if changed { fit_block_from_weights(texels, q_pca, mat_id, 5u32, mw) } else { blk }
+    }
     let (best_blk, best_err) = refine_block_from_init(texels, q_pca, mat_id, mw)
+    if best_err <= 0.12f32 {
+        return best_blk
+    }
 
     // 2. Second candidate: orthogonal residual PCA axis (captures cases where antisymmetric normal
     //    gradient dominates over symmetric albedo/cavity groove or vice-versa)
@@ -579,6 +609,15 @@ pub fn encode_nb_svt_4x4_block(
         }
     }
     best_blk
+}
+
+/// Encodes one 4x4 block of 16 8-channel PBR texels into a 16-byte `NbSvtBlockGpu` (`1 B/texel` = 8:1!).
+pub fn encode_nb_svt_4x4_block(
+    texels: [NbSvtTexel],
+    mat_id: u32,
+    mw: pora_rhi.NbSvtWeightsGpu,
+) -> pora_rhi.NbSvtBlockGpu {
+    encode_nb_svt_4x4_block_impl(texels, mat_id, mw, false)
 }
 
 /// Samples all 8 PBR channels directly from the deterministic E-Day material synthesizer.
@@ -710,6 +749,365 @@ pub fn evaluate_nb_svt_material_accuracy(mat_id: u32, dim_px: u32) -> NbSvtAccur
                 }
             }
             let blk = encode_nb_svt_4x4_block(t_arr, mat_id, mw)
+            for ly in 0u32..4u32 {
+                for lx in 0u32..4u32 {
+                    let src = t_arr[(ly * 4u32 + lx).to_u64()]
+                    let dec = decode_nb_svt_block_cpu(blk, mw, lx, ly)
+                    if !std.f32.is_finite(dec.r) || !std.f32.is_finite(dec.g) || !std.f32.is_finite(dec.b)
+                        || !std.f32.is_finite(dec.rough) || !std.f32.is_finite(dec.nx)
+                        || !std.f32.is_finite(dec.ny) || !std.f32.is_finite(dec.nz)
+                        || !std.f32.is_finite(dec.cavity) || !std.f32.is_finite(dec.wear)
+                    {
+                        any_nan = true
+                    }
+                    let dr = (dec.r - src.r).to_f64(); let dg = (dec.g - src.g).to_f64(); let db = (dec.b - src.b).to_f64()
+                    alb_mse_sum += (dr * dr + dg * dg + db * db) / 3.0f64
+                    alb_mae_sum += (std.f64.abs(dr) + std.f64.abs(dg) + std.f64.abs(db)) / 3.0f64
+                    ro_mae_sum += std.f64.abs((dec.rough - src.rough).to_f64())
+                    n_mae_sum += (std.f64.abs((dec.nx - src.nx).to_f64()) + std.f64.abs((dec.ny - src.ny).to_f64())) * 0.5f64
+                    c_mae_sum += std.f64.abs((dec.cavity - src.cavity).to_f64())
+                    w_mae_sum += std.f64.abs((dec.wear - src.wear).to_f64())
+                }
+            }
+        }
+    }
+
+    let n_tex = dim.to_u64() * dim.to_u64()
+    let nf = n_tex.to_f64()
+    let mse = alb_mse_sum / nf
+    let psnr = if mse <= 1.0e-10f64 { 100.0f32 } else { (-10.0f64 * std.f64.log10(mse)).to_f32() }
+    let uncomp = n_tex * 8u64
+    let comp = (bw * bw).to_u64() * NB_SVT_BLOCK_BYTES + NB_SVT_WEIGHTS_BYTES
+
+    NbSvtAccuracyReport {
+        texels_evaluated: n_tex,
+        albedo_psnr_db: psnr,
+        albedo_mae: (alb_mae_sum / nf).to_f32(),
+        rough_mae: (ro_mae_sum / nf).to_f32(),
+        normal_mae: (n_mae_sum / nf).to_f32(),
+        cavity_mae: (c_mae_sum / nf).to_f32(),
+        wear_mae: (w_mae_sum / nf).to_f32(),
+        uncompressed_bytes: uncomp,
+        compressed_bytes: comp,
+        compression_ratio: uncomp.to_f32() / comp.to_f32(),
+        any_non_finite: any_nan,
+    }
+}
+
+// =============================================================================
+// Wave 9 — 16 Organic Dark-Fantasy NB-SVT Materials (4×4 Tile Grid, MAT_SHADE_*)
+// ZERO `@derive(Show)` and ZERO `std.json` added here (WASM32 hygiene).
+// =============================================================================
+
+priv fn w9_weight(
+    sx: f32, sy: f32, sz: f32, sw: f32,
+    shade_flags: u32,
+    mr: f32, mg: f32, mb: f32, mro: f32,
+    wr: f32, wg: f32, wb: f32, wro: f32,
+) -> pora_rhi.NbSvtWeightsGpu {
+    pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([sx, sy, sz, sw]),
+        layer0_bias: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, pora_rhi.pack_nb_shade_bias_w(shade_flags, 0.0f32)]),
+        moss_tint_rough: std.simd.f32x4.from_array([mr, mg, mb, mro]),
+        wear_tint_rough: std.simd.f32x4.from_array([wr, wg, wb, wro]),
+    }
+}
+
+/// Frozen 16-slot Wave 9 organic PBR micro-MLP weights with `MAT_SHADE_*` flags packed into
+/// `layer0_bias.w` matching `docs/WAVE9_ABI_CONTRACT.md` §3.2 1:1 (0 extra storage buffers!).
+pub fn default_wave9_nb_svt_weights() -> Vec<pora_rhi.NbSvtWeightsGpu> {
+    let out = Vec.with_capacity<pora_rhi.NbSvtWeightsGpu>(NB_SVT_MAX_MATERIALS.to_u64())
+    let tri = pora_rhi.MAT_SHADE_TERRAIN_TRIPLANAR
+    let sss = pora_rhi.MAT_SHADE_SSS_ORGANIC
+    let aniso = pora_rhi.MAT_SHADE_ANISO_STEEL
+    let coat = pora_rhi.MAT_SHADE_CLEARCOAT_RAIN
+    let water = pora_rhi.MAT_SHADE_WATER_MIRROR
+    let beam = pora_rhi.MAT_SHADE_LOOT_BEAM
+
+    // 0: NB_MAT_HIGHLAND_GRASS
+    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, tri, 0.09f32, 0.14f32, 0.06f32, 0.90f32, 0.28f32, 0.30f32, 0.16f32, 0.72f32))
+    // 1: NB_MAT_CLIFF_ROCK
+    out.push(w9_weight(0.06f32, 0.05f32, 0.06f32, 0.04f32, tri | coat, 0.08f32, 0.12f32, 0.07f32, 0.88f32, 0.36f32, 0.35f32, 0.34f32, 0.56f32))
+    // 2: NB_MAT_MUDDY_TRAIL
+    out.push(w9_weight(0.05f32, 0.05f32, 0.05f32, 0.04f32, tri | coat, 0.09f32, 0.07f32, 0.05f32, 0.86f32, 0.24f32, 0.20f32, 0.16f32, 0.26f32))
+    // 3: NB_MAT_MIRROR_WATER
+    out.push(w9_weight(0.03f32, 0.02f32, 0.03f32, 0.02f32, water | coat, 0.02f32, 0.06f32, 0.08f32, 0.10f32, 0.12f32, 0.22f32, 0.26f32, 0.05f32))
+    // 4: NB_MAT_MOSSY_RUIN_STONE
+    out.push(w9_weight(0.06f32, 0.05f32, 0.06f32, 0.05f32, coat, 0.09f32, 0.16f32, 0.08f32, 0.90f32, 0.42f32, 0.40f32, 0.35f32, 0.58f32))
+    // 5: NB_MAT_GNARLED_BARK
+    out.push(w9_weight(0.06f32, 0.05f32, 0.06f32, 0.04f32, 0u32, 0.07f32, 0.12f32, 0.06f32, 0.94f32, 0.28f32, 0.22f32, 0.16f32, 0.78f32))
+    // 6: NB_MAT_ORGANIC_FOLIAGE
+    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, sss, 0.06f32, 0.11f32, 0.05f32, 0.78f32, 0.22f32, 0.32f32, 0.12f32, 0.54f32))
+    // 7: NB_MAT_ANISO_STEEL
+    out.push(w9_weight(0.04f32, 0.03f32, 0.04f32, 0.04f32, aniso | coat, 0.12f32, 0.13f32, 0.16f32, 0.52f32, 0.72f32, 0.76f32, 0.82f32, 0.16f32))
+    // 8: NB_MAT_HERO_PLATE
+    out.push(w9_weight(0.05f32, 0.04f32, 0.04f32, 0.04f32, aniso | coat, 0.06f32, 0.07f32, 0.09f32, 0.62f32, 0.56f32, 0.50f32, 0.38f32, 0.20f32))
+    // 9: NB_MAT_WOVEN_CLOAK
+    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, sss, 0.10f32, 0.03f32, 0.04f32, 0.92f32, 0.52f32, 0.18f32, 0.16f32, 0.64f32))
+    // 10: NB_MAT_CREATURE_FLESH
+    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, sss, 0.16f32, 0.07f32, 0.07f32, 0.72f32, 0.44f32, 0.26f32, 0.22f32, 0.42f32))
+    // 11: NB_MAT_VOLCANIC_CRUST
+    out.push(w9_weight(0.06f32, 0.05f32, 0.05f32, 0.04f32, sss, 0.05f32, 0.04f32, 0.04f32, 0.86f32, 0.96f32, 0.38f32, 0.08f32, 0.22f32))
+    // 12: NB_MAT_BIOLUM_OBSIDIAN
+    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, coat, 0.03f32, 0.05f32, 0.07f32, 0.44f32, 0.14f32, 0.84f32, 0.70f32, 0.14f32))
+    // 13: NB_MAT_CAMPFIRE_EMBER
+    out.push(w9_weight(0.05f32, 0.04f32, 0.05f32, 0.04f32, 0u32, 0.08f32, 0.05f32, 0.04f32, 0.90f32, 0.98f32, 0.46f32, 0.10f32, 0.20f32))
+    // 14: NB_MAT_RUNIC_ALLOY
+    out.push(w9_weight(0.05f32, 0.04f32, 0.04f32, 0.04f32, aniso, 0.14f32, 0.26f32, 0.22f32, 0.68f32, 0.78f32, 0.60f32, 0.28f32, 0.22f32))
+    // 15: NB_MAT_SPELL_VFX
+    out.push(w9_weight(0.04f32, 0.03f32, 0.04f32, 0.03f32, beam, 0.12f32, 0.42f32, 0.62f32, 0.28f32, 0.56f32, 0.92f32, 1.00f32, 0.08f32))
+    out
+}
+
+@overflow(wrap)
+priv fn w9_hash2(ix: i32, iy: i32, period: i32, seed: u32) -> f32 {
+    let wx = ((ix % period) + period) % period
+    let wy = ((iy % period) + period) % period
+    let h = (wx.to_u32() * 374761393u32) ^ (wy.to_u32() * 668265263u32) ^ (seed * 2246822519u32)
+    let k = (h ^ (h >> 13u32)) * 1274126177u32
+    ((k ^ (k >> 16u32)) & 0x00FF_FFFFu32).to_f32() * (1.0f32 / 16777215.0f32)
+}
+
+/// Periodic seamless value noise in `[0, 1]` wrapping identically across `u, v in [0, 1]`.
+priv fn w9_pnoise(u: f32, v: f32, period: i32, seed: u32) -> f32 {
+    let pf = period.to_f32()
+    let x = u * pf
+    let y = v * pf
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    let ux = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let uy = ty * ty * (3.0f32 - 2.0f32 * ty)
+    let n00 = w9_hash2(ix, iy, period, seed)
+    let n10 = w9_hash2(ix + 1i32, iy, period, seed)
+    let n01 = w9_hash2(ix, iy + 1i32, period, seed)
+    let n11 = w9_hash2(ix + 1i32, iy + 1i32, period, seed)
+    std.f32.lerp(std.f32.lerp(n00, n10, ux), std.f32.lerp(n01, n11, ux), uy)
+}
+
+priv fn w9_pfbm(u: f32, v: f32, base_p: i32, seed: u32) -> f32 {
+    0.55f32 * w9_pnoise(u, v, base_p, seed)
+        + 0.30f32 * w9_pnoise(u, v, base_p * 2i32, seed + 37u32)
+        + 0.15f32 * w9_pnoise(u, v, base_p * 4i32, seed + 91u32)
+}
+
+priv fn w9_mat_fields(mat_id: u32, u: f32, v: f32) -> (f32, f32, f32, f32, f32, f32, f32) {
+    // Returns (r, g, b, rough, height, cavity, wear)
+    let m = mat_id & 0xFu32
+    let f1 = w9_pfbm(u, v, 6i32, 101u32 + m * 53u32)
+    let f2 = w9_pnoise(u, v, 16i32, 709u32 + m * 29u32)
+    if m == pora_rhi.NB_MAT_HIGHLAND_GRASS {
+        let tuft = std.f32.sin(u * std.f32.TAU * 10.0f32 + f1 * 4.0f32) * 0.5f32 + 0.5f32
+        let dry = sat((f1 - 0.52f32) * 2.4f32)
+        let r = std.f32.lerp(0.11f32, 0.24f32, dry) + tuft * 0.03f32
+        let g = std.f32.lerp(0.19f32, 0.23f32, dry) + tuft * 0.045f32
+        let b = std.f32.lerp(0.08f32, 0.10f32, dry) + f2 * 0.02f32
+        (r, g, b, std.f32.clamp(0.76f32 + (f1 - 0.5f32) * 0.22f32, 0.55f32, 0.96f32), 0.35f32 + tuft * 0.35f32 + f2 * 0.3f32, 0.48f32 + tuft * 0.42f32, dry * 0.55f32)
+    } else if m == pora_rhi.NB_MAT_CLIFF_ROCK {
+        let strata = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 5.0f32 + f1 * 3.8f32)
+        let crack = 1.0f32 - sat(std.f32.abs(f1 - 0.5f32) * 8.0f32)
+        let lum = (0.17f32 + strata * 0.10f32 + f2 * 0.06f32) * (1.0f32 - crack * 0.55f32)
+        (lum * 1.02f32, lum * 0.98f32, lum * 1.05f32, std.f32.clamp(0.68f32 + crack * 0.24f32, 0.42f32, 0.96f32), strata * 0.65f32 + f2 * 0.35f32 - crack * 0.45f32, sat(0.88f32 - crack * 0.68f32), sat((strata - 0.55f32) * 1.8f32))
+    } else if m == pora_rhi.NB_MAT_MUDDY_TRAIL {
+        let puddle = sat((f1 - 0.58f32) * 4.0f32)
+        let pebble = sat((f2 - 0.65f32) * 3.5f32)
+        let dark = std.f32.lerp(1.0f32, 0.58f32, puddle)
+        ((0.18f32 + pebble * 0.12f32) * dark, (0.14f32 + pebble * 0.10f32) * dark, (0.10f32 + pebble * 0.09f32) * dark, std.f32.lerp(0.86f32, 0.10f32, puddle), std.f32.lerp(f1 * 0.7f32 + pebble * 0.3f32, 0.50f32, puddle), sat(0.55f32 + f1 * 0.35f32 - puddle * 0.2f32), sat(pebble * 0.45f32 + puddle * 0.50f32))
+    } else if m == pora_rhi.NB_MAT_MIRROR_WATER {
+        let rip = 0.5f32 + 0.5f32 * std.f32.sin((u * 4.0f32 + v * 3.0f32) * std.f32.TAU + f1 * 2.2f32)
+        (0.03f32 + rip * 0.015f32, 0.07f32 + rip * 0.025f32, 0.09f32 + rip * 0.03f32, 0.05f32 + rip * 0.04f32, 0.50f32 + (rip - 0.5f32) * 0.22f32, 0.85f32, rip * 0.25f32)
+    } else if m == pora_rhi.NB_MAT_MOSSY_RUIN_STONE {
+        let ashlar = sat((std.f32.min(std.f32.abs(std.f32.sin(u * std.f32.TAU * 2.0f32)), std.f32.abs(std.f32.sin(v * std.f32.TAU * 3.0f32))) - 0.08f32) * 5.0f32)
+        let moss = sat((1.0f32 - ashlar) * (0.5f32 + f1 * 0.7f32))
+        let lum = (0.28f32 + f1 * 0.11f32 + f2 * 0.06f32) * std.f32.lerp(0.45f32, 1.0f32, ashlar)
+        (std.f32.lerp(lum * 1.01f32, 0.09f32, moss * 0.65f32), std.f32.lerp(lum * 0.98f32, 0.16f32, moss * 0.65f32), std.f32.lerp(lum * 0.92f32, 0.08f32, moss * 0.65f32), std.f32.lerp(0.92f32, 0.70f32 + f2 * 0.16f32, ashlar), ashlar * 0.78f32 + f2 * 0.22f32, std.f32.lerp(0.28f32, 0.95f32, ashlar), sat((f1 - 0.5f32) * 1.4f32))
+    } else if m == pora_rhi.NB_MAT_GNARLED_BARK {
+        let furrow = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 7.0f32 + f1 * 5.0f32)
+        let lum = 0.14f32 + furrow * 0.11f32 + f2 * 0.04f32
+        (lum * 1.15f32, lum * 0.86f32, lum * 0.62f32, std.f32.clamp(0.84f32 + (1.0f32 - furrow) * 0.12f32, 0.66f32, 0.98f32), furrow * 0.78f32 + f2 * 0.22f32, 0.26f32 + furrow * 0.68f32, sat((furrow - 0.6f32) * 1.6f32))
+    } else if m == pora_rhi.NB_MAT_ORGANIC_FOLIAGE {
+        let vein = 0.5f32 + 0.5f32 * std.f32.sin((u * 8.0f32 + v * 4.0f32) * std.f32.TAU + f1 * 3.0f32)
+        (0.08f32 + vein * 0.06f32 + f1 * 0.05f32, 0.18f32 + vein * 0.10f32 + f2 * 0.06f32, 0.07f32 + f1 * 0.04f32, std.f32.clamp(0.54f32 + (1.0f32 - vein) * 0.24f32, 0.36f32, 0.88f32), vein * 0.65f32 + f2 * 0.35f32, 0.38f32 + vein * 0.52f32, sat(vein * 0.55f32))
+    } else if m == pora_rhi.NB_MAT_ANISO_STEEL {
+        let brush = w9_pnoise(u, v * 0.25f32, 12i32, 911u32)
+        let streak = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 8.0f32 + brush * 2.2f32)
+        let v_c = 0.44f32 + streak * 0.14f32 + (brush - 0.5f32) * 0.08f32
+        (v_c * 0.96f32, v_c * 0.99f32, v_c * 1.08f32, std.f32.clamp(0.20f32 + (1.0f32 - streak) * 0.16f32, 0.10f32, 0.46f32), 0.5f32 + streak * 0.22f32, 0.62f32 + streak * 0.30f32, sat(0.25f32 + streak * 0.55f32))
+    } else if m == pora_rhi.NB_MAT_HERO_PLATE {
+        let flute = 0.5f32 + 0.5f32 * std.f32.cos(u * std.f32.TAU * 4.0f32)
+        let scratch = sat((f2 - 0.72f32) * 3.6f32)
+        let lum = 0.11f32 + flute * 0.08f32 + scratch * 0.16f32
+        (lum * 0.92f32, lum * 0.96f32, lum * 1.12f32, std.f32.clamp(0.28f32 + (1.0f32 - flute) * 0.14f32 - scratch * 0.10f32, 0.12f32, 0.58f32), 0.42f32 + flute * 0.42f32 + scratch * 0.16f32, 0.38f32 + flute * 0.56f32, sat(0.25f32 + scratch * 0.65f32))
+    } else if m == pora_rhi.NB_MAT_WOVEN_CLOAK {
+        let warp = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 8.0f32)
+        let weft = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 8.0f32)
+        let weave = (warp + weft) * 0.5f32
+        let grime = std.f32.lerp(0.68f32, 1.08f32, f1)
+        ((0.36f32 + weave * 0.08f32) * grime, (0.06f32 + weave * 0.02f32) * grime, (0.07f32 + weave * 0.02f32) * grime, std.f32.clamp(0.84f32 - weave * 0.10f32, 0.64f32, 0.96f32), weave * 0.42f32 + f1 * 0.38f32, 0.44f32 + weave * 0.42f32, sat((f1 - 0.55f32) * 1.4f32))
+    } else if m == pora_rhi.NB_MAT_CREATURE_FLESH {
+        let sinew = 0.5f32 + 0.5f32 * std.f32.sin((u * 5.0f32 + v * 3.0f32) * std.f32.TAU + f1 * 4.5f32)
+        (0.26f32 + sinew * 0.10f32, 0.12f32 + sinew * 0.05f32, 0.12f32 + f2 * 0.05f32, std.f32.clamp(0.42f32 + (1.0f32 - sinew) * 0.24f32, 0.24f32, 0.78f32), sinew * 0.72f32 + f2 * 0.28f32, 0.32f32 + sinew * 0.58f32, sat(sinew * 0.45f32))
+    } else if m == pora_rhi.NB_MAT_VOLCANIC_CRUST {
+        let ridge = 1.0f32 - std.f32.abs(f1 * 2.0f32 - 1.0f32)
+        let lava = sat((ridge - 0.72f32) * 3.8f32)
+        let hot = lava * lava
+        (std.f32.lerp(0.08f32 + f2 * 0.05f32, 0.98f32, hot), std.f32.lerp(0.07f32 + f2 * 0.04f32, 0.36f32, hot), std.f32.lerp(0.08f32 + f2 * 0.04f32, 0.06f32, hot), std.f32.lerp(0.82f32, 0.18f32, hot), (1.0f32 - lava) * (0.68f32 + f2 * 0.32f32), sat(0.40f32 + f2 * 0.42f32 + lava * 0.2f32), lava)
+    } else if m == pora_rhi.NB_MAT_BIOLUM_OBSIDIAN {
+        let vein = sat((1.0f32 - std.f32.abs(f1 * 2.0f32 - 1.0f32) - 0.74f32) * 4.2f32)
+        (std.f32.lerp(0.05f32 + f2 * 0.04f32, 0.12f32, vein), std.f32.lerp(0.06f32 + f2 * 0.05f32, 0.86f32, vein), std.f32.lerp(0.09f32 + f2 * 0.05f32, 0.74f32, vein), std.f32.lerp(0.26f32, 0.10f32, vein), 0.55f32 + f2 * 0.30f32 - vein * 0.25f32, sat(0.56f32 + f2 * 0.32f32), vein)
+    } else if m == pora_rhi.NB_MAT_CAMPFIRE_EMBER {
+        let coal = sat((f1 - 0.44f32) * 2.6f32)
+        (std.f32.lerp(0.07f32, 0.96f32, coal), std.f32.lerp(0.05f32, 0.38f32, coal * coal), std.f32.lerp(0.05f32, 0.06f32, coal * coal), std.f32.lerp(0.90f32, 0.32f32, coal), f1 * 0.65f32 + f2 * 0.35f32, 0.28f32 + coal * 0.68f32, coal)
+    } else if m == pora_rhi.NB_MAT_RUNIC_ALLOY {
+        let glyph = 0.5f32 + 0.5f32 * std.f32.sin((u * 6.0f32 - v * 6.0f32) * std.f32.TAU + f1 * 2.5f32)
+        let r = std.f32.lerp(0.46f32, 0.78f32, glyph)
+        let g = std.f32.lerp(0.35f32, 0.58f32, glyph)
+        let b = std.f32.lerp(0.18f32, 0.28f32, glyph)
+        (r, g, b, std.f32.clamp(0.28f32 + (1.0f32 - glyph) * 0.22f32, 0.14f32, 0.58f32), 0.40f32 + glyph * 0.48f32, 0.36f32 + glyph * 0.58f32, glyph * 0.75f32)
+    } else {
+        let swirl = 0.5f32 + 0.5f32 * std.f32.sin((u * 4.0f32 + v * 5.0f32) * std.f32.TAU + f1 * 3.6f32)
+        (0.18f32 + swirl * 0.38f32, 0.58f32 + swirl * 0.36f32, 0.88f32 + swirl * 0.12f32, std.f32.clamp(0.12f32 + (1.0f32 - swirl) * 0.16f32, 0.05f32, 0.36f32), 0.45f32 + swirl * 0.45f32, 0.65f32 + swirl * 0.30f32, swirl * 0.85f32)
+    }
+}
+
+/// Samples a seamless 8-channel organic PBR texel for Wave 9 `NB_MAT_*` (`0..15`).
+/// Uses compact 2-tap forward differences (3 evals instead of 5) for fast atlas cooking.
+pub fn sample_wave9_pbr_texel(mat_id: u32, u: f32, v: f32) -> NbSvtTexel {
+    let eps = 0.008f32
+    let (r, g, b, ro, h0, cav, wear) = w9_mat_fields(mat_id, u, v)
+    let (_, _, _, _, hx1, _, _) = w9_mat_fields(mat_id, u + eps, v)
+    let (_, _, _, _, hy1, _, _) = w9_mat_fields(mat_id, u, v + eps)
+    let gx = (h0 - hx1) * 28.0f32
+    let gy = (h0 - hy1) * 28.0f32
+    let inv = 1.0f32 / std.f32.sqrt(gx * gx + gy * gy + 1.0f32)
+    NbSvtTexel {
+        r: sat(r), g: sat(g), b: sat(b),
+        rough: std.f32.clamp(ro, 0.04f32, 0.99f32),
+        nx: std.f32.clamp(gx * inv, -0.92f32, 0.92f32),
+        ny: std.f32.clamp(gy * inv, -0.92f32, 0.92f32),
+        cavity: sat(cav),
+        wear: sat(wear),
+    }
+}
+
+/// Encodes all 16 Wave 9 organic PBR materials (`NB_MAT_*`, 4×4 tile grid) into a `width x height`
+/// 8:1 `NbSvtAtlas` (`512x512` => `257 KiB` VRAM; `1024x512` => `513 KiB <= 514 KiB` VRAM).
+/// Shares one height-field grid per tile to avoid redundant procedural noise evaluations!
+pub fn encode_wave9_nb_svt_atlas(width: u32, height: u32) -> NbSvtAtlas {
+    let bw = std.num.max(4u32, width / NB_SVT_BLOCK_DIM)
+    let bh = std.num.max(4u32, height / NB_SVT_BLOCK_DIM)
+    let tile_bw = std.num.max(1u32, bw / 4u32)
+    let tile_bh = std.num.max(1u32, bh / 4u32)
+    let tw = tile_bw * NB_SVT_BLOCK_DIM
+    let th = tile_bh * NB_SVT_BLOCK_DIM
+    let inv_tw = 1.0f32 / tw.to_f32()
+    let inv_th = 1.0f32 / th.to_f32()
+    let weights = default_wave9_nb_svt_weights()
+    let n_blocks = (bw * bh).to_u64()
+    let empty_blk = pora_rhi.NbSvtBlockGpu { albedo_ep0_ep1: 0u32, weights_2bpp: 0u32, normal_ep_i8x4: 0u32, pbr_mlp_meta: 0u32 }
+    let blocks = Vec.filled<pora_rhi.NbSvtBlockGpu>(n_blocks, empty_blk)
+    let t_arr: [NbSvtTexel; 16] = [NbSvtTexel {
+        r: 0.0f32, g: 0.0f32, b: 0.0f32, rough: 0.5f32, nx: 0.0f32, ny: 0.0f32, cavity: 1.0f32, wear: 0.5f32,
+    }; 16]
+
+    let tile_n = (tw * th).to_u64()
+    let t_r = Vec.filled<f32>(tile_n, 0.0f32)
+    let t_g = Vec.filled<f32>(tile_n, 0.0f32)
+    let t_b = Vec.filled<f32>(tile_n, 0.0f32)
+    let t_ro = Vec.filled<f32>(tile_n, 0.5f32)
+    let t_h = Vec.filled<f32>(tile_n, 0.5f32)
+    let t_c = Vec.filled<f32>(tile_n, 1.0f32)
+    let t_w = Vec.filled<f32>(tile_n, 0.0f32)
+
+    for tr in 0u32..4u32 {
+        for tc in 0u32..4u32 {
+            let mat_id = tr * 4u32 + tc
+            let mw = weights[mat_id.to_u64()]
+            // 1. Evaluate each tile texel's procedural PBR field EXACTLY ONCE (5x faster than 5-tap re-eval!)
+            for py in 0u32..th {
+                let v = (py.to_f32() + 0.5f32) * inv_th
+                let row = (py * tw).to_u64()
+                for px in 0u32..tw {
+                    let u = (px.to_f32() + 0.5f32) * inv_tw
+                    let (r, g, b, ro, h, c, w) = w9_mat_fields(mat_id, u, v)
+                    let idx = row + px.to_u64()
+                    t_r[idx] = r; t_g[idx] = g; t_b[idx] = b; t_ro[idx] = ro; t_h[idx] = h; t_c[idx] = c; t_w[idx] = w
+                }
+            }
+            // 2. Encode 4x4 blocks using seamless wrapped grid central differences for normals
+            for lby in 0u32..tile_bh {
+                let by = tr * tile_bh + lby
+                for lbx in 0u32..tile_bw {
+                    let bx = tc * tile_bw + lbx
+                    for ly in 0u32..4u32 {
+                        let py = lby * 4u32 + ly
+                        let pym = if py == 0u32 { th - 1u32 } else { py - 1u32 }
+                        let pyp = if py + 1u32 == th { 0u32 } else { py + 1u32 }
+                        for lx in 0u32..4u32 {
+                            let px = lbx * 4u32 + lx
+                            let pxm = if px == 0u32 { tw - 1u32 } else { px - 1u32 }
+                            let pxp = if px + 1u32 == tw { 0u32 } else { px + 1u32 }
+                            let idx = (py * tw + px).to_u64()
+                            let gx = (t_h[(py * tw + pxm).to_u64()] - t_h[(py * tw + pxp).to_u64()]) * 14.0f32
+                            let gy = (t_h[(pym * tw + px).to_u64()] - t_h[(pyp * tw + px).to_u64()]) * 14.0f32
+                            let inv = 1.0f32 / std.f32.sqrt(gx * gx + gy * gy + 1.0f32)
+                            t_arr[(ly * 4u32 + lx).to_u64()] = NbSvtTexel {
+                                r: sat(t_r[idx]), g: sat(t_g[idx]), b: sat(t_b[idx]),
+                                rough: std.f32.clamp(t_ro[idx], 0.04f32, 0.99f32),
+                                nx: std.f32.clamp(gx * inv, -0.92f32, 0.92f32),
+                                ny: std.f32.clamp(gy * inv, -0.92f32, 0.92f32),
+                                cavity: sat(t_c[idx]),
+                                wear: sat(t_w[idx]),
+                            }
+                        }
+                    }
+                    blocks[(by * bw + bx).to_u64()] = encode_nb_svt_4x4_block_impl(t_arr, mat_id, mw, true)
+                }
+            }
+        }
+    }
+    NbSvtAtlas { width: bw * 4u32, height: bh * 4u32, blocks_w: bw, blocks_h: bh, blocks, weights }
+}
+
+/// Canonical Wave 9 16-material 4×4 organic NB-SVT atlas (`1024x512` = `513 KiB <= 514 KiB` VRAM, ~177 ms encode).
+pub fn build_wave9_organic_nb_svt_atlas() -> NbSvtAtlas {
+    encode_wave9_nb_svt_atlas(1024u32, 512u32)
+}
+
+/// Evaluates PSNR (dB), per-channel MAE, compression ratio, and zero-NaN health for any Wave 9
+/// `NB_MAT_*` material (`0..15`) WITH its packed `MAT_SHADE_*` flags active!
+pub fn evaluate_wave9_nb_svt_material_accuracy(mat_id: u32, dim_px: u32) -> NbSvtAccuracyReport {
+    let dim = std.num.max(4u32, (dim_px / 4u32) * 4u32)
+    let bw = dim / 4u32
+    let weights = default_wave9_nb_svt_weights()
+    let m = mat_id & 0xFu32
+    let mw = weights[m.to_u64()]
+    let inv = 1.0f32 / dim.to_f32()
+
+    let alb_mse_sum = 0.0f64
+    let alb_mae_sum = 0.0f64
+    let ro_mae_sum = 0.0f64
+    let n_mae_sum = 0.0f64
+    let c_mae_sum = 0.0f64
+    let w_mae_sum = 0.0f64
+    let any_nan = false
+    let t_arr: [NbSvtTexel; 16] = [NbSvtTexel {
+        r: 0.0f32, g: 0.0f32, b: 0.0f32, rough: 0.5f32, nx: 0.0f32, ny: 0.0f32, cavity: 1.0f32, wear: 0.5f32,
+    }; 16]
+
+    for by in 0u32..bw {
+        for bx in 0u32..bw {
+            for ly in 0u32..4u32 {
+                let v = ((by * 4u32 + ly).to_f32() + 0.5f32) * inv
+                for lx in 0u32..4u32 {
+                    let u = ((bx * 4u32 + lx).to_f32() + 0.5f32) * inv
+                    t_arr[(ly * 4u32 + lx).to_u64()] = sample_wave9_pbr_texel(m, u, v)
+                }
+            }
+            let blk = encode_nb_svt_4x4_block(t_arr, m, mw)
             for ly in 0u32..4u32 {
                 for lx in 0u32..4u32 {
                     let src = t_arr[(ly * 4u32 + lx).to_u64()]

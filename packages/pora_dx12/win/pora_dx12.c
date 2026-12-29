@@ -2290,7 +2290,7 @@ static int32_t dx12_render_frame_core(
             d.Transform[1][0] = 0.0f;     d.Transform[1][1] = sy_s; d.Transform[1][2] = 0.0f;    d.Transform[1][3] = instances[i].pos_yaw[1];
             d.Transform[2][0] = -sx * sy; d.Transform[2][1] = 0.0f; d.Transform[2][2] = sz * cy; d.Transform[2][3] = instances[i].pos_yaw[2];
             d.InstanceID = ti & 0xFFFFFFu;
-            d.InstanceMask = (mk == 5) ? 0x01u : 0x03u;
+            d.InstanceMask = (mk == 3 || mk == 11 || mk == 25 || mk == 26) ? 0x01u : 0x03u;
             d.InstanceContributionToHitGroupIndex = 0u;
             d.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             d.AccelerationStructure = ID3D12Resource_GetGPUVirtualAddress(rt_blas_buf[mk]);
@@ -2902,7 +2902,7 @@ static int32_t dx12_render_frame_core(
         dx12_end_ts(cl, ts_heap, 1u);
     }
 
-    // PASS 1: D32F VSM Shadow Atlas via ExecuteIndirect (2048^2 UltraAAA, 1024^2 CompetitiveEsports; skip floor mesh m == 5u)
+    // PASS 1: D32F VSM Shadow Atlas via ExecuteIndirect (2048^2 UltraAAA, 1024^2 CompetitiveEsports; skip water/VFX 3,11,25,26)
     if (rt->vsm_pso) {
         sampled_pass_mask |= (1u << 1);
         dx12_end_ts(cl, ts_heap, 2u);
@@ -2922,7 +2922,7 @@ static int32_t dx12_render_frame_core(
         ID3D12GraphicsCommandList_IASetVertexBuffers(cl, 0, 1, &vbv);
         ID3D12GraphicsCommandList_IASetIndexBuffer(cl, &ibv);
         for (uint32_t m = 0; m < mesh_count; m++) {
-            if (counts[m] == 0u || m == 5u) continue;
+            if (counts[m] == 0u || m == 3u || m == 11u || m == 25u || m == 26u) continue;
             ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)m * srv_inc });
             ID3D12GraphicsCommandList_ExecuteIndirect(cl, cmd_sig, 1, ind_buf, (UINT64)m * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), NULL, 0);
         }
