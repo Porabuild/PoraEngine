@@ -711,11 +711,11 @@ pub fn parse_level_json(json_str: str) -> Result<LevelSpec, LevelLoadError> {
             .None => match safe_json_u32(bv) {
                 .Some(bid) => {
                     if bid >= BIOME_COUNT {
-                        return .Err(make_level_err(.InvalidBiome, "biome", "biome id out of range (expected 0 or 1)", -1i32))
+                        return .Err(make_level_err(.InvalidBiome, "biome", "biome id out of range (expected 0..2)", -1i32))
                     }
                     biome = BiomeKind.from_u32(bid)
                 }
-                .None => return .Err(make_level_err(.InvalidBiome, "biome", "biome must be string or 0/1 integer", -1i32))
+                .None => return .Err(make_level_err(.InvalidBiome, "biome", "biome must be string or 0..2 integer", -1i32))
             }
         }
     }
@@ -1105,7 +1105,7 @@ pub fn build_location_from_level_spec(
         let p = spec.placements[i]
         let sc = p.resolved_scale()
         let yaw_rad = p.yaw_rad()
-        let ground_y = pora_math.terrain_height(biome_id, p.x, p.z)
+        let ground_y = pora_math.terrain_height_seeded(biome_id, spec.seed, p.x, p.z)
         if p.kind.is_enemy() {
             let ey = if p.has_flag(PREFAB_FLAG_SNAP_GROUND) && !p.has_flag(PREFAB_FLAG_EXACT_Y) { ground_y } else { p.y }
             enemy_spawns.push(EnemySpawnPlacement {

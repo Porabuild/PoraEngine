@@ -170,13 +170,14 @@ pub fn HeroCapeXpbd.reset_to_shoulders(
     closest.add(delta.scale(radius / d))
 }
 
-/// Steps the double-sided hero cape XPBD solver with 0 heap allocations:
+/// Steps the double-sided hero cape XPBD solver with 0 heap allocations against `world_seed` terrain:
 /// - Auto-resets on teleport (`> 3.0 m` shoulder jump, e.g. location switch / respawn)
 /// - Applies gravity, biome-appropriate wind gusts, and aerodynamic trailing drag from `hero_vel`
-/// - Enforces torso/pelvis capsule collision & rolling-terrain ground clearance
-pub fn HeroCapeXpbd.step(
+/// - Enforces torso/pelvis capsule collision & seeded rolling-terrain ground clearance
+pub fn HeroCapeXpbd.step_seeded(
     mut cape: HeroCapeXpbd,
     biome_id: u32,
+    world_seed: u64,
     l_shoulder: pora_math.Vec3,
     r_shoulder: pora_math.Vec3,
     torso_center: pora_math.Vec3,
@@ -216,8 +217,10 @@ pub fn HeroCapeXpbd.step(
         cape.particles[idx].prev_pos = pin
     }
 
-    // Biome-driven wind profile (stormy Highlands gale vs humid Mire breeze)
-    let wind_base = if biome_id == pora_math.BIOME_SUNKEN_MIRE { 1.4f32 } else { 3.1f32 }
+    // Biome-driven wind profile (stormy Highlands gale vs humid Mire breeze vs vault draft)
+    let wind_base = if biome_id == pora_math.BIOME_SUNKEN_MIRE { 1.4f32 }
+        else if biome_id == pora_math.BIOME_OBSIDIAN_CATACOMBS { 1.1f32 }
+        else { 3.1f32 }
     let drag_x = -std.f32.clamp(hero_vel.x, -16.0f32, 16.0f32) * 1.45f32
     let drag_z = -std.f32.clamp(hero_vel.z, -16.0f32, 16.0f32) * 1.45f32
 
@@ -248,7 +251,7 @@ pub fn HeroCapeXpbd.step(
         // and structural stretch stay strictly tight even on teleport frame 1!
         for i in cols_u64..CAPE_PARTICLE_COUNT {
             let p = push_out_capsule(cape.particles[i].pos, pelvis_center, torso_center, 0.292f32, back_dir)
-            let ground_y = pora_math.terrain_height(biome_id, p.x, p.z) + 0.04f32
+            let ground_y = pora_math.terrain_height_seeded(biome_id, world_seed, p.x, p.z) + 0.04f32
             if p.y < ground_y {
                 p.y = ground_y
             }
@@ -279,6 +282,25 @@ pub fn HeroCapeXpbd.step(
 
     cape.last_l_shoulder = l_shoulder
     cape.last_r_shoulder = r_shoulder
+}
+
+/// Default-seed (`2026`) wrapper preserving Wave 9 callers until Phase 10.5 integration.
+pub fn HeroCapeXpbd.step(
+    mut cape: HeroCapeXpbd,
+    biome_id: u32,
+    l_shoulder: pora_math.Vec3,
+    r_shoulder: pora_math.Vec3,
+    torso_center: pora_math.Vec3,
+    pelvis_center: pora_math.Vec3,
+    hero_vel: pora_math.Vec3,
+    hero_yaw: f32,
+    wind_time_s: f32,
+    dt_in: f32,
+) {
+    cape.step_seeded(
+        biome_id, pora_math.W10_DEFAULT_WORLD_SEED,
+        l_shoulder, r_shoulder, torso_center, pelvis_center, hero_vel, hero_yaw, wind_time_s, dt_in,
+    )
 }
 
 /// Emits exact `W9_CAPE_VERTS (96)` double-sided `VertexGpu` vertices (`48` front + `48` back)

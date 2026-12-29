@@ -426,7 +426,7 @@ pub fn perform_lmb_attack(mut s: CoopArpgState, hi: u64, aim_yaw: f32) {
             let _ = radial_enemy_hit(mut s, hi, shock_x, shock_z, 3.4f32, hero_melee_power(s.heroes[hi]) * 0.65f32, 0.0f32, 0.0f32, 10.0f32)
             spawn_hazard(mut s, SpellHazardState {
                 active: true, kind: HAZARD_WARCRY_WAVE, owner: hi.to_u8(), flags: HAZARD_FLAG_BURST_DONE,
-                x: shock_x, y: pora_math.terrain_height(s.active_biome, shock_x, shock_z), z: shock_z,
+                x: shock_x, y: pora_math.terrain_height_seeded(s.active_biome, s.world_seed, shock_x, shock_z), z: shock_z,
                 vx: 0.0f32, vz: 0.0f32, radius: 3.4f32, life: 0.25f32, max_life: 0.25f32, damage: 0.0f32,
             })
         }
@@ -452,7 +452,7 @@ pub fn perform_lmb_attack(mut s: CoopArpgState, hi: u64, aim_yaw: f32) {
         let bz = s.heroes[hi].z + dz * 0.9f32
         spawn_hazard(mut s, SpellHazardState {
             active: true, kind: HAZARD_ARCANE_BOLT, owner: hi.to_u8(), flags: 0u8,
-            x: bx, y: pora_math.terrain_height(s.active_biome, bx, bz) + 1.15f32, z: bz,
+            x: bx, y: pora_math.terrain_height_seeded(s.active_biome, s.world_seed, bx, bz) + 1.15f32, z: bz,
             vx: dx * 22.0f32, vz: dz * 22.0f32,
             radius: 0.75f32, life: 1.45f32, max_life: 1.45f32, damage: dmg,
         })
@@ -485,7 +485,7 @@ pub fn perform_rmb_heavy(mut s: CoopArpgState, hi: u64, aim_yaw: f32) -> bool {
         let bz = s.heroes[hi].z + dz * 1.0f32
         spawn_hazard(mut s, SpellHazardState {
             active: true, kind: HAZARD_VOID_LANCE, owner: hi.to_u8(), flags: 0u8,
-            x: bx, y: pora_math.terrain_height(s.active_biome, bx, bz) + 1.15f32, z: bz,
+            x: bx, y: pora_math.terrain_height_seeded(s.active_biome, s.world_seed, bx, bz) + 1.15f32, z: bz,
             vx: dx * 28.0f32, vz: dz * 28.0f32,
             radius: 1.35f32, life: 1.10f32, max_life: 1.10f32,
             damage: hero_spell_power(s.heroes[hi]) * 2.25f32,
@@ -497,7 +497,7 @@ pub fn perform_rmb_heavy(mut s: CoopArpgState, hi: u64, aim_yaw: f32) -> bool {
         let _ = radial_enemy_hit(mut s, hi, sx, sz, 4.8f32, hero_melee_power(s.heroes[hi]) * 2.15f32, 1.5f32, 0.0f32, 14.0f32)
         spawn_hazard(mut s, SpellHazardState {
             active: true, kind: HAZARD_WARCRY_WAVE, owner: hi.to_u8(), flags: HAZARD_FLAG_BURST_DONE,
-            x: sx, y: pora_math.terrain_height(s.active_biome, sx, sz), z: sz,
+            x: sx, y: pora_math.terrain_height_seeded(s.active_biome, s.world_seed, sx, sz), z: sz,
             vx: 0.0f32, vz: 0.0f32, radius: 4.8f32, life: 0.35f32, max_life: 0.35f32, damage: 0.0f32,
         })
     }
@@ -517,7 +517,7 @@ pub fn cast_skill_1_dash(mut s: CoopArpgState, hi: u64, dir_x: f32, dir_z: f32) 
     let echo_dmg = hero_melee_power(s.heroes[hi]) * (if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_SHD_ECHO) { 1.35f32 } else { 0.90f32 })
     spawn_hazard(mut s, SpellHazardState {
         active: true, kind: HAZARD_SHADOW_ECHO, owner: hi.to_u8(), flags: 0u8,
-        x: ox, y: pora_math.terrain_height(s.active_biome, ox, oz), z: oz,
+        x: ox, y: pora_math.terrain_height_seeded(s.active_biome, s.world_seed, ox, oz), z: oz,
         vx: 0.0f32, vz: 0.0f32, radius: 2.3f32, life: 0.85f32, max_life: 0.85f32, damage: echo_dmg,
     })
 
@@ -528,7 +528,7 @@ pub fn cast_skill_1_dash(mut s: CoopArpgState, hi: u64, dir_x: f32, dir_z: f32) 
     for _ in 0..8u32 {
         let tx = std.f32.clamp(nx + dir_x * step_len, -pora_math.PLAYABLE_BASIN_HALF_M, pora_math.PLAYABLE_BASIN_HALF_M)
         let tz = std.f32.clamp(nz + dir_z * step_len, -pora_math.PLAYABLE_BASIN_HALF_M, pora_math.PLAYABLE_BASIN_HALF_M)
-        if pora_math.terrain_is_walkable(s.active_biome, tx, tz) {
+        if pora_math.terrain_is_walkable_seeded(s.active_biome, s.world_seed, tx, tz) {
             nx = tx
             nz = tz
         } else {
@@ -537,7 +537,7 @@ pub fn cast_skill_1_dash(mut s: CoopArpgState, hi: u64, dir_x: f32, dir_z: f32) 
     }
     s.heroes[hi].x = nx
     s.heroes[hi].z = nz
-    s.heroes[hi].y = pora_math.terrain_height(s.active_biome, nx, nz)
+    s.heroes[hi].y = pora_math.terrain_height_seeded(s.active_biome, s.world_seed, nx, nz)
     s.heroes[hi].yaw = std.f32.atan2(dir_x, dir_z)
     true
 }
@@ -557,7 +557,7 @@ pub fn cast_skill_2_frost_nova(mut s: CoopArpgState, hi: u64) -> bool {
     let hz = s.heroes[hi].z
     spawn_hazard(mut s, SpellHazardState {
         active: true, kind: HAZARD_FROST_NOVA, owner: hi.to_u8(), flags: 0u8,
-        x: hx, y: pora_math.terrain_height(s.active_biome, hx, hz), z: hz,
+        x: hx, y: pora_math.terrain_height_seeded(s.active_biome, s.world_seed, hx, hz), z: hz,
         vx: 0.0f32, vz: 0.0f32, radius: rad, life: 0.55f32, max_life: 0.55f32, damage: dmg,
     })
     true
@@ -581,7 +581,7 @@ pub fn cast_skill_3_meteor(mut s: CoopArpgState, hi: u64, aim_yaw: f32, aim_dist
     let dmg = hero_spell_power(s.heroes[hi]) * 2.85f32
     spawn_hazard(mut s, SpellHazardState {
         active: true, kind: HAZARD_METEOR_TELEGRAPH, owner: hi.to_u8(), flags: 0u8,
-        x: tx, y: pora_math.terrain_height(s.active_biome, tx, tz), z: tz,
+        x: tx, y: pora_math.terrain_height_seeded(s.active_biome, s.world_seed, tx, tz), z: tz,
         vx: 0.0f32, vz: 0.0f32, radius: 4.8f32, life: 0.75f32, max_life: 0.75f32, damage: dmg,
     })
     true
@@ -611,7 +611,7 @@ pub fn cast_skill_4_warcry(mut s: CoopArpgState, hi: u64) -> bool {
     let hz = s.heroes[hi].z
     spawn_hazard(mut s, SpellHazardState {
         active: true, kind: HAZARD_WARCRY_WAVE, owner: hi.to_u8(), flags: 0u8,
-        x: hx, y: pora_math.terrain_height(s.active_biome, hx, hz), z: hz,
+        x: hx, y: pora_math.terrain_height_seeded(s.active_biome, s.world_seed, hx, hz), z: hz,
         vx: 0.0f32, vz: 0.0f32, radius: 7.5f32, life: 0.45f32, max_life: 0.45f32,
         damage: hero_melee_power(s.heroes[hi]) * 0.85f32,
     })

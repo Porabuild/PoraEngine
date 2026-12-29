@@ -210,11 +210,12 @@ pub fn eval_enemy_procedural_pose(
     }
 }
 
-/// Zero-alloc serial Wave 9 batch evaluator driving 16-joint Motion-Matched Hero + 12-joint
-/// organic enemies through rolling-terrain 2-bone foot-locking IK and `BoneMatGpu` packing.
-pub fn eval_w9_actor_poses_batch_serial(
+/// Zero-alloc serial Wave 10 batch evaluator driving 16-joint Motion-Matched Hero + 12-joint
+/// organic enemies through seeded rolling-terrain 2-bone foot-locking IK and `BoneMatGpu` packing.
+pub fn eval_w9_actor_poses_batch_serial_seeded(
     db: MotionDatabase,
     inputs: [W9ActorAnimInput],
+    world_seed: u64,
     mut out_bones: [pora_rhi.BoneMatGpu],
 ) -> u32 {
     if inputs.len() == 0u64 || out_bones.len() == 0u64 {
@@ -251,8 +252,8 @@ pub fn eval_w9_actor_poses_batch_serial(
         let enable_ik = (inp.flags & ACTOR_ANIM_FLAG_FOOT_IK) != 0u32
         let norm_mesh = (inp.flags & ACTOR_ANIM_FLAG_NORMALIZED_MESH) != 0u32
         if enable_ik {
-            let _ = solve_terrain_foot_ik(
-                skel, mut pose_buf, inp.biome_id,
+            let _ = solve_terrain_foot_ik_seeded(
+                skel, mut pose_buf, inp.biome_id, world_seed,
                 inp.world_x, inp.world_z, inp.world_yaw, inp.aim_yaw,
                 inp.speed_mps, inp.stride_phase,
             )
@@ -271,6 +272,15 @@ pub fn eval_w9_actor_poses_batch_serial(
         evaluated += 1u32
     }
     evaluated
+}
+
+/// Default-seed (`2026`) wrapper preserving Wave 9 callers until Phase 10.5 integration.
+pub fn eval_w9_actor_poses_batch_serial(
+    db: MotionDatabase,
+    inputs: [W9ActorAnimInput],
+    mut out_bones: [pora_rhi.BoneMatGpu],
+) -> u32 {
+    eval_w9_actor_poses_batch_serial_seeded(db, inputs, pora_math.W10_DEFAULT_WORLD_SEED, mut out_bones)
 }
 
 @overflow(wrap)

@@ -660,19 +660,21 @@ pub const OPENPBR_AQUATIC_ALGAE_REED: OpenPbrMaterial = OpenPbrMaterial {
     ao_cavity_strength: 0.76f32,
 }
 
-/// Returns `(central_banner_mat, flank_banner_mat)` calibrated for the active Wave 9 location.
+/// Returns `(central_banner_mat, flank_banner_mat)` calibrated for the active Wave 10 location.
 pub fn biome_banner_materials(biome: BiomeKind) -> (OpenPbrMaterial, OpenPbrMaterial) {
     match biome {
         .AshenHighlands => (OPENPBR_ROYAL_AZURE_CLOTH, OPENPBR_TATTERED_CRIMSON_CLOTH)
         .SunkenMire => (OPENPBR_BIOLUMINESCENT_JADE, OPENPBR_SPECTRAL_AZURE_CLOTH)
+        .ObsidianCatacombs => (OPENPBR_TATTERED_CRIMSON_CLOTH, OPENPBR_SPECTRAL_AZURE_CLOTH)
     }
 }
 
-/// Returns the wind-animated foliage OpenPBR recipe calibrated for the active Wave 9 location.
+/// Returns the wind-animated foliage OpenPBR recipe calibrated for the active Wave 10 location.
 pub fn biome_foliage_material(biome: BiomeKind) -> OpenPbrMaterial {
     match biome {
         .AshenHighlands => OPENPBR_HIGHLAND_GRASS
         .SunkenMire => OPENPBR_ORGANIC_FOLIAGE
+        .ObsidianCatacombs => OPENPBR_BIOLUM_OBSIDIAN
     }
 }
 
@@ -680,6 +682,17 @@ pub fn biome_foliage_material(biome: BiomeKind) -> OpenPbrMaterial {
 pub fn biome_default_prefab_material(biome: BiomeKind, kind: PrefabKind) -> OpenPbrMaterial {
     if biome == .AshenHighlands {
         return kind.default_material()
+    }
+    if biome == .ObsidianCatacombs {
+        return match kind {
+            .FlutedColumn | .GothicArch | .CoverWall | .PerimeterBattlement => OPENPBR_VOLCANIC_CRUST
+            .OrnateBrazier => OPENPBR_CAMPFIRE_EMBER
+            .BannerStandard => OPENPBR_TARNISHED_BRONZE
+            .RunicObelisk | .CryptLantern => OPENPBR_BIOLUM_OBSIDIAN
+            .SkylineSpire => OPENPBR_VOLCANIC_CRUST
+            .BlightSwarm => OPENPBR_CREATURE_FLESH
+            .MagmaBrute => OPENPBR_MOLTEN_MAGMA
+        }
     }
     match kind {
         .FlutedColumn | .GothicArch | .CoverWall | .PerimeterBattlement => OPENPBR_MOSSY_RUIN_STONE

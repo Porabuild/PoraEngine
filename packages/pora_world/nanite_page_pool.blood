@@ -264,7 +264,17 @@ pub fn ppak_sector_key(biome_id: u32, sector_id: u32) -> u32 {
 @inline
 priv fn biome_mesh_id_for_cluster(biome_id: u8, r: u64) -> u32 {
     let pick = r & 7u64
-    if biome_id.to_u32() == pora_math.BIOME_SUNKEN_MIRE {
+    let bm = biome_id.to_u32()
+    if bm == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+        if pick == 0u64 { pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE }
+        else if pick == 1u64 { pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE }
+        else if pick == 2u64 { pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH }
+        else if pick == 3u64 { pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH }
+        else if pick == 4u64 { pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR }
+        else if pick == 5u64 { pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH }
+        else if pick == 6u64 { pora_rhi.W9_MESH_ID_BOULDER_CLUSTER }
+        else { pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE }
+    } else if bm == pora_math.BIOME_SUNKEN_MIRE {
         if pick == 0u64 { pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE }
         else if pick == 1u64 { pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE }
         else if pick == 2u64 { pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH }
@@ -286,8 +296,10 @@ priv fn biome_mesh_id_for_cluster(biome_id: u8, r: u64) -> u32 {
 }
 
 @inline
-priv fn biome_nb_mat_for_mesh(mesh_id: u32) -> u32 {
-    if mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE { pora_rhi.NB_MAT_HIGHLAND_GRASS }
+priv fn biome_nb_mat_for_mesh(biome_id: u8, mesh_id: u32) -> u32 {
+    if biome_id.to_u32() == pora_math.BIOME_OBSIDIAN_CATACOMBS && mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE {
+        pora_rhi.NB_MAT_BIOLUM_OBSIDIAN
+    } else if mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE { pora_rhi.NB_MAT_HIGHLAND_GRASS }
     else if mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER || mesh_id == pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE || mesh_id == pora_rhi.W9_MESH_ID_BOULDER_CLUSTER { pora_rhi.NB_MAT_CLIFF_ROCK }
     else if mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE { pora_rhi.NB_MAT_MUDDY_TRAIL }
     else if mesh_id == pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE { pora_rhi.NB_MAT_MIRROR_WATER }
@@ -298,9 +310,10 @@ priv fn biome_nb_mat_for_mesh(mesh_id: u32) -> u32 {
 }
 
 /// Deterministically synthesizes a sector's LOD 0 or LOD 1 `NaniteClusterGpu` records into
-/// `out_clusters` grounded on `pora_math.terrain_height` using Wave 9 `W9_MESH_ID_*` & `NB_MAT_*`.
+/// `out_clusters` grounded on `pora_math.terrain_height_seeded` using Wave 10 `W9_MESH_ID_*` & `NB_MAT_*`.
 priv fn build_sector_page_clusters(
     meta: NaniteSectorMeta,
+    world_seed: u64,
     sector_id: u32,
     lod_level: u8,
     page_slot: u32,
@@ -331,7 +344,7 @@ priv fn build_sector_page_clusters(
             let gz = (i >> 2u64).to_f32()
             64.0f32 + gz * 128.0f32 + (rng.next_f32() - 0.5f32) * 16.0f32
         }
-        let ly = pora_math.terrain_height(meta.biome_id.to_u32(), sec_x0 + lx, sec_z0 + lz)
+        let ly = pora_math.terrain_height_seeded(meta.biome_id.to_u32(), world_seed, sec_x0 + lx, sec_z0 + lz)
         let rad = if lod_level == NANITE_LOD_LEAF {
             6.0f32 + rng.next_f32() * 10.0f32
         } else {
@@ -345,7 +358,7 @@ priv fn build_sector_page_clusters(
         }
         let verts = std.num.min(64u32, (tris / 2u32) + 12u32)
         let mesh_id = biome_mesh_id_for_cluster(meta.biome_id, rng.next_u64())
-        let mat_id = biome_nb_mat_for_mesh(mesh_id)
+        let mat_id = biome_nb_mat_for_mesh(meta.biome_id, mesh_id)
         out_clusters[i] = pora_rhi.NaniteClusterGpu {
             cull_sphere: std.simd.f32x4.from_array([lx, ly, lz, rad]),
             cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, -0.5f32]),
@@ -431,6 +444,7 @@ pub fn NanitePagePool.load_biome_page_from_ppak_into_slot(
 priv fn load_synthesized_ppak_page_into_slot(
     mut pool: NanitePagePool,
     meta: NaniteSectorMeta,
+    world_seed: u64,
     sector_id: u32,
     lod_level: u8,
     slot: u64,
@@ -442,6 +456,7 @@ priv fn load_synthesized_ppak_page_into_slot(
     let key = ppak_sector_key(meta.biome_id.to_u32(), sector_id)
     let n = build_sector_page_clusters(
         meta,
+        world_seed,
         sector_id,
         lod_level,
         slot.to_u32(),
@@ -523,7 +538,7 @@ pub fn NaniteWorldStreamer.new_for_biome(biome_id: u32, world_seed: u64) -> Nani
             let leaves_clamped = if leaves > 31u16 { 31u16 } else { leaves }
             let lod1_n = 8u16
             let (wx, wz) = sector_center_f64(sx, sz)
-            let elev_m = pora_math.terrain_height(biome_id, wx.to_f32(), wz.to_f32())
+            let elev_m = pora_math.terrain_height_seeded(biome_id, world_seed, wx.to_f32(), wz.to_f32())
 
             total_props += leaves_clamped.to_u64()
             sectors.push(NaniteSectorMeta {
@@ -547,7 +562,7 @@ pub fn NaniteWorldStreamer.new_for_biome(biome_id: u32, world_seed: u64) -> Nani
             let mid = mz * WORLD_MACRO_DIM + mx
             let mseed = splitmix64(world_seed ^ ((ppak_sector_key(biome_id, mid)).to_u64() + 0xA5A5_0001u64))
             let (wx, wz) = macro_center_f64(mx, mz)
-            let elev_m = pora_math.terrain_height(biome_id, wx.to_f32(), wz.to_f32())
+            let elev_m = pora_math.terrain_height_seeded(biome_id, world_seed, wx.to_f32(), wz.to_f32())
             let tris = 96u16 + (mseed & 0x1Fu64).to_u16()
             macro_roots.push(NaniteMacroRoot {
                 mx: mx.to_u16(),
@@ -613,6 +628,7 @@ pub fn NaniteWorldStreamer.cook_sectors_ppak(
             let lod = lod_i.to_u8()
             let nc = build_sector_page_clusters(
                 meta,
+                s.world_seed,
                 sid,
                 lod,
                 p_idx.to_u32(),
@@ -855,7 +871,7 @@ pub fn NaniteWorldStreamer.tick(
             ((mdx * fx + mdz * fz) / mdist) >= 0.10f32
         }
 
-        let root_mesh = if mr.biome_id.to_u32() == pora_math.BIOME_SUNKEN_MIRE {
+        let root_mesh = if mr.biome_id.to_u32() == pora_math.BIOME_SUNKEN_MIRE || mr.biome_id.to_u32() == pora_math.BIOME_OBSIDIAN_CATACOMBS {
             pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE.to_u16()
         } else {
             pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER.to_u16()
@@ -995,7 +1011,7 @@ pub fn NaniteWorldStreamer.tick(
                 let swp = WorldPos64.from_f64(swx, meta.elevation_m.to_f64(), swz)
                 let rel = s.origin.to_render_pos(swp)
                 let tris2 = 96u16
-                let sec_mesh = if meta.biome_id.to_u32() == pora_math.BIOME_SUNKEN_MIRE {
+                let sec_mesh = if meta.biome_id.to_u32() == pora_math.BIOME_SUNKEN_MIRE || meta.biome_id.to_u32() == pora_math.BIOME_OBSIDIAN_CATACOMBS {
                     pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE.to_u16()
                 } else {
                     pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE.to_u16()
@@ -1028,7 +1044,7 @@ pub fn NaniteWorldStreamer.tick(
         if free_slot >= NANITE_MAX_RESIDENT_PAGES { break }
         let is_pref = req_pref[k] != 0u8
         if load_synthesized_ppak_page_into_slot(
-            mut s.page_pool, meta, rsid, rlod, free_slot, tick, req_prio[k], is_pref,
+            mut s.page_pool, meta, s.world_seed, rsid, rlod, free_slot, tick, req_prio[k], is_pref,
         ) {
             if rlod == NANITE_LOD_LEAF {
                 s.sectors[rsid.to_u64()].resident_slot_lod0 = free_slot.to_u16()
@@ -1095,7 +1111,7 @@ pub fn NaniteWorldStreamer.tick_with_ppak(
 }
 
 // =============================================================================
-// Wave 9 Zero-Alloc Multi-Biome Open-World Location Bank (`.ppak` Isolated!)
+// Wave 10 Zero-Alloc 3-Biome Open-World Location Bank (`.ppak` Isolated!)
 // =============================================================================
 
 pub struct WorldLocationBank {
@@ -1104,22 +1120,27 @@ pub struct WorldLocationBank {
     pub world_seed: u64
     pub highlands: NaniteWorldStreamer
     pub mire: NaniteWorldStreamer
+    pub catacombs: NaniteWorldStreamer
 }
 
 pub fn WorldLocationBank.new(world_seed: u64) -> WorldLocationBank {
+    let ws = if world_seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { world_seed }
     WorldLocationBank {
         active_biome: pora_math.BIOME_ASHEN_HIGHLANDS,
         swap_count: 0u32,
-        world_seed,
-        highlands: NaniteWorldStreamer.new_for_biome(pora_math.BIOME_ASHEN_HIGHLANDS, world_seed),
-        mire: NaniteWorldStreamer.new_for_biome(pora_math.BIOME_SUNKEN_MIRE, world_seed),
+        world_seed: ws,
+        highlands: NaniteWorldStreamer.new_for_biome(pora_math.BIOME_ASHEN_HIGHLANDS, ws),
+        mire: NaniteWorldStreamer.new_for_biome(pora_math.BIOME_SUNKEN_MIRE, ws),
+        catacombs: NaniteWorldStreamer.new_for_biome(pora_math.BIOME_OBSIDIAN_CATACOMBS, ws),
     }
 }
 
-/// Switches the active `16 km × 16 km` Nanite world location completely in-place (0 heap allocs!).
+/// Switches the active `16 km × 16 km` Nanite world location (`0..2`) completely in-place (0 heap allocs!).
 pub fn WorldLocationBank.swap_location_zero_alloc(mut bank: WorldLocationBank, next_biome_id: u32) {
     bank.active_biome = if next_biome_id == pora_math.BIOME_SUNKEN_MIRE {
         pora_math.BIOME_SUNKEN_MIRE
+    } else if next_biome_id == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+        pora_math.BIOME_OBSIDIAN_CATACOMBS
     } else {
         pora_math.BIOME_ASHEN_HIGHLANDS
     }
@@ -1135,6 +1156,8 @@ pub fn WorldLocationBank.tick(
 ) -> NaniteWorldTickStats {
     if bank.active_biome == pora_math.BIOME_SUNKEN_MIRE {
         bank.mire.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    } else if bank.active_biome == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+        bank.catacombs.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
     } else {
         bank.highlands.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
     }
@@ -1151,20 +1174,23 @@ pub fn WorldLocationBank.tick_with_ppak(
 ) -> NaniteWorldTickStats {
     if bank.active_biome == pora_math.BIOME_SUNKEN_MIRE {
         bank.mire.tick_with_ppak(reader, pack_bytes, cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    } else if bank.active_biome == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+        bank.catacombs.tick_with_ppak(reader, pack_bytes, cam_pos, cam_vel, cam_fwd_xz, dt_s)
     } else {
         bank.highlands.tick_with_ppak(reader, pack_bytes, cam_pos, cam_vel, cam_fwd_xz, dt_s)
     }
 }
 
-/// Cooks BOTH `AshenHighlands` (`biome=0`) and `SunkenMire` (`biome=1`) sectors into ONE shared
+/// Cooks ALL 3 biomes (`0=AshenHighlands`, `1=SunkenMire`, `2=ObsidianCatacombs`) into ONE shared
 /// 4096B-LBA-aligned `.ppak` archive with zero key collisions via `(biome_id << 16) | sector_id`!
-pub fn WorldLocationBank.cook_shared_ppak(
+pub fn WorldLocationBank.cook_shared_ppak_v10(
     bank: WorldLocationBank,
     highlands_sectors: [u32],
     mire_sectors: [u32],
+    catacombs_sectors: [u32],
     compress: bool,
 ) -> Vec<u8> fails { pora_io.PpakError } {
-    let total_pages = (highlands_sectors.len() + mire_sectors.len()) * 2u64
+    let total_pages = (highlands_sectors.len() + mire_sectors.len() + catacombs_sectors.len()) * 2u64
     let asset_ids = Vec.with_capacity<u64>(total_pages)
     let pages_4k = Vec.filled<u8>(total_pages * pora_io.NANITE_PAGE_BYTES, 0u8)
     let scratch = Vec.filled<pora_rhi.NaniteClusterGpu>(NANITE_CLUSTERS_PER_PAGE, pora_io.zero_nanite_cluster_gpu())
@@ -1177,7 +1203,7 @@ pub fn WorldLocationBank.cook_shared_ppak(
         let key = ppak_sector_key(pora_math.BIOME_ASHEN_HIGHLANDS, sid)
         for lod_i in 0u32..2u32 {
             let lod = lod_i.to_u8()
-            let nc = build_sector_page_clusters(meta, sid, lod, p_idx.to_u32(), mut scratch.slice_mut(0u64, NANITE_CLUSTERS_PER_PAGE))
+            let nc = build_sector_page_clusters(meta, bank.world_seed, sid, lod, p_idx.to_u32(), mut scratch.slice_mut(0u64, NANITE_CLUSTERS_PER_PAGE))
             let p_off = p_idx * pora_io.NANITE_PAGE_BYTES
             let _ = pora_io.encode_nanite_cluster_page_into(p_idx.to_u32(), key, lod, meta.biome_id, scratch.view_of()[0u64..nc], mut pages_4k.slice_mut(p_off, p_off + pora_io.NANITE_PAGE_BYTES))?
             asset_ids.push(pora_io.nanite_page_asset_id(key, lod))
@@ -1191,7 +1217,21 @@ pub fn WorldLocationBank.cook_shared_ppak(
         let key = ppak_sector_key(pora_math.BIOME_SUNKEN_MIRE, sid)
         for lod_i in 0u32..2u32 {
             let lod = lod_i.to_u8()
-            let nc = build_sector_page_clusters(meta, sid, lod, p_idx.to_u32(), mut scratch.slice_mut(0u64, NANITE_CLUSTERS_PER_PAGE))
+            let nc = build_sector_page_clusters(meta, bank.world_seed, sid, lod, p_idx.to_u32(), mut scratch.slice_mut(0u64, NANITE_CLUSTERS_PER_PAGE))
+            let p_off = p_idx * pora_io.NANITE_PAGE_BYTES
+            let _ = pora_io.encode_nanite_cluster_page_into(p_idx.to_u32(), key, lod, meta.biome_id, scratch.view_of()[0u64..nc], mut pages_4k.slice_mut(p_off, p_off + pora_io.NANITE_PAGE_BYTES))?
+            asset_ids.push(pora_io.nanite_page_asset_id(key, lod))
+            p_idx += 1u64
+        }
+    }
+    for i in 0u64..catacombs_sectors.len() {
+        let sid = catacombs_sectors[i]
+        if sid.to_u64() >= bank.catacombs.sectors.len() { continue }
+        let meta = bank.catacombs.sectors[sid.to_u64()]
+        let key = ppak_sector_key(pora_math.BIOME_OBSIDIAN_CATACOMBS, sid)
+        for lod_i in 0u32..2u32 {
+            let lod = lod_i.to_u8()
+            let nc = build_sector_page_clusters(meta, bank.world_seed, sid, lod, p_idx.to_u32(), mut scratch.slice_mut(0u64, NANITE_CLUSTERS_PER_PAGE))
             let p_off = p_idx * pora_io.NANITE_PAGE_BYTES
             let _ = pora_io.encode_nanite_cluster_page_into(p_idx.to_u32(), key, lod, meta.biome_id, scratch.view_of()[0u64..nc], mut pages_4k.slice_mut(p_off, p_off + pora_io.NANITE_PAGE_BYTES))?
             asset_ids.push(pora_io.nanite_page_asset_id(key, lod))
@@ -1204,4 +1244,15 @@ pub fn WorldLocationBank.cook_shared_ppak(
         pages_4k.view_of()[0u64..(p_idx * pora_io.NANITE_PAGE_BYTES)],
         compress,
     )?
+}
+
+/// Wave 9 2-biome `.ppak` helper forwarding to `cook_shared_ppak_v10`.
+pub fn WorldLocationBank.cook_shared_ppak(
+    bank: WorldLocationBank,
+    highlands_sectors: [u32],
+    mire_sectors: [u32],
+    compress: bool,
+) -> Vec<u8> fails { pora_io.PpakError } {
+    let empty: [u32] = []
+    bank.cook_shared_ppak_v10(highlands_sectors, mire_sectors, empty, compress)?
 }
