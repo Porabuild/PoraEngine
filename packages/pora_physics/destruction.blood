@@ -605,3 +605,369 @@ pub fn DestructionWorld.pack_draw_instances(
     }
     emitted
 }
+
+// =============================================================================
+// Wave 5: Combat Cover Triggers, Radial Ragdoll Knockback & Coupled Shockwaves
+// =============================================================================
+
+/// Zero-alloc radial knockback + ragdoll tumble result for enemy/actor blast impacts (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct KnockbackImpulse {
+    pub vel_delta: pora_math.Vec3
+    pub tumble_ang_vel: pora_math.Vec3
+    pub falloff: f32
+    pub hit: bool
+}
+
+/// Summary event emitted by a coupled courtyard shockwave (40 bytes) for audio & VFX triggers.
+@derive(Copy, Eq, Show)
+pub struct ShockwaveEvent {
+    pub origin: pora_math.Vec3
+    pub radius_m: f32
+    pub props_fractured: u32
+    pub chunks_spawned: u32
+    pub ragdolls_launched: u32
+    pub bass_intensity: f32
+}
+
+/// Lightweight deterministic tumbling ragdoll body for enemy knockback & death flings (non-Copy > 64B).
+pub struct RagdollKnockbackBody {
+    pub pos: pora_math.Vec3
+    pub vel: pora_math.Vec3
+    pub rot: pora_math.Quat
+    pub ang_vel: pora_math.Vec3
+    pub radius_m: f32
+    pub inv_mass: f32
+    pub sleep_timer: f32
+    pub active: bool
+    pub sleeping: bool
+    pub entity_id: u32
+    pub spawn_order: u32
+}
+
+pub struct RagdollPool {
+    pub gravity_y: f32
+    pub floor_y: f32
+    pub arena_half: f32
+    pub next_order: u32
+    pub bodies: Vec<RagdollKnockbackBody>
+}
+
+priv fn inactive_ragdoll() -> RagdollKnockbackBody {
+    RagdollKnockbackBody {
+        pos: pora_math.VEC3_ZERO,
+        vel: pora_math.VEC3_ZERO,
+        rot: pora_math.QUAT_IDENTITY,
+        ang_vel: pora_math.VEC3_ZERO,
+        radius_m: 0.42f32,
+        inv_mass: 1.0f32,
+        sleep_timer: 0.0f32,
+        active: false,
+        sleeping: false,
+        entity_id: 0u32,
+        spawn_order: 0u32,
+    }
+}
+
+pub fn RagdollPool.new(gravity_y: f32, floor_y: f32, arena_half: f32, cap: u64) -> RagdollPool {
+    let n = std.num.max(cap, 8u64)
+    let bodies = Vec.with_capacity<RagdollKnockbackBody>(n)
+    for _ in 0..n {
+        bodies.push(inactive_ragdoll())
+    }
+    RagdollPool { gravity_y, floor_y, arena_half, next_order: 1u32, bodies }
+}
+
+/// Computes deterministic radial blast knockback + cross-product ragdoll tumble impulse (0 allocs, NaN-safe).
+pub fn compute_radial_knockback(
+    origin: pora_math.Vec3,
+    target_pos: pora_math.Vec3,
+    radius_m: f32,
+    impulse: f32,
+    target_mass: f32,
+    upward_bias: f32,
+) -> KnockbackImpulse {
+    if !origin.is_finite() || !target_pos.is_finite() || !std.f32.is_finite(radius_m) || radius_m <= 0.05f32 {
+        return KnockbackImpulse {
+            vel_delta: pora_math.VEC3_ZERO,
+            tumble_ang_vel: pora_math.VEC3_ZERO,
+            falloff: 0.0f32,
+            hit: false,
+        }
+    }
+    let delta = target_pos.sub(origin)
+    let dist = delta.len()
+    if !std.f32.is_finite(dist) || dist >= radius_m {
+        return KnockbackImpulse {
+            vel_delta: pora_math.VEC3_ZERO,
+            tumble_ang_vel: pora_math.VEC3_ZERO,
+            falloff: 0.0f32,
+            hit: false,
+        }
+    }
+    let safe_imp = if std.f32.is_finite(impulse) { std.f32.clamp(impulse, 0.0f32, 120.0f32) } else { 0.0f32 }
+    let safe_up = if std.f32.is_finite(upward_bias) { std.f32.clamp(upward_bias, 0.0f32, 24.0f32) } else { 3.5f32 }
+    let safe_mass = if std.f32.is_finite(target_mass) { std.f32.clamp(target_mass, 0.25f32, 50.0f32) } else { 1.0f32 }
+    let atten = 1.0f32 - (dist / radius_m)
+    let falloff = atten * atten
+    let dir = if dist > 1.0e-3f32 { delta.scale(1.0f32 / dist) } else { pora_math.Vec3.new(0.0f32, 0.3f32, -0.95f32).normalize_or_zero() }
+    let inv_m = 1.0f32 / safe_mass
+    let vel_delta = clamp_vec3_len(
+        dir.scale(safe_imp * inv_m * falloff).add(pora_math.Vec3.new(0.0f32, safe_up * falloff, 0.0f32)),
+        32.0f32,
+    )
+    let tumble_ang_vel = clamp_vec3_len(
+        pora_math.VEC3_UP.cross(dir).scale(9.5f32 * falloff),
+        18.0f32,
+    )
+    KnockbackImpulse { vel_delta, tumble_ang_vel, falloff, hit: true }
+}
+
+priv fn alloc_ragdoll_slot(p: RagdollPool) -> u64 {
+    let n = p.bodies.len()
+    for i in 0..n {
+        if !p.bodies[i].active { return i }
+    }
+    let best_sleep = std.u64.MAX
+    let best_sleep_ord = std.u32.MAX
+    let best_any = 0u64
+    let best_any_ord = std.u32.MAX
+    for i in 0..n {
+        let ord = p.bodies[i].spawn_order
+        if p.bodies[i].sleeping && ord < best_sleep_ord {
+            best_sleep = i
+            best_sleep_ord = ord
+        }
+        if ord < best_any_ord {
+            best_any = i
+            best_any_ord = ord
+        }
+    }
+    if best_sleep != std.u64.MAX { best_sleep } else { best_any }
+}
+
+/// Spawns a tumbling knockback ragdoll into the pre-allocated pool (0 heap allocs).
+pub fn RagdollPool.spawn_knockback(
+    mut p: RagdollPool,
+    entity_id: u32,
+    pos: pora_math.Vec3,
+    radius_m: f32,
+    mass: f32,
+    kb: KnockbackImpulse,
+) -> u64 {
+    let slot = alloc_ragdoll_slot(p)
+    let safe_r = if std.f32.is_finite(radius_m) { std.f32.clamp(radius_m, 0.15f32, 1.5f32) } else { 0.42f32 }
+    let safe_m = if std.f32.is_finite(mass) { std.f32.clamp(mass, 0.25f32, 40.0f32) } else { 1.5f32 }
+    let safe_pos = if pos.is_finite() {
+        pora_math.Vec3.new(pos.x, std.f32.max(p.floor_y + safe_r, pos.y), pos.z)
+    } else {
+        pora_math.Vec3.new(0.0f32, p.floor_y + safe_r, 0.0f32)
+    }
+    let ord = p.next_order
+    p.next_order += 1u32
+    p.bodies[slot] = RagdollKnockbackBody {
+        pos: safe_pos,
+        vel: clamp_vec3_len(kb.vel_delta, 32.0f32),
+        rot: pora_math.QUAT_IDENTITY,
+        ang_vel: clamp_vec3_len(kb.tumble_ang_vel, 18.0f32),
+        radius_m: safe_r,
+        inv_mass: 1.0f32 / safe_m,
+        sleep_timer: 0.0f32,
+        active: true,
+        sleeping: false,
+        entity_id,
+        spawn_order: ord,
+    }
+    slot
+}
+
+/// Applies radial knockback + tumble to every active ragdoll body within `radius_m` (0 allocs).
+pub fn RagdollPool.apply_radial_knockback(
+    mut p: RagdollPool,
+    origin: pora_math.Vec3,
+    radius_m: f32,
+    impulse: f32,
+    upward_bias: f32,
+) -> u32 {
+    let affected: u32 = 0u32
+    for i in 0..p.bodies.len() {
+        if !p.bodies[i].active { continue }
+        let mass = if p.bodies[i].inv_mass > 1.0e-4f32 { 1.0f32 / p.bodies[i].inv_mass } else { 1.0f32 }
+        let kb = compute_radial_knockback(origin, p.bodies[i].pos, radius_m, impulse, mass, upward_bias)
+        if kb.hit {
+            p.bodies[i].vel = clamp_vec3_len(p.bodies[i].vel.add(kb.vel_delta), 34.0f32)
+            p.bodies[i].ang_vel = clamp_vec3_len(p.bodies[i].ang_vel.add(kb.tumble_ang_vel), 18.0f32)
+            p.bodies[i].sleeping = false
+            p.bodies[i].sleep_timer = 0.0f32
+            affected += 1u32
+        }
+    }
+    affected
+}
+
+/// Steps all active tumbling ragdolls under gravity, floor bounce/friction, arena walls, and settling (0 allocs).
+pub fn RagdollPool.step(mut p: RagdollPool, dt: f32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let safe_dt = std.f32.clamp(dt, 0.0005f32, 0.05f32)
+    let lin_damp = std.f32.max(0.0f32, 1.0f32 - 0.30f32 * safe_dt)
+    let ang_damp = std.f32.max(0.0f32, 1.0f32 - 1.40f32 * safe_dt)
+
+    for i in 0..p.bodies.len() {
+        if !p.bodies[i].active || p.bodies[i].sleeping { continue }
+        p.bodies[i].vel = clamp_vec3_len(
+            p.bodies[i].vel.add(pora_math.Vec3.new(0.0f32, p.gravity_y * safe_dt, 0.0f32)).scale(lin_damp),
+            34.0f32,
+        )
+        p.bodies[i].ang_vel = clamp_vec3_len(p.bodies[i].ang_vel.scale(ang_damp), 18.0f32)
+        p.bodies[i].pos = p.bodies[i].pos.add(p.bodies[i].vel.scale(safe_dt))
+        p.bodies[i].rot = integrate_quat(p.bodies[i].rot, p.bodies[i].ang_vel, safe_dt)
+
+        let r = p.bodies[i].radius_m
+        let on_floor = false
+        if p.bodies[i].pos.y - r <= p.floor_y + 0.01f32 {
+            if p.bodies[i].pos.y - r < p.floor_y {
+                p.bodies[i].pos.y = p.floor_y + r
+            }
+            on_floor = true
+            if p.bodies[i].vel.y < 0.0f32 {
+                let by = -p.bodies[i].vel.y * 0.24f32
+                p.bodies[i].vel.y = if by < 0.35f32 { 0.0f32 } else { by }
+            }
+            let gf = std.f32.max(0.0f32, 1.0f32 - 6.8f32 * safe_dt)
+            p.bodies[i].vel.x = p.bodies[i].vel.x * gf
+            p.bodies[i].vel.z = p.bodies[i].vel.z * gf
+            let af = std.f32.max(0.0f32, 1.0f32 - 9.2f32 * safe_dt)
+            p.bodies[i].ang_vel = p.bodies[i].ang_vel.scale(af)
+        }
+
+        if p.arena_half > 0.5f32 {
+            let lim = std.f32.max(0.5f32, p.arena_half - r)
+            if p.bodies[i].pos.x < -lim {
+                p.bodies[i].pos.x = -lim
+                if p.bodies[i].vel.x < 0.0f32 { p.bodies[i].vel.x = -p.bodies[i].vel.x * 0.3f32 }
+            } else if p.bodies[i].pos.x > lim {
+                p.bodies[i].pos.x = lim
+                if p.bodies[i].vel.x > 0.0f32 { p.bodies[i].vel.x = -p.bodies[i].vel.x * 0.3f32 }
+            }
+            if p.bodies[i].pos.z < -lim {
+                p.bodies[i].pos.z = -lim
+                if p.bodies[i].vel.z < 0.0f32 { p.bodies[i].vel.z = -p.bodies[i].vel.z * 0.3f32 }
+            } else if p.bodies[i].pos.z > lim {
+                p.bodies[i].pos.z = lim
+                if p.bodies[i].vel.z > 0.0f32 { p.bodies[i].vel.z = -p.bodies[i].vel.z * 0.3f32 }
+            }
+        }
+
+        if on_floor && p.bodies[i].vel.len_sq() < 0.05f32 && p.bodies[i].ang_vel.len_sq() < 0.15f32 {
+            p.bodies[i].sleep_timer = p.bodies[i].sleep_timer + safe_dt
+            if p.bodies[i].sleep_timer >= 0.35f32 {
+                p.bodies[i].vel = pora_math.VEC3_ZERO
+                p.bodies[i].ang_vel = pora_math.VEC3_ZERO
+                p.bodies[i].sleeping = true
+            }
+        } else {
+            p.bodies[i].sleep_timer = 0.0f32
+        }
+    }
+}
+
+pub fn RagdollPool.active_count(p: RagdollPool) -> u32 {
+    let cnt: u32 = 0u32
+    for i in 0..p.bodies.len() {
+        if p.bodies[i].active { cnt += 1u32 }
+    }
+    cnt
+}
+
+pub fn RagdollPool.sleeping_count(p: RagdollPool) -> u32 {
+    let cnt: u32 = 0u32
+    for i in 0..p.bodies.len() {
+        if p.bodies[i].active && p.bodies[i].sleeping { cnt += 1u32 }
+    }
+    cnt
+}
+
+/// Returns remaining health ratio `[0.0, 1.0]` for destructible prop `prop_id`.
+pub fn DestructionWorld.prop_health_ratio(w: DestructionWorld, prop_id: u32) -> f32 {
+    for i in 0..w.props.len() {
+        if w.props[i].id == prop_id {
+            if w.props[i].fractured || w.props[i].max_hp <= 1.0e-4f32 { return 0.0f32 }
+            return std.f32.clamp(w.props[i].hp / w.props[i].max_hp, 0.0f32, 1.0f32)
+        }
+    }
+    0.0f32
+}
+
+/// Fractures every intact prop `i < 32` whose bit `(1 << i)` is set in `cover_mask` (0 heap allocs).
+/// Directly bridges `pora_scene.SceneMutationConfig.blast_cover_mask` -> live masonry destruction!
+pub fn DestructionWorld.trigger_cover_mask(
+    mut w: DestructionWorld,
+    cover_mask: u32,
+    blast_impulse: f32,
+) -> u32 {
+    if cover_mask == 0u32 { return 0u32 }
+    let spawned: u32 = 0u32
+    let limit = std.num.min(w.props.len(), 32u64)
+    for i in 0..limit {
+        let bit = 1u32 << i.to_u32()
+        if (cover_mask & bit) != 0u32 && !w.props[i].fractured {
+            let origin = w.props[i].center.add(pora_math.Vec3.new(0.0f32, -0.35f32, 0.25f32))
+            spawned += w.fracture_prop_at(i, origin, blast_impulse, 4.2f32)
+        }
+    }
+    spawned
+}
+
+/// Resets all props to intact health and clears active debris chunks (0 heap allocs; supports undo/preview).
+pub fn DestructionWorld.reset_all(mut w: DestructionWorld) {
+    for i in 0..w.props.len() {
+        w.props[i].fractured = false
+        w.props[i].hp = w.props[i].max_hp
+    }
+    for i in 0..w.chunks.len() {
+        w.chunks[i].active = false
+        w.chunks[i].sleeping = false
+        w.chunks[i].sleep_timer = 0.0f32
+    }
+}
+
+/// Single-call zero-alloc courtyard shockwave coupling:
+///   1. Fractures destructible masonry props & blasts debris chunks (`DestructionWorld`)
+///   2. Launches/tumbles nearby ragdolls (`RagdollPool`)
+///   3. Sends radial gusts into all `XpbdClothBanner` war banners
+///   4. Sends radial shockwave bend across `FoliageField` ash-reeds
+/// Returns `ShockwaveEvent` driving occluded `MasonryShatter` + `BassImpact` spatial audio cues!
+pub fn DestructionWorld.detonate_coupled_shockwave(
+    mut w: DestructionWorld,
+    origin: pora_math.Vec3,
+    radius_m: f32,
+    impulse: f32,
+    damage: f32,
+    upward_bias: f32,
+    mut banners: [XpbdClothBanner],
+    mut foliage: FoliageField,
+    mut ragdolls: RagdollPool,
+) -> ShockwaveEvent {
+    let intact_before = w.intact_prop_count()
+    let chunks_spawned = w.apply_radial_explosion(origin, radius_m, impulse, damage, upward_bias)
+    let intact_after = w.intact_prop_count()
+    let props_fractured = if intact_before >= intact_after { intact_before - intact_after } else { 0u32 }
+
+    let safe_imp = if std.f32.is_finite(impulse) { std.f32.clamp(impulse, 0.0f32, 90.0f32) } else { 0.0f32 }
+    let cloth_str = std.f32.clamp(safe_imp * 0.012f32, 0.04f32, 0.34f32)
+    for bi in 0..banners.len() {
+        banners[bi].apply_radial_gust(origin, radius_m * 1.35f32, cloth_str)
+    }
+    foliage.apply_radial_blast(origin, radius_m * 1.45f32, std.f32.clamp(safe_imp * 0.85f32, 2.0f32, 28.0f32))
+    let ragdolls_launched = ragdolls.apply_radial_knockback(origin, radius_m, safe_imp, upward_bias)
+
+    let bass = std.f32.clamp(safe_imp / 36.0f32 + (if props_fractured > 0u32 { 0.25f32 } else { 0.0f32 }), 0.15f32, 1.0f32)
+    ShockwaveEvent {
+        origin,
+        radius_m,
+        props_fractured,
+        chunks_spawned,
+        ragdolls_launched,
+        bass_intensity: bass,
+    }
+}

@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 // Automated Live Persistent-Pipe (Non-EOF) Streaming Test for `pora mcp`.
 // Proves that request #1 gets an immediate JSON-RPC reply while stdin remains OPEN,
-// followed by requests #2..#13 exercising all 7 original tools + all 4 Wave 4 Agent
-// Superpower tools (`pora_perf_report`, `pora_shader_check`, `pora_query_spatial`,
-// `pora_capture_grid`) on the exact same live pipe.
-import { spawn } from "node:child_process";
+// followed by requests exercising all 14 MCP tools (7 original + 4 Wave 4 + 3 Wave 5:
+// `pora_scene_mutate` with live persistent undo, `pora_net_inspect`, `pora_compare_renders`,
+// plus 8 per-pass `pass_*_us` hardware GPU timings in `pora_perf_report`) on ONE live pipe.
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
 const binPath = process.argv[2] || "./out/pora";
+const uidiffProbe = spawnSync("uidiff", ["--help"], { stdio: "ignore" });
+const hasUidiff = !uidiffProbe.error && uidiffProbe.status === 0;
+const expectedCompareEngine = hasUidiff ? "uidiff" : "pure_blood";
 
 async function run() {
   const proc = spawn(binPath, ["mcp"], { stdio: ["pipe", "pipe", "pipe"] });
@@ -61,15 +64,16 @@ async function run() {
     return { msg, ms };
   }
 
+  const cleanupFiles = [];
   try {
     // 1. Request #1 replies IMMEDIATELY while stdin stays open (proves EOF deadlock is fixed)
     const r1 = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    if (r1.msg.result?.protocolVersion !== "2025-03-26") {
-      throw new Error("Unexpected protocolVersion: " + JSON.stringify(r1.msg));
+    if (r1.msg.result?.protocolVersion !== "2025-03-26" || r1.msg.result?.serverInfo?.version !== "0.5.0") {
+      throw new Error("Unexpected initialize result: " + JSON.stringify(r1.msg));
     }
-    console.log(`[1] initialize (${r1.ms}ms): ok (stdin still open)`);
+    console.log(`[1] initialize (${r1.ms}ms): ok v0.5.0 (stdin still open)`);
 
-    // 2. Request #2 on SAME open pipe -> verify all 11 tools registered
+    // 2. Request #2 on SAME open pipe -> verify all 14 tools registered
     const r2 = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const names = r2.msg.result.tools.map((t) => t.name);
     const expected = [
@@ -84,15 +88,21 @@ async function run() {
       "pora_shader_check",
       "pora_query_spatial",
       "pora_capture_grid",
+      "pora_scene_mutate",
+      "pora_net_inspect",
+      "pora_compare_renders",
     ];
     for (const reqTool of expected) {
       if (!names.includes(reqTool)) {
         throw new Error(`Missing expected MCP tool: ${reqTool} (got: ${names.join(", ")})`);
       }
     }
-    console.log(`[2] tools/list (${r2.ms}ms): ${names.length} tools verified`);
+    if (names.length !== 14) {
+      throw new Error(`Expected exactly 14 MCP tools, got ${names.length}: ${names.join(", ")}`);
+    }
+    console.log(`[2] tools/list (${r2.ms}ms): all ${names.length} tools verified`);
 
-    // 3..8: Original 7 tools backwards compatibility on SAME open pipe
+    // 3..7: Original tools backwards compatibility on SAME open pipe
     const r3 = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pora_scene_lint", arguments: {} } });
     if (!r3.msg.result.structuredContent.ok) throw new Error("pora_scene_lint failed");
     console.log(`[3] pora_scene_lint (${r3.ms}ms): ok`);
@@ -115,13 +125,31 @@ async function run() {
     }
     console.log(`[6-7] pora_reload gen1->gen2 (${r6.ms}ms/${r7.ms}ms): state_preserved=true ticks=${r7.msg.result.structuredContent.tick_after}`);
 
-    // 9..13: All 4 NEW Wave 4 Agent Superpower tools on SAME open pipe!
+    // 8..13: Wave 4 Agent Superpowers + Wave 5 8-pass GPU Profiler verification
     const r8 = await rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "pora_perf_report", arguments: { frames: 4, width: 1280, height: 720, mode: "beauty" } } }, 120000);
     const perf = r8.msg.result.structuredContent;
-    if (!perf.ok || typeof perf.cpu_p50_ms !== "number" || typeof perf.gpu_p99_ms !== "number" || typeof perf.vsm_cache_hit_pct !== "number" || typeof perf.svt_compression_ratio !== "number") {
+    const passKeys = [
+      "pass_cull_us",
+      "pass_vsm_us",
+      "pass_hiz_us",
+      "pass_restir_us",
+      "pass_gi_ao_us",
+      "pass_pbr_us",
+      "pass_particles_us",
+      "pass_post_us",
+    ];
+    if (!perf.ok || typeof perf.cpu_p50_ms !== "number" || typeof perf.gpu_p99_ms !== "number" || typeof perf.vsm_cache_hit_pct !== "number" || typeof perf.svt_compression_ratio !== "number" || typeof perf.passes_us !== "object") {
       throw new Error("pora_perf_report missing fields: " + JSON.stringify(perf));
     }
-    console.log(`[8] pora_perf_report (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms gpu_p99=${perf.gpu_p99_ms}ms vram_kb=${perf.vram_used_kb} pso=${perf.pso_compiles}`);
+    const passShortKeys = ["cull", "vsm", "hiz", "restir", "gi_ao", "pbr", "particles", "post"];
+    for (let pi = 0; pi < passKeys.length; pi++) {
+      const pk = passKeys[pi];
+      const sk = passShortKeys[pi];
+      if (typeof perf[pk] !== "number" || typeof perf.passes_us[sk] !== "number") {
+        throw new Error(`pora_perf_report missing per-pass GPU field ${pk}/${sk}: ` + JSON.stringify(perf));
+      }
+    }
+    console.log(`[8] pora_perf_report + 8-pass GPU profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms gpu_p99=${perf.gpu_p99_ms}ms passes_sum_us=${perf.passes_sum_us}`);
 
     const r9 = await rpc({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "pora_shader_check", arguments: { targets: ["spirv", "metal", "wgsl", "hlsl"] } } }, 30000);
     const sc = r9.msg.result.structuredContent;
@@ -132,22 +160,21 @@ async function run() {
 
     // Negative test: invalid shader syntax reports structured JSON error without crashing MCP server
     const badShader = "out/.tmp_bad_shader.slang";
+    cleanupFiles.push(badShader);
     fs.mkdirSync(path.dirname(badShader), { recursive: true });
     fs.writeFileSync(badShader, '[shader("fragment")] float4 broken_fs() : SV_Target { return nonexistent_sym; }\n');
     const r10 = await rpc({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "pora_shader_check", arguments: { shader: badShader, targets: ["spirv"] } } }, 20000);
-    fs.rmSync(badShader, { force: true });
     const scBad = r10.msg.result.structuredContent;
     if (scBad.ok !== false || scBad.error_count < 1) {
       throw new Error("pora_shader_check should have reported error on invalid shader: " + JSON.stringify(scBad));
     }
     console.log(`[10] pora_shader_check negative (${r10.ms}ms): caught error_count=${scBad.error_count} cleanly`);
 
-    // Explicit header-only shader still reports missing entry points when explicitly targeted,
-    // while `#include` from `shaders/` resolves cleanly via `-I shaders`!
+    // Include resolution via `-I shaders`
     const incShader = "out/.tmp_inc_test.slang";
+    cleanupFiles.push(incShader);
     fs.writeFileSync(incShader, '#include "pora_abi_gen.hlsl"\n[shader("fragment")] float4 inc_fs() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n');
     const r10b = await rpc({ jsonrpc: "2.0", id: 101, method: "tools/call", params: { name: "pora_shader_check", arguments: { shader: incShader, targets: ["spirv", "hlsl"] } } }, 20000);
-    fs.rmSync(incShader, { force: true });
     const scInc = r10b.msg.result.structuredContent;
     if (!scInc.ok || scInc.checked_count !== 2 || scInc.error_count !== 0) {
       throw new Error("pora_shader_check -I shaders include test failed: " + JSON.stringify(scInc));
@@ -163,6 +190,7 @@ async function run() {
     console.log(`[11-12] pora_query_spatial (${r11.ms}ms/${r12.ms}ms): radius=${qs.total_matches} frustum_destructibles=${qsf.returned}`);
 
     const gridOut = "out/test_mcp_contact_grid_1080p.png";
+    cleanupFiles.push(gridOut);
     const r13 = await rpc({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "pora_capture_grid", arguments: { out_path: gridOut, width: 1920, height: 1080, modes: ["beauty", "vsm", "gi", "clusters"], ticks: 45 } } }, 120000);
     const grid = r13.msg.result.structuredContent;
     if (!grid.ok || grid.width !== 1920 || grid.height !== 1080 || !fs.existsSync(gridOut)) {
@@ -174,8 +202,129 @@ async function run() {
     if (hdr[0] !== 137 || hdr[1] !== 80 || pngW !== 1920 || pngH !== 1080) {
       throw new Error(`Invalid stitched PNG header: ${pngW}x${pngH}`);
     }
-    fs.rmSync(gridOut, { force: true });
     console.log(`[13] pora_capture_grid 1080p (${r13.ms}ms): verified ${pngW}x${pngH} Pure-Blood PNG (${grid.png_bytes} bytes)`);
+
+    // 14..17: Wave 5 Tool #12 — `pora_scene_mutate` (weather, cover fracture, preview PNG, persistent multi-step undo)
+    const mutPreviewA = "out/test_mcp_mut_eclipse.png";
+    const mutPreviewB = "out/test_mcp_mut_rain.png";
+    cleanupFiles.push(mutPreviewA, mutPreviewB);
+
+    const r14 = await rpc({
+      jsonrpc: "2.0", id: 14, method: "tools/call",
+      params: {
+        name: "pora_scene_mutate",
+        arguments: {
+          weather: "BloodEclipse",
+          exposure_ev: 1.18,
+          godray_strength: 0.65,
+          sharpen_strength: 0.42,
+          blast_cover_mask: 1,
+          render_preview: true,
+          out_path: mutPreviewA,
+          width: 640,
+          height: 360,
+          ticks: 30,
+        },
+      },
+    }, 120000);
+    const m1 = r14.msg.result.structuredContent;
+    if (!m1.ok || m1.undo_depth !== 1 || m1.config.weather !== "blood_eclipse" || m1.config.blast_cover_mask !== 1 || !m1.preview?.ok || m1.preview.fractured_chunks < 8 || !fs.existsSync(mutPreviewA)) {
+      throw new Error("pora_scene_mutate BloodEclipse failed: " + JSON.stringify(m1));
+    }
+    console.log(`[14] pora_scene_mutate BloodEclipse + preview (${r14.ms}ms): depth=${m1.undo_depth} fractured_chunks=${m1.preview.fractured_chunks}`);
+
+    const r15 = await rpc({
+      jsonrpc: "2.0", id: 15, method: "tools/call",
+      params: {
+        name: "pora_scene_mutate",
+        arguments: {
+          weather: "OvercastRain",
+          ssr_strength: 0.92,
+          wetness: 0.95,
+          cam_yaw_offset_deg: 25,
+          render_preview: true,
+          out_path: mutPreviewB,
+          width: 640,
+          height: 360,
+          ticks: 30,
+        },
+      },
+    }, 120000);
+    const m2 = r15.msg.result.structuredContent;
+    if (!m2.ok || m2.undo_depth !== 2 || m2.config.weather !== "overcast_rain" || !m2.preview?.ok || !fs.existsSync(mutPreviewB)) {
+      throw new Error("pora_scene_mutate OvercastRain failed: " + JSON.stringify(m2));
+    }
+
+    const r16 = await rpc({ jsonrpc: "2.0", id: 16, method: "tools/call", params: { name: "pora_scene_mutate", arguments: { action: "undo" } } });
+    const mUndo1 = r16.msg.result.structuredContent;
+    if (!mUndo1.ok || !mUndo1.undone || mUndo1.undo_depth !== 1 || mUndo1.config.weather !== "blood_eclipse") {
+      throw new Error("pora_scene_mutate undo #1 failed: " + JSON.stringify(mUndo1));
+    }
+    const r17 = await rpc({ jsonrpc: "2.0", id: 17, method: "tools/call", params: { name: "pora_scene_mutate", arguments: { action: "undo" } } });
+    const mUndo2 = r17.msg.result.structuredContent;
+    if (!mUndo2.ok || !mUndo2.undone || mUndo2.undo_depth !== 0 || mUndo2.config.weather !== "storm_dusk") {
+      throw new Error("pora_scene_mutate undo #2 failed: " + JSON.stringify(mUndo2));
+    }
+    console.log(`[15-17] pora_scene_mutate OvercastRain + 2x persistent undo (${r15.ms}ms/${r16.ms}ms/${r17.ms}ms): restored storm_dusk depth=0`);
+
+    // 18: Wave 5 Tool #13 — `pora_net_inspect`
+    const r18 = await rpc({
+      jsonrpc: "2.0", id: 18, method: "tools/call",
+      params: {
+        name: "pora_net_inspect",
+        arguments: { room_code: "EDAY-5555", ticks: 120, rtt_ms: 120, jitter_ms: 25, loss_pct: 15, transport: "webrtc" },
+      },
+    });
+    const net = r18.msg.result.structuredContent;
+    if (!net.ok || net.room_code !== "EDAY-5555" || net.peer_count !== 2 || net.desync_count !== 0 || net.desync_status !== "match" || net.peer0_checksum_hex !== net.peer1_checksum_hex || net.rollback_count < 1) {
+      throw new Error("pora_net_inspect failed: " + JSON.stringify(net));
+    }
+    console.log(`[18] pora_net_inspect (${r18.ms}ms): room=${net.room_code} rollbacks=${net.rollback_count} max_depth=${net.max_rollback_depth} checksum=${net.checksum_hex} status=${net.desync_status}`);
+
+    // 19..21: Wave 5 Tool #14 — `pora_compare_renders` (identical PASS, distinct FAIL, Pure-Blood fallback PASS)
+    const r19 = await rpc({
+      jsonrpc: "2.0", id: 19, method: "tools/call",
+      params: { name: "pora_compare_renders", arguments: { ref_path: mutPreviewA, after_path: mutPreviewA, profile: "render-tolerant" } },
+    }, 30000);
+    const cmpSame = r19.msg.result.structuredContent;
+    if (!cmpSame.ok || cmpSame.engine !== expectedCompareEngine || cmpSame.pass !== true || cmpSame.whole_mae > 0.01 || cmpSame.fg_iou < 0.999) {
+      throw new Error(`pora_compare_renders identical (${expectedCompareEngine}) should PASS: ` + JSON.stringify(cmpSame));
+    }
+    const r20 = await rpc({
+      jsonrpc: "2.0", id: 20, method: "tools/call",
+      params: { name: "pora_compare_renders", arguments: { ref_path: mutPreviewA, after_path: mutPreviewB, profile: "render-tolerant" } },
+    }, 30000);
+    const cmpDiff = r20.msg.result.structuredContent;
+    if (!cmpDiff.ok || cmpDiff.engine !== expectedCompareEngine || cmpDiff.pass !== false || cmpDiff.whole_mae <= 1.5) {
+      throw new Error(`pora_compare_renders BloodEclipse vs OvercastRain (${expectedCompareEngine}) should FAIL: ` + JSON.stringify(cmpDiff));
+    }
+    const r21 = await rpc({
+      jsonrpc: "2.0", id: 21, method: "tools/call",
+      params: { name: "pora_compare_renders", arguments: { ref_path: mutPreviewA, after_path: mutPreviewA, force_pure_blood: true } },
+    }, 30000);
+    const cmpPb = r21.msg.result.structuredContent;
+    if (!cmpPb.ok || cmpPb.engine !== "pure_blood" || cmpPb.pass !== true || cmpPb.whole_mae !== 0) {
+      throw new Error("pora_compare_renders Pure-Blood fallback failed: " + JSON.stringify(cmpPb));
+    }
+    console.log(`[19-21] pora_compare_renders (${r19.ms}ms/${r20.ms}ms/${r21.ms}ms): engine=${cmpSame.engine} (expected=${expectedCompareEngine}) same_mae=${cmpSame.whole_mae} diff_mae=${cmpDiff.whole_mae.toFixed(2)} pure_blood_fallback=ok`);
+
+    // 22: `pora_render_frame` verify 8 per-pass `pass_*_us` fields surfaced in render JSON too
+    const renderOut = "out/test_mcp_render_pass_check.png";
+    cleanupFiles.push(renderOut);
+    const r22 = await rpc({
+      jsonrpc: "2.0", id: 22, method: "tools/call",
+      params: { name: "pora_render_frame", arguments: { out_path: renderOut, width: 640, height: 360, mode: "beauty", ticks: 30 } },
+    }, 120000);
+    const rf = r22.msg.result.structuredContent;
+    if (!rf.ok || !fs.existsSync(renderOut)) {
+      throw new Error("pora_render_frame failed: " + JSON.stringify(rf));
+    }
+    for (const pk of passKeys) {
+      if (typeof rf[pk] !== "number") {
+        throw new Error(`pora_render_frame missing ${pk}: ` + JSON.stringify(rf));
+      }
+    }
+    console.log(`[22] pora_render_frame + 8-pass timings (${r22.ms}ms): gpu_us=${rf.gpu_time_us} pass_pbr_us=${rf.pass_pbr_us}`);
 
     // Close stdin cleanly and confirm graceful exit code 0
     proc.stdin.end();
@@ -183,10 +332,14 @@ async function run() {
     if (exitCode !== 0) {
       throw new Error(`pora mcp exited with code ${exitCode}; stderr=${stderrBuf}`);
     }
-    console.log("ALL 13 PERSISTENT-PIPE STREAMING MCP CHECKS PASSED (exit=0)!");
+    console.log("ALL 22 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 14 TOOLS) PASSED (exit=0)!");
   } catch (err) {
     proc.kill("SIGKILL");
     throw err;
+  } finally {
+    for (const f of cleanupFiles) {
+      try { fs.rmSync(f, { force: true }); } catch {}
+    }
   }
 }
 

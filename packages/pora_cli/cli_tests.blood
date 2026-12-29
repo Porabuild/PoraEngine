@@ -93,7 +93,35 @@ test "query_spatial_returns_radius_and_frustum_matches_with_destructibles_and_li
     assert(fru_json.contains("\"category\":\"destructible\""))
 }
 
-test "streaming_mcp_stdio_handles_multi_request_session_and_lists_all_11_tools" {
+test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
+    let a1 = ["1920", "1080", "10", "vsm", "--room", "EDAY-5555", "--lobby", "ws://127.0.0.1:8787"]
+    let c1 = pora_cli.parse_play_args(a1)
+    assert(c1.width == 1920u32 && c1.height == 1080u32 && c1.max_frames == 10u64)
+    assert(c1.initial_mode == "vsm")
+    assert(c1.room_code == "EDAY-5555")
+    assert(c1.lobby_url == "ws://127.0.0.1:8787")
+
+    let a2 = ["--room=ABCD-EF23", "--mode=gi", "--frames=5"]
+    let c2 = pora_cli.parse_play_args(a2)
+    assert(c2.width == 1280u32 && c2.height == 720u32 && c2.max_frames == 5u64)
+    assert(c2.initial_mode == "gi")
+    assert(c2.room_code == "ABCD-EF23")
+    assert(c2.lobby_url == "ws://127.0.0.1:8787")
+}
+
+test "net_inspect_verifies_zero_desync_checksum_match_under_jitter_and_loss" {
+    let j = pora_cli.run_net_inspect_json("EDAY-5555", 90u64, 100.0f32, 20.0f32, 12.0f32, "webrtc")
+    assert(j.contains("\"ok\":true"))
+    assert(j.contains("\"room_code\":\"EDAY-5555\""))
+    assert(j.contains("\"peer_count\":2"))
+    assert(j.contains("\"desync_count\":0"))
+    assert(j.contains("\"desync_status\":\"match\""))
+
+    let bad = pora_cli.run_net_inspect_json("INVALID", 30u64, 50.0f32, 5.0f32, 0.0f32, "ws")
+    assert(bad.contains("\"ok\":false"))
+}
+
+test "streaming_mcp_stdio_handles_multi_request_session_lists_14_tools_and_persists_scene_undo" {
     provide {
         std.sys.Host,
         pora_metal.NativeMetal,
@@ -105,20 +133,34 @@ test "streaming_mcp_stdio_handles_multi_request_session_and_lists_all_11_tools" 
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_query_spatial\",\"arguments\":{\"query\":\"radius\",\"radius\":16,\"filter\":\"destructibles\",\"ticks\":10}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"weather\":\"BloodEclipse\",\"exposure_ev\":1.25,\"blast_cover_mask\":3}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"weather\":\"OvercastRain\",\"ssr_strength\":0.92}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"action\":\"undo\"}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_net_inspect\",\"arguments\":{\"room_code\":\"EDAY-5555\",\"ticks\":60,\"rtt_ms\":80,\"jitter_ms\":15,\"loss_pct\":10}}}\n")
             pora_cli.run_mcp_stdio()
             let out = std.sys.Stdio.Capture.stdout_text()?
             let lines = out.trim().lines()
-            assert(lines.len() == 3u64)
+            assert(lines.len() == 7u64)
             assert(lines[0].contains("\"protocolVersion\":\"2025-03-26\""))
-            // All 7 original + 4 new Agent Superpower tools listed
+            assert(lines[0].contains("\"version\":\"0.5.0\""))
+            // All 14 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5)
             assert(lines[1].contains("\"pora_scene_lint\""))
             assert(lines[1].contains("\"pora_streaming_stats\""))
             assert(lines[1].contains("\"pora_perf_report\""))
             assert(lines[1].contains("\"pora_shader_check\""))
             assert(lines[1].contains("\"pora_query_spatial\""))
             assert(lines[1].contains("\"pora_capture_grid\""))
+            assert(lines[1].contains("\"pora_scene_mutate\""))
+            assert(lines[1].contains("\"pora_net_inspect\""))
+            assert(lines[1].contains("\"pora_compare_renders\""))
             // Spatial query tool call succeeded
             assert(lines[2].contains("\"id\":3") && lines[2].contains("\"ok\":true") && lines[2].contains("destructible"))
+            // Persistent scene mutation -> push 1 -> push 2 -> undo restores BloodEclipse + cover mask 3!
+            assert(lines[3].contains("\"id\":4") && lines[3].contains("blood_eclipse") && lines[3].contains("undo_depth\\\":1"))
+            assert(lines[4].contains("\"id\":5") && lines[4].contains("overcast_rain") && lines[4].contains("undo_depth\\\":2"))
+            assert(lines[5].contains("\"id\":6") && lines[5].contains("undone\\\":true") && lines[5].contains("blood_eclipse") && lines[5].contains("blast_cover_mask\\\":3"))
+            // Net inspect succeeded with zero desync
+            assert(lines[6].contains("\"id\":7") && lines[6].contains("EDAY-5555") && lines[6].contains("desync_status\\\":\\\"match\\\""))
         }
     }
 }

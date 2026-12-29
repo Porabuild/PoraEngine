@@ -40,6 +40,7 @@ enum {
     PORA_SFX_HERO_DAMAGE     = 6u,
     PORA_SFX_MASONRY_SHATTER = 7u,
     PORA_SFX_AMBIENT_RUMBLE  = 8u,
+    PORA_SFX_BASS_IMPACT     = 9u,
 };
 
 // Lock-free voice slot state machine:
@@ -233,6 +234,17 @@ static void mix_frames(PoraAudioCtx *ctx, float *out_stereo, uint32_t frame_coun
                         sample = (drone + wind) * swell * 0.42f;
                         break;
                     }
+                    case PORA_SFX_BASS_IMPACT: {
+                        // Cinematic shockwave sub-bass punch (82Hz -> 28Hz drop) + chest thump + air burst
+                        float f_sub = (28.0f + 54.0f * expf(-u * 9.0f)) * vc->pitch;
+                        float f_harm = (64.0f + 80.0f * expf(-u * 12.0f)) * vc->pitch;
+                        vc->phase  += tau * f_sub * dt;
+                        vc->phase2 += tau * f_harm * dt;
+                        float sub_env = (u < 0.025f ? (u / 0.025f) : 1.0f) * expf(-u * 4.8f);
+                        float air = voice_noise(&vc->rng) * expf(-u * 16.0f) * 0.35f;
+                        sample = (sinf(vc->phase) * 0.78f + sinf(vc->phase2) * 0.28f + air) * sub_env * 0.72f;
+                        break;
+                    }
                     default: { // PORA_SFX_HERO_DAMAGE
                         float freq = (130.0f * (1.0f - u * 0.58f)) * vc->pitch;
                         vc->phase += tau * freq * dt;
@@ -377,6 +389,7 @@ static uint32_t sfx_priority(uint32_t kind) {
         case PORA_SFX_HERO_DAMAGE:
         case PORA_SFX_MASONRY_SHATTER:
         case PORA_SFX_AMBIENT_RUMBLE:
+        case PORA_SFX_BASS_IMPACT:
             return 2u;
         case PORA_SFX_ENEMY_KILL:
         case PORA_SFX_HERO_DASH:
@@ -390,6 +403,7 @@ static uint32_t sfx_priority(uint32_t kind) {
 static float sfx_duration(uint32_t kind) {
     switch (kind) {
         case PORA_SFX_AMBIENT_RUMBLE:  return 2.20f;
+        case PORA_SFX_BASS_IMPACT:     return 0.52f;
         case PORA_SFX_MASONRY_SHATTER: return 0.42f;
         case PORA_SFX_ENEMY_KILL:      return 0.16f;
         case PORA_SFX_HERO_DASH:

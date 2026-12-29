@@ -2,7 +2,7 @@
 /// `pora_capture_grid`) shared between `pora` CLI subcommands and streaming `pora mcp`.
 namespace pora_cli
 
-@derive(Copy)
+/// Unified v5 GPU render telemetry (96B-equivalent fields incl. 8 per-pass hardware GPU timers; non-Copy).
 pub struct UnifiedRenderTelemetry {
     pub gpu_time_us: u64
     pub cpu_time_us: u64
@@ -17,6 +17,70 @@ pub struct UnifiedRenderTelemetry {
     pub vram_used_kb: u32
     pub svt_resident_pages: u32
     pub render_flags: u32
+    pub pass_cull_us: u32
+    pub pass_vsm_us: u32
+    pub pass_hiz_us: u32
+    pub pass_restir_us: u32
+    pub pass_gi_ao_us: u32
+    pub pass_pbr_us: u32
+    pub pass_particles_us: u32
+    pub pass_post_us: u32
+}
+
+pub fn UnifiedRenderTelemetry.zeroed(width: u32, height: u32) -> UnifiedRenderTelemetry {
+    UnifiedRenderTelemetry {
+        gpu_time_us: 0u64, cpu_time_us: 0u64,
+        instances_drawn: 0u32, lights_active: 0u32,
+        width, height, pso_compiles: 0u32,
+        clusters_drawn: 0u32, clusters_culled: 0u32,
+        vsm_cache_hit_pct: 0u32, vram_used_kb: 0u32,
+        svt_resident_pages: 0u32, render_flags: 0u32,
+        pass_cull_us: 0u32, pass_vsm_us: 0u32, pass_hiz_us: 0u32,
+        pass_restir_us: 0u32, pass_gi_ao_us: 0u32, pass_pbr_us: 0u32,
+        pass_particles_us: 0u32, pass_post_us: 0u32,
+    }
+}
+
+priv fn telemetry_from_metal(st: pora_metal.RenderStats) -> UnifiedRenderTelemetry {
+    UnifiedRenderTelemetry {
+        gpu_time_us: st.gpu_time_us, cpu_time_us: st.cpu_time_us,
+        instances_drawn: st.instances_drawn, lights_active: st.lights_active,
+        width: st.width, height: st.height, pso_compiles: st.pso_compiles,
+        clusters_drawn: st.clusters_drawn, clusters_culled: st.clusters_culled,
+        vsm_cache_hit_pct: st.vsm_cache_hit_pct, vram_used_kb: st.vram_used_kb,
+        svt_resident_pages: st.svt_resident_pages, render_flags: st.render_flags,
+        pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
+        pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
+        pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+    }
+}
+
+priv fn telemetry_from_vulkan(st: pora_vulkan.VulkanRenderStats) -> UnifiedRenderTelemetry {
+    UnifiedRenderTelemetry {
+        gpu_time_us: st.gpu_time_us, cpu_time_us: st.cpu_time_us,
+        instances_drawn: st.instances_drawn, lights_active: st.lights_active,
+        width: st.width, height: st.height, pso_compiles: st.pso_compiles,
+        clusters_drawn: st.clusters_drawn, clusters_culled: st.clusters_culled,
+        vsm_cache_hit_pct: st.vsm_cache_hit_pct, vram_used_kb: st.vram_used_kb,
+        svt_resident_pages: st.svt_resident_pages, render_flags: st.render_flags,
+        pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
+        pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
+        pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+    }
+}
+
+priv fn telemetry_from_dx12(st: pora_dx12.Dx12RenderStats) -> UnifiedRenderTelemetry {
+    UnifiedRenderTelemetry {
+        gpu_time_us: st.gpu_time_us, cpu_time_us: st.cpu_time_us,
+        instances_drawn: st.instances_drawn, lights_active: st.lights_active,
+        width: st.width, height: st.height, pso_compiles: st.pso_compiles,
+        clusters_drawn: st.clusters_drawn, clusters_culled: st.clusters_culled,
+        vsm_cache_hit_pct: st.vsm_cache_hit_pct, vram_used_kb: st.vram_used_kb,
+        svt_resident_pages: st.svt_resident_pages, render_flags: st.render_flags,
+        pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
+        pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
+        pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+    }
 }
 
 pub struct BackendRenderResult {
@@ -156,21 +220,7 @@ pub fn render_extracted_frame(
             .Ok(st) => .Ok(BackendRenderResult {
                 backend: "vulkan",
                 gpu: dev,
-                stats: UnifiedRenderTelemetry {
-                    gpu_time_us: st.gpu_time_us,
-                    cpu_time_us: st.cpu_time_us,
-                    instances_drawn: st.instances_drawn,
-                    lights_active: st.lights_active,
-                    width: st.width,
-                    height: st.height,
-                    pso_compiles: st.pso_compiles,
-                    clusters_drawn: st.clusters_drawn,
-                    clusters_culled: st.clusters_culled,
-                    vsm_cache_hit_pct: st.vsm_cache_hit_pct,
-                    vram_used_kb: st.vram_used_kb,
-                    svt_resident_pages: st.svt_resident_pages,
-                    render_flags: st.render_flags,
-                },
+                stats: telemetry_from_vulkan(st),
             })
             .Err(err) => .Err("vulkan render failed: $err")
         }
@@ -186,21 +236,7 @@ pub fn render_extracted_frame(
             .Ok(st) => .Ok(BackendRenderResult {
                 backend: "dx12",
                 gpu: dev,
-                stats: UnifiedRenderTelemetry {
-                    gpu_time_us: st.gpu_time_us,
-                    cpu_time_us: st.cpu_time_us,
-                    instances_drawn: st.instances_drawn,
-                    lights_active: st.lights_active,
-                    width: st.width,
-                    height: st.height,
-                    pso_compiles: st.pso_compiles,
-                    clusters_drawn: st.clusters_drawn,
-                    clusters_culled: st.clusters_culled,
-                    vsm_cache_hit_pct: st.vsm_cache_hit_pct,
-                    vram_used_kb: st.vram_used_kb,
-                    svt_resident_pages: st.svt_resident_pages,
-                    render_flags: st.render_flags,
-                },
+                stats: telemetry_from_dx12(st),
             })
             .Err(err) => .Err("dx12 render failed: $err")
         }
@@ -217,21 +253,7 @@ pub fn render_extracted_frame(
         .Ok(st) => .Ok(BackendRenderResult {
             backend: "metal",
             gpu: dev_m,
-            stats: UnifiedRenderTelemetry {
-                gpu_time_us: st.gpu_time_us,
-                cpu_time_us: st.cpu_time_us,
-                instances_drawn: st.instances_drawn,
-                lights_active: st.lights_active,
-                width: st.width,
-                height: st.height,
-                pso_compiles: st.pso_compiles,
-                clusters_drawn: st.clusters_drawn,
-                clusters_culled: st.clusters_culled,
-                vsm_cache_hit_pct: st.vsm_cache_hit_pct,
-                vram_used_kb: st.vram_used_kb,
-                svt_resident_pages: st.svt_resident_pages,
-                render_flags: st.render_flags,
-            },
+            stats: telemetry_from_metal(st),
         })
         .Err(err) => {
             if backend == "metal" {
@@ -247,21 +269,7 @@ pub fn render_extracted_frame(
                 .Ok(st) => .Ok(BackendRenderResult {
                     backend: "vulkan",
                     gpu: dev_v,
-                    stats: UnifiedRenderTelemetry {
-                        gpu_time_us: st.gpu_time_us,
-                        cpu_time_us: st.cpu_time_us,
-                        instances_drawn: st.instances_drawn,
-                        lights_active: st.lights_active,
-                        width: st.width,
-                        height: st.height,
-                        pso_compiles: st.pso_compiles,
-                        clusters_drawn: st.clusters_drawn,
-                        clusters_culled: st.clusters_culled,
-                        vsm_cache_hit_pct: st.vsm_cache_hit_pct,
-                        vram_used_kb: st.vram_used_kb,
-                        svt_resident_pages: st.svt_resident_pages,
-                        render_flags: st.render_flags,
-                    },
+                    stats: telemetry_from_vulkan(st),
                 })
                 .Err(_) => {
                     let dev_d = pora_dx12.gpu_device_name()
@@ -274,21 +282,7 @@ pub fn render_extracted_frame(
                         .Ok(st) => .Ok(BackendRenderResult {
                             backend: "dx12",
                             gpu: dev_d,
-                            stats: UnifiedRenderTelemetry {
-                                gpu_time_us: st.gpu_time_us,
-                                cpu_time_us: st.cpu_time_us,
-                                instances_drawn: st.instances_drawn,
-                                lights_active: st.lights_active,
-                                width: st.width,
-                                height: st.height,
-                                pso_compiles: st.pso_compiles,
-                                clusters_drawn: st.clusters_drawn,
-                                clusters_culled: st.clusters_culled,
-                                vsm_cache_hit_pct: st.vsm_cache_hit_pct,
-                                vram_used_kb: st.vram_used_kb,
-                                svt_resident_pages: st.svt_resident_pages,
-                                render_flags: st.render_flags,
-                            },
+                            stats: telemetry_from_dx12(st),
                         })
                         .Err(ed) => .Err("no GPU backend available (dx12: $ed)")
                     }
@@ -362,15 +356,17 @@ pub fn run_perf_report_json(
             let used_backend = backend.clone()
             let gpu_name = "CPU-Sim"
             let gpu_available = true
-            let last_stats = UnifiedRenderTelemetry {
-                gpu_time_us: 0u64, cpu_time_us: 0u64,
-                instances_drawn: 0u32, lights_active: 0u32,
-                width: w, height: h, pso_compiles: 0u32,
-                clusters_drawn: 0u32, clusters_culled: 0u32,
-                vsm_cache_hit_pct: 0u32, vram_used_kb: 0u32,
-                svt_resident_pages: 0u32, render_flags: 0u32,
-            }
+            let last_stats = UnifiedRenderTelemetry.zeroed(w, h)
             let total_pso_compiles: u32 = 0u32
+            let sum_cull_us: u64 = 0u64
+            let sum_vsm_us: u64 = 0u64
+            let sum_hiz_us: u64 = 0u64
+            let sum_restir_us: u64 = 0u64
+            let sum_gi_ao_us: u64 = 0u64
+            let sum_pbr_us: u64 = 0u64
+            let sum_particles_us: u64 = 0u64
+            let sum_post_us: u64 = 0u64
+            let gpu_frames_ok: u64 = 0u64
 
             for fi in 0..frames {
                 let t_cpu0 = std.perf.now_ns()
@@ -386,10 +382,19 @@ pub fn run_perf_report_json(
                         .Ok(res) => {
                             used_backend = res.backend
                             gpu_name = res.gpu
-                            last_stats = res.stats
                             total_pso_compiles += res.stats.pso_compiles
                             cpu_samples.push(sim_cpu_us + res.stats.cpu_time_us)
                             gpu_samples.push(res.stats.gpu_time_us)
+                            sum_cull_us += res.stats.pass_cull_us.to_u64()
+                            sum_vsm_us += res.stats.pass_vsm_us.to_u64()
+                            sum_hiz_us += res.stats.pass_hiz_us.to_u64()
+                            sum_restir_us += res.stats.pass_restir_us.to_u64()
+                            sum_gi_ao_us += res.stats.pass_gi_ao_us.to_u64()
+                            sum_pbr_us += res.stats.pass_pbr_us.to_u64()
+                            sum_particles_us += res.stats.pass_particles_us.to_u64()
+                            sum_post_us += res.stats.pass_post_us.to_u64()
+                            gpu_frames_ok += 1u64
+                            last_stats = res.stats
                         }
                         .Err(_) => {
                             gpu_available = false
@@ -461,7 +466,18 @@ pub fn run_perf_report_json(
             let inst_drawn = if last_stats.instances_drawn > 0u32 { last_stats.instances_drawn } else { g.instances.len().to_u32() }
             let lights_act = if last_stats.lights_active > 0u32 { last_stats.lights_active } else { g.lights.len().to_u32() }
 
-            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags}}"
+            let pass_div = if gpu_frames_ok > 0u64 { gpu_frames_ok } else { 1u64 }
+            let pass_cull_us = (sum_cull_us / pass_div).to_u32()
+            let pass_vsm_us = (sum_vsm_us / pass_div).to_u32()
+            let pass_hiz_us = (sum_hiz_us / pass_div).to_u32()
+            let pass_restir_us = (sum_restir_us / pass_div).to_u32()
+            let pass_gi_ao_us = (sum_gi_ao_us / pass_div).to_u32()
+            let pass_pbr_us = (sum_pbr_us / pass_div).to_u32()
+            let pass_particles_us = (sum_particles_us / pass_div).to_u32()
+            let pass_post_us = (sum_post_us / pass_div).to_u32()
+            let passes_sum_us = pass_cull_us + pass_vsm_us + pass_hiz_us + pass_restir_us + pass_gi_ao_us + pass_pbr_us + pass_particles_us + pass_post_us
+
+            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us}}"
         }
     }
 }

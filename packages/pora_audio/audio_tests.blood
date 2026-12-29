@@ -204,3 +204,28 @@ test "courtyard_ray_occlusion_lowpass_damping_and_fdn_stone_reverb" {
     }
     assert(tail_energy > 0.005f32)
 }
+
+test "shockwave_bass_impact_and_masonry_shatter_occluded_cue_pair" {
+    let scene = AcousticScene.for_courtyard_arena()
+    let listener = pora_math.Vec3.new(0.0f32, 1.5f32, 6.0f32)
+    let blast_pos = pora_math.Vec3.new(0.0f32, 1.0f32, -6.0f32) // behind central plinth/obelisk
+
+    provide { NativeAudio } {
+        let eng = AudioEngine.new(48000u32, true)?
+        defer AudioEngine.destroy(move eng)
+        eng.set_courtyard_reverb(scene.reverb)
+        eng.set_listener(listener, 0.0f32)
+
+        let occ = eng.play_shockwave_occluded(scene, listener, blast_pos, 0.95f32, true)
+        assert(occ.occluder_count >= 1u32 && occ.occlusion > 0.5f32)
+        assert(eng.active_voices() == 2u32) // BassImpact + MasonryShatter
+
+        let pcm = Vec.filled<f32>(4096u64, 0.0f32)
+        let rendered = eng.render_pcm(mut pcm.slice_mut(0u64, 4096u64))
+        assert(rendered == 2048u32)
+        assert(channel_rms(pcm.view_of(), 0u64) > 0.01f32)
+        for i in 0..pcm.len() {
+            assert(std.f32.is_finite(pcm[i]) && pcm[i] >= -1.0f32 && pcm[i] <= 1.0f32)
+        }
+    }
+}

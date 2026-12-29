@@ -1,0 +1,621 @@
+/// Wave 5 AI-Agent Superpower Tools (`pora_scene_mutate`, `pora_net_inspect`, `pora_compare_renders`).
+/// Built 100% in Pure Blood against frozen Phase 5.0 contracts (`pora_scene.SceneMutationHistory`,
+/// `pora_net.LobbySession` / `RollbackPeer`, and `uidiff` + Pure-Blood PNG fallback).
+namespace pora_cli
+
+pub fn format_hex_u64(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(18u64)
+    b.push_str("0x")
+    b.push_hex(v, 16u64, .Lower)
+    b.into_str_lossy()
+}
+
+/// Parses `WeatherPreset` accepting both snake_case (`storm_dusk`, `blood_eclipse`,
+/// `overcast_rain`, `ash_dawn`) and PascalCase (`StormDusk`, `BloodEclipse`, `OvercastRain`, `AshDawn`).
+pub fn parse_weather_preset_any(s: str) -> Option<pora_scene.WeatherPreset> {
+    if pora_scene.WeatherPreset.from_name(s) is .Some(w) {
+        return .Some(w)
+    }
+    let t = s.trim()
+    if t == "StormDusk" { .Some(.StormDusk) }
+    else if t == "BloodEclipse" { .Some(.BloodEclipse) }
+    else if t == "OvercastRain" { .Some(.OvercastRain) }
+    else if t == "AshDawn" { .Some(.AshDawn) }
+    else { .None }
+}
+
+/// Applies a `SceneMutationConfig` directly onto an extracted `ArenaGame`'s `FrameUniforms`
+/// (weather atmosphere, sun orbit & `sun_vp`, exposure, bloom, SSR, god-rays/sharpen, camera orbit).
+pub fn apply_scene_mutation_to_game(
+    mut g: pora_game_survivors.ArenaGame,
+    cfg: pora_scene.SceneMutationConfig,
+    width: u32,
+    height: u32,
+    mode: pora_rhi.DiagnosticMode,
+) -> u32 {
+    let chunks_spawned = if cfg.blast_cover_mask != 0u32 {
+        let sp = g.destruction.trigger_cover_mask(cfg.blast_cover_mask, 22.0f32)
+        // Step fractured rubble briefly so debris visually scatters in preview captures
+        for _ in 0..18u64 {
+            g.destruction.step(1.0f32 / 60.0f32)
+        }
+        sp
+    } else {
+        0u32
+    }
+
+    g.extract_frame(width, height, mode)
+
+    let atm = cfg.weather.atmosphere()
+    let sun_dir = cfg.sun_direction().normalize_or_zero()
+    let sun_eye = sun_dir.scale(42.0f32)
+    let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
+    let sun_vp = sun_proj.mul(sun_view)
+
+    // Camera orbit / zoom override relative to hero target
+    let target = pora_math.Vec3.new(g.hero_x * 0.65f32, 1.05f32, g.hero_z * 0.65f32)
+    let base_off = pora_math.Vec3.new(g.cam_x - target.x, g.cam_y - target.y, g.cam_z - target.z)
+    let deg2rad = 0.0174532925f32
+    let (sy, cy) = std.f32.sin_cos(cfg.cam_yaw_offset_deg * deg2rad)
+    let rx = base_off.x * cy - base_off.z * sy
+    let rz = base_off.x * sy + base_off.z * cy
+    let horiz = std.f32.sqrt(rx * rx + rz * rz)
+    let base_pitch = std.f32.atan2(base_off.y, std.f32.max(horiz, 0.1f32))
+    let new_pitch = std.f32.clamp(base_pitch + cfg.cam_pitch_offset_deg * deg2rad, 0.15f32, 1.38f32)
+    let dist = base_off.len() * cfg.cam_zoom_scale
+    let (sp, cp) = std.f32.sin_cos(new_pitch)
+    let h_scale = if horiz > 1.0e-4f32 { (dist * cp) / horiz } else { 1.0f32 }
+    let eye = pora_math.Vec3.new(target.x + rx * h_scale, target.y + dist * sp, target.z + rz * h_scale)
+
+    let w = if width == 0u32 { 1920u32 } else { width }
+    let h = if height == 0u32 { 1080u32 } else { height }
+    let aspect = w.to_f32() / h.to_f32()
+    let vp = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 180.0f32)
+        .mul(pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP))
+
+    let old_post = std.simd.f32x4.to_array(g.uniforms.post_params)
+    let old_res0 = std.simd.f32x4.to_array(g.uniforms.reserved0)
+
+    g.uniforms.vp_col0 = vp.c0.to_simd4()
+    g.uniforms.vp_col1 = vp.c1.to_simd4()
+    g.uniforms.vp_col2 = vp.c2.to_simd4()
+    g.uniforms.vp_col3 = vp.c3.to_simd4()
+    g.uniforms.sun_vp_col0 = sun_vp.c0.to_simd4()
+    g.uniforms.sun_vp_col1 = sun_vp.c1.to_simd4()
+    g.uniforms.sun_vp_col2 = sun_vp.c2.to_simd4()
+    g.uniforms.sun_vp_col3 = sun_vp.c3.to_simd4()
+    g.uniforms.camera_pos_time = std.simd.f32x4.from_array([eye.x, eye.y, eye.z, g.elapsed_s])
+    g.uniforms.sun_dir_intensity = std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, atm.sun_intensity])
+    g.uniforms.sun_color_ambient = std.simd.f32x4.from_array([atm.sun_color_r, atm.sun_color_g, atm.sun_color_b, atm.ambient_strength])
+    g.uniforms.sky_zenith_fog = std.simd.f32x4.from_array([atm.sky_zenith_r, atm.sky_zenith_g, atm.sky_zenith_b, cfg.fog_density])
+    g.uniforms.sky_horizon_exp = std.simd.f32x4.from_array([atm.sky_horizon_r, atm.sky_horizon_g, atm.sky_horizon_b, cfg.exposure_ev])
+    g.uniforms.post_params = std.simd.f32x4.from_array([cfg.exposure_ev, old_post[1], cfg.bloom_intensity, old_post[3]])
+    g.uniforms.reserved0 = std.simd.f32x4.from_array([cfg.ssr_strength, cfg.packed_godray_sharpen(), old_res0[2], old_res0[3]])
+    chunks_spawned
+}
+
+pub struct SceneMutateRequest {
+    pub action: str
+    pub has_weather: bool
+    pub weather: pora_scene.WeatherPreset
+    pub has_sun_azimuth: bool
+    pub sun_azimuth_deg: f32
+    pub has_sun_elevation: bool
+    pub sun_elevation_deg: f32
+    pub has_fog_density: bool
+    pub fog_density: f32
+    pub has_exposure_ev: bool
+    pub exposure_ev: f32
+    pub has_bloom_intensity: bool
+    pub bloom_intensity: f32
+    pub has_ssr_strength: bool
+    pub ssr_strength: f32
+    pub has_wetness: bool
+    pub wetness: f32
+    pub has_godray_strength: bool
+    pub godray_strength: f32
+    pub has_sharpen_strength: bool
+    pub sharpen_strength: f32
+    pub has_cam_yaw: bool
+    pub cam_yaw_offset_deg: f32
+    pub has_cam_pitch: bool
+    pub cam_pitch_offset_deg: f32
+    pub has_cam_zoom: bool
+    pub cam_zoom_scale: f32
+    pub has_blast_cover_mask: bool
+    pub blast_cover_mask: u32
+    pub render_preview: bool
+    pub out_path: str
+    pub width: u32
+    pub height: u32
+    pub mode: str
+    pub ticks: u64
+    pub backend: str
+}
+
+pub fn SceneMutateRequest.empty(action: str) -> SceneMutateRequest {
+    SceneMutateRequest {
+        action: action.clone(),
+        has_weather: false, weather: .StormDusk,
+        has_sun_azimuth: false, sun_azimuth_deg: -42.0f32,
+        has_sun_elevation: false, sun_elevation_deg: 24.0f32,
+        has_fog_density: false, fog_density: 0.0115f32,
+        has_exposure_ev: false, exposure_ev: 1.08f32,
+        has_bloom_intensity: false, bloom_intensity: 0.28f32,
+        has_ssr_strength: false, ssr_strength: 0.65f32,
+        has_wetness: false, wetness: 0.55f32,
+        has_godray_strength: false, godray_strength: 0.35f32,
+        has_sharpen_strength: false, sharpen_strength: 0.38f32,
+        has_cam_yaw: false, cam_yaw_offset_deg: 0.0f32,
+        has_cam_pitch: false, cam_pitch_offset_deg: 0.0f32,
+        has_cam_zoom: false, cam_zoom_scale: 1.0f32,
+        has_blast_cover_mask: false, blast_cover_mask: 0u32,
+        render_preview: false,
+        out_path: "out/mcp_mutated_preview.png",
+        width: 1280u32,
+        height: 720u32,
+        mode: "beauty",
+        ticks: 45u64,
+        backend: "auto",
+    }
+}
+
+/// 12. `pora_scene_mutate`: Applies weather/atmosphere/sun/exposure/SSR/god-ray/sharpen/camera/cover
+/// mutations with persistent bounded undo history (`SceneMutationHistory`) + optional 1-call preview PNG.
+pub fn run_scene_mutate_json(
+    mut history: pora_scene.SceneMutationHistory,
+    req: SceneMutateRequest,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+    let act = req.action.trim()
+    let undone = false
+
+    if act == "undo" {
+        undone = history.undo()
+    } else if act == "reset" {
+        history.reset()
+    } else if act != "get" {
+        let next = if req.has_weather {
+            let base = pora_scene.SceneMutationConfig.from_weather(req.weather)
+            // Preserve active camera offsets and cover blast mask unless explicitly overridden
+            base.cam_yaw_offset_deg = history.current.cam_yaw_offset_deg
+            base.cam_pitch_offset_deg = history.current.cam_pitch_offset_deg
+            base.cam_zoom_scale = history.current.cam_zoom_scale
+            base.blast_cover_mask = history.current.blast_cover_mask
+            base
+        } else {
+            history.current.clone_cfg()
+        }
+        if req.has_sun_azimuth { next.sun_azimuth_deg = req.sun_azimuth_deg }
+        if req.has_sun_elevation { next.sun_elevation_deg = req.sun_elevation_deg }
+        if req.has_fog_density { next.fog_density = req.fog_density }
+        if req.has_exposure_ev { next.exposure_ev = req.exposure_ev }
+        if req.has_bloom_intensity { next.bloom_intensity = req.bloom_intensity }
+        if req.has_ssr_strength { next.ssr_strength = req.ssr_strength }
+        if req.has_wetness { next.wetness = req.wetness }
+        if req.has_godray_strength { next.godray_strength = req.godray_strength }
+        if req.has_sharpen_strength { next.sharpen_strength = req.sharpen_strength }
+        if req.has_cam_yaw { next.cam_yaw_offset_deg = req.cam_yaw_offset_deg }
+        if req.has_cam_pitch { next.cam_pitch_offset_deg = req.cam_pitch_offset_deg }
+        if req.has_cam_zoom { next.cam_zoom_scale = req.cam_zoom_scale }
+        if req.has_blast_cover_mask { next.blast_cover_mask = req.blast_cover_mask }
+        history.push_and_apply(next)
+    }
+
+    let cfg = history.current.clone_cfg()
+    let atm = cfg.weather.atmosphere()
+    let sun = cfg.sun_direction().normalize_or_zero()
+    let depth = history.depth()
+
+    let preview_json = "null"
+    if req.render_preview {
+        let w = if req.width < 128u32 { 1280u32 } else { req.width }
+        let h = if req.height < 128u32 { 720u32 } else { req.height }
+        let out_p = if req.out_path.trim().is_empty() { "out/mcp_mutated_preview.png" } else { req.out_path.trim() }
+        let pdir_opt: Option<str> = try std.path.parent(out_p)
+        if pdir_opt is .Some(pdir) {
+            if !pdir.is_empty() && (try std.sys.Fs.make_dir_all(pdir)).is_err() {
+                return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
+            }
+        }
+        let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+        match move g_res {
+            .Err(e) => return "{\"ok\":false,\"error\":\"preview init failed: ${json_escape("$e")}\"}"
+            .Ok(g) => {
+                for t in 0..req.ticks {
+                    let angle = t.to_f32() * 0.055f32
+                    let (sn, cs) = std.f32.sin_cos(angle)
+                    g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                }
+                let diag = parse_diag_mode_any(req.mode)
+                let fractured_chunks = apply_scene_mutation_to_game(mut g, cfg, w, h, diag)
+                match render_extracted_frame(g, w, h, out_p, req.backend) {
+                    .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+                    .Ok(res) => {
+                        preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(res.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${res.stats.width},\"height\":${res.stats.height},\"gpu_time_us\":${res.stats.gpu_time_us},\"fractured_chunks\":$fractured_chunks,\"render_flags\":${res.stats.render_flags}}"
+                    }
+                }
+            }
+        }
+    }
+
+    let act_out = if act.is_empty() { "mutate" } else { act }
+    "{\"ok\":true,\"action\":\"${json_escape(act_out)}\",\"undone\":${if undone { "true" } else { "false" }},\"undo_depth\":$depth,\"config\":{\"weather\":\"${cfg.weather.to_name()}\",\"sun_azimuth_deg\":${cfg.sun_azimuth_deg},\"sun_elevation_deg\":${cfg.sun_elevation_deg},\"fog_density\":${cfg.fog_density},\"exposure_ev\":${cfg.exposure_ev},\"bloom_intensity\":${cfg.bloom_intensity},\"ssr_strength\":${cfg.ssr_strength},\"wetness\":${cfg.wetness},\"godray_strength\":${cfg.godray_strength},\"sharpen_strength\":${cfg.sharpen_strength},\"cam_yaw_offset_deg\":${cfg.cam_yaw_offset_deg},\"cam_pitch_offset_deg\":${cfg.cam_pitch_offset_deg},\"cam_zoom_scale\":${cfg.cam_zoom_scale},\"blast_cover_mask\":${cfg.blast_cover_mask},\"packed_godray_sharpen\":${cfg.packed_godray_sharpen()}},\"atmosphere\":{\"sun_dir\":[${sun.x},${sun.y},${sun.z}],\"sun_color\":[${atm.sun_color_r},${atm.sun_color_g},${atm.sun_color_b}],\"sun_intensity\":${atm.sun_intensity},\"sky_zenith\":[${atm.sky_zenith_r},${atm.sky_zenith_g},${atm.sky_zenith_b}],\"sky_horizon\":[${atm.sky_horizon_r},${atm.sky_horizon_g},${atm.sky_horizon_b}],\"ambient_strength\":${atm.ambient_strength}},\"preview\":$preview_json}"
+}
+
+priv fn parse_transport_kind(s: str) -> (pora_net.TransportKind, str) {
+    let t = s.trim()
+    if t == "ws" || t == "websocket" || t == "relay" { (.WebSocketRelay, "websocket_relay") }
+    else if t == "quic" || t == "webtransport" { (.WebTransportQuic, "webtransport_quic") }
+    else if t == "loopback" || t == "local" { (.LocalLoopback, "local_loopback") }
+    else { (.WebRtcDataChannel, "webrtc_datachannel") }
+}
+
+priv struct DelayedWirePacket {
+    pub deliver_tick: u32
+    pub from_peer: u8
+    pub len: u32
+    pub ack_tick: u32
+    pub bytes: [u8; 64]
+}
+
+/// 13. `pora_net_inspect`: Inspects live/deterministic `pora_net` 2-peer rollback & lobby session
+/// telemetry (room code, peer count, RTT, jitter, loss, rollback count/max depth, 64-bit FNV-1a
+/// checksums, and zero-desync audit status).
+pub fn run_net_inspect_json(
+    room_in: str,
+    ticks_in: u64,
+    rtt_ms_in: f32,
+    jitter_ms_in: f32,
+    loss_pct_in: f32,
+    transport_in: str,
+) -> str {
+    let room = if room_in.trim().is_empty() {
+        pora_net.RoomCode.generate(2026u64)
+    } else {
+        match pora_net.RoomCode.parse(room_in.trim()) {
+            .Some(rc) => rc
+            .None => return "{\"ok\":false,\"error\":\"invalid room_code (expected XXXX-XXXX)\"}"
+        }
+    }
+    let ticks = std.num.clamp(ticks_in, 10u64, 360u64).to_u32()
+    let rtt_ms = std.f32.clamp(rtt_ms_in, 0.0f32, 320.0f32)
+    let jitter_ms = std.f32.clamp(jitter_ms_in, 0.0f32, 80.0f32)
+    let loss_pct = std.f32.clamp(loss_pct_in, 0.0f32, 35.0f32)
+    let (transport, transport_name) = parse_transport_kind(transport_in)
+    let seed = room.seed()
+
+    // 1. Handshake Host (slot 0) <-> Joiner (slot 1) via wire-encoded Hello / HelloAck
+    let host_sess = pora_net.LobbySession.new_host(room, transport)
+    let join_sess = pora_net.LobbySession.new_joiner(room, 1u8, transport)
+    let wire_tmp = [0u8; 64]
+    let hello = join_sess.make_hello(0x504F_5241u32)
+    let h_len = pora_net.encode_hello(hello, mut wire_tmp)
+    let dec_h = pora_net.decode_hello(wire_tmp[0u64..h_len.to_u64()])
+    if dec_h is .Some(hh) {
+        let ack = host_sess.on_hello(hh, 0u32)
+        let a_len = pora_net.encode_hello_ack(ack, mut wire_tmp)
+        if pora_net.decode_hello_ack(wire_tmp[0u64..a_len.to_u64()]) is .Some(aa) {
+            let _ = join_sess.on_hello_ack(aa)
+        }
+    }
+
+    // 2. Deterministic 2-peer rollback simulation under configured RTT / jitter / packet loss
+    let p0 = pora_net.RollbackPeer.new_seeded(0u8, seed)
+    let p1 = pora_net.RollbackPeer.new_seeded(1u8, seed)
+    let rng = pora_math.Rng.new(seed ^ 0xA5A5_1234u64)
+    let queue = Vec.with_capacity<DelayedWirePacket>(128u64)
+    let base_one_way_ticks = std.num.clamp(((rtt_ms * 0.5f32) / 16.66667f32).to_u32(), 0u32, 12u32)
+    let jitter_ticks = std.num.clamp((jitter_ms / 16.66667f32).to_u32(), 0u32, 4u32)
+    let loss_prob = loss_pct / 100.0f32
+
+    for t in 0..ticks {
+        // Deliver any wire packets scheduled for tick <= t
+        let qi: u64 = 0u64
+        while qi < queue.len() {
+            if queue[qi].deliver_tick <= t {
+                let dlen = queue[qi].len.to_u64()
+                if pora_net.decode_redundant_packet(queue[qi].bytes[0u64..dlen]) is .Some(pair) {
+                    let (pkt, ack) = pair
+                    if queue[qi].from_peer == 0u8 {
+                        p1.receive_remote_packet_with_ack(pkt, ack)
+                    } else {
+                        p0.receive_remote_packet_with_ack(pkt, ack)
+                    }
+                }
+                if (try queue.swap_remove(qi)).is_err() { break }
+            } else {
+                qi += 1u64
+            }
+        }
+
+        // Advance both peers with distinct deterministic combat inputs
+        let ang0 = t.to_f32() * 0.08f32
+        let (s0, c0) = std.f32.sin_cos(ang0)
+        let b0_mask = (if (t % 40u32) == 10u32 { 1u8 } else { 0u8 }) | (if (t % 12u32) == 0u32 { 2u8 } else { 0u8 })
+        let in0 = pora_net.NetInputFrame.from_analog(t, c0, s0, b0_mask, 0.0f32)
+        let ang1 = t.to_f32() * -0.07f32 + 1.2f32
+        let (s1, c1) = std.f32.sin_cos(ang1)
+        let b1_mask = (if (t % 45u32) == 22u32 { 1u8 } else { 0u8 }) | (if (t % 14u32) == 5u32 { 2u8 } else { 0u8 })
+        let in1 = pora_net.NetInputFrame.from_analog(t, c1, s1, b1_mask, 0.0f32)
+
+        let pkt0 = p0.advance_local_tick(in0)
+        let pkt1 = p1.advance_local_tick(in1)
+
+        // Enqueue P0 -> P1 unless dropped by simulated packet loss
+        if rng.next_f32() >= loss_prob || t + 6u32 >= ticks {
+            let b0 = [0u8; 64]
+            let n0 = pora_net.encode_redundant_packet(pkt0, p0.confirmed_tick, mut b0)
+            let jit = if jitter_ticks > 0u32 { (rng.next_u64() % (jitter_ticks.to_u64() + 1u64)).to_u32() } else { 0u32 }
+            queue.push(DelayedWirePacket {
+                deliver_tick: t + base_one_way_ticks + jit,
+                from_peer: 0u8, len: n0, ack_tick: p0.confirmed_tick, bytes: b0,
+            })
+        }
+        // Enqueue P1 -> P0
+        if rng.next_f32() >= loss_prob || t + 6u32 >= ticks {
+            let b1 = [0u8; 64]
+            let n1 = pora_net.encode_redundant_packet(pkt1, p1.confirmed_tick, mut b1)
+            let jit = if jitter_ticks > 0u32 { (rng.next_u64() % (jitter_ticks.to_u64() + 1u64)).to_u32() } else { 0u32 }
+            queue.push(DelayedWirePacket {
+                deliver_tick: t + base_one_way_ticks + jit,
+                from_peer: 1u8, len: n1, ack_tick: p1.confirmed_tick, bytes: b1,
+            })
+        }
+
+        // Periodic clock-sync Ping/Pong feeding AdaptiveJitterPacer
+        if (t % 15u32) == 0u32 {
+            let now_ms = t * 17u32
+            let ping = host_sess.make_ping(now_ms, p0.current_tick)
+            let pong = join_sess.on_ping(ping, now_ms + (rtt_ms * 0.5f32).to_u32(), p1.current_tick)
+            if rng.next_f32() >= loss_prob {
+                let sample_rtt = std.f32.max(1.0f32, rtt_ms + rng.range_f32(-jitter_ms, jitter_ms))
+                let _ = host_sess.on_pong(pong, now_ms + sample_rtt.to_u32(), p0.current_tick)
+            }
+        }
+    }
+
+    // Flush remaining in-flight packets so both peers converge to identical confirmed state
+    for i in 0..queue.len() {
+        let dlen = queue[i].len.to_u64()
+        if pora_net.decode_redundant_packet(queue[i].bytes[0u64..dlen]) is .Some(pair) {
+            let (pkt, ack) = pair
+            if queue[i].from_peer == 0u8 {
+                p1.receive_remote_packet_with_ack(pkt, ack)
+            } else {
+                p0.receive_remote_packet_with_ack(pkt, ack)
+            }
+        }
+    }
+    // Deliver ack-guided catch-up packets so both peers recover any burst gaps to full confirmation
+    for _ in 0..12u64 {
+        if p0.confirmed_tick >= ticks && p1.confirmed_tick >= ticks { break }
+        let final0 = p0.pack_latest_packet()
+        let final1 = p1.pack_latest_packet()
+        p1.receive_remote_packet_with_ack(final0, p0.confirmed_tick)
+        p0.receive_remote_packet_with_ack(final1, p1.confirmed_tick)
+    }
+
+    // 3. Wire-encoded ChecksumAuditPacket zero-desync verification at common confirmed tick
+    let common_tick = std.num.min(p0.confirmed_tick, p1.confirmed_tick)
+    let p0_conf = match p0.state_at_tick(common_tick) {
+        .Some(s) => s
+        .None => p0.confirmed_state()
+    }
+    let p1_conf = match p1.state_at_tick(common_tick) {
+        .Some(s) => s
+        .None => p1.confirmed_state()
+    }
+    let audit1 = pora_net.ChecksumAuditPacket.from_state(p1_conf)
+    let audit_bytes = [0u8; 32]
+    let a_n = pora_net.encode_checksum_audit(audit1, mut audit_bytes)
+    let status_s = "pending"
+    if pora_net.decode_checksum_audit(audit_bytes[0u64..a_n.to_u64()]) is .Some(dec_a) {
+        let ver = host_sess.verify_remote_checksum(p0, dec_a)
+        status_s = match ver {
+            .Match { .. } => "match"
+            .Pending { .. } => "pending"
+            .Mismatch { .. } => "mismatch"
+        }
+    }
+
+    let metrics = p0.metrics(
+        transport,
+        host_sess.connected_peers,
+        host_sess.pacer.ewma_rtt_ms,
+        host_sess.pacer.jitter_ms,
+        host_sess.estimated_loss_pct(),
+    )
+    let cs0 = metrics.checksum_u64()
+    let cs1 = p1_conf.checksum()
+    let phase_s = "${host_sess.phase}"
+    let room_s = room.to_str()
+
+    "{\"ok\":true,\"room_code\":\"$room_s\",\"room_seed\":$seed,\"transport\":\"$transport_name\",\"phase\":\"${json_escape(phase_s)}\",\"peer_count\":${metrics.connected_peers},\"local_tick\":${metrics.local_tick},\"confirmed_tick\":${metrics.confirmed_tick},\"rtt_ms\":${metrics.rtt_ms},\"jitter_ms\":${metrics.jitter_ms},\"loss_pct\":${metrics.loss_pct},\"clock_rate_scale\":${host_sess.pacer.clock_rate_scale},\"rollback_count\":${metrics.rollback_count},\"max_rollback_depth\":${metrics.max_rollback_depth},\"peer1_rollback_count\":${p1.rollbacks_executed},\"checksum_hex\":\"${format_hex_u64(cs0)}\",\"checksum_lo\":${metrics.checksum_lo},\"checksum_hi\":${metrics.checksum_hi},\"peer0_checksum_hex\":\"${format_hex_u64(cs0)}\",\"peer1_checksum_hex\":\"${format_hex_u64(cs1)}\",\"verified_audits\":${host_sess.verified_audits},\"desync_count\":${host_sess.desync_count},\"desync_status\":\"$status_s\",\"coop_score\":${p0_conf.coop_score},\"coop_kills\":${p0_conf.coop_kills}}"
+}
+
+priv fn abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+/// Pure-Blood fallback PNG image comparison when `uidiff` is unavailable on PATH.
+pub fn compare_pngs_pure_blood_json(
+    ref_path: str,
+    after_path: str,
+    profile: str,
+    max_mae: f64,
+    min_iou: f64,
+) -> str needs { std.sys.Fs } {
+    let b1_res = try std.sys.Fs.read(ref_path)
+    let b1 = match move b1_res {
+        .Ok(v) => v
+        .Err(e) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to read ref_path: ${json_escape("$e")}\"}"
+    }
+    let b2_res = try std.sys.Fs.read(after_path)
+    let b2 = match move b2_res {
+        .Ok(v) => v
+        .Err(e) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to read after_path: ${json_escape("$e")}\"}"
+    }
+    let img1 = match png_decode_rgba(b1.view_of()) {
+        .Ok(im) => im
+        .Err(err) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to decode ref PNG: ${json_escape(err)}\"}"
+    }
+    let img2 = match png_decode_rgba(b2.view_of()) {
+        .Ok(im) => im
+        .Err(err) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to decode after PNG: ${json_escape(err)}\"}"
+    }
+
+    let size_mismatch = img1.width != img2.width || img1.height != img2.height
+    if size_mismatch {
+        return "{\"ok\":true,\"engine\":\"pure_blood\",\"pass\":false,\"profile\":\"${json_escape(profile)}\",\"ref_path\":\"${json_escape(ref_path)}\",\"after_path\":\"${json_escape(after_path)}\",\"ref_w\":${img1.width},\"ref_h\":${img1.height},\"after_w\":${img2.width},\"after_h\":${img2.height},\"size_mismatch\":true,\"fg_iou\":0.0,\"whole_mae\":255.0,\"oklab_mae\":100.0,\"active_diff_px\":0,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"dimension mismatch (${img1.width}x${img1.height} vs ${img2.width}x${img2.height})\"}"
+    }
+
+    let total_px = img1.width.to_u64() * img1.height.to_u64()
+    if total_px == 0u64 {
+        return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"empty image\"}"
+    }
+
+    // Border background estimate from top-left pixel
+    let bg1_r = img1.pixels[0].to_i32()
+    let bg1_g = img1.pixels[1].to_i32()
+    let bg1_b = img1.pixels[2].to_i32()
+    let bg2_r = img2.pixels[0].to_i32()
+    let bg2_g = img2.pixels[1].to_i32()
+    let bg2_b = img2.pixels[2].to_i32()
+
+    let abs_sum: u64 = 0u64
+    let active_diff_px: u64 = 0u64
+    let fg_inter: u64 = 0u64
+    let fg_union: u64 = 0u64
+
+    for p in 0..total_px {
+        let o = p * 4u64
+        let r1 = img1.pixels[o + 0u64].to_i32()
+        let g1 = img1.pixels[o + 1u64].to_i32()
+        let bl1 = img1.pixels[o + 2u64].to_i32()
+        let r2 = img2.pixels[o + 0u64].to_i32()
+        let g2 = img2.pixels[o + 1u64].to_i32()
+        let bl2 = img2.pixels[o + 2u64].to_i32()
+
+        let dr = abs_i32(r1 - r2)
+        let dg = abs_i32(g1 - g2)
+        let db = abs_i32(bl1 - bl2)
+        abs_sum += (dr + dg + db).to_u64()
+        let max_c = if dr >= dg && dr >= db { dr } else if dg >= db { dg } else { db }
+        if max_c > 18i32 { active_diff_px += 1u64 }
+
+        let fg1 = abs_i32(r1 - bg1_r) > 10i32 || abs_i32(g1 - bg1_g) > 10i32 || abs_i32(bl1 - bg1_b) > 10i32
+        let fg2 = abs_i32(r2 - bg2_r) > 10i32 || abs_i32(g2 - bg2_g) > 10i32 || abs_i32(bl2 - bg2_b) > 10i32
+        if fg1 && fg2 { fg_inter += 1u64 }
+        if fg1 || fg2 { fg_union += 1u64 }
+    }
+
+    let whole_mae = abs_sum.to_f64() / (total_px.to_f64() * 3.0f64)
+    let fg_iou = if fg_union > 0u64 { fg_inter.to_f64() / fg_union.to_f64() } else { 1.0f64 }
+    let pass = whole_mae <= max_mae && fg_iou >= min_iou
+    let summary = if pass {
+        "PASS (pure_blood): whole_mae=$whole_mae fg_iou=$fg_iou active_diff_px=$active_diff_px"
+    } else {
+        "FAIL (pure_blood): whole_mae=$whole_mae (max $max_mae) fg_iou=$fg_iou (min $min_iou) active_diff_px=$active_diff_px"
+    }
+
+    "{\"ok\":true,\"engine\":\"pure_blood\",\"pass\":${if pass { "true" } else { "false" }},\"profile\":\"${json_escape(profile)}\",\"ref_path\":\"${json_escape(ref_path)}\",\"after_path\":\"${json_escape(after_path)}\",\"ref_w\":${img1.width},\"ref_h\":${img1.height},\"after_w\":${img2.width},\"after_h\":${img2.height},\"size_mismatch\":false,\"fg_iou\":$fg_iou,\"whole_mae\":$whole_mae,\"oklab_mae\":$whole_mae,\"active_diff_px\":$active_diff_px,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"${json_escape(summary)}\"}"
+}
+
+priv fn json_f64_or(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_f64() ?? (match x.as_i64() { .Some(i) => i.to_f64(), .None => fallback })
+        .None => fallback
+    }
+}
+
+priv fn json_u64_or(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? fallback
+        .None => fallback
+    }
+}
+
+/// 14. `pora_compare_renders`: Compares two rendered PNGs via `uidiff --profile render-tolerant --format json`
+/// (with automatic built-in Pure-Blood PNG MAE/IoU fallback if `uidiff` isn't on PATH) and returns
+/// structured `{pass, fg_iou, whole_mae, active_diff_px, diff_summary}`.
+pub fn run_compare_renders_json(
+    ref_path: str,
+    after_path: str,
+    profile_in: str,
+    max_mae_in: f64,
+    min_iou_in: f64,
+    out_dir: str,
+    force_pure_blood: bool,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    if ref_path.trim().is_empty() || after_path.trim().is_empty() {
+        return "{\"ok\":false,\"error\":\"ref_path and after_path are required\"}"
+    }
+    let profile = if profile_in.trim().is_empty() { "render-tolerant" } else { profile_in.trim() }
+    let max_mae = if max_mae_in <= 0.0f64 { 1.5f64 } else { max_mae_in }
+    let min_iou = if min_iou_in <= 0.0f64 { 0.99f64 } else { min_iou_in }
+
+    if force_pure_blood {
+        return compare_pngs_pure_blood_json(ref_path, after_path, profile, max_mae, min_iou)
+    }
+
+    let argv = Vec.with_capacity<str>(12u64)
+    argv.push("uidiff")
+    argv.push(ref_path.clone())
+    argv.push(after_path.clone())
+    argv.push("--profile")
+    argv.push(profile.clone())
+    argv.push("--format")
+    argv.push("json")
+    if out_dir.trim().is_empty() {
+        argv.push("--no-images")
+    } else {
+        argv.push("--out")
+        argv.push(out_dir.trim())
+    }
+    argv.push("--max-mae")
+    argv.push("$max_mae")
+    argv.push("--min-iou")
+    argv.push("$min_iou")
+
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let res = try std.sys.Process.run_status(cmd)
+    match move res {
+        .Err(_) => {
+            // `uidiff` not installed / unavailable on PATH -> Pure-Blood PNG comparison fallback
+            compare_pngs_pure_blood_json(ref_path, after_path, profile, max_mae, min_iou)
+        }
+        .Ok(out) => {
+            let txt = out.stdout.trim()
+            if txt.is_empty() {
+                return compare_pngs_pure_blood_json(ref_path, after_path, profile, max_mae, min_iou)
+            }
+            let parsed = try std.json.Value.parse(txt)
+            match move parsed {
+                .Err(_) => compare_pngs_pure_blood_json(ref_path, after_path, profile, max_mae, min_iou)
+                .Ok(val) => {
+                    let status_s = match val.get_view("status") { .Some(s) => s.as_str() ?? "FAIL", .None => "FAIL" }
+                    let fg_iou = json_f64_or(val, "fg_iou", 0.0f64)
+                    let whole_mae = json_f64_or(val, "whole_mae", 255.0f64)
+                    let oklab_mae = json_f64_or(val, "oklab_mae", whole_mae)
+                    let active_diff_px = json_u64_or(val, "active_diff_px", 0u64)
+                    let ref_w = json_u64_or(val, "ref_w", 0u64)
+                    let ref_h = json_u64_or(val, "ref_h", 0u64)
+                    let after_w = json_u64_or(val, "after_w", 0u64)
+                    let after_h = json_u64_or(val, "after_h", 0u64)
+                    let size_mismatch = match val.get_view("size_mismatch") { .Some(b) => b.as_bool() ?? false, .None => false }
+                    let missing_c = json_u64_or(val, "missing_count", 0u64)
+                    let extra_c = json_u64_or(val, "extra_count", 0u64)
+                    let shifted_c = json_u64_or(val, "shifted_count", 0u64)
+                    let changed_c = json_u64_or(val, "changed_count", 0u64)
+                    let pass = status_s == "PASS" && !size_mismatch && whole_mae <= max_mae && fg_iou >= min_iou
+                    let summary = "${if pass { "PASS" } else { "FAIL" }} (uidiff/$profile): fg_iou=$fg_iou whole_mae=$whole_mae oklab_mae=$oklab_mae active_diff_px=$active_diff_px missing=$missing_c extra=$extra_c shifted=$shifted_c changed=$changed_c"
+
+                    "{\"ok\":true,\"engine\":\"uidiff\",\"pass\":${if pass { "true" } else { "false" }},\"status\":\"${json_escape(status_s)}\",\"profile\":\"${json_escape(profile)}\",\"ref_path\":\"${json_escape(ref_path)}\",\"after_path\":\"${json_escape(after_path)}\",\"ref_w\":$ref_w,\"ref_h\":$ref_h,\"after_w\":$after_w,\"after_h\":$after_h,\"size_mismatch\":${if size_mismatch { "true" } else { "false" }},\"fg_iou\":$fg_iou,\"whole_mae\":$whole_mae,\"oklab_mae\":$oklab_mae,\"active_diff_px\":$active_diff_px,\"missing_count\":$missing_c,\"extra_count\":$extra_c,\"shifted_count\":$shifted_c,\"changed_count\":$changed_c,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"${json_escape(summary)}\"}"
+                }
+            }
+        }
+    }
+}

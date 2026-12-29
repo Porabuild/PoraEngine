@@ -14,6 +14,7 @@ pub enum SfxKind {
     HeroDamage
     MasonryShatter
     AmbientRumble
+    BassImpact
 }
 
 pub fn SfxKind.to_u32(k: SfxKind) -> u32 {
@@ -26,6 +27,7 @@ pub fn SfxKind.to_u32(k: SfxKind) -> u32 {
         .HeroDamage => 6u32
         .MasonryShatter => 7u32
         .AmbientRumble => 8u32
+        .BassImpact => 9u32
     }
 }
 
@@ -127,6 +129,38 @@ pub fn AudioEngine.play_spatial_occluded(
         gain, pitch,
         occ.occlusion, occ.lowpass_hz, occ.reverb_send,
     )
+    occ
+}
+
+/// Triggers an occluded shockwave cue pair: deep `BassImpact` (scaled by `bass_intensity`) plus
+/// optional `MasonryShatter` when cover/pillars fractured, sharing a single zero-alloc occlusion trace.
+pub fn AudioEngine.play_shockwave_occluded(
+    a: AudioEngine,
+    scene: AcousticScene,
+    listener_pos: pora_math.Vec3,
+    origin: pora_math.Vec3,
+    bass_intensity: f32,
+    fractured_masonry: bool,
+) -> OcclusionResult needs { NativeAudio } {
+    let occ = scene.trace_occlusion(listener_pos, origin)
+    let g_bass = std.f32.clamp(bass_intensity, 0.15f32, 1.5f32) * 1.15f32
+    let rev = std.f32.clamp(occ.reverb_send + 0.14f32, 0.25f32, 0.78f32)
+    NativeAudio.play_spatial_ex(
+        a.handle,
+        SfxKind.BassImpact.to_u32(),
+        origin.x, origin.y, origin.z,
+        g_bass, 1.0f32,
+        occ.occlusion * 0.7f32, std.f32.max(occ.lowpass_hz, 420.0f32), rev,
+    )
+    if fractured_masonry {
+        NativeAudio.play_spatial_ex(
+            a.handle,
+            SfxKind.MasonryShatter.to_u32(),
+            origin.x, origin.y, origin.z,
+            g_bass * 0.95f32, 0.96f32,
+            occ.occlusion, occ.lowpass_hz, rev,
+        )
+    }
     occ
 }
 

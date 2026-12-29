@@ -1,8 +1,131 @@
-/// Live macOS Interactive Metal Window (`pora play [width] [height] [max_frames] [mode]`).
+/// Live macOS Interactive Metal Window (`pora play [w] [h] [max_frames] [mode] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787]`).
 /// Drives AppKit + CAMetalLayer (4x MSAA, BGRA8Unorm, ProMotion VRR) using `pora_ecs.FixedClock`,
-/// `pora_rhi.LowLatencyVrrPacer`, all 10 `DiagnosticMode` passes (`0..9`), and live state-preserving
-/// hot-reload on pressing `R`.
+/// `pora_rhi.LowLatencyVrrPacer`, all 10 `DiagnosticMode` passes (`0..9`), live state-preserving
+/// hot-reload on pressing `R`, and native cross-play `pora_net` session hooks.
 namespace pora_cli
+
+pub struct PlaySessionConfig {
+    pub width: u32
+    pub height: u32
+    pub max_frames: u64
+    pub initial_mode: str
+    pub room_code: str
+    pub lobby_url: str
+}
+
+pub fn PlaySessionConfig.default_local() -> PlaySessionConfig {
+    PlaySessionConfig {
+        width: 1280u32,
+        height: 720u32,
+        max_frames: 0u64,
+        initial_mode: "beauty",
+        room_code: "",
+        lobby_url: "",
+    }
+}
+
+priv fn strip_prefix_ascii(s: str, prefix: str) -> Option<str> {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len() < pb.len() { return .None }
+    for i in 0..pb.len() {
+        if sb[i] != pb[i] { return .None }
+    }
+    let tail_opt: Option<str> = try std.text.from_utf8_slice(sb[pb.len()..sb.len()])
+    tail_opt
+}
+
+/// Parses `pora play` positional arguments and `--room` / `--lobby` / `--mode` / `--frames` / `--width` / `--height` flags.
+pub fn parse_play_args(args: [str]) -> PlaySessionConfig {
+    let cfg = PlaySessionConfig.default_local()
+    let pos_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--room" && i + 1u64 < args.len() {
+            cfg.room_code = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--room=") is .Some(v) {
+            cfg.room_code = v
+            i += 1u64
+            continue
+        }
+        if tok == "--lobby" && i + 1u64 < args.len() {
+            cfg.lobby_url = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--lobby=") is .Some(v) {
+            cfg.lobby_url = v
+            i += 1u64
+            continue
+        }
+        if tok == "--mode" && i + 1u64 < args.len() {
+            cfg.initial_mode = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--mode=") is .Some(v) {
+            cfg.initial_mode = v
+            i += 1u64
+            continue
+        }
+        if (tok == "--frames" || tok == "--max-frames") && i + 1u64 < args.len() {
+            cfg.max_frames = (try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.max_frames
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--frames=") is .Some(v) {
+            cfg.max_frames = (try std.num.parse_u64(v)).ok() ?? cfg.max_frames
+            i += 1u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--max-frames=") is .Some(v) {
+            cfg.max_frames = (try std.num.parse_u64(v)).ok() ?? cfg.max_frames
+            i += 1u64
+            continue
+        }
+        if tok == "--width" && i + 1u64 < args.len() {
+            cfg.width = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.width.to_u64()).to_u32()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--width=") is .Some(v) {
+            cfg.width = ((try std.num.parse_u64(v)).ok() ?? cfg.width.to_u64()).to_u32()
+            i += 1u64
+            continue
+        }
+        if tok == "--height" && i + 1u64 < args.len() {
+            cfg.height = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.height.to_u64()).to_u32()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--height=") is .Some(v) {
+            cfg.height = ((try std.num.parse_u64(v)).ok() ?? cfg.height.to_u64()).to_u32()
+            i += 1u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--") is .None {
+            if pos_idx == 0u64 {
+                cfg.width = ((try std.num.parse_u64(tok)).ok() ?? 1280u64).to_u32()
+            } else if pos_idx == 1u64 {
+                cfg.height = ((try std.num.parse_u64(tok)).ok() ?? 720u64).to_u32()
+            } else if pos_idx == 2u64 {
+                cfg.max_frames = (try std.num.parse_u64(tok)).ok() ?? 0u64
+            } else if pos_idx == 3u64 {
+                cfg.initial_mode = tok.clone()
+            }
+            pos_idx += 1u64
+        }
+        i += 1u64
+    }
+    if !cfg.room_code.trim().is_empty() && cfg.lobby_url.trim().is_empty() {
+        cfg.lobby_url = "ws://127.0.0.1:8787"
+    }
+    cfg
+}
 
 priv fn diag_mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
     pora_rhi.DiagnosticMode.from_u32(m)
@@ -42,13 +165,62 @@ pub fn run_play_json_mode(
     max_frames: u64,
     initial_mode_name: str,
 ) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
-    let initial_mode = parse_diag_mode_any(initial_mode_name)
-    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+    run_play_with_config(PlaySessionConfig {
+        width,
+        height,
+        max_frames,
+        initial_mode: initial_mode_name.clone(),
+        room_code: "",
+        lobby_url: "",
+    })
+}
+
+pub fn run_play_with_config(
+    cfg: PlaySessionConfig,
+) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+    let width = cfg.width
+    let height = cfg.height
+    let max_frames = cfg.max_frames
+    let initial_mode = parse_diag_mode_any(cfg.initial_mode)
+
+    // Cross-play native hook (`--room XXXX-XXXX --lobby ws://127.0.0.1:8787`)
+    let room_trimmed = cfg.room_code.trim()
+    let mp_enabled = !room_trimmed.is_empty()
+    let room_val = pora_net.RoomCode.generate(2026u64)
+    let room_canon = ""
+    let lobby_s = cfg.lobby_url.trim()
+    let sim_seed = 2026u64
+    if mp_enabled {
+        match pora_net.RoomCode.parse(room_trimmed) {
+            .None => return "{\"ok\":false,\"error\":\"invalid --room code (expected XXXX-XXXX)\"}"
+            .Some(rc) => {
+                room_val = rc
+                room_canon = rc.to_str()
+                sim_seed = rc.seed()
+                if lobby_s.is_empty() { lobby_s = "ws://127.0.0.1:8787" }
+            }
+        }
+    }
+    let net_lobby = pora_net.LobbySession.new_joiner(room_val, 1u8, .WebSocketRelay)
+    let net_peer = pora_net.RollbackPeer.new_seeded(if mp_enabled { 1u8 } else { 0u8 }, sim_seed)
+    let net_hello = if mp_enabled { net_lobby.make_hello(0x504F_5241u32) } else { net_lobby.make_hello(0u32) }
+    let net_hello_len = if mp_enabled {
+        let tmp_w = [0u8; 64]
+        pora_net.encode_hello(net_hello, mut tmp_w)
+    } else {
+        0u32
+    }
+
+    let g_res = try pora_game_survivors.ArenaGame.new(sim_seed, 260u32)
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
             let activate = max_frames == 0u64
-            let title = "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-9,0 Diag (0..9) | R Hot-Reload | Esc Quit]"
+            let title = if mp_enabled {
+                "Pora Engine — Co-op Room $room_canon [$lobby_s] [WASD | Space | 1-9,0 Diag | R Reload | Esc Quit]"
+            } else {
+                "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-9,0 Diag (0..9) | R Hot-Reload | Esc Quit]"
+            }
             let win_res = try pora_metal.MetalWindow.open(width, height, title, activate)
             match move win_res {
                 .Err(err) => "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
@@ -116,6 +288,20 @@ pub fn run_play_json_mode(
                         let run_steps = if steps == 0u32 && max_frames > 0u64 { 1u32 } else { steps }
                         let mode = active_mode
 
+                        if mp_enabled {
+                            for _ in 0..run_steps.to_u64() {
+                                let btns = if win_inp.dash != 0u32 { 1u8 } else { 0u8 }
+                                let net_inp = pora_net.NetInputFrame.from_analog(
+                                    net_peer.current_tick,
+                                    win_inp.move_x,
+                                    win_inp.move_z,
+                                    btns,
+                                    0.0f32,
+                                )
+                                let _ = net_peer.advance_local_tick(net_inp)
+                            }
+                        }
+
                         // If hot-reloaded dylib is active (user pressed R), step through live reloaded code!
                         let stepped_hot = false
                         let cur_mod = std.mem.replace(mut hot.hot_mod, .None)
@@ -162,6 +348,7 @@ pub fn run_play_json_mode(
                                             else if ev.kind == 5u32 { pora_audio.SfxKind.HeroDash }
                                             else if ev.kind == 7u32 { pora_audio.SfxKind.MasonryShatter }
                                             else if ev.kind == 8u32 { pora_audio.SfxKind.AmbientRumble }
+                                            else if ev.kind == 9u32 { pora_audio.SfxKind.BassImpact }
                                             else { pora_audio.SfxKind.HeroDamage }
                                         ref_a.play_spatial_ex(kind, src_pos, 0.85f32, ev.pitch, occ.occlusion, occ.lowpass_hz, occ.reverb_send)
                                         audio_cues_played += 1u64
@@ -191,7 +378,9 @@ pub fn run_play_json_mode(
                     let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
                     let avg_cpu = if frames > 0u64 { total_cpu_us / frames } else { 0u64 }
                     let dev = pora_metal.gpu_device_name()
-                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads}"
+                    let net_cs = format_hex_u64(net_peer.confirmed_state().checksum())
+                    let transport_s = if mp_enabled { "websocket_relay" } else { "local_offline" }
+                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
                 }
             }
         }
