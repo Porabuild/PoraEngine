@@ -33,9 +33,24 @@ void hiz_downsample_cs(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
+    // 5-tap interior median depth makes ReSTIR tile representative depth invariant to 1-px silhouette edge jitter
     uint cx = min((x0 + x1) / 2u, full_w - 1u);
     uint cy = min((y0 + y1) / 2u, full_h - 1u);
-    float center_d = scene_depth.Load(int3((int)cx, (int)cy, 0));
+    uint qx0 = min(x0 + (x1 - x0) / 4u, full_w - 1u);
+    uint qx1 = min(x0 + ((x1 - x0) * 3u) / 4u, full_w - 1u);
+    uint qy0 = min(y0 + (y1 - y0) / 4u, full_h - 1u);
+    uint qy1 = min(y0 + ((y1 - y0) * 3u) / 4u, full_h - 1u);
+    float d0 = scene_depth.Load(int3((int)cx,  (int)cy,  0));
+    float d1 = scene_depth.Load(int3((int)qx0, (int)qy0, 0));
+    float d2 = scene_depth.Load(int3((int)qx1, (int)qy0, 0));
+    float d3 = scene_depth.Load(int3((int)qx0, (int)qy1, 0));
+    float d4 = scene_depth.Load(int3((int)qx1, (int)qy1, 0));
+    // Branchless 5-element median network
+    float a = min(d0, d1); float b = max(d0, d1);
+    float c = min(d2, d3); float d = max(d2, d3);
+    float e = max(a, c);   float f = min(b, d);
+    float g = min(e, d4);  float h = max(e, d4);
+    float center_d = min(max(g, min(f, h)), max(f, h));
 
     uint idx = tid.y * RESTIR_TILE_COLS + tid.x;
     hiz_max_out[idx] = max_d;

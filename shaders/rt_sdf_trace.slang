@@ -144,8 +144,9 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
     uint full_h = max((uint)u.viewport_counts.y, 1u);
     int2 full_dim = int2((int)full_w, (int)full_h);
 
-    float2 uv = (float2((float)tid.x + 0.5, (float)tid.y + 0.5)) / float2((float)out_w, (float)out_h);
-    int2 full_px = clamp(int2(uv * float2((float)full_w, (float)full_h)), int2(0, 0), full_dim - int2(1, 1));
+    // Exact integer full-res pixel mapping avoids fast-math vs IEEE-754 half-res integer-boundary truncation flips
+    int2 full_px = clamp(int2((int)((tid.x * full_w) / out_w), (int)((tid.y * full_h) / out_h)), int2(0, 0), full_dim - int2(1, 1));
+    float2 uv = (float2(full_px) + 0.5) / float2((float)full_w, (float)full_h);
 
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float depth01 = scene_depth.Load(int3(full_px, 0));

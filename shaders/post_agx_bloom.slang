@@ -56,7 +56,7 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     uint dw, dh;
     scene_depth.GetDimensions(dw, dh);
     int2 ddim = int2(max((int)dw, 1), max((int)dh, 1));
-    int2 dpx = clamp(int2(uv * float2((float)ddim.x, (float)ddim.y)), int2(0, 0), ddim - int2(1, 1));
+    int2 dpx = clamp(int2((int)((tid.x * max(dw, 1u)) / out_w), (int)((tid.y * max(dh, 1u)) / out_h)), int2(0, 0), ddim - int2(1, 1));
     float depth01 = scene_depth.Load(int3(dpx, 0));
     if (depth01 <= 0.0001 || depth01 >= 0.999) {
         bloom_out.Store(tid.xy, float4(0.0, 0.0, 0.0, 0.0));
@@ -65,7 +65,8 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
 
     float4 ivp0, ivp1, ivp2, ivp3;
     invert_mat4_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, ivp0, ivp1, ivp2, ivp3);
-    float3 P = reconstruct_world_pos(uv, depth01, ivp0, ivp1, ivp2, ivp3);
+    float2 uv_px = (float2(dpx) + 0.5) / float2((float)ddim.x, (float)ddim.y);
+    float3 P = reconstruct_world_pos(uv_px, depth01, ivp0, ivp1, ivp2, ivp3);
 
     // Edge-preserving geometric normal from 5-tap depth derivatives; snap flat floor puddles to crisp (0,1,0)
     int2 pl = int2(max(dpx.x - 1, 0), dpx.y);
@@ -342,7 +343,7 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
     uint dw, dh;
     scene_depth.GetDimensions(dw, dh);
     int2 ddim = int2(max((int)dw, 1), max((int)dh, 1));
-    int2 dpx = clamp(int2(inp.uv * float2((float)ddim.x, (float)ddim.y)), int2(0, 0), ddim - int2(1, 1));
+    int2 dpx = clamp(int2(inp.clip_pos.xy), int2(0, 0), ddim - int2(1, 1));
     float depth01 = scene_depth.Load(int3(dpx, 0));
 
     uint vw, vh;

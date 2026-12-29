@@ -14,10 +14,10 @@ float3 reconstruct_normal(
     int2 full_px, int2 full_dim, float center_d, float3 center_p,
     float4 ivp0, float4 ivp1, float4 ivp2, float4 ivp3
 ) {
-    int2 pl = int2(max(full_px.x - 2, 0), full_px.y);
-    int2 pr = int2(min(full_px.x + 2, full_dim.x - 1), full_px.y);
-    int2 pu = int2(full_px.x, max(full_px.y - 2, 0));
-    int2 pd = int2(full_px.x, min(full_px.y + 2, full_dim.y - 1));
+    int2 pl = int2(max(full_px.x - 1, 0), full_px.y);
+    int2 pr = int2(min(full_px.x + 1, full_dim.x - 1), full_px.y);
+    int2 pu = int2(full_px.x, max(full_px.y - 1, 0));
+    int2 pd = int2(full_px.x, min(full_px.y + 1, full_dim.y - 1));
 
     float dl = scene_depth.Load(int3(pl, 0));
     float dr = scene_depth.Load(int3(pr, 0));
@@ -25,8 +25,8 @@ float3 reconstruct_normal(
     float dd = scene_depth.Load(int3(pd, 0));
 
     float2 inv_dim = float2(1.0 / (float)full_dim.x, 1.0 / (float)full_dim.y);
-    bool pick_l = abs(dl - center_d) < abs(dr - center_d);
-    bool pick_u = abs(du - center_d) < abs(dd - center_d);
+    bool pick_l = abs(dl - center_d) * 1.001 + 1e-6 < abs(dr - center_d);
+    bool pick_u = abs(du - center_d) * 1.001 + 1e-6 < abs(dd - center_d);
     float3 pos_x = reconstruct_world_pos((float2(pick_l ? pl : pr) + 0.5) * inv_dim, pick_l ? dl : dr, ivp0, ivp1, ivp2, ivp3);
     float3 pos_y = reconstruct_world_pos((float2(pick_u ? pu : pd) + 0.5) * inv_dim, pick_u ? du : dd, ivp0, ivp1, ivp2, ivp3);
 
@@ -57,8 +57,8 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
     uint full_h = max((uint)u.viewport_counts.y, 1u);
     int2 full_dim = int2((int)full_w, (int)full_h);
 
-    float2 uv = (float2((float)tid.x + 0.5, (float)tid.y + 0.5)) / float2((float)out_w, (float)out_h);
-    int2 full_px = clamp(int2(uv * float2((float)full_w, (float)full_h)), int2(0, 0), full_dim - int2(1, 1));
+    int2 full_px = clamp(int2((int)((tid.x * full_w) / out_w), (int)((tid.y * full_h) / out_h)), int2(0, 0), full_dim - int2(1, 1));
+    float2 uv = (float2(full_px) + 0.5) / float2((float)full_w, (float)full_h);
 
     float depth01 = scene_depth.Load(int3(full_px, 0));
     if (depth01 <= 0.0001 || depth01 >= 0.9994) {
@@ -203,8 +203,7 @@ void rc_cascade_merge_cs(uint3 tid : SV_DispatchThreadID) {
     int2 full_dim = int2((int)full_w, (int)full_h);
     int2 out_dim = int2((int)out_w, (int)out_h);
 
-    float2 uv_c = (float2((float)tid.x + 0.5, (float)tid.y + 0.5)) / float2((float)out_w, (float)out_h);
-    int2 fpx_c = clamp(int2(uv_c * float2((float)full_w, (float)full_h)), int2(0, 0), full_dim - int2(1, 1));
+    int2 fpx_c = clamp(int2((int)((tid.x * full_w) / out_w), (int)((tid.y * full_h) / out_h)), int2(0, 0), full_dim - int2(1, 1));
     float d_c = scene_depth.Load(int3(fpx_c, 0));
 
     float4 accum = float4(0.0, 0.0, 0.0, 0.0);
@@ -214,8 +213,7 @@ void rc_cascade_merge_cs(uint3 tid : SV_DispatchThreadID) {
     for (int oy = -1; oy <= 1; oy++) {
         for (int ox = -1; ox <= 1; ox++) {
             int2 sp = clamp(int2(tid.xy) + int2(ox, oy), int2(0, 0), out_dim - int2(1, 1));
-            float2 suv = (float2(sp) + 0.5) / float2((float)out_w, (float)out_h);
-            int2 sfpx = clamp(int2(suv * float2((float)full_w, (float)full_h)), int2(0, 0), full_dim - int2(1, 1));
+            int2 sfpx = clamp(int2(((int)sp.x * (int)full_w) / (int)out_w, ((int)sp.y * (int)full_h) / (int)out_h), int2(0, 0), full_dim - int2(1, 1));
             float d_s = scene_depth.Load(int3(sfpx, 0));
 
             float spatial_w = exp(-((float)(ox * ox + oy * oy)) * 0.36);
