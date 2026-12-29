@@ -3439,142 +3439,300 @@ priv fn push_organic_part_to_pool(
         }
     }
 
-    let n_tris = part.indices.len() / 3u64
-    let has_tri_mats = part.tri_mats.len() == n_tris && n_tris > 0u64
-    let distinct_mats = Vec.with_capacity<u32>(4u64)
-    let mat_flags: u32 = 0u32
-    if has_tri_mats {
-        for ti in 0u64..n_tris {
-            let raw_m = part.tri_mats[ti]
-            let m = if raw_m == MAT_DEFAULT { dom_mat & 31u32 } else { raw_m & 31u32 }
-            let found = for di in 0u64..distinct_mats.len() {
-                if distinct_mats[di] == m { break true }
-            } else { false }
-            if !found {
-                distinct_mats.push(m)
-                mat_flags = mat_flags | (1u32 << m)
-            }
+    let (_, tris, lod) = register_multi_mat_mesh_in_pool_skinned(
+        mut pool, verts.view_of(), part.indices.view_of(), part.tri_mats.view_of(), skin_w.view_of(), dom_mat,
+    )
+    (nat_scale, nat_center, tris, lod)
+}
+
+priv fn reheight_terrain_vertex(
+    mesh_id: u32,
+    biome_id: u32,
+    world_seed: u64,
+    v: pora_rhi.VertexGpu,
+) -> pora_rhi.VertexGpu {
+    let pu = std.simd.f32x4.to_array(v.pos_u)
+    let nv = std.simd.f32x4.to_array(v.norm_v)
+    let x = pu[0]
+    let z = pu[2]
+    let h = pu[1]
+    let n = pora_math.VEC3_UP
+    if mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER {
+        let ax = std.f32.abs(x)
+        let az = std.f32.abs(z)
+        let m = if ax > az { ax } else { az }
+        let half = pora_math.PLAYABLE_BASIN_HALF_M
+        if m <= half + 1.0f32 {
+            h = pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, world_seed, x, z)
+            n = pora_math.terrain_normal_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, world_seed, x, z)
+        } else {
+            let sc = if m < 600.0f32 { 1.85f32 } else if m < 1000.0f32 { 3.15f32 } else { 4.6875f32 }
+            let lift = if m < 600.0f32 { 42.0f32 } else if m < 1000.0f32 { 118.0f32 } else { 165.0f32 }
+            let bx = x / sc
+            let bz = z / sc
+            let ang = std.f32.atan2(z, x)
+            let peaks = 0.55f32 + 0.45f32 * std.f32.sin(ang * 7.0f32 + sc * 0.8f32)
+                * std.f32.cos(ang * 13.0f32 - sc * 0.5f32)
+            let ridge = std.f32.abs(vnoise3(pora_math.Vec3.new(x * 0.0045f32, 0.2f32, z * 0.0045f32), 1993u32))
+            h = pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, world_seed, bx, bz)
+                + lift * (0.45f32 + peaks * 0.55f32 + ridge * 0.45f32)
+            n = pora_math.Vec3.new(-x, 320.0f32, -z).normalize_or_zero()
+        }
+    } else {
+        h = pora_math.terrain_height_seeded(biome_id, world_seed, x, z)
+        n = pora_math.terrain_normal_seeded(biome_id, world_seed, x, z)
+    }
+    pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([x, h, z, pu[3]]),
+        norm_v: std.simd.f32x4.from_array([n.x, n.y, n.z, nv[3]]),
+    }
+}
+
+priv fn sphere_xyz_bits_eq(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let aa = std.simd.f32x4.to_array(a)
+    let ba = std.simd.f32x4.to_array(b)
+    aa[0].to_bits() == ba[0].to_bits()
+        && aa[1].to_bits() == ba[1].to_bits()
+        && aa[2].to_bits() == ba[2].to_bits()
+}
+
+priv fn reheight_one_terrain_mesh(
+    mut pool: pora_rhi.GpuMeshPool,
+    mesh_id: u32,
+    biome_id: u32,
+    world_seed: u64,
+    mat_tag_opt: Option<u32>,
+) {
+    if mesh_id.to_u64() >= pool.meshes.len() { return }
+    let desc = pool.meshes[mesh_id.to_u64()]
+    // 1. Update raw LOD 0 vertex slice
+    let rv_end = desc.first_vertex.to_u64() + desc.vertex_count.to_u64()
+    for vi in desc.first_vertex.to_u64()..rv_end {
+        if vi < pool.vertices.len() {
+            pool.vertices[vi] = reheight_terrain_vertex(mesh_id, biome_id, world_seed, pool.vertices[vi])
         }
     }
-    if distinct_mats.len() == 0u64 {
-        distinct_mats.push(dom_mat & 31u32)
-        mat_flags = 1u32 << (dom_mat & 31u32)
+
+    let cl_first = pora_rhi.unpack_nanite_first_cluster(desc.pad0).to_u64()
+    let cl_cnt = pora_rhi.unpack_nanite_cluster_count(desc.pad0).to_u64()
+    if cl_cnt == 0u64 || cl_first + cl_cnt > pool.nanite_clusters.len() { return }
+
+    // 2. Snapshot old LOD spheres before updating vertices so parent-child group links remain exact
+    let old_lod_se = Vec.with_capacity<simd<f32, 4>>(cl_cnt)
+    let old_par_se = Vec.with_capacity<simd<f32, 4>>(cl_cnt)
+    let max_lod_u: u32 = 0u32
+    for i in 0u64..cl_cnt {
+        let c = pool.nanite_clusters[cl_first + i]
+        old_lod_se.push(c.lod_sphere_err)
+        old_par_se.push(c.parent_sphere_err)
+        let lod = (c.counts_lod_page >> 16u32) & 0xFu32
+        if lod > max_lod_u { max_lod_u = lod }
     }
 
-    if distinct_mats.len() == 1u64 {
-        let (_, tris, lod) = register_raw_mesh_in_pool_skinned(
-            mut pool, verts.view_of(), part.indices.view_of(), skin_w.view_of(), mat_flags, distinct_mats[0],
-        )
-        return (nat_scale, nat_center, tris, lod)
+    // 3. Update every Nanite cluster's vertices & tight cull sphere + cone (track updated verts to avoid double-work)
+    let v_min = pool.vertices.len()
+    let v_max = 0u64
+    for i in 0u64..cl_cnt {
+        let c = pool.nanite_clusters[cl_first + i]
+        let fv = c.first_vertex.to_u64()
+        let vc = ((c.counts_lod_page >> 8u32) & 0xFFu32).to_u64()
+        if fv < v_min { v_min = fv }
+        if fv + vc > v_max { v_max = fv + vc }
     }
+    if v_max > pool.vertices.len() { v_max = pool.vertices.len() }
+    let v_span = if v_max > v_min { v_max - v_min } else { 0u64 }
+    let v_done = Vec.filled<bool>(v_span, false)
 
-    // True per-cluster multi-material Nanite DAG concatenation into ONE unified mesh_id!
-    let next_mesh_id = pool.mesh_count()
-    let ordered_raw_idxs = Vec.with_capacity<u32>(part.indices.len())
-    let leaf_meshlets = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(16u64)
-    let cat_verts = Vec.with_capacity<pora_rhi.VertexGpu>(nv * 2u64)
-    let cat_sw = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if is_skinned { nv * 2u64 } else { 0u64 })
-    let cat_tris = Vec.with_capacity<u32>(n_tris * 2u64)
-    let cat_clusters = Vec.with_capacity<pora_rhi.NaniteClusterGpu>(32u64)
-    let remap = Vec.filled<u32>(nv, 0xFFFF_FFFFu32)
-    let used_v = Vec.with_capacity<u32>(nv)
-    let v_base: u32 = 0u32
-    let t_base: u32 = 0u32
-    let g_base: u32 = 0u32
-    let max_sub_lod: u8 = 0u8
-
-    for di in 0u64..distinct_mats.len() {
-        let m_slot = distinct_mats[di]
-        used_v.clear()
-        let sub_verts = Vec.with_capacity<pora_rhi.VertexGpu>(64u64)
-        let sub_sw = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if is_skinned { 64u64 } else { 0u64 })
-        let sub_idxs = Vec.with_capacity<u32>(192u64)
-        let sub_idx_start = ordered_raw_idxs.len().to_u32()
-
-        for ti in 0u64..n_tris {
-            let raw_m = part.tri_mats[ti]
-            let m = if raw_m == MAT_DEFAULT { dom_mat & 31u32 } else { raw_m & 31u32 }
-            if m != m_slot { continue }
-            for k in 0u64..3u64 {
-                let gv = part.indices[ti * 3u64 + k]
-                ordered_raw_idxs.push(gv)
-                let gvu = gv.to_u64()
-                let lv = remap[gvu]
-                if lv == 0xFFFF_FFFFu32 {
-                    lv = sub_verts.len().to_u32()
-                    remap[gvu] = lv
-                    used_v.push(gv)
-                    sub_verts.push(verts[gvu])
-                    if is_skinned { sub_sw.push(skin_w[gvu]) }
+    for i in 0u64..cl_cnt {
+        let c = pool.nanite_clusters[cl_first + i]
+        let fv = c.first_vertex.to_u64()
+        let vc = ((c.counts_lod_page >> 8u32) & 0xFFu32).to_u64()
+        for k in 0u64..vc {
+            let vi = fv + k
+            if vi >= v_min && vi < v_max {
+                let di = vi - v_min
+                if !v_done[di] {
+                    v_done[di] = true
+                    pool.vertices[vi] = reheight_terrain_vertex(mesh_id, biome_id, world_seed, pool.vertices[vi])
                 }
-                sub_idxs.push(lv)
             }
         }
-        for ui in 0u64..used_v.len() { remap[used_v[ui].to_u64()] = 0xFFFF_FFFFu32 }
-        if sub_idxs.len() < 3u64 { continue }
-
-        let nanite = build_nanite_dag_skinned(
-            sub_verts.view_of(), sub_sw.view_of(), sub_idxs.view_of(),
-            next_mesh_id, m_slot, is_skinned,
+        let tc = c.counts_lod_page & 0xFFu32
+        let (cc, cull_r, ax, cutoff) = compute_cluster_bounds_and_cone(
+            pool.vertices.view_of(), c.first_vertex, vc.to_u32(), pool.nanite_packed_tris.view_of(), c.first_tri, tc,
         )
-        if nanite.clusters.len() == 0u64 { continue }
-        if nanite.max_lod > max_sub_lod { max_sub_lod = nanite.max_lod }
-
-        // Append leaf meshlets referencing ordered_raw_idxs range for this material slot
-        let sub_idx_len = sub_idxs.len().to_u32()
-        let sub_cursor: u32 = 0u32
-        for li in 0u64..nanite.leaf_count.to_u64() {
-            let nc = nanite.clusters[li]
-            let t_cnt = nc.counts_lod_page & 0xFFu32
-            let want_idx = t_cnt * 3u32
-            let rem = if sub_cursor < sub_idx_len { sub_idx_len - sub_cursor } else { 0u32 }
-            let take_idx = if li + 1u64 == nanite.leaf_count.to_u64() { rem } else { std.num.min(want_idx, rem) }
-            if take_idx >= 3u32 {
-                let cs = std.simd.f32x4.to_array(nc.cull_sphere)
-                leaf_meshlets.push(pora_rhi.MeshletClusterGpu {
-                    bound_sphere: nc.cull_sphere,
-                    cone_axis_cutoff: nc.cone_axis_cutoff,
-                    lod_parent_sphere: std.simd.f32x4.from_array([cs[0], cs[1], cs[2], NANITE_ROOT_PARENT_ERR]),
-                    index_lod_err: std.simd.f32x4.from_array([(sub_idx_start + sub_cursor).to_f32(), take_idx.to_f32(), 0.0f32, 0.0f32]),
-                })
-                sub_cursor += take_idx
-            }
+        let lod = (c.counts_lod_page >> 16u32) & 0xFu32
+        let mat_tag = match mat_tag_opt { .Some(mt) => mt, .None => c.material_slot_tag }
+        let lod_r_u16 = pora_rhi.pack_f16_ceil_u16(cull_r)
+        let new_cull = std.simd.f32x4.from_array([cc.x, cc.y, cc.z, cull_r])
+        let new_cone = std.simd.f32x4.from_array([ax.x, ax.y, ax.z, cutoff])
+        pool.nanite_clusters[cl_first + i] = pora_rhi.NaniteClusterGpu {
+            cull_sphere: new_cull,
+            cone_axis_cutoff: new_cone,
+            lod_sphere_err: if lod == 0u32 { std.simd.f32x4.from_array([cc.x, cc.y, cc.z, 0.0f32]) } else { c.lod_sphere_err },
+            parent_sphere_err: c.parent_sphere_err,
+            first_vertex: c.first_vertex,
+            first_tri: c.first_tri,
+            counts_lod_page: c.counts_lod_page,
+            radii_f16_packed: if lod == 0u32 { (c.radii_f16_packed & 0xFFFF_0000u32) | lod_r_u16 } else { c.radii_f16_packed },
+            group_id: c.group_id,
+            material_slot_tag: mat_tag,
+            mesh_id: c.mesh_id,
+            cluster_flags: c.cluster_flags,
         }
-
-        // Concatenate sub-DAG geometry & clusters shifting first_vertex, first_tri, group_id
-        for i in 0u64..nanite.vertices.len() {
-            cat_verts.push(nanite.vertices[i])
-            if is_skinned { cat_sw.push(nanite.skin_weights[i]) }
-        }
-        for i in 0u64..nanite.packed_tris.len() {
-            cat_tris.push(nanite.packed_tris[i])
-        }
-        for i in 0u64..nanite.clusters.len() {
-            let c = nanite.clusters[i]
-            cat_clusters.push(pora_rhi.NaniteClusterGpu {
-                cull_sphere: c.cull_sphere,
-                cone_axis_cutoff: c.cone_axis_cutoff,
-                lod_sphere_err: c.lod_sphere_err,
-                parent_sphere_err: c.parent_sphere_err,
-                first_vertex: v_base + c.first_vertex,
-                first_tri: t_base + c.first_tri,
-                counts_lod_page: c.counts_lod_page,
-                radii_f16_packed: c.radii_f16_packed,
-                group_id: g_base + c.group_id,
-                material_slot_tag: m_slot,
-                mesh_id: next_mesh_id,
-                cluster_flags: c.cluster_flags,
-            })
-        }
-        v_base += nanite.vertices.len().to_u32()
-        t_base += nanite.packed_tris.len().to_u32()
-        g_base += nanite.group_count
     }
 
-    let id = pool.register_mesh(verts.view_of(), ordered_raw_idxs.view_of(), leaf_meshlets.view_of(), mat_flags)
-    if is_skinned { pool.set_mesh_skin_weights(id, skin_w.view_of()) }
-    pool.set_mesh_nanite_dag_skinned(id, cat_verts.view_of(), cat_sw.view_of(), cat_tris.view_of(), cat_clusters.view_of())
-    (nat_scale, nat_center, (ordered_raw_idxs.len() / 3u64).to_u32(), max_sub_lod)
+    // 4. Bottom-up strictly monotone shared-group LOD & parent spheres (crack-free cuts preserved!)
+    for lvl in 1u32..(max_lod_u + 1u32) {
+        let g_ids = Vec.with_capacity<u32>(32u64)
+        for i in 0u64..cl_cnt {
+            let c = pool.nanite_clusters[cl_first + i]
+            if ((c.counts_lod_page >> 16u32) & 0xFu32) != lvl { continue }
+            let seen = for gi in 0u64..g_ids.len() { if g_ids[gi] == c.group_id { break true } } else { false }
+            if !seen { g_ids.push(c.group_id) }
+        }
+        for gi in 0u64..g_ids.len() {
+            let gid = g_ids[gi]
+            let ref_old_lod = std.simd.f32x4.splat(0.0f32)
+            let old_err = 0.0f32
+            let found_ref = for i in 0u64..cl_cnt {
+                let c = pool.nanite_clusters[cl_first + i]
+                if ((c.counts_lod_page >> 16u32) & 0xFu32) == lvl && c.group_id == gid {
+                    ref_old_lod = old_lod_se[i]
+                    let oa = std.simd.f32x4.to_array(ref_old_lod)
+                    if oa[3] > old_err { old_err = oa[3] }
+                    break true
+                }
+            } else { false }
+            if !found_ref { continue }
+
+            // Gather child clusters (level `lvl - 1`) matching `ref_old_lod.xyz` bit-exact
+            let sum_c = pora_math.VEC3_ZERO
+            let ch_cnt: u32 = 0u32
+            let max_ch_err = 0.0f32
+            for i in 0u64..cl_cnt {
+                let c = pool.nanite_clusters[cl_first + i]
+                if ((c.counts_lod_page >> 16u32) & 0xFu32) == lvl - 1u32 && sphere_xyz_bits_eq(old_par_se[i], ref_old_lod) {
+                    let ls = std.simd.f32x4.to_array(c.lod_sphere_err)
+                    sum_c = sum_c.add(pora_math.Vec3.new(ls[0], ls[1], ls[2]))
+                    if ls[3] > max_ch_err { max_ch_err = ls[3] }
+                    ch_cnt += 1u32
+                }
+            }
+            let gc = if ch_cnt > 0u32 {
+                sum_c.scale(1.0f32 / ch_cnt.to_f32())
+            } else {
+                let sum_p = pora_math.VEC3_ZERO
+                let p_cnt: u32 = 0u32
+                for i in 0u64..cl_cnt {
+                    let c = pool.nanite_clusters[cl_first + i]
+                    if ((c.counts_lod_page >> 16u32) & 0xFu32) == lvl && c.group_id == gid {
+                        let cs = std.simd.f32x4.to_array(c.cull_sphere)
+                        sum_p = sum_p.add(pora_math.Vec3.new(cs[0], cs[1], cs[2]))
+                        p_cnt += 1u32
+                    }
+                }
+                sum_p.scale(1.0f32 / std.f32.max(1.0f32, p_cnt.to_f32()))
+            }
+
+            let g_rad = 1.0e-4f32
+            for i in 0u64..cl_cnt {
+                let c = pool.nanite_clusters[cl_first + i]
+                let cl_lvl = (c.counts_lod_page >> 16u32) & 0xFu32
+                if cl_lvl == lvl - 1u32 && sphere_xyz_bits_eq(old_par_se[i], ref_old_lod) {
+                    let ls = std.simd.f32x4.to_array(c.lod_sphere_err)
+                    let d = pora_math.Vec3.new(ls[0], ls[1], ls[2]).sub(gc).len()
+                        + pora_rhi.unpack_f16_u16(c.radii_f16_packed & 0xFFFFu32)
+                    if d > g_rad { g_rad = d }
+                } else if cl_lvl == lvl && c.group_id == gid {
+                    let cs = std.simd.f32x4.to_array(c.cull_sphere)
+                    let d = pora_math.Vec3.new(cs[0], cs[1], cs[2]).sub(gc).len() + cs[3]
+                    if d > g_rad { g_rad = d }
+                }
+            }
+            let g_rad_f16 = pora_rhi.pack_f16_ceil_u16(g_rad)
+            let g_rad_exact = pora_rhi.unpack_f16_u16(g_rad_f16)
+            let mono_eps = std.f32.max(1.0e-4f32, 0.002f32 * g_rad_exact)
+            let g_err = std.f32.max(max_ch_err + mono_eps, old_err)
+            let g_se = std.simd.f32x4.from_array([gc.x, gc.y, gc.z, g_err])
+
+            for i in 0u64..cl_cnt {
+                let idx = cl_first + i
+                let c = pool.nanite_clusters[idx]
+                let cl_lvl = (c.counts_lod_page >> 16u32) & 0xFu32
+                if cl_lvl == lvl - 1u32 && sphere_xyz_bits_eq(old_par_se[i], ref_old_lod) {
+                    pool.nanite_clusters[idx].parent_sphere_err = g_se
+                    pool.nanite_clusters[idx].radii_f16_packed = (c.radii_f16_packed & 0xFFFFu32) | (g_rad_f16 << 16u32)
+                } else if cl_lvl == lvl && c.group_id == gid {
+                    pool.nanite_clusters[idx].lod_sphere_err = g_se
+                    pool.nanite_clusters[idx].radii_f16_packed = (c.radii_f16_packed & 0xFFFF_0000u32) | g_rad_f16
+                }
+            }
+        }
+    }
+
+    // 5. Keep root clusters pointing to root sentinel & mirror leaf bounds into legacy meshlets
+    let leaf_i: u64 = 0u64
+    let m_first = desc.first_cluster.to_u64()
+    let m_cnt = desc.cluster_count.to_u64()
+    for i in 0u64..cl_cnt {
+        let idx = cl_first + i
+        let c = pool.nanite_clusters[idx]
+        if (c.cluster_flags & pora_rhi.NANITE_CLUSTER_ROOT) != 0u32 {
+            let ls = std.simd.f32x4.to_array(c.lod_sphere_err)
+            pool.nanite_clusters[idx].parent_sphere_err = std.simd.f32x4.from_array([ls[0], ls[1], ls[2], NANITE_ROOT_PARENT_ERR])
+        }
+        if ((c.counts_lod_page >> 16u32) & 0xFu32) == 0u32 && leaf_i < m_cnt && m_first + leaf_i < pool.clusters.len() {
+            let cs = std.simd.f32x4.to_array(c.cull_sphere)
+            let old_ml = pool.clusters[m_first + leaf_i]
+            pool.clusters[m_first + leaf_i] = pora_rhi.MeshletClusterGpu {
+                bound_sphere: c.cull_sphere,
+                cone_axis_cutoff: c.cone_axis_cutoff,
+                lod_parent_sphere: std.simd.f32x4.from_array([cs[0], cs[1], cs[2], NANITE_ROOT_PARENT_ERR]),
+                index_lod_err: old_ml.index_lod_err,
+            }
+            leaf_i += 1u64
+        }
+    }
+
+    if mat_tag_opt is .Some(mt) {
+        let old_d = pool.meshes[mesh_id.to_u64()]
+        pool.meshes[mesh_id.to_u64()] = pora_rhi.MeshDescriptorGpu {
+            first_vertex: old_d.first_vertex,
+            vertex_count: old_d.vertex_count,
+            first_index: old_d.first_index,
+            index_count: old_d.index_count,
+            first_cluster: old_d.first_cluster,
+            cluster_count: old_d.cluster_count,
+            material_flags: 1u32 << (mt & 31u32),
+            pad0: old_d.pad0,
+        }
+    }
+}
+
+/// Re-heights terrain meshes `0` (`BIOME_ASHEN_HIGHLANDS` core), `1` (outer horizon skirt), and `2`
+/// (`BIOME_OBSIDIAN_CATACOMBS` when `active_biome == 2`, else `BIOME_SUNKEN_MIRE`) in-place for
+/// `world_seed`, updating vertices, smooth normals, Nanite cluster vertices, cull spheres, cones,
+/// and strictly monotone bottom-up shared-group LOD spheres so re-seeding keeps 0 cracks.
+pub fn reheight_terrain_pool_inplace(
+    mut pool: pora_rhi.GpuMeshPool,
+    active_biome: u32,
+    world_seed: u64,
+) {
+    reheight_one_terrain_mesh(mut pool, pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE, pora_math.BIOME_ASHEN_HIGHLANDS, world_seed, .None)
+    reheight_one_terrain_mesh(mut pool, pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER, pora_math.BIOME_ASHEN_HIGHLANDS, world_seed, .None)
+    let mesh2_biome = if active_biome == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+        pora_math.BIOME_OBSIDIAN_CATACOMBS
+    } else {
+        pora_math.BIOME_SUNKEN_MIRE
+    }
+    let mesh2_mat = if active_biome == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+        pora_rhi.NB_MAT_BIOLUM_OBSIDIAN
+    } else {
+        pora_rhi.NB_MAT_MUDDY_TRAIL
+    }
+    reheight_one_terrain_mesh(mut pool, pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE, mesh2_biome, world_seed, .Some(mesh2_mat))
+    pool.version += 1u64
 }
 
 priv fn push_inplace_mesh_to_pool(
