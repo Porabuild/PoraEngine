@@ -161,5 +161,120 @@ test "eday_cathedral_fortress_courtyard_deterministic_zero_overlap_and_1call_bun
     assert b1.svt_atlas.physical_rgba.len() == b2.svt_atlas.physical_rgba.len()
     for i in 0..256u64 {
         assert b1.svt_atlas.physical_rgba[i] == b2.svt_atlas.physical_rgba[i]
+        assert b1.svt_atlas.normal_cavity_rgba[i] == b2.svt_atlas.normal_cavity_rgba[i]
     }
+    assert b1.brazier_positions.len() == 4u64
+    assert b1.svt_atlas.metrics().total_svt_vram_bytes <= pora_assets.SVT_WAVE5_PAIRED_VRAM_BUDGET_BYTES
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_weather_uniforms_zero_alloc(
+    mut u: pora_rhi.FrameUniforms,
+    cfg: pora_scene.SceneMutationConfig,
+) {
+    pora_scene.apply_mutation_to_uniforms(mut u, cfg, .Beauty)
+}
+
+test "wave5_hero_dark_ceramite_sentinel_p2_and_weather_lighting_mutations" {
+    // 1. Player 1 dark gunmetal-slate ceramite separation + Player 2 amber-gold Sentinel co-op pair
+    let (p1_arm, p1_vis) = pora_scene.hero_coop_material_pair(false)
+    let (p2_arm, p2_vis) = pora_scene.hero_coop_material_pair(true)
+    assert p1_arm.albedo.x < 0.12f32 && p1_arm.albedo.z < 0.17f32
+    assert p1_arm.metallic >= 0.75f32 && p1_arm.emissive_strength <= 0.08f32
+    assert p1_vis.emissive_strength >= 8.0f32 && p1_vis.albedo.z > 0.90f32
+    assert p2_arm.metallic >= 0.75f32 && p2_arm.albedo.x > p2_arm.albedo.z
+    assert p2_vis.emissive_strength >= 8.0f32 && p2_vis.albedo.x > 0.90f32 && p2_vis.albedo.z < 0.25f32
+    assert pora_scene.openpbr_material_by_class(.SentinelCeramiteArmor) == p2_arm
+    assert pora_scene.openpbr_material_by_class(.SentinelVisorGold) == p2_vis
+
+    // 2. All 4 WeatherPresets cleanly drive FrameUniforms (0 heap allocs!) with distinct sun/sky/SSR/god-rays
+    let u_dusk = pora_rhi.FrameUniforms.zeroed()
+    let u_blood = pora_rhi.FrameUniforms.zeroed()
+    let u_rain = pora_rhi.FrameUniforms.zeroed()
+    let u_dawn = pora_rhi.FrameUniforms.zeroed()
+    apply_weather_uniforms_zero_alloc(mut u_dusk, pora_scene.SceneMutationConfig.from_weather(.StormDusk))
+    apply_weather_uniforms_zero_alloc(mut u_blood, pora_scene.SceneMutationConfig.from_weather(.BloodEclipse))
+    apply_weather_uniforms_zero_alloc(mut u_rain, pora_scene.SceneMutationConfig.from_weather(.OvercastRain))
+    apply_weather_uniforms_zero_alloc(mut u_dawn, pora_scene.SceneMutationConfig.from_weather(.AshDawn))
+
+    let r0_rain = std.simd.f32x4.to_array(u_rain.reserved0)
+    let r0_dawn = std.simd.f32x4.to_array(u_dawn.reserved0)
+    let sky_blood = std.simd.f32x4.to_array(u_blood.sky_horizon_exp)
+    let sky_rain = std.simd.f32x4.to_array(u_rain.sky_horizon_exp)
+    assert r0_rain[0] >= 0.85f32 // high SSR puddles in rain
+    assert r0_dawn[1] > r0_rain[1] // stronger volumetric god-rays in AshDawn
+    assert sky_blood[0] > sky_blood[2] * 3.0f32 // crimson eclipse horizon
+    assert sky_rain[2] > sky_rain[0] // cool slate rain horizon
+
+    // 3. Camera mutation orbits/zooms deterministically and never clips below courtyard floor
+    let mut_cam = pora_scene.SceneMutationConfig.default_eday()
+    mut_cam.cam_yaw_offset_deg = 45.0f32
+    mut_cam.cam_pitch_offset_deg = -40.0f32
+    mut_cam.cam_zoom_scale = 0.75f32
+    let eye = pora_scene.apply_camera_mutation(
+        pora_math.Vec3.new(0.0f32, 13.8f32, 18.0f32),
+        pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        mut_cam,
+    )
+    assert eye.is_finite() && eye.y >= 2.2f32 && eye.x > 4.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_combat_vfx_zero_alloc(
+    mut vfx: pora_scene.CombatVfxSystem,
+    weather: pora_scene.WeatherPreset,
+    mut insts: Vec<pora_rhi.DrawInstance>,
+    mut lights: Vec<pora_rhi.PointLightGpu>,
+    trigger_shot: bool,
+    trigger_blast: bool,
+) -> (u32, u32) {
+    vfx.step(1.0f32 / 60.0f32)
+    if trigger_shot {
+        vfx.spawn_muzzle_flash(0.0f32, 5.4f32, 0.0f32, -1.0f32, false)
+        vfx.spawn_muzzle_flash(2.0f32, 5.4f32, 0.7071f32, -0.7071f32, true)
+    }
+    if trigger_blast {
+        vfx.spawn_masonry_shatter(pora_math.Vec3.new(8.0f32, 0.8f32, 4.0f32), 2.4f32)
+    }
+    let n_emit = vfx.build_gpu_emitters(weather)
+    insts.clear()
+    lights.clear()
+    let n_draw = vfx.extract_draw_instances(mut insts, mut lights, 256u64, 64u64)
+    let n_trail = pora_scene.append_plasma_bolt_trail(mut insts, 256u64, 1.0f32, 2.0f32, 0.0f32, -22.0f32, .VanguardCyan)
+    (n_emit, n_draw + n_trail)
+}
+
+test "wave5_combat_vfx_gpu_emitters_trails_scorches_zero_alloc" {
+    let b = pora_scene.load_eday_courtyard_default()?
+    let vfx = pora_scene.CombatVfxSystem.new_for_courtyard(b.brazier_positions.view_of())
+    let insts = Vec.with_capacity<pora_rhi.DrawInstance>(256u64)
+    let lights = Vec.with_capacity<pora_rhi.PointLightGpu>(64u64)
+
+    // Frame 1: fire both P1 & P2 pulse rifles + shatter a masonry cover wall -> 0 heap allocations!
+    let (e1, d1) = step_combat_vfx_zero_alloc(mut vfx, .StormDusk, mut insts, mut lights, true, true)
+    assert e1 >= 9u32 && e1 <= pora_rhi.MAX_PARTICLE_EMITTERS
+    assert d1 >= 5u32 // 2 muzzle flashes + 1 scorch decal + 2 plasma trail segments
+    assert lights.len() == 2u64 // 2 transient muzzle flash point lights
+
+    // Verify OvercastRain emits rain sheet emitters (kind == 1.0) & BloodEclipse boosts embers
+    let (e_rain, _) = step_combat_vfx_zero_alloc(mut vfx, .OvercastRain, mut insts, mut lights, false, false)
+    assert e_rain >= 8u32 && e_rain <= pora_rhi.MAX_PARTICLE_EMITTERS
+    let rain_emitters: u32 = 0u32
+    let spark_emitters: u32 = 0u32
+    for i in 0..vfx.emitters.len() {
+        let rkv = std.simd.f32x4.to_array(vfx.emitters[i].rate_kind_vel)
+        if std.f32.abs(rkv[1] - pora_scene.PARTICLE_KIND_RAIN) < 0.1f32 { rain_emitters += 1u32 }
+        if std.f32.abs(rkv[1] - pora_scene.PARTICLE_KIND_SPARK) < 0.1f32 { spark_emitters += 1u32 }
+    }
+    assert rain_emitters == 4u32
+    assert spark_emitters >= 1u32
+
+    // Advance 12 frames (~0.2s): transient muzzle flashes expire cleanly while scorch decals remain!
+    for _ in 0..12u64 {
+        let (en, _) = step_combat_vfx_zero_alloc(mut vfx, .BloodEclipse, mut insts, mut lights, false, false)
+        assert en <= pora_rhi.MAX_PARTICLE_EMITTERS
+    }
+    let (mf_rem, sc_rem, _) = vfx.active_counts()
+    assert mf_rem == 0u32
+    assert sc_rem == 1u32
 }

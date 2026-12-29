@@ -477,3 +477,122 @@ test "svt_gpu_atlas_zero_alloc_streaming_feedback_mip_blend_and_ktx2_roundtrip" 
     assert(tm.resident_pages == 4u32)
     assert(tm.physical_vram_bytes == 64u64 * 1024u64)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn step_paired_svt_and_copy_normal_zero_alloc(
+    mut atlas: SvtGpuAtlas,
+    feedback: [pora_rhi.SvtFeedbackGpu],
+    mut normal_copy_buf: [u8],
+    dt_s: f32,
+) -> (u64, u64) {
+    let dma = atlas.step_streaming(feedback, dt_s)
+    let copied = atlas.copy_normal_rgba(mut normal_copy_buf)
+    (dma, copied)
+}
+
+test "svt_paired_normal_cavity_soot_moss_atlas_vram_and_zero_alloc" {
+    // 1. Default 512x512 paired albedo (t6) + normal/cavity (t9) + indirection (t7) strictly <= 4 MiB VRAM!
+    let cfg = SvtAtlasConfig.webgpu_512()
+    assert(cfg.paired_vram_bytes() <= SVT_WAVE5_PAIRED_VRAM_BUDGET_BYTES)
+
+    // Fresh atlas initializes unmapped t9 normal/cavity pixels to locked neutral RGBA8(128,128,255,128)
+    let atlas = SvtGpuAtlas.new(cfg)
+    assert(atlas.normal_cavity_rgba.len() == atlas.physical_rgba.len())
+    assert(atlas.normal_cavity_rgba[0] == SVT_NORMAL_NEUTRAL_R)
+    assert(atlas.normal_cavity_rgba[1] == SVT_NORMAL_NEUTRAL_G)
+    assert(atlas.normal_cavity_rgba[2] == SVT_NORMAL_NEUTRAL_B)
+    assert(atlas.normal_cavity_rgba[3] == SVT_NORMAL_NEUTRAL_A)
+
+    // 2. Verify all 6 E-Day materials synthesize real normal relief, cavity/soot contrast & wear/moss contrast
+    for mat_id in 0..SVT_MATERIAL_COUNT {
+        let min_nx: u8 = 255u8; let max_nx: u8 = 0u8
+        let min_ny: u8 = 255u8; let max_ny: u8 = 0u8
+        let min_cav: u8 = 255u8; let max_cav: u8 = 0u8
+        let min_wear: u8 = 255u8; let max_wear: u8 = 0u8
+        for gy in 0..24u32 {
+            for gx in 0..24u32 {
+                let u = (gx.to_f32() + 0.5f32) / 24.0f32
+                let v = (gy.to_f32() + 0.5f32) / 24.0f32
+                let (nx, ny, cav, wear) = sample_procedural_svt_normal_cavity(mat_id, 0u8, u, v)
+                if nx < min_nx { min_nx = nx }
+                if nx > max_nx { max_nx = nx }
+                if ny < min_ny { min_ny = ny }
+                if ny > max_ny { max_ny = ny }
+                if cav < min_cav { min_cav = cav }
+                if cav > max_cav { max_cav = cav }
+                if wear < min_wear { min_wear = wear }
+                if wear > max_wear { max_wear = wear }
+            }
+        }
+        assert(max_nx > min_nx + 18u8 || max_ny > min_ny + 18u8)
+        assert(max_cav > min_cav + 40u8)
+        assert(max_wear > min_wear + 35u8)
+    }
+
+    // Wet basalt cobblestone puddle flatness check: glossy puddle samples stay near-flat for crisp SSR mirrors!
+    let flat_puddle_px: u32 = 0u32
+    let steep_bevel_px: u32 = 0u32
+    for gy in 0..32u32 {
+        for gx in 0..32u32 {
+            let u = (gx.to_f32() + 0.5f32) / 32.0f32
+            let v = (gy.to_f32() + 0.5f32) / 32.0f32
+            let (_, _, _, rough_u8) = sample_procedural_svt_rgba(SVT_ASSET_WET_BASALT, 0u8, u, v)
+            let (nx, ny, _, wear) = sample_procedural_svt_normal_cavity(SVT_ASSET_WET_BASALT, 0u8, u, v)
+            let dx = if nx >= 128u8 { nx - 128u8 } else { 128u8 - nx }
+            let dy = if ny >= 128u8 { ny - 128u8 } else { 128u8 - ny }
+            if rough_u8 <= 42u8 && wear >= 195u8 && dx <= 10u8 && dy <= 10u8 {
+                flat_puddle_px += 1u32
+            }
+            if dx >= 24u8 || dy >= 24u8 {
+                steep_bevel_px += 1u32
+            }
+        }
+    }
+    assert(flat_puddle_px >= 10u32)
+    assert(steep_bevel_px >= 20u32)
+
+    // 3. Stream all 6 materials into paired t6+t9 atlases with 0 heap allocations & combined DMA <= 512 KiB
+    let fb = Vec.with_capacity<pora_rhi.SvtFeedbackGpu>(6u64)
+    for asset_id in 0..SVT_MATERIAL_COUNT {
+        fb.push(pora_rhi.SvtFeedbackGpu { asset_id, mip_level: 2u32, tile_x: 0u32, tile_y: 0u32 })
+    }
+    let normal_scratch = Vec.filled<u8>(256u64, 0u8)
+    let saw_normal_dirty = false
+    for _ in 0..14u64 {
+        let (dma, copied) = step_paired_svt_and_copy_normal_zero_alloc(
+            mut atlas,
+            fb.view_of(),
+            mut normal_scratch.slice_mut(0u64, 256u64),
+            1.0f32 / 60.0f32,
+        )
+        assert(dma <= pora_rhi.SVT_WEBGPU_DMA_BUDGET_BYTES)
+        assert(copied == 256u64)
+        let m = atlas.metrics()
+        assert(m.total_svt_vram_bytes <= SVT_WAVE5_PAIRED_VRAM_BUDGET_BYTES)
+        if m.normal_atlas_dirty { saw_normal_dirty = true }
+    }
+    assert(saw_normal_dirty)
+    let fm = atlas.metrics()
+    assert(fm.resident_pages >= SVT_MATERIAL_COUNT)
+    assert(fm.normal_vram_bytes == fm.physical_vram_bytes)
+    assert(fm.total_svt_vram_bytes <= SVT_WAVE5_PAIRED_VRAM_BUDGET_BYTES)
+
+    // Verify paired normal/cavity atlas received non-neutral perturbed micro-normals
+    let perturbed: u64 = 0u64
+    let n_px = atlas.normal_cavity_rgba.len() / 4u64
+    for i in 0..n_px {
+        let b = i * 4u64
+        if atlas.normal_cavity_rgba[b] != SVT_NORMAL_NEUTRAL_R || atlas.normal_cavity_rgba[b + 2u64] < 220u8 {
+            perturbed += 1u64
+        }
+    }
+    assert(perturbed > 4000u64)
+
+    // 4. Verify Wave 5 dark gunmetal-ceramite Vanguard Hero contrast (no pale baby-blue wash!)
+    let hero_glb = cook_asset_glb(MESH_ID_VANGUARD_HERO)
+    let hero = parse_glb_scene(hero_glb.view_of())?
+    assert(hero.materials.len() == 3u64)
+    assert(hero.materials[0].base_color.x < 0.14f32 && hero.materials[0].base_color.z < 0.18f32)
+    assert(hero.materials[0].metallic >= 0.75f32)
+    assert(hero.materials[2].emissive.y >= 0.85f32 && hero.materials[2].emissive.z >= 0.95f32)
+}

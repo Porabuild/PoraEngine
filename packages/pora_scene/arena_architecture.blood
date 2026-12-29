@@ -38,7 +38,7 @@ pub struct CourtyardPropPlacement {
     pub light_radius: f32
 }
 
-/// Complete 1-call Wave 4 E-Day Cathedral-Fortress bundle returned to `arena.blood`.
+/// Complete 1-call Wave 5 E-Day Cathedral-Fortress bundle returned to `arena.blood`.
 pub struct EdayCourtyardBundle {
     pub scene: ResolvedScene
     pub lint: LintReport
@@ -49,7 +49,129 @@ pub struct EdayCourtyardBundle {
     pub arena_half_m: f32
     pub banner_anchors: Vec<pora_math.Vec3>
     pub cover_positions: Vec<pora_math.Vec3>
+    pub brazier_positions: Vec<pora_math.Vec3>
     pub skyline_count: u32
+}
+
+/// Weather-driven courtyard sky, sun, fog, shadow ortho, SSR, god-ray, and RCAS uniforms
+/// computed deterministically from a `SceneMutationConfig` (non-`Copy`, zero heap allocs).
+pub struct CourtyardLightingUniforms {
+    pub sun_dir: pora_math.Vec3
+    pub sun_vp: pora_math.Mat4
+    pub sun_dir_intensity: simd<f32, 4>
+    pub sun_color_ambient: simd<f32, 4>
+    pub sky_zenith_fog: simd<f32, 4>
+    pub sky_horizon_exp: simd<f32, 4>
+    pub ground_color: pora_math.Vec3
+    pub post_params: simd<f32, 4>
+    pub ssr_strength: f32
+    pub packed_godray_sharpen: f32
+    pub wetness: f32
+}
+
+/// Resolves a live `SceneMutationConfig` (`WeatherPreset`: `StormDusk | BloodEclipse | OvercastRain | AshDawn`)
+/// into exact linear-light sun, shadow ortho (`[0, 1]` RH), atmospheric fog, exposure, SSR, god-ray & RCAS uniforms.
+pub fn resolve_courtyard_lighting(cfg_in: SceneMutationConfig) -> CourtyardLightingUniforms {
+    let c = cfg_in.clamped()
+    let atm = c.weather.atmosphere()
+    let sun_dir = c.sun_direction().normalize_or_zero()
+    let sun_eye = sun_dir.scale(42.0f32)
+    let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
+    let sun_vp = sun_proj.mul(sun_view)
+
+    let ground_color = match c.weather {
+        .StormDusk => pora_math.Vec3.new(0.028f32, 0.032f32, 0.044f32)
+        .BloodEclipse => pora_math.Vec3.new(0.048f32, 0.018f32, 0.018f32)
+        .OvercastRain => pora_math.Vec3.new(0.024f32, 0.034f32, 0.048f32)
+        .AshDawn => pora_math.Vec3.new(0.042f32, 0.036f32, 0.032f32)
+    }
+    let fog_falloff = match c.weather {
+        .StormDusk => 0.16f32
+        .BloodEclipse => 0.13f32
+        .OvercastRain => 0.11f32
+        .AshDawn => 0.15f32
+    }
+    let bloom_thr = match c.weather {
+        .BloodEclipse => 1.08f32
+        .AshDawn => 1.12f32
+        .OvercastRain => 1.24f32
+        .StormDusk => 1.16f32
+    }
+
+    CourtyardLightingUniforms {
+        sun_dir,
+        sun_vp,
+        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, atm.sun_intensity]),
+        sun_color_ambient: std.simd.f32x4.from_array([atm.sun_color_r, atm.sun_color_g, atm.sun_color_b, atm.ambient_strength]),
+        sky_zenith_fog: std.simd.f32x4.from_array([atm.sky_zenith_r, atm.sky_zenith_g, atm.sky_zenith_b, c.fog_density]),
+        sky_horizon_exp: std.simd.f32x4.from_array([atm.sky_horizon_r, atm.sky_horizon_g, atm.sky_horizon_b, c.exposure_ev]),
+        ground_color,
+        post_params: std.simd.f32x4.from_array([c.exposure_ev, bloom_thr, c.bloom_intensity, fog_falloff]),
+        ssr_strength: c.ssr_strength,
+        packed_godray_sharpen: c.packed_godray_sharpen(),
+        wetness: c.wetness,
+    }
+}
+
+/// Zero-alloc helper applying a `SceneMutationConfig` directly onto an existing `FrameUniforms` packet
+/// (updating sun VSM matrix, weather sky/fog/exposure, SSR strength, and god-ray/RCAS sharpening in-place).
+pub fn apply_mutation_to_uniforms(
+    mut u: pora_rhi.FrameUniforms,
+    cfg: SceneMutationConfig,
+    diag: pora_rhi.DiagnosticMode,
+) {
+    let lit = resolve_courtyard_lighting(cfg)
+    u.sun_vp_col0 = lit.sun_vp.c0.to_simd4()
+    u.sun_vp_col1 = lit.sun_vp.c1.to_simd4()
+    u.sun_vp_col2 = lit.sun_vp.c2.to_simd4()
+    u.sun_vp_col3 = lit.sun_vp.c3.to_simd4()
+    u.sun_dir_intensity = lit.sun_dir_intensity
+    u.sun_color_ambient = lit.sun_color_ambient
+    u.sky_zenith_fog = lit.sky_zenith_fog
+    u.sky_horizon_exp = lit.sky_horizon_exp
+    u.ground_color_mode = std.simd.f32x4.from_array([lit.ground_color.x, lit.ground_color.y, lit.ground_color.z, diag.to_f32()])
+    u.post_params = lit.post_params
+    let r0 = std.simd.f32x4.to_array(u.reserved0)
+    u.reserved0 = std.simd.f32x4.from_array([lit.ssr_strength, lit.packed_godray_sharpen, r0[2], r0[3]])
+}
+
+/// Deterministically orbits, pitches, and zooms the courtyard camera from `SceneMutationConfig`
+/// while keeping `eye.y >= 2.2m` so live agent camera mutations never clip below the courtyard floor.
+pub fn apply_camera_mutation(
+    base_eye: pora_math.Vec3,
+    target: pora_math.Vec3,
+    cfg_in: SceneMutationConfig,
+) -> pora_math.Vec3 {
+    let c = cfg_in.clamped()
+    let off = base_eye.sub(target)
+    let dist = std.f32.max(2.5f32, off.len() * c.cam_zoom_scale)
+    let horiz = std.f32.max(0.25f32, std.f32.sqrt(off.x * off.x + off.z * off.z))
+    let deg2rad = 0.0174532925f32
+    let base_yaw = std.f32.atan2(off.x, off.z)
+    let base_pitch = std.f32.atan2(off.y, horiz)
+    let yaw = base_yaw + c.cam_yaw_offset_deg * deg2rad
+    let pitch = std.f32.clamp(base_pitch + c.cam_pitch_offset_deg * deg2rad, 0.14f32, 1.38f32)
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let (sp, cp) = std.f32.sin_cos(pitch)
+    let eye = pora_math.Vec3.new(
+        target.x + sy * cp * dist,
+        std.f32.max(2.2f32, target.y + sp * dist),
+        target.z + cy * cp * dist,
+    )
+    eye
+}
+
+/// Extracts exact fire-bowl crown coordinates of all ornate braziers for GPU ember particle emitters.
+pub fn collect_brazier_positions(props: [CourtyardPropPlacement]) -> Vec<pora_math.Vec3> {
+    let out = Vec.with_capacity<pora_math.Vec3>(4u64)
+    for i in 0..props.len() {
+        let p = props[i]
+        if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            out.push(pora_math.Vec3.new(p.cx, p.cy + p.sy * 0.48f32, p.cz))
+        }
+    }
+    out
 }
 
 priv fn add_prop_record(
@@ -443,6 +565,7 @@ pub fn load_eday_courtyard(
     let catalog = pora_assets.cook_eday_courtyard_pool()
     let svt_atlas = pora_assets.SvtGpuAtlas.new(atlas_cfg)
     svt_atlas.seed_courtyard_materials(12u32)
+    let brazier_positions = collect_brazier_positions(props.view_of())
 
     EdayCourtyardBundle {
         scene,
@@ -454,6 +577,7 @@ pub fn load_eday_courtyard(
         arena_half_m: 19.4f32,
         banner_anchors,
         cover_positions,
+        brazier_positions,
         skyline_count,
     }
 }
