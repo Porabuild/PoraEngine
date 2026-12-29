@@ -392,7 +392,7 @@ pub fn handle_mcp_line(
     mut hot: McpHotSession,
     mut history: pora_scene.SceneMutationHistory,
     mut level_sess: McpLevelSession,
-) -> Option<str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
+) -> Option<str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, pora_io_native.NativeNvme, pora_jobs.NativeJobs, std.sys.Fs, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
     let parsed = try std.json.Value.parse(trimmed)
@@ -749,7 +749,7 @@ priv fn write_mcp_response(out: str) -> bool needs { std.sys.Stdio } {
 /// True incremental line-buffered stdio JSON-RPC 2.0 loop.
 /// Reads one newline-delimited request at a time via `std.io.StdinLineReader` (single `read_in`
 /// per chunk, NEVER waits for EOF!) and flushes each JSON-RPC response line immediately.
-pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
+pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, pora_io_native.NativeNvme, pora_jobs.NativeJobs, std.sys.Fs, std.sys.Process } {
     let reader = std.io.StdinLineReader.new(std.io.Options {
         max_line_bytes: 4_194_304u64,
         buffer_bytes: 16_384u64,

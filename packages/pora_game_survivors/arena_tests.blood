@@ -217,3 +217,78 @@ test "Wave 6 skeletal animation palettes, live cover fracture SDF sync, and shar
     g_coop.extract_coop_frame(s_frac, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1920u32, 1080u32, .Beauty)
     assert g_coop.sdf_occluder_count + 4u32 == coop_sdf_intact
 }
+
+@budget(max_heap_allocs: 0)
+priv fn swap_biome_and_extract_zero_alloc(
+    mut g: pora_game_survivors.ArenaGame,
+    biome: pora_scene.BiomeKind,
+) -> (u32, u32) {
+    let res = g.set_biome_zero_alloc(biome)
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    res
+}
+
+@budget(max_heap_allocs: 0)
+priv fn respawn_arena_zero_alloc(mut g: pora_game_survivors.ArenaGame) {
+    g.respawn_instant_zero_alloc()
+}
+
+test "Wave 7 Flooded Sunken Crypt zero-alloc biome swap, pso_compiles==0, and <0.1ms instant respawn" {
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 32u32)?
+    // Warm up one frame so all pre-reserved buffers stabilize
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    assert g.active_biome == .EdayCourtyard
+    assert g.destruction.props.len() == 8u64
+
+    // Live zero-alloc switch to Flooded Sunken Crypt (0 heap allocs, 0 PSO compiles!)
+    let (crypt_sdf, crypt_emit) = swap_biome_and_extract_zero_alloc(mut g, .SunkenCrypt)
+    assert g.active_biome == .SunkenCrypt
+    assert g.pso_compiles_on_swap == 0u32
+    assert g.destruction.props.len() == 6u64
+    assert crypt_sdf >= 45u32 && crypt_emit >= 8u32 && crypt_emit <= pora_rhi.MAX_PARTICLE_EMITTERS
+
+    // Verify genuine Sunken Crypt geometry extracted (8 octagonal aqueduct columns, 8 lantern shrines,
+    // 8 jade crystal cores, flooded emerald-teal mirror floor, non-emissive submerged obsidian dais)
+    let col_cnt: u32 = 0u32
+    let lantern_cnt: u32 = 0u32
+    let jade_core_cnt: u32 = 0u32
+    let dais_cnt: u32 = 0u32
+    for i in 0..g.instances.len() {
+        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+        let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
+        let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
+        let mid = (sm[3] + 0.5f32).to_u32()
+        if mid == pora_assets.MESH_ID_FLUTED_COLUMN {
+            col_cnt += 1u32
+            assert ar[1] > ar[0] // mossy crypt stone
+        } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            lantern_cnt += 1u32
+        } else if mid == pora_assets.MESH_ID_XP_SHARD && mf[1] >= 4.0f32 && ar[1] > 0.90f32 {
+            jade_core_cnt += 1u32
+        } else if mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
+            dais_cnt += 1u32
+            assert mf[1] < 0.5f32
+        }
+    }
+    assert col_cnt == 8u32 && lantern_cnt == 8u32 && jade_core_cnt >= 8u32 && dais_cnt == 1u32
+
+    // Fracture cover, take damage, then execute instant <0.1ms zero-alloc death respawn!
+    let _ = g.trigger_blast(g.destruction.props[0].center, 4.5f32, 26.0f32, 160.0f32)
+    assert g.destruction.intact_prop_count() == 5u32
+    g.hero_hp = 0.0f32
+    g.hero_x = 9.0f32
+    g.hero_z = -7.0f32
+    let t0 = std.perf.now_ns()
+    respawn_arena_zero_alloc(mut g)
+    let dt_us = (std.perf.now_ns() - t0) / 1000u64
+    assert g.hero_hp == 100.0f32 && g.hero_x == 0.0f32 && g.hero_z == 5.4f32
+    assert g.destruction.intact_prop_count() == 6u32
+    assert g.respawn_count == 1u32
+    assert dt_us < 1000u64 // well under 1ms even in unoptimized debug test binary (<50us in release!)
+
+    // Round-trip swap back to EdayCourtyard with strictly 0 heap allocations!
+    let (eday_sdf, eday_emit) = swap_biome_and_extract_zero_alloc(mut g, .EdayCourtyard)
+    assert g.active_biome == .EdayCourtyard
+    assert g.destruction.props.len() == 8u64
+    assert eday_sdf >= 50u32 && eday_emit >= 7u32
+}

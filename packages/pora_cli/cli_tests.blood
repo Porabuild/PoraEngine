@@ -157,6 +157,8 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_17_tools_and_persi
         pora_vulkan.NativeVulkan,
         pora_dx12.NativeDx12,
         pora_hot.NativeHotHost,
+        pora_io_native.NativeNvme,
+        pora_jobs.NativeJobs,
     } {
         provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
@@ -167,7 +169,7 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_17_tools_and_persi
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"action\":\"undo\"}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_net_inspect\",\"arguments\":{\"room_code\":\"EDAY-5555\",\"ticks\":60,\"rtt_ms\":80,\"jitter_ms\":15,\"loss_pct\":10}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_load_level\",\"arguments\":{\"biome\":\"sunken_crypt\",\"preset\":\"competitive\"}}}\n")
-            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"crypt_lantern\",\"x\":4.5,\"z\":-4.5,\"yaw_deg\":45,\"material\":\"aether_shard\"}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"crypt_lantern\",\"x\":5.4,\"z\":-2.2,\"yaw_deg\":45,\"material\":\"aether_shard\"}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"fluted_column\",\"x\":99.0,\"z\":0.0}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_export_scene\",\"arguments\":{}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"action\":\"undo\"}}}\n")
@@ -297,28 +299,34 @@ test "sunken_crypt_frame_styling_is_strictly_idempotent_across_60_frames_with_ex
         .Err(_) => { assert(false); return }
     }
     let spec = pora_scene.LevelSpec.default_for_biome(.SunkenCrypt, 2026u64)
-    let mut_cfg = pora_scene.SceneMutationConfig.from_weather(.OvercastRain)
+    let mut_cfg = pora_scene.sunken_crypt_default_mutation()
 
     let _ = pora_cli.apply_level_to_arena_game(mut g, spec, mut_cfg, .CompetitiveEsports, 1280u32, 720u32, .Beauty)
     let col_r_frame1 = 0.0f32
-    let brazier_ok_f1: u32 = 0u32
+    let col_cnt: u32 = 0u32
+    let lantern_cnt: u32 = 0u32
+    let jade_core_cnt: u32 = 0u32
     let dais_ok_f1: u32 = 0u32
     for i in 0..g.instances.len() {
         let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
         let mid = (sm[3] + 0.5f32).to_u32()
         let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
         let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
-        if mid == pora_assets.MESH_ID_FLUTED_COLUMN && col_r_frame1 == 0.0f32 {
-            col_r_frame1 = ar[0]
+        if mid == pora_assets.MESH_ID_FLUTED_COLUMN {
+            if col_r_frame1 == 0.0f32 { col_r_frame1 = ar[0] }
+            assert(ar[1] > ar[0]) // mossy crypt limestone
+            col_cnt += 1u32
         } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
-            assert(ar[1] > 0.90f32 && mf[1] >= 4.0f32)
-            brazier_ok_f1 += 1u32
+            assert(ar[1] > ar[0]) // verdigris bronze shrine
+            lantern_cnt += 1u32
+        } else if mid == pora_assets.MESH_ID_XP_SHARD && mf[1] >= 4.0f32 && ar[1] > 0.90f32 {
+            jade_core_cnt += 1u32
         } else if mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
             assert(mf[1] < 0.5f32 && ar[1] < 0.5f32)
             dais_ok_f1 += 1u32
         }
     }
-    assert(col_r_frame1 > 0.10f32 && brazier_ok_f1 >= 4u32 && dais_ok_f1 >= 1u32)
+    assert(col_r_frame1 > 0.10f32 && col_cnt == 8u32 && lantern_cnt == 8u32 && jade_core_cnt >= 8u32 && dais_ok_f1 == 1u32)
 
     // Repeat 60 frames in a row: persistent static_props must NOT decay!
     for _ in 0..60u64 {
@@ -334,4 +342,15 @@ test "sunken_crypt_frame_styling_is_strictly_idempotent_across_60_frames_with_ex
         }
     }
     assert(col_r_frame61 == col_r_frame1)
+
+    // Verify Wave 7D live NVMe / Respawn / 16km^2 World / Parallel Jobs telemetry in streaming stats
+    provide { pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
+        let st_j = pora_cli.run_streaming_stats_json(15u64)
+        assert(st_j.contains("\"ok\":true"))
+        assert(st_j.contains("\"nvme_page_bytes\":4096"))
+        assert(st_j.contains("\"ppak_verified\":true"))
+        assert(st_j.contains("\"respawn_verified\":true"))
+        assert(st_j.contains("\"world_size_m\":16384"))
+        assert(st_j.contains("\"jobs_deterministic\":true"))
+    }
 }

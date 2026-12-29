@@ -198,7 +198,7 @@ pub fn run_scene_mutate_json_v7(
                 return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
             }
         }
-        let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+        let g_res = try pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, 240u32)
         match move g_res {
             .Err(e) => return "{\"ok\":false,\"error\":\"preview init failed: ${json_escape("$e")}\"}"
             .Ok(g) => {

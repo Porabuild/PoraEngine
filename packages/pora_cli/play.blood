@@ -1057,7 +1057,7 @@ pub fn run_play_with_config(
         .None => return "{\"ok\":false,\"error\":\"unknown --preset/--quality: ${json_escape(cfg.preset)} (expected ultra|competitive)\"}"
     }
     let play_spec = pora_scene.LevelSpec.default_for_biome(active_biome, 2026u64)
-    let play_mut_cfg = pora_scene.SceneMutationConfig.from_weather(active_biome.default_weather())
+    let play_mut_cfg = pora_scene.default_mutation_for_biome(active_biome)
     let use_custom_level = false
     if !cfg.level_path.trim().is_empty() {
         match load_level_spec_from_file(cfg.level_path) {
@@ -1120,11 +1120,12 @@ pub fn run_play_with_config(
     let ws_pkt_buf = Vec.filled<u8>(256u64, 0u8)
     let ws_rx_buf = Vec.filled<u8>(1024u64, 0u8)
 
-    let g_res = try pora_game_survivors.ArenaGame.new(sim_seed, if use_custom_level { play_spec.initial_enemies } else { 260u32 })
+    let g_res = try pora_game_survivors.ArenaGame.new_for_biome(active_biome, sim_seed, if use_custom_level { play_spec.initial_enemies } else { 260u32 })
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
-            if use_custom_level || active_biome != .EdayCourtyard {
+            g.set_quality_preset(active_quality)
+            if use_custom_level {
                 let _ = g.set_mutation(play_mut_cfg)
             }
             let activate = max_frames == 0u64

@@ -1304,11 +1304,6 @@ priv fn cook_vanguard_hero_skinned() -> (GlbScene, pora_math.Vec3, Vec<pora_rhi.
     (sc, nat, skin_w)
 }
 
-priv fn cook_vanguard_hero() -> (GlbScene, pora_math.Vec3) {
-    let (sc, nat, _) = cook_vanguard_hero_skinned()
-    (sc, nat)
-}
-
 /// Asset 4: Central Runic Conduit Obelisk (carved obsidian monolith + bronze collars + split crystal apex)
 priv fn cook_runic_obelisk() -> (GlbScene, pora_math.Vec3) {
     let ob = SculptPart.new("obelisk_obsidian", 0u32, MAT_TAG_BASALT_STONE)
@@ -1457,11 +1452,6 @@ priv fn cook_blight_swarm_skinned() -> (GlbScene, pora_math.Vec3, Vec<pora_rhi.S
     (sc, nat, skin_w)
 }
 
-priv fn cook_blight_swarm() -> (GlbScene, pora_math.Vec3) {
-    let (sc, nat, _) = cook_blight_swarm_skinned()
-    (sc, nat)
-}
-
 /// Asset 7: Magma Brute (massive obsidian juggernaut, curved shoulder horns, spiked siege gauntlets, molten core cracks)
 priv fn cook_magma_brute_skinned() -> (GlbScene, pora_math.Vec3, Vec<pora_rhi.SkinWeightGpu>) {
     let crust = SculptPart.new("brute_obsidian_carapace", 0u32, MAT_TAG_BASALT_STONE)
@@ -1511,11 +1501,6 @@ priv fn cook_magma_brute_skinned() -> (GlbScene, pora_math.Vec3, Vec<pora_rhi.Sk
     mats.push(make_mat("molten_magma", 1.0f32, 0.36f32, 0.06f32, 0.22f32, 0.05f32, 1.0f32, 0.38f32, 0.06f32, MAT_TAG_MOLTEN_MAGMA))
     let (sc, nat) = finalize_cooked_scene("magma_brute", parts, mats)
     (sc, nat, skin_w)
-}
-
-priv fn cook_magma_brute() -> (GlbScene, pora_math.Vec3) {
-    let (sc, nat, _) = cook_magma_brute_skinned()
-    (sc, nat)
 }
 
 /// Asset 8: Broken Gothic Stone Arch (twin buttressed piers + pointed ogival ribs + carved keystone + jagged ruin break)
@@ -1801,16 +1786,13 @@ priv fn cook_banner_standard() -> (GlbScene, pora_math.Vec3) {
     finalize_cooked_scene("war_banner_standard", parts, mats)
 }
 
-/// Builds the cooked multi-primitive `GlbScene` and natural meter scale for any asset ID `0..16`.
-pub fn cook_asset_with_scale(mesh_id: u32) -> (GlbScene, pora_math.Vec3) {
+/// Builds the cooked multi-primitive `GlbScene` and natural meter scale for any static prop asset ID.
+priv fn cook_static_asset_with_scale(mesh_id: u32) -> (GlbScene, pora_math.Vec3) {
     if mesh_id == MESH_ID_COVER_BLOCK { cook_cover_block() }
     else if mesh_id == MESH_ID_FLUTED_COLUMN { cook_fluted_column() }
     else if mesh_id == MESH_ID_PLASMA_ORB { cook_plasma_orb() }
-    else if mesh_id == MESH_ID_VANGUARD_HERO { cook_vanguard_hero() }
     else if mesh_id == MESH_ID_RUNIC_OBELISK { cook_runic_obelisk() }
     else if mesh_id == MESH_ID_COBBLESTONE_FLOOR { cook_cobblestone_floor() }
-    else if mesh_id == MESH_ID_BLIGHT_SWARM { cook_blight_swarm() }
-    else if mesh_id == MESH_ID_MAGMA_BRUTE { cook_magma_brute() }
     else if mesh_id == MESH_ID_GOTHIC_ARCH { cook_gothic_arch() }
     else if mesh_id == MESH_ID_PERIMETER_BATTLEMENT { cook_perimeter_battlement() }
     else if mesh_id == MESH_ID_SKYLINE_SPIRE { cook_skyline_spire() }
@@ -1820,6 +1802,12 @@ pub fn cook_asset_with_scale(mesh_id: u32) -> (GlbScene, pora_math.Vec3) {
     else if mesh_id == MESH_ID_MASONRY_RUIN_WALL { cook_masonry_ruin_wall() }
     else if mesh_id == MESH_ID_XP_SHARD { cook_xp_shard() }
     else { cook_banner_standard() }
+}
+
+/// Builds the cooked multi-primitive `GlbScene` and natural meter scale for any asset ID `0..16`.
+pub fn cook_asset_with_scale(mesh_id: u32) -> (GlbScene, pora_math.Vec3) {
+    let (sc, nat, _) = cook_asset_with_scale_and_skin(mesh_id)
+    (sc, nat)
 }
 
 pub fn cook_asset_scene(mesh_id: u32) -> GlbScene {
@@ -2099,7 +2087,7 @@ pub fn cook_asset_with_scale_and_skin(mesh_id: u32) -> (GlbScene, pora_math.Vec3
     } else if mesh_id == MESH_ID_MAGMA_BRUTE {
         cook_magma_brute_skinned()
     } else {
-        let (sc, nat) = cook_asset_with_scale(mesh_id)
+        let (sc, nat) = cook_static_asset_with_scale(mesh_id)
         (sc, nat, Vec.with_capacity<pora_rhi.SkinWeightGpu>(0u64))
     }
 }

@@ -242,7 +242,7 @@ pub fn run_render_json_v7(
     let canon_mode = diag_mode_canonical_name(mode)
     let mode_id = mode.to_f32().to_u32()
     let seed = if use_custom_level { spec.seed } else { 2026u64 }
-    let g_res = try pora_game_survivors.ArenaGame.new(seed, initial_enemies)
+    let g_res = try pora_game_survivors.ArenaGame.new_for_biome(spec.biome, seed, initial_enemies)
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
@@ -325,7 +325,7 @@ pub fn run_emit_abi_json(out_dir: str) -> str needs { std.sys.Fs } {
     "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"files\":[\"pora_abi_gen.h\",\"pora_abi_gen.metal\",\"pora_abi_gen.wgsl\",\"pora_abi_gen.hlsl\",\"pora_mega_geometry_abi.h\"]}"
 }
 
-pub fn run_streaming_stats_json(ticks: u64) -> str {
+pub fn run_streaming_stats_json(ticks: u64) -> str needs { pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
     let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
@@ -348,7 +348,86 @@ pub fn run_streaming_stats_json(ticks: u64) -> str {
             }
             let svt_m = g.svt_atlas.metrics()
             let max_stretch = if g.banners.len() > 0u64 { g.banners[0].max_stretch_ratio() } else { 0.0f32 }
-            "{\"ok\":true,\"ticks\":$ticks,\"svt_total_tiles\":${g.svt_atlas.pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${svt_m.physical_vram_bytes},\"svt_max_vram_bytes\":${g.svt_atlas.pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_atlas.pager.max_dma_bytes_per_frame},\"svt_avg_mip_blend\":${svt_m.avg_mip_blend},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mesh_pool_count\":${g.catalog.pool.mesh_count()},\"mesh_pool_tris\":${g.catalog.total_triangles},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()}}"
+
+            // Wave 7D Live Telemetry: NVMe Direct-Drive .ppak + <0.1ms RespawnSnapshotRing + 16kmx16km WorldPartition + Work-Stealing JobPool
+            let nvme_backend = pora_io_native.nvme_backend_name()
+            let nvme_page = pora_io_native.nvme_page_size()
+            let ppak_read_us: u64 = 0u64
+            let ppak_ok = false
+            let pb = pora_io.PpakBuilder.new()
+            let payload = Vec.filled<u8>(8192u64, 0x5Au8)
+            for pi in 0..payload.len() { payload[pi] = ((pi * 31u64 + 7u64) & 0xFFu64).to_u8() }
+            if (try pb.add_asset("stream_probe", payload.view_of(), true)).is_ok() {
+                if (try pb.build()) is .Ok(pack_bytes) {
+                    let tmp_p = pora_io_native.nvme_temp_path("pora_cli_stream_probe.ppak")
+                    if (try pora_io_native.write_ppak_file(tmp_p, pack_bytes.view_of())).is_ok() {
+                        if (try pora_io_native.NvmeFile.open(tmp_p)) is .Ok(nf) {
+                            defer nf.close()
+                            let t_nv0 = std.perf.now_ns()
+                            let toc_opt: Option<(pora_io.PpakHeader, Vec<u8>)> = try nf.load_ppak_toc()
+                            if toc_opt is .Some((hdr, dir_bytes)) {
+                                let raw_buf = Vec.filled<u8>(16384u64, 0u8)
+                                let out_buf = Vec.filled<u8>(8192u64, 0u8)
+                                let aid = pora_io.asset_id_from_name("stream_probe")
+                                let st_opt: Option<(u64, u64)> = try nf.stream_ppak_asset_into(hdr, dir_bytes.view_of(), aid, mut raw_buf.slice_mut(0u64, 16384u64), mut out_buf.slice_mut(0u64, 8192u64))
+                                if st_opt is .Some((got_n, _)) {
+                                    ppak_ok = got_n == 8192u64 && out_buf[0] == payload[0] && out_buf[8191] == payload[8191]
+                                }
+                            }
+                            ppak_read_us = (std.perf.now_ns() - t_nv0) / 1000u64
+                        }
+                        let _ = pora_io_native.remove_ppak_file(tmp_p)
+                    }
+                }
+            }
+
+            // Instant <0.1ms zero-alloc death respawn checkpoint round-trip
+            let ring = pora_io.RespawnSnapshotRing.new(4u64)
+            let snap_st = pora_io.RespawnWorldState.new_preallocated(0u32, 2026u64)
+            snap_st.tick = 120u32; snap_st.hero_hp = 100.0f32; snap_st.hero_z = 5.4f32
+            let _ = ring.capture(snap_st)
+            snap_st.hero_hp = 0.0f32
+            let t_rs0 = std.perf.now_ns()
+            let rs_ok = ring.restore_latest(mut snap_st)
+            let respawn_us = (std.perf.now_ns() - t_rs0) / 1000u64
+
+            // 16km x 16km (256 km^2) 64-bit Large-World Partition & 4-Ring HLOD traversal
+            let wp = pora_world.WorldPartition.new(2026u64)
+            let cam_p = pora_world.WorldPos64.from_f64(4200.0f64, 14.0f64, -3100.0f64)
+            let t_wp0 = std.perf.now_ns()
+            let wp_st = wp.tick(cam_p, pora_math.Vec3.new(12.0f32, 0.0f32, -8.0f32), pora_math.Vec2.new(0.0f32, -1.0f32), 1.0f32 / 60.0f32)
+            let world_tick_us = (std.perf.now_ns() - t_wp0) / 1000u64
+
+            // Lock-free work-stealing parallel job pool probe (min(cores, 4))
+            let hw_cores = pora_jobs.hw_core_count()
+            let workers = pora_jobs.default_thread_count()
+            let jobs_us: u64 = 0u64
+            let jobs_ok = false
+            if (try pora_jobs.JobPool.create_default()) is .Ok(jpool) {
+                defer jpool.destroy()
+                let jin = Vec.with_capacity<pora_jobs.JobEntityIn>(512u64)
+                for ji in 0..512u32 {
+                    let px = (ji % 32u32).to_f32() - 16.0f32
+                    let pz = (ji / 32u32).to_f32() - 8.0f32
+                    jin.push(pora_jobs.JobEntityIn {
+                        px, py: 0.0f32, pz, yaw: 0.0f32,
+                        target_x: px + 0.5f32, target_y: 1.2f32, target_z: pz - 0.5f32,
+                        anim_phase: ji.to_f32() * 0.1f32, scale: 1.0f32,
+                        bound_radius: 1.0f32, lod_bias: 0.0f32, entity_id: ji,
+                    })
+                }
+                let jout = Vec.filled<pora_jobs.JobInstanceOut>(512u64, pora_jobs.JobInstanceOut.zeroed())
+                let jparams = pora_jobs.JobFrameParams {
+                    cam_x: 0.0f32, cam_y: 14.0f32, cam_z: 18.0f32, time_s: 1.5f32,
+                    fwd_x: 0.0f32, fwd_y: -0.5f32, fwd_z: -0.866f32, cos_half_fov: 0.5f32,
+                    max_dist: 80.0f32, ik_iterations: 4u32, pad0: 0u32, pad1: 0u32,
+                }
+                let jst = jpool.parallel_transform_cull_ik(jin.view_of(), mut jout.slice_mut(0u64, 512u64), jparams, 64u32)
+                jobs_us = jst.elapsed_us
+                jobs_ok = jst.items_processed == 512u32
+            }
+
+            "{\"ok\":true,\"ticks\":$ticks,\"svt_total_tiles\":${g.svt_atlas.pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${svt_m.physical_vram_bytes},\"svt_max_vram_bytes\":${g.svt_atlas.pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_atlas.pager.max_dma_bytes_per_frame},\"svt_avg_mip_blend\":${svt_m.avg_mip_blend},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mesh_pool_count\":${g.catalog.pool.mesh_count()},\"mesh_pool_tris\":${g.catalog.total_triangles},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()},\"nvme_backend\":\"${json_escape(nvme_backend)}\",\"nvme_page_bytes\":$nvme_page,\"ppak_verified\":${if ppak_ok { "true" } else { "false" }},\"ppak_read_us\":$ppak_read_us,\"respawn_verified\":${if rs_ok { "true" } else { "false" }},\"respawn_us\":$respawn_us,\"world_size_m\":16384,\"world_logical_props\":${wp.total_logical_props},\"world_tick_us\":$world_tick_us,\"world_visible_draws\":${wp_st.active_draw_instances},\"world_origin_rebased\":${if wp_st.rebased_this_tick { "true" } else { "false" }},\"jobs_hw_cores\":$hw_cores,\"jobs_workers\":$workers,\"jobs_parallel_us\":$jobs_us,\"jobs_deterministic\":${if jobs_ok { "true" } else { "false" }}}"
         }
     }
 }
@@ -411,7 +490,7 @@ priv fn split_4_modes(csv: str) -> GridLabels {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket } {
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
         let args = std.os.args()
         if args.len() == 0u64 {
             let _ = write_line("Pora Engine CLI v0.7.0 — commands: lint | playtest [ticks] [enemies] | render [out.png] [w] [h] [mode:0..10|beauty..rt] [ticks] [auto|metal|vulkan|dx12] [--biome eday_courtyard|sunken_crypt] [--preset ultra|competitive] [--level path.json] | capture-grid [out.png] [w] [h] [m0,m1,m2,m3] [ticks] [backend] | perf [frames] [w] [h] [mode] [backend] [--biome ...] [--preset ultra|competitive] | shader-check [shader] [targets] | query-spatial [radius|frustum] [radius_m] [filter] | mutate [weather] [out.png] [w] [h] [mode] [backend] | net-inspect [room] [ticks] [rtt_ms] [jitter_ms] [loss_pct] [transport] | compare <ref.png> <after.png> [profile] [out_dir] | sequence [dir] [frames] | play [w] [h] [max_frames] [mode] [--backend auto|metal|vulkan|dx12] [--biome eday_courtyard|sunken_crypt] [--preset ultra|competitive] [--level path.json] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787/ws] [--coop-script soak_v1] [--coop-ticks N] [--capture-out out.png] [--stats-out stats.json] | emit-abi [dir] | reload [ticks] | mcp")
@@ -445,7 +524,7 @@ pub fn main() -> u8 {
                 }
             }
             let spec = pora_scene.LevelSpec.default_for_biome(biome, 2026u64)
-            let mut_cfg = pora_scene.SceneMutationConfig.from_weather(biome.default_weather())
+            let mut_cfg = pora_scene.default_mutation_for_biome(biome)
             let use_custom = false
             if !rcfg.level_path.trim().is_empty() {
                 match load_level_spec_from_file(rcfg.level_path) {

@@ -216,6 +216,48 @@ priv fn float_to_u8(v: f32) -> u8 {
     (c * 255.0f32 + 0.5f32).to_u8()
 }
 
+/// Shared 6-material procedural grid helpers (100% bit-identical to inline formulas, shared by
+/// both `sample_material_height_masks` and `sample_procedural_svt_rgba` to keep WASM32 compact).
+priv fn staggered_grid_edge(
+    u: f32, v: f32, cols: f32, rows: f32, ex_mul: f32, ey_mul: f32,
+) -> (i32, i32, f32) {
+    let gy = v * rows
+    let row_i = floor_i32(gy)
+    let gx = u * cols + (if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 })
+    let col_i = floor_i32(gx)
+    let fx = gx - col_i.to_f32()
+    let fy = gy - row_i.to_f32()
+    let ex = std.f32.min(fx, 1.0f32 - fx)
+    let ey = std.f32.min(fy, 1.0f32 - fy)
+    (col_i, row_i, std.f32.min(ex * ex_mul, ey * ey_mul))
+}
+
+priv fn ceramite_panel_grid(u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let px = u * 2.0f32
+    let py = v * 2.0f32
+    let fx = px - floor_i32(px).to_f32()
+    let fy = py - floor_i32(py).to_f32()
+    let edge = std.f32.min(std.f32.min(fx, 1.0f32 - fx), std.f32.min(fy, 1.0f32 - fy))
+    let seam = std.f32.clamp((edge - 0.022f32) / 0.036f32, 0.0f32, 1.0f32)
+    (fx, fy, edge, seam)
+}
+
+priv fn magma_crack_fields(u: f32, v: f32) -> (f32, f32) {
+    let n1 = fbm_2d(u * 6.0f32, v * 6.0f32, 701u32)
+    let n2 = fbm_2d(u * 14.0f32 + 4.3f32, v * 14.0f32 + 9.1f32, 719u32)
+    let ridge = 1.0f32 - std.f32.abs(n1 * 2.0f32 - 1.0f32)
+    let crack = std.f32.clamp((ridge - 0.70f32) * 4.2f32, 0.0f32, 1.0f32)
+    (n2, crack)
+}
+
+priv fn cloth_base_fields(u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let warp = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 32.0f32)
+    let weft = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 32.0f32)
+    let grime = fbm_2d(u * 5.0f32, v * 5.0f32, 809u32)
+    let border = if u < 0.10f32 || u > 0.90f32 { 1.0f32 } else { 0.0f32 }
+    (warp, weft, grime, border)
+}
+
 /// Evaluates deterministic high-detail procedural height + surface masks for any E-Day material.
 /// Returns `(height, cavity_soot [0..1], wear_moss_delta [0..1, 0.5=neutral], puddle_flatness [0..1])`.
 priv fn sample_material_height_masks(
@@ -225,135 +267,71 @@ priv fn sample_material_height_masks(
     v: f32,
 ) -> (f32, f32, f32, f32) {
     if asset_id == SVT_ASSET_WET_BASALT {
-        // Carved staggered basalt flagstones with steep beveled mortar grooves + flat mirror puddles
-        let gy = v * 6.0f32
-        let row_i = floor_i32(gy)
-        let row_off = if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 }
-        let gx = u * 3.0f32 + row_off
-        let col_i = floor_i32(gx)
-        let fx = gx - col_i.to_f32()
-        let fy = gy - row_i.to_f32()
-
-        let edge_x = std.f32.min(fx, 1.0f32 - fx)
-        let edge_y = std.f32.min(fy, 1.0f32 - fy)
-        let edge_d = std.f32.min(edge_x * 1.45f32, edge_y)
-        // Steep flagstone bevel profile (0 in deep mortar trench, ramping cleanly up to 0.85 crown)
+        let (col_i, row_i, edge_d) = staggered_grid_edge(u, v, 3.0f32, 6.0f32, 1.45f32, 1.0f32)
         let bevel = std.f32.clamp((edge_d - 0.032f32) / 0.085f32, 0.0f32, 1.0f32)
         let crown = bevel * bevel * (3.0f32 - 2.0f32 * bevel)
         let block_h = 0.78f32 + 0.16f32 * hash2_f32(col_i, row_i, 101u32)
         let grain = fbm_2d(u * 18.0f32, v * 18.0f32, 211u32)
-        let puddle_n = fbm_2d(u * 2.6f32 + 3.1f32, v * 2.6f32 + 7.4f32, 307u32)
-        let puddle = std.f32.clamp((puddle_n - 0.52f32) * 4.4f32, 0.0f32, 1.0f32)
-
-        // Damp moss clings along mortar joints outside flooded puddles
+        let puddle = std.f32.clamp((fbm_2d(u * 2.6f32 + 3.1f32, v * 2.6f32 + 7.4f32, 307u32) - 0.52f32) * 4.4f32, 0.0f32, 1.0f32)
         let moss_n = fbm_2d(u * 9.5f32 + 2.7f32, v * 9.5f32 + 5.1f32, 349u32)
-        let crevice = 1.0f32 - crown
-        let moss = std.f32.clamp(crevice * (0.45f32 + moss_n * 0.85f32) * (1.0f32 - puddle * 0.7f32), 0.0f32, 1.0f32)
-        // Burnished stone bevel highlight on raised flagstone shoulders
+        let moss = std.f32.clamp((1.0f32 - crown) * (0.45f32 + moss_n * 0.85f32) * (1.0f32 - puddle * 0.7f32), 0.0f32, 1.0f32)
         let edge_wear = std.f32.clamp((1.0f32 - std.f32.abs(bevel - 0.72f32) * 4.5f32), 0.0f32, 1.0f32) * 0.25f32
-
         let raw_h = crown * block_h + (grain - 0.5f32) * 0.16f32 * mip_atten * crown
-        // Water fills puddles flat so SSR reflections stay crisp and mirror-like!
         let h = std.f32.lerp(raw_h, 0.82f32, puddle)
         let cavity = std.f32.clamp(std.f32.lerp(0.20f32, 0.96f32, crown) * std.f32.lerp(1.0f32, 0.84f32, puddle), 0.15f32, 1.0f32)
-        // wear_delta: < 0.5 = rough damp moss, 0.5 = neutral, > 0.5 = smooth wet puddle / burnished bevel
         let wear_delta = std.f32.clamp(0.50f32 - moss * 0.34f32 + edge_wear * 0.24f32 + puddle * 0.44f32, 0.04f32, 0.98f32)
         (h, cavity, wear_delta, puddle)
     } else if asset_id == SVT_ASSET_WEATHERED_LIMESTONE {
-        // War-scarred fluted Gothic ashlar blocks with deep mortar grooves, spalling pits, soot streaks & moss
-        let gy = v * 4.0f32
-        let row_i = floor_i32(gy)
-        let gx = u * 2.0f32 + (if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 })
-        let col_i = floor_i32(gx)
-        let fx = gx - col_i.to_f32()
-        let fy = gy - row_i.to_f32()
-
-        let edge_x = std.f32.min(fx, 1.0f32 - fx)
-        let edge_y = std.f32.min(fy, 1.0f32 - fy)
-        let edge_d = std.f32.min(edge_x, edge_y * 1.25f32)
+        let (col_i, row_i, edge_d) = staggered_grid_edge(u, v, 2.0f32, 4.0f32, 1.0f32, 1.25f32)
         let bevel = std.f32.clamp((edge_d - 0.024f32) / 0.068f32, 0.0f32, 1.0f32)
         let ashlar = bevel * bevel * (3.0f32 - 2.0f32 * bevel)
-
-        // Vertical architectural fluting + chipped stone spalling pits
         let flute = (0.5f32 + 0.5f32 * std.f32.cos(u * std.f32.TAU * 8.0f32)) * 0.14f32
         let grain = fbm_2d(u * 16.0f32, v * 16.0f32, 419u32)
-        let pit_n = fbm_2d(u * 11.0f32 + 6.2f32, v * 11.0f32 + 1.8f32, 443u32)
-        let pit = std.f32.clamp((0.36f32 - pit_n) * 3.8f32, 0.0f32, 1.0f32)
-
-        // Anisotropic vertical charcoal soot streaks & rain-runoff stains
-        let soot_n = fbm_2d(u * 8.5f32 + 1.3f32, v * 2.1f32 + 4.9f32, 431u32)
-        let soot_streak = std.f32.clamp((0.54f32 - soot_n) * 2.4f32, 0.0f32, 0.72f32)
-
-        // Damp olive-charcoal cathedral moss tucked into mortar ledges & pitted cavities
+        let pit = std.f32.clamp((0.36f32 - fbm_2d(u * 11.0f32 + 6.2f32, v * 11.0f32 + 1.8f32, 443u32)) * 3.8f32, 0.0f32, 1.0f32)
+        let soot_streak = std.f32.clamp((0.54f32 - fbm_2d(u * 8.5f32 + 1.3f32, v * 2.1f32 + 4.9f32, 431u32)) * 2.4f32, 0.0f32, 0.72f32)
         let moss_n = fbm_2d(u * 7.0f32 + 9.1f32, v * 7.0f32 + 3.4f32, 467u32)
         let moss = std.f32.clamp(((1.0f32 - ashlar) * 0.90f32 + pit * 0.55f32) * (0.40f32 + moss_n * 0.90f32), 0.0f32, 1.0f32)
-        // Chipped pale chamfer edge-wear along ashlar corners
         let corner_wear = std.f32.clamp(1.0f32 - std.f32.abs(bevel - 0.78f32) * 5.0f32, 0.0f32, 1.0f32)
-
         let blk_h = 0.80f32 + 0.14f32 * hash2_f32(col_i, row_i, 409u32)
         let h = ashlar * (blk_h + flute - pit * 0.34f32) + (grain - 0.5f32) * 0.22f32 * mip_atten
         let cavity = std.f32.clamp(
             std.f32.lerp(0.16f32, 0.96f32, ashlar) * (1.0f32 - soot_streak * 0.58f32) * (1.0f32 - pit * 0.42f32),
-            0.12f32,
-            1.0f32,
+            0.12f32, 1.0f32,
         )
         let wear_delta = std.f32.clamp(0.50f32 - moss * 0.38f32 + corner_wear * 0.30f32, 0.06f32, 0.92f32)
         (h, cavity, wear_delta, 0.0f32)
     } else if asset_id == SVT_ASSET_TARNISHED_BRONZE {
-        // Hammered forged bronze & iron with embossed gothic ridge bands + directional brush grooves
         let brush = fbm_2d(u * 26.0f32, v * 5.5f32, 503u32)
         let hammer = value_noise_2d(u * 14.0f32, v * 14.0f32, 541u32)
         let band_v = v * 3.0f32
         let bfv = band_v - floor_i32(band_v).to_f32()
         let emboss = std.f32.clamp(1.0f32 - std.f32.abs(bfv - 0.5f32) * 7.5f32, 0.0f32, 1.0f32)
-        let patina = fbm_2d(u * 5.5f32, v * 5.5f32, 521u32)
-        let verdigris = std.f32.clamp((patina - 0.60f32) * 3.4f32, 0.0f32, 0.72f32)
-
+        let verdigris = std.f32.clamp((fbm_2d(u * 5.5f32, v * 5.5f32, 521u32) - 0.60f32) * 3.4f32, 0.0f32, 0.72f32)
         let h = 0.48f32 + emboss * 0.34f32 + (hammer - 0.5f32) * 0.22f32 * mip_atten + (brush - 0.5f32) * 0.14f32 * mip_atten
         let cavity = std.f32.clamp(0.52f32 + emboss * 0.44f32 - verdigris * 0.36f32 + (hammer - 0.5f32) * 0.20f32, 0.22f32, 1.0f32)
         let wear_delta = std.f32.clamp(0.54f32 + emboss * 0.36f32 - verdigris * 0.42f32, 0.08f32, 0.96f32)
         (h, cavity, wear_delta, 0.0f32)
     } else if asset_id == SVT_ASSET_CERAMITE_ARMOR {
-        // Dark gunmetal-slate tactical ceramite armor plates: crisp panel seams, rivets, battle scratches
-        let px = u * 2.0f32
-        let py = v * 2.0f32
-        let fx = px - floor_i32(px).to_f32()
-        let fy = py - floor_i32(py).to_f32()
-        let edge = std.f32.min(std.f32.min(fx, 1.0f32 - fx), std.f32.min(fy, 1.0f32 - fy))
-        let seam = std.f32.clamp((edge - 0.022f32) / 0.036f32, 0.0f32, 1.0f32)
+        let (fx, fy, edge, seam) = ceramite_panel_grid(u, v)
         let panel = seam * seam * (3.0f32 - 2.0f32 * seam)
-        // Corner rivets inset at (0.12, 0.12) of each panel corner
         let rx = std.f32.min(std.f32.abs(fx - 0.12f32), std.f32.abs(fx - 0.88f32))
         let ry = std.f32.min(std.f32.abs(fy - 0.12f32), std.f32.abs(fy - 0.88f32))
-        let rd = std.f32.sqrt(rx * rx + ry * ry)
-        let rivet = std.f32.clamp((0.048f32 - rd) / 0.032f32, 0.0f32, 1.0f32)
-        // Diagonal micro-scratches & carbon scorch
+        let rivet = std.f32.clamp((0.048f32 - std.f32.sqrt(rx * rx + ry * ry)) / 0.032f32, 0.0f32, 1.0f32)
         let scratch = fbm_2d((u + v) * 24.0f32, (u - v) * 6.0f32, 607u32)
         let edge_wear = std.f32.clamp((0.095f32 - edge) / 0.065f32, 0.0f32, 1.0f32) * panel
-
         let h = panel * 0.78f32 + rivet * 0.22f32 + (scratch - 0.5f32) * 0.10f32 * mip_atten
         let cavity = std.f32.clamp(std.f32.lerp(0.20f32, 0.96f32, panel) * (1.0f32 - (1.0f32 - scratch) * 0.14f32), 0.18f32, 1.0f32)
         let wear_delta = std.f32.clamp(0.56f32 + edge_wear * 0.38f32 + rivet * 0.24f32 - (1.0f32 - panel) * 0.28f32, 0.14f32, 0.98f32)
         (h, cavity, wear_delta, 0.0f32)
     } else if asset_id == SVT_ASSET_MOLTEN_MAGMA {
-        // Jagged volcanic obsidian crust ridges bordering deep incandescent magma fissures
-        let n1 = fbm_2d(u * 6.0f32, v * 6.0f32, 701u32)
-        let n2 = fbm_2d(u * 14.0f32 + 4.3f32, v * 14.0f32 + 9.1f32, 719u32)
-        let ridge = 1.0f32 - std.f32.abs(n1 * 2.0f32 - 1.0f32)
-        let crack = std.f32.clamp((ridge - 0.70f32) * 4.2f32, 0.0f32, 1.0f32)
-        let crust = 1.0f32 - crack
-        let h = crust * (0.68f32 + n2 * 0.32f32 * mip_atten) + crack * 0.12f32
+        let (n2, crack) = magma_crack_fields(u, v)
+        let h = (1.0f32 - crack) * (0.68f32 + n2 * 0.32f32 * mip_atten) + crack * 0.12f32
         let cavity = std.f32.clamp(std.f32.lerp(0.32f32 + n2 * 0.56f32, 1.0f32, crack), 0.24f32, 1.0f32)
         let wear_delta = std.f32.clamp(std.f32.lerp(0.34f32 + n2 * 0.44f32, 0.88f32, crack), 0.14f32, 0.96f32)
         (h, cavity, wear_delta, 0.0f32)
     } else {
-        // Tattered crimson cathedral banner cloth: crisp warp/weft thread weave + embroidered hem
-        let warp = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 32.0f32)
-        let weft = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 32.0f32)
+        let (warp, weft, grime, border) = cloth_base_fields(u, v)
         let fold = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 3.0f32 + v * 4.2f32)
-        let grime = fbm_2d(u * 5.0f32, v * 5.0f32, 809u32)
-        let border = if u < 0.10f32 || u > 0.90f32 { 1.0f32 } else { 0.0f32 }
-
         let h = 0.40f32 + fold * 0.26f32 + (warp * 0.5f32 + weft * 0.5f32) * 0.22f32 * mip_atten + border * 0.14f32
         let cavity = std.f32.clamp((0.46f32 + fold * 0.36f32 + warp * 0.14f32) * std.f32.lerp(0.68f32, 1.0f32, grime), 0.28f32, 1.0f32)
         let wear_delta = std.f32.clamp(std.f32.lerp(0.28f32 + grime * 0.12f32, 0.72f32, border), 0.18f32, 0.85f32)
@@ -376,50 +354,26 @@ pub fn sample_procedural_svt_rgba(
     let rough = 0.65f32
 
     if asset_id == SVT_ASSET_WET_BASALT {
-        // Staggered weathered dark basalt cobblestones with dark mortar seams, crevice moss & glossy puddles
-        let gy = v * 6.0f32
-        let row_i = floor_i32(gy)
-        let row_off = if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 }
-        let gx = u * 3.0f32 + row_off
-        let col_i = floor_i32(gx)
-        let fx = gx - col_i.to_f32()
-        let fy = gy - row_i.to_f32()
-
-        let edge_x = std.f32.min(fx, 1.0f32 - fx)
-        let edge_y = std.f32.min(fy, 1.0f32 - fy)
-        let edge_d = std.f32.min(edge_x * 1.45f32, edge_y)
+        let (col_i, row_i, edge_d) = staggered_grid_edge(u, v, 3.0f32, 6.0f32, 1.45f32, 1.0f32)
         let seam = std.f32.clamp((edge_d - 0.036f32) / 0.068f32, 0.0f32, 1.0f32)
-
         let block_var = hash2_f32(col_i, row_i, 101u32)
         let grain = fbm_2d(u * 16.0f32, v * 16.0f32, 211u32)
-        let puddle_n = fbm_2d(u * 2.6f32 + 3.1f32, v * 2.6f32 + 7.4f32, 307u32)
-        let puddle = std.f32.clamp((puddle_n - 0.52f32) * 4.4f32, 0.0f32, 1.0f32)
+        let puddle = std.f32.clamp((fbm_2d(u * 2.6f32 + 3.1f32, v * 2.6f32 + 7.4f32, 307u32) - 0.52f32) * 4.4f32, 0.0f32, 1.0f32)
         let moss = std.f32.clamp((1.0f32 - seam) * fbm_2d(u * 9.5f32 + 2.7f32, v * 9.5f32 + 5.1f32, 349u32) * (1.0f32 - puddle * 0.7f32), 0.0f32, 0.75f32)
-
         let base_v = (0.125f32 + 0.085f32 * block_var + (grain - 0.5f32) * 0.085f32 * mip_atten) * std.f32.lerp(0.32f32, 1.0f32, seam)
         let wet_darken = std.f32.lerp(1.0f32, 0.64f32, puddle)
         r = std.f32.lerp(base_v * 0.90f32 * wet_darken, 0.075f32, moss * 0.55f32)
         g = std.f32.lerp(base_v * 0.96f32 * wet_darken, 0.125f32, moss * 0.55f32)
         b = std.f32.lerp(base_v * 1.14f32 * wet_darken, 0.070f32, moss * 0.55f32)
-        let dry_rough = std.f32.lerp(0.92f32, 0.54f32 + grain * 0.18f32, seam)
-        rough = std.f32.lerp(dry_rough, 0.06f32, puddle)
+        rough = std.f32.lerp(std.f32.lerp(0.92f32, 0.54f32 + grain * 0.18f32, seam), 0.06f32, puddle)
     } else if asset_id == SVT_ASSET_WEATHERED_LIMESTONE {
-        // War-scarred Gothic ashlar masonry: deep mortar, vertical charcoal soot, chipped wear & damp olive moss
-        let gy = v * 4.0f32
-        let row_i = floor_i32(gy)
-        let gx = u * 2.0f32 + (if (row_i & 1) != 0 { 0.5f32 } else { 0.0f32 })
-        let col_i = floor_i32(gx)
-        let fx = gx - col_i.to_f32()
-        let fy = gy - row_i.to_f32()
-        let edge_d = std.f32.min(std.f32.min(fx, 1.0f32 - fx), std.f32.min(fy, 1.0f32 - fy) * 1.25f32)
+        let (col_i, row_i, edge_d) = staggered_grid_edge(u, v, 2.0f32, 4.0f32, 1.0f32, 1.25f32)
         let seam = std.f32.clamp((edge_d - 0.026f32) / 0.056f32, 0.0f32, 1.0f32)
         let blk = hash2_f32(col_i, row_i, 409u32)
         let grain = fbm_2d(u * 15.0f32, v * 15.0f32, 419u32)
         let soot = fbm_2d(u * 8.5f32 + 1.3f32, v * 2.1f32 + 4.9f32, 431u32)
-        let moss_n = fbm_2d(u * 7.0f32 + 9.1f32, v * 7.0f32 + 3.4f32, 467u32)
-        let moss = std.f32.clamp((1.0f32 - seam) * (0.45f32 + moss_n * 0.85f32), 0.0f32, 0.72f32)
+        let moss = std.f32.clamp((1.0f32 - seam) * (0.45f32 + fbm_2d(u * 7.0f32 + 9.1f32, v * 7.0f32 + 3.4f32, 467u32) * 0.85f32), 0.0f32, 0.72f32)
         let wear = std.f32.clamp(1.0f32 - std.f32.abs(seam - 0.80f32) * 5.0f32, 0.0f32, 1.0f32)
-
         let tone = (0.27f32 + 0.11f32 * blk + (grain - 0.5f32) * 0.11f32 * mip_atten + wear * 0.06f32)
             * std.f32.lerp(0.32f32, 1.0f32, seam)
             * std.f32.lerp(0.58f32, 1.0f32, soot)
@@ -428,25 +382,14 @@ pub fn sample_procedural_svt_rgba(
         b = std.f32.lerp(tone * 0.94f32, 0.095f32, moss * 0.50f32)
         rough = std.f32.lerp(0.95f32, 0.72f32 + grain * 0.18f32 - wear * 0.12f32, seam)
     } else if asset_id == SVT_ASSET_TARNISHED_BRONZE {
-        // Hammered forged bronze/iron with directional brush grain & aged verdigris recesses
         let brush = fbm_2d(u * 24.0f32, v * 5.0f32, 503u32)
-        let patina = fbm_2d(u * 5.5f32, v * 5.5f32, 521u32)
-        let verdigris = std.f32.clamp((patina - 0.60f32) * 3.4f32, 0.0f32, 0.58f32)
-        let br_r = 0.60f32 + (brush - 0.5f32) * 0.18f32 * mip_atten
-        let br_g = 0.43f32 + (brush - 0.5f32) * 0.14f32 * mip_atten
-        let br_b = 0.20f32 + (brush - 0.5f32) * 0.08f32 * mip_atten
-        r = std.f32.lerp(br_r, 0.16f32, verdigris)
-        g = std.f32.lerp(br_g, 0.34f32, verdigris)
-        b = std.f32.lerp(br_b, 0.28f32, verdigris)
+        let verdigris = std.f32.clamp((fbm_2d(u * 5.5f32, v * 5.5f32, 521u32) - 0.60f32) * 3.4f32, 0.0f32, 0.58f32)
+        r = std.f32.lerp(0.60f32 + (brush - 0.5f32) * 0.18f32 * mip_atten, 0.16f32, verdigris)
+        g = std.f32.lerp(0.43f32 + (brush - 0.5f32) * 0.14f32 * mip_atten, 0.34f32, verdigris)
+        b = std.f32.lerp(0.20f32 + (brush - 0.5f32) * 0.08f32 * mip_atten, 0.28f32, verdigris)
         rough = std.f32.lerp(0.26f32 + brush * 0.16f32, 0.78f32, verdigris)
     } else if asset_id == SVT_ASSET_CERAMITE_ARMOR {
-        // Dark gunmetal-slate tactical ceramite armor plate with panel seams & bright metallic edge wear
-        let px = u * 2.0f32
-        let py = v * 2.0f32
-        let fx = px - floor_i32(px).to_f32()
-        let fy = py - floor_i32(py).to_f32()
-        let edge = std.f32.min(std.f32.min(fx, 1.0f32 - fx), std.f32.min(fy, 1.0f32 - fy))
-        let seam = std.f32.clamp((edge - 0.022f32) / 0.036f32, 0.0f32, 1.0f32)
+        let (_, _, edge, seam) = ceramite_panel_grid(u, v)
         let wear = std.f32.clamp((0.090f32 - edge) / 0.062f32, 0.0f32, 1.0f32) * seam
         let micro = fbm_2d(u * 20.0f32, v * 20.0f32, 607u32)
         let c = std.f32.lerp(0.26f32, 1.0f32, seam)
@@ -455,11 +398,7 @@ pub fn sample_procedural_svt_rgba(
         b = (0.150f32 + wear * 0.25f32 + (micro - 0.5f32) * 0.055f32 * mip_atten) * c
         rough = std.f32.lerp(0.70f32, 0.26f32 - wear * 0.12f32 + micro * 0.08f32, seam)
     } else if asset_id == SVT_ASSET_MOLTEN_MAGMA {
-        // Cracked volcanic obsidian crust with incandescent molten magma fissures
-        let n1 = fbm_2d(u * 6.0f32, v * 6.0f32, 701u32)
-        let n2 = fbm_2d(u * 14.0f32 + 4.3f32, v * 14.0f32 + 9.1f32, 719u32)
-        let ridge = 1.0f32 - std.f32.abs(n1 * 2.0f32 - 1.0f32)
-        let crack = std.f32.clamp((ridge - 0.70f32) * 4.2f32, 0.0f32, 1.0f32)
+        let (n2, crack) = magma_crack_fields(u, v)
         let hot = crack * crack
         let crust = 0.08f32 + n2 * 0.07f32
         r = std.f32.lerp(crust * 1.1f32, 1.0f32, hot)
@@ -467,18 +406,12 @@ pub fn sample_procedural_svt_rgba(
         b = std.f32.lerp(crust * 0.90f32, 0.08f32, hot)
         rough = std.f32.lerp(0.72f32, 0.14f32, hot)
     } else {
-        // Tattered crimson cathedral banner cloth: woven warp/weft micro-threads + gold heraldic border
-        let warp = 0.5f32 + 0.5f32 * std.f32.sin(u * std.f32.TAU * 32.0f32)
-        let weft = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 32.0f32)
+        let (warp, weft, grime, border) = cloth_base_fields(u, v)
         let weave = (warp * 0.5f32 + weft * 0.5f32 - 0.5f32) * 0.12f32 * mip_atten
-        let grime = fbm_2d(u * 5.0f32, v * 5.0f32, 809u32)
-        let border = if u < 0.10f32 || u > 0.90f32 { 1.0f32 } else { 0.0f32 }
-        let cr_r = (0.50f32 + weave) * std.f32.lerp(0.68f32, 1.05f32, grime)
-        let cr_g = (0.09f32 + weave * 0.25f32) * std.f32.lerp(0.68f32, 1.05f32, grime)
-        let cr_b = (0.11f32 + weave * 0.25f32) * std.f32.lerp(0.68f32, 1.05f32, grime)
-        r = std.f32.lerp(cr_r, 0.72f32, border)
-        g = std.f32.lerp(cr_g, 0.54f32, border)
-        b = std.f32.lerp(cr_b, 0.22f32, border)
+        let gmul = std.f32.lerp(0.68f32, 1.05f32, grime)
+        r = std.f32.lerp((0.50f32 + weave) * gmul, 0.72f32, border)
+        g = std.f32.lerp((0.09f32 + weave * 0.25f32) * gmul, 0.54f32, border)
+        b = std.f32.lerp((0.11f32 + weave * 0.25f32) * gmul, 0.22f32, border)
         rough = std.f32.lerp(0.86f32, 0.34f32, border)
     }
 

@@ -115,8 +115,11 @@ async function run() {
     console.log(`[4] pora_playtest (${r4.ms}ms): kills=${r4.msg.result.structuredContent.kills}`);
 
     const r5 = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "pora_streaming_stats", arguments: { ticks: 30 } } });
-    if (!r5.msg.result.structuredContent.ok) throw new Error("pora_streaming_stats failed");
-    console.log(`[5] pora_streaming_stats (${r5.ms}ms): ok`);
+    const ss = r5.msg.result.structuredContent;
+    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic) {
+      throw new Error("pora_streaming_stats Wave 7D telemetry failed: " + JSON.stringify(ss));
+    }
+    console.log(`[5] pora_streaming_stats (${r5.ms}ms): ok nvme=${ss.nvme_backend} ppak_us=${ss.ppak_read_us} respawn_us=${ss.respawn_us} world_props=${ss.world_logical_props} jobs_workers=${ss.jobs_workers}`);
 
     const r6 = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "pora_reload", arguments: { ticks: 15, rebuild: true } } }, 60000);
     if (!r6.msg.result.structuredContent.ok || r6.msg.result.structuredContent.generation !== 1) {
@@ -382,8 +385,8 @@ async function run() {
         name: "pora_spawn_prefab",
         arguments: {
           kind: "crypt_lantern",
-          x: 4.2,
-          z: -4.2,
+          x: 5.4,
+          z: -2.2,
           yaw_deg: 45,
           scale: [0.9, 2.3, 0.9],
           material: "aether_shard",

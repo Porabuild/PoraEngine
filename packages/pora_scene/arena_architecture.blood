@@ -72,46 +72,7 @@ pub struct CourtyardLightingUniforms {
 /// Resolves a live `SceneMutationConfig` (`WeatherPreset`: `StormDusk | BloodEclipse | OvercastRain | AshDawn`)
 /// into exact linear-light sun, shadow ortho (`[0, 1]` RH), atmospheric fog, exposure, SSR, god-ray & RCAS uniforms.
 pub fn resolve_courtyard_lighting(cfg_in: SceneMutationConfig) -> CourtyardLightingUniforms {
-    let c = cfg_in.clamped()
-    let atm = c.weather.atmosphere()
-    let sun_dir = c.sun_direction().normalize_or_zero()
-    let sun_eye = sun_dir.scale(42.0f32)
-    let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
-    let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
-    let sun_vp = sun_proj.mul(sun_view)
-
-    let ground_color = match c.weather {
-        .StormDusk => pora_math.Vec3.new(0.028f32, 0.032f32, 0.044f32)
-        .BloodEclipse => pora_math.Vec3.new(0.048f32, 0.018f32, 0.018f32)
-        .OvercastRain => pora_math.Vec3.new(0.024f32, 0.034f32, 0.048f32)
-        .AshDawn => pora_math.Vec3.new(0.042f32, 0.036f32, 0.032f32)
-    }
-    let fog_falloff = match c.weather {
-        .StormDusk => 0.16f32
-        .BloodEclipse => 0.13f32
-        .OvercastRain => 0.11f32
-        .AshDawn => 0.15f32
-    }
-    let bloom_thr = match c.weather {
-        .BloodEclipse => 1.08f32
-        .AshDawn => 1.12f32
-        .OvercastRain => 1.24f32
-        .StormDusk => 1.16f32
-    }
-
-    CourtyardLightingUniforms {
-        sun_dir,
-        sun_vp,
-        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, atm.sun_intensity]),
-        sun_color_ambient: std.simd.f32x4.from_array([atm.sun_color_r, atm.sun_color_g, atm.sun_color_b, atm.ambient_strength]),
-        sky_zenith_fog: std.simd.f32x4.from_array([atm.sky_zenith_r, atm.sky_zenith_g, atm.sky_zenith_b, c.fog_density]),
-        sky_horizon_exp: std.simd.f32x4.from_array([atm.sky_horizon_r, atm.sky_horizon_g, atm.sky_horizon_b, c.exposure_ev]),
-        ground_color,
-        post_params: std.simd.f32x4.from_array([c.exposure_ev, bloom_thr, c.bloom_intensity, fog_falloff]),
-        ssr_strength: c.ssr_strength,
-        packed_godray_sharpen: c.packed_godray_sharpen(),
-        wetness: c.wetness,
-    }
+    resolve_biome_lighting(.EdayCourtyard, cfg_in)
 }
 
 /// Zero-alloc helper applying a `SceneMutationConfig` directly onto an existing `FrameUniforms` packet
@@ -121,19 +82,7 @@ pub fn apply_mutation_to_uniforms(
     cfg: SceneMutationConfig,
     diag: pora_rhi.DiagnosticMode,
 ) {
-    let lit = resolve_courtyard_lighting(cfg)
-    u.sun_vp_col0 = lit.sun_vp.c0.to_simd4()
-    u.sun_vp_col1 = lit.sun_vp.c1.to_simd4()
-    u.sun_vp_col2 = lit.sun_vp.c2.to_simd4()
-    u.sun_vp_col3 = lit.sun_vp.c3.to_simd4()
-    u.sun_dir_intensity = lit.sun_dir_intensity
-    u.sun_color_ambient = lit.sun_color_ambient
-    u.sky_zenith_fog = lit.sky_zenith_fog
-    u.sky_horizon_exp = lit.sky_horizon_exp
-    u.ground_color_mode = std.simd.f32x4.from_array([lit.ground_color.x, lit.ground_color.y, lit.ground_color.z, diag.to_f32()])
-    u.post_params = lit.post_params
-    let r0 = std.simd.f32x4.to_array(u.reserved0)
-    u.reserved0 = std.simd.f32x4.from_array([lit.ssr_strength, lit.packed_godray_sharpen, r0[2], r0[3]])
+    apply_biome_mutation_to_uniforms(mut u, .EdayCourtyard, cfg, diag)
 }
 
 /// Deterministically orbits, pitches, and zooms the courtyard camera from `SceneMutationConfig`
@@ -235,6 +184,533 @@ priv fn push_courtyard_node(
     id
 }
 
+priv fn openpbr_by_idx(idx: u8) -> OpenPbrMaterial {
+    if idx == 0u8 { OPENPBR_WET_BASALT_COBBLESTONE }
+    else if idx == 1u8 { OPENPBR_OBSIDIAN_MONOLITH }
+    else if idx == 2u8 { OPENPBR_VANGUARD_VISOR_ARC }
+    else if idx == 3u8 { OPENPBR_TARNISHED_BRONZE }
+    else if idx == 4u8 { OPENPBR_FORGED_IRON }
+    else if idx == 5u8 { OPENPBR_WEATHERED_LIMESTONE }
+    else if idx == 6u8 { OPENPBR_CERAMITE_ARMOR }
+    else if idx == 7u8 { OPENPBR_FLOODED_CRYPT_WATER }
+    else if idx == 8u8 { OPENPBR_SUBMERGED_OBSIDIAN }
+    else if idx == 9u8 { OPENPBR_BIOLUMINESCENT_JADE }
+    else if idx == 10u8 { OPENPBR_VERDIGRIS_BRONZE }
+    else { OPENPBR_MOSSY_CRYPT_STONE }
+}
+
+priv fn push_node_idx(
+    mut b: SceneBuilder,
+    mut node_mesh_ids: Vec<u32>,
+    mut node_mats: Vec<OpenPbrMaterial>,
+    mut node_is_cover: Vec<bool>,
+    mut node_is_skyline: Vec<bool>,
+    name: str,
+    mesh: MeshKind,
+    sx: f32, sy: f32, sz: f32,
+    yaw: f32,
+    mat_idx: u8,
+    rel: Anchor,
+    role: NodeRole,
+    mesh_id: u32,
+    is_cover: bool,
+    is_skyline: bool,
+) -> u32 {
+    let mat = openpbr_by_idx(mat_idx)
+    push_courtyard_node(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        name, mesh, pora_math.Vec3.new(sx, sy, sz), yaw, mat, rel, role, mesh_id, is_cover, is_skyline,
+    )
+}
+
+priv fn push_on_floor_idx(
+    mut b: SceneBuilder,
+    mut node_mesh_ids: Vec<u32>,
+    mut node_mats: Vec<OpenPbrMaterial>,
+    mut node_is_cover: Vec<bool>,
+    mut node_is_skyline: Vec<bool>,
+    floor: u32,
+    name: str,
+    mesh: MeshKind,
+    sx: f32, sy: f32, sz: f32,
+    yaw: f32,
+    mat_idx: u8,
+    ox: f32, oz: f32,
+    role: NodeRole,
+    mesh_id: u32,
+    is_cover: bool,
+) -> u32 {
+    push_node_idx(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        name, mesh, sx, sy, sz, yaw, mat_idx,
+        .OnTopOf { target_id: floor, offset_x: ox, offset_z: oz }, role, mesh_id, is_cover, false,
+    )
+}
+
+/// Unified deterministic biome SceneBuilder populator for BOTH `EdayCourtyard` (`is_crypt = false`)
+/// and `SunkenCrypt` (`is_crypt = true`). Keeps `EdayCourtyard` 100% bit-identical to Wave 6
+/// (same node indices, exact RNG sequence, materials, positions, and lights) while minimizing WASM32 size.
+pub fn populate_biome_scene_builder(
+    is_crypt: bool,
+    seed: u64,
+    hero_spawn_x: f32,
+    hero_spawn_z: f32,
+    mut b: SceneBuilder,
+    mut node_mesh_ids: Vec<u32>,
+    mut node_mats: Vec<OpenPbrMaterial>,
+    mut node_is_cover: Vec<bool>,
+    mut node_is_skyline: Vec<bool>,
+    mut banner_anchors: Vec<pora_math.Vec3>,
+    mut cover_positions: Vec<pora_math.Vec3>,
+) -> (u32, u32) {
+    let rng = pora_math.Rng.new(if is_crypt { seed ^ 0x5C87_91A5u64 } else { seed })
+    let stone_m: u8 = if is_crypt { 11u8 } else { 5u8 }
+    let dark_m: u8 = if is_crypt { 8u8 } else { 1u8 }
+
+    // 1. Arena deck (48m x 48m, y=0.0) + 240m x 240m outer foundation skirt
+    let floor = push_node_idx(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        if is_crypt { "crypt_flooded_water_floor" } else { "courtyard_cobblestone_floor" },
+        .Ground, 48.0f32, 0.5f32, 48.0f32, 0.0f32,
+        if is_crypt { 7u8 } else { 0u8 },
+        .AtWorld { x: 0.0f32, y: -0.25f32, z: 0.0f32 }, .Ground,
+        pora_assets.MESH_ID_COBBLESTONE_FLOOR, false, false,
+    )
+    let _outer = push_node_idx(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        if is_crypt { "crypt_submerged_cavern_basin" } else { "outer_ruined_city_ground" },
+        .Ground, 240.0f32, 0.5f32, 240.0f32, 0.0f32,
+        dark_m, .AtWorld { x: 0.0f32, y: -0.60f32, z: 0.0f32 }, .Decoration,
+        pora_assets.MESH_ID_COBBLESTONE_FLOOR, false, false,
+    )
+
+    // 2. Central Obsidian Dais + Conduit Obelisk + Floating Crown
+    let dais_w = if is_crypt { 4.6f32 } else { 4.4f32 }
+    let dais = push_on_floor_idx(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+        if is_crypt { "crypt_submerged_sanctum_dais" } else { "center_obsidian_dais" },
+        .Box, dais_w, if is_crypt { 0.62f32 } else { 0.85f32 }, dais_w,
+        0.0f32, dark_m, 0.0f32, 0.0f32, .SolidProp, pora_assets.MESH_ID_OBSIDIAN_DAIS, false,
+    )
+    let ob_w = if is_crypt { 1.18f32 } else { 1.25f32 }
+    let obelisk = push_on_floor_idx(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, dais,
+        if is_crypt { "crypt_jade_conduit_obelisk" } else { "center_runic_obelisk" },
+        .Crystal, ob_w, if is_crypt { 4.55f32 } else { 4.20f32 }, ob_w,
+        if is_crypt { 0.7854f32 } else { 0.3927f32 },
+        if is_crypt { 9u8 } else { 2u8 },
+        0.0f32, 0.0f32, .Decoration, pora_assets.MESH_ID_RUNIC_OBELISK, false,
+    )
+    b.attach_light(
+        obelisk,
+        if is_crypt { pora_math.Vec3.new(0.14f32, 0.96f32, 0.80f32) } else { pora_math.Vec3.new(0.22f32, 0.86f32, 1.0f32) },
+        if is_crypt { 28.0f32 } else { 26.0f32 },
+        if is_crypt { 22.0f32 } else { 20.0f32 },
+    )
+    let cr_w = if is_crypt { 4.2f32 } else { 4.4f32 }
+    let _crown = push_node_idx(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        if is_crypt { "crypt_sanctum_verdigris_crown" } else { "center_runic_crown" },
+        .Crystal, cr_w, if is_crypt { 0.72f32 } else { 0.85f32 }, cr_w, 0.0f32,
+        if is_crypt { 10u8 } else { 3u8 },
+        .AtWorld { x: 0.0f32, y: if is_crypt { 5.15f32 } else { 4.95f32 }, z: 0.0f32 }, .Decoration,
+        pora_assets.MESH_ID_RUNIC_CROWN, false, false,
+    )
+
+    // 3. Braziers/Lanterns & Banner Standards (preserving exact node order per biome!)
+    banner_anchors.push(pora_math.Vec3.new(0.0f32, 3.85f32, -0.68f32))
+    let std_r = if is_crypt { 6.2f32 } else { 10.5f32 }
+    let std_name = if is_crypt { "crypt_spectral_banner_standard" } else { "war_banner_standard" }
+    let std_m: u8 = if is_crypt { 10u8 } else { 4u8 }
+    for i in 0..4u32 {
+        let ang = (i.to_f32() * 0.25f32 + 0.125f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        if !is_crypt {
+            let bid = push_on_floor_idx(
+                mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+                "ornate_brazier", .Box, 1.15f32, 1.65f32, 1.15f32, ang,
+                3u8, ca * 8.4f32, sa * 8.4f32, .SolidProp, pora_assets.MESH_ID_ORNATE_BRAZIER, false,
+            )
+            b.attach_light(bid, pora_math.Vec3.new(1.0f32, 0.48f32, 0.14f32), 22.0f32, 16.0f32)
+        }
+        let sx = ca * std_r
+        let sz = sa * std_r
+        let _std_id = push_on_floor_idx(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+            std_name, .Box, 1.05f32, 3.60f32, 0.35f32, -ang + 1.5707963f32,
+            std_m, sx, sz, .SolidProp, pora_assets.MESH_ID_BANNER_STANDARD, false,
+        )
+        banner_anchors.push(pora_math.Vec3.new(sx, 2.98f32, sz))
+    }
+    if is_crypt {
+        for i in 0..8u32 {
+            let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32)
+            let (sa, ca) = std.f32.sin_cos(ang)
+            let lx = ca * 8.4f32
+            let lz = sa * 8.4f32
+            let lid = push_on_floor_idx(
+                mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+                "crypt_lantern_shrine", .Box, 0.85f32, 2.25f32, 0.85f32, ang,
+                10u8, lx, lz, .SolidProp, pora_assets.MESH_ID_ORNATE_BRAZIER, false,
+            )
+            b.attach_light(lid, pora_math.Vec3.new(0.14f32, 0.96f32, 0.74f32), 18.0f32, 14.5f32)
+            let _jade_core = push_node_idx(
+                mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+                "crypt_lantern_jade_core", .Crystal, 0.56f32, 0.92f32, 0.56f32, ang + 0.7854f32,
+                9u8, .AtWorld { x: lx, y: 2.26f32, z: lz }, .Decoration,
+                pora_assets.MESH_ID_XP_SHARD, false, false,
+            )
+        }
+    }
+
+    // 4. Destructible Cover Ring (r = 11.4m: 8 tactical covers in E-Day, 6 sarcophagus covers in Sunken Crypt)
+    let cov_cnt: u32 = if is_crypt { 6u32 } else { 8u32 }
+    let cov_name = if is_crypt { "crypt_sarcophagus_cover" } else { "tactical_cover" }
+    let cov_blk_m: u8 = if is_crypt { 8u8 } else { 0u8 }
+    for i in 0..cov_cnt {
+        let ang = if is_crypt { i.to_f32() * (std.f32.TAU / 6.0f32) } else { (i.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32) }
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let cx = ca * 11.4f32
+        let cz = sa * 11.4f32
+        let is_wall = if is_crypt { (i & 1u32) == 0u32 } else { (i & 1u32) == 1u32 }
+        let (csx, csy, csz) = if is_wall {
+            if is_crypt { (3.05f32, 1.48f32, 0.90f32) } else { (3.10f32, 1.55f32, 0.88f32) }
+        } else {
+            if is_crypt { (2.45f32, 1.20f32, 0.96f32) } else { (2.35f32, 1.22f32, 0.92f32) }
+        }
+        let mesh_id = if is_wall { pora_assets.MESH_ID_MASONRY_RUIN_WALL } else { pora_assets.MESH_ID_COVER_BLOCK }
+        let _cov = push_on_floor_idx(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+            cov_name, .Box, csx, csy, csz, -ang + 1.5707963f32,
+            if is_wall { stone_m } else { cov_blk_m }, cx, cz, .SolidProp, mesh_id, true,
+        )
+        cover_positions.push(pora_math.Vec3.new(cx, 0.0f32, cz))
+    }
+
+    // 5. Monumental Colonnade Ring (r = 15.6m: 12 cathedral columns in E-Day, 8 aqueduct columns in Sunken Crypt)
+    let col_cnt: u32 = if is_crypt { 8u32 } else { 12u32 }
+    let col_name = if is_crypt { "crypt_aqueduct_column" } else { "cathedral_column" }
+    let col_w = if is_crypt { 1.68f32 } else { 1.45f32 }
+    let col_lcol = if is_crypt { pora_math.Vec3.new(0.18f32, 0.80f32, 0.78f32) } else { pora_math.Vec3.new(0.96f32, 0.58f32, 0.24f32) }
+    let col_lint = if is_crypt { 4.6f32 } else { 3.8f32 }
+    let col_lrad = if is_crypt { 9.5f32 } else { 8.0f32 }
+    for i in 0..col_cnt {
+        let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / col_cnt.to_f32())
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let col_h = if is_crypt { 5.85f32 + rng.range_f32(0.0f32, 1.25f32) } else { 5.35f32 + rng.range_f32(0.0f32, 1.05f32) }
+        let col_yaw = rng.range_f32(0.0f32, std.f32.TAU)
+        let cid = push_on_floor_idx(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+            col_name, .Column, col_w, col_h, col_w, col_yaw,
+            stone_m, ca * 15.6f32, sa * 15.6f32, .SolidProp, pora_assets.MESH_ID_FLUTED_COLUMN, false,
+        )
+        b.attach_light(cid, col_lcol, col_lint, col_lrad)
+    }
+
+    // 6. 4 Cardinal Gothic Portal Arches (r = 19.2m)
+    let (asx, asy, asz) = if is_crypt { (5.60f32, 6.75f32, 1.55f32) } else { (5.40f32, 6.40f32, 1.50f32) }
+    let arch_name = if is_crypt { "crypt_sunken_gothic_arch" } else { "gothic_portal_arch" }
+    let arch_lcol = if is_crypt { pora_math.Vec3.new(0.20f32, 0.86f32, 0.84f32) } else { pora_math.Vec3.new(0.98f32, 0.52f32, 0.18f32) }
+    let arch_lint = if is_crypt { 8.5f32 } else { 7.5f32 }
+    let arch_lrad = if is_crypt { 12.5f32 } else { 11.0f32 }
+    let arch_angles: [f32; 4] = [0.0f32, 1.5707963f32, 3.1415926f32, 4.712389f32]
+    for i in 0u64..4u64 {
+        let ang = arch_angles[i]
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let aid = push_on_floor_idx(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+            arch_name, .Box, asx, asy, asz, -ang + 1.5707963f32,
+            stone_m, ca * 19.2f32, sa * 19.2f32, .SolidProp, pora_assets.MESH_ID_GOTHIC_ARCH, false,
+        )
+        b.attach_light(aid, arch_lcol, arch_lint, arch_lrad)
+    }
+
+    // 7. 12 Perimeter Battlements / Vaulted Buttresses
+    let bat_deg: [f32; 12] = [
+        18.0f32, 45.0f32, 72.0f32, 108.0f32, 135.0f32, 162.0f32,
+        198.0f32, 225.0f32, 252.0f32, 288.0f32, 315.0f32, 342.0f32,
+    ]
+    let bat_name = if is_crypt { "crypt_vaulted_buttress" } else { "perimeter_battlement" }
+    let (bsx, bsy, bsz) = if is_crypt { (5.50f32, 4.60f32, 1.70f32) } else { (5.60f32, 4.10f32, 1.65f32) }
+    let bat_r = if is_crypt { 21.4f32 } else { 21.2f32 }
+    for i in 0u64..12u64 {
+        let ang = bat_deg[i] * (std.f32.PI / 180.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let _bat = push_on_floor_idx(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+            bat_name, .Box, bsx, bsy, bsz, -ang + 1.5707963f32,
+            stone_m, ca * bat_r, sa * bat_r, .SolidProp, pora_assets.MESH_ID_PERIMETER_BATTLEMENT, false,
+        )
+    }
+
+    // 8. 16 Towering 360° Horizon Skyline Spires
+    let skyline_count: u32 = 16u32
+    let sp_name = if is_crypt { "crypt_cavern_monolith_spire" } else { "ruined_skyline_spire" }
+    let y_sink = if is_crypt { 3.4f32 } else { 3.2f32 }
+    for i in 0..skyline_count {
+        let is_outer = (i & 1u32) == 1u32
+        let ang_off = if is_crypt {
+            if is_outer { 0.10f32 } else { -0.06f32 }
+        } else {
+            if is_outer { 0.08f32 } else { -0.05f32 }
+        }
+        let ang = (i.to_f32() / 16.0f32) * std.f32.TAU + ang_off
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let radius = if is_outer {
+            (if is_crypt { 41.0f32 } else { 40.0f32 }) + rng.range_f32(-1.5f32, 2.5f32)
+        } else {
+            (if is_crypt { 31.5f32 } else { 32.0f32 }) + rng.range_f32(-1.0f32, 1.5f32)
+        }
+        let width_m = if is_outer {
+            if is_crypt { 6.8f32 + rng.range_f32(0.0f32, 1.2f32) } else { 6.6f32 + rng.range_f32(0.0f32, 1.4f32) }
+        } else {
+            if is_crypt { 5.4f32 + rng.range_f32(0.0f32, 0.9f32) } else { 5.2f32 + rng.range_f32(0.0f32, 1.0f32) }
+        }
+        let height_m = if is_outer {
+            if is_crypt { 27.0f32 + rng.range_f32(0.0f32, 8.0f32) } else { 25.0f32 + rng.range_f32(0.0f32, 7.5f32) }
+        } else {
+            if is_crypt { 20.5f32 + rng.range_f32(0.0f32, 5.5f32) } else { 18.5f32 + rng.range_f32(0.0f32, 5.5f32) }
+        }
+        let yaw = -ang + rng.range_f32(if is_crypt { -0.30f32 } else { -0.35f32 }, if is_crypt { 0.30f32 } else { 0.35f32 })
+        let _sp = push_node_idx(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            sp_name, .Column, width_m, height_m, width_m, yaw,
+            dark_m, .AtWorld { x: ca * radius, y: height_m * 0.5f32 - y_sink, z: sa * radius }, .Decoration,
+            pora_assets.MESH_ID_SKYLINE_SPIRE, false, true,
+        )
+    }
+
+    // 9. Hero Spawn Point + 4 Navmesh Landmarks
+    let _hero_spawn_id = push_on_floor_idx(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+        if is_crypt { "crypt_hero_spawn" } else { "vanguard_hero_spawn" },
+        .Capsule, 1.12f32, 1.96f32, 1.05f32, 0.0f32,
+        6u8, hero_spawn_x, hero_spawn_z, .SpawnPoint, pora_assets.MESH_ID_VANGUARD_HERO, false,
+    )
+
+    let lm_r = if is_crypt { 13.4f32 } else { 13.0f32 }
+    let lm_names: [str; 4] = if is_crypt {
+        ["crypt_landmark_north_arch", "crypt_landmark_south_arch", "crypt_landmark_east_arch", "crypt_landmark_west_arch"]
+    } else {
+        ["landmark_north_gate", "landmark_south_gate", "landmark_east_gate", "landmark_west_gate"]
+    }
+    let lm_xs: [f32; 4] = [0.0f32, 0.0f32, lm_r, -lm_r]
+    let lm_zs: [f32; 4] = [-lm_r, lm_r, 0.0f32, 0.0f32]
+    for i in 0u64..4u64 {
+        let _lm = push_on_floor_idx(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline, floor,
+            lm_names[i], .Box, 0.4f32, 0.4f32, 0.4f32, 0.0f32,
+            stone_m, lm_xs[i], lm_zs[i], .Landmark, pora_assets.MESH_ID_COVER_BLOCK, false,
+        )
+    }
+
+    (floor, skyline_count)
+}
+
+/// Shared finalizer converting a resolved `SceneBuilder` + parallel metadata into `(ResolvedScene, props, hero_spawn)`.
+pub fn finalize_biome_scene(
+    b: SceneBuilder,
+    node_mesh_ids: [u32],
+    node_mats: [OpenPbrMaterial],
+    node_is_cover: [bool],
+    node_is_skyline: [bool],
+) -> (ResolvedScene, Vec<CourtyardPropPlacement>, pora_math.Vec3) fails { ResolveError } {
+    let resolved = b.resolve()?
+    let props = Vec.with_capacity<CourtyardPropPlacement>(resolved.nodes.len())
+    let hero_spawn = pora_math.Vec3.new(0.0f32, 0.0f32, 5.4f32)
+    for i in 0..resolved.nodes.len() {
+        let n = resolved.nodes[i]
+        if n.role is .SpawnPoint {
+            hero_spawn = pora_math.Vec3.new(n.center.x, n.aabb.min.y, n.center.z)
+            continue
+        }
+        if n.role is .Landmark { continue }
+        add_prop_record(mut props, n, node_mesh_ids[i], node_mats[i], node_is_cover[i], node_is_skyline[i])
+    }
+    (resolved, props, hero_spawn)
+}
+
+/// Unified biome scene builder core (`is_crypt = false` -> E-Day Courtyard, `is_crypt = true` -> Sunken Crypt).
+pub fn build_biome_scene_core(is_crypt: bool, seed: u64) -> (
+    ResolvedScene,
+    Vec<CourtyardPropPlacement>,
+    pora_math.Vec3,
+    Vec<pora_math.Vec3>,
+    Vec<pora_math.Vec3>,
+    u32,
+) fails { ResolveError } {
+    let b = SceneBuilder.new()
+    let node_mesh_ids = Vec.with_capacity<u32>(96u64)
+    let node_mats = Vec.with_capacity<OpenPbrMaterial>(96u64)
+    let node_is_cover = Vec.with_capacity<bool>(96u64)
+    let node_is_skyline = Vec.with_capacity<bool>(96u64)
+    let banner_anchors = Vec.with_capacity<pora_math.Vec3>(5u64)
+    let cover_positions = Vec.with_capacity<pora_math.Vec3>(8u64)
+
+    let (_, skyline_count) = populate_biome_scene_builder(
+        is_crypt, seed, 0.0f32, 5.4f32,
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        mut banner_anchors, mut cover_positions,
+    )
+    let (resolved, props, hero_spawn) = finalize_biome_scene(
+        b, node_mesh_ids.view_of(), node_mats.view_of(), node_is_cover.view_of(), node_is_skyline.view_of(),
+    )?
+
+    (resolved, props, hero_spawn, banner_anchors, cover_positions, skyline_count)
+}
+
+priv fn push_direct_prop(
+    mut props: Vec<CourtyardPropPlacement>,
+    cx: f32, cy: f32, cz: f32,
+    sx: f32, sy: f32, sz: f32,
+    yaw: f32,
+    mesh_id: u32,
+    mat_idx: u8,
+    is_solid: bool,
+    is_destructible_cover: bool,
+    is_skyline: bool,
+    lr: f32, lg: f32, lb: f32, lint: f32, lrad: f32,
+) {
+    props.push(CourtyardPropPlacement {
+        cx, cy, cz, sx, sy, sz, yaw, mesh_id,
+        mat: openpbr_by_idx(mat_idx),
+        collider_radius: if is_solid { std.f32.max(sx, sz) * 0.48f32 } else { 0.0f32 },
+        is_solid,
+        is_destructible_cover,
+        is_skyline,
+        light_r: lr, light_g: lg, light_b: lb, light_intensity: lint, light_radius: lrad,
+    })
+}
+
+/// Compact zero-SceneBuilder direct prop generator for runtime `BiomeSwapBank` & WASM32 builds.
+/// Produces 100% bit-identical `CourtyardPropPlacement` records, banner anchors, and cover positions
+/// to `build_eday_courtyard_scene` / `build_sunken_crypt_scene` (verified field-for-field in `scene_tests`)
+/// without linking `SceneBuilder.resolve`, `ResolvedScene`, or string node names into `pora_web.wasm`!
+pub fn build_biome_props_direct(
+    is_crypt: bool,
+    seed: u64,
+) -> (Vec<CourtyardPropPlacement>, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>) {
+    let rng = pora_math.Rng.new(if is_crypt { seed ^ 0x5C87_91A5u64 } else { seed })
+    let props = Vec.with_capacity<CourtyardPropPlacement>(80u64)
+    let banner_anchors = Vec.with_capacity<pora_math.Vec3>(5u64)
+    let cover_positions = Vec.with_capacity<pora_math.Vec3>(8u64)
+    let stone_m: u8 = if is_crypt { 11u8 } else { 5u8 }
+    let dark_m: u8 = if is_crypt { 8u8 } else { 1u8 }
+
+    // 1. Floor (y=-0.25, top=0.0) + Outer skirt (y=-0.60)
+    push_direct_prop(mut props, 0.0f32, -0.25f32, 0.0f32, 48.0f32, 0.5f32, 48.0f32, 0.0f32, pora_assets.MESH_ID_COBBLESTONE_FLOOR, if is_crypt { 7u8 } else { 0u8 }, false, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    push_direct_prop(mut props, 0.0f32, -0.60f32, 0.0f32, 240.0f32, 0.5f32, 240.0f32, 0.0f32, pora_assets.MESH_ID_COBBLESTONE_FLOOR, dark_m, false, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    // 2. Central Dais + Obelisk + Crown
+    let dais_w = if is_crypt { 4.6f32 } else { 4.4f32 }
+    let dais_h = if is_crypt { 0.62f32 } else { 0.85f32 }
+    let dais_cy = dais_h * 0.5f32
+    push_direct_prop(mut props, 0.0f32, dais_cy, 0.0f32, dais_w, dais_h, dais_w, 0.0f32, pora_assets.MESH_ID_OBSIDIAN_DAIS, dark_m, true, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let ob_w = if is_crypt { 1.18f32 } else { 1.25f32 }
+    let ob_h = if is_crypt { 4.55f32 } else { 4.20f32 }
+    let ob_cy = (dais_cy + dais_h * 0.5f32) + ob_h * 0.5f32
+    push_direct_prop(
+        mut props, 0.0f32, ob_cy, 0.0f32, ob_w, ob_h, ob_w, if is_crypt { 0.7854f32 } else { 0.3927f32 },
+        pora_assets.MESH_ID_RUNIC_OBELISK, if is_crypt { 9u8 } else { 2u8 }, false, false, false,
+        if is_crypt { 0.14f32 } else { 0.22f32 }, if is_crypt { 0.96f32 } else { 0.86f32 }, if is_crypt { 0.80f32 } else { 1.0f32 },
+        if is_crypt { 28.0f32 } else { 26.0f32 }, if is_crypt { 22.0f32 } else { 20.0f32 },
+    )
+    let cr_w = if is_crypt { 4.2f32 } else { 4.4f32 }
+    push_direct_prop(mut props, 0.0f32, if is_crypt { 5.15f32 } else { 4.95f32 }, 0.0f32, cr_w, if is_crypt { 0.72f32 } else { 0.85f32 }, cr_w, 0.0f32, pora_assets.MESH_ID_RUNIC_CROWN, if is_crypt { 10u8 } else { 3u8 }, false, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    // 3. Braziers/Lanterns & Banner Standards (exact node order)
+    banner_anchors.push(pora_math.Vec3.new(0.0f32, 3.85f32, -0.68f32))
+    let std_r = if is_crypt { 6.2f32 } else { 10.5f32 }
+    let std_m: u8 = if is_crypt { 10u8 } else { 4u8 }
+    for i in 0..4u32 {
+        let ang = (i.to_f32() * 0.25f32 + 0.125f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        if !is_crypt {
+            push_direct_prop(mut props, ca * 8.4f32, 1.65f32 * 0.5f32, sa * 8.4f32, 1.15f32, 1.65f32, 1.15f32, ang, pora_assets.MESH_ID_ORNATE_BRAZIER, 3u8, true, false, false, 1.0f32, 0.48f32, 0.14f32, 22.0f32, 16.0f32)
+        }
+        let sx = ca * std_r
+        let sz = sa * std_r
+        push_direct_prop(mut props, sx, 3.60f32 * 0.5f32, sz, 1.05f32, 3.60f32, 0.35f32, -ang + 1.5707963f32, pora_assets.MESH_ID_BANNER_STANDARD, std_m, true, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        banner_anchors.push(pora_math.Vec3.new(sx, 2.98f32, sz))
+    }
+    if is_crypt {
+        for i in 0..8u32 {
+            let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32)
+            let (sa, ca) = std.f32.sin_cos(ang)
+            let lx = ca * 8.4f32
+            let lz = sa * 8.4f32
+            push_direct_prop(mut props, lx, 2.25f32 * 0.5f32, lz, 0.85f32, 2.25f32, 0.85f32, ang, pora_assets.MESH_ID_ORNATE_BRAZIER, 10u8, true, false, false, 0.14f32, 0.96f32, 0.74f32, 18.0f32, 14.5f32)
+            push_direct_prop(mut props, lx, 2.26f32, lz, 0.56f32, 0.92f32, 0.56f32, ang + 0.7854f32, pora_assets.MESH_ID_XP_SHARD, 9u8, false, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        }
+    }
+
+    // 4. Destructible Covers (r = 11.4m)
+    let cov_cnt: u32 = if is_crypt { 6u32 } else { 8u32 }
+    let cov_blk_m: u8 = if is_crypt { 8u8 } else { 0u8 }
+    for i in 0..cov_cnt {
+        let ang = if is_crypt { i.to_f32() * (std.f32.TAU / 6.0f32) } else { (i.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32) }
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let cx = ca * 11.4f32
+        let cz = sa * 11.4f32
+        let is_wall = if is_crypt { (i & 1u32) == 0u32 } else { (i & 1u32) == 1u32 }
+        let (csx, csy, csz) = if is_wall {
+            if is_crypt { (3.05f32, 1.48f32, 0.90f32) } else { (3.10f32, 1.55f32, 0.88f32) }
+        } else {
+            if is_crypt { (2.45f32, 1.20f32, 0.96f32) } else { (2.35f32, 1.22f32, 0.92f32) }
+        }
+        push_direct_prop(mut props, cx, csy * 0.5f32, cz, csx, csy, csz, -ang + 1.5707963f32, if is_wall { pora_assets.MESH_ID_MASONRY_RUIN_WALL } else { pora_assets.MESH_ID_COVER_BLOCK }, if is_wall { stone_m } else { cov_blk_m }, true, true, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        cover_positions.push(pora_math.Vec3.new(cx, 0.0f32, cz))
+    }
+
+    // 5. Colonnade Columns (r = 15.6m)
+    let col_cnt: u32 = if is_crypt { 8u32 } else { 12u32 }
+    let col_w = if is_crypt { 1.68f32 } else { 1.45f32 }
+    let (clr, clg, clb, cli, clrad) = if is_crypt { (0.18f32, 0.80f32, 0.78f32, 4.6f32, 9.5f32) } else { (0.96f32, 0.58f32, 0.24f32, 3.8f32, 8.0f32) }
+    for i in 0..col_cnt {
+        let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / col_cnt.to_f32())
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let col_h = if is_crypt { 5.85f32 + rng.range_f32(0.0f32, 1.25f32) } else { 5.35f32 + rng.range_f32(0.0f32, 1.05f32) }
+        let col_yaw = rng.range_f32(0.0f32, std.f32.TAU)
+        push_direct_prop(mut props, ca * 15.6f32, col_h * 0.5f32, sa * 15.6f32, col_w, col_h, col_w, col_yaw, pora_assets.MESH_ID_FLUTED_COLUMN, stone_m, true, false, false, clr, clg, clb, cli, clrad)
+    }
+
+    // 6. 4 Cardinal Gothic Portal Arches (r = 19.2m)
+    let (asx, asy, asz) = if is_crypt { (5.60f32, 6.75f32, 1.55f32) } else { (5.40f32, 6.40f32, 1.50f32) }
+    let (alr, alg, alb, ali, alrad) = if is_crypt { (0.20f32, 0.86f32, 0.84f32, 8.5f32, 12.5f32) } else { (0.98f32, 0.52f32, 0.18f32, 7.5f32, 11.0f32) }
+    let arch_angles: [f32; 4] = [0.0f32, 1.5707963f32, 3.1415926f32, 4.712389f32]
+    for i in 0u64..4u64 {
+        let ang = arch_angles[i]
+        let (sa, ca) = std.f32.sin_cos(ang)
+        push_direct_prop(mut props, ca * 19.2f32, asy * 0.5f32, sa * 19.2f32, asx, asy, asz, -ang + 1.5707963f32, pora_assets.MESH_ID_GOTHIC_ARCH, stone_m, true, false, false, alr, alg, alb, ali, alrad)
+    }
+
+    // 7. 12 Perimeter Battlements / Buttresses
+    let bat_deg: [f32; 12] = [18.0f32, 45.0f32, 72.0f32, 108.0f32, 135.0f32, 162.0f32, 198.0f32, 225.0f32, 252.0f32, 288.0f32, 315.0f32, 342.0f32]
+    let (bsx, bsy, bsz) = if is_crypt { (5.50f32, 4.60f32, 1.70f32) } else { (5.60f32, 4.10f32, 1.65f32) }
+    let bat_r = if is_crypt { 21.4f32 } else { 21.2f32 }
+    for i in 0u64..12u64 {
+        let ang = bat_deg[i] * (std.f32.PI / 180.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        push_direct_prop(mut props, ca * bat_r, bsy * 0.5f32, sa * bat_r, bsx, bsy, bsz, -ang + 1.5707963f32, pora_assets.MESH_ID_PERIMETER_BATTLEMENT, stone_m, true, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+
+    // 8. 16 Towering 360° Horizon Skyline Spires
+    let y_sink = if is_crypt { 3.4f32 } else { 3.2f32 }
+    for i in 0..16u32 {
+        let is_outer = (i & 1u32) == 1u32
+        let ang_off = if is_crypt { if is_outer { 0.10f32 } else { -0.06f32 } } else { if is_outer { 0.08f32 } else { -0.05f32 } }
+        let ang = (i.to_f32() / 16.0f32) * std.f32.TAU + ang_off
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let radius = if is_outer { (if is_crypt { 41.0f32 } else { 40.0f32 }) + rng.range_f32(-1.5f32, 2.5f32) } else { (if is_crypt { 31.5f32 } else { 32.0f32 }) + rng.range_f32(-1.0f32, 1.5f32) }
+        let width_m = if is_outer { if is_crypt { 6.8f32 + rng.range_f32(0.0f32, 1.2f32) } else { 6.6f32 + rng.range_f32(0.0f32, 1.4f32) } } else { if is_crypt { 5.4f32 + rng.range_f32(0.0f32, 0.9f32) } else { 5.2f32 + rng.range_f32(0.0f32, 1.0f32) } }
+        let height_m = if is_outer { if is_crypt { 27.0f32 + rng.range_f32(0.0f32, 8.0f32) } else { 25.0f32 + rng.range_f32(0.0f32, 7.5f32) } } else { if is_crypt { 20.5f32 + rng.range_f32(0.0f32, 5.5f32) } else { 18.5f32 + rng.range_f32(0.0f32, 5.5f32) } }
+        let yaw = -ang + rng.range_f32(if is_crypt { -0.30f32 } else { -0.35f32 }, if is_crypt { 0.30f32 } else { 0.35f32 })
+        push_direct_prop(mut props, ca * radius, height_m * 0.5f32 - y_sink, sa * radius, width_m, height_m, width_m, yaw, pora_assets.MESH_ID_SKYLINE_SPIRE, dark_m, false, false, true, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+
+    (props, banner_anchors, cover_positions)
+}
+
 /// Builds and resolves the deterministic E-Day Ruined Cathedral-Fortress Scene IR
 /// alongside exact cooked mesh IDs, OpenPBR materials, cloth banner anchors, and cover positions.
 pub fn build_eday_courtyard_scene(seed: u64) -> (
@@ -245,214 +721,7 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
     Vec<pora_math.Vec3>,
     u32,
 ) fails { ResolveError } {
-    let rng = pora_math.Rng.new(seed)
-    let b = SceneBuilder.new()
-
-    // Parallel metadata arrays aligned 1:1 with SceneBuilder node IDs
-    let node_mesh_ids = Vec.with_capacity<u32>(96u64)
-    let node_mats = Vec.with_capacity<OpenPbrMaterial>(96u64)
-    let node_is_cover = Vec.with_capacity<bool>(96u64)
-    let node_is_skyline = Vec.with_capacity<bool>(96u64)
-
-    // 1. Wet Basalt Cobblestone Courtyard Deck (48m x 48m, top flush at y = 0.0)
-    //    + Outer 240m x 240m Dark Ruined City Foundation Skirt (y = -0.60m, top at -0.35m)
-    //    eliminating any floating-slab horizon seam while staying strictly non-overlapping.
-    let floor = push_courtyard_node(
-        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-        "courtyard_cobblestone_floor", .Ground, pora_math.Vec3.new(48.0f32, 0.5f32, 48.0f32), 0.0f32,
-        OPENPBR_WET_BASALT_COBBLESTONE, .AtWorld { x: 0.0f32, y: -0.25f32, z: 0.0f32 }, .Ground,
-        pora_assets.MESH_ID_COBBLESTONE_FLOOR, false, false,
-    )
-
-    let _outer_ground = push_courtyard_node(
-        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-        "outer_ruined_city_ground", .Ground, pora_math.Vec3.new(240.0f32, 0.5f32, 240.0f32), 0.0f32,
-        OPENPBR_OBSIDIAN_MONOLITH, .AtWorld { x: 0.0f32, y: -0.60f32, z: 0.0f32 }, .Decoration,
-        pora_assets.MESH_ID_COBBLESTONE_FLOOR, false, false,
-    )
-
-    // 2. Central Stepped Obsidian Conduit Dais + Runic Obelisk + Floating Carved Crown
-    let dais = push_courtyard_node(
-        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-        "center_obsidian_dais", .Box, pora_math.Vec3.new(4.4f32, 0.85f32, 4.4f32), 0.0f32,
-        OPENPBR_OBSIDIAN_MONOLITH, .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 0.0f32 }, .SolidProp,
-        pora_assets.MESH_ID_OBSIDIAN_DAIS, false, false,
-    )
-
-    let obelisk = push_courtyard_node(
-        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-        "center_runic_obelisk", .Crystal, pora_math.Vec3.new(1.25f32, 4.20f32, 1.25f32), 0.3927f32,
-        OPENPBR_VANGUARD_VISOR_ARC, .OnTopOf { target_id: dais, offset_x: 0.0f32, offset_z: 0.0f32 }, .Decoration,
-        pora_assets.MESH_ID_RUNIC_OBELISK, false, false,
-    )
-    b.attach_light(obelisk, pora_math.Vec3.new(0.22f32, 0.86f32, 1.0f32), 26.0f32, 20.0f32)
-
-    let _crown = push_courtyard_node(
-        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-        "center_runic_crown", .Crystal, pora_math.Vec3.new(4.4f32, 0.85f32, 4.4f32), 0.0f32,
-        OPENPBR_TARNISHED_BRONZE, .AtWorld { x: 0.0f32, y: 4.95f32, z: 0.0f32 }, .Decoration,
-        pora_assets.MESH_ID_RUNIC_CROWN, false, false,
-    )
-
-    // 3. 4 Ornate Iron & Bronze Braziers on the 8.4m diagonal ring (45°/135°/225°/315°)
-    //    plus 4 paired Forged Iron War Banner Standards at r = 10.5m
-    let banner_anchors = Vec.with_capacity<pora_math.Vec3>(5u64)
-    banner_anchors.push(pora_math.Vec3.new(0.0f32, 3.85f32, -0.68f32))
-
-    for i in 0..4u32 {
-        let ang = (i.to_f32() * 0.25f32 + 0.125f32) * std.f32.TAU
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let bx = ca * 8.4f32
-        let bz = sa * 8.4f32
-        let bid = push_courtyard_node(
-            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-            "ornate_brazier", .Box, pora_math.Vec3.new(1.15f32, 1.65f32, 1.15f32), ang,
-            OPENPBR_TARNISHED_BRONZE, .OnTopOf { target_id: floor, offset_x: bx, offset_z: bz }, .SolidProp,
-            pora_assets.MESH_ID_ORNATE_BRAZIER, false, false,
-        )
-        b.attach_light(bid, pora_math.Vec3.new(1.0f32, 0.48f32, 0.14f32), 22.0f32, 16.0f32)
-
-        // Paired Forged Iron Banner Standard just behind each brazier
-        let sx = ca * 10.5f32
-        let sz = sa * 10.5f32
-        let _std_id = push_courtyard_node(
-            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-            "war_banner_standard", .Box, pora_math.Vec3.new(1.05f32, 3.60f32, 0.35f32), -ang + 1.5707963f32,
-            OPENPBR_FORGED_IRON, .OnTopOf { target_id: floor, offset_x: sx, offset_z: sz }, .SolidProp,
-            pora_assets.MESH_ID_BANNER_STANDARD, false, false,
-        )
-        banner_anchors.push(pora_math.Vec3.new(sx, 2.98f32, sz))
-    }
-
-    // 4. 8 Tactical Fractured Masonry Cover Blocks & Shattered Ruin Walls (r = 11.4m, intermediate octants)
-    let cover_positions = Vec.with_capacity<pora_math.Vec3>(8u64)
-    for i in 0..8u32 {
-        let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32)
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let cx = ca * 11.4f32
-        let cz = sa * 11.4f32
-        let is_wall = (i & 1u32) == 1u32
-        let scale = if is_wall {
-            pora_math.Vec3.new(3.10f32, 1.55f32, 0.88f32)
-        } else {
-            pora_math.Vec3.new(2.35f32, 1.22f32, 0.92f32)
-        }
-        let mesh_id = if is_wall { pora_assets.MESH_ID_MASONRY_RUIN_WALL } else { pora_assets.MESH_ID_COVER_BLOCK }
-        let mat = if is_wall { OPENPBR_WEATHERED_LIMESTONE } else { OPENPBR_WET_BASALT_COBBLESTONE }
-        let _cov = push_courtyard_node(
-            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-            "tactical_cover", .Box, scale, -ang + 1.5707963f32,
-            mat, .OnTopOf { target_id: floor, offset_x: cx, offset_z: cz }, .SolidProp,
-            mesh_id, true, false,
-        )
-        cover_positions.push(pora_math.Vec3.new(cx, 0.0f32, cz))
-    }
-
-    // 5. 12 Fluted Damaged Cathedral Columns on the 15.6m grand colonnade ring (15° offset keeps cardinal arches open!)
-    for i in 0..12u32 {
-        let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / 12.0f32)
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let col_h = 5.35f32 + rng.range_f32(0.0f32, 1.05f32)
-        let col_yaw = rng.range_f32(0.0f32, std.f32.TAU)
-        let cid = push_courtyard_node(
-            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-            "cathedral_column", .Column, pora_math.Vec3.new(1.45f32, col_h, 1.45f32), col_yaw,
-            OPENPBR_WEATHERED_LIMESTONE, .OnTopOf { target_id: floor, offset_x: ca * 15.6f32, offset_z: sa * 15.6f32 }, .SolidProp,
-            pora_assets.MESH_ID_FLUTED_COLUMN, false, false,
-        )
-        b.attach_light(cid, pora_math.Vec3.new(0.96f32, 0.58f32, 0.24f32), 3.8f32, 8.0f32)
-    }
-
-    // 6. 4 Broken Gothic Stone Arches framing the North / South / East / West cardinal gates (r = 19.2m)
-    let arch_angles: [f32; 4] = [0.0f32, 1.5707963f32, 3.1415926f32, 4.712389f32]
-    for i in 0u64..4u64 {
-        let ang = arch_angles[i]
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let aid = push_courtyard_node(
-            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-            "gothic_portal_arch", .Box, pora_math.Vec3.new(5.40f32, 6.40f32, 1.50f32), -ang + 1.5707963f32,
-            OPENPBR_WEATHERED_LIMESTONE, .OnTopOf { target_id: floor, offset_x: ca * 19.2f32, offset_z: sa * 19.2f32 }, .SolidProp,
-            pora_assets.MESH_ID_GOTHIC_ARCH, false, false,
-        )
-        b.attach_light(aid, pora_math.Vec3.new(0.98f32, 0.52f32, 0.18f32), 7.5f32, 11.0f32)
-    }
-
-    // 7. 12 Heavy Crenellated Perimeter Battlements encircling the courtyard walls (r = 21.2m)
-    let bat_deg: [f32; 12] = [
-        18.0f32, 45.0f32, 72.0f32,
-        108.0f32, 135.0f32, 162.0f32,
-        198.0f32, 225.0f32, 252.0f32,
-        288.0f32, 315.0f32, 342.0f32,
-    ]
-    for i in 0u64..12u64 {
-        let ang = bat_deg[i] * (std.f32.PI / 180.0f32)
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let _bat = push_courtyard_node(
-            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-            "perimeter_battlement", .Box, pora_math.Vec3.new(5.60f32, 4.10f32, 1.65f32), -ang + 1.5707963f32,
-            OPENPBR_WEATHERED_LIMESTONE, .OnTopOf { target_id: floor, offset_x: ca * 21.2f32, offset_z: sa * 21.2f32 }, .SolidProp,
-            pora_assets.MESH_ID_PERIMETER_BATTLEMENT, false, false,
-        )
-    }
-
-    // 8. 16 Towering Outer Ruined City Skyline Spires & Flying Buttresses (360° horizon backdrop!)
-    let skyline_count: u32 = 16u32
-    for i in 0..skyline_count {
-        let is_outer = (i & 1u32) == 1u32
-        let ang = (i.to_f32() / skyline_count.to_f32()) * std.f32.TAU + (if is_outer { 0.08f32 } else { -0.05f32 })
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let radius = if is_outer { 40.0f32 + rng.range_f32(-1.5f32, 2.5f32) } else { 32.0f32 + rng.range_f32(-1.0f32, 1.5f32) }
-        let width_m = if is_outer { 6.6f32 + rng.range_f32(0.0f32, 1.4f32) } else { 5.2f32 + rng.range_f32(0.0f32, 1.0f32) }
-        let height_m = if is_outer { 25.0f32 + rng.range_f32(0.0f32, 7.5f32) } else { 18.5f32 + rng.range_f32(0.0f32, 5.5f32) }
-        let yaw = -ang + rng.range_f32(-0.35f32, 0.35f32)
-        // Planted 3.2m below courtyard elevation so horizon silhouettes rise solidly out of the city wasteland
-        let _sp = push_courtyard_node(
-            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-            "ruined_skyline_spire", .Column, pora_math.Vec3.new(width_m, height_m, width_m), yaw,
-            OPENPBR_OBSIDIAN_MONOLITH, .AtWorld { x: ca * radius, y: height_m * 0.5f32 - 3.2f32, z: sa * radius }, .Decoration,
-            pora_assets.MESH_ID_SKYLINE_SPIRE, false, true,
-        )
-    }
-
-    // 9. Vanguard Hero Spawn Point (clear of central dais, braziers & cover!) + 4 Navmesh Landmarks
-    let _hero_spawn_id = push_courtyard_node(
-        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-        "vanguard_hero_spawn", .Capsule, pora_math.Vec3.new(1.12f32, 1.96f32, 1.05f32), 0.0f32,
-        OPENPBR_CERAMITE_ARMOR, .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 5.4f32 }, .SpawnPoint,
-        pora_assets.MESH_ID_VANGUARD_HERO, false, false,
-    )
-
-    let lm_coords: [(str, f32, f32); 4] = [
-        ("landmark_north_gate", 0.0f32, -13.0f32),
-        ("landmark_south_gate", 0.0f32,  13.0f32),
-        ("landmark_east_gate",  13.0f32,  0.0f32),
-        ("landmark_west_gate", -13.0f32,  0.0f32),
-    ]
-    for i in 0u64..4u64 {
-        let (lname, lx, lz) = lm_coords[i]
-        let _lm = push_courtyard_node(
-            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
-            lname, .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32,
-            OPENPBR_WEATHERED_LIMESTONE, .OnTopOf { target_id: floor, offset_x: lx, offset_z: lz }, .Landmark,
-            pora_assets.MESH_ID_COVER_BLOCK, false, false,
-        )
-    }
-
-    let resolved = b.resolve()?
-    let props = Vec.with_capacity<CourtyardPropPlacement>(resolved.nodes.len())
-    let hero_spawn = pora_math.Vec3.new(0.0f32, 0.0f32, 5.4f32)
-
-    for i in 0..resolved.nodes.len() {
-        let n = resolved.nodes[i]
-        if n.role is .SpawnPoint {
-            hero_spawn = pora_math.Vec3.new(n.center.x, n.aabb.min.y, n.center.z)
-            continue
-        }
-        if n.role is .Landmark { continue }
-        add_prop_record(mut props, n, node_mesh_ids[i], node_mats[i], node_is_cover[i], node_is_skyline[i])
-    }
-
-    (resolved, props, hero_spawn, banner_anchors, cover_positions, skyline_count)
+    build_biome_scene_core(false, seed)?
 }
 
 /// Verifies zero XZ pairwise overlaps among outer horizon skyline spires (beyond `lint_scene`'s
@@ -592,79 +861,7 @@ pub fn collect_courtyard_sdf_occluders(
     actors: [SdfActorProxy],
     mut out: [pora_rhi.SdfOccluderGpu],
 ) -> u32 {
-    let limit = std.num.min(out.len().to_u32(), pora_rhi.MAX_SDF_OCCLUDERS)
-    if limit == 0u32 { return 0u32 }
-    let cursor: u32 = 0u32
-    let cover_idx: u32 = 0u32
-
-    for i in 0..props.len() {
-        if cursor >= limit { break }
-        let p = props[i]
-        if p.is_skyline { continue }
-        if p.mesh_id == pora_assets.MESH_ID_COBBLESTONE_FLOOR || p.mesh_id == pora_assets.MESH_ID_RUNIC_CROWN {
-            continue
-        }
-
-        if p.is_destructible_cover {
-            let bit = if cover_idx < 32u32 { 1u32 << cover_idx } else { 0u32 }
-            cover_idx += 1u32
-            if (intact_cover_mask & bit) == 0u32 { continue }
-            let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
-            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.24f32))
-            continue
-        }
-
-        if p.mesh_id == pora_assets.MESH_ID_OBSIDIAN_DAIS {
-            let r = std.f32.max(p.sx, p.sz) * 0.48f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.15f32))
-        } else if p.mesh_id == pora_assets.MESH_ID_RUNIC_OBELISK {
-            let r = std.f32.max(p.sx, p.sz) * 0.44f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.88f32))
-        } else if p.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN {
-            let r = std.f32.max(p.sx, p.sz) * 0.44f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.26f32))
-        } else if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER {
-            let r = std.f32.max(p.sx, p.sz) * 0.42f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.68f32))
-        } else if p.mesh_id == pora_assets.MESH_ID_BANNER_STANDARD {
-            push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(p.cx, p.cy, p.cz, 0.14f32, p.sy * 0.5f32, 0.30f32))
-        } else if p.mesh_id == pora_assets.MESH_ID_GOTHIC_ARCH {
-            // Decompose broken Gothic portal arch into 2 flanking piers + upper arch lintel so
-            // directional sun rays and glossy reflections pass cleanly through the open archway!
-            let (sn, cs) = std.f32.sin_cos(p.yaw)
-            let pier_off = p.sx * 0.375f32
-            let pier_h = p.sy * 0.64f32
-            let pier_y = p.cy - p.sy * 0.5f32 + pier_h * 0.5f32
-            let (phx, phz) = rotated_box_half_xz(p.sx * 0.22f32, p.sz * 0.90f32, p.yaw)
-            push_sdf(
-                mut out, mut cursor, limit,
-                make_sdf_box(p.cx - cs * pier_off, pier_y, p.cz + sn * pier_off, phx, pier_h * 0.5f32, phz, 0.28f32),
-            )
-            push_sdf(
-                mut out, mut cursor, limit,
-                make_sdf_box(p.cx + cs * pier_off, pier_y, p.cz - sn * pier_off, phx, pier_h * 0.5f32, phz, 0.28f32),
-            )
-            let lintel_h = p.sy * 0.26f32
-            let lintel_y = p.cy + p.sy * 0.5f32 - lintel_h * 0.5f32
-            let (lhx, lhz) = rotated_box_half_xz(p.sx * 0.88f32, p.sz * 0.82f32, p.yaw)
-            push_sdf(
-                mut out, mut cursor, limit,
-                make_sdf_box(p.cx, lintel_y, p.cz, lhx, lintel_h * 0.5f32, lhz, 0.28f32),
-            )
-        } else if p.mesh_id == pora_assets.MESH_ID_PERIMETER_BATTLEMENT {
-            let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
-            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.25f32))
-        }
-    }
-
-    for ai in 0..actors.len() {
-        if cursor >= limit { break }
-        let a = actors[ai]
-        if a.radius <= 0.0f32 || a.half_height <= 0.0f32 { continue }
-        push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(a.x, a.y, a.z, a.radius, a.half_height, a.mat_hint))
-    }
-
-    cursor
+    collect_level_sdf_occluders(.EdayCourtyard, props, intact_cover_mask, actors, mut out)
 }
 
 /// CPU mirror of `shaders/pora_common.slang`'s `eval_sdf_occluder` for exact deterministic tests.
@@ -744,9 +941,6 @@ pub fn load_eday_courtyard_default() -> EdayCourtyardBundle fails { ResolveError
 /// Resolves biome-aware sun, VSM ortho, volumetric mist/fog, sky, ground bounce, SSR & wetness uniforms.
 /// `BiomeKind.EdayCourtyard` delegates verbatim to `resolve_courtyard_lighting` (100% bit-identical!).
 pub fn resolve_biome_lighting(biome: BiomeKind, cfg_in: SceneMutationConfig) -> CourtyardLightingUniforms {
-    if biome == .EdayCourtyard {
-        return resolve_courtyard_lighting(cfg_in)
-    }
     let c = cfg_in.clamped()
     let sun_dir = c.sun_direction().normalize_or_zero()
     let sun_eye = sun_dir.scale(42.0f32)
@@ -754,36 +948,51 @@ pub fn resolve_biome_lighting(biome: BiomeKind, cfg_in: SceneMutationConfig) -> 
     let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
     let sun_vp = sun_proj.mul(sun_view)
 
-    // Distinct cool stormy slate-teal subterranean cavern skylight & emerald-teal flooded floor bounce
-    let (sr, sg, sb, si, amb, zr, zg, zb, hr, hg, hb, gr, gg, gb, falloff, bthr) = match c.weather {
-        .BloodEclipse => (
-            0.74f32, 0.42f32, 0.56f32, 1.85f32, 0.20f32,
-            0.022f32, 0.032f32, 0.056f32,
-            0.095f32, 0.115f32, 0.145f32,
-            0.018f32, 0.044f32, 0.052f32,
-            0.105f32, 1.06f32,
+    let (sr, sg, sb, si, amb, zr, zg, zb, hr, hg, hb, gr, gg, gb, falloff, bthr) = if biome == .EdayCourtyard {
+        let atm = c.weather.atmosphere()
+        let (gr0, gg0, gb0, fl0, bt0) = match c.weather {
+            .StormDusk => (0.028f32, 0.032f32, 0.044f32, 0.16f32, 1.16f32)
+            .BloodEclipse => (0.048f32, 0.018f32, 0.018f32, 0.13f32, 1.08f32)
+            .OvercastRain => (0.024f32, 0.034f32, 0.048f32, 0.11f32, 1.24f32)
+            .AshDawn => (0.042f32, 0.036f32, 0.032f32, 0.15f32, 1.12f32)
+        }
+        (
+            atm.sun_color_r, atm.sun_color_g, atm.sun_color_b, atm.sun_intensity, atm.ambient_strength,
+            atm.sky_zenith_r, atm.sky_zenith_g, atm.sky_zenith_b,
+            atm.sky_horizon_r, atm.sky_horizon_g, atm.sky_horizon_b,
+            gr0, gg0, gb0, fl0, bt0,
         )
-        .AshDawn => (
-            0.62f32, 0.86f32, 0.84f32, 2.25f32, 0.26f32,
-            0.018f32, 0.054f32, 0.072f32,
-            0.072f32, 0.185f32, 0.195f32,
-            0.015f32, 0.060f32, 0.062f32,
-            0.110f32, 1.08f32,
-        )
-        .StormDusk => (
-            0.46f32, 0.78f32, 0.88f32, 1.95f32, 0.24f32,
-            0.014f32, 0.042f32, 0.068f32,
-            0.042f32, 0.132f32, 0.168f32,
-            0.012f32, 0.050f32, 0.058f32,
-            0.105f32, 1.08f32,
-        )
-        .OvercastRain => (
-            0.48f32, 0.82f32, 0.86f32, 1.78f32, 0.27f32,
-            0.012f32, 0.046f32, 0.062f32,
-            0.046f32, 0.152f32, 0.172f32,
-            0.012f32, 0.056f32, 0.058f32,
-            0.095f32, 1.06f32,
-        )
+    } else {
+        match c.weather {
+            .BloodEclipse => (
+                0.74f32, 0.42f32, 0.56f32, 1.85f32, 0.20f32,
+                0.022f32, 0.032f32, 0.056f32,
+                0.095f32, 0.115f32, 0.145f32,
+                0.018f32, 0.044f32, 0.052f32,
+                0.105f32, 1.06f32,
+            )
+            .AshDawn => (
+                0.62f32, 0.86f32, 0.84f32, 2.25f32, 0.26f32,
+                0.018f32, 0.054f32, 0.072f32,
+                0.072f32, 0.185f32, 0.195f32,
+                0.015f32, 0.060f32, 0.062f32,
+                0.110f32, 1.08f32,
+            )
+            .StormDusk => (
+                0.46f32, 0.78f32, 0.88f32, 1.95f32, 0.24f32,
+                0.014f32, 0.042f32, 0.068f32,
+                0.042f32, 0.132f32, 0.168f32,
+                0.012f32, 0.050f32, 0.058f32,
+                0.105f32, 1.08f32,
+            )
+            .OvercastRain => (
+                0.48f32, 0.82f32, 0.86f32, 1.78f32, 0.27f32,
+                0.012f32, 0.046f32, 0.062f32,
+                0.046f32, 0.152f32, 0.172f32,
+                0.012f32, 0.056f32, 0.058f32,
+                0.095f32, 1.06f32,
+            )
+        }
     }
 
     CourtyardLightingUniforms {
@@ -809,10 +1018,6 @@ pub fn apply_biome_mutation_to_uniforms(
     cfg: SceneMutationConfig,
     diag: pora_rhi.DiagnosticMode,
 ) {
-    if biome == .EdayCourtyard {
-        apply_mutation_to_uniforms(mut u, cfg, diag)
-        return
-    }
     let lit = resolve_biome_lighting(biome, cfg)
     u.sun_vp_col0 = lit.sun_vp.c0.to_simd4()
     u.sun_vp_col1 = lit.sun_vp.c1.to_simd4()
@@ -829,11 +1034,8 @@ pub fn apply_biome_mutation_to_uniforms(
 }
 
 /// Zero-alloc Wave 7 multi-biome SDF occluder packer (`<= MAX_SDF_OCCLUDERS`).
-/// - For `BiomeKind.EdayCourtyard`: delegates verbatim to `collect_courtyard_sdf_occluders` (100% bit-identical!).
-/// - For `BiomeKind.SunkenCrypt`: packs submerged obsidian sanctum, bioluminescent jade `CryptLantern`s
-///   (with cyan-jade reflection hint `0.86` for flooded mirror reflections!), mossy octagonal aqueduct columns,
-///   sunken Gothic arches (decomposed into flanking piers + lintel), intact fractured sarcophagus cover walls,
-///   vaulted outer crypt buttresses, spectral banner standards, and active combat actors.
+/// `BiomeKind.EdayCourtyard` produces 100% bit-identical Wave 6 SDF occluders; `BiomeKind.SunkenCrypt`
+/// emits turquoise-jade lantern reflection hints (`0.86`) and flooded crypt obsidian/mossy hints.
 pub fn collect_level_sdf_occluders(
     biome: BiomeKind,
     props: [CourtyardPropPlacement],
@@ -841,13 +1043,14 @@ pub fn collect_level_sdf_occluders(
     actors: [SdfActorProxy],
     mut out: [pora_rhi.SdfOccluderGpu],
 ) -> u32 {
-    if biome == .EdayCourtyard {
-        return collect_courtyard_sdf_occluders(props, intact_cover_mask, actors, mut out)
-    }
+    let is_crypt = biome == .SunkenCrypt
     let limit = std.num.min(out.len().to_u32(), pora_rhi.MAX_SDF_OCCLUDERS)
     if limit == 0u32 { return 0u32 }
     let cursor: u32 = 0u32
     let cover_idx: u32 = 0u32
+    let cov_hint = if is_crypt { 0.22f32 } else { 0.24f32 }
+    let arch_hint = if is_crypt { 0.24f32 } else { 0.28f32 }
+    let bat_hint = if is_crypt { 0.24f32 } else { 0.25f32 }
 
     for i in 0..props.len() {
         if cursor >= limit { break }
@@ -865,27 +1068,26 @@ pub fn collect_level_sdf_occluders(
             cover_idx += 1u32
             if (intact_cover_mask & bit) == 0u32 { continue }
             let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
-            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.22f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, cov_hint))
             continue
         }
 
         if p.mesh_id == pora_assets.MESH_ID_OBSIDIAN_DAIS {
             let r = std.f32.max(p.sx, p.sz) * 0.48f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.16f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, if is_crypt { 0.16f32 } else { 0.15f32 }))
         } else if p.mesh_id == pora_assets.MESH_ID_RUNIC_OBELISK {
             let r = std.f32.max(p.sx, p.sz) * 0.44f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.90f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, if is_crypt { 0.90f32 } else { 0.88f32 }))
         } else if p.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN {
             let r = std.f32.max(p.sx, p.sz) * 0.44f32
-            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.24f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, if is_crypt { 0.24f32 } else { 0.26f32 }))
         } else if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER {
-            // CryptLanterns emit turquoise-jade reflections (hint >= 0.80); custom warm braziers keep 0.68
-            let is_jade_lantern = p.light_g > p.light_r || p.mat.albedo.y > p.mat.albedo.x
+            let is_jade_lantern = is_crypt && (p.light_g > p.light_r || p.mat.albedo.y > p.mat.albedo.x)
             let hint = if is_jade_lantern { 0.86f32 } else { 0.68f32 }
             let r = std.f32.max(p.sx, p.sz) * 0.42f32
             push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, hint))
         } else if p.mesh_id == pora_assets.MESH_ID_BANNER_STANDARD {
-            push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(p.cx, p.cy, p.cz, 0.14f32, p.sy * 0.5f32, 0.38f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(p.cx, p.cy, p.cz, 0.14f32, p.sy * 0.5f32, if is_crypt { 0.38f32 } else { 0.30f32 }))
         } else if p.mesh_id == pora_assets.MESH_ID_GOTHIC_ARCH {
             let (sn, cs) = std.f32.sin_cos(p.yaw)
             let pier_off = p.sx * 0.375f32
@@ -894,25 +1096,24 @@ pub fn collect_level_sdf_occluders(
             let (phx, phz) = rotated_box_half_xz(p.sx * 0.22f32, p.sz * 0.90f32, p.yaw)
             push_sdf(
                 mut out, mut cursor, limit,
-                make_sdf_box(p.cx - cs * pier_off, pier_y, p.cz + sn * pier_off, phx, pier_h * 0.5f32, phz, 0.24f32),
+                make_sdf_box(p.cx - cs * pier_off, pier_y, p.cz + sn * pier_off, phx, pier_h * 0.5f32, phz, arch_hint),
             )
             push_sdf(
                 mut out, mut cursor, limit,
-                make_sdf_box(p.cx + cs * pier_off, pier_y, p.cz - sn * pier_off, phx, pier_h * 0.5f32, phz, 0.24f32),
+                make_sdf_box(p.cx + cs * pier_off, pier_y, p.cz - sn * pier_off, phx, pier_h * 0.5f32, phz, arch_hint),
             )
             let lintel_h = p.sy * 0.26f32
             let lintel_y = p.cy + p.sy * 0.5f32 - lintel_h * 0.5f32
             let (lhx, lhz) = rotated_box_half_xz(p.sx * 0.88f32, p.sz * 0.82f32, p.yaw)
             push_sdf(
                 mut out, mut cursor, limit,
-                make_sdf_box(p.cx, lintel_y, p.cz, lhx, lintel_h * 0.5f32, lhz, 0.24f32),
+                make_sdf_box(p.cx, lintel_y, p.cz, lhx, lintel_h * 0.5f32, lhz, arch_hint),
             )
         } else if p.mesh_id == pora_assets.MESH_ID_PERIMETER_BATTLEMENT
-            || p.mesh_id == pora_assets.MESH_ID_COVER_BLOCK
-            || p.mesh_id == pora_assets.MESH_ID_MASONRY_RUIN_WALL
+            || (is_crypt && (p.mesh_id == pora_assets.MESH_ID_COVER_BLOCK || p.mesh_id == pora_assets.MESH_ID_MASONRY_RUIN_WALL))
         {
             let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
-            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.24f32))
+            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, bat_hint))
         }
     }
 

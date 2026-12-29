@@ -657,7 +657,7 @@ pub fn serialize_level_spec_json(
 }
 
 // =============================================================================
-// Biome Scene Builder (`EdayCourtyard` + `SunkenCrypt`) & Spatial Linter
+// Biome Scene Evaluator (`EdayCourtyard` + `SunkenCrypt` via WS-7B `pora_scene.build_biome_scene`)
 // =============================================================================
 
 priv struct EvaluatedLevel {
@@ -667,370 +667,15 @@ priv struct EvaluatedLevel {
     pub base_props: Vec<pora_scene.CourtyardPropPlacement>
 }
 
-/// Builds a deterministic, zero-overlap, 4/4-landmark-reachable `SunkenCrypt` arena scene
-/// using frozen `pora_scene.SceneBuilder` & `OpenPbrMaterial` recipes.
-priv fn build_sunken_crypt_base(
-    seed: u64,
-    hero_x: f32,
-    hero_z: f32,
-) -> Result<(pora_scene.SceneBuilder, u32, Vec<pora_scene.CourtyardPropPlacement>, u32), str> {
-    let b = pora_scene.SceneBuilder.new()
-    let props = Vec.with_capacity<pora_scene.CourtyardPropPlacement>(64u64)
-    let _ = seed
-
-    let floor_mat = pora_scene.OPENPBR_WET_BASALT_COBBLESTONE
-    let stone_mat = pora_scene.OPENPBR_WEATHERED_LIMESTONE
-    let dais_mat = pora_scene.OPENPBR_OBSIDIAN_MONOLITH
-    let lantern_mat = pora_scene.OPENPBR_AETHER_SHARD
-    let spire_mat = pora_scene.OPENPBR_OBSIDIAN_MONOLITH
-
-    // 1. Flooded mossy subterranean flagstone deck (top at y = 0.0)
-    let floor_id = b.add(
-        "sunken_crypt_floor",
-        .Ground,
-        pora_math.Vec3.new(48.0f32, 0.40f32, 48.0f32),
-        0.0f32,
-        floor_mat.to_material_def(),
-        .AtWorld { x: 0.0f32, y: -0.20f32, z: 0.0f32 },
-        .Ground,
-    )
-    props.push(pora_scene.CourtyardPropPlacement {
-        cx: 0.0f32, cy: -0.20f32, cz: 0.0f32,
-        sx: 48.0f32, sy: 0.40f32, sz: 48.0f32, yaw: 0.0f32,
-        mesh_id: pora_assets.MESH_ID_COBBLESTONE_FLOOR,
-        mat: floor_mat, collider_radius: 0.0f32,
-        is_solid: false, is_destructible_cover: false, is_skyline: false,
-        light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
-    })
-
-    // 2. Central Jade Conduit Dais + Runic Obelisk
-    let dais_id = b.add(
-        "crypt_central_dais",
-        .Box,
-        pora_math.Vec3.new(5.40f32, 0.42f32, 5.40f32),
-        0.0f32,
-        dais_mat.to_material_def(),
-        .OnTopOf { target_id: floor_id, offset_x: 0.0f32, offset_z: 0.0f32 },
-        .SolidProp,
-    )
-    props.push(pora_scene.CourtyardPropPlacement {
-        cx: 0.0f32, cy: 0.21f32, cz: 0.0f32,
-        sx: 5.40f32, sy: 0.42f32, sz: 5.40f32, yaw: 0.0f32,
-        mesh_id: pora_assets.MESH_ID_OBSIDIAN_DAIS,
-        mat: dais_mat, collider_radius: 2.75f32,
-        is_solid: true, is_destructible_cover: false, is_skyline: false,
-        light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
-    })
-
-    let ob_id = b.add(
-        "crypt_jade_conduit",
-        .Crystal,
-        pora_math.Vec3.new(1.30f32, 4.40f32, 1.30f32),
-        0.0f32,
-        lantern_mat.to_material_def(),
-        .OnTopOf { target_id: dais_id, offset_x: 0.0f32, offset_z: 0.0f32 },
-        .SolidProp,
-    )
-    b.attach_light(ob_id, pora_math.Vec3.new(0.14f32, 0.96f32, 0.72f32), 26.0f32, 19.0f32)
-    props.push(pora_scene.CourtyardPropPlacement {
-        cx: 0.0f32, cy: 2.62f32, cz: 0.0f32,
-        sx: 1.30f32, sy: 4.40f32, sz: 1.30f32, yaw: 0.0f32,
-        mesh_id: pora_assets.MESH_ID_RUNIC_OBELISK,
-        mat: lantern_mat, collider_radius: 0.85f32,
-        is_solid: true, is_destructible_cover: false, is_skyline: false,
-        light_r: 0.14f32, light_g: 0.96f32, light_b: 0.72f32, light_intensity: 26.0f32, light_radius: 19.0f32,
-    })
-
-    // 3. 6 Fractured Sarcophagus / Tomb Tactical Cover Walls (radius 7.2m, clear of hero spawn (0, 5.4))
-    for ci in 0..6u32 {
-        let ang = (ci.to_f32() / 6.0f32) * std.f32.TAU
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let cx = ca * 7.2f32
-        let cz = sa * 7.2f32
-        let yaw = -ang + 1.5707963f32
-        let _ = b.add(
-            "crypt_sarcophagus_cover_$ci",
-            .Box,
-            pora_math.Vec3.new(2.85f32, 1.48f32, 0.86f32),
-            yaw,
-            stone_mat.to_material_def(),
-            .OnTopOf { target_id: floor_id, offset_x: cx, offset_z: cz },
-            .SolidProp,
-        )
-        props.push(pora_scene.CourtyardPropPlacement {
-            cx, cy: 0.74f32, cz,
-            sx: 2.85f32, sy: 1.48f32, sz: 0.86f32, yaw,
-            mesh_id: pora_assets.MESH_ID_MASONRY_RUIN_WALL,
-            mat: stone_mat, collider_radius: 1.45f32,
-            is_solid: true, is_destructible_cover: true, is_skyline: false,
-            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
-        })
-    }
-
-    // 4. 8 Bioluminescent Jade-Teal Crypt Lanterns (radius 9.5m, 45° ring offset by 22.5°)
-    for li in 0..8u32 {
-        let ang = ((li.to_f32() + 0.5f32) / 8.0f32) * std.f32.TAU
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let lx = ca * 9.5f32
-        let lz = sa * 9.5f32
-        let lid = b.add(
-            "crypt_lantern_$li",
-            .Box,
-            pora_math.Vec3.new(0.85f32, 2.25f32, 0.85f32),
-            -ang,
-            lantern_mat.to_material_def(),
-            .OnTopOf { target_id: floor_id, offset_x: lx, offset_z: lz },
-            .SolidProp,
-        )
-        b.attach_light(lid, pora_math.Vec3.new(0.14f32, 0.96f32, 0.72f32), 18.0f32, 14.0f32)
-        props.push(pora_scene.CourtyardPropPlacement {
-            cx: lx, cy: 1.125f32, cz: lz,
-            sx: 0.85f32, sy: 2.25f32, sz: 0.85f32, yaw: -ang,
-            mesh_id: pora_assets.MESH_ID_ORNATE_BRAZIER,
-            mat: lantern_mat, collider_radius: 0.52f32,
-            is_solid: true, is_destructible_cover: false, is_skyline: false,
-            light_r: 0.14f32, light_g: 0.96f32, light_b: 0.72f32, light_intensity: 18.0f32, light_radius: 14.0f32,
-        })
-    }
-
-    // 5. 8 Octagonal Crypt Nave Columns (radius 12.2m)
-    for pi in 0..8u32 {
-        let ang = (pi.to_f32() / 8.0f32) * std.f32.TAU + 0.3926991f32
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let px = ca * 12.2f32
-        let pz = sa * 12.2f32
-        let _ = b.add(
-            "crypt_nave_column_$pi",
-            .Column,
-            pora_math.Vec3.new(1.45f32, 5.80f32, 1.45f32),
-            -ang,
-            stone_mat.to_material_def(),
-            .OnTopOf { target_id: floor_id, offset_x: px, offset_z: pz },
-            .SolidProp,
-        )
-        props.push(pora_scene.CourtyardPropPlacement {
-            cx: px, cy: 2.90f32, cz: pz,
-            sx: 1.45f32, sy: 5.80f32, sz: 1.45f32, yaw: -ang,
-            mesh_id: pora_assets.MESH_ID_FLUTED_COLUMN,
-            mat: stone_mat, collider_radius: 0.84f32,
-            is_solid: true, is_destructible_cover: false, is_skyline: false,
-            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
-        })
-    }
-
-    // 6. 4 Cardinal Crypt Portal Arches (radius 16.4m)
-    for ai in 0..4u32 {
-        let ang = (ai.to_f32() / 4.0f32) * std.f32.TAU
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let ax = ca * 16.4f32
-        let az = sa * 16.4f32
-        let yaw = -ang + 1.5707963f32
-        let _ = b.add(
-            "crypt_arch_$ai",
-            .Box,
-            pora_math.Vec3.new(5.20f32, 6.40f32, 1.45f32),
-            yaw,
-            stone_mat.to_material_def(),
-            .OnTopOf { target_id: floor_id, offset_x: ax, offset_z: az },
-            .SolidProp,
-        )
-        props.push(pora_scene.CourtyardPropPlacement {
-            cx: ax, cy: 3.20f32, cz: az,
-            sx: 5.20f32, sy: 6.40f32, sz: 1.45f32, yaw,
-            mesh_id: pora_assets.MESH_ID_GOTHIC_ARCH,
-            mat: stone_mat, collider_radius: 1.2f32,
-            is_solid: true, is_destructible_cover: false, is_skyline: false,
-            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
-        })
-    }
-
-    // 7. 12 Vaulted Outer Crypt Buttresses (radius 20.6m, clear of cardinal arches)
-    let buttress_angles = [
-        20.0f32, 45.0f32, 70.0f32,
-        110.0f32, 135.0f32, 160.0f32,
-        200.0f32, 225.0f32, 250.0f32,
-        290.0f32, 315.0f32, 340.0f32,
-    ]
-    for bi in 0..12u64 {
-        let ang = buttress_angles[bi] * 0.0174532925f32
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let bx = ca * 20.6f32
-        let bz = sa * 20.6f32
-        let yaw = -ang + 1.5707963f32
-        let _ = b.add(
-            "crypt_buttress_$bi",
-            .Box,
-            pora_math.Vec3.new(4.60f32, 4.10f32, 1.50f32),
-            yaw,
-            stone_mat.to_material_def(),
-            .OnTopOf { target_id: floor_id, offset_x: bx, offset_z: bz },
-            .SolidProp,
-        )
-        props.push(pora_scene.CourtyardPropPlacement {
-            cx: bx, cy: 2.05f32, cz: bz,
-            sx: 4.60f32, sy: 4.10f32, sz: 1.50f32, yaw,
-            mesh_id: pora_assets.MESH_ID_PERIMETER_BATTLEMENT,
-            mat: stone_mat, collider_radius: 1.6f32,
-            is_solid: true, is_destructible_cover: false, is_skyline: false,
-            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
-        })
-    }
-
-    // 8. 16 Outer Cavern Monolith Spires (`Decoration` skyline)
-    let skyline_cnt: u32 = 16u32
-    for si in 0..skyline_cnt {
-        let ang = (si.to_f32() / skyline_cnt.to_f32()) * std.f32.TAU + 0.19f32
-        let (sa, ca) = std.f32.sin_cos(ang)
-        let rad = 28.5f32 + ((si % 3u32).to_f32()) * 3.5f32
-        let sx_p = ca * rad
-        let sz_p = sa * rad
-        let h_s = 18.0f32 + ((si % 4u32).to_f32()) * 4.0f32
-        let _ = b.add(
-            "crypt_monolith_$si",
-            .Column,
-            pora_math.Vec3.new(5.4f32, h_s, 5.4f32),
-            -ang,
-            spire_mat.to_material_def(),
-            .AtWorld { x: sx_p, y: h_s * 0.5f32, z: sz_p },
-            .Decoration,
-        )
-        props.push(pora_scene.CourtyardPropPlacement {
-            cx: sx_p, cy: h_s * 0.5f32, cz: sz_p,
-            sx: 5.4f32, sy: h_s, sz: 5.4f32, yaw: -ang,
-            mesh_id: pora_assets.MESH_ID_SKYLINE_SPIRE,
-            mat: spire_mat, collider_radius: 0.0f32,
-            is_solid: false, is_destructible_cover: false, is_skyline: true,
-            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
-        })
-    }
-
-    // 9. Hero SpawnPoint + 4 Cardinal Reachable Landmarks
-    let _ = b.add(
-        "hero_spawn",
-        .Capsule,
-        pora_math.Vec3.new(0.85f32, 1.80f32, 0.85f32),
-        0.0f32,
-        pora_scene.OPENPBR_CERAMITE_ARMOR.to_material_def(),
-        .OnTopOf { target_id: floor_id, offset_x: hero_x, offset_z: hero_z },
-        .SpawnPoint,
-    )
-    let lm_coords = [
-        (0.0f32, -13.6f32),
-        (13.6f32, 0.0f32),
-        (-13.6f32, 0.0f32),
-        (0.0f32, 13.6f32),
-    ]
-    for li in 0..4u64 {
-        let (lx, lz) = lm_coords[li]
-        let _ = b.add(
-            "crypt_landmark_$li",
-            .Sphere,
-            pora_math.Vec3.new(0.60f32, 0.60f32, 0.60f32),
-            0.0f32,
-            lantern_mat.to_material_def(),
-            .OnTopOf { target_id: floor_id, offset_x: lx, offset_z: lz },
-            .Landmark,
-        )
-    }
-
-    .Ok((b, floor_id, props, skyline_cnt))
-}
-
-priv fn append_placements_to_builder(
-    mut b: pora_scene.SceneBuilder,
-    floor_id: u32,
-    placements: [pora_scene.PrefabPlacement],
-) {
-    for i in 0..placements.len() {
-        let p = placements[i]
-        let sc = p.resolved_scale()
-        let mat = p.resolved_material()
-        let role = if p.has_flag(pora_scene.PREFAB_FLAG_SKYLINE) || p.kind.is_enemy() {
-            pora_scene.NodeRole.Decoration
-        } else if p.has_flag(pora_scene.PREFAB_FLAG_SOLID) {
-            pora_scene.NodeRole.SolidProp
-        } else {
-            pora_scene.NodeRole.Decoration
-        }
-        let anchor = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) {
-            pora_scene.Anchor.AtWorld { x: p.x, y: p.y, z: p.z }
-        } else {
-            pora_scene.Anchor.OnTopOf { target_id: floor_id, offset_x: p.x, offset_z: p.z }
-        }
-        let nid = b.add(
-            "prefab_${p.kind.name()}_$i",
-            p.kind.default_scene_mesh_kind(),
-            sc,
-            p.yaw_rad(),
-            mat.to_material_def(),
-            anchor,
-            role,
-        )
-        let (lr, lg, lb, li, lrad) = p.resolved_light()
-        if li > 0.0f32 {
-            b.attach_light(nid, pora_math.Vec3.new(lr, lg, lb), li, lrad)
-        }
-    }
-}
-
 priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel, str> {
-    if spec.biome == .SunkenCrypt {
-        let (b, floor_id, base_props, skyline_cnt) = match build_sunken_crypt_base(spec.seed, spec.hero_spawn_x, spec.hero_spawn_z) {
-            .Ok(tup) => tup
-            .Err(err) => return .Err(err)
-        }
-        append_placements_to_builder(mut b, floor_id, spec.placements.view_of())
-        let scene = match try b.resolve() {
-            .Ok(sc) => sc
-            .Err(e) => return .Err("scene resolve failed: $e")
-        }
-        let lint = pora_scene.lint_scene(scene, 64u32, 0.50f32)
-        let solid_cnt: u32 = 0u32
-        let cover_cnt: u32 = 0u32
-        for i in 0..base_props.len() {
-            if base_props[i].is_solid { solid_cnt += 1u32 }
-            if base_props[i].is_destructible_cover { cover_cnt += 1u32 }
-        }
-        let extra_sky: u32 = 0u32
-        let extra_en: u32 = 0u32
-        for i in 0..spec.placements.len() {
-            let p = spec.placements[i]
-            if p.has_flag(pora_scene.PREFAB_FLAG_SOLID) { solid_cnt += 1u32 }
-            if p.has_flag(pora_scene.PREFAB_FLAG_DESTRUCTIBLE) { cover_cnt += 1u32 }
-            if p.has_flag(pora_scene.PREFAB_FLAG_SKYLINE) { extra_sky += 1u32 }
-            if p.kind.is_enemy() { extra_en += 1u32 }
-        }
-        let sum = pora_scene.LevelSummary {
-            seed: spec.seed,
-            arena_half_m: spec.arena_half_m,
-            hero_spawn_x: spec.hero_spawn_x,
-            hero_spawn_z: spec.hero_spawn_z,
-            prop_count: (base_props.len() + spec.placements.len()).to_u32(),
-            solid_prop_count: solid_cnt,
-            cover_count: cover_cnt,
-            light_count: lint.light_count,
-            skyline_count: skyline_cnt + extra_sky,
-            enemy_spawn_count: spec.initial_enemies + extra_en,
-            lint_finding_count: std.num.min(lint.findings.len(), 65535u64).to_u16(),
-            reachable_landmarks: std.num.min(lint.reachable_landmarks, 65535u32).to_u16(),
-            total_landmarks: std.num.min(lint.total_landmarks, 65535u32).to_u16(),
-            biome: .SunkenCrypt,
-            weather: spec.weather,
-            lint_passed: lint.passed(),
-        }
-        return .Ok(EvaluatedLevel { summary: sum, lint, scene, base_props })
-    }
-
-    // E-Day Cathedral Courtyard: start from canonical frozen scene + append any custom placements
-    let base_res = try pora_scene.build_eday_courtyard_scene(spec.seed)
+    let base_res = try pora_scene.build_biome_scene(spec.biome, spec.seed)
     let (base_scene, base_props, _, _, _, skyline_cnt) = match move base_res {
         .Ok(tup) => tup
-        .Err(e) => return .Err("build_eday_courtyard_scene failed: $e")
+        .Err(e) => return .Err("build_biome_scene(${spec.biome.name()}) failed: $e")
     }
     let scene = if spec.placements.len() == 0u64 {
         base_scene
     } else {
-        // Re-resolve with custom placements appended onto the canonical resolved scene
         let out_nodes = base_scene.nodes
         let ground_top = 0.0f32
         for i in 0..out_nodes.len() {
@@ -1046,7 +691,11 @@ priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel
             let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { ground_top + half.y }
             let center = pora_math.Vec3.new(p.x, wy, p.z)
             let aabb = pora_math.Aabb.from_center_half(center, half)
-            let mat = p.resolved_material()
+            let mat = if p.has_flag(pora_scene.PREFAB_FLAG_MATERIAL_OVERRIDE) && p.material_override != pora_scene.PREFAB_MAT_DEFAULT {
+                p.resolved_material()
+            } else {
+                pora_scene.biome_default_prefab_material(spec.biome, p.kind)
+            }
             let (lr, lg, lb, li, lrad) = p.resolved_light()
             let role = if p.has_flag(pora_scene.PREFAB_FLAG_SKYLINE) || p.kind.is_enemy() {
                 pora_scene.NodeRole.Decoration
@@ -1103,7 +752,7 @@ priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel
         lint_finding_count: std.num.min(lint.findings.len(), 65535u64).to_u16(),
         reachable_landmarks: std.num.min(lint.reachable_landmarks, 65535u32).to_u16(),
         total_landmarks: std.num.min(lint.total_landmarks, 65535u32).to_u16(),
-        biome: .EdayCourtyard,
+        biome: spec.biome,
         weather: spec.weather,
         lint_passed: lint.passed(),
     }
@@ -1114,60 +763,9 @@ priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel
 // Live ArenaGame Biome, Custom Prefab Placement, & Quality Preset Application
 // =============================================================================
 
-/// Strictly idempotent per-frame `SunkenCrypt` subterranean mossy-stone + jade-teal lantern
-/// styling applied onto freshly extracted `g.instances` / `g.lights` (never mutating persistent
-/// `g.static_props`, so 60+ frames of `pora play` / `pora perf` have ZERO albedo decay, and
-/// comparing exact `pora_assets.MESH_ID_*` constants so `MESH_ID_ORNATE_BRAZIER` (11) becomes
-/// jade lanterns while `MESH_ID_OBSIDIAN_DAIS` (12) remains dark obsidian stone).
-priv fn apply_sunken_crypt_frame_styling(mut g: pora_game_survivors.ArenaGame) {
-    let sz = std.simd.f32x4.to_array(g.uniforms.sky_zenith_fog)
-    let sh = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
-    let gcm = std.simd.f32x4.to_array(g.uniforms.ground_color_mode)
-    let r0 = std.simd.f32x4.to_array(g.uniforms.reserved0)
-    g.uniforms.sun_color_ambient = std.simd.f32x4.from_array([0.46f32, 0.72f32, 0.78f32, 0.24f32])
-    g.uniforms.sky_zenith_fog = std.simd.f32x4.from_array([0.010f32, 0.032f32, 0.040f32, std.f32.max(sz[3], 0.019f32)])
-    g.uniforms.sky_horizon_exp = std.simd.f32x4.from_array([0.036f32, 0.105f32, 0.118f32, sh[3]])
-    g.uniforms.ground_color_mode = std.simd.f32x4.from_array([0.014f32, 0.034f32, 0.036f32, gcm[3]])
-    g.uniforms.reserved0 = std.simd.f32x4.from_array([std.f32.max(r0[0], 0.90f32), r0[1], r0[2], r0[3]])
-
-    for i in 0..g.instances.len() {
-        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
-        let mid = if sm[3] < 0.0f32 { 255u32 } else { (sm[3] + 0.5f32).to_u32() }
-        let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
-        if mid == pora_assets.MESH_ID_COBBLESTONE_FLOOR {
-            g.instances[i].albedo_rough = std.simd.f32x4.from_array([0.065f32, 0.108f32, 0.098f32, 0.16f32])
-        } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
-            let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
-            g.instances[i].albedo_rough = std.simd.f32x4.from_array([0.14f32, 0.96f32, 0.72f32, 0.18f32])
-            g.instances[i].metal_emit_flash = std.simd.f32x4.from_array([mf[0], 4.2f32, mf[2], mf[3]])
-        } else if mid == pora_assets.MESH_ID_COVER_BLOCK
-            || mid == pora_assets.MESH_ID_FLUTED_COLUMN
-            || mid == pora_assets.MESH_ID_GOTHIC_ARCH
-            || mid == pora_assets.MESH_ID_PERIMETER_BATTLEMENT
-            || mid == pora_assets.MESH_ID_SKYLINE_SPIRE
-            || mid == pora_assets.MESH_ID_OBSIDIAN_DAIS
-            || mid == pora_assets.MESH_ID_MASONRY_RUIN_WALL
-            || mid == pora_assets.MESH_ID_BANNER_STANDARD
-        {
-            g.instances[i].albedo_rough = std.simd.f32x4.from_array([
-                ar[0] * 0.74f32,
-                ar[1] * 0.92f32,
-                ar[2] * 0.88f32,
-                ar[3] * 0.82f32,
-            ])
-        }
-    }
-
-    for i in 0..g.lights.len() {
-        let ci = std.simd.f32x4.to_array(g.lights[i].color_intensity)
-        if ci[0] > 0.80f32 && ci[1] < 0.70f32 && ci[2] < 0.30f32 {
-            g.lights[i].color_intensity = std.simd.f32x4.from_array([0.14f32, 0.96f32, 0.72f32, 18.0f32])
-        }
-    }
-}
-
-/// Applies active biome, `SceneMutationConfig`, custom `LevelSpec` placements, and
-/// `RenderQualityPreset` (`UltraAAA` vs `CompetitiveEsports`) onto a live `ArenaGame` frame.
+/// Applies active biome (via zero-alloc `ArenaGame.set_biome_zero_alloc`), `SceneMutationConfig`,
+/// custom `LevelSpec` placements, and `RenderQualityPreset` (`UltraAAA` vs `CompetitiveEsports`)
+/// directly onto a live `ArenaGame` frame. Strictly idempotent across repeated frames (`pso_compiles == 0`).
 pub fn apply_level_to_arena_game(
     mut g: pora_game_survivors.ArenaGame,
     spec: pora_scene.LevelSpec,
@@ -1177,13 +775,11 @@ pub fn apply_level_to_arena_game(
     height: u32,
     mode: pora_rhi.DiagnosticMode,
 ) -> u32 {
-    let chunks_spawned = apply_scene_mutation_to_game(mut g, mut_cfg, width, height, mode)
-
-    // Strictly idempotent per-frame SunkenCrypt styling (applied before custom placements so
-    // user-authored prefab materials & lights remain exact).
-    if spec.biome == .SunkenCrypt {
-        apply_sunken_crypt_frame_styling(mut g)
+    if g.active_biome != spec.biome {
+        let _ = g.set_biome_zero_alloc(spec.biome)
     }
+    g.set_quality_preset(quality)
+    let chunks_spawned = apply_scene_mutation_to_game(mut g, mut_cfg, width, height, mode)
 
     // Append custom `LevelSpec.placements` directly into extracted GPU `instances` + `lights`
     let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
@@ -1193,7 +789,11 @@ pub fn apply_level_to_arena_game(
         if g.instances.len() >= max_inst { break }
         let p = spec.placements[i]
         let sc = p.resolved_scale()
-        let mat = p.resolved_material()
+        let mat = if p.has_flag(pora_scene.PREFAB_FLAG_MATERIAL_OVERRIDE) && p.material_override != pora_scene.PREFAB_MAT_DEFAULT {
+            p.resolved_material()
+        } else {
+            pora_scene.biome_default_prefab_material(spec.biome, p.kind)
+        }
         let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { sc.y * 0.5f32 }
         let ctag = (230u64 + (i & 31u64)).to_u32()
         g.instances.push(pora_rhi.DrawInstance {
@@ -1339,7 +939,13 @@ pub fn run_load_level_json(
     session.quality = next_quality
     session.switch_count += 1u32
 
-    let next_mut = pora_scene.SceneMutationConfig.from_weather(session.spec.weather)
+    let next_mut = if session.spec.biome == .SunkenCrypt && session.spec.weather == .OvercastRain {
+        pora_scene.sunken_crypt_default_mutation()
+    } else if session.spec.biome == .EdayCourtyard && session.spec.weather == .StormDusk {
+        pora_scene.SceneMutationConfig.default_eday()
+    } else {
+        pora_scene.SceneMutationConfig.from_weather(session.spec.weather)
+    }
     next_mut.blast_cover_mask = next_cover_mask
     history.current = next_mut.clamped()
 
@@ -1357,7 +963,7 @@ pub fn run_load_level_json(
                 return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
             }
         }
-        let g_res = try pora_game_survivors.ArenaGame.new(session.spec.seed, session.spec.initial_enemies)
+        let g_res = try pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, session.spec.initial_enemies)
         match move g_res {
             .Err(e) => return "{\"ok\":false,\"error\":\"preview init failed: ${json_escape("$e")}\"}"
             .Ok(g) => {
@@ -1599,7 +1205,7 @@ pub fn run_spawn_prefab_json(
                 return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
             }
         }
-        let g_res = try pora_game_survivors.ArenaGame.new(session.spec.seed, session.spec.initial_enemies)
+        let g_res = try pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, session.spec.initial_enemies)
         match move g_res {
             .Err(e) => preview_json = "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
             .Ok(g) => {

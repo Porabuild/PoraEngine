@@ -684,4 +684,21 @@ test "wave7_eday_bit_identity_and_zero_alloc_instant_respawn_checkpoint_reset" {
     let crypt_base = pora_scene.export_builtin_base_placements(.SunkenCrypt, pora_scene.SUNKEN_CRYPT_DEFAULT_SEED)
     assert eday_base.len() >= 50u64 && eday_base.len() <= pora_scene.MAX_LEVEL_PREFABS.to_u64()
     assert crypt_base.len() >= 50u64 && crypt_base.len() <= pora_scene.MAX_LEVEL_PREFABS.to_u64()
+
+    // Direct compact BiomeSwapBank prop generator MUST match SceneBuilder-resolved scenes bit-for-bit!
+    let seed = pora_scene.SUNKEN_CRYPT_DEFAULT_SEED
+    let (e_dir, e_ban, e_cov) = pora_scene.build_biome_props_direct(false, seed)
+    assert e_dir.len() == w6.props.len()
+    assert e_ban.len() == w6.banner_anchors.len()
+    assert e_cov.len() == w6.cover_positions.len()
+    for i in 0..w6.props.len() {
+        assert e_dir[i] == w6.props[i]
+    }
+    let (c_dir, c_ban, c_cov) = pora_scene.build_biome_props_direct(true, seed)
+    assert c_dir.len() == crypt.props.len()
+    assert c_ban.len() == crypt.banner_anchors.len()
+    assert c_cov.len() == crypt.cover_positions.len()
+    for i in 0..crypt.props.len() {
+        assert c_dir[i] == crypt.props[i]
+    }
 }

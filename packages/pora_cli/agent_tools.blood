@@ -539,15 +539,13 @@ pub fn run_perf_report_json_v7(
         return "{\"ok\":false,\"error\":\"failed to create out dir\"}"
     }
 
-    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+    let g_res = try pora_game_survivors.ArenaGame.new_for_biome(biome, 2026u64, 260u32)
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
             let level_spec = pora_scene.LevelSpec.default_for_biome(biome, 2026u64)
-            let mut_cfg = pora_scene.SceneMutationConfig.from_weather(biome.default_weather())
-            if biome == .SunkenCrypt {
-                let _ = g.set_mutation(mut_cfg)
-            }
+            let mut_cfg = pora_scene.default_mutation_for_biome(biome)
+            g.set_quality_preset(quality)
             // Warm up 45 ticks so horde, projectiles, cloth, and SVT paging reach steady state
             let peak_dma: u64 = 0u64
             for t in 0..45u64 {

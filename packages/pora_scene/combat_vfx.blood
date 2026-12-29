@@ -241,84 +241,7 @@ priv fn push_emitter_bounded(
 /// - Weather-driven atmospheric courtyard emitters (`StormDusk`, `BloodEclipse`, `OvercastRain`, `AshDawn`)
 /// - Up to 6 live dynamic masonry shatter dust & spark burst emitters!
 pub fn CombatVfxSystem.build_gpu_emitters(mut vfx: CombatVfxSystem, weather: WeatherPreset) -> u32 {
-    vfx.emitters.clear()
-
-    // 1. 4 Ornate Brazier rising ember fountains (rate modulated by weather)
-    let brazier_rate = match weather {
-        .BloodEclipse => 46.0f32
-        .OvercastRain => 22.0f32
-        .AshDawn => 30.0f32
-        .StormDusk => 36.0f32
-    }
-    let b_cap = std.num.min(vfx.brazier_positions.len(), 4u64)
-    for i in 0..b_cap {
-        let bp = vfx.brazier_positions[i]
-        push_emitter_bounded(
-            mut vfx.emitters,
-            bp.x, bp.y, bp.z,
-            0.34f32,
-            brazier_rate,
-            PARTICLE_KIND_EMBER,
-            2.65f32,
-            0.44f32,
-        )
-    }
-
-    // 2. Weather-adaptive courtyard atmospheric emitters (drifting volcanic ash / rain sheets / eclipse embers)
-    match weather {
-        .StormDusk => {
-            push_emitter_bounded(mut vfx.emitters,  0.0f32, 6.2f32, -2.0f32, 14.5f32, 42.0f32, PARTICLE_KIND_SMOKE_ASH, 1.35f32, 1.10f32)
-            push_emitter_bounded(mut vfx.emitters, -6.0f32, 4.8f32,  4.0f32, 11.0f32, 28.0f32, PARTICLE_KIND_EMBER,     1.60f32, 0.85f32)
-            push_emitter_bounded(mut vfx.emitters,  6.5f32, 5.4f32, -6.5f32, 12.0f32, 34.0f32, PARTICLE_KIND_SMOKE_ASH, 1.20f32, 1.05f32)
-        }
-        .BloodEclipse => {
-            push_emitter_bounded(mut vfx.emitters,  0.0f32, 5.2f32,  0.0f32, 16.0f32, 64.0f32, PARTICLE_KIND_EMBER,     2.40f32, 1.20f32)
-            push_emitter_bounded(mut vfx.emitters, -8.0f32, 5.8f32, -6.0f32, 12.0f32, 48.0f32, PARTICLE_KIND_SMOKE_ASH, 1.65f32, 1.15f32)
-            push_emitter_bounded(mut vfx.emitters,  8.0f32, 5.8f32,  6.0f32, 12.0f32, 48.0f32, PARTICLE_KIND_SMOKE_ASH, 1.65f32, 1.15f32)
-            push_emitter_bounded(mut vfx.emitters,  0.0f32, 3.2f32,  0.0f32,  2.2f32, 38.0f32, PARTICLE_KIND_SPARK,     3.20f32, 0.90f32)
-        }
-        .OvercastRain => {
-            push_emitter_bounded(mut vfx.emitters, -7.0f32, 11.5f32, -7.0f32, 10.5f32, 140.0f32, PARTICLE_KIND_RAIN, 11.5f32, 0.14f32)
-            push_emitter_bounded(mut vfx.emitters,  7.0f32, 11.5f32, -7.0f32, 10.5f32, 140.0f32, PARTICLE_KIND_RAIN, 11.5f32, 0.14f32)
-            push_emitter_bounded(mut vfx.emitters, -7.0f32, 11.5f32,  7.0f32, 10.5f32, 140.0f32, PARTICLE_KIND_RAIN, 11.5f32, 0.14f32)
-            push_emitter_bounded(mut vfx.emitters,  7.0f32, 11.5f32,  7.0f32, 10.5f32, 140.0f32, PARTICLE_KIND_RAIN, 11.5f32, 0.14f32)
-        }
-        .AshDawn => {
-            push_emitter_bounded(mut vfx.emitters,  0.0f32, 6.8f32, -4.0f32, 15.5f32, 54.0f32, PARTICLE_KIND_SMOKE_ASH, 0.95f32, 1.25f32)
-            push_emitter_bounded(mut vfx.emitters, -7.5f32, 5.5f32,  5.0f32, 11.5f32, 36.0f32, PARTICLE_KIND_SMOKE_ASH, 0.90f32, 1.20f32)
-            push_emitter_bounded(mut vfx.emitters,  4.0f32, 3.6f32,  2.0f32,  9.0f32, 24.0f32, PARTICLE_KIND_EMBER,     1.30f32, 0.95f32)
-        }
-    }
-
-    // 3. Active dynamic masonry shatter dust clouds & spark bursts
-    for i in 0..vfx.blast_bursts.len() {
-        let b = vfx.blast_bursts[i]
-        if !b.active { continue }
-        let rem = std.f32.clamp(1.0f32 - b.age_s / std.f32.max(b.life_s, 0.01f32), 0.0f32, 1.0f32)
-        // Early-phase bright impact sparks + sustained billowing masonry dust plume
-        if rem > 0.35f32 {
-            push_emitter_bounded(
-                mut vfx.emitters,
-                b.x, b.y + 0.35f32, b.z,
-                b.radius_m * 0.65f32,
-                95.0f32 * rem * b.intensity,
-                PARTICLE_KIND_SPARK,
-                6.8f32,
-                1.35f32,
-            )
-        }
-        push_emitter_bounded(
-            mut vfx.emitters,
-            b.x, b.y + 0.25f32, b.z,
-            b.radius_m,
-            68.0f32 * rem * b.intensity,
-            PARTICLE_KIND_SMOKE_ASH,
-            2.9f32,
-            1.45f32,
-        )
-    }
-
-    vfx.emitters.len().to_u32()
+    vfx.build_gpu_emitters_for_biome(.EdayCourtyard, weather)
 }
 
 /// Replaces emitter crown anchors (4 E-Day braziers or up to 8 Sunken Crypt lanterns) completely in-place
@@ -360,78 +283,92 @@ pub fn CombatVfxSystem.build_gpu_emitters_for_biome(
     biome: BiomeKind,
     weather: WeatherPreset,
 ) -> u32 {
-    if biome == .EdayCourtyard {
-        return vfx.build_gpu_emitters(weather)
-    }
     vfx.emitters.clear()
+    let is_crypt = biome == .SunkenCrypt
 
-    // 1. Central submerged obsidian sanctum orbiting turquoise-jade bioluminescent spore vortex
-    //    (center_d2 < 2.5 && spread < 0.55 selects gpu_particles.slang's orbiting cyan-jade mote shader!)
-    push_emitter_bounded(
-        mut vfx.emitters,
-        0.0f32, 2.35f32, 0.0f32,
-        0.72f32,
-        42.0f32,
-        PARTICLE_KIND_SPARK,
-        1.15f32,
-        0.42f32,
-    )
+    if !is_crypt {
+        // 1. 4 Ornate Brazier rising ember fountains (100% bit-identical to Wave 5/6!)
+        let brazier_rate = match weather {
+            .BloodEclipse => 46.0f32
+            .OvercastRain => 22.0f32
+            .AshDawn => 30.0f32
+            .StormDusk => 36.0f32
+        }
+        let b_cap = std.num.min(vfx.brazier_positions.len(), 4u64)
+        for i in 0..b_cap {
+            let bp = vfx.brazier_positions[i]
+            push_emitter_bounded(mut vfx.emitters, bp.x, bp.y, bp.z, 0.34f32, brazier_rate, PARTICLE_KIND_EMBER, 2.65f32, 0.44f32)
+        }
 
-    // 2. Up to 6 CryptLantern bioluminescent rising spore & mist emitters
-    let lantern_cap = std.num.min(vfx.brazier_positions.len(), 6u64)
-    for i in 0..lantern_cap {
-        let lp = vfx.brazier_positions[i]
-        push_emitter_bounded(
-            mut vfx.emitters,
-            lp.x, lp.y, lp.z,
-            0.36f32,
-            24.0f32,
-            PARTICLE_KIND_SMOKE_ASH,
-            0.95f32,
-            0.52f32,
-        )
+        // 2. Weather-adaptive courtyard atmospheric emitters
+        match weather {
+            .StormDusk => {
+                push_emitter_bounded(mut vfx.emitters,  0.0f32, 6.2f32, -2.0f32, 14.5f32, 42.0f32, PARTICLE_KIND_SMOKE_ASH, 1.35f32, 1.10f32)
+                push_emitter_bounded(mut vfx.emitters, -6.0f32, 4.8f32,  4.0f32, 11.0f32, 28.0f32, PARTICLE_KIND_EMBER,     1.60f32, 0.85f32)
+                push_emitter_bounded(mut vfx.emitters,  6.5f32, 5.4f32, -6.5f32, 12.0f32, 34.0f32, PARTICLE_KIND_SMOKE_ASH, 1.20f32, 1.05f32)
+            }
+            .BloodEclipse => {
+                push_emitter_bounded(mut vfx.emitters,  0.0f32, 5.2f32,  0.0f32, 16.0f32, 64.0f32, PARTICLE_KIND_EMBER,     2.40f32, 1.20f32)
+                push_emitter_bounded(mut vfx.emitters, -8.0f32, 5.8f32, -6.0f32, 12.0f32, 48.0f32, PARTICLE_KIND_SMOKE_ASH, 1.65f32, 1.15f32)
+                push_emitter_bounded(mut vfx.emitters,  8.0f32, 5.8f32,  6.0f32, 12.0f32, 48.0f32, PARTICLE_KIND_SMOKE_ASH, 1.65f32, 1.15f32)
+                push_emitter_bounded(mut vfx.emitters,  0.0f32, 3.2f32,  0.0f32,  2.2f32, 38.0f32, PARTICLE_KIND_SPARK,     3.20f32, 0.90f32)
+            }
+            .OvercastRain => {
+                for qi in 0..4u32 {
+                    let rx = if (qi & 1u32) == 0u32 { -7.0f32 } else { 7.0f32 }
+                    let rz = if (qi & 2u32) == 0u32 { -7.0f32 } else { 7.0f32 }
+                    push_emitter_bounded(mut vfx.emitters, rx, 11.5f32, rz, 10.5f32, 140.0f32, PARTICLE_KIND_RAIN, 11.5f32, 0.14f32)
+                }
+            }
+            .AshDawn => {
+                push_emitter_bounded(mut vfx.emitters,  0.0f32, 6.8f32, -4.0f32, 15.5f32, 54.0f32, PARTICLE_KIND_SMOKE_ASH, 0.95f32, 1.25f32)
+                push_emitter_bounded(mut vfx.emitters, -7.5f32, 5.5f32,  5.0f32, 11.5f32, 36.0f32, PARTICLE_KIND_SMOKE_ASH, 0.90f32, 1.20f32)
+                push_emitter_bounded(mut vfx.emitters,  4.0f32, 3.6f32,  2.0f32,  9.0f32, 24.0f32, PARTICLE_KIND_EMBER,     1.30f32, 0.95f32)
+            }
+        }
+    } else {
+        // 1. Central submerged obsidian sanctum orbiting turquoise-jade bioluminescent spore vortex
+        push_emitter_bounded(mut vfx.emitters, 0.0f32, 2.35f32, 0.0f32, 0.72f32, 42.0f32, PARTICLE_KIND_SPARK, 1.15f32, 0.42f32)
+
+        // 2. Up to 6 CryptLantern bioluminescent rising spore & mist emitters
+        let lantern_cap = std.num.min(vfx.brazier_positions.len(), 6u64)
+        for i in 0..lantern_cap {
+            let lp = vfx.brazier_positions[i]
+            push_emitter_bounded(mut vfx.emitters, lp.x, lp.y, lp.z, 0.36f32, 24.0f32, PARTICLE_KIND_SMOKE_ASH, 0.95f32, 0.52f32)
+        }
+
+        // 3. Subterranean flooded crypt rainfall / cavern ceiling drip curtains
+        let rain_rate = match weather {
+            .OvercastRain => 130.0f32
+            .StormDusk => 95.0f32
+            .BloodEclipse => 64.0f32
+            .AshDawn => 58.0f32
+        }
+        for qi in 0..4u32 {
+            let rx = if (qi & 1u32) == 0u32 { -7.2f32 } else { 7.2f32 }
+            let rz = if (qi & 2u32) == 0u32 { -7.2f32 } else { 7.2f32 }
+            push_emitter_bounded(mut vfx.emitters, rx, 11.2f32, rz, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
+        }
+
+        // 4. Low drifting subterranean slate-teal volumetric mist skimming above the flooded water floor
+        push_emitter_bounded(mut vfx.emitters, 0.0f32, 1.35f32, 0.0f32, 16.5f32, 36.0f32, PARTICLE_KIND_SMOKE_ASH, 0.55f32, 1.25f32)
     }
 
-    // 3. Subterranean flooded crypt rainfall / cavern ceiling drip curtains
-    let rain_rate = match weather {
-        .OvercastRain => 130.0f32
-        .StormDusk => 95.0f32
-        .BloodEclipse => 64.0f32
-        .AshDawn => 58.0f32
-    }
-    push_emitter_bounded(mut vfx.emitters, -7.2f32, 11.2f32, -7.2f32, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
-    push_emitter_bounded(mut vfx.emitters,  7.2f32, 11.2f32, -7.2f32, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
-    push_emitter_bounded(mut vfx.emitters, -7.2f32, 11.2f32,  7.2f32, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
-    push_emitter_bounded(mut vfx.emitters,  7.2f32, 11.2f32,  7.2f32, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
-
-    // 4. Low drifting subterranean slate-teal volumetric mist skimming above the flooded water floor
-    push_emitter_bounded(mut vfx.emitters,  0.0f32, 1.35f32,  0.0f32, 16.5f32, 36.0f32, PARTICLE_KIND_SMOKE_ASH, 0.55f32, 1.25f32)
-
-    // 5. Active dynamic sarcophagus/masonry shatter bursts (strictly bounded within MAX_PARTICLE_EMITTERS = 16)
+    // Shared active dynamic masonry shatter bursts (strictly bounded within MAX_PARTICLE_EMITTERS = 16)
+    let spark_rate = if is_crypt { 88.0f32 } else { 95.0f32 }
+    let spark_spd = if is_crypt { 6.2f32 } else { 6.8f32 }
+    let spark_spr = if is_crypt { 1.30f32 } else { 1.35f32 }
+    let dust_rate = if is_crypt { 62.0f32 } else { 68.0f32 }
+    let dust_spd = if is_crypt { 2.6f32 } else { 2.9f32 }
+    let dust_spr = if is_crypt { 1.40f32 } else { 1.45f32 }
     for i in 0..vfx.blast_bursts.len() {
         let b = vfx.blast_bursts[i]
         if !b.active { continue }
         let rem = std.f32.clamp(1.0f32 - b.age_s / std.f32.max(b.life_s, 0.01f32), 0.0f32, 1.0f32)
         if rem > 0.35f32 {
-            push_emitter_bounded(
-                mut vfx.emitters,
-                b.x, b.y + 0.35f32, b.z,
-                b.radius_m * 0.65f32,
-                88.0f32 * rem * b.intensity,
-                PARTICLE_KIND_SPARK,
-                6.2f32,
-                1.30f32,
-            )
+            push_emitter_bounded(mut vfx.emitters, b.x, b.y + 0.35f32, b.z, b.radius_m * 0.65f32, spark_rate * rem * b.intensity, PARTICLE_KIND_SPARK, spark_spd, spark_spr)
         }
-        push_emitter_bounded(
-            mut vfx.emitters,
-            b.x, b.y + 0.25f32, b.z,
-            b.radius_m,
-            62.0f32 * rem * b.intensity,
-            PARTICLE_KIND_SMOKE_ASH,
-            2.6f32,
-            1.40f32,
-        )
+        push_emitter_bounded(mut vfx.emitters, b.x, b.y + 0.25f32, b.z, b.radius_m, dust_rate * rem * b.intensity, PARTICLE_KIND_SMOKE_ASH, dust_spd, dust_spr)
     }
 
     vfx.emitters.len().to_u32()
