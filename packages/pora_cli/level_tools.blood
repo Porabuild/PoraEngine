@@ -1,0 +1,1680 @@
+/// Wave 7 AI-Agent Level Authoring MCP Tools (`pora_load_level`, `pora_spawn_prefab`,
+/// `pora_export_scene`) and shared `--biome` / `--preset` / `--level` session runtime.
+/// Built cleanly in Pure Blood against frozen `packages/pora_scene/level_api.blood` so
+/// live biome switching, prefab authoring, bounds/overlap validation, deterministic
+/// `LevelSpec v1` JSON export/import round-trips, and `CompetitiveEsports` preset switching
+/// all work end-to-end with `pso_compiles: 0`.
+namespace pora_cli
+
+pub const MAX_LEVEL_UNDO_DEPTH: u64 = 32u64
+
+pub struct LevelUndoSnapshot {
+    pub spec: pora_scene.LevelSpec
+    pub mutation_cfg: pora_scene.SceneMutationConfig
+    pub quality: pora_scene.RenderQualityPreset
+}
+
+/// Persistent live level-authoring session owned by `run_mcp_stdio()` across non-EOF requests.
+pub struct McpLevelSession {
+    pub spec: pora_scene.LevelSpec
+    pub quality: pora_scene.RenderQualityPreset
+    pub level_undo_stack: Vec<LevelUndoSnapshot>
+    /// Chronological undo stack tag: `1` = `SceneMutationHistory` entry, `2` = `level_undo_stack` entry.
+    pub undo_timeline: Vec<u8>
+    pub next_entity_id: u32
+    pub switch_count: u32
+}
+
+pub fn clone_level_spec(s: pora_scene.LevelSpec) -> pora_scene.LevelSpec {
+    let copied = Vec.with_capacity<pora_scene.PrefabPlacement>(s.placements.len())
+    for i in 0..s.placements.len() {
+        copied.push(s.placements[i])
+    }
+    pora_scene.LevelSpec {
+        version: s.version,
+        name: s.name.clone(),
+        biome: s.biome,
+        weather: s.weather,
+        seed: s.seed,
+        arena_half_m: s.arena_half_m,
+        hero_spawn_x: s.hero_spawn_x,
+        hero_spawn_z: s.hero_spawn_z,
+        initial_enemies: s.initial_enemies,
+        placements: copied,
+    }
+}
+
+pub fn McpLevelSession.new() -> McpLevelSession {
+    McpLevelSession {
+        spec: pora_scene.LevelSpec.default_for_biome(.EdayCourtyard, 0xED47_2026u64),
+        quality: .UltraAAA,
+        level_undo_stack: Vec.with_capacity<LevelUndoSnapshot>(8u64),
+        undo_timeline: Vec.with_capacity<u8>(16u64),
+        next_entity_id: 1000u32,
+        switch_count: 0u32,
+    }
+}
+
+priv fn trim_u8_timeline(mut tl: Vec<u8>, max_len: u64) {
+    if tl.len() <= max_len { return }
+    let start = tl.len() - max_len
+    let kept = Vec.with_capacity<u8>(max_len)
+    for i in start..tl.len() { kept.push(tl[i]) }
+    tl = kept
+}
+
+pub fn McpLevelSession.push_level_undo(
+    mut s: McpLevelSession,
+    cur_mut: pora_scene.SceneMutationConfig,
+) {
+    if s.level_undo_stack.len() >= MAX_LEVEL_UNDO_DEPTH {
+        let kept = Vec.with_capacity<LevelUndoSnapshot>(MAX_LEVEL_UNDO_DEPTH)
+        for i in 1u64..s.level_undo_stack.len() {
+            kept.push(LevelUndoSnapshot {
+                spec: clone_level_spec(s.level_undo_stack[i].spec),
+                mutation_cfg: s.level_undo_stack[i].mutation_cfg.clone_cfg(),
+                quality: s.level_undo_stack[i].quality,
+            })
+        }
+        s.level_undo_stack = kept
+    }
+    s.level_undo_stack.push(LevelUndoSnapshot {
+        spec: clone_level_spec(s.spec),
+        mutation_cfg: cur_mut.clone_cfg(),
+        quality: s.quality,
+    })
+    s.undo_timeline.push(2u8)
+    trim_u8_timeline(mut s.undo_timeline, MAX_LEVEL_UNDO_DEPTH * 2u64)
+}
+
+pub fn McpLevelSession.record_mutate_undo(mut s: McpLevelSession) {
+    s.undo_timeline.push(1u8)
+    trim_u8_timeline(mut s.undo_timeline, MAX_LEVEL_UNDO_DEPTH * 2u64)
+}
+
+pub fn McpLevelSession.total_undo_depth(
+    s: McpLevelSession,
+    history: pora_scene.SceneMutationHistory,
+) -> u64 {
+    history.depth() + s.level_undo_stack.len()
+}
+
+pub fn McpLevelSession.pop_unified_undo(
+    mut s: McpLevelSession,
+    mut history: pora_scene.SceneMutationHistory,
+) -> bool {
+    if s.undo_timeline.len() > 0u64 {
+        let last_idx = s.undo_timeline.len() - 1u64
+        let kind = s.undo_timeline[last_idx]
+        let kept_tl = Vec.with_capacity<u8>(last_idx)
+        for i in 0..last_idx { kept_tl.push(s.undo_timeline[i]) }
+        s.undo_timeline = kept_tl
+        if kind == 2u8 && s.level_undo_stack.len() > 0u64 {
+            let ln = s.level_undo_stack.len() - 1u64
+            let restored = LevelUndoSnapshot {
+                spec: clone_level_spec(s.level_undo_stack[ln].spec),
+                mutation_cfg: s.level_undo_stack[ln].mutation_cfg.clone_cfg(),
+                quality: s.level_undo_stack[ln].quality,
+            }
+            let kept = Vec.with_capacity<LevelUndoSnapshot>(ln)
+            for i in 0..ln {
+                kept.push(LevelUndoSnapshot {
+                    spec: clone_level_spec(s.level_undo_stack[i].spec),
+                    mutation_cfg: s.level_undo_stack[i].mutation_cfg.clone_cfg(),
+                    quality: s.level_undo_stack[i].quality,
+                })
+            }
+            s.level_undo_stack = kept
+            s.spec = restored.spec
+            s.quality = restored.quality
+            history.current = restored.mutation_cfg
+            return true
+        }
+        return history.undo()
+    }
+    if history.undo() {
+        return true
+    }
+    if s.level_undo_stack.len() > 0u64 {
+        let ln = s.level_undo_stack.len() - 1u64
+        let restored = LevelUndoSnapshot {
+            spec: clone_level_spec(s.level_undo_stack[ln].spec),
+            mutation_cfg: s.level_undo_stack[ln].mutation_cfg.clone_cfg(),
+            quality: s.level_undo_stack[ln].quality,
+        }
+        let kept = Vec.with_capacity<LevelUndoSnapshot>(ln)
+        for i in 0..ln {
+            kept.push(LevelUndoSnapshot {
+                spec: clone_level_spec(s.level_undo_stack[i].spec),
+                mutation_cfg: s.level_undo_stack[i].mutation_cfg.clone_cfg(),
+                quality: s.level_undo_stack[i].quality,
+            })
+        }
+        s.level_undo_stack = kept
+        s.spec = restored.spec
+        s.quality = restored.quality
+        history.current = restored.mutation_cfg
+        return true
+    }
+    false
+}
+
+/// Canonical snake_case name for every frozen `OpenPbrMaterialClass` (`0..=18`).
+pub fn openpbr_class_name(c: pora_scene.OpenPbrMaterialClass) -> str {
+    match c {
+        .WetBasaltCobblestone => "wet_basalt_cobblestone"
+        .WeatheredLimestone => "weathered_limestone"
+        .TarnishedBronze => "tarnished_bronze"
+        .ForgedIron => "forged_iron"
+        .CeramiteArmor => "ceramite_armor"
+        .VanguardVisorArc => "vanguard_visor_arc"
+        .BlightChitin => "blight_chitin"
+        .MoltenMagma => "molten_magma"
+        .ObsidianMonolith => "obsidian_monolith"
+        .TatteredCrimsonCloth => "tattered_crimson_cloth"
+        .RoyalAzureCloth => "royal_azure_cloth"
+        .BrazierEmber => "brazier_ember"
+        .AetherShard => "aether_shard"
+        .SentinelCeramiteArmor => "sentinel_ceramite_armor"
+        .SentinelVisorGold => "sentinel_visor_gold"
+        .MuzzleFlashCyan => "muzzle_flash_cyan"
+        .MuzzleFlashGold => "muzzle_flash_gold"
+        .PlasmaTrail => "plasma_trail"
+        .ScorchDecal => "scorch_decal"
+    }
+}
+
+pub fn parse_openpbr_class_name(s: str) -> Option<pora_scene.OpenPbrMaterialClass> {
+    let t = s.trim()
+    if t == "wet_basalt_cobblestone" || t == "WetBasaltCobblestone" || t == "basalt" { .Some(.WetBasaltCobblestone) }
+    else if t == "weathered_limestone" || t == "WeatheredLimestone" || t == "limestone" { .Some(.WeatheredLimestone) }
+    else if t == "tarnished_bronze" || t == "TarnishedBronze" || t == "bronze" { .Some(.TarnishedBronze) }
+    else if t == "forged_iron" || t == "ForgedIron" || t == "iron" { .Some(.ForgedIron) }
+    else if t == "ceramite_armor" || t == "CeramiteArmor" || t == "ceramite" { .Some(.CeramiteArmor) }
+    else if t == "vanguard_visor_arc" || t == "VanguardVisorArc" || t == "visor_arc" { .Some(.VanguardVisorArc) }
+    else if t == "blight_chitin" || t == "BlightChitin" || t == "chitin" { .Some(.BlightChitin) }
+    else if t == "molten_magma" || t == "MoltenMagma" || t == "magma" { .Some(.MoltenMagma) }
+    else if t == "obsidian_monolith" || t == "ObsidianMonolith" || t == "obsidian" { .Some(.ObsidianMonolith) }
+    else if t == "tattered_crimson_cloth" || t == "TatteredCrimsonCloth" || t == "crimson_cloth" { .Some(.TatteredCrimsonCloth) }
+    else if t == "royal_azure_cloth" || t == "RoyalAzureCloth" || t == "royal_cloth" { .Some(.RoyalAzureCloth) }
+    else if t == "brazier_ember" || t == "BrazierEmber" || t == "ember" { .Some(.BrazierEmber) }
+    else if t == "aether_shard" || t == "AetherShard" || t == "jade" || t == "aether" { .Some(.AetherShard) }
+    else if t == "sentinel_ceramite_armor" || t == "SentinelCeramiteArmor" { .Some(.SentinelCeramiteArmor) }
+    else if t == "sentinel_visor_gold" || t == "SentinelVisorGold" { .Some(.SentinelVisorGold) }
+    else if t == "muzzle_flash_cyan" || t == "MuzzleFlashCyan" { .Some(.MuzzleFlashCyan) }
+    else if t == "muzzle_flash_gold" || t == "MuzzleFlashGold" { .Some(.MuzzleFlashGold) }
+    else if t == "plasma_trail" || t == "PlasmaTrail" { .Some(.PlasmaTrail) }
+    else if t == "scorch_decal" || t == "ScorchDecal" { .Some(.ScorchDecal) }
+    else {
+        let num_opt: Option<u64> = try std.num.parse_u64(t)
+        match num_opt {
+            .Some(n) => {
+                if n <= 18u64 {
+                    match pora_scene.openpbr_material_from_u8(n.to_u8()) {
+                        .Some(m) => .Some(m.class_id)
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Parses `RenderQualityPreset` accepting both Wave 7 ABI names (`ultra_aaa`, `competitive_esports`)
+/// and short CLI/MCP names (`ultra`, `competitive`, `esports`, `0`, `1`).
+pub fn parse_quality_preset_any(s: str) -> Option<pora_scene.RenderQualityPreset> {
+    if pora_scene.RenderQualityPreset.from_name(s) is .Some(q) {
+        return .Some(q)
+    }
+    let t = s.trim()
+    if t == "UltraAAA" || t == "Ultra" { .Some(.UltraAAA) }
+    else if t == "CompetitiveEsports" || t == "Competitive" || t == "Esports" { .Some(.CompetitiveEsports) }
+    else { .None }
+}
+
+/// Parses `BiomeKind` accepting both canonical snake_case (`eday_courtyard`, `sunken_crypt`)
+/// and PascalCase / UI names (`EdayCourtyard`, `SunkenCrypt`, `cathedral`).
+pub fn parse_biome_any(s: str) -> Option<pora_scene.BiomeKind> {
+    if pora_scene.BiomeKind.from_name(s) is .Some(b) {
+        return .Some(b)
+    }
+    let t = s.trim()
+    if t == "EdayCourtyard" || t == "Cathedral" || t == "cathedral" { .Some(.EdayCourtyard) }
+    else if t == "SunkenCrypt" || t == "Sunken Crypt" || t == "sunken-crypt" { .Some(.SunkenCrypt) }
+    else { .None }
+}
+
+// =============================================================================
+// Declarative `LevelSpec v1` JSON Parser & Canonical Serializer
+// =============================================================================
+
+pub struct ParsedLevelPayload {
+    pub spec: pora_scene.LevelSpec
+    pub has_preset: bool
+    pub preset: pora_scene.RenderQualityPreset
+    pub has_cover_mask: bool
+    pub cover_mask: u32
+}
+
+priv fn val_as_f32(v: view std.json.Value) -> Option<f32> {
+    match v.as_f64() {
+        .Some(f) => {
+            let fv = f.to_f32()
+            if std.f32.is_finite(fv) { .Some(fv) } else { .None }
+        }
+        .None => match v.as_i64() {
+            .Some(i) => .Some(i.to_f32())
+            .None => .None
+        }
+    }
+}
+
+priv fn val_field_f32(obj: view std.json.Value, key: str) -> Option<f32> {
+    match obj.get_view(key) {
+        .Some(v) => val_as_f32(v)
+        .None => .None
+    }
+}
+
+priv fn parse_placement_value(
+    pv: view std.json.Value,
+    idx: u64,
+    arena_half_m: f32,
+) -> Result<pora_scene.PrefabPlacement, str> {
+    let kind_s = match pv.get_view("kind") {
+        .Some(kv) => match kv.as_str() {
+            .Some(s) => s
+            .None => return .Err("placements[$idx].kind must be a string")
+        }
+        .None => return .Err("placements[$idx].kind is required")
+    }
+    let kind = match pora_scene.PrefabKind.from_name(kind_s) {
+        .Some(k) => k
+        .None => return .Err("placements[$idx]: unknown prefab kind '${kind_s}'")
+    }
+    let x = match val_field_f32(pv, "x") {
+        .Some(v) => v
+        .None => return .Err("placements[$idx].x must be a finite number")
+    }
+    let z = match val_field_f32(pv, "z") {
+        .Some(v) => v
+        .None => return .Err("placements[$idx].z must be a finite number")
+    }
+    let yaw_deg = match val_field_f32(pv, "yaw_deg") {
+        .Some(v) => v
+        .None => match val_field_f32(pv, "yaw") {
+            .Some(v2) => v2
+            .None => 0.0f32
+        }
+    }
+
+    let bound = if kind.is_skyline() { arena_half_m + 36.0f32 } else { arena_half_m + 2.0f32 }
+    if std.f32.abs(x) > bound || std.f32.abs(z) > bound {
+        return .Err("placements[$idx] ($kind_s) at ($x, $z) exceeds arena bounds +/-$bound m")
+    }
+
+    let p = pora_scene.PrefabPlacement.at(kind, x, z, yaw_deg)
+    let explicit_snap: Option<bool> = match pv.get_view("snap_ground") {
+        .Some(sv) => sv.as_bool()
+        .None => Option<bool>.None
+    }
+    if val_field_f32(pv, "y") is .Some(yv) {
+        if yv < -2.0f32 || yv > 40.0f32 {
+            return .Err("placements[$idx].y ($yv) out of valid height range [-2, 40]")
+        }
+        p.y = yv
+        if explicit_snap is .Some(false) {
+            p.flags = (p.flags & (~pora_scene.PREFAB_FLAG_SNAP_GROUND)) | pora_scene.PREFAB_FLAG_EXACT_Y
+        } else if explicit_snap is .None && std.f32.abs(yv) > 1.0e-4f32 {
+            p.flags = (p.flags & (~pora_scene.PREFAB_FLAG_SNAP_GROUND)) | pora_scene.PREFAB_FLAG_EXACT_Y
+        }
+    } else if explicit_snap is .Some(false) {
+        p.flags = (p.flags & (~pora_scene.PREFAB_FLAG_SNAP_GROUND)) | pora_scene.PREFAB_FLAG_EXACT_Y
+    }
+
+    if pv.get_view("scale") is .Some(scv) {
+        if scv.is_array() {
+            let sx = match scv.at_view(0u64) { .Some(v) => val_as_f32(v) ?? -1.0f32, .None => -1.0f32 }
+            let sy = match scv.at_view(1u64) { .Some(v) => val_as_f32(v) ?? -1.0f32, .None => -1.0f32 }
+            let sz = match scv.at_view(2u64) { .Some(v) => val_as_f32(v) ?? -1.0f32, .None => -1.0f32 }
+            if sx <= 0.05f32 || sy <= 0.05f32 || sz <= 0.05f32 || sx > 40.0f32 || sy > 40.0f32 || sz > 40.0f32 {
+                return .Err("placements[$idx].scale entries must be finite in (0.05, 40.0]")
+            }
+            p = p.with_scale(sx, sy, sz)
+        } else if val_as_f32(scv) is .Some(uni) {
+            if uni <= 0.05f32 || uni > 40.0f32 {
+                return .Err("placements[$idx].scale must be finite in (0.05, 40.0]")
+            }
+            let d = kind.default_scale()
+            p = p.with_scale(d.x * uni, d.y * uni, d.z * uni)
+        }
+    }
+
+    if pv.get_view("material") is .Some(mv) {
+        if mv.as_str() is .Some(ms) {
+            if !ms.trim().is_empty() {
+                match parse_openpbr_class_name(ms) {
+                    .Some(mc) => p = p.with_material(mc)
+                    .None => return .Err("placements[$idx]: unknown material '$ms'")
+                }
+            }
+        } else if mv.as_u64() is .Some(mn) {
+            if mn <= 18u64 {
+                if pora_scene.openpbr_material_from_u8(mn.to_u8()) is .Some(om) {
+                    p = p.with_material(om.class_id)
+                }
+            } else {
+                return .Err("placements[$idx]: material id $mn out of range 0..18")
+            }
+        }
+    }
+
+    if pv.get_view("solid") is .Some(sv) {
+        if sv.as_bool() is .Some(b) {
+            p.flags = if b { p.flags | pora_scene.PREFAB_FLAG_SOLID } else { p.flags & (~pora_scene.PREFAB_FLAG_SOLID) }
+        }
+    }
+    if pv.get_view("destructible") is .Some(dv) {
+        if dv.as_bool() is .Some(b) {
+            p.flags = if b { p.flags | pora_scene.PREFAB_FLAG_DESTRUCTIBLE } else { p.flags & (~pora_scene.PREFAB_FLAG_DESTRUCTIBLE) }
+        }
+    }
+    if pv.get_view("skyline") is .Some(skv) {
+        if skv.as_bool() is .Some(b) {
+            p.flags = if b { p.flags | pora_scene.PREFAB_FLAG_SKYLINE } else { p.flags & (~pora_scene.PREFAB_FLAG_SKYLINE) }
+        }
+    }
+    if pv.get_view("tag_id") is .Some(tv) {
+        if tv.as_u64() is .Some(tid) {
+            p = p.with_tag(tid.to_u32())
+        }
+    }
+
+    if pv.get_view("light") is .Some(lv) {
+        if lv.as_bool() is .Some(lb) {
+            if !lb {
+                p = p.without_light()
+            }
+        } else {
+            let lr = 1.0f32
+            let lg = 0.8f32
+            let lb_c = 0.6f32
+            if lv.get_view("color") is .Some(cv) {
+                if cv.is_array() {
+                    lr = match cv.at_view(0u64) { .Some(v) => val_as_f32(v) ?? 1.0f32, .None => 1.0f32 }
+                    lg = match cv.at_view(1u64) { .Some(v) => val_as_f32(v) ?? 0.8f32, .None => 0.8f32 }
+                    lb_c = match cv.at_view(2u64) { .Some(v) => val_as_f32(v) ?? 0.6f32, .None => 0.6f32 }
+                }
+            }
+            let li = val_field_f32(lv, "intensity") ?? 12.0f32
+            let lrad = val_field_f32(lv, "radius") ?? 12.0f32
+            if li < 0.0f32 || lrad < 0.0f32 {
+                return .Err("placements[$idx].light intensity and radius must be >= 0")
+            }
+            if li <= 0.0f32 {
+                p = p.without_light()
+            } else {
+                p = p.with_light(lr, lg, lb_c, li, lrad)
+            }
+        }
+    }
+
+    .Ok(p)
+}
+
+pub fn parse_level_spec_value(val: view std.json.Value) -> Result<ParsedLevelPayload, str> {
+    if !val.is_object() {
+        return .Err("LevelSpec root must be a JSON object")
+    }
+    if val.get_view("version") is .Some(vv) {
+        let ver = vv.as_u64() ?? 0u64
+        if ver != pora_scene.LEVEL_SPEC_VERSION.to_u64() {
+            return .Err("unsupported LevelSpec version $ver (expected ${pora_scene.LEVEL_SPEC_VERSION})")
+        }
+    }
+
+    let biome = pora_scene.BiomeKind.EdayCourtyard
+    if val.get_view("biome") is .Some(bv) {
+        let bs = match bv.as_str() {
+            .Some(s) => s
+            .None => return .Err("LevelSpec.biome must be a string")
+        }
+        match parse_biome_any(bs) {
+            .Some(bk) => biome = bk
+            .None => return .Err("unknown biome '$bs' (expected eday_courtyard|sunken_crypt)")
+        }
+    }
+
+    let seed = 0xED47_2026u64
+    if val.get_view("seed") is .Some(sv) {
+        match sv.as_u64() {
+            .Some(n) => seed = n
+            .None => return .Err("LevelSpec.seed must be a non-negative integer")
+        }
+    }
+
+    let spec = pora_scene.LevelSpec.default_for_biome(biome, seed)
+    if val.get_view("name") is .Some(nv) {
+        if nv.as_str() is .Some(ns) {
+            if !ns.trim().is_empty() { spec.name = ns.trim() }
+        }
+    }
+    if val.get_view("weather") is .Some(wv) {
+        if wv.as_str() is .Some(ws) {
+            match parse_weather_preset_any(ws) {
+                .Some(wp) => spec.weather = wp
+                .None => return .Err("unknown weather preset '$ws'")
+            }
+        }
+    }
+
+    let has_preset = false
+    let preset = pora_scene.RenderQualityPreset.UltraAAA
+    let preset_v = match val.get_view("preset") {
+        .Some(v) => Option<view std.json.Value>.Some(v)
+        .None => val.get_view("quality")
+    }
+    if preset_v is .Some(qv) {
+        if qv.as_str() is .Some(qs) {
+            match parse_quality_preset_any(qs) {
+                .Some(qp) => { has_preset = true; preset = qp }
+                .None => return .Err("unknown quality preset '$qs' (expected ultra|competitive)")
+            }
+        }
+    }
+
+    if val_field_f32(val, "arena_half_m") is .Some(ah) {
+        if ah < 6.0f32 || ah > 64.0f32 {
+            return .Err("LevelSpec.arena_half_m ($ah) must be in [6.0, 64.0]")
+        }
+        spec.arena_half_m = ah
+    }
+
+    if val.get_view("hero_spawn") is .Some(hsv) {
+        if hsv.is_array() {
+            let hx = match hsv.at_view(0u64) { .Some(v) => val_as_f32(v) ?? 0.0f32, .None => 0.0f32 }
+            let hz = match hsv.at_view(1u64) { .Some(v) => val_as_f32(v) ?? 5.4f32, .None => 5.4f32 }
+            if std.f32.abs(hx) > spec.arena_half_m || std.f32.abs(hz) > spec.arena_half_m {
+                return .Err("LevelSpec.hero_spawn [$hx, $hz] exceeds arena bounds")
+            }
+            spec.hero_spawn_x = hx
+            spec.hero_spawn_z = hz
+        }
+    }
+
+    if val.get_view("initial_enemies") is .Some(ev) {
+        if ev.as_u64() is .Some(ec) {
+            spec.initial_enemies = std.num.clamp(ec, 0u64, 1024u64).to_u32()
+        }
+    }
+
+    let has_cover_mask = false
+    let cover_mask: u32 = 0u32
+    let cm_v = match val.get_view("cover_mask") {
+        .Some(v) => Option<view std.json.Value>.Some(v)
+        .None => val.get_view("blast_cover_mask")
+    }
+    if cm_v is .Some(cv) {
+        if cv.as_u64() is .Some(cm) {
+            has_cover_mask = true
+            cover_mask = cm.to_u32()
+        }
+    }
+
+    if val.get_view("placements") is .Some(plv) {
+        if !plv.is_array() {
+            return .Err("LevelSpec.placements must be a JSON array")
+        }
+        let cnt = plv.len()
+        if cnt > pora_scene.MAX_LEVEL_PREFABS.to_u64() {
+            return .Err("LevelSpec.placements count ($cnt) exceeds MAX_LEVEL_PREFABS (${pora_scene.MAX_LEVEL_PREFABS})")
+        }
+        for i in 0..cnt {
+            if plv.at_view(i) is .Some(item) {
+                match parse_placement_value(item, i, spec.arena_half_m) {
+                    .Ok(pl) => spec.placements.push(pl)
+                    .Err(err) => return .Err(err)
+                }
+            }
+        }
+    }
+
+    .Ok(ParsedLevelPayload { spec, has_preset, preset, has_cover_mask, cover_mask })
+}
+
+pub fn parse_level_spec_str(raw: str) -> Result<ParsedLevelPayload, str> {
+    let parsed = try std.json.Value.parse(raw.trim())
+    match move parsed {
+        .Err(_) => .Err("failed to parse LevelSpec JSON")
+        .Ok(val) => parse_level_spec_value(val)
+    }
+}
+
+pub fn load_level_spec_from_file(path: str) -> Result<ParsedLevelPayload, str> needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(trimmed)
+    match move txt_opt {
+        .None => .Err("failed to read level_path '$trimmed'")
+        .Some(txt) => parse_level_spec_str(txt)
+    }
+}
+
+priv fn push_placement_json(mut out: std.bytes.Bytes, p: pora_scene.PrefabPlacement) {
+    let sc = p.resolved_scale()
+    let mat = p.resolved_material()
+    let mat_name = openpbr_class_name(mat.class_id)
+    let (lr, lg, lb, li, lrad) = p.resolved_light()
+    let solid_s = if p.has_flag(pora_scene.PREFAB_FLAG_SOLID) { "true" } else { "false" }
+    let dest_s = if p.has_flag(pora_scene.PREFAB_FLAG_DESTRUCTIBLE) { "true" } else { "false" }
+    let sky_s = if p.has_flag(pora_scene.PREFAB_FLAG_SKYLINE) { "true" } else { "false" }
+    let snap_s = if p.has_flag(pora_scene.PREFAB_FLAG_SNAP_GROUND) { "true" } else { "false" }
+
+    out.push_str("{\"kind\":\"${p.kind.name()}\",\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"yaw_deg\":${p.yaw_deg},\"scale\":[${sc.x},${sc.y},${sc.z}],\"material\":\"$mat_name\",\"solid\":$solid_s,\"destructible\":$dest_s,\"skyline\":$sky_s,\"snap_ground\":$snap_s,\"tag_id\":${p.tag_id},\"light\":")
+    if p.has_flag(pora_scene.PREFAB_FLAG_NO_LIGHT) || li <= 0.0f32 {
+        out.push_str("false")
+    } else {
+        out.push_str("{\"color\":[$lr,$lg,$lb],\"intensity\":$li,\"radius\":$lrad}")
+    }
+    out.push_byte(125u8) // '}'
+}
+
+priv fn mesh_id_to_prefab_kind(mesh_id: u32, is_cover: bool, is_skyline: bool) -> Option<pora_scene.PrefabKind> {
+    if is_skyline || mesh_id == pora_assets.MESH_ID_SKYLINE_SPIRE { return .Some(.SkylineSpire) }
+    if is_cover || mesh_id == pora_assets.MESH_ID_MASONRY_RUIN_WALL || mesh_id == pora_assets.MESH_ID_COVER_BLOCK {
+        return .Some(.CoverWall)
+    }
+    if mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN { .Some(.FlutedColumn) }
+    else if mesh_id == pora_assets.MESH_ID_GOTHIC_ARCH { .Some(.GothicArch) }
+    else if mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER { .Some(.OrnateBrazier) }
+    else if mesh_id == pora_assets.MESH_ID_BANNER_STANDARD { .Some(.BannerStandard) }
+    else if mesh_id == pora_assets.MESH_ID_RUNIC_OBELISK { .Some(.RunicObelisk) }
+    else if mesh_id == pora_assets.MESH_ID_PERIMETER_BATTLEMENT { .Some(.PerimeterBattlement) }
+    else { .None }
+}
+
+/// Canonical `LevelSpec v1` JSON serializer — round-trips deterministically back into `pora_load_level`.
+pub fn serialize_level_spec_json(
+    spec: pora_scene.LevelSpec,
+    preset: pora_scene.RenderQualityPreset,
+    cover_mask: u32,
+    base_props: [pora_scene.CourtyardPropPlacement],
+    include_base_props: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"version\":${pora_scene.LEVEL_SPEC_VERSION},\"name\":\"${json_escape(spec.name)}\",\"biome\":\"${spec.biome.name()}\",\"preset\":\"${preset.name()}\",\"weather\":\"${spec.weather.to_name()}\",\"seed\":${spec.seed},\"arena_half_m\":${spec.arena_half_m},\"hero_spawn\":[${spec.hero_spawn_x},${spec.hero_spawn_z}],\"initial_enemies\":${spec.initial_enemies},\"cover_mask\":$cover_mask,\"placements\":[")
+
+    let wrote: u64 = 0u64
+    if include_base_props {
+        for i in 0..base_props.len() {
+            let bp = base_props[i]
+            if mesh_id_to_prefab_kind(bp.mesh_id, bp.is_destructible_cover, bp.is_skyline) is .Some(pk) {
+                let yaw_deg = bp.yaw * 57.2957795f32
+                let p = pora_scene.PrefabPlacement.at(pk, bp.cx, bp.cz, yaw_deg)
+                    .with_scale(bp.sx, bp.sy, bp.sz)
+                    .with_material(bp.mat.class_id)
+                if bp.light_intensity > 0.0f32 {
+                    p = p.with_light(bp.light_r, bp.light_g, bp.light_b, bp.light_intensity, bp.light_radius)
+                } else {
+                    p = p.without_light()
+                }
+                if wrote > 0u64 { out.push_byte(44u8) }
+                push_placement_json(mut out, p)
+                wrote += 1u64
+            }
+        }
+    }
+    for i in 0..spec.placements.len() {
+        if wrote > 0u64 { out.push_byte(44u8) }
+        push_placement_json(mut out, spec.placements[i])
+        wrote += 1u64
+    }
+    out.push_str("],\"lights\":[")
+    let lw: u64 = 0u64
+    for i in 0..base_props.len() {
+        let bp = base_props[i]
+        if bp.light_intensity > 0.0f32 {
+            if lw > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"pos\":[${bp.cx},${bp.cy + bp.sy * 0.45f32},${bp.cz}],\"color\":[${bp.light_r},${bp.light_g},${bp.light_b}],\"intensity\":${bp.light_intensity},\"radius\":${bp.light_radius}}")
+            lw += 1u64
+        }
+    }
+    for i in 0..spec.placements.len() {
+        let p = spec.placements[i]
+        let (lr, lg, lb, li, lrad) = p.resolved_light()
+        if li > 0.0f32 {
+            let sc = p.resolved_scale()
+            let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { sc.y * 0.5f32 }
+            if lw > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"pos\":[${p.x},${wy + sc.y * 0.45f32},${p.z}],\"color\":[$lr,$lg,$lb],\"intensity\":$li,\"radius\":$lrad}")
+            lw += 1u64
+        }
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+// =============================================================================
+// Biome Scene Builder (`EdayCourtyard` + `SunkenCrypt`) & Spatial Linter
+// =============================================================================
+
+priv struct EvaluatedLevel {
+    pub summary: pora_scene.LevelSummary
+    pub lint: pora_scene.LintReport
+    pub scene: pora_scene.ResolvedScene
+    pub base_props: Vec<pora_scene.CourtyardPropPlacement>
+}
+
+/// Builds a deterministic, zero-overlap, 4/4-landmark-reachable `SunkenCrypt` arena scene
+/// using frozen `pora_scene.SceneBuilder` & `OpenPbrMaterial` recipes.
+priv fn build_sunken_crypt_base(
+    seed: u64,
+    hero_x: f32,
+    hero_z: f32,
+) -> Result<(pora_scene.SceneBuilder, u32, Vec<pora_scene.CourtyardPropPlacement>, u32), str> {
+    let b = pora_scene.SceneBuilder.new()
+    let props = Vec.with_capacity<pora_scene.CourtyardPropPlacement>(64u64)
+    let _ = seed
+
+    let floor_mat = pora_scene.OPENPBR_WET_BASALT_COBBLESTONE
+    let stone_mat = pora_scene.OPENPBR_WEATHERED_LIMESTONE
+    let dais_mat = pora_scene.OPENPBR_OBSIDIAN_MONOLITH
+    let lantern_mat = pora_scene.OPENPBR_AETHER_SHARD
+    let spire_mat = pora_scene.OPENPBR_OBSIDIAN_MONOLITH
+
+    // 1. Flooded mossy subterranean flagstone deck (top at y = 0.0)
+    let floor_id = b.add(
+        "sunken_crypt_floor",
+        .Ground,
+        pora_math.Vec3.new(48.0f32, 0.40f32, 48.0f32),
+        0.0f32,
+        floor_mat.to_material_def(),
+        .AtWorld { x: 0.0f32, y: -0.20f32, z: 0.0f32 },
+        .Ground,
+    )
+    props.push(pora_scene.CourtyardPropPlacement {
+        cx: 0.0f32, cy: -0.20f32, cz: 0.0f32,
+        sx: 48.0f32, sy: 0.40f32, sz: 48.0f32, yaw: 0.0f32,
+        mesh_id: pora_assets.MESH_ID_COBBLESTONE_FLOOR,
+        mat: floor_mat, collider_radius: 0.0f32,
+        is_solid: false, is_destructible_cover: false, is_skyline: false,
+        light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
+    })
+
+    // 2. Central Jade Conduit Dais + Runic Obelisk
+    let dais_id = b.add(
+        "crypt_central_dais",
+        .Box,
+        pora_math.Vec3.new(5.40f32, 0.42f32, 5.40f32),
+        0.0f32,
+        dais_mat.to_material_def(),
+        .OnTopOf { target_id: floor_id, offset_x: 0.0f32, offset_z: 0.0f32 },
+        .SolidProp,
+    )
+    props.push(pora_scene.CourtyardPropPlacement {
+        cx: 0.0f32, cy: 0.21f32, cz: 0.0f32,
+        sx: 5.40f32, sy: 0.42f32, sz: 5.40f32, yaw: 0.0f32,
+        mesh_id: pora_assets.MESH_ID_OBSIDIAN_DAIS,
+        mat: dais_mat, collider_radius: 2.75f32,
+        is_solid: true, is_destructible_cover: false, is_skyline: false,
+        light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
+    })
+
+    let ob_id = b.add(
+        "crypt_jade_conduit",
+        .Crystal,
+        pora_math.Vec3.new(1.30f32, 4.40f32, 1.30f32),
+        0.0f32,
+        lantern_mat.to_material_def(),
+        .OnTopOf { target_id: dais_id, offset_x: 0.0f32, offset_z: 0.0f32 },
+        .SolidProp,
+    )
+    b.attach_light(ob_id, pora_math.Vec3.new(0.14f32, 0.96f32, 0.72f32), 26.0f32, 19.0f32)
+    props.push(pora_scene.CourtyardPropPlacement {
+        cx: 0.0f32, cy: 2.62f32, cz: 0.0f32,
+        sx: 1.30f32, sy: 4.40f32, sz: 1.30f32, yaw: 0.0f32,
+        mesh_id: pora_assets.MESH_ID_RUNIC_OBELISK,
+        mat: lantern_mat, collider_radius: 0.85f32,
+        is_solid: true, is_destructible_cover: false, is_skyline: false,
+        light_r: 0.14f32, light_g: 0.96f32, light_b: 0.72f32, light_intensity: 26.0f32, light_radius: 19.0f32,
+    })
+
+    // 3. 6 Fractured Sarcophagus / Tomb Tactical Cover Walls (radius 7.2m, clear of hero spawn (0, 5.4))
+    for ci in 0..6u32 {
+        let ang = (ci.to_f32() / 6.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let cx = ca * 7.2f32
+        let cz = sa * 7.2f32
+        let yaw = -ang + 1.5707963f32
+        let _ = b.add(
+            "crypt_sarcophagus_cover_$ci",
+            .Box,
+            pora_math.Vec3.new(2.85f32, 1.48f32, 0.86f32),
+            yaw,
+            stone_mat.to_material_def(),
+            .OnTopOf { target_id: floor_id, offset_x: cx, offset_z: cz },
+            .SolidProp,
+        )
+        props.push(pora_scene.CourtyardPropPlacement {
+            cx, cy: 0.74f32, cz,
+            sx: 2.85f32, sy: 1.48f32, sz: 0.86f32, yaw,
+            mesh_id: pora_assets.MESH_ID_MASONRY_RUIN_WALL,
+            mat: stone_mat, collider_radius: 1.45f32,
+            is_solid: true, is_destructible_cover: true, is_skyline: false,
+            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
+        })
+    }
+
+    // 4. 8 Bioluminescent Jade-Teal Crypt Lanterns (radius 9.5m, 45° ring offset by 22.5°)
+    for li in 0..8u32 {
+        let ang = ((li.to_f32() + 0.5f32) / 8.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let lx = ca * 9.5f32
+        let lz = sa * 9.5f32
+        let lid = b.add(
+            "crypt_lantern_$li",
+            .Box,
+            pora_math.Vec3.new(0.85f32, 2.25f32, 0.85f32),
+            -ang,
+            lantern_mat.to_material_def(),
+            .OnTopOf { target_id: floor_id, offset_x: lx, offset_z: lz },
+            .SolidProp,
+        )
+        b.attach_light(lid, pora_math.Vec3.new(0.14f32, 0.96f32, 0.72f32), 18.0f32, 14.0f32)
+        props.push(pora_scene.CourtyardPropPlacement {
+            cx: lx, cy: 1.125f32, cz: lz,
+            sx: 0.85f32, sy: 2.25f32, sz: 0.85f32, yaw: -ang,
+            mesh_id: pora_assets.MESH_ID_ORNATE_BRAZIER,
+            mat: lantern_mat, collider_radius: 0.52f32,
+            is_solid: true, is_destructible_cover: false, is_skyline: false,
+            light_r: 0.14f32, light_g: 0.96f32, light_b: 0.72f32, light_intensity: 18.0f32, light_radius: 14.0f32,
+        })
+    }
+
+    // 5. 8 Octagonal Crypt Nave Columns (radius 12.2m)
+    for pi in 0..8u32 {
+        let ang = (pi.to_f32() / 8.0f32) * std.f32.TAU + 0.3926991f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let px = ca * 12.2f32
+        let pz = sa * 12.2f32
+        let _ = b.add(
+            "crypt_nave_column_$pi",
+            .Column,
+            pora_math.Vec3.new(1.45f32, 5.80f32, 1.45f32),
+            -ang,
+            stone_mat.to_material_def(),
+            .OnTopOf { target_id: floor_id, offset_x: px, offset_z: pz },
+            .SolidProp,
+        )
+        props.push(pora_scene.CourtyardPropPlacement {
+            cx: px, cy: 2.90f32, cz: pz,
+            sx: 1.45f32, sy: 5.80f32, sz: 1.45f32, yaw: -ang,
+            mesh_id: pora_assets.MESH_ID_FLUTED_COLUMN,
+            mat: stone_mat, collider_radius: 0.84f32,
+            is_solid: true, is_destructible_cover: false, is_skyline: false,
+            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
+        })
+    }
+
+    // 6. 4 Cardinal Crypt Portal Arches (radius 16.4m)
+    for ai in 0..4u32 {
+        let ang = (ai.to_f32() / 4.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let ax = ca * 16.4f32
+        let az = sa * 16.4f32
+        let yaw = -ang + 1.5707963f32
+        let _ = b.add(
+            "crypt_arch_$ai",
+            .Box,
+            pora_math.Vec3.new(5.20f32, 6.40f32, 1.45f32),
+            yaw,
+            stone_mat.to_material_def(),
+            .OnTopOf { target_id: floor_id, offset_x: ax, offset_z: az },
+            .SolidProp,
+        )
+        props.push(pora_scene.CourtyardPropPlacement {
+            cx: ax, cy: 3.20f32, cz: az,
+            sx: 5.20f32, sy: 6.40f32, sz: 1.45f32, yaw,
+            mesh_id: pora_assets.MESH_ID_GOTHIC_ARCH,
+            mat: stone_mat, collider_radius: 1.2f32,
+            is_solid: true, is_destructible_cover: false, is_skyline: false,
+            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
+        })
+    }
+
+    // 7. 12 Vaulted Outer Crypt Buttresses (radius 20.6m, clear of cardinal arches)
+    let buttress_angles = [
+        20.0f32, 45.0f32, 70.0f32,
+        110.0f32, 135.0f32, 160.0f32,
+        200.0f32, 225.0f32, 250.0f32,
+        290.0f32, 315.0f32, 340.0f32,
+    ]
+    for bi in 0..12u64 {
+        let ang = buttress_angles[bi] * 0.0174532925f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let bx = ca * 20.6f32
+        let bz = sa * 20.6f32
+        let yaw = -ang + 1.5707963f32
+        let _ = b.add(
+            "crypt_buttress_$bi",
+            .Box,
+            pora_math.Vec3.new(4.60f32, 4.10f32, 1.50f32),
+            yaw,
+            stone_mat.to_material_def(),
+            .OnTopOf { target_id: floor_id, offset_x: bx, offset_z: bz },
+            .SolidProp,
+        )
+        props.push(pora_scene.CourtyardPropPlacement {
+            cx: bx, cy: 2.05f32, cz: bz,
+            sx: 4.60f32, sy: 4.10f32, sz: 1.50f32, yaw,
+            mesh_id: pora_assets.MESH_ID_PERIMETER_BATTLEMENT,
+            mat: stone_mat, collider_radius: 1.6f32,
+            is_solid: true, is_destructible_cover: false, is_skyline: false,
+            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
+        })
+    }
+
+    // 8. 16 Outer Cavern Monolith Spires (`Decoration` skyline)
+    let skyline_cnt: u32 = 16u32
+    for si in 0..skyline_cnt {
+        let ang = (si.to_f32() / skyline_cnt.to_f32()) * std.f32.TAU + 0.19f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let rad = 28.5f32 + ((si % 3u32).to_f32()) * 3.5f32
+        let sx_p = ca * rad
+        let sz_p = sa * rad
+        let h_s = 18.0f32 + ((si % 4u32).to_f32()) * 4.0f32
+        let _ = b.add(
+            "crypt_monolith_$si",
+            .Column,
+            pora_math.Vec3.new(5.4f32, h_s, 5.4f32),
+            -ang,
+            spire_mat.to_material_def(),
+            .AtWorld { x: sx_p, y: h_s * 0.5f32, z: sz_p },
+            .Decoration,
+        )
+        props.push(pora_scene.CourtyardPropPlacement {
+            cx: sx_p, cy: h_s * 0.5f32, cz: sz_p,
+            sx: 5.4f32, sy: h_s, sz: 5.4f32, yaw: -ang,
+            mesh_id: pora_assets.MESH_ID_SKYLINE_SPIRE,
+            mat: spire_mat, collider_radius: 0.0f32,
+            is_solid: false, is_destructible_cover: false, is_skyline: true,
+            light_r: 0.0f32, light_g: 0.0f32, light_b: 0.0f32, light_intensity: 0.0f32, light_radius: 0.0f32,
+        })
+    }
+
+    // 9. Hero SpawnPoint + 4 Cardinal Reachable Landmarks
+    let _ = b.add(
+        "hero_spawn",
+        .Capsule,
+        pora_math.Vec3.new(0.85f32, 1.80f32, 0.85f32),
+        0.0f32,
+        pora_scene.OPENPBR_CERAMITE_ARMOR.to_material_def(),
+        .OnTopOf { target_id: floor_id, offset_x: hero_x, offset_z: hero_z },
+        .SpawnPoint,
+    )
+    let lm_coords = [
+        (0.0f32, -13.6f32),
+        (13.6f32, 0.0f32),
+        (-13.6f32, 0.0f32),
+        (0.0f32, 13.6f32),
+    ]
+    for li in 0..4u64 {
+        let (lx, lz) = lm_coords[li]
+        let _ = b.add(
+            "crypt_landmark_$li",
+            .Sphere,
+            pora_math.Vec3.new(0.60f32, 0.60f32, 0.60f32),
+            0.0f32,
+            lantern_mat.to_material_def(),
+            .OnTopOf { target_id: floor_id, offset_x: lx, offset_z: lz },
+            .Landmark,
+        )
+    }
+
+    .Ok((b, floor_id, props, skyline_cnt))
+}
+
+priv fn append_placements_to_builder(
+    mut b: pora_scene.SceneBuilder,
+    floor_id: u32,
+    placements: [pora_scene.PrefabPlacement],
+) {
+    for i in 0..placements.len() {
+        let p = placements[i]
+        let sc = p.resolved_scale()
+        let mat = p.resolved_material()
+        let role = if p.has_flag(pora_scene.PREFAB_FLAG_SKYLINE) || p.kind.is_enemy() {
+            pora_scene.NodeRole.Decoration
+        } else if p.has_flag(pora_scene.PREFAB_FLAG_SOLID) {
+            pora_scene.NodeRole.SolidProp
+        } else {
+            pora_scene.NodeRole.Decoration
+        }
+        let anchor = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) {
+            pora_scene.Anchor.AtWorld { x: p.x, y: p.y, z: p.z }
+        } else {
+            pora_scene.Anchor.OnTopOf { target_id: floor_id, offset_x: p.x, offset_z: p.z }
+        }
+        let nid = b.add(
+            "prefab_${p.kind.name()}_$i",
+            p.kind.default_scene_mesh_kind(),
+            sc,
+            p.yaw_rad(),
+            mat.to_material_def(),
+            anchor,
+            role,
+        )
+        let (lr, lg, lb, li, lrad) = p.resolved_light()
+        if li > 0.0f32 {
+            b.attach_light(nid, pora_math.Vec3.new(lr, lg, lb), li, lrad)
+        }
+    }
+}
+
+priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel, str> {
+    if spec.biome == .SunkenCrypt {
+        let (b, floor_id, base_props, skyline_cnt) = match build_sunken_crypt_base(spec.seed, spec.hero_spawn_x, spec.hero_spawn_z) {
+            .Ok(tup) => tup
+            .Err(err) => return .Err(err)
+        }
+        append_placements_to_builder(mut b, floor_id, spec.placements.view_of())
+        let scene = match try b.resolve() {
+            .Ok(sc) => sc
+            .Err(e) => return .Err("scene resolve failed: $e")
+        }
+        let lint = pora_scene.lint_scene(scene, 64u32, 0.50f32)
+        let solid_cnt: u32 = 0u32
+        let cover_cnt: u32 = 0u32
+        for i in 0..base_props.len() {
+            if base_props[i].is_solid { solid_cnt += 1u32 }
+            if base_props[i].is_destructible_cover { cover_cnt += 1u32 }
+        }
+        let extra_sky: u32 = 0u32
+        let extra_en: u32 = 0u32
+        for i in 0..spec.placements.len() {
+            let p = spec.placements[i]
+            if p.has_flag(pora_scene.PREFAB_FLAG_SOLID) { solid_cnt += 1u32 }
+            if p.has_flag(pora_scene.PREFAB_FLAG_DESTRUCTIBLE) { cover_cnt += 1u32 }
+            if p.has_flag(pora_scene.PREFAB_FLAG_SKYLINE) { extra_sky += 1u32 }
+            if p.kind.is_enemy() { extra_en += 1u32 }
+        }
+        let sum = pora_scene.LevelSummary {
+            seed: spec.seed,
+            arena_half_m: spec.arena_half_m,
+            hero_spawn_x: spec.hero_spawn_x,
+            hero_spawn_z: spec.hero_spawn_z,
+            prop_count: (base_props.len() + spec.placements.len()).to_u32(),
+            solid_prop_count: solid_cnt,
+            cover_count: cover_cnt,
+            light_count: lint.light_count,
+            skyline_count: skyline_cnt + extra_sky,
+            enemy_spawn_count: spec.initial_enemies + extra_en,
+            lint_finding_count: std.num.min(lint.findings.len(), 65535u64).to_u16(),
+            reachable_landmarks: std.num.min(lint.reachable_landmarks, 65535u32).to_u16(),
+            total_landmarks: std.num.min(lint.total_landmarks, 65535u32).to_u16(),
+            biome: .SunkenCrypt,
+            weather: spec.weather,
+            lint_passed: lint.passed(),
+        }
+        return .Ok(EvaluatedLevel { summary: sum, lint, scene, base_props })
+    }
+
+    // E-Day Cathedral Courtyard: start from canonical frozen scene + append any custom placements
+    let base_res = try pora_scene.build_eday_courtyard_scene(spec.seed)
+    let (base_scene, base_props, _, _, _, skyline_cnt) = match move base_res {
+        .Ok(tup) => tup
+        .Err(e) => return .Err("build_eday_courtyard_scene failed: $e")
+    }
+    let scene = if spec.placements.len() == 0u64 {
+        base_scene
+    } else {
+        // Re-resolve with custom placements appended onto the canonical resolved scene
+        let out_nodes = base_scene.nodes
+        let ground_top = 0.0f32
+        for i in 0..out_nodes.len() {
+            if out_nodes[i].role is .Ground {
+                ground_top = out_nodes[i].aabb.max.y
+                break
+            }
+        }
+        for i in 0..spec.placements.len() {
+            let p = spec.placements[i]
+            let sc = p.resolved_scale()
+            let half = pora_scene.primitive_half_extents(sc, p.yaw_rad())
+            let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { ground_top + half.y }
+            let center = pora_math.Vec3.new(p.x, wy, p.z)
+            let aabb = pora_math.Aabb.from_center_half(center, half)
+            let mat = p.resolved_material()
+            let (lr, lg, lb, li, lrad) = p.resolved_light()
+            let role = if p.has_flag(pora_scene.PREFAB_FLAG_SKYLINE) || p.kind.is_enemy() {
+                pora_scene.NodeRole.Decoration
+            } else if p.has_flag(pora_scene.PREFAB_FLAG_SOLID) {
+                pora_scene.NodeRole.SolidProp
+            } else {
+                pora_scene.NodeRole.Decoration
+            }
+            out_nodes.push(pora_scene.ResolvedNode {
+                id: out_nodes.len().to_u32(),
+                name: "prefab_${p.kind.name()}_$i",
+                mesh: p.kind.default_scene_mesh_kind(),
+                center,
+                scale: sc,
+                yaw_rad: p.yaw_rad(),
+                aabb,
+                mat: mat.to_material_def(),
+                role,
+                light_radius: lrad,
+                light_intensity: li,
+                light_color: pora_math.Vec3.new(lr, lg, lb),
+            })
+        }
+        pora_scene.ResolvedScene { nodes: out_nodes }
+    }
+
+    let lint = pora_scene.lint_scene(scene, 64u32, 0.50f32)
+    let solid_cnt: u32 = 0u32
+    let cover_cnt: u32 = 0u32
+    for i in 0..base_props.len() {
+        if base_props[i].is_solid { solid_cnt += 1u32 }
+        if base_props[i].is_destructible_cover { cover_cnt += 1u32 }
+    }
+    let extra_sky: u32 = 0u32
+    let extra_en: u32 = 0u32
+    for i in 0..spec.placements.len() {
+        let p = spec.placements[i]
+        if p.has_flag(pora_scene.PREFAB_FLAG_SOLID) { solid_cnt += 1u32 }
+        if p.has_flag(pora_scene.PREFAB_FLAG_DESTRUCTIBLE) { cover_cnt += 1u32 }
+        if p.has_flag(pora_scene.PREFAB_FLAG_SKYLINE) { extra_sky += 1u32 }
+        if p.kind.is_enemy() { extra_en += 1u32 }
+    }
+    let sum = pora_scene.LevelSummary {
+        seed: spec.seed,
+        arena_half_m: spec.arena_half_m,
+        hero_spawn_x: spec.hero_spawn_x,
+        hero_spawn_z: spec.hero_spawn_z,
+        prop_count: (base_props.len() + spec.placements.len()).to_u32(),
+        solid_prop_count: solid_cnt,
+        cover_count: cover_cnt,
+        light_count: lint.light_count,
+        skyline_count: skyline_cnt + extra_sky,
+        enemy_spawn_count: spec.initial_enemies + extra_en,
+        lint_finding_count: std.num.min(lint.findings.len(), 65535u64).to_u16(),
+        reachable_landmarks: std.num.min(lint.reachable_landmarks, 65535u32).to_u16(),
+        total_landmarks: std.num.min(lint.total_landmarks, 65535u32).to_u16(),
+        biome: .EdayCourtyard,
+        weather: spec.weather,
+        lint_passed: lint.passed(),
+    }
+    .Ok(EvaluatedLevel { summary: sum, lint, scene, base_props })
+}
+
+// =============================================================================
+// Live ArenaGame Biome, Custom Prefab Placement, & Quality Preset Application
+// =============================================================================
+
+/// Strictly idempotent per-frame `SunkenCrypt` subterranean mossy-stone + jade-teal lantern
+/// styling applied onto freshly extracted `g.instances` / `g.lights` (never mutating persistent
+/// `g.static_props`, so 60+ frames of `pora play` / `pora perf` have ZERO albedo decay, and
+/// comparing exact `pora_assets.MESH_ID_*` constants so `MESH_ID_ORNATE_BRAZIER` (11) becomes
+/// jade lanterns while `MESH_ID_OBSIDIAN_DAIS` (12) remains dark obsidian stone).
+priv fn apply_sunken_crypt_frame_styling(mut g: pora_game_survivors.ArenaGame) {
+    let sz = std.simd.f32x4.to_array(g.uniforms.sky_zenith_fog)
+    let sh = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
+    let gcm = std.simd.f32x4.to_array(g.uniforms.ground_color_mode)
+    let r0 = std.simd.f32x4.to_array(g.uniforms.reserved0)
+    g.uniforms.sun_color_ambient = std.simd.f32x4.from_array([0.46f32, 0.72f32, 0.78f32, 0.24f32])
+    g.uniforms.sky_zenith_fog = std.simd.f32x4.from_array([0.010f32, 0.032f32, 0.040f32, std.f32.max(sz[3], 0.019f32)])
+    g.uniforms.sky_horizon_exp = std.simd.f32x4.from_array([0.036f32, 0.105f32, 0.118f32, sh[3]])
+    g.uniforms.ground_color_mode = std.simd.f32x4.from_array([0.014f32, 0.034f32, 0.036f32, gcm[3]])
+    g.uniforms.reserved0 = std.simd.f32x4.from_array([std.f32.max(r0[0], 0.90f32), r0[1], r0[2], r0[3]])
+
+    for i in 0..g.instances.len() {
+        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+        let mid = if sm[3] < 0.0f32 { 255u32 } else { (sm[3] + 0.5f32).to_u32() }
+        let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
+        if mid == pora_assets.MESH_ID_COBBLESTONE_FLOOR {
+            g.instances[i].albedo_rough = std.simd.f32x4.from_array([0.065f32, 0.108f32, 0.098f32, 0.16f32])
+        } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
+            g.instances[i].albedo_rough = std.simd.f32x4.from_array([0.14f32, 0.96f32, 0.72f32, 0.18f32])
+            g.instances[i].metal_emit_flash = std.simd.f32x4.from_array([mf[0], 4.2f32, mf[2], mf[3]])
+        } else if mid == pora_assets.MESH_ID_COVER_BLOCK
+            || mid == pora_assets.MESH_ID_FLUTED_COLUMN
+            || mid == pora_assets.MESH_ID_GOTHIC_ARCH
+            || mid == pora_assets.MESH_ID_PERIMETER_BATTLEMENT
+            || mid == pora_assets.MESH_ID_SKYLINE_SPIRE
+            || mid == pora_assets.MESH_ID_OBSIDIAN_DAIS
+            || mid == pora_assets.MESH_ID_MASONRY_RUIN_WALL
+            || mid == pora_assets.MESH_ID_BANNER_STANDARD
+        {
+            g.instances[i].albedo_rough = std.simd.f32x4.from_array([
+                ar[0] * 0.74f32,
+                ar[1] * 0.92f32,
+                ar[2] * 0.88f32,
+                ar[3] * 0.82f32,
+            ])
+        }
+    }
+
+    for i in 0..g.lights.len() {
+        let ci = std.simd.f32x4.to_array(g.lights[i].color_intensity)
+        if ci[0] > 0.80f32 && ci[1] < 0.70f32 && ci[2] < 0.30f32 {
+            g.lights[i].color_intensity = std.simd.f32x4.from_array([0.14f32, 0.96f32, 0.72f32, 18.0f32])
+        }
+    }
+}
+
+/// Applies active biome, `SceneMutationConfig`, custom `LevelSpec` placements, and
+/// `RenderQualityPreset` (`UltraAAA` vs `CompetitiveEsports`) onto a live `ArenaGame` frame.
+pub fn apply_level_to_arena_game(
+    mut g: pora_game_survivors.ArenaGame,
+    spec: pora_scene.LevelSpec,
+    mut_cfg: pora_scene.SceneMutationConfig,
+    quality: pora_scene.RenderQualityPreset,
+    width: u32,
+    height: u32,
+    mode: pora_rhi.DiagnosticMode,
+) -> u32 {
+    let chunks_spawned = apply_scene_mutation_to_game(mut g, mut_cfg, width, height, mode)
+
+    // Strictly idempotent per-frame SunkenCrypt styling (applied before custom placements so
+    // user-authored prefab materials & lights remain exact).
+    if spec.biome == .SunkenCrypt {
+        apply_sunken_crypt_frame_styling(mut g)
+    }
+
+    // Append custom `LevelSpec.placements` directly into extracted GPU `instances` + `lights`
+    let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
+    let max_lights = pora_rhi.MAX_POINT_LIGHTS.to_u64()
+    let wetness = mut_cfg.wetness
+    for i in 0..spec.placements.len() {
+        if g.instances.len() >= max_inst { break }
+        let p = spec.placements[i]
+        let sc = p.resolved_scale()
+        let mat = p.resolved_material()
+        let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { sc.y * 0.5f32 }
+        let ctag = (230u64 + (i & 31u64)).to_u32()
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([p.x, wy, p.z, p.yaw_rad()]),
+            scale_mesh: std.simd.f32x4.from_array([sc.x, sc.y, sc.z, p.kind.default_mesh_id().to_f32()]),
+            albedo_rough: mat.pack_albedo_rough(wetness),
+            metal_emit_flash: mat.pack_metal_emit_tag(0.0f32, ctag),
+        })
+        let (lr, lg, lb, li, lrad) = p.resolved_light()
+        if li > 0.0f32 && g.lights.len() < max_lights {
+            g.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([p.x, wy + sc.y * 0.45f32, p.z, lrad]),
+                color_intensity: std.simd.f32x4.from_array([lr, lg, lb, li]),
+            })
+        }
+    }
+
+    // Update viewport_counts (lights, instances) and pack Wave 7 `RenderQualityPreset` bit 2 into reserved0.z
+    let vc = std.simd.f32x4.to_array(g.uniforms.viewport_counts)
+    g.uniforms.viewport_counts = std.simd.f32x4.from_array([vc[0], vc[1], g.lights.len().to_f32(), g.instances.len().to_f32()])
+    pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
+    chunks_spawned
+}
+
+priv fn format_summary_and_lint_json(sum: pora_scene.LevelSummary, lint: pora_scene.LintReport) -> (str, str) {
+    let sum_j = "{\"prop_count\":${sum.prop_count},\"solid_prop_count\":${sum.solid_prop_count},\"cover_count\":${sum.cover_count},\"light_count\":${sum.light_count},\"skyline_count\":${sum.skyline_count},\"enemy_spawn_count\":${sum.enemy_spawn_count},\"lint_passed\":${if sum.lint_passed { "true" } else { "false" }},\"lint_finding_count\":${sum.lint_finding_count},\"reachable_landmarks\":${sum.reachable_landmarks},\"total_landmarks\":${sum.total_landmarks}}"
+
+    let fbuf = std.bytes.Bytes.with_capacity(256u64)
+    fbuf.push_str("{\"passed\":${if lint.passed() { "true" } else { "false" }},\"findings\":[")
+    for i in 0..lint.findings.len() {
+        if i > 0u64 { fbuf.push_byte(44u8) }
+        let f = lint.findings[i]
+        let ks = "${f.kind}"
+        fbuf.push_str("{\"kind\":\"${json_escape(ks)}\",\"node_a\":\"${json_escape(f.node_a)}\",\"node_b\":\"${json_escape(f.node_b)}\",\"magnitude\":${f.magnitude},\"fix_hint\":\"${json_escape(f.fix_hint)}\"}")
+    }
+    fbuf.push_str("]}")
+    (sum_j, fbuf.into_str_lossy())
+}
+
+// =============================================================================
+// Tool #15: `pora_load_level`
+// =============================================================================
+
+pub struct LoadLevelRequest {
+    pub has_biome: bool
+    pub biome: pora_scene.BiomeKind
+    pub level_path: str
+    pub level_json_str: str
+    pub has_weather: bool
+    pub weather: pora_scene.WeatherPreset
+    pub has_seed: bool
+    pub seed: u64
+    pub has_preset: bool
+    pub preset: pora_scene.RenderQualityPreset
+    pub render_preview: bool
+    pub out_path: str
+    pub width: u32
+    pub height: u32
+    pub mode: str
+    pub ticks: u64
+    pub backend: str
+}
+
+pub fn LoadLevelRequest.empty() -> LoadLevelRequest {
+    LoadLevelRequest {
+        has_biome: false,
+        biome: .EdayCourtyard,
+        level_path: "",
+        level_json_str: "",
+        has_weather: false,
+        weather: .StormDusk,
+        has_seed: false,
+        seed: 0xED47_2026u64,
+        has_preset: false,
+        preset: .UltraAAA,
+        render_preview: false,
+        out_path: "out/mcp_level_preview.png",
+        width: 1280u32,
+        height: 720u32,
+        mode: "beauty",
+        ticks: 45u64,
+        backend: "auto",
+    }
+}
+
+pub fn run_load_level_json(
+    mut session: McpLevelSession,
+    mut history: pora_scene.SceneMutationHistory,
+    req: LoadLevelRequest,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+    let next_spec = clone_level_spec(session.spec)
+    let next_quality = session.quality
+    let next_cover_mask = history.current.blast_cover_mask
+    let loaded_payload = false
+
+    if !req.level_path.trim().is_empty() {
+        match load_level_spec_from_file(req.level_path) {
+            .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Ok(pl) => {
+                next_spec = pl.spec
+                if pl.has_preset { next_quality = pl.preset }
+                if pl.has_cover_mask { next_cover_mask = pl.cover_mask } else { next_cover_mask = 0u32 }
+                loaded_payload = true
+            }
+        }
+    } else if !req.level_json_str.trim().is_empty() {
+        match parse_level_spec_str(req.level_json_str) {
+            .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Ok(pl) => {
+                next_spec = pl.spec
+                if pl.has_preset { next_quality = pl.preset }
+                if pl.has_cover_mask { next_cover_mask = pl.cover_mask } else { next_cover_mask = 0u32 }
+                loaded_payload = true
+            }
+        }
+    } else if req.has_biome {
+        let seed_use = if req.has_seed { req.seed } else { session.spec.seed }
+        next_spec = pora_scene.LevelSpec.default_for_biome(req.biome, seed_use)
+        next_cover_mask = 0u32
+    }
+
+    if req.has_biome && loaded_payload {
+        next_spec.biome = req.biome
+    }
+    if req.has_weather {
+        next_spec.weather = req.weather
+    }
+    if req.has_seed {
+        next_spec.seed = req.seed
+    }
+    if req.has_preset {
+        next_quality = req.preset
+    }
+
+    let eval = match evaluate_level_spec(next_spec) {
+        .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+        .Ok(ev) => ev
+    }
+
+    // Commit live level switch onto session + undo stack (zero runtime PSO compiles!)
+    session.push_level_undo(history.current)
+    session.spec = next_spec
+    session.quality = next_quality
+    session.switch_count += 1u32
+
+    let next_mut = pora_scene.SceneMutationConfig.from_weather(session.spec.weather)
+    next_mut.blast_cover_mask = next_cover_mask
+    history.current = next_mut.clamped()
+
+    let pso_compiles: u32 = 0u32
+    let preview_json = "null"
+    let out_path_field = ""
+
+    if req.render_preview {
+        let w = if req.width < 128u32 { 1280u32 } else { req.width }
+        let h = if req.height < 128u32 { 720u32 } else { req.height }
+        let out_p = if req.out_path.trim().is_empty() { "out/mcp_level_preview.png" } else { req.out_path.trim() }
+        let pdir_opt: Option<str> = try std.path.parent(out_p)
+        if pdir_opt is .Some(pdir) {
+            if !pdir.is_empty() && (try std.sys.Fs.make_dir_all(pdir)).is_err() {
+                return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
+            }
+        }
+        let g_res = try pora_game_survivors.ArenaGame.new(session.spec.seed, session.spec.initial_enemies)
+        match move g_res {
+            .Err(e) => return "{\"ok\":false,\"error\":\"preview init failed: ${json_escape("$e")}\"}"
+            .Ok(g) => {
+                for t in 0..req.ticks {
+                    let angle = t.to_f32() * 0.055f32
+                    let (sn, cs) = std.f32.sin_cos(angle)
+                    g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                }
+                let diag = parse_diag_mode_any(req.mode)
+                let _ = apply_level_to_arena_game(mut g, session.spec, history.current, session.quality, w, h, diag)
+                match render_extracted_frame(g, w, h, out_p, req.backend) {
+                    .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+                    .Ok(res) => {
+                        pso_compiles = res.stats.pso_compiles
+                        out_path_field = ",\"out_path\":\"${json_escape(out_p)}\""
+                        preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(res.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${res.stats.width},\"height\":${res.stats.height},\"gpu_time_us\":${res.stats.gpu_time_us},\"pso_compiles\":${res.stats.pso_compiles},\"instances\":${res.stats.instances_drawn},\"lights\":${res.stats.lights_active},\"render_flags\":${res.stats.render_flags}}"
+                    }
+                }
+            }
+        }
+    }
+
+    let (sum_j, lint_j) = format_summary_and_lint_json(eval.summary, eval.lint)
+    let depth = session.total_undo_depth(history)
+    "{\"ok\":true,\"version\":${pora_scene.LEVEL_SPEC_VERSION},\"name\":\"${json_escape(session.spec.name)}\",\"biome\":\"${session.spec.biome.name()}\",\"biome_id\":${session.spec.biome.to_u32()},\"preset\":\"${session.quality.name()}\",\"quality_id\":${session.quality.to_u32()},\"weather\":\"${session.spec.weather.to_name()}\",\"seed\":${session.spec.seed},\"pso_compiles\":$pso_compiles,\"placement_count\":${session.spec.placements.len()},\"cover_mask\":${history.current.blast_cover_mask},\"undo_depth\":$depth,\"summary\":$sum_j,\"lint\":$lint_j$out_path_field,\"preview\":$preview_json}"
+}
+
+// =============================================================================
+// Tool #16: `pora_spawn_prefab`
+// =============================================================================
+
+pub struct SpawnPrefabRequest {
+    pub kind_str: str
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub has_x: bool
+    pub has_y: bool
+    pub has_z: bool
+    pub yaw_deg: f32
+    pub has_scale: bool
+    pub scale_x: f32
+    pub scale_y: f32
+    pub scale_z: f32
+    pub material_str: str
+    pub has_light_override: bool
+    pub disable_light: bool
+    pub light_r: f32
+    pub light_g: f32
+    pub light_b: f32
+    pub light_intensity: f32
+    pub light_radius: f32
+    pub snap_ground: bool
+    pub has_explicit_snap: bool
+    pub allow_overlap: bool
+    pub has_tag_id: bool
+    pub tag_id: u32
+    pub render_preview: bool
+    pub out_path: str
+    pub width: u32
+    pub height: u32
+    pub mode: str
+    pub ticks: u64
+    pub backend: str
+}
+
+pub fn SpawnPrefabRequest.empty() -> SpawnPrefabRequest {
+    SpawnPrefabRequest {
+        kind_str: "",
+        x: 0.0f32, y: 0.0f32, z: 0.0f32,
+        has_x: false, has_y: false, has_z: false,
+        yaw_deg: 0.0f32,
+        has_scale: false, scale_x: 0.0f32, scale_y: 0.0f32, scale_z: 0.0f32,
+        material_str: "",
+        has_light_override: false, disable_light: false,
+        light_r: 1.0f32, light_g: 0.8f32, light_b: 0.6f32, light_intensity: 0.0f32, light_radius: 0.0f32,
+        snap_ground: true, has_explicit_snap: false,
+        allow_overlap: false,
+        has_tag_id: false, tag_id: 0u32,
+        render_preview: false,
+        out_path: "out/mcp_spawn_preview.png",
+        width: 1280u32, height: 720u32,
+        mode: "beauty", ticks: 30u64, backend: "auto",
+    }
+}
+
+priv fn format_spawn_result_json(
+    r: pora_scene.LevelSpawnResult,
+    prop_count: u32,
+    placement_count: u64,
+    enemy_count: u32,
+    undo_depth: u64,
+    err_msg: str,
+    out_path_field: str,
+    preview_json: str,
+) -> str {
+    let err_part = if err_msg.is_empty() { "" } else { ",\"error\":\"${json_escape(err_msg)}\"" }
+    "{\"ok\":${if r.ok { "true" } else { "false" }},\"status\":\"${r.status.name()}\",\"kind\":\"${r.kind.name()}\",\"placement_index\":${r.placement_index},\"entity_id\":${r.entity_id},\"world_x\":${r.world_x},\"world_y\":${r.world_y},\"world_z\":${r.world_z},\"yaw_deg\":${r.yaw_deg},\"collider_radius\":${r.collider_radius},\"overlap_depth_m\":${r.overlap_depth_m},\"is_enemy\":${if r.is_enemy { "true" } else { "false" }},\"snapped_to_ground\":${if r.snapped_to_ground { "true" } else { "false" }},\"prop_count\":$prop_count,\"placement_count\":$placement_count,\"enemy_count\":$enemy_count,\"undo_depth\":$undo_depth$err_part$out_path_field,\"preview\":$preview_json}"
+}
+
+pub fn run_spawn_prefab_json(
+    mut session: McpLevelSession,
+    history: pora_scene.SceneMutationHistory,
+    req: SpawnPrefabRequest,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+    let kind = match pora_scene.PrefabKind.from_name(req.kind_str) {
+        .Some(k) => k
+        .None => return "{\"ok\":false,\"status\":\"invalid_prefab\",\"error\":\"unknown prefab kind '${json_escape(req.kind_str)}'\"}"
+    }
+    if !req.has_x || !req.has_z || !std.f32.is_finite(req.x) || !std.f32.is_finite(req.z) || !std.f32.is_finite(req.yaw_deg) {
+        let rej = pora_scene.LevelSpawnResult.rejected(kind, .OutOfBounds, req.x, req.y, req.z, req.yaw_deg, 0.0f32)
+        return format_spawn_result_json(rej, 0u32, session.spec.placements.len(), session.spec.initial_enemies, session.total_undo_depth(history), "finite x and z coordinates are required", "", "null")
+    }
+    if session.spec.placements.len() >= pora_scene.MAX_LEVEL_PREFABS.to_u64() {
+        let rej = pora_scene.LevelSpawnResult.rejected(kind, .LimitReached, req.x, req.y, req.z, req.yaw_deg, 0.0f32)
+        return format_spawn_result_json(rej, 0u32, session.spec.placements.len(), session.spec.initial_enemies, session.total_undo_depth(history), "MAX_LEVEL_PREFABS (${pora_scene.MAX_LEVEL_PREFABS}) reached", "", "null")
+    }
+
+    let bound = if kind.is_skyline() { session.spec.arena_half_m + 36.0f32 } else { session.spec.arena_half_m }
+    if std.f32.abs(req.x) > bound || std.f32.abs(req.z) > bound {
+        let rej = pora_scene.LevelSpawnResult.rejected(kind, .OutOfBounds, req.x, req.y, req.z, req.yaw_deg, 0.0f32)
+        return format_spawn_result_json(rej, 0u32, session.spec.placements.len(), session.spec.initial_enemies, session.total_undo_depth(history), "coordinates (${req.x}, ${req.z}) exceed arena bounds +/-$bound m", "", "null")
+    }
+
+    let p = pora_scene.PrefabPlacement.at(kind, req.x, req.z, req.yaw_deg)
+    if req.has_scale {
+        if !std.f32.is_finite(req.scale_x) || !std.f32.is_finite(req.scale_y) || !std.f32.is_finite(req.scale_z)
+            || req.scale_x <= 0.05f32 || req.scale_y <= 0.05f32 || req.scale_z <= 0.05f32
+            || req.scale_x > 40.0f32 || req.scale_y > 40.0f32 || req.scale_z > 40.0f32
+        {
+            let rej = pora_scene.LevelSpawnResult.rejected(kind, .InvalidPrefab, req.x, req.y, req.z, req.yaw_deg, 0.0f32)
+            return format_spawn_result_json(rej, 0u32, session.spec.placements.len(), session.spec.initial_enemies, session.total_undo_depth(history), "scale components must be finite in (0.05, 40.0]", "", "null")
+        }
+        p = p.with_scale(req.scale_x, req.scale_y, req.scale_z)
+    }
+
+    if !req.material_str.trim().is_empty() {
+        match parse_openpbr_class_name(req.material_str) {
+            .Some(mc) => p = p.with_material(mc)
+            .None => return "{\"ok\":false,\"status\":\"invalid_prefab\",\"error\":\"unknown material '${json_escape(req.material_str)}'\"}"
+        }
+    }
+
+    if req.disable_light {
+        p = p.without_light()
+    } else if req.has_light_override {
+        if !std.f32.is_finite(req.light_intensity) || !std.f32.is_finite(req.light_radius) || req.light_intensity < 0.0f32 || req.light_radius < 0.0f32 {
+            return "{\"ok\":false,\"status\":\"invalid_prefab\",\"error\":\"light intensity and radius must be finite >= 0\"}"
+        }
+        if req.light_intensity <= 0.0f32 {
+            p = p.without_light()
+        } else {
+            p = p.with_light(req.light_r, req.light_g, req.light_b, req.light_intensity, req.light_radius)
+        }
+    }
+
+    let sc = p.resolved_scale()
+    let snapped = if req.has_explicit_snap { req.snap_ground } else { !req.has_y }
+    let world_y = if snapped {
+        p.y = 0.0f32
+        p.flags = (p.flags & (~pora_scene.PREFAB_FLAG_EXACT_Y)) | pora_scene.PREFAB_FLAG_SNAP_GROUND
+        sc.y * 0.5f32
+    } else {
+        if !std.f32.is_finite(req.y) || req.y < -2.0f32 || req.y > 40.0f32 {
+            let rej = pora_scene.LevelSpawnResult.rejected(kind, .OutOfBounds, req.x, req.y, req.z, req.yaw_deg, 0.0f32)
+            return format_spawn_result_json(rej, 0u32, session.spec.placements.len(), session.spec.initial_enemies, session.total_undo_depth(history), "y coordinate (${req.y}) out of range [-2, 40]", "", "null")
+        }
+        p.y = req.y
+        p.flags = (p.flags & (~pora_scene.PREFAB_FLAG_SNAP_GROUND)) | pora_scene.PREFAB_FLAG_EXACT_Y
+        req.y
+    }
+
+    let eval_before = match evaluate_level_spec(session.spec) {
+        .Ok(ev) => ev
+        .Err(err) => return "{\"ok\":false,\"status\":\"invalid_prefab\",\"error\":\"${json_escape(err)}\"}"
+    }
+
+    // Overlap check against all solid nodes & hero spawn in the current resolved scene
+    if !req.allow_overlap && p.has_flag(pora_scene.PREFAB_FLAG_SOLID) {
+        let half = pora_scene.primitive_half_extents(sc, p.yaw_rad())
+        let cand_aabb = pora_math.Aabb.from_center_half(pora_math.Vec3.new(req.x, world_y, req.z), half)
+        let max_depth = 0.0f32
+        let hit_node = ""
+        for i in 0..eval_before.scene.nodes.len() {
+            let n = eval_before.scene.nodes[i]
+            if n.role is .Ground | .Decoration { continue }
+            if cand_aabb.overlap(n.aabb, 0.005f32) is .Some(ov) {
+                if ov.depth > max_depth {
+                    max_depth = ov.depth
+                    hit_node = n.name.clone()
+                }
+            }
+        }
+        if max_depth > 0.0f32 {
+            let rej = pora_scene.LevelSpawnResult.rejected(kind, .OverlapRejected, req.x, world_y, req.z, req.yaw_deg, max_depth)
+            return format_spawn_result_json(
+                rej,
+                eval_before.summary.prop_count,
+                session.spec.placements.len(),
+                eval_before.summary.enemy_spawn_count,
+                session.total_undo_depth(history),
+                "overlaps existing node '$hit_node' by ${max_depth}m (pass allow_overlap:true to override)",
+                "",
+                "null",
+            )
+        }
+    }
+
+    let entity_id = if req.has_tag_id { req.tag_id } else { session.next_entity_id }
+    session.next_entity_id += 1u32
+    p = p.with_tag(entity_id)
+
+    // Push undo snapshot before mutating live `LevelSpec`
+    session.push_level_undo(history.current)
+    let placement_idx = session.spec.placements.len().to_u32()
+    session.spec.placements.push(p)
+    let col_r = if p.has_flag(pora_scene.PREFAB_FLAG_SOLID) {
+        std.f32.max(sc.x, sc.z) * 0.52f32
+    } else {
+        0.0f32
+    }
+
+    let res = pora_scene.LevelSpawnResult.spawned(
+        kind, placement_idx, entity_id, req.x, world_y, req.z, req.yaw_deg, col_r, snapped,
+    )
+
+    let prop_count = eval_before.summary.prop_count + 1u32
+    let enemy_count = eval_before.summary.enemy_spawn_count + (if kind.is_enemy() { 1u32 } else { 0u32 })
+
+    let preview_json = "null"
+    let out_path_field = ""
+    if req.render_preview {
+        let w = if req.width < 128u32 { 1280u32 } else { req.width }
+        let h = if req.height < 128u32 { 720u32 } else { req.height }
+        let out_p = if req.out_path.trim().is_empty() { "out/mcp_spawn_preview.png" } else { req.out_path.trim() }
+        let pdir_opt: Option<str> = try std.path.parent(out_p)
+        if pdir_opt is .Some(pdir) {
+            if !pdir.is_empty() && (try std.sys.Fs.make_dir_all(pdir)).is_err() {
+                return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
+            }
+        }
+        let g_res = try pora_game_survivors.ArenaGame.new(session.spec.seed, session.spec.initial_enemies)
+        match move g_res {
+            .Err(e) => preview_json = "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+            .Ok(g) => {
+                for t in 0..req.ticks {
+                    let angle = t.to_f32() * 0.055f32
+                    let (sn, cs) = std.f32.sin_cos(angle)
+                    g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                }
+                let diag = parse_diag_mode_any(req.mode)
+                let _ = apply_level_to_arena_game(mut g, session.spec, history.current, session.quality, w, h, diag)
+                match render_extracted_frame(g, w, h, out_p, req.backend) {
+                    .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+                    .Ok(r_out) => {
+                        out_path_field = ",\"out_path\":\"${json_escape(out_p)}\""
+                        preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(r_out.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${r_out.stats.width},\"height\":${r_out.stats.height},\"gpu_time_us\":${r_out.stats.gpu_time_us},\"pso_compiles\":${r_out.stats.pso_compiles},\"instances\":${r_out.stats.instances_drawn},\"lights\":${r_out.stats.lights_active}}"
+                    }
+                }
+            }
+        }
+    }
+
+    format_spawn_result_json(
+        res,
+        prop_count,
+        session.spec.placements.len(),
+        enemy_count,
+        session.total_undo_depth(history),
+        "",
+        out_path_field,
+        preview_json,
+    )
+}
+
+// =============================================================================
+// Tool #17: `pora_export_scene`
+// =============================================================================
+
+pub fn run_export_scene_json(
+    session: McpLevelSession,
+    history: pora_scene.SceneMutationHistory,
+    out_path: str,
+    include_base_props: bool,
+) -> str needs { std.sys.Fs } {
+    // Sync active weather from live mutation history into exported LevelSpec
+    let export_spec = clone_level_spec(session.spec)
+    export_spec.weather = history.current.weather
+
+    let eval = match evaluate_level_spec(export_spec) {
+        .Ok(ev) => ev
+        .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+    }
+    let level_spec_json = serialize_level_spec_json(
+        export_spec,
+        session.quality,
+        history.current.blast_cover_mask,
+        eval.base_props.view_of(),
+        include_base_props,
+    )
+
+    let out_path_field = ""
+    let trimmed_p = out_path.trim()
+    if !trimmed_p.is_empty() {
+        let pdir_opt: Option<str> = try std.path.parent(trimmed_p)
+        if pdir_opt is .Some(pdir) {
+            if !pdir.is_empty() && (try std.sys.Fs.make_dir_all(pdir)).is_err() {
+                return "{\"ok\":false,\"error\":\"failed to create export directory\"}"
+            }
+        }
+        let w = try std.sys.write_text(trimmed_p, level_spec_json)
+        if w.is_err() {
+            return "{\"ok\":false,\"error\":\"failed to write exported level_spec to '${json_escape(trimmed_p)}'\"}"
+        }
+        out_path_field = ",\"out_path\":\"${json_escape(trimmed_p)}\""
+    }
+
+    let (sum_j, _) = format_summary_and_lint_json(eval.summary, eval.lint)
+    "{\"ok\":true,\"version\":${pora_scene.LEVEL_SPEC_VERSION},\"biome\":\"${export_spec.biome.name()}\",\"preset\":\"${session.quality.name()}\",\"weather\":\"${export_spec.weather.to_name()}\",\"seed\":${export_spec.seed},\"cover_mask\":${history.current.blast_cover_mask}$out_path_field,\"summary\":$sum_j,\"level_spec\":$level_spec_json}"
+}

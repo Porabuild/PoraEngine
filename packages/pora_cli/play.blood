@@ -18,6 +18,10 @@ pub struct PlaySessionConfig {
     pub has_explicit_size: bool
     pub max_frames: u64
     pub initial_mode: str
+    pub backend: str
+    pub biome: str
+    pub preset: str
+    pub level_path: str
     pub room_code: str
     pub lobby_url: str
     pub coop_script: str
@@ -34,6 +38,10 @@ pub fn PlaySessionConfig.default_local() -> PlaySessionConfig {
         has_explicit_size: false,
         max_frames: 0u64,
         initial_mode: "beauty",
+        backend: "auto",
+        biome: "eday_courtyard",
+        preset: "ultra_aaa",
+        level_path: "",
         room_code: "",
         lobby_url: "",
         coop_script: "none",
@@ -139,6 +147,51 @@ pub fn parse_play_args(args: [str]) -> PlaySessionConfig {
         }
         if strip_prefix_ascii(tok, "--mode=") is .Some(v) {
             cfg.initial_mode = v
+            i += 1u64
+            continue
+        }
+        if tok == "--backend" && i + 1u64 < args.len() {
+            cfg.backend = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--backend=") is .Some(v) {
+            cfg.backend = v
+            i += 1u64
+            continue
+        }
+        if tok == "--biome" && i + 1u64 < args.len() {
+            cfg.biome = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--biome=") is .Some(v) {
+            cfg.biome = v
+            i += 1u64
+            continue
+        }
+        if (tok == "--preset" || tok == "--quality") && i + 1u64 < args.len() {
+            cfg.preset = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--preset=") is .Some(v) {
+            cfg.preset = v
+            i += 1u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--quality=") is .Some(v) {
+            cfg.preset = v
+            i += 1u64
+            continue
+        }
+        if tok == "--level" && i + 1u64 < args.len() {
+            cfg.level_path = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--level=") is .Some(v) {
+            cfg.level_path = v
             i += 1u64
             continue
         }
@@ -709,7 +762,7 @@ pub fn run_play_json(
     width: u32,
     height: u32,
     max_frames: u64,
-) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
     run_play_json_mode(width, height, max_frames, "beauty")
 }
 
@@ -733,12 +786,241 @@ priv fn build_courtyard_acoustics(g: pora_game_survivors.ArenaGame) -> pora_audi
     scene
 }
 
+/// Unified cross-OS interactive window handle (`macOS AppKit/Metal` | `Linux Wayland/X11/Headless Vulkan`
+/// | `Windows Win32 DXGI 1.5 VRR/Headless DX12`) over frozen Phase 7.0 windowing FFI APIs.
+priv linear struct NativePlayWindow {
+    backend_id: u8
+    metal: Option<pora_metal.MetalWindow>
+    vulkan: Option<pora_vulkan.VulkanWindow>
+    dx12: Option<pora_dx12.Dx12Window>
+    backend_name: str
+    window_backend: str
+    gpu_name: str
+}
+
+priv fn open_native_play_window(
+    backend_req: str,
+    width: u32,
+    height: u32,
+    title: str,
+    activate: bool,
+) -> Result<NativePlayWindow, str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+    let b = backend_req.trim()
+    if b == "vulkan" {
+        match try pora_vulkan.VulkanWindow.open(width, height, title, activate) {
+            .Ok(vw) => {
+                let wb = vw.backend_name()
+                return .Ok(NativePlayWindow {
+                    backend_id: 2u8,
+                    metal: .None,
+                    vulkan: .Some(move vw),
+                    dx12: .None,
+                    backend_name: "vulkan",
+                    window_backend: wb,
+                    gpu_name: pora_vulkan.gpu_device_name(),
+                })
+            }
+            .Err(err) => return .Err("vulkan window open failed: $err")
+        }
+    }
+    if b == "dx12" {
+        match try pora_dx12.Dx12Window.open(width, height, title, activate) {
+            .Ok(dw) => {
+                let wb = dw.backend_name()
+                return .Ok(NativePlayWindow {
+                    backend_id: 3u8,
+                    metal: .None,
+                    vulkan: .None,
+                    dx12: .Some(move dw),
+                    backend_name: "dx12",
+                    window_backend: wb,
+                    gpu_name: pora_dx12.gpu_device_name(),
+                })
+            }
+            .Err(err) => return .Err("dx12 window open failed: $err")
+        }
+    }
+
+    // "auto" or "metal": macOS Metal -> Linux Vulkan (Wayland/X11/Headless) -> Windows DX12 (Win32 VRR/Headless)
+    match try pora_metal.MetalWindow.open(width, height, title, activate) {
+        .Ok(mw) => .Ok(NativePlayWindow {
+            backend_id: 1u8,
+            metal: .Some(move mw),
+            vulkan: .None,
+            dx12: .None,
+            backend_name: "metal",
+            window_backend: "metal_appkit",
+            gpu_name: pora_metal.gpu_device_name(),
+        })
+        .Err(m_err) => {
+            if b == "metal" {
+                return .Err("metal window open failed: $m_err")
+            }
+            match try pora_vulkan.VulkanWindow.open(width, height, title, activate) {
+                .Ok(vw) => {
+                    let wb = vw.backend_name()
+                    .Ok(NativePlayWindow {
+                        backend_id: 2u8,
+                        metal: .None,
+                        vulkan: .Some(move vw),
+                        dx12: .None,
+                        backend_name: "vulkan",
+                        window_backend: wb,
+                        gpu_name: pora_vulkan.gpu_device_name(),
+                    })
+                }
+                .Err(_) => {
+                    match try pora_dx12.Dx12Window.open(width, height, title, activate) {
+                        .Ok(dw) => {
+                            let wb = dw.backend_name()
+                            .Ok(NativePlayWindow {
+                                backend_id: 3u8,
+                                metal: .None,
+                                vulkan: .None,
+                                dx12: .Some(move dw),
+                                backend_name: "dx12",
+                                window_backend: wb,
+                                gpu_name: pora_dx12.gpu_device_name(),
+                            })
+                        }
+                        .Err(d_err) => .Err("no native window backend available (metal: $m_err, dx12: $d_err)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn NativePlayWindow.poll(w: NativePlayWindow, fallback_w: u32, fallback_h: u32) -> pora_metal.WindowInput needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+    if w.metal is .Some(mw) {
+        return mw.poll()
+    }
+    if w.vulkan is .Some(vw) {
+        let vi = vw.poll()
+        return pora_metal.WindowInput {
+            move_x: vi.move_x,
+            move_z: vi.move_z,
+            dash: vi.dash,
+            diag_mode: vi.diag_mode,
+            reload_requested: vi.reload_requested,
+            quit_requested: vi.quit_requested,
+            width: if vi.width > 0u32 { vi.width } else { fallback_w },
+            height: if vi.height > 0u32 { vi.height } else { fallback_h },
+        }
+    }
+    if w.dx12 is .Some(dw) {
+        let di = dw.poll()
+        return pora_metal.WindowInput {
+            move_x: di.move_x,
+            move_z: di.move_z,
+            dash: di.dash,
+            diag_mode: di.diag_mode,
+            reload_requested: di.reload_requested,
+            quit_requested: di.quit_requested,
+            width: if di.width > 0u32 { di.width } else { fallback_w },
+            height: if di.height > 0u32 { di.height } else { fallback_h },
+        }
+    }
+    pora_metal.WindowInput {
+        move_x: 0.0f32, move_z: 0.0f32,
+        dash: 0u32, diag_mode: 0u32,
+        reload_requested: 0u32, quit_requested: 1u32,
+        width: fallback_w, height: fallback_h,
+    }
+}
+
+priv fn NativePlayWindow.sync_assets(
+    w: NativePlayWindow,
+    g: pora_game_survivors.ArenaGame,
+    upload_svt: bool,
+) -> u32 needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+    if w.backend_id == 1u8 {
+        sync_gpu_assets_metal(g, upload_svt)
+    } else if w.backend_id == 2u8 {
+        sync_gpu_assets_vulkan(g, upload_svt)
+    } else if w.backend_id == 3u8 {
+        sync_gpu_assets_dx12(g, upload_svt)
+    } else {
+        0u32
+    }
+}
+
+priv fn NativePlayWindow.present(
+    w: NativePlayWindow,
+    uniforms: pora_rhi.FrameUniforms,
+    instances: [pora_rhi.DrawInstance],
+    lights: [pora_rhi.PointLightGpu],
+) -> Result<UnifiedRenderTelemetry, str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+    if w.metal is .Some(mw) {
+        return match try mw.present(uniforms, instances, lights) {
+            .Ok(st) => .Ok(UnifiedRenderTelemetry {
+                gpu_time_us: st.gpu_time_us, cpu_time_us: st.cpu_time_us,
+                instances_drawn: st.instances_drawn, lights_active: st.lights_active,
+                width: st.width, height: st.height, pso_compiles: st.pso_compiles,
+                clusters_drawn: st.clusters_drawn, clusters_culled: st.clusters_culled,
+                vsm_cache_hit_pct: st.vsm_cache_hit_pct, vram_used_kb: st.vram_used_kb,
+                svt_resident_pages: st.svt_resident_pages, render_flags: st.render_flags,
+                pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
+                pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
+                pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+                pass_rt_us: st.pass_rt_us, rt_mode: st.rt_mode,
+                rt_blas_count: st.rt_blas_count, rt_tlas_instances: st.rt_tlas_instances,
+            })
+            .Err(err) => .Err("metal present failed: $err")
+        }
+    }
+    if w.vulkan is .Some(vw) {
+        return match try vw.present(uniforms, instances, lights) {
+            .Ok(st) => .Ok(UnifiedRenderTelemetry {
+                gpu_time_us: st.gpu_time_us, cpu_time_us: st.cpu_time_us,
+                instances_drawn: st.instances_drawn, lights_active: st.lights_active,
+                width: st.width, height: st.height, pso_compiles: st.pso_compiles,
+                clusters_drawn: st.clusters_drawn, clusters_culled: st.clusters_culled,
+                vsm_cache_hit_pct: st.vsm_cache_hit_pct, vram_used_kb: st.vram_used_kb,
+                svt_resident_pages: st.svt_resident_pages, render_flags: st.render_flags,
+                pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
+                pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
+                pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+                pass_rt_us: st.pass_rt_us, rt_mode: st.rt_mode,
+                rt_blas_count: st.rt_blas_count, rt_tlas_instances: st.rt_tlas_instances,
+            })
+            .Err(err) => .Err("vulkan present failed: $err")
+        }
+    }
+    if w.dx12 is .Some(dw) {
+        return match try dw.present(uniforms, instances, lights) {
+            .Ok(st) => .Ok(UnifiedRenderTelemetry {
+                gpu_time_us: st.gpu_time_us, cpu_time_us: st.cpu_time_us,
+                instances_drawn: st.instances_drawn, lights_active: st.lights_active,
+                width: st.width, height: st.height, pso_compiles: st.pso_compiles,
+                clusters_drawn: st.clusters_drawn, clusters_culled: st.clusters_culled,
+                vsm_cache_hit_pct: st.vsm_cache_hit_pct, vram_used_kb: st.vram_used_kb,
+                svt_resident_pages: st.svt_resident_pages, render_flags: st.render_flags,
+                pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
+                pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
+                pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+                pass_rt_us: st.pass_rt_us, rt_mode: st.rt_mode,
+                rt_blas_count: st.rt_blas_count, rt_tlas_instances: st.rt_tlas_instances,
+            })
+            .Err(err) => .Err("dx12 present failed: $err")
+        }
+    }
+    .Err("window closed")
+}
+
+priv fn NativePlayWindow.close(move w: NativePlayWindow) needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+    let NativePlayWindow { metal, vulkan, dx12, .. } = move w
+    if move metal is .Some(mw) { pora_metal.MetalWindow.close(move mw) }
+    if move vulkan is .Some(vw) { pora_vulkan.VulkanWindow.close(move vw) }
+    if move dx12 is .Some(dw) { pora_dx12.Dx12Window.close(move dw) }
+}
+
 pub fn run_play_json_mode(
     width: u32,
     height: u32,
     max_frames: u64,
     initial_mode_name: str,
-) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
     let cfg = PlaySessionConfig.default_local()
     cfg.width = width
     cfg.height = height
@@ -750,7 +1032,7 @@ pub fn run_play_json_mode(
 
 pub fn run_play_with_config(
     cfg: PlaySessionConfig,
-) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, std.sys.Process, std.sys.Fs } {
     let room_trimmed = cfg.room_code.trim()
     let mp_enabled = !room_trimmed.is_empty()
     let is_coop_soak = mp_enabled && (
@@ -766,6 +1048,30 @@ pub fn run_play_with_config(
     let height = cfg.height
     let max_frames = cfg.max_frames
     let initial_mode = parse_diag_mode_any(cfg.initial_mode)
+    let active_biome = match parse_biome_any(cfg.biome) {
+        .Some(b) => b
+        .None => return "{\"ok\":false,\"error\":\"unknown --biome: ${json_escape(cfg.biome)} (expected eday_courtyard|sunken_crypt)\"}"
+    }
+    let active_quality = match parse_quality_preset_any(cfg.preset) {
+        .Some(q) => q
+        .None => return "{\"ok\":false,\"error\":\"unknown --preset/--quality: ${json_escape(cfg.preset)} (expected ultra|competitive)\"}"
+    }
+    let play_spec = pora_scene.LevelSpec.default_for_biome(active_biome, 2026u64)
+    let play_mut_cfg = pora_scene.SceneMutationConfig.from_weather(active_biome.default_weather())
+    let use_custom_level = false
+    if !cfg.level_path.trim().is_empty() {
+        match load_level_spec_from_file(cfg.level_path) {
+            .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Ok(pl) => {
+                play_spec = pl.spec
+                active_biome = play_spec.biome
+                if pl.has_preset && cfg.preset == "ultra_aaa" { active_quality = pl.preset }
+                play_mut_cfg = pora_scene.SceneMutationConfig.from_weather(play_spec.weather)
+                if pl.has_cover_mask { play_mut_cfg.blast_cover_mask = pl.cover_mask }
+                use_custom_level = true
+            }
+        }
+    }
 
     // Interactive cross-play native hook (`--room XXXX-XXXX --lobby ws://127.0.0.1:8787`)
     let room_val = pora_net.RoomCode.generate(2026u64)
@@ -814,23 +1120,26 @@ pub fn run_play_with_config(
     let ws_pkt_buf = Vec.filled<u8>(256u64, 0u8)
     let ws_rx_buf = Vec.filled<u8>(1024u64, 0u8)
 
-    let g_res = try pora_game_survivors.ArenaGame.new(sim_seed, 260u32)
+    let g_res = try pora_game_survivors.ArenaGame.new(sim_seed, if use_custom_level { play_spec.initial_enemies } else { 260u32 })
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
+            if use_custom_level || active_biome != .EdayCourtyard {
+                let _ = g.set_mutation(play_mut_cfg)
+            }
             let activate = max_frames == 0u64
             let title = if mp_enabled {
                 "Pora Engine — Co-op Room $room_canon [$lobby_s] [WASD | Space | 1-9,0,- Diag (0..10) | R Reload | Esc Quit]"
             } else {
-                "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-9,0,- Diag (0..10) | R Hot-Reload | Esc Quit]"
+                "Pora Engine — ${active_biome.display_name()} (${active_quality.name()}) [WASD Move | Space Dash | 1-9,0,- Diag | R Reload | Esc Quit]"
             }
-            let win_res = try pora_metal.MetalWindow.open(width, height, title, activate)
+            let win_res = open_native_play_window(cfg.backend, width, height, title, activate)
             match move win_res {
-                .Err(err) => "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
+                .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
                 .Ok(win) => {
-                    defer pora_metal.MetalWindow.close(move win)
+                    defer NativePlayWindow.close(move win)
                     let acoustic_scene = build_courtyard_acoustics(g)
-                    let _ = sync_gpu_assets_metal(g, true)
+                    let _ = win.sync_assets(g, true)
                     let state_box = std.hot.box_new<pora_game_survivors.ArenaGame>(move g)
                     let hot = McpHotSession.new("out/pora_hot_tick.dylib")
                     hot.state_box = state_box
@@ -870,7 +1179,7 @@ pub fn run_play_with_config(
                     let active_mode = initial_mode
 
                     while max_frames == 0u64 || frames < max_frames {
-                        let win_inp = win.poll()
+                        let win_inp = win.poll(width, height)
                         if win_inp.quit_requested != 0u32 { break }
 
                         if win_inp.reload_requested != 0u32 {
@@ -1011,9 +1320,14 @@ pub fn run_play_with_config(
                                         audio_cues_played += 1u64
                                     }
                                 }
-                                game.extract_frame(win_inp.width, win_inp.height, mode)
-                                let _ = sync_gpu_assets_metal(game, game.svt_atlas.atlas_dirty || game.svt_atlas.indirection_dirty)
-                                let pr = try win.present(
+                                if use_custom_level || active_biome != .EdayCourtyard || play_spec.placements.len() > 0u64 {
+                                    let _ = apply_level_to_arena_game(mut game, play_spec, play_mut_cfg, active_quality, win_inp.width, win_inp.height, mode)
+                                } else {
+                                    game.extract_frame(win_inp.width, win_inp.height, mode)
+                                    pora_scene.apply_quality_to_uniforms(mut game.uniforms, active_quality)
+                                }
+                                let _ = win.sync_assets(game, game.svt_atlas.atlas_dirty || game.svt_atlas.indirection_dirty)
+                                let pr = win.present(
                                     game.uniforms,
                                     game.instances.view_of(),
                                     game.lights.view_of(),
@@ -1039,10 +1353,12 @@ pub fn run_play_with_config(
 
                     let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
                     let avg_cpu = if frames > 0u64 { total_cpu_us / frames } else { 0u64 }
-                    let dev = pora_metal.gpu_device_name()
+                    let dev = win.gpu_name.clone()
+                    let used_backend = win.backend_name.clone()
+                    let win_backend = win.window_backend.clone()
                     let net_cs = format_hex_u64(net_peer.confirmed_state().checksum())
                     let transport_s = if mp_enabled { "websocket_relay" } else { "local_offline" }
-                    let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"rt_mode\":$last_rt_mode,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
+                    let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"window_backend\":\"${json_escape(win_backend)}\",\"gpu\":\"${json_escape(dev)}\",\"biome\":\"${active_biome.name()}\",\"preset\":\"${active_quality.name()}\",\"quality\":\"${active_quality.name()}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"rt_mode\":$last_rt_mode,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
                     write_stats_file_if_requested(cfg.stats_out, out_json)
                     out_json
                 }

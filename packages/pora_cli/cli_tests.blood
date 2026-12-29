@@ -122,6 +122,20 @@ test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
     assert(h1 == "127.0.0.1" && p1 == 8787u16 && path1 == "/lobby")
     let (h2, p2, path2) = pora_cli.parse_ws_url("ws://localhost:9001")
     assert(h2 == "localhost" && p2 == 9001u16 && path2 == "/ws")
+
+    // Wave 7 CLI flags: --backend, --biome, --preset / --quality, --level
+    let a4 = ["--backend", "vulkan", "--biome", "sunken_crypt", "--preset", "competitive", "--level", "out/custom.json", "--frames=12"]
+    let c4 = pora_cli.parse_play_args(a4)
+    assert(c4.backend == "vulkan" && c4.biome == "sunken_crypt" && c4.preset == "competitive" && c4.level_path == "out/custom.json" && c4.max_frames == 12u64)
+
+    let a5 = ["--backend=dx12", "--biome=eday_courtyard", "--quality=competitive_esports", "--level=out/lv.json"]
+    let c5 = pora_cli.parse_play_args(a5)
+    assert(c5.backend == "dx12" && c5.biome == "eday_courtyard" && c5.preset == "competitive_esports" && c5.level_path == "out/lv.json")
+
+    let r1 = pora_cli.parse_render_args(["out/sc.png", "1280", "720", "beauty", "30", "metal", "--biome", "sunken_crypt", "--preset", "competitive"])
+    assert(r1.out_path == "out/sc.png" && r1.width == 1280u32 && r1.height == 720u32 && r1.biome == "sunken_crypt" && r1.preset == "competitive" && r1.backend == "metal")
+    let r2 = pora_cli.parse_render_args(["--biome=sunken_crypt", "--quality=competitive_esports", "--level=out/lvl.json", "--ticks=15"])
+    assert(r2.biome == "sunken_crypt" && r2.preset == "competitive_esports" && r2.level_path == "out/lvl.json" && r2.ticks == 15u64)
 }
 
 test "net_inspect_verifies_zero_desync_checksum_match_under_jitter_and_loss" {
@@ -136,7 +150,7 @@ test "net_inspect_verifies_zero_desync_checksum_match_under_jitter_and_loss" {
     assert(bad.contains("\"ok\":false"))
 }
 
-test "streaming_mcp_stdio_handles_multi_request_session_lists_14_tools_and_persists_scene_undo" {
+test "streaming_mcp_stdio_handles_multi_request_session_lists_17_tools_and_persists_level_and_undo" {
     provide {
         std.sys.Host,
         pora_metal.NativeMetal,
@@ -152,13 +166,18 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_14_tools_and_persi
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"weather\":\"OvercastRain\",\"ssr_strength\":0.92}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"action\":\"undo\"}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_net_inspect\",\"arguments\":{\"room_code\":\"EDAY-5555\",\"ticks\":60,\"rtt_ms\":80,\"jitter_ms\":15,\"loss_pct\":10}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_load_level\",\"arguments\":{\"biome\":\"sunken_crypt\",\"preset\":\"competitive\"}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"crypt_lantern\",\"x\":4.5,\"z\":-4.5,\"yaw_deg\":45,\"material\":\"aether_shard\"}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"fluted_column\",\"x\":99.0,\"z\":0.0}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_export_scene\",\"arguments\":{}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"action\":\"undo\"}}}\n")
             pora_cli.run_mcp_stdio()
             let out = std.sys.Stdio.Capture.stdout_text()?
             let lines = out.trim().lines()
-            assert(lines.len() == 7u64)
+            assert(lines.len() == 12u64)
             assert(lines[0].contains("\"protocolVersion\":\"2025-03-26\""))
-            assert(lines[0].contains("\"version\":\"0.5.0\""))
-            // All 14 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5)
+            assert(lines[0].contains("\"version\":\"0.7.0\""))
+            // All 17 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5 + 3 Wave 7)
             assert(lines[1].contains("\"pora_scene_lint\""))
             assert(lines[1].contains("\"pora_streaming_stats\""))
             assert(lines[1].contains("\"pora_perf_report\""))
@@ -168,6 +187,9 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_14_tools_and_persi
             assert(lines[1].contains("\"pora_scene_mutate\""))
             assert(lines[1].contains("\"pora_net_inspect\""))
             assert(lines[1].contains("\"pora_compare_renders\""))
+            assert(lines[1].contains("\"pora_load_level\""))
+            assert(lines[1].contains("\"pora_spawn_prefab\""))
+            assert(lines[1].contains("\"pora_export_scene\""))
             // Spatial query tool call succeeded
             assert(lines[2].contains("\"id\":3") && lines[2].contains("\"ok\":true") && lines[2].contains("destructible"))
             // Persistent scene mutation -> push 1 -> push 2 -> undo restores BloodEclipse + cover mask 3!
@@ -176,6 +198,140 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_14_tools_and_persi
             assert(lines[5].contains("\"id\":6") && lines[5].contains("undone\\\":true") && lines[5].contains("blood_eclipse") && lines[5].contains("blast_cover_mask\\\":3"))
             // Net inspect succeeded with zero desync
             assert(lines[6].contains("\"id\":7") && lines[6].contains("EDAY-5555") && lines[6].contains("desync_status\\\":\\\"match\\\""))
+            // Wave 7: pora_load_level switches live session to sunken_crypt + competitive with pso_compiles=0 & 4/4 landmarks
+            assert(lines[7].contains("\"id\":8") && lines[7].contains("sunken_crypt") && lines[7].contains("competitive_esports") && lines[7].contains("pso_compiles\\\":0") && lines[7].contains("lint_passed\\\":true") && lines[7].contains("reachable_landmarks\\\":4"))
+            // Wave 7: pora_spawn_prefab places crypt_lantern cleanly and rejects out-of-bounds fluted_column
+            assert(lines[8].contains("\"id\":9") && lines[8].contains("crypt_lantern") && lines[8].contains("placement_count\\\":1"))
+            assert(lines[9].contains("\"id\":10") && lines[9].contains("out_of_bounds"))
+            // Wave 7: pora_export_scene exports LevelSpec v1 with sunken_crypt, competitive_esports, and crypt_lantern
+            assert(lines[10].contains("\"id\":11") && lines[10].contains("level_spec") && lines[10].contains("sunken_crypt") && lines[10].contains("crypt_lantern"))
+            // Wave 7: unified undo removes the spawned crypt_lantern cleanly
+            assert(lines[11].contains("\"id\":12") && lines[11].contains("undone\\\":true") && lines[11].contains("placement_count\\\":0"))
         }
     }
+}
+
+test "level_spec_v1_roundtrip_and_all_11_prefab_kinds_validate_cleanly" {
+    provide {
+        std.sys.Host,
+        pora_metal.NativeMetal,
+        pora_vulkan.NativeVulkan,
+        pora_dx12.NativeDx12,
+    } {
+        let sess = pora_cli.McpLevelSession.new()
+        let hist = pora_scene.SceneMutationHistory.new()
+
+        let lreq = pora_cli.LoadLevelRequest.empty()
+        lreq.has_biome = true; lreq.biome = .SunkenCrypt
+        lreq.has_preset = true; lreq.preset = .CompetitiveEsports
+        let lj = pora_cli.run_load_level_json(mut sess, mut hist, lreq)
+        assert(lj.contains("\"ok\":true") && lj.contains("\"biome\":\"sunken_crypt\"") && lj.contains("\"lint_passed\":true"))
+
+        // Verify overlap rejection at central dais (0, 0) when allow_overlap is false
+        let ov_req = pora_cli.SpawnPrefabRequest.empty()
+        ov_req.kind_str = "fluted_column"
+        ov_req.has_x = true; ov_req.has_z = true
+        ov_req.x = 0.0f32; ov_req.z = 0.0f32
+        let ov_j = pora_cli.run_spawn_prefab_json(mut sess, hist, ov_req)
+        assert(ov_j.contains("\"ok\":false") && ov_j.contains("\"status\":\"overlap_rejected\""))
+
+        // Spawn every single one of the 11 frozen PrefabKinds via allow_overlap where needed
+        let kinds = [
+            "fluted_column", "gothic_arch", "ornate_brazier", "cover_wall", "banner_standard",
+            "runic_obelisk", "crypt_lantern", "perimeter_battlement", "skyline_spire",
+            "blight_swarm", "magma_brute",
+        ]
+        for ki in 0..11u64 {
+            let sr = pora_cli.SpawnPrefabRequest.empty()
+            sr.kind_str = kinds[ki].clone()
+            sr.has_x = true; sr.has_z = true
+            let x_pos = if ki == 8u64 { 26.0f32 } else { -15.0f32 + ki.to_f32() * 2.5f32 }
+            sr.x = x_pos; sr.z = 14.5f32
+            sr.allow_overlap = true
+            let sj = pora_cli.run_spawn_prefab_json(mut sess, hist, sr)
+            assert(sj.contains("\"ok\":true") && sj.contains("\"${kinds[ki]}\""))
+        }
+        assert(sess.spec.placements.len() == 11u64)
+
+        // Export -> parse -> reload -> re-export deterministic JSON round-trip!
+        let exp1 = pora_cli.run_export_scene_json(sess, hist, "", false)
+        assert(exp1.contains("\"ok\":true") && exp1.contains("\"version\":1"))
+        let parsed_exp = match try std.json.Value.parse(exp1) {
+            .Ok(v) => v
+            .Err(_) => { assert(false); std.json.Value.Null }
+        }
+        let spec_str1 = match parsed_exp.get_view("level_spec") {
+            .Some(lv) => lv.encode()
+            .None => { assert(false); "" }
+        }
+
+        let sess2 = pora_cli.McpLevelSession.new()
+        let hist2 = pora_scene.SceneMutationHistory.new()
+        let reload_req = pora_cli.LoadLevelRequest.empty()
+        reload_req.level_json_str = spec_str1.clone()
+        let rj = pora_cli.run_load_level_json(mut sess2, mut hist2, reload_req)
+        assert(rj.contains("\"ok\":true") && rj.contains("\"biome\":\"sunken_crypt\"") && rj.contains("\"placement_count\":11"))
+
+        let exp2 = pora_cli.run_export_scene_json(sess2, hist2, "", false)
+        let parsed_exp2 = match try std.json.Value.parse(exp2) {
+            .Ok(v) => v
+            .Err(_) => { assert(false); std.json.Value.Null }
+        }
+        let spec_str2 = match parsed_exp2.get_view("level_spec") {
+            .Some(lv) => lv.encode()
+            .None => { assert(false); "" }
+        }
+        assert(spec_str1 == spec_str2)
+
+        // Reject non-object JSON roots cleanly
+        assert(pora_cli.parse_level_spec_str("[]").is_err())
+        assert(pora_cli.parse_level_spec_str("123").is_err())
+        assert(pora_cli.parse_level_spec_str("\"sunken_crypt\"").is_err())
+    }
+}
+
+test "sunken_crypt_frame_styling_is_strictly_idempotent_across_60_frames_with_exact_mesh_ids" {
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 16u32)
+    let g = match move g_res {
+        .Ok(game) => game
+        .Err(_) => { assert(false); return }
+    }
+    let spec = pora_scene.LevelSpec.default_for_biome(.SunkenCrypt, 2026u64)
+    let mut_cfg = pora_scene.SceneMutationConfig.from_weather(.OvercastRain)
+
+    let _ = pora_cli.apply_level_to_arena_game(mut g, spec, mut_cfg, .CompetitiveEsports, 1280u32, 720u32, .Beauty)
+    let col_r_frame1 = 0.0f32
+    let brazier_ok_f1: u32 = 0u32
+    let dais_ok_f1: u32 = 0u32
+    for i in 0..g.instances.len() {
+        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+        let mid = (sm[3] + 0.5f32).to_u32()
+        let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
+        let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
+        if mid == pora_assets.MESH_ID_FLUTED_COLUMN && col_r_frame1 == 0.0f32 {
+            col_r_frame1 = ar[0]
+        } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            assert(ar[1] > 0.90f32 && mf[1] >= 4.0f32)
+            brazier_ok_f1 += 1u32
+        } else if mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
+            assert(mf[1] < 0.5f32 && ar[1] < 0.5f32)
+            dais_ok_f1 += 1u32
+        }
+    }
+    assert(col_r_frame1 > 0.10f32 && brazier_ok_f1 >= 4u32 && dais_ok_f1 >= 1u32)
+
+    // Repeat 60 frames in a row: persistent static_props must NOT decay!
+    for _ in 0..60u64 {
+        let _ = pora_cli.apply_level_to_arena_game(mut g, spec, mut_cfg, .CompetitiveEsports, 1280u32, 720u32, .Beauty)
+    }
+    let col_r_frame61 = 0.0f32
+    for i in 0..g.instances.len() {
+        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+        let mid = (sm[3] + 0.5f32).to_u32()
+        if mid == pora_assets.MESH_ID_FLUTED_COLUMN {
+            col_r_frame61 = std.simd.f32x4.to_array(g.instances[i].albedo_rough)[0]
+            break
+        }
+    }
+    assert(col_r_frame61 == col_r_frame1)
 }

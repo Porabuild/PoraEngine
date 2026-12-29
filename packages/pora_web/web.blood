@@ -4,7 +4,63 @@
 namespace pora_web
 
 priv fn mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
-    pora_rhi.DiagnosticMode.from_u32(m)
+    pora_rhi.DiagnosticMode.from_u32(m & 0xFu32)
+}
+
+/// Packs `(diag_mode [0..10], quality_preset [0=ultra, 1=competitive], biome_id [0=eday_courtyard, 1=sunken_crypt])`
+/// into the existing `diag_mode` parameter of `pora_web_step` / `pora_web_coop_extract_frame` (zero extra exports!).
+pub fn pack_web_mode_flags(diag_mode: u32, quality_preset: u32, biome_id: u32) -> u32 {
+    (diag_mode & 0xFu32) | ((quality_preset & 1u32) << 4u32) | ((biome_id & 1u32) << 5u32)
+}
+
+/// Applies compact numeric Wave 7 `biome_id` (`0=eday_courtyard, 1=sunken_crypt`) and `quality_preset`
+/// (`0=ultra, 1=competitive`) directly onto extracted `ArenaGame` GPU PODs with zero JSON/string overhead.
+priv fn apply_web_biome_and_quality(mut g: pora_game_survivors.ArenaGame, packed_mode: u32) {
+    let quality_id = (packed_mode >> 4u32) & 1u32
+    let biome_id = (packed_mode >> 5u32) & 1u32
+    if biome_id == 1u32 {
+        let gcm = std.simd.f32x4.to_array(g.uniforms.ground_color_mode)
+        let r0 = std.simd.f32x4.to_array(g.uniforms.reserved0)
+        g.uniforms.sun_color_ambient = std.simd.f32x4.from_array([0.46f32, 0.72f32, 0.78f32, 0.24f32])
+        g.uniforms.sky_zenith_fog = std.simd.f32x4.from_array([0.010f32, 0.032f32, 0.040f32, 0.020f32])
+        g.uniforms.sky_horizon_exp = std.simd.f32x4.from_array([0.036f32, 0.105f32, 0.118f32, 1.06f32])
+        g.uniforms.ground_color_mode = std.simd.f32x4.from_array([0.014f32, 0.034f32, 0.036f32, gcm[3]])
+        g.uniforms.reserved0 = std.simd.f32x4.from_array([0.90f32, r0[1], r0[2], r0[3]])
+        for i in 0..g.instances.len() {
+            let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+            let mid = if sm[3] < 0.0f32 { 255u32 } else { (sm[3] + 0.5f32).to_u32() }
+            let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
+            if mid == pora_assets.MESH_ID_COBBLESTONE_FLOOR {
+                g.instances[i].albedo_rough = std.simd.f32x4.from_array([0.065f32, 0.108f32, 0.098f32, 0.16f32])
+            } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
+                let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
+                g.instances[i].albedo_rough = std.simd.f32x4.from_array([0.14f32, 0.96f32, 0.72f32, 0.18f32])
+                g.instances[i].metal_emit_flash = std.simd.f32x4.from_array([mf[0], 4.2f32, mf[2], mf[3]])
+            } else if mid == pora_assets.MESH_ID_COVER_BLOCK
+                || mid == pora_assets.MESH_ID_FLUTED_COLUMN
+                || mid == pora_assets.MESH_ID_GOTHIC_ARCH
+                || mid == pora_assets.MESH_ID_PERIMETER_BATTLEMENT
+                || mid == pora_assets.MESH_ID_SKYLINE_SPIRE
+                || mid == pora_assets.MESH_ID_OBSIDIAN_DAIS
+                || mid == pora_assets.MESH_ID_MASONRY_RUIN_WALL
+                || mid == pora_assets.MESH_ID_BANNER_STANDARD
+            {
+                g.instances[i].albedo_rough = std.simd.f32x4.from_array([ar[0] * 0.74f32, ar[1] * 0.92f32, ar[2] * 0.88f32, ar[3] * 0.82f32])
+            }
+        }
+        for i in 0..g.lights.len() {
+            let ci = std.simd.f32x4.to_array(g.lights[i].color_intensity)
+            if ci[0] > 0.80f32 && ci[1] < 0.70f32 && ci[2] < 0.30f32 {
+                g.lights[i].color_intensity = std.simd.f32x4.from_array([0.14f32, 0.96f32, 0.72f32, 18.0f32])
+            }
+        }
+    }
+    if quality_id == 1u32 {
+        let r0 = std.simd.f32x4.to_array(g.uniforms.reserved0)
+        let dt = pora_rhi.unpack_dt_s(r0[2])
+        let pol = if r0[2] < 0.0f32 { 0u32 } else { std.f32.floor(r0[2]).to_u32() & 3u32 }
+        g.uniforms.reserved0 = std.simd.f32x4.from_array([r0[0], r0[1], (4u32 | pol).to_f32() + dt, r0[3]])
+    }
 }
 
 priv fn write_simd4(mut out: [f32], base: u64, v: simd<f32, 4>) {
@@ -259,6 +315,7 @@ pub fn pora_web_step(
             let inp = pora_game_survivors.PlayerInput { move_x, move_z, dash: dash != 0u32 }
             g.step(dt, inp)
             g.extract_frame(width, height, mode_from_u32(diag_mode))
+            apply_web_biome_and_quality(mut g, diag_mode)
             let n = g.instances.len().to_u32()
             std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
             n
@@ -698,6 +755,7 @@ pub fn pora_web_coop_extract_frame(
                 .Some(g) => {
                     g.step_dynamic_meshes_to_tick(s.tick, mut h.dyn_mesh_tick, max_steps)
                     g.extract_coop_frame(s, off0_x, off0_z, off1_x, off1_z, width, height, mode_from_u32(diag_mode))
+                    apply_web_biome_and_quality(mut g, diag_mode)
                     let cnt = g.instances.len().to_u32()
                     h.last_lights_len = g.lights.len().to_u32()
                     std.hot.box_put<pora_game_survivors.ArenaGame>(h.game_h, move g)
