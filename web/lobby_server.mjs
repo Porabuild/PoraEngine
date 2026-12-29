@@ -485,10 +485,14 @@ export function createLobbyServer(options = {}) {
       ];
       const v4Ready = v4Files.every((f) => fs.existsSync(path.join(ROOT, "out", "shaders", f)));
       const hasParticles = fs.existsSync(path.join(ROOT, "out", "shaders", "gpu_particles.slang.wgsl"));
+      const hasRtSdf = fs.existsSync(path.join(ROOT, "out", "shaders", "rt_sdf_trace.slang.wgsl"));
       const v5Ready = v4Ready && hasParticles;
-      const files = v4Ready ? (hasParticles ? [...v4Files, "gpu_particles.slang.wgsl"] : v4Files) : [];
+      const v6Ready = v5Ready && hasRtSdf;
+      const files = v4Ready
+        ? [...v4Files, ...(hasParticles ? ["gpu_particles.slang.wgsl"] : []), ...(hasRtSdf ? ["rt_sdf_trace.slang.wgsl"] : [])]
+        : [];
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ v4Ready, v5Ready, hasParticles, files }));
+      res.end(JSON.stringify({ v4Ready, v5Ready, v6Ready, hasParticles, hasRtSdf, files }));
       return;
     }
 

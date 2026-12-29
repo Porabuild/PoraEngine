@@ -103,12 +103,20 @@ test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
     assert(c1.room_code == "EDAY-5555")
     assert(c1.lobby_url == "ws://127.0.0.1:8787")
 
-    let a2 = ["--room=ABCD-EF23", "--mode=gi", "--frames=5"]
+    let a2 = ["--room=ABCD-EF23", "--mode=rt", "--frames=5", "--coop-script=soak_v1", "--coop-ticks=300", "--capture-out=out/c.png", "--stats-out=out/s.json"]
     let c2 = pora_cli.parse_play_args(a2)
-    assert(c2.width == 1280u32 && c2.height == 720u32 && c2.max_frames == 5u64)
-    assert(c2.initial_mode == "gi")
+    assert(c2.width == 1280u32 && c2.height == 720u32 && !c2.has_explicit_size && c2.max_frames == 5u64)
+    assert(c2.initial_mode == "rt")
     assert(c2.room_code == "ABCD-EF23")
     assert(c2.lobby_url == "ws://127.0.0.1:8787")
+    assert(c2.coop_script == "soak_v1" && c2.coop_ticks == 300u32)
+    assert(c2.capture_out == "out/c.png" && c2.stats_out == "out/s.json")
+
+    let a3 = ["--room", "PRAB-2345", "--lobby", "ws://127.0.0.1:9123/ws", "--coop-script", "combat", "--coop-ticks", "120", "--capture-out", "out/n.png", "--stats-out", "out/n.json"]
+    let c3 = pora_cli.parse_play_args(a3)
+    assert(c3.room_code == "PRAB-2345" && c3.lobby_url == "ws://127.0.0.1:9123/ws")
+    assert(c3.coop_script == "combat" && c3.coop_ticks == 120u32)
+    assert(c3.capture_out == "out/n.png" && c3.stats_out == "out/n.json")
 
     let (h1, p1, path1) = pora_cli.parse_ws_url("ws://127.0.0.1:8787/lobby")
     assert(h1 == "127.0.0.1" && p1 == 8787u16 && path1 == "/lobby")

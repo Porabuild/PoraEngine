@@ -123,3 +123,69 @@ pub fn CoopNetMetrics.set_checksum(mut m: CoopNetMetrics, cs: u64) {
     m.checksum_lo = (cs & 0xFFFF_FFFFu64).to_u32()
     m.checksum_hi = ((cs >> 32u64) & 0xFFFF_FFFFu64).to_u32()
 }
+
+/// Deterministic scripted co-op input profiles shared identically by Native (`pora play`)
+/// and Browser WASM32 (`web/pora_web.wasm` + `web/pora_webgpu.js`) for cross-play soak gates.
+@derive(Copy, Eq, Show)
+pub enum CoopScriptKind {
+    None
+    SoakV1
+    Circle
+}
+
+pub fn CoopScriptKind.from_name(name: str) -> CoopScriptKind {
+    let t = name.trim()
+    if t == "soak_v1" || t == "soak" || t == "combat" {
+        .SoakV1
+    } else if t == "circle" {
+        .Circle
+    } else {
+        .None
+    }
+}
+
+pub fn CoopScriptKind.to_name(kind: CoopScriptKind) -> str {
+    match kind {
+        .None => "none"
+        .SoakV1 => "soak_v1"
+        .Circle => "circle"
+    }
+}
+
+pub fn CoopScriptKind.from_u32(id: u32) -> CoopScriptKind {
+    if id == 1u32 { .SoakV1 }
+    else if id == 2u32 { .Circle }
+    else { .None }
+}
+
+/// Returns canonical analog `(move_x, move_z, buttons)` for `(kind, slot, tick)` per Wave 6 ABI §4.
+pub fn coop_script_analog(kind: CoopScriptKind, slot: u8, tick: u32) -> (f32, f32, u8) {
+    match kind {
+        .None => (0.0f32, 0.0f32, 0u8)
+        .SoakV1 => {
+            if slot == 0u8 {
+                let a = tick.to_f32() * 0.08f32
+                let (sa, ca) = std.f32.sin_cos(a)
+                let dash: u8 = if (tick % 40u32) == 10u32 { BTN_DASH } else { 0u8 }
+                (ca, sa, BTN_FIRE | dash)
+            } else {
+                let a = tick.to_f32() * 0.11f32 + 1.2f32
+                let (sa, ca) = std.f32.sin_cos(a)
+                let dash: u8 = if (tick % 55u32) == 20u32 { BTN_DASH } else { 0u8 }
+                (-sa, ca, BTN_FIRE | dash)
+            }
+        }
+        .Circle => {
+            let phase = if slot == 0u8 { 0.0f32 } else { std.f32.PI }
+            let a = tick.to_f32() * 0.06f32 + phase
+            let (sa, ca) = std.f32.sin_cos(a)
+            (ca, sa, BTN_FIRE)
+        }
+    }
+}
+
+/// Generates a quantized bit-exact `NetInputFrame` for `(kind, slot, tick)`.
+pub fn coop_script_input(kind: CoopScriptKind, slot: u8, tick: u32) -> NetInputFrame {
+    let (mx, mz, btns) = coop_script_analog(kind, slot, tick)
+    NetInputFrame.from_analog(tick, mx, mz, btns, 0.0f32)
+}

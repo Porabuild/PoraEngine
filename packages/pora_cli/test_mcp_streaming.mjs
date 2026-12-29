@@ -125,7 +125,7 @@ async function run() {
     }
     console.log(`[6-7] pora_reload gen1->gen2 (${r6.ms}ms/${r7.ms}ms): state_preserved=true ticks=${r7.msg.result.structuredContent.tick_after}`);
 
-    // 8..13: Wave 4 Agent Superpowers + Wave 5 8-pass GPU Profiler verification
+    // 8..13: Wave 4 Agent Superpowers + Wave 6 9-pass GPU & RT Telemetry Profiler verification
     const r8 = await rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "pora_perf_report", arguments: { frames: 4, width: 1280, height: 720, mode: "beauty" } } }, 120000);
     const perf = r8.msg.result.structuredContent;
     const passKeys = [
@@ -134,14 +134,16 @@ async function run() {
       "pass_hiz_us",
       "pass_restir_us",
       "pass_gi_ao_us",
+      "pass_rt_us",
       "pass_pbr_us",
       "pass_particles_us",
       "pass_post_us",
     ];
+    const rtKeys = ["rt_mode", "rt_blas_count", "rt_tlas_instances"];
     if (!perf.ok || typeof perf.cpu_p50_ms !== "number" || typeof perf.gpu_p99_ms !== "number" || typeof perf.vsm_cache_hit_pct !== "number" || typeof perf.svt_compression_ratio !== "number" || typeof perf.passes_us !== "object") {
       throw new Error("pora_perf_report missing fields: " + JSON.stringify(perf));
     }
-    const passShortKeys = ["cull", "vsm", "hiz", "restir", "gi_ao", "pbr", "particles", "post"];
+    const passShortKeys = ["cull", "vsm", "hiz", "restir", "gi_ao", "rt", "pbr", "particles", "post"];
     for (let pi = 0; pi < passKeys.length; pi++) {
       const pk = passKeys[pi];
       const sk = passShortKeys[pi];
@@ -149,7 +151,12 @@ async function run() {
         throw new Error(`pora_perf_report missing per-pass GPU field ${pk}/${sk}: ` + JSON.stringify(perf));
       }
     }
-    console.log(`[8] pora_perf_report + 8-pass GPU profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms gpu_p99=${perf.gpu_p99_ms}ms passes_sum_us=${perf.passes_sum_us}`);
+    for (const rk of rtKeys) {
+      if (typeof perf[rk] !== "number") {
+        throw new Error(`pora_perf_report missing Wave 6 RT field ${rk}: ` + JSON.stringify(perf));
+      }
+    }
+    console.log(`[8] pora_perf_report + 9-pass GPU/RT profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms rt_mode=${perf.rt_mode} pass_rt_us=${perf.pass_rt_us} passes_sum_us=${perf.passes_sum_us}`);
 
     const r9 = await rpc({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "pora_shader_check", arguments: { targets: ["spirv", "metal", "wgsl", "hlsl"] } } }, 30000);
     const sc = r9.msg.result.structuredContent;
@@ -308,9 +315,10 @@ async function run() {
     }
     console.log(`[19-21] pora_compare_renders (${r19.ms}ms/${r20.ms}ms/${r21.ms}ms): engine=${cmpSame.engine} (expected=${expectedCompareEngine}) same_mae=${cmpSame.whole_mae} diff_mae=${cmpDiff.whole_mae.toFixed(2)} pure_blood_fallback=ok`);
 
-    // 22: `pora_render_frame` verify 8 per-pass `pass_*_us` fields surfaced in render JSON too
+    // 22..23: `pora_render_frame` verify 9 per-pass `pass_*_us` + Wave 6 RT fields & DiagnosticMode.RtReflections(10) (`rt`)
     const renderOut = "out/test_mcp_render_pass_check.png";
-    cleanupFiles.push(renderOut);
+    const renderRtOut = "out/test_mcp_render_rt_mode10.png";
+    cleanupFiles.push(renderOut, renderRtOut);
     const r22 = await rpc({
       jsonrpc: "2.0", id: 22, method: "tools/call",
       params: { name: "pora_render_frame", arguments: { out_path: renderOut, width: 640, height: 360, mode: "beauty", ticks: 30 } },
@@ -324,7 +332,20 @@ async function run() {
         throw new Error(`pora_render_frame missing ${pk}: ` + JSON.stringify(rf));
       }
     }
-    console.log(`[22] pora_render_frame + 8-pass timings (${r22.ms}ms): gpu_us=${rf.gpu_time_us} pass_pbr_us=${rf.pass_pbr_us}`);
+    for (const rk of rtKeys) {
+      if (typeof rf[rk] !== "number") {
+        throw new Error(`pora_render_frame missing Wave 6 RT field ${rk}: ` + JSON.stringify(rf));
+      }
+    }
+    const r23 = await rpc({
+      jsonrpc: "2.0", id: 23, method: "tools/call",
+      params: { name: "pora_render_frame", arguments: { out_path: renderRtOut, width: 640, height: 360, mode: "rt", ticks: 30 } },
+    }, 120000);
+    const rfRt = r23.msg.result.structuredContent;
+    if (!rfRt.ok || rfRt.mode !== "rt" || rfRt.mode_id !== 10 || !fs.existsSync(renderRtOut)) {
+      throw new Error("pora_render_frame DiagnosticMode.RtReflections(10) failed: " + JSON.stringify(rfRt));
+    }
+    console.log(`[22-23] pora_render_frame + 9-pass RT timings & mode 10 (rt) (${r22.ms}ms/${r23.ms}ms): gpu_us=${rf.gpu_time_us} rt_mode=${rf.rt_mode} mode10=${rfRt.mode}(${rfRt.mode_id})`);
 
     // Close stdin cleanly and confirm graceful exit code 0
     proc.stdin.end();
@@ -332,7 +353,7 @@ async function run() {
     if (exitCode !== 0) {
       throw new Error(`pora mcp exited with code ${exitCode}; stderr=${stderrBuf}`);
     }
-    console.log("ALL 22 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 14 TOOLS) PASSED (exit=0)!");
+    console.log("ALL 23 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 14 TOOLS + WAVE 6 RT) PASSED (exit=0)!");
   } catch (err) {
     proc.kill("SIGKILL");
     throw err;
