@@ -36,7 +36,8 @@ const MAX_PARTICLE_EMITTERS = 16;
 const MAX_SKIN_BONES = 4096;
 const MAX_SDF_OCCLUDERS = 128;
 const MAX_NANITE_VIS_CLUSTERS = 16384;
-const NANITE_SKIN_SCRATCH_VERTS = 1024 * 64;
+const NANITE_COUNTERS_UINTS = 16384;
+const NANITE_SKIN_SCRATCH_VERTS = 8192 * 64;
 const RESTIR_COLS = 120;
 const RESTIR_ROWS = 68;
 const RESTIR_TILES = RESTIR_COLS * RESTIR_ROWS;
@@ -964,7 +965,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           visTasksBuf = device.createBuffer({ size: MAX_NANITE_VIS_CLUSTERS * 16, usage: GPUBufferUsage.STORAGE });
           queuesPackedBuf = device.createBuffer({ size: MAX_NANITE_VIS_CLUSTERS * 2 * 4, usage: GPUBufferUsage.STORAGE });
           countersAndArgsBuf = device.createBuffer({
-            size: 4096 * 4,
+            size: NANITE_COUNTERS_UINTS * 4,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
           });
           // Dedicated indirect-args staging buffer (40 B = u32[5..14]: Skin @0, HW @12, SW @28)
@@ -1876,7 +1877,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             device.queue.writeBuffer(naniteCullUniformBuf, 0, cullBufData);
 
             // Clear indirect counters & args buffer to zero
-            enc.clearBuffer(countersAndArgsBuf, 0, 4096 * 4);
+            enc.clearBuffer(countersAndArgsBuf, 0, NANITE_COUNTERS_UINTS * 4);
             enc.clearBuffer(naniteIndirectArgsBuf, 0, 40);
 
             // Pass N0a: Nanite Continuous DAG Cut Cull -> copy indirect args [5..14] -> Pass N0b: Pre-Skinning

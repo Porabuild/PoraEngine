@@ -53,8 +53,8 @@ _Static_assert(sizeof(NbSvtWeightsGpu) == 64, "Vulkan NbSvtWeightsGpu v8 ABI mis
 #define PORA_VK_FLAG_TSR_MOTION          65536u
 #define PORA_VK_MAX_NB_SVT_MATERIALS     16u
 #define PORA_VK_MAX_NANITE_VIS_CLUSTERS  16384u
-#define PORA_VK_NANITE_COUNTERS_UINTS    4096u
-#define PORA_VK_NANITE_SKIN_SCRATCH_V    65536u
+#define PORA_VK_NANITE_COUNTERS_UINTS    16384u
+#define PORA_VK_NANITE_SKIN_SCRATCH_V    (8192u * 64u)
 #define PORA_VK_VSM_DIM                  2048u
 #define PORA_VK_VSM_ESPORTS_DIM          1024u
 #define PORA_VK_VSM_PAGES             256u

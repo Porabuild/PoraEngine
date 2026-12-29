@@ -234,11 +234,12 @@ test "web bridge Wave 8 Nanite DAG, 8:1 NB-SVT block/weights export, and diagnos
     assert mp != 0u64
     let counts6 = Vec.filled<u32>(6u64, 0u32)
     assert pora_web.pora_web_copy_buf_u32(mp, 0u32, 0u32, mut counts6.slice_mut(0u64, 6u64)) == 6u32
-    assert counts6[3] == 20u32 && counts6[0] > 500u32
-    let nc_buf = Vec.filled<u32>(24u64 * 4u64, 0u32)
-    let nt_buf = Vec.filled<u32>(16u64, 0u32)
+    assert counts6[3] == 20u32 && counts6[0] > 500u32 && counts6[4] > 0u32 && counts6[5] > 0u32
+    let nc_buf = Vec.filled<u32>(counts6[4].to_u64() * 24u64, 0u32)
+    let nt_buf = Vec.filled<u32>(counts6[5].to_u64(), 0u32)
     assert pora_web.pora_web_copy_nanite_clusters(mp, mut nc_buf.slice_mut(0u64, nc_buf.len())) == counts6[4]
     assert pora_web.pora_web_copy_nanite_packed_tris(mp, mut nt_buf.slice_mut(0u64, nt_buf.len())) == counts6[5]
+    assert nc_buf[18] != 0u32 // first cluster has non-zero tri/vert counts
     assert pora_web.pora_web_free(mp, 2u32) == 1u32
 
     // 3. Open MIT 8:1 NB-SVT block + 1,040B NbSvtWeightsUbo flat buffer export (128x128 = 16,384 blocks = 256 KB + 1 KB weights = 257 KB!)

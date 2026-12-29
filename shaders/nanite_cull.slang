@@ -19,8 +19,8 @@
 
 // Reserved tail inside `counters_and_args` (`[2048..3071]`) maps each allocated 64-vertex skinning scratch slot
 // directly back to its `vis_slot_id` without exceeding Core WebGPU's 8-storage-buffer ceiling!
-static const uint NANITE_SKIN_TASK_OFFSET = 2048u;
-static const uint NANITE_MAX_SKIN_SLOTS   = 1024u;
+static const uint NANITE_SKIN_TASK_OFFSET = 256u;
+static const uint NANITE_MAX_SKIN_SLOTS   = 8192u;
 
 float eval_nanite_proj_err(float3 world_c, float world_r, float err_m, float3 eye, float proj_y) {
     if (err_m <= 0.0) return 0.0;

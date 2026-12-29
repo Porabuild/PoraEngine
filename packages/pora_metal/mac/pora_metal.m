@@ -52,8 +52,8 @@
 #define PORA_RESTIR_TILES        (PORA_RESTIR_COLS * PORA_RESTIR_ROWS)
 #define PORA_BLOOM_MIPS              5u
 #define PORA_MAX_NANITE_VIS_CLUSTERS 16384u
-#define PORA_NANITE_COUNTERS_UINTS   4096u
-#define PORA_NANITE_SKIN_SCRATCH_V   (1024u * 64u)
+#define PORA_NANITE_COUNTERS_UINTS   16384u
+#define PORA_NANITE_SKIN_SCRATCH_V   (8192u * 64u)
 #define PORA_TS_SAMPLE_COUNT         24u
 
 #define PORA_RT_MODE_OFF         0u
@@ -596,9 +596,13 @@ typedef struct {
     uint32_t builtin_cluster_count;
     uint32_t builtin_vertex_count;
 
-    // Uploaded GpuMeshPool (up to 64 meshes!)
+    // Uploaded GpuMeshPool (up to 64 meshes, 2-slot zero-realloc vertex ring!)
     id<MTLBuffer> pool_vbuf;
+    id<MTLBuffer> pool_vbuf_ring[2];
+    size_t pool_vbuf_ring_cap[2];
+    uint32_t pool_vbuf_ring_idx;
     id<MTLBuffer> pool_ibuf;
+    size_t pool_ibuf_count;
     id<MTLBuffer> pool_cbuf;
     id<MTLBuffer> pool_mbuf;
     PoraMeshDescriptorGpu pool_meshes[PORA_MAX_MESH_SLOTS];
@@ -3033,7 +3037,8 @@ int32_t pora_metal_upload_mesh_pool(
                 if ((size_t)lst < vertex_count) static_vh = fnv1a_bytes(static_vh, &vertices[lst], sizeof(PoraVertexGpu));
             }
         }
-        if (static_topology_changed || static_vh != ctx->pool_static_vhash) {
+        bool static_changed = (static_topology_changed || static_vh != ctx->pool_static_vhash);
+        if (static_changed) {
             ctx->pool_static_vhash = static_vh;
             ctx->pool_gen++;
             ctx->has_cached_vsm = false;
@@ -3043,41 +3048,56 @@ int32_t pora_metal_upload_mesh_pool(
             ctx->pool_mesh_count = 0u;
             ctx->pool_cluster_count = 0u;
             ctx->pool_vertex_count = 0u;
+            ctx->pool_ibuf_count = 0u;
             free(ctx->pool_clusters_cpu);
             ctx->pool_clusters_cpu = NULL;
             return 0;
         }
         size_t pool_vb_verts = (((size_t)vertex_count + 63u) & ~63ull) + PORA_NANITE_SKIN_SCRATCH_V;
-        ctx->pool_vbuf = [ctx->device newBufferWithLength:pool_vb_verts * sizeof(PoraVertexGpu)
-                                                  options:MTLResourceStorageModeShared];
-        if (!ctx->pool_vbuf) return -2;
+        uint32_t ridx = ctx->pool_vbuf_ring_idx ^ 1u;
+        ctx->pool_vbuf_ring_idx = ridx;
+        if (!ctx->pool_vbuf_ring[ridx] || ctx->pool_vbuf_ring_cap[ridx] < pool_vb_verts) {
+            ctx->pool_vbuf_ring[ridx] = [ctx->device newBufferWithLength:pool_vb_verts * sizeof(PoraVertexGpu)
+                                                                 options:MTLResourceStorageModeShared];
+            if (!ctx->pool_vbuf_ring[ridx]) return -2;
+            ctx->pool_vbuf_ring_cap[ridx] = pool_vb_verts;
+        }
+        ctx->pool_vbuf = ctx->pool_vbuf_ring[ridx];
         memcpy(ctx->pool_vbuf.contents, vertices, vertex_count * sizeof(PoraVertexGpu));
-        ctx->pool_ibuf = [ctx->device newBufferWithBytes:indices
-                                                 length:index_count * sizeof(uint32_t)
-                                                options:MTLResourceStorageModeShared];
+        bool reuse_static = (!static_changed
+            && ctx->pool_ibuf && ctx->pool_ibuf_count == index_count
+            && ctx->pool_mbuf && ctx->pool_mesh_count == (uint32_t)clamped_meshes
+            && ctx->pool_cluster_count == (uint32_t)cluster_count
+            && (cluster_count == 0u || (ctx->pool_cbuf && ctx->pool_clusters_cpu)));
         ctx->pool_vertex_count = (uint32_t)vertex_count;
-        free(ctx->pool_clusters_cpu);
-        ctx->pool_clusters_cpu = NULL;
-        if (cluster_count > 0u) {
-            ctx->pool_cbuf = [ctx->device newBufferWithBytes:clusters
-                                                     length:cluster_count * sizeof(PoraMeshletClusterGpu)
+        if (!reuse_static) {
+            ctx->pool_ibuf = [ctx->device newBufferWithBytes:indices
+                                                     length:index_count * sizeof(uint32_t)
                                                     options:MTLResourceStorageModeShared];
-            ctx->pool_clusters_cpu = (PoraMeshletClusterGpu *)malloc(cluster_count * sizeof(PoraMeshletClusterGpu));
-            if (ctx->pool_clusters_cpu) {
-                memcpy(ctx->pool_clusters_cpu, clusters, cluster_count * sizeof(PoraMeshletClusterGpu));
-                ctx->pool_cluster_count = (uint32_t)cluster_count;
+            ctx->pool_ibuf_count = index_count;
+            free(ctx->pool_clusters_cpu);
+            ctx->pool_clusters_cpu = NULL;
+            if (cluster_count > 0u) {
+                ctx->pool_cbuf = [ctx->device newBufferWithBytes:clusters
+                                                         length:cluster_count * sizeof(PoraMeshletClusterGpu)
+                                                        options:MTLResourceStorageModeShared];
+                ctx->pool_clusters_cpu = (PoraMeshletClusterGpu *)malloc(cluster_count * sizeof(PoraMeshletClusterGpu));
+                if (ctx->pool_clusters_cpu) {
+                    memcpy(ctx->pool_clusters_cpu, clusters, cluster_count * sizeof(PoraMeshletClusterGpu));
+                    ctx->pool_cluster_count = (uint32_t)cluster_count;
+                } else {
+                    ctx->pool_cluster_count = 0u;
+                }
             } else {
+                ctx->pool_cbuf = ctx->builtin_cbuf;
                 ctx->pool_cluster_count = 0u;
             }
-        } else {
-            ctx->pool_cbuf = ctx->builtin_cbuf;
-            ctx->pool_cluster_count = 0u;
+            ctx->pool_mbuf = [ctx->device newBufferWithBytes:meshes
+                                                     length:clamped_meshes * sizeof(PoraMeshDescriptorGpu)
+                                                    options:MTLResourceStorageModeShared];
+            memcpy(ctx->pool_meshes, meshes, clamped_meshes * sizeof(PoraMeshDescriptorGpu));
+            ctx->pool_mesh_count = (uint32_t)clamped_meshes;
         }
-        ctx->pool_mbuf = [ctx->device newBufferWithBytes:meshes
-                                                 length:clamped_meshes * sizeof(PoraMeshDescriptorGpu)
-                                                options:MTLResourceStorageModeShared];
-        memcpy(ctx->pool_meshes, meshes, clamped_meshes * sizeof(PoraMeshDescriptorGpu));
-        ctx->pool_mesh_count = (uint32_t)clamped_meshes;
         return 0;
     }
 }

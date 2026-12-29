@@ -257,6 +257,16 @@ pub fn run_render_json_v7(
                 let angle = t.to_f32() * 0.055f32
                 let (sn, cs) = std.f32.sin_cos(angle)
                 mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                // For Mode 13 (`motion`), capture frame N-1 poses & camera VP before the final tick
+                // so single-frame `pora render ... motion` renders real object + camera velocity vectors.
+                if mode == .MotionVectors && warmup_ticks >= 2u64 && t + 2u64 == warmup_ticks {
+                    if use_custom_level || spec.biome != .EdayCourtyard || spec.placements.len() > 0u64 {
+                        let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, spec, mut_cfg, quality, width, height, mode)
+                    } else {
+                        mt.extract_frame_mt(rt, mut g, width, height, mode)
+                        pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
+                    }
+                }
             }
             if use_custom_level || spec.biome != .EdayCourtyard || spec.placements.len() > 0u64 {
                 let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, spec, mut_cfg, quality, width, height, mode)

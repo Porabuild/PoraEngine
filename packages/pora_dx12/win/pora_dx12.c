@@ -52,8 +52,8 @@ _Static_assert(sizeof(NbSvtWeightsGpu) == 64, "DX12 NbSvtWeightsGpu v8 ABI misma
 #define PORA_DX_FLAG_TSR_MOTION          65536u
 #define PORA_DX_MAX_NB_SVT_MATERIALS     16u
 #define PORA_DX_MAX_NANITE_VIS_CLUSTERS  16384u
-#define PORA_DX_NANITE_COUNTERS_UINTS    4096u
-#define PORA_DX_NANITE_SKIN_SCRATCH_V    65536u
+#define PORA_DX_NANITE_COUNTERS_UINTS    16384u
+#define PORA_DX_NANITE_SKIN_SCRATCH_V    (8192u * 64u)
 #define PORA_DX_VSM_DIM                  2048u
 #define PORA_DX_VSM_ESPORTS_DIM          1024u
 #define PORA_DX_VSM_PAGES             256u

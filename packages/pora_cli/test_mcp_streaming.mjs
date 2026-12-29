@@ -558,13 +558,13 @@ async function run() {
       },
     }, 180000);
     const za = r32.msg.result.structuredContent;
-    if (!za.ok || typeof za.gpu_nanite_active !== "boolean" || (za.telemetry_source !== "gpu_visbuf" && za.telemetry_source !== "cpu_dag_analytic") || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb <= 0 || za.nb_svt_vram_kb > 260 || za.mt_worker_threads < minMtWorkers || !(za.mt_dispatches >= 3) || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
+    if (!za.ok || !za.gpu_nanite_active || za.telemetry_source !== "gpu_visbuf" || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !(za.peak_tris > za.far_tris) || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb <= 0 || za.nb_svt_vram_kb > 260 || za.mt_worker_threads < minMtWorkers || !(za.mt_dispatches >= 3) || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
       throw new Error("pora_zoom_audit failed: " + JSON.stringify(za));
     }
     if (hasUidiff && (!za.uidiff_available || za.stutter_frames !== 0 || za.teleport_count !== 0)) {
       throw new Error("pora_zoom_audit uidiff motion gate failed: " + JSON.stringify(za));
     }
-    console.log(`[32] pora_zoom_audit 1m->500m (${r32.ms}ms): near_tris=${za.near_tris} far_tris=${za.far_tris} sw_peak=${za.sw_clusters_peak} hw_peak=${za.hw_clusters_peak} pso=${za.pso_compiles} nb_svt=${za.nb_svt_vram_kb}KB motion=${za.motion_status}(stutter=${za.stutter_frames},teleports=${za.teleport_count})`);
+    console.log(`[32] pora_zoom_audit 1m->500m (${r32.ms}ms): src=${za.telemetry_source} near=${za.near_tris} peak=${za.peak_tris}@${za.peak_dist_m.toFixed(1)}m far=${za.far_tris} sw_peak=${za.sw_clusters_peak} hw_peak=${za.hw_clusters_peak} pso=${za.pso_compiles} nb_svt=${za.nb_svt_vram_kb}KB motion=${za.motion_status}(stutter=${za.stutter_frames},teleports=${za.teleport_count})`);
 
     // Close stdin cleanly and confirm graceful exit code 0
     proc.stdin.end();

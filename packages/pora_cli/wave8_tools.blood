@@ -465,8 +465,12 @@ pub fn run_zoom_audit_json(
             let gpu_nanite_active = false
 
             let near_tris: u32 = 0u32
+            let peak_tris: u32 = 0u32
+            let peak_dist_m: f32 = 1.0f32
             let far_tris: u32 = 0u32
+            let far_hw: u32 = 0u32
             let prev_tris: u32 = 0u32
+            let descending_phase = false
             let monotonic_tri_drop = true
             let discrete_lod_jumps: u32 = 0u32
             let sw_clusters_peak: u32 = 0u32
@@ -572,14 +576,31 @@ pub fn run_zoom_audit_json(
 
                 if fi == 0u64 {
                     near_tris = frame_tris
+                    peak_tris = frame_tris
+                    peak_dist_m = dist_m
                 } else {
-                    // Triangle count must adapt smoothly (non-increasing across pull-back)
-                    if frame_tris > prev_tris {
+                    // Authentic GPU Nanite frustum-culled pull-back is unimodal:
+                    //   Phase 1 (`1m -> full-arena frustum entry`): tris rise smoothly as arena enters frustum.
+                    //   Phase 2 (`full-arena peak -> 500m`): EVERY subsequent frame must be strictly
+                    //   non-increasing (`frame_tris <= prev_tris`, 0 sawtooth reversals / discrete LOD pops!).
+                    if !descending_phase {
+                        if frame_tris >= prev_tris {
+                            if frame_tris > peak_tris {
+                                peak_tris = frame_tris
+                                peak_dist_m = dist_m
+                            }
+                        } else {
+                            descending_phase = true
+                        }
+                    } else if frame_tris > prev_tris {
                         monotonic_tri_drop = false
                         discrete_lod_jumps += 1u32
                     }
                 }
-                if fi + 1u64 == frames { far_tris = frame_tris }
+                if fi + 1u64 == frames {
+                    far_tris = frame_tris
+                    far_hw = frame_hw
+                }
                 prev_tris = frame_tris
                 if frame_sw > sw_clusters_peak { sw_clusters_peak = frame_sw }
                 if frame_hw > hw_clusters_peak { hw_clusters_peak = frame_hw }
@@ -588,7 +609,9 @@ pub fn run_zoom_audit_json(
                 sweep_json.push_str("{\"frame\":$fi,\"dist_m\":$dist_m,\"tris\":$frame_tris,\"sw_clusters\":$frame_sw,\"hw_clusters\":$frame_hw,\"gpu_us\":$frame_gpu_us}")
             }
 
-            if near_tris < far_tris { monotonic_tri_drop = false }
+            if peak_tris == 0u32 || far_tris >= peak_tris || far_hw >= hw_clusters_peak {
+                monotonic_tri_drop = false
+            }
             let hybrid_sw_hw_active = sw_clusters_peak > 0u32 && hw_clusters_peak > 0u32
             let avg_gpu_us = if gpu_frames > 0u64 { total_gpu_us / gpu_frames } else { 0u64 }
             let avg_gpu_ms = avg_gpu_us.to_f64() / 1000.0f64
@@ -630,13 +653,14 @@ pub fn run_zoom_audit_json(
             let sweep_s = sweep_json.into_str_lossy()
             let telemetry_source = if gpu_nanite_active { "gpu_visbuf" } else { "cpu_dag_analytic" }
             let all_ok = near_tris > 0u32
+                && peak_tris > far_tris
                 && monotonic_tri_drop
                 && discrete_lod_jumps == 0u32
                 && total_pso_compiles == 0u32
                 && hybrid_sw_hw_active
                 && motion_ok
 
-            "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"mt_worker_threads\":$final_mt,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
+            "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"peak_tris\":$peak_tris,\"peak_dist_m\":$peak_dist_m,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"mt_worker_threads\":$final_mt,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
         }
     }
 }
