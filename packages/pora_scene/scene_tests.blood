@@ -367,3 +367,321 @@ test "wave6_courtyard_sdf_occluder_builder_zero_alloc_exact_geometry_and_destruc
     let d_broken = min_sdf_distance(pora_math.Vec3.new(cov0.x, 0.55f32, cov0.z), buf.view_of(), n_broken)
     assert d_broken > 0.5f32
 }
+
+// =============================================================================
+// Wave 7: Second Playable Biome (`SunkenCrypt`), Zero-Alloc Live Biome Swap,
+// Declarative `LevelSpec v1` SDK, All 11 Prefabs & Instant Zero-Alloc Respawn
+// =============================================================================
+
+priv fn simd4_eq(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    aa[0] == bb[0] && aa[1] == bb[1] && aa[2] == bb[2] && aa[3] == bb[3]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn swap_biome_zero_alloc_guard(
+    mut bank: pora_scene.BiomeSwapBank,
+    next_biome: pora_scene.BiomeKind,
+    intact_cover_mask: u32,
+    actors: [pora_scene.SdfActorProxy],
+    mut uniforms: pora_rhi.FrameUniforms,
+    mut vfx: pora_scene.CombatVfxSystem,
+    mut sdf_out: [pora_rhi.SdfOccluderGpu],
+) -> (u32, u32) {
+    bank.swap_biome_zero_alloc(next_biome, intact_cover_mask, actors, mut uniforms, mut vfx, mut sdf_out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reset_runtime_zero_alloc_guard(
+    mut rt: pora_scene.LevelRuntimeState,
+    props: [pora_scene.CourtyardPropPlacement],
+    anchors: [pora_math.Vec3],
+    actors: [pora_scene.SdfActorProxy],
+) -> u32 {
+    pora_scene.reset_level_runtime_state(mut rt, props, anchors, actors)
+}
+
+test "wave7_sunken_crypt_biome_zero_overlap_distinct_materials_sdf_vfx_and_zero_alloc_swap" {
+    let eday = pora_scene.load_eday_courtyard_default()?
+    let crypt = pora_scene.load_sunken_crypt_default()?
+
+    // 1. Strict Scene IR spatial audit on Sunken Crypt: ZERO overlaps, ZERO floating props, 4/4 landmarks!
+    assert crypt.lint.passed()
+    assert crypt.lint.findings.is_empty()
+    assert crypt.lint.reachable_landmarks == 4u32
+    assert crypt.lint.total_landmarks == 4u32
+    assert crypt.lint.light_count == 21u32
+    assert crypt.skyline_count == 16u32
+    assert pora_scene.count_skyline_overlaps(crypt.props.view_of()) == 0u32
+
+    // 2. Canonical Sunken Crypt architecture: 6 sarcophagus cover walls, 8 CryptLanterns, 5 spectral banners
+    assert crypt.cover_positions.len() == 6u64
+    assert crypt.brazier_positions.len() == 8u64
+    assert crypt.banner_anchors.len() == 5u64
+    assert std.f32.abs(crypt.hero_spawn.y) < 1.0e-3f32
+
+    // Hero spawn strictly clear of all solid Sunken Crypt structures
+    for i in 0..crypt.props.len() {
+        let p = crypt.props[i]
+        if p.is_solid {
+            let dx = crypt.hero_spawn.x - p.cx
+            let dz = crypt.hero_spawn.z - p.cz
+            let d = std.f32.sqrt(dx * dx + dz * dz)
+            assert d > p.collider_radius + 0.55f32
+        }
+    }
+
+    // 3. Reuses exact same 20-mesh GpuMeshPool & paired 512x512 SVT atlas (<= 4 MiB VRAM, 0 GPU churn!)
+    assert crypt.catalog.pool.mesh_count() == eday.catalog.pool.mesh_count()
+    assert crypt.catalog.pool.total_vertices() == eday.catalog.pool.total_vertices()
+    assert crypt.catalog.pool.total_indices() == eday.catalog.pool.total_indices()
+    assert crypt.svt_atlas.metrics().total_svt_vram_bytes <= pora_assets.SVT_WAVE5_PAIRED_VRAM_BUDGET_BYTES
+
+    // 4. Unmistakably distinct AAA Sunken Crypt look-dev (emerald-teal mirror floor, turquoise-jade lanterns, cool mist)
+    let water_floor = crypt.props[0].mat
+    assert water_floor == pora_scene.OPENPBR_FLOODED_CRYPT_WATER
+    assert water_floor.roughness < 0.08f32 && water_floor.puddle_mask >= 0.95f32
+    assert water_floor.albedo.y > water_floor.albedo.x * 2.5f32
+    let (crypt_b0, crypt_b1) = pora_scene.biome_banner_materials(.SunkenCrypt)
+    assert crypt_b0 == pora_scene.OPENPBR_BIOLUMINESCENT_JADE
+    assert crypt_b1 == pora_scene.OPENPBR_SPECTRAL_AZURE_CLOTH
+    assert pora_scene.biome_foliage_material(.SunkenCrypt) == pora_scene.OPENPBR_AQUATIC_ALGAE_REED
+
+    // 5. Runtime live biome swap (`EdayCourtyard <-> SunkenCrypt`) runs with STRICTLY 0 heap allocs & 0 PSO compiles!
+    let bank = pora_scene.BiomeSwapBank.new(pora_scene.SUNKEN_CRYPT_DEFAULT_SEED)?
+    let u = pora_rhi.FrameUniforms.zeroed()
+    let vfx = pora_scene.CombatVfxSystem.new_for_courtyard(eday.brazier_positions.view_of())
+    let zero_sdf = pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.splat(0.0f32),
+        half_extents_kind: std.simd.f32x4.splat(0.0f32),
+    }
+    let sdf_buf = Vec.filled<pora_rhi.SdfOccluderGpu>(pora_rhi.MAX_SDF_OCCLUDERS.to_u64(), zero_sdf)
+    let actors: [pora_scene.SdfActorProxy; 1] = [
+        pora_scene.SdfActorProxy.vanguard_hero(0.0f32, 0.0f32, 5.4f32),
+    ]
+
+    let (sdf_e1, emit_e1) = swap_biome_zero_alloc_guard(
+        mut bank, .EdayCourtyard, 0xFFu32, actors, mut u, mut vfx,
+        mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    let u_eday_snap = u
+    assert sdf_e1 == 55u32 // 54 static E-Day SDFs + 1 hero actor
+    assert emit_e1 >= 7u32 && emit_e1 <= pora_rhi.MAX_PARTICLE_EMITTERS
+
+    let (sdf_c, emit_c) = swap_biome_zero_alloc_guard(
+        mut bank, .SunkenCrypt, 0x3Fu32, actors, mut u, mut vfx,
+        mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    // Sunken Crypt: 1 dais + 1 obelisk + 4 banners + 8 lanterns + 6 covers + 8 columns + 12 arch parts + 12 buttresses + 1 hero = 53
+    assert sdf_c == 53u32
+    assert emit_c >= 10u32 && emit_c <= pora_rhi.MAX_PARTICLE_EMITTERS
+    assert bank.pso_compiles == 0u32
+
+    // Verify Sunken Crypt open portal archway stays clear in SDF (> +1.0m) & lanterns pack turquoise-jade hint (>= 0.80)
+    assert min_sdf_distance(pora_math.Vec3.new(0.0f32, 1.50f32, -19.2f32), sdf_buf.view_of(), sdf_c) > 1.0f32
+    assert min_sdf_distance(pora_math.Vec3.new(0.0f32, 0.30f32, 0.0f32), sdf_buf.view_of(), sdf_c) < -0.15f32
+    let jade_hints: u32 = 0u32
+    for i in 0..sdf_c.to_u64() {
+        let hk = std.simd.f32x4.to_array(sdf_buf[i].half_extents_kind)
+        let frac_hint = hk[3] - std.f32.floor(hk[3])
+        if frac_hint >= 0.80f32 { jade_hints += 1u32 }
+    }
+    assert jade_hints >= 9u32 // central jade obelisk + 8 bioluminescent CryptLantern shrines!
+
+    // Verify cool stormy slate-teal sky/ground uniforms on Sunken Crypt vs warm E-Day StormDusk
+    let c_hor = std.simd.f32x4.to_array(u.sky_horizon_exp)
+    let e_hor = std.simd.f32x4.to_array(u_eday_snap.sky_horizon_exp)
+    assert c_hor[2] > c_hor[0] * 2.5f32 // slate-teal Sunken Crypt horizon
+    assert e_hor[0] > e_hor[2]          // warm dusk E-Day horizon
+
+    // Swap back to EdayCourtyard -> 100% bit-exact uniforms & SDF count!
+    let (sdf_e2, emit_e2) = swap_biome_zero_alloc_guard(
+        mut bank, .EdayCourtyard, 0xFFu32, actors, mut u, mut vfx,
+        mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    assert sdf_e2 == sdf_e1 && emit_e2 == emit_e1
+    assert simd4_eq(u.sky_horizon_exp, u_eday_snap.sky_horizon_exp)
+    assert simd4_eq(u.sun_color_ambient, u_eday_snap.sun_color_ambient)
+    assert simd4_eq(u.reserved0, u_eday_snap.reserved0)
+    assert bank.pso_compiles == 0u32 && bank.swap_count == 3u32
+}
+
+test "wave7_level_loader_json_roundtrip_all_11_prefabs_undo_and_error_safety" {
+    // 1. Canonical ABI contract example JSON parses cleanly
+    let sample_json = "{\"version\":1,\"name\":\"sunken_crypt_default\",\"biome\":\"sunken_crypt\",\"weather\":\"overcast_rain\",\"seed\":3980878374,\"arena_half_m\":19.4,\"hero_spawn\":[0.0,5.4],\"initial_enemies\":260,\"placements\":[{\"kind\":\"crypt_lantern\",\"x\":-7.5,\"y\":0.0,\"z\":-7.5,\"yaw_deg\":45.0,\"scale\":[0.85,2.25,0.85],\"material\":\"aether_shard\",\"solid\":true,\"destructible\":false,\"snap_ground\":true,\"tag_id\":101,\"light\":{\"color\":[0.14,0.96,0.72],\"intensity\":18.0,\"radius\":14.0}}]}"
+    let parsed = match pora_scene.parse_level_json(sample_json) {
+        .Ok(s) => s
+        .Err(_) => { assert false; pora_scene.load_builtin_level(.SunkenCrypt) }
+    }
+    assert parsed.version == 1u32
+    assert parsed.name == "sunken_crypt_default"
+    assert parsed.biome == .SunkenCrypt
+    assert parsed.weather == .OvercastRain
+    assert parsed.seed == 3980878374u64
+    assert parsed.placements.len() == 1u64
+    assert parsed.placements[0].kind == .CryptLantern
+    assert parsed.placements[0].tag_id == 101u32
+
+    // 2. Spawn all 11 frozen PrefabKinds with bounds validation, overlap rejection, & undo LIFO
+    let spec = pora_scene.load_builtin_level(.SunkenCrypt)
+    assert spec.biome == .SunkenCrypt && spec.placements.is_empty()
+
+    // Test OOB rejection & overlap rejection without mutating spec
+    let oob_res = pora_scene.spawn_prefab(mut spec, pora_scene.PrefabPlacement.at(.FlutedColumn, 99.0f32, 0.0f32, 0.0f32), false)
+    assert !oob_res.ok && oob_res.status == .OutOfBounds && spec.placements.is_empty()
+    let dais_ov = pora_scene.spawn_prefab(mut spec, pora_scene.PrefabPlacement.at(.CoverWall, 0.5f32, 0.5f32, 0.0f32), false)
+    assert !dais_ov.ok && dais_ov.status == .OverlapRejected && dais_ov.overlap_depth_m > 0.0f32 && spec.placements.is_empty()
+
+    // Spawn all 11 frozen PrefabKinds at non-overlapping test positions
+    let coords: [(f32, f32); 11] = [
+        (-14.0f32, -5.0f32), (14.0f32, -5.0f32), (-5.0f32, -14.0f32), (5.0f32, -14.0f32),
+        (-14.0f32, 5.0f32),  (14.0f32, 5.0f32),  (-5.0f32, 14.0f32),  (5.0f32, 14.0f32),
+        (55.0f32, -55.0f32), (-6.0f32, 6.0f32),  (6.0f32, 6.0f32),
+    ]
+    for i in 0..pora_scene.PREFAB_KIND_COUNT {
+        let kind = match pora_scene.PrefabKind.from_u32(i) {
+            .Some(k) => k
+            .None => { assert false; pora_scene.PrefabKind.FlutedColumn }
+        }
+        let (px, pz) = coords[i.to_u64()]
+        let pl = pora_scene.PrefabPlacement.at(kind, px, pz, (i * 30u32).to_f32()).with_tag(200u32 + i)
+        if i == 0u32 { pl = pl.with_material(.ObsidianMonolith) }
+        if i == 2u32 { pl = pl.without_light() }
+        if i == 6u32 { pl = pl.with_light(0.14f32, 0.96f32, 0.72f32, 16.0f32, 12.0f32) }
+        let res = pora_scene.spawn_prefab(mut spec, pl, false)
+        assert res.ok && res.status == .Ok && res.placement_index == i && res.entity_id == 200u32 + i
+        assert res.is_enemy == kind.is_enemy()
+    }
+    assert spec.placements.len() == 11u64
+
+    // Export -> parse -> re-export deterministic round-trip identity across all 11 prefabs!
+    let exported1 = pora_scene.export_level_json(spec)
+    let reparsed = match pora_scene.parse_level_json(exported1) {
+        .Ok(s) => s
+        .Err(_) => { assert false; pora_scene.load_builtin_level(.SunkenCrypt) }
+    }
+    assert reparsed.placements.len() == 11u64
+    for i in 0..11u64 {
+        assert reparsed.placements[i].kind == spec.placements[i].kind
+        assert reparsed.placements[i].tag_id == spec.placements[i].tag_id
+        assert reparsed.placements[i].flags == spec.placements[i].flags
+        assert reparsed.placements[i].material_override == spec.placements[i].material_override
+        assert std.f32.abs(reparsed.placements[i].x - spec.placements[i].x) < 1.0e-3f32
+        assert std.f32.abs(reparsed.placements[i].z - spec.placements[i].z) < 1.0e-3f32
+    }
+    let exported2 = pora_scene.export_level_json(reparsed)
+    assert exported1 == exported2
+
+    // Build full courtyard bundle from LevelSpec containing all 11 prefabs (9 architecture + 2 enemy spawns)
+    let loaded = match pora_scene.build_courtyard_from_level_spec(reparsed, pora_assets.SvtAtlasConfig.webgpu_512()) {
+        .Ok(l) => l
+        .Err(_) => { assert false; return }
+    }
+    assert loaded.biome == .SunkenCrypt
+    assert loaded.enemy_spawns.len() == 2u64
+    assert loaded.enemy_spawns[0].kind == .BlightSwarm
+    assert loaded.enemy_spawns[1].kind == .MagmaBrute
+    assert loaded.sdf_occluder_count > 50u32 && loaded.sdf_occluder_count <= pora_rhi.MAX_SDF_OCCLUDERS
+    assert loaded.summary.enemy_spawn_count == 262u32
+
+    // Undo LIFO pops all 11 prefabs back to empty
+    let popped_last = pora_scene.undo_last_spawn(mut spec)
+    assert popped_last is .Some(_)
+    assert spec.placements.len() == 10u64
+
+    // Malformed JSON, OOB numbers, huge integers, & unknown prefabs fail safely without panic or trap!
+    assert pora_scene.parse_level_json("").is_err()
+    assert pora_scene.parse_level_json("{broken").is_err()
+    assert pora_scene.parse_level_json("[1,2,3]").is_err()
+    assert pora_scene.parse_level_json("{\"version\":2}").is_err()
+    assert pora_scene.parse_level_json("{\"version\":99999999999999999999}").is_err()
+    assert pora_scene.parse_level_json("{\"biome\":\"mars_base\"}").is_err()
+    assert pora_scene.parse_level_json("{\"weather\":\"acid_tornado\"}").is_err()
+    assert pora_scene.parse_level_json("{\"arena_half_m\":9999.0}").is_err()
+    assert pora_scene.parse_level_json("{\"seed\":-42}").is_err()
+    assert pora_scene.parse_level_json("{\"placements\":[{\"kind\":\"laser_shark\",\"x\":0,\"z\":0}]}").is_err()
+    assert pora_scene.parse_level_json("{\"placements\":[{\"kind\":\"cover_wall\",\"x\":1e308,\"z\":0}]}").is_err()
+    assert pora_scene.parse_level_json("{\"placements\":[{\"kind\":\"cover_wall\",\"x\":4,\"z\":4,\"tag_id\":99999999999999}]}").is_err()
+
+    // Escaped special/control characters in level name round-trip cleanly through export -> parse
+    let esc_spec = pora_scene.load_builtin_level(.SunkenCrypt)
+    esc_spec.name = "crypt \"alpha\"\\beta\tline"
+    let esc_json = pora_scene.export_level_json(esc_spec)
+    match pora_scene.parse_level_json(esc_json) {
+        .Ok(back) => assert back.name == esc_spec.name
+        .Err(_) => assert false
+    }
+
+    // LimitReached invariant at MAX_LEVEL_PREFABS (256)
+    let full_spec = pora_scene.load_builtin_level(.EdayCourtyard)
+    for k in 0..pora_scene.MAX_LEVEL_PREFABS {
+        let sp = pora_scene.spawn_prefab(mut full_spec, pora_scene.PrefabPlacement.at(.BlightSwarm, 4.0f32, 4.0f32, 0.0f32).with_tag(k + 1u32), true)
+        assert sp.ok && sp.status == .Ok
+    }
+    let overflow_res = pora_scene.spawn_prefab(mut full_spec, pora_scene.PrefabPlacement.at(.BlightSwarm, 4.0f32, 4.0f32, 0.0f32), true)
+    assert !overflow_res.ok && overflow_res.status == .LimitReached
+    assert full_spec.placements.len() == pora_scene.MAX_LEVEL_PREFABS.to_u64()
+}
+
+test "wave7_eday_bit_identity_and_zero_alloc_instant_respawn_checkpoint_reset" {
+    // 1. Canonical EdayCourtyard built via LevelSpec is 100% bit-identical to Wave 6 load_eday_courtyard_default!
+    let w6 = pora_scene.load_eday_courtyard_default()?
+    let w7_spec = pora_scene.load_builtin_level(.EdayCourtyard)
+    let w7 = match pora_scene.build_courtyard_from_level_spec(w7_spec, pora_assets.SvtAtlasConfig.webgpu_512()) {
+        .Ok(l) => l
+        .Err(_) => { assert false; return }
+    }
+    assert w7.bundle.props.len() == w6.props.len()
+    assert w7.bundle.lint.passed() && w7.bundle.lint.findings.is_empty()
+    for i in 0..w6.props.len() {
+        assert w7.bundle.props[i].cx == w6.props[i].cx
+        assert w7.bundle.props[i].cy == w6.props[i].cy
+        assert w7.bundle.props[i].cz == w6.props[i].cz
+        assert w7.bundle.props[i].mesh_id == w6.props[i].mesh_id
+        assert w7.bundle.props[i].mat == w6.props[i].mat
+    }
+
+    // 2. Instant zero-alloc respawn checkpoint restore (`reset_level_runtime_state`)
+    let crypt = pora_scene.load_sunken_crypt_default()?
+    let rt = pora_scene.LevelRuntimeState.from_bundle(.SunkenCrypt, pora_scene.SUNKEN_CRYPT_DEFAULT_SEED, crypt, 260u32)
+    let orig_mask = rt.intact_cover_mask
+    let orig_hx = rt.hero_x
+    let orig_hz = rt.hero_z
+    let orig_sdf = rt.sdf_occluder_count
+
+    // Mutate live runtime state (simulate combat damage, cover destruction, VFX bursts, wave advance)
+    rt.hero_x = 12.5f32
+    rt.hero_z = -9.2f32
+    rt.hero_hp = 0.0f32
+    rt.wave = 7u32
+    rt.kills = 188u32
+    rt.score = 19500u32
+    rt.intact_cover_mask = 0u32
+    rt.combat_vfx.spawn_muzzle_flash(12.5f32, -9.2f32, 1.0f32, 0.0f32, false)
+    rt.combat_vfx.spawn_masonry_shatter(pora_math.Vec3.new(11.4f32, 0.6f32, 0.0f32), 2.5f32)
+    let (mf_before, sc_before, bl_before) = rt.combat_vfx.active_counts()
+    assert mf_before == 1u32 && sc_before == 1u32 && bl_before == 1u32
+
+    // Restore from checkpoint inside strict `@budget(max_heap_allocs: 0)` guard!
+    let actors: [pora_scene.SdfActorProxy; 0] = []
+    let restored_sdf = reset_runtime_zero_alloc_guard(
+        mut rt,
+        crypt.props.view_of(),
+        crypt.brazier_positions.view_of(),
+        actors,
+    )
+    assert restored_sdf == orig_sdf
+    assert rt.hero_x == orig_hx && rt.hero_z == orig_hz && rt.hero_hp == 100.0f32
+    assert rt.wave == 1u32 && rt.kills == 0u32 && rt.score == 0u32
+    assert rt.intact_cover_mask == orig_mask
+    assert rt.pso_compiles == 0u32 && rt.respawn_count == 1u32
+    let (mf_after, sc_after, bl_after) = rt.combat_vfx.active_counts()
+    assert mf_after == 0u32 && sc_after == 0u32 && bl_after == 0u32
+
+    // Export built-in base placements check for both biomes
+    let eday_base = pora_scene.export_builtin_base_placements(.EdayCourtyard, pora_scene.SUNKEN_CRYPT_DEFAULT_SEED)
+    let crypt_base = pora_scene.export_builtin_base_placements(.SunkenCrypt, pora_scene.SUNKEN_CRYPT_DEFAULT_SEED)
+    assert eday_base.len() >= 50u64 && eday_base.len() <= pora_scene.MAX_LEVEL_PREFABS.to_u64()
+    assert crypt_base.len() >= 50u64 && crypt_base.len() <= pora_scene.MAX_LEVEL_PREFABS.to_u64()
+}

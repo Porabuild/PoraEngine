@@ -1,0 +1,522 @@
+/// Wave 7 Second Playable Biome: Flooded Sunken Crypt (`packages/pora_scene/sunken_crypt.blood`).
+/// Pure Blood (`caps: []`), zero `std.json` or heavy string formatting — safe for compact `wasm32`
+/// (`<= 250 KB` macOS / `<= 256 KB` Linux CI) and deterministic Blood VM fuzzing.
+///
+/// Crafts an unmistakably distinct AAA subterranean Gothic catacomb arena reusing the existing
+/// 20-mesh `GpuMeshPool` and paired 512x512 SVT atlas (`<= 4 MiB` VRAM, 0 new PSOs):
+///   - Flooded dark emerald-teal water-mirror floor maximizing Hardware Metal RT & SSR reflections
+///   - Submerged central obsidian sanctum dais + glowing pale turquoise-jade conduit obelisk & verdigris halo
+///   - 8 bioluminescent turquoise-jade `CryptLantern` shrines on an octagonal inner nave ring
+///   - 4 spectral azure tattered crypt banner standards around the inner sanctum diagonals
+///   - 6 fractured mossy sarcophagus/tomb cover walls (destructible-ready!)
+///   - 8 monumental broken aqueduct columns forming an octagonal flooded crypt nave
+///   - 4 sunken mossy Gothic stone arches framing the cardinal subterranean portals
+///   - 12 vaulted outer crypt buttresses encircling the catacomb perimeter
+///   - 16 towering subterranean cavern monolith spires around the 360° horizon
+///   - 4/4 reachable navmesh landmarks, 0 overlaps, 0 floating props, `@budget(max_heap_allocs: 0)` live swap!
+namespace pora_scene
+
+/// Canonical Wave 7 default seed shared between `EdayCourtyard` and `SunkenCrypt` (`3980878374`).
+pub const SUNKEN_CRYPT_DEFAULT_SEED: u64 = 0xED47_2026u64
+
+/// Default cool stormy slate-teal flooded cavern lighting & reflection preset for `BiomeKind.SunkenCrypt`.
+pub fn sunken_crypt_default_mutation() -> SceneMutationConfig {
+    SceneMutationConfig {
+        weather: .OvercastRain,
+        sun_azimuth_deg: -32.0f32,
+        sun_elevation_deg: 34.0f32,
+        fog_density: 0.0220f32,
+        exposure_ev: 1.14f32,
+        bloom_intensity: 0.34f32,
+        ssr_strength: 0.96f32,
+        wetness: 0.98f32,
+        godray_strength: 0.28f32,
+        sharpen_strength: 0.36f32,
+        cam_yaw_offset_deg: 0.0f32,
+        cam_pitch_offset_deg: 0.0f32,
+        cam_zoom_scale: 1.0f32,
+        blast_cover_mask: 0u32,
+    }
+}
+
+/// Returns the canonical default `SceneMutationConfig` for either frozen `BiomeKind`.
+/// `BiomeKind.EdayCourtyard` returns `SceneMutationConfig.default_eday()` bit-for-bit.
+pub fn default_mutation_for_biome(biome: BiomeKind) -> SceneMutationConfig {
+    match biome {
+        .EdayCourtyard => SceneMutationConfig.default_eday()
+        .SunkenCrypt => sunken_crypt_default_mutation()
+    }
+}
+
+priv fn push_crypt_node(
+    mut b: SceneBuilder,
+    mut node_mesh_ids: Vec<u32>,
+    mut node_mats: Vec<OpenPbrMaterial>,
+    mut node_is_cover: Vec<bool>,
+    mut node_is_skyline: Vec<bool>,
+    name: str,
+    mesh: MeshKind,
+    scale: pora_math.Vec3,
+    yaw: f32,
+    mat: OpenPbrMaterial,
+    rel: Anchor,
+    role: NodeRole,
+    mesh_id: u32,
+    is_cover: bool,
+    is_skyline: bool,
+) -> u32 {
+    let id = b.add(name, mesh, scale, yaw, mat.to_material_def(), rel, role)
+    node_mesh_ids.push(mesh_id)
+    node_mats.push(mat)
+    node_is_cover.push(is_cover)
+    node_is_skyline.push(is_skyline)
+    id
+}
+
+priv fn add_crypt_prop_record(
+    mut props: Vec<CourtyardPropPlacement>,
+    node: ResolvedNode,
+    mesh_id: u32,
+    mat: OpenPbrMaterial,
+    is_destructible_cover: bool,
+    is_skyline: bool,
+) {
+    let is_solid = node.role is .SolidProp
+    let col_r = if is_solid {
+        std.f32.max(node.scale.x, node.scale.z) * 0.48f32
+    } else {
+        0.0f32
+    }
+    props.push(CourtyardPropPlacement {
+        cx: node.center.x,
+        cy: node.center.y,
+        cz: node.center.z,
+        sx: node.scale.x,
+        sy: node.scale.y,
+        sz: node.scale.z,
+        yaw: node.yaw_rad,
+        mesh_id,
+        mat,
+        collider_radius: col_r,
+        is_solid,
+        is_destructible_cover,
+        is_skyline,
+        light_r: node.light_color.x,
+        light_g: node.light_color.y,
+        light_b: node.light_color.z,
+        light_intensity: node.light_intensity,
+        light_radius: node.light_radius,
+    })
+}
+
+/// Populates a `SceneBuilder` and aligned metadata arrays with the canonical Flooded Sunken Crypt geometry.
+/// Shared by `build_sunken_crypt_scene` and `build_courtyard_from_level_spec` (single source of truth).
+pub fn populate_sunken_crypt_builder(
+    seed: u64,
+    hero_spawn_x: f32,
+    hero_spawn_z: f32,
+    mut b: SceneBuilder,
+    mut node_mesh_ids: Vec<u32>,
+    mut node_mats: Vec<OpenPbrMaterial>,
+    mut node_is_cover: Vec<bool>,
+    mut node_is_skyline: Vec<bool>,
+    mut banner_anchors: Vec<pora_math.Vec3>,
+    mut cover_positions: Vec<pora_math.Vec3>,
+) -> (u32, u32) {
+    let rng = pora_math.Rng.new(seed ^ 0x5C87_91A5u64)
+
+    // 1. Flooded dark emerald-teal water-mirror flagstone deck (48m x 48m, top flush at y = 0.0)
+    //    + 240m x 240m submerged subterranean obsidian cavern basin skirt (zero horizon seams!)
+    let floor = push_crypt_node(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        "crypt_flooded_water_floor", .Ground, pora_math.Vec3.new(48.0f32, 0.5f32, 48.0f32), 0.0f32,
+        OPENPBR_FLOODED_CRYPT_WATER, .AtWorld { x: 0.0f32, y: -0.25f32, z: 0.0f32 }, .Ground,
+        pora_assets.MESH_ID_COBBLESTONE_FLOOR, false, false,
+    )
+
+    let _outer_basin = push_crypt_node(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        "crypt_submerged_cavern_basin", .Ground, pora_math.Vec3.new(240.0f32, 0.5f32, 240.0f32), 0.0f32,
+        OPENPBR_SUBMERGED_OBSIDIAN, .AtWorld { x: 0.0f32, y: -0.60f32, z: 0.0f32 }, .Decoration,
+        pora_assets.MESH_ID_COBBLESTONE_FLOOR, false, false,
+    )
+
+    // 2. Submerged Central Obsidian Sanctum Dais + Pale Turquoise-Jade Conduit Obelisk + Verdigris Crown
+    let dais = push_crypt_node(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        "crypt_submerged_sanctum_dais", .Box, pora_math.Vec3.new(4.6f32, 0.62f32, 4.6f32), 0.0f32,
+        OPENPBR_SUBMERGED_OBSIDIAN, .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 0.0f32 }, .SolidProp,
+        pora_assets.MESH_ID_OBSIDIAN_DAIS, false, false,
+    )
+
+    let obelisk = push_crypt_node(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        "crypt_jade_conduit_obelisk", .Crystal, pora_math.Vec3.new(1.18f32, 4.55f32, 1.18f32), 0.7854f32,
+        OPENPBR_BIOLUMINESCENT_JADE, .OnTopOf { target_id: dais, offset_x: 0.0f32, offset_z: 0.0f32 }, .Decoration,
+        pora_assets.MESH_ID_RUNIC_OBELISK, false, false,
+    )
+    b.attach_light(obelisk, pora_math.Vec3.new(0.14f32, 0.96f32, 0.80f32), 28.0f32, 22.0f32)
+
+    let _crown = push_crypt_node(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        "crypt_sanctum_verdigris_crown", .Crystal, pora_math.Vec3.new(4.2f32, 0.72f32, 4.2f32), 0.0f32,
+        OPENPBR_VERDIGRIS_BRONZE, .AtWorld { x: 0.0f32, y: 5.15f32, z: 0.0f32 }, .Decoration,
+        pora_assets.MESH_ID_RUNIC_CROWN, false, false,
+    )
+
+    // 3. 4 Spectral Azure Tattered Banner Standards flanking the submerged central sanctum (r = 6.2m diagonals)
+    banner_anchors.push(pora_math.Vec3.new(0.0f32, 3.85f32, -0.68f32))
+    for i in 0..4u32 {
+        let ang = (i.to_f32() * 0.25f32 + 0.125f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let sx = ca * 6.2f32
+        let sz = sa * 6.2f32
+        let _std_id = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            "crypt_spectral_banner_standard", .Box, pora_math.Vec3.new(1.05f32, 3.60f32, 0.35f32), -ang + 1.5707963f32,
+            OPENPBR_VERDIGRIS_BRONZE, .OnTopOf { target_id: floor, offset_x: sx, offset_z: sz }, .SolidProp,
+            pora_assets.MESH_ID_BANNER_STANDARD, false, false,
+        )
+        banner_anchors.push(pora_math.Vec3.new(sx, 2.98f32, sz))
+    }
+
+    // 4. 8 Glowing Pale Turquoise-Jade Bioluminescent `CryptLantern` Shrines on the octagonal nave ring (r = 8.4m)
+    for i in 0..8u32 {
+        let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let lx = ca * 8.4f32
+        let lz = sa * 8.4f32
+        let lid = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            "crypt_lantern_shrine", .Box, pora_math.Vec3.new(0.85f32, 2.25f32, 0.85f32), ang,
+            OPENPBR_VERDIGRIS_BRONZE, .OnTopOf { target_id: floor, offset_x: lx, offset_z: lz }, .SolidProp,
+            pora_assets.MESH_ID_ORNATE_BRAZIER, false, false,
+        )
+        b.attach_light(lid, pora_math.Vec3.new(0.14f32, 0.96f32, 0.74f32), 18.0f32, 14.5f32)
+
+        // Glowing pale turquoise-jade bioluminescent crystal crown nested atop each lantern shrine
+        let _jade_core = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            "crypt_lantern_jade_core", .Crystal, pora_math.Vec3.new(0.56f32, 0.92f32, 0.56f32), ang + 0.7854f32,
+            OPENPBR_BIOLUMINESCENT_JADE, .AtWorld { x: lx, y: 2.26f32, z: lz }, .Decoration,
+            pora_assets.MESH_ID_XP_SHARD, false, false,
+        )
+    }
+
+    // 5. 6 Fractured Sarcophagus / Tomb Cover Walls (hexagonal r = 11.4m, destructible-ready!)
+    for i in 0..6u32 {
+        let ang = i.to_f32() * (std.f32.TAU / 6.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let cx = ca * 11.4f32
+        let cz = sa * 11.4f32
+        let is_tomb_wall = (i & 1u32) == 0u32
+        let scale = if is_tomb_wall {
+            pora_math.Vec3.new(3.05f32, 1.48f32, 0.90f32)
+        } else {
+            pora_math.Vec3.new(2.45f32, 1.20f32, 0.96f32)
+        }
+        let mesh_id = if is_tomb_wall { pora_assets.MESH_ID_MASONRY_RUIN_WALL } else { pora_assets.MESH_ID_COVER_BLOCK }
+        let mat = if is_tomb_wall { OPENPBR_MOSSY_CRYPT_STONE } else { OPENPBR_SUBMERGED_OBSIDIAN }
+        let _cov = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            "crypt_sarcophagus_cover", .Box, scale, -ang + 1.5707963f32,
+            mat, .OnTopOf { target_id: floor, offset_x: cx, offset_z: cz }, .SolidProp,
+            mesh_id, true, false,
+        )
+        cover_positions.push(pora_math.Vec3.new(cx, 0.0f32, cz))
+    }
+
+    // 6. 8 Monumental Broken Aqueduct Nave Columns (octagonal ring r = 15.6m, keeping cardinal arches open!)
+    for i in 0..8u32 {
+        let ang = (i.to_f32() + 0.5f32) * (std.f32.TAU / 8.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let col_h = 5.85f32 + rng.range_f32(0.0f32, 1.25f32)
+        let col_yaw = rng.range_f32(0.0f32, std.f32.TAU)
+        let cid = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            "crypt_aqueduct_column", .Column, pora_math.Vec3.new(1.68f32, col_h, 1.68f32), col_yaw,
+            OPENPBR_MOSSY_CRYPT_STONE, .OnTopOf { target_id: floor, offset_x: ca * 15.6f32, offset_z: sa * 15.6f32 }, .SolidProp,
+            pora_assets.MESH_ID_FLUTED_COLUMN, false, false,
+        )
+        b.attach_light(cid, pora_math.Vec3.new(0.18f32, 0.80f32, 0.78f32), 4.6f32, 9.5f32)
+    }
+
+    // 7. 4 Sunken Mossy Gothic Aqueduct Portal Arches at North/South/East/West gates (r = 19.2m)
+    let arch_angles: [f32; 4] = [0.0f32, 1.5707963f32, 3.1415926f32, 4.712389f32]
+    for i in 0u64..4u64 {
+        let ang = arch_angles[i]
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let aid = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            "crypt_sunken_gothic_arch", .Box, pora_math.Vec3.new(5.60f32, 6.75f32, 1.55f32), -ang + 1.5707963f32,
+            OPENPBR_MOSSY_CRYPT_STONE, .OnTopOf { target_id: floor, offset_x: ca * 19.2f32, offset_z: sa * 19.2f32 }, .SolidProp,
+            pora_assets.MESH_ID_GOTHIC_ARCH, false, false,
+        )
+        b.attach_light(aid, pora_math.Vec3.new(0.20f32, 0.86f32, 0.84f32), 8.5f32, 12.5f32)
+    }
+
+    // 8. 12 Vaulted Outer Crypt Buttresses encircling the flooded nave (r = 21.4m)
+    let bat_deg: [f32; 12] = [
+        18.0f32, 45.0f32, 72.0f32,
+        108.0f32, 135.0f32, 162.0f32,
+        198.0f32, 225.0f32, 252.0f32,
+        288.0f32, 315.0f32, 342.0f32,
+    ]
+    for i in 0u64..12u64 {
+        let ang = bat_deg[i] * (std.f32.PI / 180.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let _bat = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            "crypt_vaulted_buttress", .Box, pora_math.Vec3.new(5.50f32, 4.60f32, 1.70f32), -ang + 1.5707963f32,
+            OPENPBR_MOSSY_CRYPT_STONE, .OnTopOf { target_id: floor, offset_x: ca * 21.4f32, offset_z: sa * 21.4f32 }, .SolidProp,
+            pora_assets.MESH_ID_PERIMETER_BATTLEMENT, false, false,
+        )
+    }
+
+    // 9. 16 Towering Subterranean Cavern Monolith Spires & Ruined Aqueduct Towers (360° horizon, 0 overlaps!)
+    let skyline_count: u32 = 16u32
+    for i in 0..skyline_count {
+        let is_outer = (i & 1u32) == 1u32
+        let ang = (i.to_f32() / skyline_count.to_f32()) * std.f32.TAU + (if is_outer { 0.10f32 } else { -0.06f32 })
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let radius = if is_outer { 41.0f32 + rng.range_f32(-1.5f32, 2.5f32) } else { 31.5f32 + rng.range_f32(-1.0f32, 1.5f32) }
+        let width_m = if is_outer { 6.8f32 + rng.range_f32(0.0f32, 1.2f32) } else { 5.4f32 + rng.range_f32(0.0f32, 0.9f32) }
+        let height_m = if is_outer { 27.0f32 + rng.range_f32(0.0f32, 8.0f32) } else { 20.5f32 + rng.range_f32(0.0f32, 5.5f32) }
+        let yaw = -ang + rng.range_f32(-0.30f32, 0.30f32)
+        let _sp = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            "crypt_cavern_monolith_spire", .Column, pora_math.Vec3.new(width_m, height_m, width_m), yaw,
+            OPENPBR_SUBMERGED_OBSIDIAN, .AtWorld { x: ca * radius, y: height_m * 0.5f32 - 3.4f32, z: sa * radius }, .Decoration,
+            pora_assets.MESH_ID_SKYLINE_SPIRE, false, true,
+        )
+    }
+
+    // 10. Hero Spawn Point + 4 Navmesh Landmarks (clear of hexagonal sarcophagus cover walls!)
+    let _hero_spawn_id = push_crypt_node(
+        mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+        "crypt_hero_spawn", .Capsule, pora_math.Vec3.new(1.12f32, 1.96f32, 1.05f32), 0.0f32,
+        OPENPBR_CERAMITE_ARMOR, .OnTopOf { target_id: floor, offset_x: hero_spawn_x, offset_z: hero_spawn_z }, .SpawnPoint,
+        pora_assets.MESH_ID_VANGUARD_HERO, false, false,
+    )
+
+    let lm_coords: [(str, f32, f32); 4] = [
+        ("crypt_landmark_north_arch", 0.0f32, -13.4f32),
+        ("crypt_landmark_south_arch", 0.0f32,  13.4f32),
+        ("crypt_landmark_east_arch",  13.4f32,  0.0f32),
+        ("crypt_landmark_west_arch", -13.4f32,  0.0f32),
+    ]
+    for i in 0u64..4u64 {
+        let (lname, lx, lz) = lm_coords[i]
+        let _lm = push_crypt_node(
+            mut b, mut node_mesh_ids, mut node_mats, mut node_is_cover, mut node_is_skyline,
+            lname, .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32,
+            OPENPBR_MOSSY_CRYPT_STONE, .OnTopOf { target_id: floor, offset_x: lx, offset_z: lz }, .Landmark,
+            pora_assets.MESH_ID_COVER_BLOCK, false, false,
+        )
+    }
+
+    (floor, skyline_count)
+}
+
+/// Builds and resolves the deterministic Flooded Sunken Crypt Scene IR alongside cooked mesh IDs,
+/// Sunken Crypt OpenPBR materials, spectral banner anchors, sarcophagus cover positions, and skyline count.
+pub fn build_sunken_crypt_scene(seed: u64) -> (
+    ResolvedScene,
+    Vec<CourtyardPropPlacement>,
+    pora_math.Vec3,
+    Vec<pora_math.Vec3>,
+    Vec<pora_math.Vec3>,
+    u32,
+) fails { ResolveError } {
+    let b = SceneBuilder.new()
+    let node_mesh_ids = Vec.with_capacity<u32>(96u64)
+    let node_mats = Vec.with_capacity<OpenPbrMaterial>(96u64)
+    let node_is_cover = Vec.with_capacity<bool>(96u64)
+    let node_is_skyline = Vec.with_capacity<bool>(96u64)
+    let banner_anchors = Vec.with_capacity<pora_math.Vec3>(5u64)
+    let cover_positions = Vec.with_capacity<pora_math.Vec3>(6u64)
+
+    let (_, skyline_count) = populate_sunken_crypt_builder(
+        seed,
+        0.0f32,
+        5.4f32,
+        mut b,
+        mut node_mesh_ids,
+        mut node_mats,
+        mut node_is_cover,
+        mut node_is_skyline,
+        mut banner_anchors,
+        mut cover_positions,
+    )
+
+    let resolved = b.resolve()?
+    let props = Vec.with_capacity<CourtyardPropPlacement>(resolved.nodes.len())
+    let hero_spawn = pora_math.Vec3.new(0.0f32, 0.0f32, 5.4f32)
+
+    for i in 0..resolved.nodes.len() {
+        let n = resolved.nodes[i]
+        if n.role is .SpawnPoint {
+            hero_spawn = pora_math.Vec3.new(n.center.x, n.aabb.min.y, n.center.z)
+            continue
+        }
+        if n.role is .Landmark { continue }
+        add_crypt_prop_record(mut props, n, node_mesh_ids[i], node_mats[i], node_is_cover[i], node_is_skyline[i])
+    }
+
+    (resolved, props, hero_spawn, banner_anchors, cover_positions, skyline_count)
+}
+
+/// Compact numeric/enum biome scene dispatcher (WASM32-safe, zero JSON dependency).
+/// `BiomeKind.EdayCourtyard` routes directly to `build_eday_courtyard_scene(seed)` (100% bit-identical!).
+pub fn build_biome_scene(biome: BiomeKind, seed: u64) -> (
+    ResolvedScene,
+    Vec<CourtyardPropPlacement>,
+    pora_math.Vec3,
+    Vec<pora_math.Vec3>,
+    Vec<pora_math.Vec3>,
+    u32,
+) fails { ResolveError } {
+    match biome {
+        .EdayCourtyard => build_eday_courtyard_scene(seed)?
+        .SunkenCrypt => build_sunken_crypt_scene(seed)?
+    }
+}
+
+/// One-call Flooded Sunken Crypt bundle loader reusing the exact 20-mesh `GpuMeshPool` and paired
+/// 512x512 SVT atlas (`<= 4 MiB` VRAM, 0 new PSOs).
+pub fn load_sunken_crypt(
+    seed: u64,
+    atlas_cfg: pora_assets.SvtAtlasConfig,
+) -> EdayCourtyardBundle fails { ResolveError } {
+    let (scene, props, hero_spawn, banner_anchors, cover_positions, skyline_count) = build_sunken_crypt_scene(seed)?
+    let lint = lint_scene(scene, 64u32, 0.50f32)
+    let catalog = pora_assets.cook_eday_courtyard_pool()
+    let svt_atlas = pora_assets.SvtGpuAtlas.new(atlas_cfg)
+    svt_atlas.seed_courtyard_materials(12u32)
+    let brazier_positions = collect_brazier_positions(props.view_of())
+
+    EdayCourtyardBundle {
+        scene,
+        lint,
+        props,
+        catalog,
+        svt_atlas,
+        hero_spawn,
+        arena_half_m: 19.4f32,
+        banner_anchors,
+        cover_positions,
+        brazier_positions,
+        skyline_count,
+    }
+}
+
+/// Default 1-call Flooded Sunken Crypt loader (canonical seed `0xED47_2026`, 512x512 WebGPU-safe SVT atlas).
+pub fn load_sunken_crypt_default() -> EdayCourtyardBundle fails { ResolveError } {
+    load_sunken_crypt(SUNKEN_CRYPT_DEFAULT_SEED, pora_assets.SvtAtlasConfig.webgpu_512())?
+}
+
+/// Unified 1-call biome loader for `EdayCourtyard` or `SunkenCrypt` (zero JSON dependency).
+pub fn load_biome_courtyard(
+    biome: BiomeKind,
+    seed: u64,
+    atlas_cfg: pora_assets.SvtAtlasConfig,
+) -> EdayCourtyardBundle fails { ResolveError } {
+    match biome {
+        .EdayCourtyard => load_eday_courtyard(seed, atlas_cfg)?
+        .SunkenCrypt => load_sunken_crypt(seed, atlas_cfg)?
+    }
+}
+
+// =============================================================================
+// Zero-Alloc Live Biome Swap Bank (`@budget(max_heap_allocs: 0)` on runtime swap!)
+// Pre-resolves lightweight prop & emitter tables for both frozen biomes once so
+// switching `EdayCourtyard <-> SunkenCrypt` performs 0 heap allocs & 0 PSO compiles.
+// =============================================================================
+
+pub struct BiomeSwapBank {
+    pub active_biome: BiomeKind
+    pub seed: u64
+    pub pso_compiles: u32
+    pub swap_count: u32
+    pub eday_props: Vec<CourtyardPropPlacement>
+    pub eday_emitters: Vec<pora_math.Vec3>
+    pub eday_covers: Vec<pora_math.Vec3>
+    pub eday_banners: Vec<pora_math.Vec3>
+    pub crypt_props: Vec<CourtyardPropPlacement>
+    pub crypt_emitters: Vec<pora_math.Vec3>
+    pub crypt_covers: Vec<pora_math.Vec3>
+    pub crypt_banners: Vec<pora_math.Vec3>
+}
+
+pub fn BiomeSwapBank.new(seed: u64) -> BiomeSwapBank fails { ResolveError } {
+    let (_, e_props, _, e_banners, e_covers, _) = build_eday_courtyard_scene(seed)?
+    let e_emit = collect_brazier_positions(e_props.view_of())
+    let (_, c_props, _, c_banners, c_covers, _) = build_sunken_crypt_scene(seed)?
+    let c_emit = collect_brazier_positions(c_props.view_of())
+
+    BiomeSwapBank {
+        active_biome: .EdayCourtyard,
+        seed,
+        pso_compiles: 0u32,
+        swap_count: 0u32,
+        eday_props: e_props,
+        eday_emitters: e_emit,
+        eday_covers: e_covers,
+        eday_banners: e_banners,
+        crypt_props: c_props,
+        crypt_emitters: c_emit,
+        crypt_covers: c_covers,
+        crypt_banners: c_banners,
+    }
+}
+
+pub fn BiomeSwapBank.active_props(bank: BiomeSwapBank) -> [CourtyardPropPlacement] {
+    match bank.active_biome {
+        .EdayCourtyard => bank.eday_props.view_of()
+        .SunkenCrypt => bank.crypt_props.view_of()
+    }
+}
+
+pub fn BiomeSwapBank.active_cover_positions(bank: BiomeSwapBank) -> [pora_math.Vec3] {
+    match bank.active_biome {
+        .EdayCourtyard => bank.eday_covers.view_of()
+        .SunkenCrypt => bank.crypt_covers.view_of()
+    }
+}
+
+pub fn BiomeSwapBank.active_banner_anchors(bank: BiomeSwapBank) -> [pora_math.Vec3] {
+    match bank.active_biome {
+        .EdayCourtyard => bank.eday_banners.view_of()
+        .SunkenCrypt => bank.crypt_banners.view_of()
+    }
+}
+
+pub fn BiomeSwapBank.active_emitter_anchors(bank: BiomeSwapBank) -> [pora_math.Vec3] {
+    match bank.active_biome {
+        .EdayCourtyard => bank.eday_emitters.view_of()
+        .SunkenCrypt => bank.crypt_emitters.view_of()
+    }
+}
+
+/// Switches the active biome completely in-place with strictly ZERO heap allocations and ZERO PSO compiles,
+/// refreshing `FrameUniforms`, `CombatVfxSystem` particle emitters, and `SdfOccluderGpu` buffers in one call.
+/// Returns `(active_sdf_occluder_count, active_gpu_emitter_count)`.
+pub fn BiomeSwapBank.swap_biome_zero_alloc(
+    mut bank: BiomeSwapBank,
+    next_biome: BiomeKind,
+    intact_cover_mask: u32,
+    actors: [SdfActorProxy],
+    mut uniforms: pora_rhi.FrameUniforms,
+    mut vfx: CombatVfxSystem,
+    mut sdf_out: [pora_rhi.SdfOccluderGpu],
+) -> (u32, u32) {
+    bank.active_biome = next_biome
+    bank.swap_count += 1u32
+    let cfg = default_mutation_for_biome(next_biome)
+    apply_biome_mutation_to_uniforms(mut uniforms, next_biome, cfg, .Beauty)
+    let anchors = bank.active_emitter_anchors()
+    vfx.set_emitter_anchors_in_place(anchors)
+    let n_emit = vfx.build_gpu_emitters_for_biome(next_biome, cfg.weather)
+    let n_sdf = collect_level_sdf_occluders(next_biome, bank.active_props(), intact_cover_mask, actors, mut sdf_out)
+    (n_sdf, n_emit)
+}

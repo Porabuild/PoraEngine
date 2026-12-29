@@ -735,3 +735,193 @@ pub fn load_eday_courtyard(
 pub fn load_eday_courtyard_default() -> EdayCourtyardBundle fails { ResolveError } {
     load_eday_courtyard(0xED47_2026u64, pora_assets.SvtAtlasConfig.webgpu_512())?
 }
+
+// =============================================================================
+// Wave 7: Biome-Aware Lighting & Multi-Biome Level SDF Occluder Packing
+// (`EdayCourtyard` stays 100% bit-identical to Wave 6!)
+// =============================================================================
+
+/// Resolves biome-aware sun, VSM ortho, volumetric mist/fog, sky, ground bounce, SSR & wetness uniforms.
+/// `BiomeKind.EdayCourtyard` delegates verbatim to `resolve_courtyard_lighting` (100% bit-identical!).
+pub fn resolve_biome_lighting(biome: BiomeKind, cfg_in: SceneMutationConfig) -> CourtyardLightingUniforms {
+    if biome == .EdayCourtyard {
+        return resolve_courtyard_lighting(cfg_in)
+    }
+    let c = cfg_in.clamped()
+    let sun_dir = c.sun_direction().normalize_or_zero()
+    let sun_eye = sun_dir.scale(42.0f32)
+    let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-28.0f32, 28.0f32, -28.0f32, 28.0f32, 1.0f32, 98.0f32)
+    let sun_vp = sun_proj.mul(sun_view)
+
+    // Distinct cool stormy slate-teal subterranean cavern skylight & emerald-teal flooded floor bounce
+    let (sr, sg, sb, si, amb, zr, zg, zb, hr, hg, hb, gr, gg, gb, falloff, bthr) = match c.weather {
+        .BloodEclipse => (
+            0.74f32, 0.42f32, 0.56f32, 1.85f32, 0.20f32,
+            0.022f32, 0.032f32, 0.056f32,
+            0.095f32, 0.115f32, 0.145f32,
+            0.018f32, 0.044f32, 0.052f32,
+            0.105f32, 1.06f32,
+        )
+        .AshDawn => (
+            0.62f32, 0.86f32, 0.84f32, 2.25f32, 0.26f32,
+            0.018f32, 0.054f32, 0.072f32,
+            0.072f32, 0.185f32, 0.195f32,
+            0.015f32, 0.060f32, 0.062f32,
+            0.110f32, 1.08f32,
+        )
+        .StormDusk => (
+            0.46f32, 0.78f32, 0.88f32, 1.95f32, 0.24f32,
+            0.014f32, 0.042f32, 0.068f32,
+            0.042f32, 0.132f32, 0.168f32,
+            0.012f32, 0.050f32, 0.058f32,
+            0.105f32, 1.08f32,
+        )
+        .OvercastRain => (
+            0.48f32, 0.82f32, 0.86f32, 1.78f32, 0.27f32,
+            0.012f32, 0.046f32, 0.062f32,
+            0.046f32, 0.152f32, 0.172f32,
+            0.012f32, 0.056f32, 0.058f32,
+            0.095f32, 1.06f32,
+        )
+    }
+
+    CourtyardLightingUniforms {
+        sun_dir,
+        sun_vp,
+        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, si]),
+        sun_color_ambient: std.simd.f32x4.from_array([sr, sg, sb, amb]),
+        sky_zenith_fog: std.simd.f32x4.from_array([zr, zg, zb, c.fog_density]),
+        sky_horizon_exp: std.simd.f32x4.from_array([hr, hg, hb, c.exposure_ev]),
+        ground_color: pora_math.Vec3.new(gr, gg, gb),
+        post_params: std.simd.f32x4.from_array([c.exposure_ev, bthr, c.bloom_intensity, falloff]),
+        ssr_strength: c.ssr_strength,
+        packed_godray_sharpen: c.packed_godray_sharpen(),
+        wetness: c.wetness,
+    }
+}
+
+/// Zero-alloc helper applying biome-aware lighting & `SceneMutationConfig` directly onto `FrameUniforms`.
+/// `EdayCourtyard` is 100% bit-identical to `apply_mutation_to_uniforms`.
+pub fn apply_biome_mutation_to_uniforms(
+    mut u: pora_rhi.FrameUniforms,
+    biome: BiomeKind,
+    cfg: SceneMutationConfig,
+    diag: pora_rhi.DiagnosticMode,
+) {
+    if biome == .EdayCourtyard {
+        apply_mutation_to_uniforms(mut u, cfg, diag)
+        return
+    }
+    let lit = resolve_biome_lighting(biome, cfg)
+    u.sun_vp_col0 = lit.sun_vp.c0.to_simd4()
+    u.sun_vp_col1 = lit.sun_vp.c1.to_simd4()
+    u.sun_vp_col2 = lit.sun_vp.c2.to_simd4()
+    u.sun_vp_col3 = lit.sun_vp.c3.to_simd4()
+    u.sun_dir_intensity = lit.sun_dir_intensity
+    u.sun_color_ambient = lit.sun_color_ambient
+    u.sky_zenith_fog = lit.sky_zenith_fog
+    u.sky_horizon_exp = lit.sky_horizon_exp
+    u.ground_color_mode = std.simd.f32x4.from_array([lit.ground_color.x, lit.ground_color.y, lit.ground_color.z, diag.to_f32()])
+    u.post_params = lit.post_params
+    let r0 = std.simd.f32x4.to_array(u.reserved0)
+    u.reserved0 = std.simd.f32x4.from_array([lit.ssr_strength, lit.packed_godray_sharpen, r0[2], r0[3]])
+}
+
+/// Zero-alloc Wave 7 multi-biome SDF occluder packer (`<= MAX_SDF_OCCLUDERS`).
+/// - For `BiomeKind.EdayCourtyard`: delegates verbatim to `collect_courtyard_sdf_occluders` (100% bit-identical!).
+/// - For `BiomeKind.SunkenCrypt`: packs submerged obsidian sanctum, bioluminescent jade `CryptLantern`s
+///   (with cyan-jade reflection hint `0.86` for flooded mirror reflections!), mossy octagonal aqueduct columns,
+///   sunken Gothic arches (decomposed into flanking piers + lintel), intact fractured sarcophagus cover walls,
+///   vaulted outer crypt buttresses, spectral banner standards, and active combat actors.
+pub fn collect_level_sdf_occluders(
+    biome: BiomeKind,
+    props: [CourtyardPropPlacement],
+    intact_cover_mask: u32,
+    actors: [SdfActorProxy],
+    mut out: [pora_rhi.SdfOccluderGpu],
+) -> u32 {
+    if biome == .EdayCourtyard {
+        return collect_courtyard_sdf_occluders(props, intact_cover_mask, actors, mut out)
+    }
+    let limit = std.num.min(out.len().to_u32(), pora_rhi.MAX_SDF_OCCLUDERS)
+    if limit == 0u32 { return 0u32 }
+    let cursor: u32 = 0u32
+    let cover_idx: u32 = 0u32
+
+    for i in 0..props.len() {
+        if cursor >= limit { break }
+        let p = props[i]
+        if p.is_skyline { continue }
+        if p.mesh_id == pora_assets.MESH_ID_COBBLESTONE_FLOOR
+            || p.mesh_id == pora_assets.MESH_ID_RUNIC_CROWN
+            || p.mesh_id == pora_assets.MESH_ID_XP_SHARD
+        {
+            continue
+        }
+
+        if p.is_destructible_cover {
+            let bit = if cover_idx < 32u32 { 1u32 << cover_idx } else { 0u32 }
+            cover_idx += 1u32
+            if (intact_cover_mask & bit) == 0u32 { continue }
+            let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
+            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.22f32))
+            continue
+        }
+
+        if p.mesh_id == pora_assets.MESH_ID_OBSIDIAN_DAIS {
+            let r = std.f32.max(p.sx, p.sz) * 0.48f32
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.16f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_RUNIC_OBELISK {
+            let r = std.f32.max(p.sx, p.sz) * 0.44f32
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.90f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_FLUTED_COLUMN {
+            let r = std.f32.max(p.sx, p.sz) * 0.44f32
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, 0.24f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            // CryptLanterns emit turquoise-jade reflections (hint >= 0.80); custom warm braziers keep 0.68
+            let is_jade_lantern = p.light_g > p.light_r || p.mat.albedo.y > p.mat.albedo.x
+            let hint = if is_jade_lantern { 0.86f32 } else { 0.68f32 }
+            let r = std.f32.max(p.sx, p.sz) * 0.42f32
+            push_sdf(mut out, mut cursor, limit, make_sdf_cyl_y(p.cx, p.cy, p.cz, r, p.sy * 0.5f32, hint))
+        } else if p.mesh_id == pora_assets.MESH_ID_BANNER_STANDARD {
+            push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(p.cx, p.cy, p.cz, 0.14f32, p.sy * 0.5f32, 0.38f32))
+        } else if p.mesh_id == pora_assets.MESH_ID_GOTHIC_ARCH {
+            let (sn, cs) = std.f32.sin_cos(p.yaw)
+            let pier_off = p.sx * 0.375f32
+            let pier_h = p.sy * 0.64f32
+            let pier_y = p.cy - p.sy * 0.5f32 + pier_h * 0.5f32
+            let (phx, phz) = rotated_box_half_xz(p.sx * 0.22f32, p.sz * 0.90f32, p.yaw)
+            push_sdf(
+                mut out, mut cursor, limit,
+                make_sdf_box(p.cx - cs * pier_off, pier_y, p.cz + sn * pier_off, phx, pier_h * 0.5f32, phz, 0.24f32),
+            )
+            push_sdf(
+                mut out, mut cursor, limit,
+                make_sdf_box(p.cx + cs * pier_off, pier_y, p.cz - sn * pier_off, phx, pier_h * 0.5f32, phz, 0.24f32),
+            )
+            let lintel_h = p.sy * 0.26f32
+            let lintel_y = p.cy + p.sy * 0.5f32 - lintel_h * 0.5f32
+            let (lhx, lhz) = rotated_box_half_xz(p.sx * 0.88f32, p.sz * 0.82f32, p.yaw)
+            push_sdf(
+                mut out, mut cursor, limit,
+                make_sdf_box(p.cx, lintel_y, p.cz, lhx, lintel_h * 0.5f32, lhz, 0.24f32),
+            )
+        } else if p.mesh_id == pora_assets.MESH_ID_PERIMETER_BATTLEMENT
+            || p.mesh_id == pora_assets.MESH_ID_COVER_BLOCK
+            || p.mesh_id == pora_assets.MESH_ID_MASONRY_RUIN_WALL
+        {
+            let (hx, hz) = rotated_box_half_xz(p.sx, p.sz, p.yaw)
+            push_sdf(mut out, mut cursor, limit, make_sdf_box(p.cx, p.cy, p.cz, hx, p.sy * 0.5f32, hz, 0.24f32))
+        }
+    }
+
+    for ai in 0..actors.len() {
+        if cursor >= limit { break }
+        let a = actors[ai]
+        if a.radius <= 0.0f32 || a.half_height <= 0.0f32 { continue }
+        push_sdf(mut out, mut cursor, limit, make_sdf_capsule_y(a.x, a.y, a.z, a.radius, a.half_height, a.mat_hint))
+    }
+
+    cursor
+}

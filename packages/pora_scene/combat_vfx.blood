@@ -89,9 +89,10 @@ priv fn inactive_blast() -> BlastEmitterVfx {
     }
 }
 
-/// Constructs a fixed-capacity zero-alloc `CombatVfxSystem` seeded with the courtyard's ornate braziers.
+/// Constructs a fixed-capacity zero-alloc `CombatVfxSystem` seeded with the courtyard's ornate braziers
+/// (reserves at least 8 anchor slots so runtime `EdayCourtyard <-> SunkenCrypt` swaps allocate 0 heap bytes).
 pub fn CombatVfxSystem.new_for_courtyard(braziers: [pora_math.Vec3]) -> CombatVfxSystem {
-    let b_pos = Vec.with_capacity<pora_math.Vec3>(std.num.max(4u64, braziers.len()))
+    let b_pos = Vec.with_capacity<pora_math.Vec3>(std.num.max(8u64, braziers.len()))
     for i in 0..braziers.len() {
         b_pos.push(braziers[i])
     }
@@ -314,6 +315,122 @@ pub fn CombatVfxSystem.build_gpu_emitters(mut vfx: CombatVfxSystem, weather: Wea
             PARTICLE_KIND_SMOKE_ASH,
             2.9f32,
             1.45f32,
+        )
+    }
+
+    vfx.emitters.len().to_u32()
+}
+
+/// Replaces emitter crown anchors (4 E-Day braziers or up to 8 Sunken Crypt lanterns) completely in-place
+/// with strictly zero heap allocations (clamped to pre-allocated capacity).
+pub fn CombatVfxSystem.set_emitter_anchors_in_place(mut vfx: CombatVfxSystem, anchors: [pora_math.Vec3]) {
+    vfx.brazier_positions.clear()
+    let lim = std.num.min(anchors.len(), 8u64)
+    for i in 0..lim {
+        vfx.brazier_positions.push(anchors[i])
+    }
+}
+
+/// Instantly clears all transient muzzle flashes, scorch decals, and masonry blast bursts with 0 heap allocs.
+pub fn CombatVfxSystem.reset_active_vfx(mut vfx: CombatVfxSystem) {
+    for i in 0..vfx.muzzle_flashes.len() {
+        vfx.muzzle_flashes[i].active = false
+        vfx.muzzle_flashes[i].age_s = 0.0f32
+    }
+    for i in 0..vfx.scorch_decals.len() {
+        vfx.scorch_decals[i].active = false
+        vfx.scorch_decals[i].age_s = 0.0f32
+    }
+    for i in 0..vfx.blast_bursts.len() {
+        vfx.blast_bursts[i].active = false
+        vfx.blast_bursts[i].age_s = 0.0f32
+    }
+    vfx.muzzle_cursor = 0u64
+    vfx.scorch_cursor = 0u64
+    vfx.blast_cursor = 0u64
+}
+
+/// Biome-aware zero-alloc GPU particle emitter builder (`<= MAX_PARTICLE_EMITTERS = 16`).
+/// - `EdayCourtyard`: delegates verbatim to `build_gpu_emitters(weather)` (100% bit-identical to Wave 5/6!).
+/// - `SunkenCrypt`: emits central bioluminescent turquoise-jade sanctum vortex motes, glowing `CryptLantern`
+///   shrine spores, subterranean cavern ceiling rain/water-drip curtains, low flooded slate-teal mist, and
+///   live combat masonry shatter bursts.
+pub fn CombatVfxSystem.build_gpu_emitters_for_biome(
+    mut vfx: CombatVfxSystem,
+    biome: BiomeKind,
+    weather: WeatherPreset,
+) -> u32 {
+    if biome == .EdayCourtyard {
+        return vfx.build_gpu_emitters(weather)
+    }
+    vfx.emitters.clear()
+
+    // 1. Central submerged obsidian sanctum orbiting turquoise-jade bioluminescent spore vortex
+    //    (center_d2 < 2.5 && spread < 0.55 selects gpu_particles.slang's orbiting cyan-jade mote shader!)
+    push_emitter_bounded(
+        mut vfx.emitters,
+        0.0f32, 2.35f32, 0.0f32,
+        0.72f32,
+        42.0f32,
+        PARTICLE_KIND_SPARK,
+        1.15f32,
+        0.42f32,
+    )
+
+    // 2. Up to 6 CryptLantern bioluminescent rising spore & mist emitters
+    let lantern_cap = std.num.min(vfx.brazier_positions.len(), 6u64)
+    for i in 0..lantern_cap {
+        let lp = vfx.brazier_positions[i]
+        push_emitter_bounded(
+            mut vfx.emitters,
+            lp.x, lp.y, lp.z,
+            0.36f32,
+            24.0f32,
+            PARTICLE_KIND_SMOKE_ASH,
+            0.95f32,
+            0.52f32,
+        )
+    }
+
+    // 3. Subterranean flooded crypt rainfall / cavern ceiling drip curtains
+    let rain_rate = match weather {
+        .OvercastRain => 130.0f32
+        .StormDusk => 95.0f32
+        .BloodEclipse => 64.0f32
+        .AshDawn => 58.0f32
+    }
+    push_emitter_bounded(mut vfx.emitters, -7.2f32, 11.2f32, -7.2f32, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
+    push_emitter_bounded(mut vfx.emitters,  7.2f32, 11.2f32, -7.2f32, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
+    push_emitter_bounded(mut vfx.emitters, -7.2f32, 11.2f32,  7.2f32, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
+    push_emitter_bounded(mut vfx.emitters,  7.2f32, 11.2f32,  7.2f32, 10.0f32, rain_rate, PARTICLE_KIND_RAIN, 10.5f32, 0.12f32)
+
+    // 4. Low drifting subterranean slate-teal volumetric mist skimming above the flooded water floor
+    push_emitter_bounded(mut vfx.emitters,  0.0f32, 1.35f32,  0.0f32, 16.5f32, 36.0f32, PARTICLE_KIND_SMOKE_ASH, 0.55f32, 1.25f32)
+
+    // 5. Active dynamic sarcophagus/masonry shatter bursts (strictly bounded within MAX_PARTICLE_EMITTERS = 16)
+    for i in 0..vfx.blast_bursts.len() {
+        let b = vfx.blast_bursts[i]
+        if !b.active { continue }
+        let rem = std.f32.clamp(1.0f32 - b.age_s / std.f32.max(b.life_s, 0.01f32), 0.0f32, 1.0f32)
+        if rem > 0.35f32 {
+            push_emitter_bounded(
+                mut vfx.emitters,
+                b.x, b.y + 0.35f32, b.z,
+                b.radius_m * 0.65f32,
+                88.0f32 * rem * b.intensity,
+                PARTICLE_KIND_SPARK,
+                6.2f32,
+                1.30f32,
+            )
+        }
+        push_emitter_bounded(
+            mut vfx.emitters,
+            b.x, b.y + 0.25f32, b.z,
+            b.radius_m,
+            62.0f32 * rem * b.intensity,
+            PARTICLE_KIND_SMOKE_ASH,
+            2.6f32,
+            1.40f32,
         )
     }
 

@@ -510,3 +510,331 @@ test "fuzz: animation crossfade state machine, foot-locking IK, bone palettes & 
         vi += sample_step
     }
 }
+
+// =============================================================================
+// Wave 7 VM Fuzzing: Declarative LevelSpec v1, Prefab Authoring & Biome Swap
+// =============================================================================
+
+@tag("vm_fuzz")
+test "fuzz: level_loader parse_level_json handles arbitrary malformed, OOB & adversarial JSON safely" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let alphabet: [u8; 32] = [
+        123u8, 125u8, 91u8, 93u8, 34u8, 58u8, 44u8, 45u8,
+        48u8, 49u8, 57u8, 46u8, 101u8, 43u8, 110u8, 117u8,
+        108u8, 116u8, 114u8, 102u8, 97u8, 115u8, 92u8, 32u8,
+        98u8, 105u8, 111u8, 109u8, 120u8, 122u8, 107u8, 118u8,
+    ]
+
+    // 1. Completely arbitrary tape-synthesized JSON/garbage strings must NEVER panic or trap
+    for _ in 0..24u64 {
+        let len = tape.pick(96u64)
+        let buf = std.bytes.Bytes.with_capacity(len + 1u64)
+        for _ in 0..len {
+            let idx = tape.pick(32u64)
+            buf.push_byte(alphabet[idx])
+        }
+        let s = buf.into_str_lossy()
+        if pora_scene.parse_level_json(s) is .Ok(spec) {
+            assert spec.version == pora_scene.LEVEL_SPEC_VERSION
+            assert std.f32.is_finite(spec.arena_half_m)
+            assert spec.arena_half_m >= pora_scene.LEVEL_ARENA_HALF_MIN_M
+            assert spec.arena_half_m <= pora_scene.LEVEL_ARENA_HALF_MAX_M
+            assert spec.placements.len() <= pora_scene.MAX_LEVEL_PREFABS.to_u64()
+        }
+    }
+
+    // 2. Structured adversarial JSON payloads targeting integer overflow, NaN/Inf floats, OOB & bad types
+    let payloads: [str; 12] = [
+        "{\"version\":1,\"biome\":\"sunken_crypt\",\"seed\":18446744073709551615,\"initial_enemies\":9999999999999}",
+        "{\"version\":4294967296,\"biome\":\"eday_courtyard\"}",
+        "{\"version\":-1,\"biome\":\"eday_courtyard\"}",
+        "{\"biome\":99,\"weather\":\"overcast_rain\"}",
+        "{\"arena_half_m\":1e308,\"hero_spawn\":[0,0]}",
+        "{\"arena_half_m\":-5.0,\"hero_spawn\":[0,0]}",
+        "{\"hero_spawn\":[999.0,-999.0]}",
+        "{\"placements\":[{\"kind\":\"crypt_lantern\",\"x\":1e45,\"z\":0.0}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"scale\":[0.0,1.0,1.0]}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"material\":\"not_a_material\"}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"light\":{\"color\":[99,0,0],\"intensity\":9999,\"radius\":999}}]}",
+        "{\"placements\":[{\"kind\":\"unknown_prefab_xyz\",\"x\":1.0,\"z\":1.0}]}",
+    ]
+    let p_idx = tape.pick(12u64)
+    assert pora_scene.parse_level_json(payloads[p_idx]).is_err()
+    let p_idx2 = (p_idx + 5u64) % 12u64
+    assert pora_scene.parse_level_json(payloads[p_idx2]).is_err()
+}
+
+@tag("vm_fuzz")
+test "fuzz: LevelSpec v1 export_level_json -> parse_level_json round-trip identity across all 11 PrefabKinds" (seed: u64, mut tape: std.Tape) {
+    let biome = pora_scene.BiomeKind.from_u32(tape.pick(2u64).to_u32())
+    let weather = match tape.pick(4u64) {
+        0u64 => pora_scene.WeatherPreset.StormDusk
+        1u64 => pora_scene.WeatherPreset.BloodEclipse
+        2u64 => pora_scene.WeatherPreset.OvercastRain
+        _ => pora_scene.WeatherPreset.AshDawn
+    }
+    let spec = pora_scene.load_builtin_level_with_seed(biome, seed)
+    spec.weather = weather
+    spec.arena_half_m = 14.0f32 + tape.pick(16u64).to_f32()
+    spec.hero_spawn_x = (tape.pick(11u64).to_i64() - 5).to_f32()
+    spec.hero_spawn_z = (tape.pick(11u64).to_i64() - 5).to_f32()
+    spec.initial_enemies = tape.pick(600u64).to_u32()
+
+    let count = 1u64 + tape.pick(14u64)
+    for i in 0..count {
+        let kid = tape.pick(pora_scene.PREFAB_KIND_COUNT.to_u64()).to_u32()
+        let kind = match pora_scene.PrefabKind.from_u32(kid) {
+            .Some(k) => k
+            .None => pora_scene.PrefabKind.FlutedColumn
+        }
+        let max_c = if kind.is_skyline() { 80i64 } else { 10i64 }
+        let px = (tape.pick((max_c * 2i64 + 1i64).to_u64()).to_i64() - max_c).to_f32() * 0.75f32
+        let pz = (tape.pick((max_c * 2i64 + 1i64).to_u64()).to_i64() - max_c).to_f32() * 0.75f32
+        let yaw = (tape.pick(72u64).to_i64() - 36).to_f32() * 5.0f32
+        let pl = if tape.pick(3u64) == 0u64 {
+            let py = (tape.pick(40u64).to_i64() - 5).to_f32() * 0.25f32
+            pora_scene.PrefabPlacement.at_world(kind, px, py, pz, yaw)
+        } else {
+            pora_scene.PrefabPlacement.at(kind, px, pz, yaw)
+        }
+        if tape.pick(2u64) == 0u64 {
+            let sx = 0.5f32 + tape.pick(40u64).to_f32() * 0.1f32
+            let sy = 0.5f32 + tape.pick(60u64).to_f32() * 0.1f32
+            let sz = 0.5f32 + tape.pick(40u64).to_f32() * 0.1f32
+            pl = pl.with_scale(sx, sy, sz)
+        }
+        let mat_op = tape.pick(4u64)
+        if mat_op == 1u64 { pl = pl.with_material(.ObsidianMonolith) }
+        else if mat_op == 2u64 { pl = pl.with_material(.AetherShard) }
+        else if mat_op == 3u64 { pl = pl.with_material(.TarnishedBronze) }
+
+        let light_op = tape.pick(3u64)
+        if light_op == 1u64 {
+            pl = pl.without_light()
+        } else if light_op == 2u64 {
+            let lr = tape.pick(10u64).to_f32() * 0.1f32
+            let lg = tape.pick(10u64).to_f32() * 0.1f32
+            let lb = tape.pick(10u64).to_f32() * 0.1f32
+            let li = 2.0f32 + tape.pick(30u64).to_f32()
+            let lrad = 4.0f32 + tape.pick(20u64).to_f32()
+            pl = pl.with_light(lr, lg, lb, li, lrad)
+        }
+        pl = pl.with_tag(100u32 + i.to_u32())
+        let _ = pora_scene.spawn_prefab(mut spec, pl, true)
+    }
+
+    let j1 = pora_scene.export_level_json(spec)
+    let parsed = match pora_scene.parse_level_json(j1) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            pora_scene.load_builtin_level(biome)
+        }
+    }
+    assert parsed.version == spec.version
+    assert parsed.name == spec.name
+    assert parsed.biome == spec.biome
+    assert parsed.weather == spec.weather
+    assert parsed.seed == spec.seed
+    assert parsed.initial_enemies == spec.initial_enemies
+    assert std.f32.abs(parsed.arena_half_m - spec.arena_half_m) < 1.0e-3f32
+    assert std.f32.abs(parsed.hero_spawn_x - spec.hero_spawn_x) < 1.0e-3f32
+    assert std.f32.abs(parsed.hero_spawn_z - spec.hero_spawn_z) < 1.0e-3f32
+    assert parsed.placements.len() == spec.placements.len()
+    for i in 0..spec.placements.len() {
+        let a = spec.placements[i]
+        let b = parsed.placements[i]
+        assert a.kind == b.kind
+        assert a.flags == b.flags
+        assert a.material_override == b.material_override
+        assert a.tag_id == b.tag_id
+        assert std.f32.abs(a.x - b.x) < 1.0e-3f32
+        assert std.f32.abs(a.y - b.y) < 1.0e-3f32
+        assert std.f32.abs(a.z - b.z) < 1.0e-3f32
+        assert std.f32.abs(a.yaw_deg - b.yaw_deg) < 1.0e-3f32
+    }
+    // Canonical second export is strictly byte-identical (idempotent serialization!)
+    assert pora_scene.export_level_json(parsed) == j1
+}
+
+@tag("vm_fuzz")
+test "fuzz: spawn_prefab bounds, overlap rejection & undo_last_spawn LIFO invariants" (seed: u64, mut tape: std.Tape) {
+    let biome = pora_scene.BiomeKind.from_u32(tape.pick(2u64).to_u32())
+    let spec = pora_scene.load_builtin_level_with_seed(biome, seed)
+    let shadow_tags = Vec.new<u32>()
+
+    for step_i in 0..36u64 {
+        let op = tape.pick(5u64)
+        if op == 0u64 {
+            let prev_len = spec.placements.len()
+            let popped = pora_scene.undo_last_spawn(mut spec)
+            if prev_len == 0u64 {
+                assert popped == .None
+                assert shadow_tags.is_empty()
+            } else {
+                let expected_tag = shadow_tags[shadow_tags.len() - 1u64]
+                let trimmed = Vec.with_capacity<u32>(shadow_tags.len() - 1u64)
+                for k in 0u64..(shadow_tags.len() - 1u64) { trimmed.push(shadow_tags[k]) }
+                shadow_tags = trimmed
+                match popped {
+                    .Some(pl) => assert pl.tag_id == expected_tag
+                    .None => assert false
+                }
+                assert spec.placements.len() == prev_len - 1u64
+            }
+        } else {
+            let kid = tape.pick(pora_scene.PREFAB_KIND_COUNT.to_u64()).to_u32()
+            let kind = match pora_scene.PrefabKind.from_u32(kid) {
+                .Some(k) => k
+                .None => pora_scene.PrefabKind.CoverWall
+            }
+            // Deliberately sample both in-bounds & out-of-bounds coordinates
+            let px = (tape.pick(121u64).to_i64() - 60).to_f32()
+            let pz = (tape.pick(121u64).to_i64() - 60).to_f32()
+            let yaw = (tape.pick(36u64).to_f32()) * 10.0f32
+            let tag = 500u32 + step_i.to_u32()
+            let pl = pora_scene.PrefabPlacement.at(kind, px, pz, yaw).with_tag(tag)
+            let allow_ov = tape.pick(4u64) == 0u64
+            let before_len = spec.placements.len()
+            let res = pora_scene.spawn_prefab(mut spec, pl, allow_ov)
+            if res.ok {
+                assert res.status == .Ok
+                assert spec.placements.len() == before_len + 1u64
+                assert res.placement_index == before_len.to_u32()
+                assert res.entity_id == tag
+                assert res.is_enemy == kind.is_enemy()
+                assert std.f32.is_finite(res.world_x) && std.f32.is_finite(res.world_y) && std.f32.is_finite(res.world_z)
+                shadow_tags.push(tag)
+            } else {
+                assert spec.placements.len() == before_len
+                assert res.status == .OutOfBounds || res.status == .OverlapRejected || res.status == .LimitReached
+            }
+        }
+        assert spec.placements.len() == shadow_tags.len()
+        assert spec.placements.len() <= pora_scene.MAX_LEVEL_PREFABS.to_u64()
+    }
+
+    // Drain remaining stack via undo_last_spawn
+    while !shadow_tags.is_empty() {
+        let popped = pora_scene.undo_last_spawn(mut spec)
+        assert popped is .Some(_)
+        let trimmed = Vec.with_capacity<u32>(shadow_tags.len() - 1u64)
+        for k in 0u64..(shadow_tags.len() - 1u64) { trimmed.push(shadow_tags[k]) }
+        shadow_tags = trimmed
+    }
+    assert spec.placements.is_empty()
+    assert pora_scene.undo_last_spawn(mut spec) == .None
+}
+
+priv fn fuzz_simd4_eq(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    aa[0] == bb[0] && aa[1] == bb[1] && aa[2] == bb[2] && aa[3] == bb[3]
+}
+
+@tag("vm_fuzz")
+test "fuzz: EdayCourtyard <-> SunkenCrypt live biome swap determinism & instant respawn checkpoint reset" (seed: u64, mut tape: std.Tape) {
+    let bank = pora_scene.BiomeSwapBank.new(seed)?
+    let u = pora_rhi.FrameUniforms.zeroed()
+    let vfx = pora_scene.CombatVfxSystem.new_for_courtyard(bank.active_emitter_anchors())
+    let zero_sdf = pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.splat(0.0f32),
+        half_extents_kind: std.simd.f32x4.splat(0.0f32),
+    }
+    let sdf_buf = Vec.filled<pora_rhi.SdfOccluderGpu>(pora_rhi.MAX_SDF_OCCLUDERS.to_u64(), zero_sdf)
+    let actors: [pora_scene.SdfActorProxy; 2] = [
+        pora_scene.SdfActorProxy.vanguard_hero(0.0f32, 0.0f32, 5.4f32),
+        pora_scene.SdfActorProxy.blight_swarm(-4.0f32, 0.0f32, -3.0f32),
+    ]
+
+    // Baseline snapshots for bit-exact determinism across arbitrary swap histories
+    let (eday_sdf_ref, eday_emit_ref) = bank.swap_biome_zero_alloc(
+        .EdayCourtyard, 0xFFu32, actors, mut u, mut vfx,
+        mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    let eday_u_ref = u
+
+    let (crypt_sdf_ref, crypt_emit_ref) = bank.swap_biome_zero_alloc(
+        .SunkenCrypt, 0x3Fu32, actors, mut u, mut vfx,
+        mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    let crypt_u_ref = u
+
+    assert eday_sdf_ref > 40u32 && crypt_sdf_ref > 40u32
+    assert !fuzz_simd4_eq(eday_u_ref.sky_horizon_exp, crypt_u_ref.sky_horizon_exp)
+
+    for _ in 0..24u64 {
+        let next_b = pora_scene.BiomeKind.from_u32(tape.pick(2u64).to_u32())
+        let mask = tape.pick(256u64).to_u32()
+        let (nsdf, nemit) = bank.swap_biome_zero_alloc(
+            next_b, mask, actors, mut u, mut vfx,
+            mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+        )
+        assert bank.pso_compiles == 0u32
+        assert nsdf <= pora_rhi.MAX_SDF_OCCLUDERS
+        assert nemit > 0u32 && nemit <= pora_rhi.MAX_PARTICLE_EMITTERS
+        for si in 0..nsdf.to_u64() {
+            let cr = std.simd.f32x4.to_array(sdf_buf[si].center_radius)
+            assert std.f32.is_finite(cr[0]) && std.f32.is_finite(cr[1]) && std.f32.is_finite(cr[2]) && cr[3] > 0.0f32
+        }
+    }
+
+    // Returning to full-mask EdayCourtyard & SunkenCrypt reproduces bit-exact references!
+    let (e_sdf, e_emit) = bank.swap_biome_zero_alloc(
+        .EdayCourtyard, 0xFFu32, actors, mut u, mut vfx,
+        mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    assert e_sdf == eday_sdf_ref && e_emit == eday_emit_ref
+    assert fuzz_simd4_eq(u.sky_horizon_exp, eday_u_ref.sky_horizon_exp)
+    assert fuzz_simd4_eq(u.sun_color_ambient, eday_u_ref.sun_color_ambient)
+
+    let (c_sdf, c_emit) = bank.swap_biome_zero_alloc(
+        .SunkenCrypt, 0x3Fu32, actors, mut u, mut vfx,
+        mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    assert c_sdf == crypt_sdf_ref && c_emit == crypt_emit_ref
+    assert fuzz_simd4_eq(u.sky_horizon_exp, crypt_u_ref.sky_horizon_exp)
+    assert fuzz_simd4_eq(u.sun_color_ambient, crypt_u_ref.sun_color_ambient)
+    assert bank.pso_compiles == 0u32
+
+    // Also fuzz capture_level_checkpoint -> mutate -> reset_level_runtime_state determinism!
+    let rt = pora_scene.LevelRuntimeState.from_props(
+        .SunkenCrypt,
+        seed,
+        bank.crypt_props.view_of(),
+        bank.crypt_covers.len(),
+        bank.crypt_emitters.view_of(),
+        pora_math.Vec3.new(0.0f32, 0.0f32, 5.4f32),
+        19.4f32,
+        120u32,
+    )
+    for _ in 0..8u64 {
+        let cp_wave = 1u32 + tape.pick(12u64).to_u32()
+        let cp_score = tape.pick(50000u64).to_u32()
+        let cp_mask = tape.pick(64u64).to_u32()
+        rt.wave = cp_wave
+        rt.score = cp_score
+        rt.intact_cover_mask = cp_mask
+        pora_scene.capture_level_checkpoint(mut rt)
+
+        // Corrupt live state & emit VFX bursts
+        rt.hero_x = 14.0f32
+        rt.hero_hp = 0.0f32
+        rt.wave = cp_wave + 99u32
+        rt.score = 0u32
+        rt.intact_cover_mask = 0u32
+        rt.combat_vfx.spawn_muzzle_flash(3.0f32, 3.0f32, 1.0f32, 0.0f32, false)
+
+        let n_rst = pora_scene.reset_level_runtime_state(
+            mut rt,
+            bank.crypt_props.view_of(),
+            bank.crypt_emitters.view_of(),
+            actors,
+        )
+        assert n_rst <= pora_rhi.MAX_SDF_OCCLUDERS
+        assert rt.wave == cp_wave && rt.score == cp_score && rt.intact_cover_mask == cp_mask
+        assert rt.pso_compiles == 0u32
+        let (mf, sc, bl) = rt.combat_vfx.active_counts()
+        assert mf == 0u32 && sc == 0u32 && bl == 0u32
+    }
+}

@@ -464,3 +464,231 @@ pub fn openpbr_material_by_class(c: OpenPbrMaterialClass) -> OpenPbrMaterial {
         .ScorchDecal => OPENPBR_SCORCH_DECAL
     }
 }
+
+/// Canonical snake_case material class name for `LevelSpec v1` JSON export/import.
+pub fn OpenPbrMaterialClass.name(c: OpenPbrMaterialClass) -> str {
+    match c {
+        .WetBasaltCobblestone => "wet_basalt_cobblestone"
+        .WeatheredLimestone => "weathered_limestone"
+        .TarnishedBronze => "tarnished_bronze"
+        .ForgedIron => "forged_iron"
+        .CeramiteArmor => "ceramite_armor"
+        .VanguardVisorArc => "vanguard_visor_arc"
+        .BlightChitin => "blight_chitin"
+        .MoltenMagma => "molten_magma"
+        .ObsidianMonolith => "obsidian_monolith"
+        .TatteredCrimsonCloth => "tattered_crimson_cloth"
+        .RoyalAzureCloth => "royal_azure_cloth"
+        .BrazierEmber => "brazier_ember"
+        .AetherShard => "aether_shard"
+        .SentinelCeramiteArmor => "sentinel_ceramite_armor"
+        .SentinelVisorGold => "sentinel_visor_gold"
+        .MuzzleFlashCyan => "muzzle_flash_cyan"
+        .MuzzleFlashGold => "muzzle_flash_gold"
+        .PlasmaTrail => "plasma_trail"
+        .ScorchDecal => "scorch_decal"
+    }
+}
+
+/// Parses an `OpenPbrMaterialClass` from canonical snake_case names & ergonomic aliases.
+pub fn OpenPbrMaterialClass.from_name(s: str) -> Option<OpenPbrMaterialClass> {
+    let t = s.trim()
+    if t == "wet_basalt_cobblestone" || t == "wet_basalt" || t == "basalt" || t == "flooded_crypt_water" {
+        .Some(.WetBasaltCobblestone)
+    } else if t == "weathered_limestone" || t == "limestone" || t == "mossy_crypt_stone" {
+        .Some(.WeatheredLimestone)
+    } else if t == "tarnished_bronze" || t == "bronze" || t == "verdigris_bronze" {
+        .Some(.TarnishedBronze)
+    } else if t == "forged_iron" || t == "iron" {
+        .Some(.ForgedIron)
+    } else if t == "ceramite_armor" || t == "ceramite" {
+        .Some(.CeramiteArmor)
+    } else if t == "vanguard_visor_arc" || t == "visor_arc" {
+        .Some(.VanguardVisorArc)
+    } else if t == "blight_chitin" || t == "chitin" {
+        .Some(.BlightChitin)
+    } else if t == "molten_magma" || t == "magma" {
+        .Some(.MoltenMagma)
+    } else if t == "obsidian_monolith" || t == "obsidian" || t == "submerged_obsidian" {
+        .Some(.ObsidianMonolith)
+    } else if t == "tattered_crimson_cloth" || t == "crimson_cloth" {
+        .Some(.TatteredCrimsonCloth)
+    } else if t == "royal_azure_cloth" || t == "azure_cloth" || t == "spectral_azure_cloth" {
+        .Some(.RoyalAzureCloth)
+    } else if t == "brazier_ember" || t == "ember" {
+        .Some(.BrazierEmber)
+    } else if t == "aether_shard" || t == "bioluminescent_jade" || t == "jade" {
+        .Some(.AetherShard)
+    } else if t == "sentinel_ceramite_armor" || t == "sentinel_armor" {
+        .Some(.SentinelCeramiteArmor)
+    } else if t == "sentinel_visor_gold" || t == "visor_gold" {
+        .Some(.SentinelVisorGold)
+    } else if t == "muzzle_flash_cyan" {
+        .Some(.MuzzleFlashCyan)
+    } else if t == "muzzle_flash_gold" {
+        .Some(.MuzzleFlashGold)
+    } else if t == "plasma_trail" {
+        .Some(.PlasmaTrail)
+    } else if t == "scorch_decal" {
+        .Some(.ScorchDecal)
+    } else {
+        .None
+    }
+}
+
+// =============================================================================
+// Wave 7 Second Playable Biome: Flooded Sunken Crypt OpenPBR Material Recipes
+// Reuses existing 6 paired 512x512 SVT atlas slots (0 VRAM overhead, 0 new PSOs)
+// =============================================================================
+
+/// Flooded dark emerald-teal water-mirror flagstone floor maximizing Hardware Metal RT & SSR reflections.
+pub const OPENPBR_FLOODED_CRYPT_WATER: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WetBasaltCobblestone,
+    svt_asset_id: SVT_MAT_WET_BASALT,
+    albedo: pora_math.Vec3 { x: 0.036f32, y: 0.148f32, z: 0.142f32 },
+    roughness: 0.055f32,
+    metallic: 0.22f32,
+    emissive_color: pora_math.Vec3 { x: 0.03f32, y: 0.22f32, z: 0.20f32 },
+    emissive_strength: 0.04f32,
+    coat_weight: 0.96f32,
+    coat_roughness: 0.03f32,
+    puddle_mask: 1.0f32,
+    puddle_roughness: 0.045f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.86f32,
+}
+
+/// Damp moss-stained greenish-slate Gothic masonry for sunken arches, broken aqueduct columns, & tomb cover.
+pub const OPENPBR_MOSSY_CRYPT_STONE: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WeatheredLimestone,
+    svt_asset_id: SVT_MAT_WEATHERED_LIMESTONE,
+    albedo: pora_math.Vec3 { x: 0.145f32, y: 0.225f32, z: 0.195f32 },
+    roughness: 0.62f32,
+    metallic: 0.02f32,
+    emissive_color: pora_math.VEC3_ZERO,
+    emissive_strength: 0.0f32,
+    coat_weight: 0.34f32,
+    coat_roughness: 0.16f32,
+    puddle_mask: 0.42f32,
+    puddle_roughness: 0.10f32,
+    sheen_weight: 0.08f32,
+    ao_cavity_strength: 0.96f32,
+}
+
+/// Wet mirror-slick blue-black obsidian for the submerged central sanctum dais & cavern monolith spires.
+pub const OPENPBR_SUBMERGED_OBSIDIAN: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .ObsidianMonolith,
+    svt_asset_id: SVT_MAT_WET_BASALT,
+    albedo: pora_math.Vec3 { x: 0.042f32, y: 0.088f32, z: 0.105f32 },
+    roughness: 0.14f32,
+    metallic: 0.42f32,
+    emissive_color: pora_math.VEC3_ZERO,
+    emissive_strength: 0.0f32,
+    coat_weight: 0.72f32,
+    coat_roughness: 0.05f32,
+    puddle_mask: 0.55f32,
+    puddle_roughness: 0.05f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.84f32,
+}
+
+/// Oxidized sea-green verdigris patinated bronze for crypt lantern cages, sanctum halo, & banner poles.
+pub const OPENPBR_VERDIGRIS_BRONZE: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .TarnishedBronze,
+    svt_asset_id: SVT_MAT_TARNISHED_BRONZE,
+    albedo: pora_math.Vec3 { x: 0.24f32, y: 0.56f32, z: 0.48f32 },
+    roughness: 0.34f32,
+    metallic: 0.84f32,
+    emissive_color: pora_math.Vec3 { x: 0.08f32, y: 0.42f32, z: 0.36f32 },
+    emissive_strength: 0.06f32,
+    coat_weight: 0.28f32,
+    coat_roughness: 0.14f32,
+    puddle_mask: 0.20f32,
+    puddle_roughness: 0.12f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.82f32,
+}
+
+/// Glowing pale turquoise-jade bioluminescent crystal cores for `CryptLantern` shrines & sanctum conduit.
+pub const OPENPBR_BIOLUMINESCENT_JADE: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .AetherShard,
+    svt_asset_id: SVT_MAT_CERAMITE_ARMOR,
+    albedo: pora_math.Vec3 { x: 0.14f32, y: 0.96f32, z: 0.76f32 },
+    roughness: 0.09f32,
+    metallic: 0.16f32,
+    emissive_color: pora_math.Vec3 { x: 0.14f32, y: 0.98f32, z: 0.78f32 },
+    emissive_strength: 5.4f32,
+    coat_weight: 0.74f32,
+    coat_roughness: 0.04f32,
+    puddle_mask: 0.0f32,
+    puddle_roughness: 0.06f32,
+    sheen_weight: 0.0f32,
+    ao_cavity_strength: 0.18f32,
+}
+
+/// Spectral azure-teal tattered crypt banners hanging above the flooded nave.
+pub const OPENPBR_SPECTRAL_AZURE_CLOTH: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .RoyalAzureCloth,
+    svt_asset_id: SVT_MAT_CRIMSON_CLOTH,
+    albedo: pora_math.Vec3 { x: 0.10f32, y: 0.42f32, z: 0.56f32 },
+    roughness: 0.76f32,
+    metallic: 0.06f32,
+    emissive_color: pora_math.Vec3 { x: 0.14f32, y: 0.68f32, z: 0.84f32 },
+    emissive_strength: 0.28f32,
+    coat_weight: 0.08f32,
+    coat_roughness: 0.36f32,
+    puddle_mask: 0.12f32,
+    puddle_roughness: 0.24f32,
+    sheen_weight: 0.72f32,
+    ao_cavity_strength: 0.68f32,
+}
+
+/// Damp aquatic emerald-teal cavern reeds & bioluminescent algae blades along flooded stonework.
+pub const OPENPBR_AQUATIC_ALGAE_REED: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WeatheredLimestone,
+    svt_asset_id: SVT_MAT_WEATHERED_LIMESTONE,
+    albedo: pora_math.Vec3 { x: 0.085f32, y: 0.30f32, z: 0.24f32 },
+    roughness: 0.58f32,
+    metallic: 0.02f32,
+    emissive_color: pora_math.Vec3 { x: 0.10f32, y: 0.62f32, z: 0.52f32 },
+    emissive_strength: 0.18f32,
+    coat_weight: 0.24f32,
+    coat_roughness: 0.18f32,
+    puddle_mask: 0.35f32,
+    puddle_roughness: 0.12f32,
+    sheen_weight: 0.14f32,
+    ao_cavity_strength: 0.76f32,
+}
+
+/// Returns `(central_banner_mat, flank_banner_mat)` calibrated for the active biome.
+/// `EdayCourtyard` preserves Wave 5/6 exact Royal Azure + Tattered Crimson cloth.
+pub fn biome_banner_materials(biome: BiomeKind) -> (OpenPbrMaterial, OpenPbrMaterial) {
+    match biome {
+        .EdayCourtyard => (OPENPBR_ROYAL_AZURE_CLOTH, OPENPBR_TATTERED_CRIMSON_CLOTH)
+        .SunkenCrypt => (OPENPBR_BIOLUMINESCENT_JADE, OPENPBR_SPECTRAL_AZURE_CLOTH)
+    }
+}
+
+/// Returns the wind-animated foliage OpenPBR recipe calibrated for the active biome.
+pub fn biome_foliage_material(biome: BiomeKind) -> OpenPbrMaterial {
+    match biome {
+        .EdayCourtyard => OPENPBR_WEATHERED_LIMESTONE
+        .SunkenCrypt => OPENPBR_AQUATIC_ALGAE_REED
+    }
+}
+
+/// Resolves the biome-calibrated default OpenPBR material for any frozen `PrefabKind`.
+pub fn biome_default_prefab_material(biome: BiomeKind, kind: PrefabKind) -> OpenPbrMaterial {
+    if biome == .EdayCourtyard {
+        return kind.default_material()
+    }
+    match kind {
+        .FlutedColumn | .GothicArch | .CoverWall | .PerimeterBattlement => OPENPBR_MOSSY_CRYPT_STONE
+        .OrnateBrazier => OPENPBR_VERDIGRIS_BRONZE
+        .BannerStandard => OPENPBR_VERDIGRIS_BRONZE
+        .RunicObelisk | .CryptLantern => OPENPBR_BIOLUMINESCENT_JADE
+        .SkylineSpire => OPENPBR_SUBMERGED_OBSIDIAN
+        .BlightSwarm => OPENPBR_BLIGHT_CHITIN
+        .MagmaBrute => OPENPBR_MOLTEN_MAGMA
+    }
+}
