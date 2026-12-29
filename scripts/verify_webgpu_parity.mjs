@@ -51,8 +51,11 @@ function startServer() {
           "post_agx_bloom.slang.wgsl",
         ];
         const v4Ready = v4Files.every((f) => fs.existsSync(path.join(ROOT, "out", "shaders", f)));
+        const hasParticles = fs.existsSync(path.join(ROOT, "out", "shaders", "gpu_particles.slang.wgsl"));
+        const v5Ready = v4Ready && hasParticles;
+        const files = v4Ready ? (hasParticles ? [...v4Files, "gpu_particles.slang.wgsl"] : v4Files) : [];
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({ v4Ready, files: v4Ready ? v4Files : [] }));
+        res.end(JSON.stringify({ v4Ready, v5Ready, hasParticles, files }));
         return;
       }
       let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");

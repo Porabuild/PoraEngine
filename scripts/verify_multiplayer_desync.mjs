@@ -118,7 +118,7 @@ async function runHarshNetworkDesyncGate(chromium) {
   const peerAPng = path.join(outDir, "coop_peerA_1080p.png");
   const peerBPng = path.join(outDir, "coop_peerB_1080p.png");
   const diffDir = path.join(outDir, "coop_parity_diff");
-  const hudScreenshot = process.env.PORA_COOP_SCREENSHOT || path.join(outDir, "wave4_coop_webgpu_1080p.png");
+  const hudScreenshot = process.env.PORA_COOP_SCREENSHOT || path.join(outDir, "wave5_eday_coop_1080p.png");
 
   const { child: serverProc, port } = await spawnLobbyServer([
     "--rtt-ms", "120",
@@ -220,6 +220,15 @@ async function runHarshNetworkDesyncGate(chromium) {
     if (snapA.score <= 0 || snapA.kills <= 0 || snapA.score !== snapB.score || snapA.kills !== snapB.kills) {
       throw new Error(`Combat state mismatch: A=(score=${snapA.score},kills=${snapA.kills}) B=(score=${snapB.score},kills=${snapB.kills})`);
     }
+    if (snapA.meshPoolMeshes !== 20 || snapB.meshPoolMeshes !== 20) {
+      throw new Error(`Expected full 20-mesh E-Day pool on both peers: A=${snapA.meshPoolMeshes}, B=${snapB.meshPoolMeshes}`);
+    }
+    if (snapA.instanceCount < 75 || snapA.instanceCount !== snapB.instanceCount) {
+      throw new Error(`Expected >= 75 identical E-Day co-op instances: A=${snapA.instanceCount}, B=${snapB.instanceCount}`);
+    }
+    if (fs.existsSync(path.join(ROOT, "out", "shaders", "arena_pbr.slang.wgsl")) && (!snapA.v4Pipeline || !snapB.v4Pipeline)) {
+      throw new Error(`Expected active multi-pass WebGPU v4/v5 pipeline when out/shaders exists: A=${snapA.v4Pipeline}, B=${snapB.v4Pipeline}`);
+    }
     if (health.stats.dropped <= 0 || health.stats.reordered <= 0) {
       throw new Error(`Impairment proxy did not drop/reorder packets: ${JSON.stringify(health.stats)}`);
     }
@@ -250,6 +259,10 @@ async function runHarshNetworkDesyncGate(chromium) {
     }
     if (diffRun.status !== 0) {
       throw new Error(`Peer-A vs Peer-B uidiff parity failed (exit ${diffRun.status})`);
+    }
+    const diffJson = JSON.parse(diffRun.stdout);
+    if (!diffJson || (diffJson.ref_fg_px ?? 0) < 100000 || (diffJson.after_fg_px ?? 0) < 100000) {
+      throw new Error(`Rendered co-op frame appears blank/black: ref_fg_px=${diffJson?.ref_fg_px}, after_fg_px=${diffJson?.after_fg_px}`);
     }
 
     // Capture full 1920x1080 WebGPU co-op screenshot WITH live Play-With-Friends zero-desync HUD visible!
@@ -319,6 +332,30 @@ async function runWebRtcDataChannelGate(chromium) {
   }
 }
 
+async function runNativeLobbyCrossplayGate() {
+  const { child: serverProc, port } = await spawnLobbyServer(["--seed", "2028"]);
+  try {
+    const run = spawnSync(
+      "blood",
+      ["test", "pora_net_native.tests.native_ws_client_live_lobby_server_crossplay_probe", "--guard"],
+      {
+        cwd: ROOT,
+        encoding: "utf-8",
+        env: { ...process.env, PORA_LIVE_LOBBY_PORT: String(port) },
+      }
+    );
+    if (run.stdout && run.stdout.trim()) console.log(run.stdout.trim());
+    if (run.stderr && run.stderr.trim()) console.error(run.stderr.trim());
+    if (run.status !== 0) {
+      throw new Error(`Native-to-lobby RFC-6455 cross-play test failed (exit ${run.status})`);
+    }
+    const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
+    console.log(`NATIVE_CROSSPLAY_PASS: port=${port} lobby_health=${JSON.stringify(health)}`);
+  } finally {
+    await killChild(serverProc);
+  }
+}
+
 async function main() {
   const wasmPath = path.join(ROOT, "web", "pora_web.wasm");
   if (!fs.existsSync(wasmPath)) {
@@ -326,14 +363,18 @@ async function main() {
   }
   const { chromium } = loadPlaywright();
 
-  console.log("=== 1. Harsh-Network 2-Browser WebGPU Zero-Desync Gate (120ms RTT, 25ms jitter, 15% loss, 15% reorder) ===");
+  console.log("=== 1. Harsh-Network 2-Browser WebGPU E-Day Co-Op Zero-Desync Gate (120ms RTT, 25ms jitter, 15% loss, 15% reorder) ===");
   const res = await runHarshNetworkDesyncGate(chromium);
 
   console.log("=== 2. Direct P2P WebRTC RTCDataChannel (ordered:false, maxRetransmits:0) Signaling Gate ===");
   await runWebRtcDataChannelGate(chromium);
 
+  console.log("=== 3. Native Cross-Play RFC-6455 TCP WebSocket -> Live lobby_server.mjs Gate ===");
+  await runNativeLobbyCrossplayGate();
+
   console.log(
     `=== MULTIPLAYER ZERO-DESYNC GATE PASSED (room=${res.roomCode}, cs=${res.snapA.checksumHex}, ` +
+    `meshes=${res.snapA.meshPoolMeshes}, inst=${res.snapA.instanceCount}, v4=${res.snapA.v4Pipeline}, ` +
     `rollbacks=${res.snapA.rollbacks}/${res.snapB.rollbacks}, dropped=${res.health.stats.dropped}, reordered=${res.health.stats.reordered}) ===`
   );
 }

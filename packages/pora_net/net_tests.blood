@@ -399,3 +399,82 @@ test "ring_wrap_stops_confirmed_frontier_on_dropped_tick_and_hardens_malformed_p
     }
     assert(empty_lc.raycast_rewound(0u32, origin_ray, 10.0f32) is .None)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ws_codec_roundtrip_zero_alloc(payload: [u8], mut frame_buf: [u8], mut out_buf: [u8]) -> u32 {
+    let enc_n = ws_encode_client_binary(payload, 0xA55A_C33Cu32, mut frame_buf)
+    match ws_decode_frame(frame_buf[0u64..enc_n.to_u64()], mut out_buf) {
+        .Frame { fin, opcode, payload_len, consumed } => {
+            if fin && opcode == WS_OP_BINARY && consumed == enc_n && payload_len == payload.len().to_u32() {
+                payload_len
+            } else { 0u32 }
+        }
+        _ => 0u32
+    }
+}
+
+test "rfc6455_ws_codec_handshake_test_vector_zero_alloc_and_fuzz_hardening" {
+    // 1. Exact RFC-6455 §4.2.2 test vector:
+    //    Key "dGhlIHNhbXBsZSBub25jZQ==" -> Accept "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let rfc_key: [u8] = "dGhlIHNhbXBsZSBub25jZQ=="
+    let rfc_expect: [u8] = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let accept_out = Vec.filled<u8>(28u64, 0u8)
+    assert(ws_compute_accept_key(rfc_key, mut accept_out.slice_mut(0u64, 28u64)) == 28u32)
+    for i in 0..28u64 {
+        assert(accept_out[i] == rfc_expect[i])
+    }
+
+    // 2. Full HTTP/1.1 Upgrade request -> key extract -> 101 response -> validation + rejection checks
+    let req_buf = Vec.filled<u8>(512u64, 0u8)
+    let resp_buf = Vec.filled<u8>(512u64, 0u8)
+    let host_b: [u8] = "127.0.0.1"
+    let path_b: [u8] = "/ws"
+    let rlen = ws_build_upgrade_request(host_b, 8080u16, path_b, rfc_key, mut req_buf.slice_mut(0u64, 512u64))
+    assert(rlen > 80u32)
+    let ext_key = Vec.filled<u8>(24u64, 0u8)
+    assert(ws_extract_request_key(req_buf.view_of()[0u64..rlen.to_u64()], mut ext_key.slice_mut(0u64, 24u64)) == 24u32)
+    for i in 0..24u64 { assert(ext_key[i] == rfc_key[i]) }
+
+    let slen = ws_build_upgrade_response(ext_key.view_of(), mut resp_buf.slice_mut(0u64, 512u64))
+    assert(slen > 90u32)
+    assert(ws_parse_upgrade_response(resp_buf.view_of()[0u64..20u64], rfc_expect) is .Incomplete)
+    assert(ws_parse_upgrade_response(resp_buf.view_of()[0u64..slen.to_u64()], rfc_expect) is .Accepted { .. })
+    let bad_accept: [u8] = "XXXXXXXXXXXXXXXXXXXXXXXXXXX="
+    assert(ws_parse_upgrade_response(resp_buf.view_of()[0u64..slen.to_u64()], bad_accept) is .Rejected { code: 400u16 })
+
+    // 3. Zero-alloc masked binary frame encode/decode (short 52B + extended 16-bit 300B)
+    let pay52 = Vec.filled<u8>(52u64, 0x5Au8)
+    let pay300 = Vec.filled<u8>(300u64, 0x3Cu8)
+    let fbuf = Vec.filled<u8>(512u64, 0u8)
+    let obuf = Vec.filled<u8>(512u64, 0u8)
+    assert(ws_codec_roundtrip_zero_alloc(pay52.view_of(), mut fbuf.slice_mut(0u64, 512u64), mut obuf.slice_mut(0u64, 512u64)) == 52u32)
+    assert(obuf[0] == 0x5Au8 && obuf[51] == 0x5Au8)
+    assert(ws_codec_roundtrip_zero_alloc(pay300.view_of(), mut fbuf.slice_mut(0u64, 512u64), mut obuf.slice_mut(0u64, 512u64)) == 300u32)
+    assert(obuf[299] == 0x3Cu8)
+
+    // 4. Fuzz-hardened rejection of RSV bits, fragmented control, reserved opcode, 64-bit length overflow, truncation
+    let bad_rsv: [u8; 4] = [0xC2u8, 0x02u8, 0x01u8, 0x02u8]
+    assert(ws_decode_frame(bad_rsv, mut obuf.slice_mut(0u64, 512u64)) is .Invalid)
+    let bad_frag_ping: [u8; 2] = [0x09u8, 0x00u8]
+    assert(ws_decode_frame(bad_frag_ping, mut obuf.slice_mut(0u64, 512u64)) is .Invalid)
+    let bad_res_op: [u8; 2] = [0x85u8, 0x00u8]
+    assert(ws_decode_frame(bad_res_op, mut obuf.slice_mut(0u64, 512u64)) is .Invalid)
+    let bad_huge64: [u8; 10] = [0x82u8, 0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert(ws_decode_frame(bad_huge64, mut obuf.slice_mut(0u64, 512u64)) is .Invalid)
+    let trunc_frame: [u8; 3] = [0x82u8, 0x08u8, 0xAAu8]
+    assert(ws_decode_frame(trunc_frame, mut obuf.slice_mut(0u64, 512u64)) is .NeedMore)
+
+    // 5. Lobby JSON signaling builder & parser
+    let jbuf = Vec.filled<u8>(128u64, 0u8)
+    let rcode: [u8] = "PRAB-2345"
+    let jn = ws_build_join_room_json(rcode, 2026u32, mut jbuf.slice_mut(0u64, 128u64))
+    assert(jn > 30u32)
+    let srv_msg: [u8] = "{\"type\":\"room_joined\",\"room\":\"PRAB-2345\",\"slot\":1,\"seed\":2026,\"peers\":2}"
+    let ev = ws_parse_lobby_event(srv_msg)
+    assert(ev.kind == .RoomJoined && ev.slot == 1u8 && ev.peers == 2u8 && ev.seed == 2026u32)
+
+    // Untrusted huge integer (> u32::MAX and > u64::MAX) must saturate safely without trapping
+    let huge_msg: [u8] = "{\"type\":\"start_match\",\"seed\":999999999999999999999999999999,\"slot\":99999999999,\"peers\":99999999999}"
+    let ev_huge = ws_parse_lobby_event(huge_msg)
+    assert(ev_huge.kind == .StartMatch && ev_huge.seed == std.u32.MAX && ev_huge.slot == 255u8 && ev_huge.peers == 255u8)
+}
