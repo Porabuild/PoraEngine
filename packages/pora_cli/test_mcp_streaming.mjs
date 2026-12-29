@@ -70,12 +70,12 @@ async function run() {
   try {
     // 1. Request #1 replies IMMEDIATELY while stdin stays open (proves EOF deadlock is fixed)
     const r1 = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    if (r1.msg.result?.protocolVersion !== "2025-03-26" || r1.msg.result?.serverInfo?.version !== "0.8.0") {
+    if (r1.msg.result?.protocolVersion !== "2025-03-26" || r1.msg.result?.serverInfo?.version !== "0.9.0") {
       throw new Error("Unexpected initialize result: " + JSON.stringify(r1.msg));
     }
-    console.log(`[1] initialize (${r1.ms}ms): ok v0.8.0 (stdin still open)`);
+    console.log(`[1] initialize (${r1.ms}ms): ok v0.9.0 (stdin still open)`);
 
-    // 2. Request #2 on SAME open pipe -> verify all 18 tools registered
+    // 2. Request #2 on SAME open pipe -> verify all 20 tools registered
     const r2 = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const names = r2.msg.result.tools.map((t) => t.name);
     const expected = [
@@ -97,14 +97,16 @@ async function run() {
       "pora_spawn_prefab",
       "pora_export_scene",
       "pora_zoom_audit",
+      "pora_arpg_inspect",
+      "pora_arpg_action",
     ];
     for (const reqTool of expected) {
       if (!names.includes(reqTool)) {
         throw new Error(`Missing expected MCP tool: ${reqTool} (got: ${names.join(", ")})`);
       }
     }
-    if (names.length !== 18) {
-      throw new Error(`Expected exactly 18 MCP tools, got ${names.length}: ${names.join(", ")}`);
+    if (names.length !== 20) {
+      throw new Error(`Expected exactly 20 MCP tools, got ${names.length}: ${names.join(", ")}`);
     }
     console.log(`[2] tools/list (${r2.ms}ms): all ${names.length} tools verified`);
 
@@ -566,13 +568,83 @@ async function run() {
     }
     console.log(`[32] pora_zoom_audit 1m->500m (${r32.ms}ms): src=${za.telemetry_source} near=${za.near_tris} peak=${za.peak_tris}@${za.peak_dist_m.toFixed(1)}m far=${za.far_tris} sw_peak=${za.sw_clusters_peak} hw_peak=${za.hw_clusters_peak} pso=${za.pso_compiles} nb_svt=${za.nb_svt_vram_kb}KB motion=${za.motion_status}(stutter=${za.stutter_frames},teleports=${za.teleport_count})`);
 
+    // 33..37: Wave 9 MCP Tools #19–#20 — `pora_arpg_inspect` & `pora_arpg_action`
+    const r33 = await rpc({
+      jsonrpc: "2.0", id: 33, method: "tools/call",
+      params: { name: "pora_arpg_inspect", arguments: { ticks: 5, player_id: 0 } },
+    });
+    const ai0 = r33.msg.result.structuredContent;
+    if (!ai0.ok || ai0.location !== "ashen_highlands" || ai0.tick !== 5 || ai0.hero?.weapon !== "greatsword" || !ai0.checksum?.startsWith("0x") || ai0.hero?.foot_ik_err_m > 0.001) {
+      throw new Error("pora_arpg_inspect initial failed: " + JSON.stringify(ai0));
+    }
+
+    const r34 = await rpc({
+      jsonrpc: "2.0", id: 34, method: "tools/call",
+      params: { name: "pora_arpg_action", arguments: { action: "swap_weapon", arg: "staff", aim_yaw_deg: 45, aim_dist_m: 8.5, ticks: 2 } },
+    });
+    const aaSw = r34.msg.result.structuredContent;
+    if (!aaSw.ok || aaSw.state?.hero?.weapon !== "staff" || aaSw.state?.hero?.weapon_kind !== 2 || aaSw.state?.tick !== 7) {
+      throw new Error("pora_arpg_action swap_weapon failed: " + JSON.stringify(aaSw));
+    }
+
+    const r35 = await rpc({
+      jsonrpc: "2.0", id: 35, method: "tools/call",
+      params: { name: "pora_arpg_action", arguments: { action: "switch_location", arg: "sunken_mire", ticks: 1 } },
+    });
+    const aaLoc = r35.msg.result.structuredContent;
+    if (!aaLoc.ok || aaLoc.state?.location !== "sunken_mire" || aaLoc.state?.biome_id !== 1 || aaLoc.state?.hero?.foot_ik_err_m > 0.001) {
+      throw new Error("pora_arpg_action switch_location failed: " + JSON.stringify(aaLoc));
+    }
+
+    const r36 = await rpc({
+      jsonrpc: "2.0", id: 36, method: "tools/call",
+      params: { name: "pora_arpg_action", arguments: { action: "spawn_loot", arg: "legendary", ticks: 1 } },
+    });
+    const aaLoot = r36.msg.result.structuredContent;
+    if (!aaLoot.ok || aaLoot.state?.ground_loot_count !== 1 || aaLoot.state?.ground_loot?.[0]?.rarity !== "legendary" || !(aaLoot.spawned_item_id > 0)) {
+      throw new Error("pora_arpg_action spawn_loot failed: " + JSON.stringify(aaLoot));
+    }
+
+    const r37a = await rpc({
+      jsonrpc: "2.0", id: 371, method: "tools/call",
+      params: { name: "pora_arpg_action", arguments: { action: "cast_skill", arg: "frost_nova", ticks: 1 } },
+    });
+    const r37b = await rpc({
+      jsonrpc: "2.0", id: 372, method: "tools/call",
+      params: { name: "pora_arpg_action", arguments: { action: "alloc_stat", arg: "int", ticks: 1 } },
+    });
+    const r37c = await rpc({
+      jsonrpc: "2.0", id: 373, method: "tools/call",
+      params: { name: "pora_arpg_action", arguments: { action: "unlock_node", arg: 0, ticks: 1 } },
+    });
+    const r37d = await rpc({
+      jsonrpc: "2.0", id: 374, method: "tools/call",
+      params: { name: "pora_arpg_action", arguments: { action: "equip", arg: 0, ticks: 1 } },
+    });
+    const r37Bad = await rpc({
+      jsonrpc: "2.0", id: 375, method: "tools/call",
+      params: { name: "pora_arpg_action", arguments: { action: "bogus_op" } },
+    });
+    if (!r37a.msg.result.structuredContent.ok || !r37b.msg.result.structuredContent.ok || !r37c.msg.result.structuredContent.ok || !r37d.msg.result.structuredContent.ok || r37Bad.msg.result.structuredContent.ok !== false) {
+      throw new Error("pora_arpg_action commands or negative validation failed!");
+    }
+    const r38 = await rpc({
+      jsonrpc: "2.0", id: 38, method: "tools/call",
+      params: { name: "pora_arpg_inspect", arguments: { ticks: 0, player_id: 0 } },
+    });
+    const aiEnd = r38.msg.result.structuredContent;
+    if (!aiEnd.ok || aiEnd.location !== "sunken_mire" || aiEnd.hero?.weapon !== "staff" || aiEnd.ground_loot_count !== 1 || aiEnd.checksum === ai0.checksum) {
+      throw new Error("pora_arpg_inspect persistence check failed: " + JSON.stringify(aiEnd));
+    }
+    console.log(`[33-38] pora_arpg_inspect & pora_arpg_action (swap/switch/loot/cast/stat/node/equip/neg): ok loc=${aiEnd.location} weapon=${aiEnd.hero.weapon} loot=${aiEnd.ground_loot_count} cs=${aiEnd.checksum}`);
+
     // Close stdin cleanly and confirm graceful exit code 0
     proc.stdin.end();
     const exitCode = await new Promise((resolve) => proc.on("close", resolve));
     if (exitCode !== 0) {
       throw new Error(`pora mcp exited with code ${exitCode}; stderr=${stderrBuf}`);
     }
-    console.log("ALL 32 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 18 TOOLS + WAVE 8 NANITE ZOOM AUDIT) PASSED (exit=0)!");
+    console.log("ALL 38 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 20 TOOLS + WAVE 9 ARPG SESSION) PASSED (exit=0)!");
   } catch (err) {
     proc.kill("SIGKILL");
     throw err;

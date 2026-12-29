@@ -250,12 +250,23 @@ pub fn parse_zoom_audit_args(args: [str]) -> ZoomAuditConfig {
             cfg.mode = (try std.text.from_utf8_slice(tb[7u64..tb.len()])).ok() ?? cfg.mode
             i += 1u64; continue
         }
-        if tok == "--biome" && i + 1u64 < args.len() {
+        if (tok == "--biome" || tok == "--location") && i + 1u64 < args.len() {
             cfg.biome = args[i + 1u64].clone(); i += 2u64; continue
         }
         if tok.starts_with("--biome=") {
             let tb: [u8] = tok
             cfg.biome = (try std.text.from_utf8_slice(tb[8u64..tb.len()])).ok() ?? cfg.biome
+            i += 1u64; continue
+        }
+        if tok.starts_with("--location=") {
+            let tb: [u8] = tok
+            cfg.biome = (try std.text.from_utf8_slice(tb[11u64..tb.len()])).ok() ?? cfg.biome
+            i += 1u64; continue
+        }
+        if tok == "--weapon" && i + 1u64 < args.len() {
+            i += 2u64; continue
+        }
+        if tok.starts_with("--weapon=") {
             i += 1u64; continue
         }
         if (tok == "--preset" || tok == "--quality") && i + 1u64 < args.len() {

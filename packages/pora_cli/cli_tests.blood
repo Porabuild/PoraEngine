@@ -156,7 +156,7 @@ test "net_inspect_verifies_zero_desync_checksum_match_under_jitter_and_loss" {
     assert(bad.contains("\"ok\":false"))
 }
 
-test "streaming_mcp_stdio_handles_multi_request_session_lists_18_tools_and_persists_level_and_undo" {
+test "streaming_mcp_stdio_handles_multi_request_session_lists_20_tools_and_persists_level_and_undo" {
     provide {
         std.sys.Host,
         pora_metal.NativeMetal,
@@ -179,13 +179,15 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_18_tools_and_persi
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_spawn_prefab\",\"arguments\":{\"kind\":\"fluted_column\",\"x\":99.0,\"z\":0.0}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_export_scene\",\"arguments\":{}}}\n")
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_scene_mutate\",\"arguments\":{\"action\":\"undo\"}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_arpg_inspect\",\"arguments\":{\"ticks\":2}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_arpg_action\",\"arguments\":{\"action\":\"swap_weapon\",\"arg\":\"hammer\",\"ticks\":1}}}\n")
             pora_cli.run_mcp_stdio()
             let out = std.sys.Stdio.Capture.stdout_text()?
             let lines = out.trim().lines()
-            assert(lines.len() == 12u64)
+            assert(lines.len() == 14u64)
             assert(lines[0].contains("\"protocolVersion\":\"2025-03-26\""))
-            assert(lines[0].contains("\"version\":\"0.8.0\""))
-            // All 18 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5 + 3 Wave 7 + 1 Wave 8)
+            assert(lines[0].contains("\"version\":\"0.9.0\""))
+            // All 20 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5 + 3 Wave 7 + 1 Wave 8 + 2 Wave 9)
             assert(lines[1].contains("\"pora_scene_lint\""))
             assert(lines[1].contains("\"pora_streaming_stats\""))
             assert(lines[1].contains("\"pora_perf_report\""))
@@ -199,6 +201,8 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_18_tools_and_persi
             assert(lines[1].contains("\"pora_spawn_prefab\""))
             assert(lines[1].contains("\"pora_export_scene\""))
             assert(lines[1].contains("\"pora_zoom_audit\""))
+            assert(lines[1].contains("\"pora_arpg_inspect\""))
+            assert(lines[1].contains("\"pora_arpg_action\""))
             // Spatial query tool call succeeded
             assert(lines[2].contains("\"id\":3") && lines[2].contains("\"ok\":true") && lines[2].contains("destructible"))
             // Persistent scene mutation -> push 1 -> push 2 -> undo restores BloodEclipse + cover mask 3!
@@ -216,6 +220,9 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_18_tools_and_persi
             assert(lines[10].contains("\"id\":11") && lines[10].contains("level_spec") && lines[10].contains("sunken_crypt") && lines[10].contains("crypt_lantern"))
             // Wave 7: unified undo removes the spawned crypt_lantern cleanly
             assert(lines[11].contains("\"id\":12") && lines[11].contains("undone\\\":true") && lines[11].contains("placement_count\\\":0"))
+            // Wave 9: persistent ARPG inspect + swap_weapon action
+            assert(lines[12].contains("\"id\":13") && lines[12].contains("ashen_highlands") && lines[12].contains("greatsword"))
+            assert(lines[13].contains("\"id\":14") && lines[13].contains("swap_weapon") && lines[13].contains("hammer"))
         }
     }
 }
@@ -499,5 +506,35 @@ test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_ke
             }
         }
         assert(active_chunks >= 8u32)
+    }
+}
+
+test "wave9_cli_location_weapon_flags_and_mcp_arpg_tools" {
+    let pc = pora_cli.parse_play_args(["1920", "1080", "5", "beauty", "--location", "sunken_mire", "--weapon", "staff"])
+    assert(pc.biome == "sunken_mire" && pc.weapon == "staff")
+    assert(pora_cli.parse_location_any(pc.biome) == .Some(pora_math.BIOME_SUNKEN_MIRE))
+    assert(pora_cli.parse_weapon_any(pc.weapon) == .Some(pora_rpg.WEAPON_ARCANE_STAFF))
+
+    let rc = pora_cli.parse_render_args(["out/t.png", "--location=ashen_highlands", "--weapon=hammer"])
+    assert(rc.biome == "ashen_highlands" && rc.weapon == "hammer")
+
+    let sess = pora_cli.McpArpgSession.new()
+    let ins0 = pora_cli.run_arpg_inspect_json(mut sess, 0u64, false, "", 0u8)
+    assert(ins0.contains("\"ok\":true") && ins0.contains("\"location\":\"ashen_highlands\"") && ins0.contains("\"weapon\":\"greatsword\""))
+    let history = pora_scene.SceneMutationHistory.new()
+    let ls = pora_cli.McpLevelSession.new()
+    provide { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
+        let req_sw = pora_cli.ArpgActionRequest.empty("swap_weapon")
+        req_sw.arg_str = "daggers"
+        let r_sw = pora_cli.run_arpg_action_json(mut sess, mut ls, history, req_sw)
+        assert(r_sw.contains("\"ok\":true") && r_sw.contains("\"weapon\":\"daggers\""))
+        let req_loc = pora_cli.ArpgActionRequest.empty("switch_location")
+        req_loc.arg_str = "sunken_mire"
+        let r_loc = pora_cli.run_arpg_action_json(mut sess, mut ls, history, req_loc)
+        assert(r_loc.contains("\"ok\":true") && r_loc.contains("\"location\":\"sunken_mire\""))
+        let req_lt = pora_cli.ArpgActionRequest.empty("spawn_loot")
+        req_lt.arg_str = "legendary"
+        let r_lt = pora_cli.run_arpg_action_json(mut sess, mut ls, history, req_lt)
+        assert(r_lt.contains("\"ok\":true") && r_lt.contains("\"ground_loot_count\":1") && r_lt.contains("\"rarity\":\"legendary\""))
     }
 }
