@@ -175,14 +175,15 @@ priv fn svt_copy_u8_impl(svt_h: u64, kind: u32, mut out: [u8]) -> u32 {
 }
 
 priv fn rgb565_at(phys: [u8], o: u64) -> u32 {
-    ((phys[o].to_u32() & 0xF8u32) << 8u32) | ((phys[o + 1u64].to_u32() & 0xFCu32) << 3u32) | (phys[o + 2u64].to_u32() >> 3u32)
+    let r = (phys[o].to_u32() * 31u32 + 127u32) / 255u32
+    let g = (phys[o + 1u64].to_u32() * 63u32 + 127u32) / 255u32
+    let b = (phys[o + 2u64].to_u32() * 31u32 + 127u32) / 255u32
+    ((r & 0x1Fu32) << 11u32) | ((g & 0x3Fu32) << 5u32) | (b & 0x1Fu32)
 }
 
 /// Compact pure-integer 8:1 Neural-Block SVT (`NB-SVT`) 4x4 block encoder (`4 u32 = 16 B` per block = `1 B/texel`
-/// for all 8 PBR channels, bit-exact with `decode_nb_svt_block` in `shaders/pora_common.slang`).
-/// Samples `(albedo, roughness, normal.xy, cavity, wear)` jointly at the dark (`min_o`, `w=0`) and bright
-/// (`max_o`, `w=1`) luminance endpoints so anti-correlated PBR channels (e.g. rough dark crevices vs glossy
-/// worn edges) decode accurately while keeping WASM32 code size minimal.
+/// for all 8 PBR channels, bit-exact with `pora_cli.encode_nb_svt_from_svt_atlas` & `decode_nb_svt_block` in
+/// `shaders/pora_common.slang` for 0-variance Metal/Vulkan/DX12/WebGPU parity).
 priv fn encode_svt_to_nb_blocks_u32(a: pora_assets.SvtGpuAtlas, mut out: [u32]) -> u32 {
     let w = a.cfg.atlas_width.to_u64()
     let h = a.cfg.atlas_height.to_u64()
@@ -197,13 +198,15 @@ priv fn encode_svt_to_nb_blocks_u32(a: pora_assets.SvtGpuAtlas, mut out: [u32]) 
     let tile_blks = std.num.max(1u64, a.cfg.tile_px.to_u64() >> 2u64)
     let tile_cols = std.num.max(1u64, bw / tile_blks)
 
+    let lums = [0u32; 16]
     for by in 0..bh {
         for bx in 0..bw {
-            let min_l = 0xFFFFu32; let max_l = 0u32
+            let min_l = 0xFFFF_FFFFu32; let max_l = 0u32
             let min_o = 0u64; let max_o = 0u64
             for ti in 0..16u64 {
                 let o = ((by * 4u64 + (ti >> 2u64)) * w + bx * 4u64 + (ti & 3u64)) * 4u64
-                let lum = phys[o].to_u32() + (phys[o + 1u64].to_u32() << 1u32) + phys[o + 2u64].to_u32()
+                let lum = phys[o].to_u32() * 77u32 + phys[o + 1u64].to_u32() * 150u32 + phys[o + 2u64].to_u32() * 29u32
+                lums[ti] = lum
                 if lum < min_l { min_l = lum; min_o = o }
                 if lum >= max_l { max_l = lum; max_o = o }
             }
@@ -211,9 +214,7 @@ priv fn encode_svt_to_nb_blocks_u32(a: pora_assets.SvtGpuAtlas, mut out: [u32]) 
             let w2 = 0u32
             if span > 0u32 {
                 for ti in 0..16u64 {
-                    let o = ((by * 4u64 + (ti >> 2u64)) * w + bx * 4u64 + (ti & 3u64)) * 4u64
-                    let lum = phys[o].to_u32() + (phys[o + 1u64].to_u32() << 1u32) + phys[o + 2u64].to_u32()
-                    let q = std.num.min(3u32, ((lum - min_l) * 3u32 + (span >> 1u32)) / span)
+                    let q = std.num.min(3u32, ((lums[ti] - min_l) * 3u32 + (span >> 1u32)) / span)
                     w2 = w2 | (q << (ti.to_u32() * 2u32))
                 }
             }
@@ -237,18 +238,37 @@ priv fn encode_svt_to_nb_blocks_u32(a: pora_assets.SvtGpuAtlas, mut out: [u32]) 
     total.to_u32()
 }
 
+/// Writes the exact 6 canonical E-Day / Sunken Crypt material `NbSvtWeightsGpu` slots + 10
+/// `NbSvtWeightsGpu.neutral()` slots (`16 x 64 B = 1,024 B`) + `uint4 atlas_dims` (`16 B`)
+/// bit-for-bit identical to `pora_cli.build_nb_svt_material_weights()` via compact 84-byte centi-units
+/// (`k.to_f32() / 100.0f32` is exact IEEE-754 binary32 for all `k in 0..100`).
 priv fn copy_nb_svt_weights_ubo_u32(a: pora_assets.SvtGpuAtlas, mut out: [u32]) -> u32 {
     if out.len() < 256u64 { return 0u32 }
-    // Bit-exact IEEE-754 f32 words of `NbSvtWeightsGpu.neutral()` (16 x 64B = 1024B)
-    let nw: [u32; 16] = [
-        0x3DA3_D70Au32, 0x3D75_C28Fu32, 0x3DA3_D70Au32, 0x3DA3_D70Au32,
-        0u32, 0u32, 0u32, 0u32,
-        0x3E0F_5C29u32, 0x3E75_C28Fu32, 0x3DF5_C28Fu32, 0x3F57_0A3Du32,
-        0x3F1E_B852u32, 0x3F14_7AE1u32, 0x3F05_1EB8u32, 0x3ED7_0A3Du32,
+    let mats: [u8; 84] = [
+        // 0: Wet basalt cobblestone
+         7u8,  8u8,  9u8,  8u8,  11u8, 20u8, 13u8, 86u8,  46u8, 48u8, 52u8, 24u8,
+        // 1: Weathered cathedral limestone
+         8u8,  6u8,  8u8,  7u8,  14u8, 25u8, 12u8, 88u8,  66u8, 62u8, 55u8, 56u8,
+        // 2: Tarnished bronze / verdigris
+         9u8,  7u8,  8u8,  9u8,  14u8, 34u8, 28u8, 78u8,  78u8, 62u8, 36u8, 22u8,
+        // 3: Dark ceramite armor
+         6u8,  7u8,  6u8,  9u8,   8u8,  9u8, 11u8, 72u8,  68u8, 71u8, 76u8, 20u8,
+        // 4: Molten magma crust
+        10u8,  8u8,  9u8,  8u8,  10u8,  7u8,  6u8, 90u8,  94u8, 42u8, 10u8, 32u8,
+        // 5: Crimson heraldic cloth
+         7u8,  5u8,  7u8,  6u8,  18u8,  5u8,  5u8, 92u8,  74u8, 56u8, 28u8, 68u8,
+        // 6..15: `NbSvtWeightsGpu.neutral()`
+         8u8,  6u8,  8u8,  8u8,  14u8, 24u8, 12u8, 84u8,  62u8, 58u8, 52u8, 42u8,
     ]
     for i in 0..16u64 {
+        let m = if i < 6u64 { i * 12u64 } else { 72u64 }
         let base = i * 16u64
-        for j in 0..16u64 { out[base + j] = nw[j] }
+        for j in 0..4u64 {
+            out[base + j] = (mats[m + j].to_f32() / 100.0f32).to_bits()
+            out[base + 4u64 + j] = 0u32
+            out[base + 8u64 + j] = (mats[m + 4u64 + j].to_f32() / 100.0f32).to_bits()
+            out[base + 12u64 + j] = (mats[m + 8u64 + j].to_f32() / 100.0f32).to_bits()
+        }
     }
     if out.len() >= 260u64 {
         out[256] = a.cfg.atlas_width / 4u32

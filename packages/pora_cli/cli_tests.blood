@@ -382,6 +382,10 @@ test "wave8_nb_svt_encoder_prev_instances_and_zoom_audit_args" {
     assert(nb.blocks_w == 128u32 && nb.blocks_h == 128u32)
     assert(nb.blocks.len() == 16384u64 && nb.weights.len() == 16u64)
     assert(nb.vram_kb == 257u32) // 256 KB blocks + 1 KB micro-MLP weights = 7.97x reduction vs 2048 KB raw!
+    // Verify bit-exact parity of material slots 0, 4 & neutral 6..15 against WASM centi-unit table (`k/100`)
+    assert(std.simd.f32x4.to_array(nb.weights[0].layer0_scale)[0].to_bits() == (7.0f32 / 100.0f32).to_bits())
+    assert(std.simd.f32x4.to_array(nb.weights[4].wear_tint_rough)[0].to_bits() == (94.0f32 / 100.0f32).to_bits())
+    assert(std.simd.f32x4.to_array(nb.weights[6].wear_tint_rough)[3].to_bits() == (42.0f32 / 100.0f32).to_bits())
 
     let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 16u32)
     if move g_res is .Ok(g) {

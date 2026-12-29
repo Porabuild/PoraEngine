@@ -261,6 +261,12 @@ test "web bridge Wave 8 Nanite DAG, 8:1 NB-SVT block/weights export, and diagnos
     let w_ubo = Vec.filled<u32>(260u64, 0u32)
     assert pora_web.pora_web_copy_nb_svt_weights(svt, mut w_ubo.slice_mut(0u64, 260u64)) == 16u32
     assert w_ubo[256] == 128u32 && w_ubo[257] == 128u32 && w_ubo[258] == 16u32 && w_ubo[259] == 1u32
+    // Bit-exact 6-material + 10-neutral `NbSvtWeightsGpu` parity check vs `pora_cli.build_nb_svt_material_weights`
+    assert w_ubo[0] == (0.07f32).to_bits() && w_ubo[8] == (0.11f32).to_bits() && w_ubo[15] == (0.24f32).to_bits()
+    assert w_ubo[4 * 16 + 0] == (0.10f32).to_bits() && w_ubo[4 * 16 + 12] == (0.94f32).to_bits()
+    let neutral_s = std.simd.f32x4.to_array(pora_rhi.NbSvtWeightsGpu.neutral().layer0_scale)
+    let neutral_w = std.simd.f32x4.to_array(pora_rhi.NbSvtWeightsGpu.neutral().wear_tint_rough)
+    assert w_ubo[6 * 16 + 0] == neutral_s[0].to_bits() && w_ubo[15 * 16 + 15] == neutral_w[3].to_bits()
     assert pora_web.pora_web_free(svt, 3u32) == 1u32
 
     // 4. Verify multiplexed co-op create/extract/metrics/pack_u8 paths work identically to native wrappers

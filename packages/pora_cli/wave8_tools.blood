@@ -294,7 +294,6 @@ priv fn evaluate_zoom_dag_cut(
     g: pora_game_survivors.ArenaGame,
     eye: pora_math.Vec3,
     target: pora_math.Vec3,
-    vp: pora_math.Mat4,
     proj_y: f32,
 ) -> (u32, u32, u32) {
     let sw_cnt: u32 = 0u32
@@ -350,21 +349,9 @@ priv fn evaluate_zoom_dag_cut(
         return (sw_cnt, hw_cnt, tri_cnt)
     }
 
-    // Fallback prior to Phase 8.5 cooked pool DAGs: evaluate live `ArenaGame.monument_dag`
-    // continuous DAG cut across the zoom axis so monotonic scaling & SW/HW split remain real.
+    // Analytic DAG cut over `ArenaGame.monument_dag` ONLY when GPU VisBuffer is not yet active
+    // (never substituted when GPU sets `PORA_FLAG_NANITE_VISBUF`).
     let dag = g.monument_dag
-    let cmds = Vec.with_capacity<pora_geometry.IndirectClusterCmd>(dag.clusters.len())
-    let _ = pora_geometry.select_and_cull_clusters(
-        dag,
-        100u32,
-        target,
-        eye,
-        vp,
-        proj_y,
-        1.0f32,
-        g.monument_hiz,
-        mut cmds,
-    )
     for i in 0..dag.clusters.len() {
         let c = dag.clusters[i]
         let wc = c.center.add(target)
@@ -468,6 +455,7 @@ pub fn run_zoom_audit_json(
             let total_pso_compiles: u32 = 0u32
             let reported_nb_kb: u32 = 0u32
             let reported_mt: u32 = 0u32
+            let gpu_nanite_active = false
 
             let near_tris: u32 = 0u32
             let far_tris: u32 = 0u32
@@ -500,6 +488,9 @@ pub fn run_zoom_audit_json(
                     used_backend = wres.backend
                     gpu_name = wres.gpu
                     init_pso_compiles = wres.stats.pso_compiles
+                    if (wres.stats.render_flags & pora_rhi.PORA_FLAG_NANITE_VISBUF) != 0u32 {
+                        gpu_nanite_active = true
+                    }
                     if wres.stats.nb_svt_vram_kb > 0u32 { reported_nb_kb = wres.stats.nb_svt_vram_kb }
                     if wres.stats.mt_worker_threads > 0u32 { reported_mt = wres.stats.mt_worker_threads }
                     let _ = (try std.sys.Fs.remove(warm_path)).is_ok()
@@ -538,6 +529,7 @@ pub fn run_zoom_audit_json(
                 let st_sw: u32 = 0u32
                 let st_hw: u32 = 0u32
                 let st_tris: u32 = 0u32
+                let frame_gpu_nanite = false
 
                 if gpu_available {
                     match render_extracted_frame_ex(g, w, h, fp, cfg.backend, false, prev_insts.view_of()) {
@@ -548,6 +540,8 @@ pub fn run_zoom_audit_json(
                             total_gpu_us += frame_gpu_us
                             gpu_frames += 1u64
                             total_pso_compiles += res.stats.pso_compiles
+                            frame_gpu_nanite = (res.stats.render_flags & pora_rhi.PORA_FLAG_NANITE_VISBUF) != 0u32
+                            if frame_gpu_nanite { gpu_nanite_active = true }
                             st_sw = res.stats.nanite_sw_clusters
                             st_hw = res.stats.nanite_hw_clusters
                             st_tris = res.stats.nanite_tris_drawn
@@ -561,10 +555,13 @@ pub fn run_zoom_audit_json(
                     }
                 }
 
-                let (dag_sw, dag_hw, dag_tris) = evaluate_zoom_dag_cut(g, eye, center_target, vp, proj_y)
-                let frame_sw = if st_sw > 0u32 || st_hw > 0u32 { st_sw } else { dag_sw }
-                let frame_hw = if st_sw > 0u32 || st_hw > 0u32 { st_hw } else { dag_hw }
-                let frame_tris = if st_tris > 0u32 { st_tris } else { dag_tris }
+                // Law #0: NEVER substitute CPU analytic DAG counts when GPU Nanite VisBuffer is active!
+                // If GPU sets `PORA_FLAG_NANITE_VISBUF` and reports 0 clusters/tris, the audit MUST fail.
+                let (frame_sw, frame_hw, frame_tris) = if frame_gpu_nanite || gpu_nanite_active {
+                    (st_sw, st_hw, st_tris)
+                } else {
+                    evaluate_zoom_dag_cut(g, eye, center_target, proj_y)
+                }
 
                 if fi == 0u64 {
                     near_tris = frame_tris
@@ -623,13 +620,15 @@ pub fn run_zoom_audit_json(
             }
 
             let sweep_s = sweep_json.into_str_lossy()
-            let all_ok = monotonic_tri_drop
+            let telemetry_source = if gpu_nanite_active { "gpu_visbuf" } else { "cpu_dag_analytic" }
+            let all_ok = near_tris > 0u32
+                && monotonic_tri_drop
                 && discrete_lod_jumps == 0u32
                 && total_pso_compiles == 0u32
                 && hybrid_sw_hw_active
                 && motion_ok
 
-            "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"mt_worker_threads\":$final_mt,\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
+            "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"mt_worker_threads\":$final_mt,\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
         }
     }
 }

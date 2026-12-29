@@ -203,7 +203,7 @@ function uploadWasmMeshPool(device, ex) {
     ? (ex.blood_alloc(Math.max(1, nVerts) * 8 * 4, 16) >>> 0)
     : 0;
   const ncPtr = nNaniteClusters > 0 && typeof ex.pora_web_copy_nanite_clusters === "function"
-    ? (ex.blood_alloc(nNaniteClusters * 20 * 4, 16) >>> 0)
+    ? (ex.blood_alloc(nNaniteClusters * 24 * 4, 16) >>> 0)
     : 0;
   const ntPtr = nNaniteTris > 0 && typeof ex.pora_web_copy_nanite_tris === "function"
     ? (ex.blood_alloc(nNaniteTris * 4, 16) >>> 0)
@@ -217,7 +217,7 @@ function uploadWasmMeshPool(device, ex) {
     ? (ex.pora_web_copy_skin_weights(poolH, swPtr, nVerts * 8) >>> 0)
     : 0;
   const naniteClusterCopied = ncPtr !== 0
-    ? (ex.pora_web_copy_nanite_clusters(poolH, ncPtr, nNaniteClusters * 20) >>> 0)
+    ? (ex.pora_web_copy_nanite_clusters(poolH, ncPtr, nNaniteClusters * 24) >>> 0)
     : 0;
   const naniteTriCopied = ntPtr !== 0
     ? (ex.pora_web_copy_nanite_tris(poolH, ntPtr, nNaniteTris) >>> 0)
@@ -256,12 +256,13 @@ function uploadWasmMeshPool(device, ex) {
   });
   device.queue.writeBuffer(clusterBuf, 0, clustersF32);
 
+  // Frozen `NaniteClusterGpu` stride is 96 B = 24 u32s (`docs/WAVE8_ABI_CONTRACT.md` §1.1)
   const naniteClusterBuf = device.createBuffer({
-    size: Math.max(80, Math.max(1, naniteClusterCopied) * 80),
+    size: Math.max(96, Math.max(1, naniteClusterCopied) * 96),
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
   if (naniteClusterCopied > 0) {
-    device.queue.writeBuffer(naniteClusterBuf, 0, new Uint32Array(mem, ncPtr, naniteClusterCopied * 20));
+    device.queue.writeBuffer(naniteClusterBuf, 0, new Uint32Array(mem, ncPtr, naniteClusterCopied * 24));
   }
 
   const nanitePackedTriBuf = device.createBuffer({
@@ -936,7 +937,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       );
       let hasWave8Pipeline = false;
       let naniteCullUniformBuf = null, naniteInstBuf = null, nanitePrevInstBuf = null;
-      let visTasksBuf = null, queuesPackedBuf = null, countersAndArgsBuf = null;
+      let visTasksBuf = null, queuesPackedBuf = null, countersAndArgsBuf = null, naniteIndirectArgsBuf = null;
       let naniteCullBgl = null, naniteCullPso = null;
       let naniteSkinBgl = null, naniteSkinPso = null, naniteSkinBg = null;
       let naniteSwClearBgl = null, naniteSwClearPso = null;
@@ -964,7 +965,13 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           queuesPackedBuf = device.createBuffer({ size: MAX_NANITE_VIS_CLUSTERS * 2 * 4, usage: GPUBufferUsage.STORAGE });
           countersAndArgsBuf = device.createBuffer({
             size: 4096 * 4,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+          });
+          // Dedicated indirect-args staging buffer (40 B = u32[5..14]: Skin @0, HW @12, SW @28)
+          // avoids WebGPU §22.2 read/write usage conflict with `countersAndArgsBuf` in `nanite_skin_verts_cs`.
+          naniteIndirectArgsBuf = device.createBuffer({
+            size: 40,
+            usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
           });
           if (!svtAtlas?.nbSvtBlocksBuf) {
             fallbackNbBlocksBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -1870,17 +1877,23 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
 
             // Clear indirect counters & args buffer to zero
             enc.clearBuffer(countersAndArgsBuf, 0, 4096 * 4);
+            enc.clearBuffer(naniteIndirectArgsBuf, 0, 40);
 
-            // Pass N0: Nanite Continuous DAG Cut Cull + Pre-Skinning
+            // Pass N0a: Nanite Continuous DAG Cut Cull -> copy indirect args [5..14] -> Pass N0b: Pre-Skinning
             if (totalPairs > 0) {
               const cn0 = enc.beginComputePass();
               cn0.setPipeline(naniteCullPso);
               cn0.setBindGroup(0, naniteCullBg);
               cn0.dispatchWorkgroups(Math.ceil(totalPairs / 64), 1, 1);
-              cn0.setPipeline(naniteSkinPso);
-              cn0.setBindGroup(0, naniteSkinBg);
-              cn0.dispatchWorkgroupsIndirect(countersAndArgsBuf, 20);
               cn0.end();
+
+              enc.copyBufferToBuffer(countersAndArgsBuf, 20, naniteIndirectArgsBuf, 0, 40);
+
+              const cn0b = enc.beginComputePass();
+              cn0b.setPipeline(naniteSkinPso);
+              cn0b.setBindGroup(0, naniteSkinBg);
+              cn0b.dispatchWorkgroupsIndirect(naniteIndirectArgsBuf, 0);
+              cn0b.end();
             }
 
             // Pass 1: 2048^2 VSM Depth Atlas (skip floor mesh ID 5)
@@ -1926,17 +1939,17 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             });
             hwVisPass.setPipeline(naniteHwVisPso);
             hwVisPass.setBindGroup(0, naniteHwVisBg);
-            hwVisPass.drawIndirect(countersAndArgsBuf, 32);
+            hwVisPass.drawIndirect(naniteIndirectArgsBuf, 12);
             hwVisPass.end();
 
             // Pass N1c..N1e: 2-Pass SW Compute Rasterizer + SW/HW Depth-Winning VisBuffer Merge
             const cRast = enc.beginComputePass();
             cRast.setPipeline(naniteSwDepthPso);
             cRast.setBindGroup(0, naniteSwDepthBg);
-            cRast.dispatchWorkgroupsIndirect(countersAndArgsBuf, 48);
+            cRast.dispatchWorkgroupsIndirect(naniteIndirectArgsBuf, 28);
             cRast.setPipeline(naniteSwVisPso);
             cRast.setBindGroup(0, naniteSwVisBg);
-            cRast.dispatchWorkgroupsIndirect(countersAndArgsBuf, 48);
+            cRast.dispatchWorkgroupsIndirect(naniteIndirectArgsBuf, 28);
             cRast.setPipeline(naniteVisMergePso);
             cRast.setBindGroup(0, naniteVisMergeBg);
             cRast.dispatchWorkgroups(Math.ceil(rtW / 8), Math.ceil(rtH / 8), 1);
@@ -1961,15 +1974,18 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             cGi.end();
 
             // Pass N2: Deferred Nanite VisBuffer PBR + 8:1 NB-SVT Micro-MLP + RGBA16F Motion Vectors
-            // Pass N3: Clean-Room TSR (Catmull-Rom + Karis YCoCg Salvi) -> hdrTex[hdrSlot]
             const cShade = enc.beginComputePass();
             cShade.setPipeline(naniteShadePso);
             cShade.setBindGroup(0, naniteShadeBg);
             cShade.dispatchWorkgroups(Math.ceil(rtW / 8), Math.ceil(rtH / 8), 1);
-            cShade.setPipeline(naniteTsrPso);
-            cShade.setBindGroup(0, naniteTsrBgs[hdrSlot][hasPrevFrame ? 1 : 0]);
-            cShade.dispatchWorkgroups(Math.ceil(rtW / 8), Math.ceil(rtH / 8), 1);
             cShade.end();
+
+            // Pass N3: Clean-Room TSR (Catmull-Rom + Karis YCoCg Salvi) -> hdrTex[hdrSlot]
+            const cTsr = enc.beginComputePass();
+            cTsr.setPipeline(naniteTsrPso);
+            cTsr.setBindGroup(0, naniteTsrBgs[hdrSlot][hasPrevFrame ? 1 : 0]);
+            cTsr.dispatchWorkgroups(Math.ceil(rtW / 8), Math.ceil(rtH / 8), 1);
+            cTsr.end();
 
             // Pass 5B: GPU Particles (Beauty only)
             const diagMode = uCopy[55];

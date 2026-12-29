@@ -550,7 +550,7 @@ async function run() {
       },
     }, 180000);
     const za = r32.msg.result.structuredContent;
-    if (!za.ok || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb <= 0 || za.nb_svt_vram_kb > 260 || za.mt_worker_threads < 1 || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
+    if (!za.ok || typeof za.gpu_nanite_active !== "boolean" || (za.telemetry_source !== "gpu_visbuf" && za.telemetry_source !== "cpu_dag_analytic") || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb <= 0 || za.nb_svt_vram_kb > 260 || za.mt_worker_threads < 1 || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
       throw new Error("pora_zoom_audit failed: " + JSON.stringify(za));
     }
     if (hasUidiff && (!za.uidiff_available || za.stutter_frames !== 0 || za.teleport_count !== 0)) {
