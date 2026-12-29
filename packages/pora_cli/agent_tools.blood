@@ -153,9 +153,11 @@ pub fn parse_diag_mode_any(s: str) -> pora_rhi.DiagnosticMode {
 }
 
 /// Uploads unified `GpuMeshPool`, paired GPU KTX2 `SvtGpuAtlas` (albedo `t6` + normal/cavity `t9`),
-/// Wave 5 `CombatVfxSystem` particle emitters, and Wave 6 `SkinWeightGpu` (`t11`), live `BoneMatGpu`
-/// palettes (`t12`), and deterministic `SdfOccluderGpu` (`t3`) buffers to Metal.
-/// Returns bitmask: 1=mesh pool, 2=SVT albedo, 4=SVT normal, 8=particles, 16=skin weights, 32=bones, 64=SDFs.
+/// Wave 5 `CombatVfxSystem` particle emitters, Wave 6 `SkinWeightGpu` (`t11`), live `BoneMatGpu`
+/// palettes (`t12`), deterministic `SdfOccluderGpu` (`t3`), and Wave 8 Nanite Cluster DAG +
+/// 8:1 Neural-Block SVT (`NB-SVT`) atlas buffers to Metal.
+/// Returns bitmask: 1=mesh pool, 2=SVT albedo, 4=SVT normal, 8=particles, 16=skin weights,
+/// 32=bones, 64=SDFs, 128=Nanite DAG, 256=NB-SVT atlas.
 pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_svt: bool) -> u32 needs { pora_metal.NativeMetal } {
     let mesh_ok: u32 = try {
         pora_metal.upload_mesh_pool(g.catalog.pool)?
@@ -240,7 +242,57 @@ pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_svt: bool)
     } else {
         0u32
     }
-    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok
+    let nanite_ok: u32 = if upload_svt && g.catalog.pool.nanite_clusters.len() > 0u64 && g.catalog.pool.nanite_packed_tris.len() > 0u64 {
+        try {
+            pora_metal.upload_nanite_dag(
+                g.catalog.pool.nanite_clusters.view_of(),
+                g.catalog.pool.nanite_packed_tris.view_of(),
+                [],
+            )?
+            128u32
+        } catch {
+            pora_metal.MetalError.Unavailable
+            | pora_metal.MetalError.InvalidPath
+            | pora_metal.MetalError.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    let nb_ok: u32 = if upload_svt {
+        let nb = encode_nb_svt_from_svt_atlas(g.svt_atlas)
+        if nb.blocks.len() > 0u64 {
+            try {
+                pora_metal.upload_nb_svt_atlas(
+                    nb.blocks.view_of(),
+                    nb.blocks_w,
+                    nb.blocks_h,
+                    nb.weights.view_of(),
+                )?
+                256u32
+            } catch {
+                pora_metal.MetalError.Unavailable
+                | pora_metal.MetalError.InvalidPath
+                | pora_metal.MetalError.RenderFailed { .. } => 0u32
+            }
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok | nanite_ok | nb_ok
+}
+
+pub fn sync_prev_instances_metal(prev_instances: [pora_rhi.NanitePrevInstanceGpu]) -> bool needs { pora_metal.NativeMetal } {
+    if prev_instances.len() == 0u64 { return false }
+    try {
+        pora_metal.upload_nanite_dag([], [], prev_instances)?
+        true
+    } catch {
+        pora_metal.MetalError.Unavailable
+        | pora_metal.MetalError.InvalidPath
+        | pora_metal.MetalError.RenderFailed { .. } => false
+    }
 }
 
 pub fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame, upload_svt: bool) -> u32 needs { pora_vulkan.NativeVulkan } {
@@ -327,7 +379,57 @@ pub fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame, upload_svt: bool
     } else {
         0u32
     }
-    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok
+    let nanite_ok: u32 = if upload_svt && g.catalog.pool.nanite_clusters.len() > 0u64 && g.catalog.pool.nanite_packed_tris.len() > 0u64 {
+        try {
+            pora_vulkan.upload_nanite_dag(
+                g.catalog.pool.nanite_clusters.view_of(),
+                g.catalog.pool.nanite_packed_tris.view_of(),
+                [],
+            )?
+            128u32
+        } catch {
+            pora_vulkan.VulkanError.Unavailable
+            | pora_vulkan.VulkanError.InvalidPath
+            | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    let nb_ok: u32 = if upload_svt {
+        let nb = encode_nb_svt_from_svt_atlas(g.svt_atlas)
+        if nb.blocks.len() > 0u64 {
+            try {
+                pora_vulkan.upload_nb_svt_atlas(
+                    nb.blocks.view_of(),
+                    nb.blocks_w,
+                    nb.blocks_h,
+                    nb.weights.view_of(),
+                )?
+                256u32
+            } catch {
+                pora_vulkan.VulkanError.Unavailable
+                | pora_vulkan.VulkanError.InvalidPath
+                | pora_vulkan.VulkanError.RenderFailed { .. } => 0u32
+            }
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok | nanite_ok | nb_ok
+}
+
+pub fn sync_prev_instances_vulkan(prev_instances: [pora_rhi.NanitePrevInstanceGpu]) -> bool needs { pora_vulkan.NativeVulkan } {
+    if prev_instances.len() == 0u64 { return false }
+    try {
+        pora_vulkan.upload_nanite_dag([], [], prev_instances)?
+        true
+    } catch {
+        pora_vulkan.VulkanError.Unavailable
+        | pora_vulkan.VulkanError.InvalidPath
+        | pora_vulkan.VulkanError.RenderFailed { .. } => false
+    }
 }
 
 pub fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame, upload_svt: bool) -> u32 needs { pora_dx12.NativeDx12 } {
@@ -414,20 +516,74 @@ pub fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame, upload_svt: bool) 
     } else {
         0u32
     }
-    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok
+    let nanite_ok: u32 = if upload_svt && g.catalog.pool.nanite_clusters.len() > 0u64 && g.catalog.pool.nanite_packed_tris.len() > 0u64 {
+        try {
+            pora_dx12.upload_nanite_dag(
+                g.catalog.pool.nanite_clusters.view_of(),
+                g.catalog.pool.nanite_packed_tris.view_of(),
+                [],
+            )?
+            128u32
+        } catch {
+            pora_dx12.Dx12Error.Unavailable
+            | pora_dx12.Dx12Error.InvalidPath
+            | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+        }
+    } else {
+        0u32
+    }
+    let nb_ok: u32 = if upload_svt {
+        let nb = encode_nb_svt_from_svt_atlas(g.svt_atlas)
+        if nb.blocks.len() > 0u64 {
+            try {
+                pora_dx12.upload_nb_svt_atlas(
+                    nb.blocks.view_of(),
+                    nb.blocks_w,
+                    nb.blocks_h,
+                    nb.weights.view_of(),
+                )?
+                256u32
+            } catch {
+                pora_dx12.Dx12Error.Unavailable
+                | pora_dx12.Dx12Error.InvalidPath
+                | pora_dx12.Dx12Error.RenderFailed { .. } => 0u32
+            }
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    mesh_ok | svt_ok | norm_ok | part_ok | sw_ok | bone_ok | sdf_ok | nanite_ok | nb_ok
 }
 
-/// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend).
-pub fn render_extracted_frame(
+pub fn sync_prev_instances_dx12(prev_instances: [pora_rhi.NanitePrevInstanceGpu]) -> bool needs { pora_dx12.NativeDx12 } {
+    if prev_instances.len() == 0u64 { return false }
+    try {
+        pora_dx12.upload_nanite_dag([], [], prev_instances)?
+        true
+    } catch {
+        pora_dx12.Dx12Error.Unavailable
+        | pora_dx12.Dx12Error.InvalidPath
+        | pora_dx12.Dx12Error.RenderFailed { .. } => false
+    }
+}
+
+/// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend),
+/// supporting selective static asset uploads and non-destructive `prev_instances` updates for TSR.
+pub fn render_extracted_frame_ex(
     g: pora_game_survivors.ArenaGame,
     width: u32,
     height: u32,
     out_path: str,
     backend: str,
+    upload_static: bool,
+    prev_instances: [pora_rhi.NanitePrevInstanceGpu],
 ) -> Result<BackendRenderResult, str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
     if backend == "vulkan" {
         let dev = pora_vulkan.gpu_device_name()
-        let _ = sync_gpu_assets_vulkan(g, true)
+        let _ = sync_gpu_assets_vulkan(g, upload_static)
+        if prev_instances.len() > 0u64 { let _ = sync_prev_instances_vulkan(prev_instances) }
         let r = try pora_vulkan.render_frame_png(
             g.uniforms, g.instances.view_of(), g.lights.view_of(),
             width, height, "out/shaders/arena_pbr.spv", out_path,
@@ -443,7 +599,8 @@ pub fn render_extracted_frame(
     }
     if backend == "dx12" {
         let dev = pora_dx12.gpu_device_name()
-        let _ = sync_gpu_assets_dx12(g, true)
+        let _ = sync_gpu_assets_dx12(g, upload_static)
+        if prev_instances.len() > 0u64 { let _ = sync_prev_instances_dx12(prev_instances) }
         let r = try pora_dx12.render_frame_png(
             g.uniforms, g.instances.view_of(), g.lights.view_of(),
             width, height, "out/shaders", out_path,
@@ -460,7 +617,8 @@ pub fn render_extracted_frame(
 
     // Default ("auto" or "metal"): Metal -> Vulkan -> DX12
     let dev_m = pora_metal.gpu_device_name()
-    let _ = sync_gpu_assets_metal(g, true)
+    let _ = sync_gpu_assets_metal(g, upload_static)
+    if prev_instances.len() > 0u64 { let _ = sync_prev_instances_metal(prev_instances) }
     let r_m = try pora_metal.render_frame_png(
         g.uniforms, g.instances.view_of(), g.lights.view_of(),
         width, height, out_path,
@@ -476,7 +634,8 @@ pub fn render_extracted_frame(
                 return .Err("metal render failed: $err")
             }
             let dev_v = pora_vulkan.gpu_device_name()
-            let _ = sync_gpu_assets_vulkan(g, true)
+            let _ = sync_gpu_assets_vulkan(g, upload_static)
+            if prev_instances.len() > 0u64 { let _ = sync_prev_instances_vulkan(prev_instances) }
             let r_v = try pora_vulkan.render_frame_png(
                 g.uniforms, g.instances.view_of(), g.lights.view_of(),
                 width, height, "out/shaders/arena_pbr.spv", out_path,
@@ -489,7 +648,8 @@ pub fn render_extracted_frame(
                 })
                 .Err(_) => {
                     let dev_d = pora_dx12.gpu_device_name()
-                    let _ = sync_gpu_assets_dx12(g, true)
+                    let _ = sync_gpu_assets_dx12(g, upload_static)
+                    if prev_instances.len() > 0u64 { let _ = sync_prev_instances_dx12(prev_instances) }
                     let r_d = try pora_dx12.render_frame_png(
                         g.uniforms, g.instances.view_of(), g.lights.view_of(),
                         width, height, "out/shaders", out_path,
@@ -506,6 +666,17 @@ pub fn render_extracted_frame(
             }
         }
     }
+}
+
+/// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend).
+pub fn render_extracted_frame(
+    g: pora_game_survivors.ArenaGame,
+    width: u32,
+    height: u32,
+    out_path: str,
+    backend: str,
+) -> Result<BackendRenderResult, str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+    render_extracted_frame_ex(g, width, height, out_path, backend, true, [])
 }
 
 priv fn sort_u64_asc(mut xs: Vec<u64>) {
@@ -537,14 +708,15 @@ priv fn slice_to_utf8_opt(bytes: [u8]) -> Option<str> {
 }
 
 /// 1. `pora_perf_report`: Measures real multi-frame CPU/GPU p50 & p99 ms, VSM cache hit %,
-/// cluster cull/draw counts, VRAM usage, PSO compiles, and SVT compression/residency/DMA ratios.
+/// cluster cull/draw counts, VRAM usage, PSO compiles, SVT ratios, and Wave 8 Nanite SW/HW,
+/// TSR, NB-SVT VRAM KB & MT worker telemetry.
 pub fn run_perf_report_json(
     frames_in: u64,
     width: u32,
     height: u32,
     mode_name: str,
     backend: str,
-) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs, std.sys.Fs } {
     run_perf_report_json_v7(frames_in, width, height, mode_name, backend, .EdayCourtyard, .UltraAAA)
 }
 
@@ -556,7 +728,7 @@ pub fn run_perf_report_json_v7(
     backend: str,
     biome: pora_scene.BiomeKind,
     quality: pora_scene.RenderQualityPreset,
-) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs, std.sys.Fs } {
     let frames = std.num.clamp(frames_in, 1u64, 30u64)
     let w = if width == 0u32 { 1920u32 } else { width }
     let h = if height == 0u32 { 1080u32 } else { height }
@@ -583,6 +755,7 @@ pub fn run_perf_report_json_v7(
 
             let cpu_samples = Vec.with_capacity<u64>(frames)
             let gpu_samples = Vec.with_capacity<u64>(frames)
+            let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(512u64)
             let probe_path = "out/.pora_perf_probe.png"
             let used_backend = backend.clone()
             let gpu_name = "CPU-Sim"
@@ -598,6 +771,9 @@ pub fn run_perf_report_json_v7(
             let sum_particles_us: u64 = 0u64
             let sum_post_us: u64 = 0u64
             let sum_rt_us: u64 = 0u64
+            let sum_nanite_sw_us: u64 = 0u64
+            let sum_nanite_hw_us: u64 = 0u64
+            let sum_tsr_us: u64 = 0u64
             let gpu_frames_ok: u64 = 0u64
 
             for fi in 0..frames {
@@ -615,7 +791,7 @@ pub fn run_perf_report_json_v7(
                 let sim_cpu_us = (std.perf.now_ns() - t_cpu0) / 1000u64
 
                 if gpu_available {
-                    match render_extracted_frame(g, w, h, probe_path, backend) {
+                    match render_extracted_frame_ex(g, w, h, probe_path, backend, fi == 0u64, prev_insts.view_of()) {
                         .Ok(res) => {
                             used_backend = res.backend
                             gpu_name = res.gpu
@@ -631,6 +807,9 @@ pub fn run_perf_report_json_v7(
                             sum_particles_us += res.stats.pass_particles_us.to_u64()
                             sum_post_us += res.stats.pass_post_us.to_u64()
                             sum_rt_us += res.stats.pass_rt_us.to_u64()
+                            sum_nanite_sw_us += res.stats.pass_nanite_sw_us.to_u64()
+                            sum_nanite_hw_us += res.stats.pass_nanite_hw_us.to_u64()
+                            sum_tsr_us += res.stats.pass_tsr_us.to_u64()
                             gpu_frames_ok += 1u64
                             last_stats = res.stats
                         }
@@ -645,6 +824,7 @@ pub fn run_perf_report_json_v7(
                     cpu_samples.push(sim_cpu_us)
                     gpu_samples.push(0u64)
                 }
+                snapshot_prev_instances(g.instances.view_of(), mut prev_insts)
             }
             let _ = try_remove_temp(probe_path)
 
@@ -714,9 +894,15 @@ pub fn run_perf_report_json_v7(
             let pass_particles_us = (sum_particles_us / pass_div).to_u32()
             let pass_post_us = (sum_post_us / pass_div).to_u32()
             let pass_rt_us = (sum_rt_us / pass_div).to_u32()
-            let passes_sum_us = pass_cull_us + pass_vsm_us + pass_hiz_us + pass_restir_us + pass_gi_ao_us + pass_pbr_us + pass_particles_us + pass_post_us + pass_rt_us
+            let pass_nanite_sw_us = (sum_nanite_sw_us / pass_div).to_u32()
+            let pass_nanite_hw_us = (sum_nanite_hw_us / pass_div).to_u32()
+            let pass_tsr_us = (sum_tsr_us / pass_div).to_u32()
+            let passes_sum_us = pass_cull_us + pass_vsm_us + pass_hiz_us + pass_restir_us + pass_gi_ao_us + pass_pbr_us + pass_particles_us + pass_post_us + pass_rt_us + pass_nanite_sw_us + pass_nanite_hw_us + pass_tsr_us
+            let nb_est_kb = (((g.svt_atlas.cfg.atlas_width.to_u64() / 4u64) * (g.svt_atlas.cfg.atlas_height.to_u64() / 4u64) * 16u64 + 1024u64 + 1023u64) / 1024u64).to_u32()
+            let nb_svt_vram_kb = if last_stats.nb_svt_vram_kb > 0u32 { last_stats.nb_svt_vram_kb } else { nb_est_kb }
+            let mt_worker_threads = if last_stats.mt_worker_threads > 0u32 { last_stats.mt_worker_threads } else { pora_jobs.default_thread_count() }
 
-            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"quality_id\":${quality.to_u32()},\"target_gpu_budget_us\":${quality.target_gpu_budget_us()},\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"pass_rt_us\":$pass_rt_us,\"rt_mode\":${last_stats.rt_mode},\"rt_blas_count\":${last_stats.rt_blas_count},\"rt_tlas_instances\":${last_stats.rt_tlas_instances},\"pass_nanite_sw_us\":${last_stats.pass_nanite_sw_us},\"pass_nanite_hw_us\":${last_stats.pass_nanite_hw_us},\"pass_tsr_us\":${last_stats.pass_tsr_us},\"nanite_sw_clusters\":${last_stats.nanite_sw_clusters},\"nanite_hw_clusters\":${last_stats.nanite_hw_clusters},\"nanite_tris_drawn\":${last_stats.nanite_tris_drawn},\"nb_svt_vram_kb\":${last_stats.nb_svt_vram_kb},\"mt_worker_threads\":${last_stats.mt_worker_threads},\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"rt\":$pass_rt_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us,\"nanite_sw\":${last_stats.pass_nanite_sw_us},\"nanite_hw\":${last_stats.pass_nanite_hw_us},\"tsr\":${last_stats.pass_tsr_us}}}"
+            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"quality_id\":${quality.to_u32()},\"target_gpu_budget_us\":${quality.target_gpu_budget_us()},\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"pass_rt_us\":$pass_rt_us,\"rt_mode\":${last_stats.rt_mode},\"rt_blas_count\":${last_stats.rt_blas_count},\"rt_tlas_instances\":${last_stats.rt_tlas_instances},\"pass_nanite_sw_us\":$pass_nanite_sw_us,\"pass_nanite_hw_us\":$pass_nanite_hw_us,\"pass_tsr_us\":$pass_tsr_us,\"nanite_sw_clusters\":${last_stats.nanite_sw_clusters},\"nanite_hw_clusters\":${last_stats.nanite_hw_clusters},\"nanite_tris_drawn\":${last_stats.nanite_tris_drawn},\"nb_svt_vram_kb\":$nb_svt_vram_kb,\"mt_worker_threads\":$mt_worker_threads,\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"rt\":$pass_rt_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us,\"nanite_sw\":$pass_nanite_sw_us,\"nanite_hw\":$pass_nanite_hw_us,\"tsr\":$pass_tsr_us}}"
         }
     }
 }
@@ -1343,7 +1529,7 @@ pub fn run_capture_grid_json(
 
             for qi in 0..4u64 {
                 g.extract_frame(tile_w, tile_h, modes[qi])
-                match render_extracted_frame(g, tile_w, tile_h, tile_paths[qi], backend) {
+                match render_extracted_frame_ex(g, tile_w, tile_h, tile_paths[qi], backend, qi == 0u64, []) {
                     .Err(err) => {
                         for cj in 0..qi { let _ = try_remove_temp(tile_paths[cj]) }
                         return "{\"ok\":false,\"error\":\"quadrant $qi (${names[qi]}) render failed: ${json_escape(err)}\"}"

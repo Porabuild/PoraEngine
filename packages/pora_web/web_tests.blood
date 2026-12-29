@@ -214,3 +214,66 @@ test "web bridge compact biome_id and competitive preset packing preserves Ultra
     assert found_jade
     assert pora_web.pora_web_destroy(h) == 1u32
 }
+
+test "web bridge Wave 8 Nanite DAG, 8:1 NB-SVT block/weights export, and diagnostic modes 11..13" {
+    // 1. DiagnosticModes 11 (tris), 12 (nanite_rast), 13 (motion) round-trip through pack_web_mode_flags & uniforms[55]
+    let h = pora_web.pora_web_create(2026u32, 32u32)
+    assert h != 0u64
+    let ubuf = Vec.filled<f32>(100u64, 0.0f32)
+    for m in 11..14u32 {
+        let packed = pora_web.pack_web_mode_flags(m, 0u32, 0u32)
+        assert (packed & 0xFu32) == m
+        let _ = pora_web.pora_web_step(h, 1.0f32 / 60.0f32, 0.0f32, 0.0f32, 0u32, 1280u32, 720u32, packed)
+        assert pora_web.pora_web_copy_uniforms(h, mut ubuf.slice_mut(0u64, 100u64)) == 100u32
+        assert ubuf[55] == m.to_f32()
+    }
+    assert pora_web.pora_web_destroy(h) == 1u32
+
+    // 2. Multiplexed 6-element GpuMeshPool counts + Nanite cluster & packed tri flat copy exports
+    let mp = pora_web.pora_web_asset_create(0u32)
+    assert mp != 0u64
+    let counts6 = Vec.filled<u32>(6u64, 0u32)
+    assert pora_web.pora_web_copy_buf_u32(mp, 0u32, 0u32, mut counts6.slice_mut(0u64, 6u64)) == 6u32
+    assert counts6[3] == 20u32 && counts6[0] > 500u32
+    let nc_buf = Vec.filled<u32>(24u64 * 4u64, 0u32)
+    let nt_buf = Vec.filled<u32>(16u64, 0u32)
+    assert pora_web.pora_web_copy_nanite_clusters(mp, mut nc_buf.slice_mut(0u64, nc_buf.len())) == counts6[4]
+    assert pora_web.pora_web_copy_nanite_packed_tris(mp, mut nt_buf.slice_mut(0u64, nt_buf.len())) == counts6[5]
+    assert pora_web.pora_web_free(mp, 2u32) == 1u32
+
+    // 3. Open MIT 8:1 NB-SVT block + 1,040B NbSvtWeightsUbo flat buffer export (128x128 = 16,384 blocks = 256 KB + 1 KB weights = 257 KB!)
+    let svt = pora_web.pora_web_asset_create(1u32)
+    assert svt != 0u64
+    let info7 = Vec.filled<u32>(7u64, 0u32)
+    assert pora_web.pora_web_copy_buf_u32(svt, 1u32, 0u32, mut info7.slice_mut(0u64, 7u64)) == 7u32
+    assert info7[0] == 512u32 && info7[1] == 512u32 && info7[5] == 128u32 && info7[6] == 128u32
+    let n_blks = (info7[5] * info7[6]).to_u64()
+    assert n_blks == 16384u64
+    let blks = Vec.filled<u32>(n_blks * 4u64, 0u32)
+    assert pora_web.pora_web_copy_nb_svt_blocks(svt, mut blks.slice_mut(0u64, blks.len())) == 16384u32
+    // Verify non-trivial RGB565 endpoints and packed 4-bit meta nibbles in encoded blocks
+    let nonzero_ep: u32 = 0u32
+    for bi in 0..n_blks {
+        if blks[bi * 4u64] != 0u32 { nonzero_ep += 1u32 }
+    }
+    assert nonzero_ep > 1000u32
+
+    let w_ubo = Vec.filled<u32>(260u64, 0u32)
+    assert pora_web.pora_web_copy_nb_svt_weights(svt, mut w_ubo.slice_mut(0u64, 260u64)) == 16u32
+    assert w_ubo[256] == 128u32 && w_ubo[257] == 128u32 && w_ubo[258] == 16u32 && w_ubo[259] == 1u32
+    assert pora_web.pora_web_free(svt, 3u32) == 1u32
+
+    // 4. Verify multiplexed co-op create/extract/metrics/pack_u8 paths work identically to native wrappers
+    let ch = pora_web.pora_web_create(2026u32, 0x8000_0000u32)
+    assert ch != 0u64
+    let inst_c = pora_web.pora_web_step(ch, -2.0f32, 0.0f32, 0.0f32, 0u32, 1280u32, 720u32, 0u32)
+    assert inst_c >= 75u32
+    let cm = Vec.filled<f32>(16u64, 0.0f32)
+    assert pora_web.pora_web_copy_buf_f32(ch, 1u32, 8u32, mut cm.slice_mut(0u64, 16u64)) == 16u32
+    let pkt = Vec.filled<u8>(64u64, 0u8)
+    let _ = pora_web.pora_web_coop_step(ch, 0.5f32, 0.0f32, 2u32, mut pkt.slice_mut(0u64, 64u64))
+    assert pora_web.pora_web_svt_copy_u8(ch, 3u32, mut pkt.slice_mut(0u64, 64u64)) >= 17u32
+    assert pora_web.pora_web_svt_copy_u8(ch, 4u32, mut pkt.slice_mut(0u64, 64u64)) == 29u32
+    assert pora_web.pora_web_svt_copy_u8(ch, (1000u32 << 3u32) | 5u32, mut pkt.slice_mut(0u64, 64u64)) == 13u32
+    assert pora_web.pora_web_free(ch, 1u32) == 1u32
+}

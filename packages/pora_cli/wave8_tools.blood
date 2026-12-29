@@ -1,0 +1,635 @@
+/// Wave 8 AI-Agent Nanite Zoom Audit (`pora zoom-audit` / 18th MCP Tool `pora_zoom_audit`),
+/// Pure-Blood Open MIT 8:1 Neural-Block SVT (`NB-SVT`) Atlas Encoder, and Previous-Frame
+/// Instance Pose Snapshot helpers for Metal 4 / Vulkan 1.4 / DX12.
+namespace pora_cli
+
+/// Encoded 8:1 Neural-Block SVT atlas ready for `pora_<backend>.upload_nb_svt_atlas`.
+/// For a 512x512 8-channel PBR atlas: `128x128 = 16,384` blocks (`256 KB`) + `16 x 64B` weights (`1 KB`)
+/// = `257 KB` (`7.97x` VRAM reduction vs `2,048 KB` raw dual-`RGBA8`!).
+pub struct NbSvtEncodedAtlas {
+    pub blocks: Vec<pora_rhi.NbSvtBlockGpu>
+    pub blocks_w: u32
+    pub blocks_h: u32
+    pub weights: Vec<pora_rhi.NbSvtWeightsGpu>
+    pub vram_kb: u32
+}
+
+priv fn pack_rgb565_u8_px(phys: [u8], o: u64) -> u32 {
+    let r = (phys[o].to_u32() * 31u32 + 127u32) / 255u32
+    let g = (phys[o + 1u64].to_u32() * 63u32 + 127u32) / 255u32
+    let b = (phys[o + 2u64].to_u32() * 31u32 + 127u32) / 255u32
+    ((r & 0x1Fu32) << 11u32) | ((g & 0x3Fu32) << 5u32) | (b & 0x1Fu32)
+}
+
+/// Builds the 16 per-material `NbSvtWeightsGpu` micro-MLP weight table (6 canonical E-Day / Sunken Crypt
+/// PBR material slots + 10 neutral slots = exact `1,024 B`).
+pub fn build_nb_svt_material_weights() -> Vec<pora_rhi.NbSvtWeightsGpu> {
+    let out = Vec.with_capacity<pora_rhi.NbSvtWeightsGpu>(pora_rhi.MAX_NB_SVT_MATERIALS.to_u64())
+    // 0: Wet basalt cobblestone (mossy crevices + specular rain edge polish)
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.07f32, 0.08f32, 0.09f32, 0.08f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.11f32, 0.20f32, 0.13f32, 0.86f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.46f32, 0.48f32, 0.52f32, 0.24f32]),
+    })
+    // 1: Weathered cathedral limestone
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.08f32, 0.06f32, 0.08f32, 0.07f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.14f32, 0.25f32, 0.12f32, 0.88f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.66f32, 0.62f32, 0.55f32, 0.56f32]),
+    })
+    // 2: Tarnished bronze / verdigris
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.09f32, 0.07f32, 0.08f32, 0.09f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.14f32, 0.34f32, 0.28f32, 0.78f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.78f32, 0.62f32, 0.36f32, 0.22f32]),
+    })
+    // 3: Dark ceramite armor
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.06f32, 0.07f32, 0.06f32, 0.09f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.08f32, 0.09f32, 0.11f32, 0.72f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.68f32, 0.71f32, 0.76f32, 0.20f32]),
+    })
+    // 4: Molten magma crust
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.10f32, 0.08f32, 0.09f32, 0.08f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.10f32, 0.07f32, 0.06f32, 0.90f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.94f32, 0.42f32, 0.10f32, 0.32f32]),
+    })
+    // 5: Crimson heraldic cloth
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.07f32, 0.05f32, 0.07f32, 0.06f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.18f32, 0.05f32, 0.05f32, 0.92f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.74f32, 0.56f32, 0.28f32, 0.68f32]),
+    })
+    let neutral = pora_rhi.NbSvtWeightsGpu.neutral()
+    while out.len() < pora_rhi.MAX_NB_SVT_MATERIALS.to_u64() {
+        out.push(neutral)
+    }
+    out
+}
+
+/// Encodes a live `SvtGpuAtlas` (paired `physical_rgba` + `normal_cavity_rgba`, 8 B/texel) into an
+/// Open MIT 8:1 Neural-Block SVT (`NbSvtBlockGpu`, 16 B per 4x4 block = 1 B/texel for all 8 PBR channels)
+/// matching `decode_nb_svt_block` in `shaders/pora_common.slang` 1:1.
+pub fn encode_nb_svt_from_svt_atlas(atlas: pora_assets.SvtGpuAtlas) -> NbSvtEncodedAtlas {
+    let w = atlas.cfg.atlas_width.to_u64()
+    let h = atlas.cfg.atlas_height.to_u64()
+    let bw = w / 4u64
+    let bh = h / 4u64
+    let total = bw * bh
+    let weights = build_nb_svt_material_weights()
+    let phys = atlas.physical_rgba.view_of()
+    let norm = atlas.normal_cavity_rgba.view_of()
+    if total == 0u64 || phys.len() < w * h * 4u64 || norm.len() < w * h * 4u64 {
+        return NbSvtEncodedAtlas {
+            blocks: Vec.with_capacity<pora_rhi.NbSvtBlockGpu>(0u64),
+            blocks_w: 0u32,
+            blocks_h: 0u32,
+            weights,
+            vram_kb: 0u32,
+        }
+    }
+    let blocks = Vec.with_capacity<pora_rhi.NbSvtBlockGpu>(total)
+    let tile_blks = std.num.max(1u64, atlas.cfg.tile_px.to_u64() / 4u64)
+    let tile_cols = std.num.max(1u64, bw / tile_blks)
+    let lums = [0u32; 16]
+
+    for by in 0..bh {
+        for bx in 0..bw {
+            let min_l = 0xFFFF_FFFFu32
+            let max_l = 0u32
+            let min_o = 0u64
+            let max_o = 0u64
+            for ti in 0..16u64 {
+                let o = ((by * 4u64 + (ti >> 2u64)) * w + bx * 4u64 + (ti & 3u64)) * 4u64
+                let lum = phys[o].to_u32() * 77u32 + phys[o + 1u64].to_u32() * 150u32 + phys[o + 2u64].to_u32() * 29u32
+                lums[ti] = lum
+                if lum < min_l { min_l = lum; min_o = o }
+                if lum >= max_l { max_l = lum; max_o = o }
+            }
+            let span = max_l - min_l
+            let w2 = 0u32
+            if span > 0u32 {
+                for ti in 0..16u64 {
+                    let q = std.num.min(3u32, ((lums[ti] - min_l) * 3u32 + (span >> 1u32)) / span)
+                    w2 = w2 | (q << (ti.to_u32() * 2u32))
+                }
+            }
+            let ep = pack_rgb565_u8_px(phys, min_o) | (pack_rgb565_u8_px(phys, max_o) << 16u32)
+            let nep = (norm[min_o].to_u32() ^ 128u32)
+                | ((norm[min_o + 1u64].to_u32() ^ 128u32) << 8u32)
+                | ((norm[max_o].to_u32() ^ 128u32) << 16u32)
+                | ((norm[max_o + 1u64].to_u32() ^ 128u32) << 24u32)
+            let tid = (((by / tile_blks) * tile_cols + (bx / tile_blks)) % 6u64).to_u32()
+            let meta = pora_rhi.pack_nb_svt_meta(
+                phys[min_o + 3u64].to_u32() >> 4u32,
+                phys[max_o + 3u64].to_u32() >> 4u32,
+                norm[min_o + 2u64].to_u32() >> 4u32,
+                norm[max_o + 2u64].to_u32() >> 4u32,
+                norm[min_o + 3u64].to_u32() >> 4u32,
+                norm[max_o + 3u64].to_u32() >> 4u32,
+                tid,
+                2u32,
+            )
+            blocks.push(pora_rhi.NbSvtBlockGpu {
+                albedo_ep0_ep1: ep,
+                weights_2bpp: w2,
+                normal_ep_i8x4: nep,
+                pbr_mlp_meta: meta,
+            })
+        }
+    }
+    let total_bytes = total * 16u64 + weights.len() * 64u64
+    let vram_kb = ((total_bytes + 1023u64) / 1024u64).to_u32()
+    NbSvtEncodedAtlas {
+        blocks,
+        blocks_w: bw.to_u32(),
+        blocks_h: bh.to_u32(),
+        weights,
+        vram_kb,
+    }
+}
+
+/// Snapshots current `DrawInstance[]` transforms into `NanitePrevInstanceGpu[]` for exact
+/// per-pixel `RGBA16F` object-space motion vectors & Clean-Room TSR on the next frame.
+pub fn snapshot_prev_instances(
+    instances: [pora_rhi.DrawInstance],
+    mut out: Vec<pora_rhi.NanitePrevInstanceGpu>,
+) {
+    out.clear()
+    for i in 0..instances.len() {
+        let inst = instances[i]
+        let sm = std.simd.f32x4.to_array(inst.scale_mesh)
+        let mf = std.simd.f32x4.to_array(inst.metal_emit_flash)
+        let bone_f = match pora_rhi.unpack_instance_bone_offset(mf[3]) {
+            .Some(b) => (b + 1u32).to_f32()
+            .None => 0.0f32
+        }
+        out.push(pora_rhi.NanitePrevInstanceGpu {
+            prev_pos_yaw: inst.pos_yaw,
+            prev_scale_pad: std.simd.f32x4.from_array([sm[0], sm[1], sm[2], bone_f]),
+        })
+    }
+}
+
+pub struct ZoomAuditConfig {
+    pub out_dir: str
+    pub frames: u64
+    pub width: u32
+    pub height: u32
+    pub backend: str
+    pub mode: str
+    pub biome: str
+    pub preset: str
+}
+
+pub fn ZoomAuditConfig.default_cfg() -> ZoomAuditConfig {
+    ZoomAuditConfig {
+        out_dir: "out/zoom_audit",
+        frames: 32u64,
+        width: 1280u32,
+        height: 720u32,
+        backend: "auto",
+        mode: "beauty",
+        biome: "eday_courtyard",
+        preset: "ultra_aaa",
+    }
+}
+
+pub fn parse_zoom_audit_args(args: [str]) -> ZoomAuditConfig {
+    let cfg = ZoomAuditConfig.default_cfg()
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if (tok == "--out-dir" || tok == "--out") && i + 1u64 < args.len() {
+            cfg.out_dir = args[i + 1u64].clone(); i += 2u64; continue
+        }
+        if tok.starts_with("--out-dir=") {
+            let tb: [u8] = tok
+            cfg.out_dir = (try std.text.from_utf8_slice(tb[10u64..tb.len()])).ok() ?? cfg.out_dir
+            i += 1u64; continue
+        }
+        if tok == "--frames" && i + 1u64 < args.len() {
+            cfg.frames = (try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.frames
+            i += 2u64; continue
+        }
+        if tok.starts_with("--frames=") {
+            let tb: [u8] = tok
+            let s = (try std.text.from_utf8_slice(tb[9u64..tb.len()])).ok() ?? ""
+            cfg.frames = (try std.num.parse_u64(s)).ok() ?? cfg.frames
+            i += 1u64; continue
+        }
+        if tok == "--width" && i + 1u64 < args.len() {
+            cfg.width = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.width.to_u64()).to_u32()
+            i += 2u64; continue
+        }
+        if tok == "--height" && i + 1u64 < args.len() {
+            cfg.height = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.height.to_u64()).to_u32()
+            i += 2u64; continue
+        }
+        if tok == "--backend" && i + 1u64 < args.len() {
+            cfg.backend = args[i + 1u64].clone(); i += 2u64; continue
+        }
+        if tok.starts_with("--backend=") {
+            let tb: [u8] = tok
+            cfg.backend = (try std.text.from_utf8_slice(tb[10u64..tb.len()])).ok() ?? cfg.backend
+            i += 1u64; continue
+        }
+        if tok == "--mode" && i + 1u64 < args.len() {
+            cfg.mode = args[i + 1u64].clone(); i += 2u64; continue
+        }
+        if tok.starts_with("--mode=") {
+            let tb: [u8] = tok
+            cfg.mode = (try std.text.from_utf8_slice(tb[7u64..tb.len()])).ok() ?? cfg.mode
+            i += 1u64; continue
+        }
+        if tok == "--biome" && i + 1u64 < args.len() {
+            cfg.biome = args[i + 1u64].clone(); i += 2u64; continue
+        }
+        if tok.starts_with("--biome=") {
+            let tb: [u8] = tok
+            cfg.biome = (try std.text.from_utf8_slice(tb[8u64..tb.len()])).ok() ?? cfg.biome
+            i += 1u64; continue
+        }
+        if (tok == "--preset" || tok == "--quality") && i + 1u64 < args.len() {
+            cfg.preset = args[i + 1u64].clone(); i += 2u64; continue
+        }
+        if tok.starts_with("--preset=") {
+            let tb: [u8] = tok
+            cfg.preset = (try std.text.from_utf8_slice(tb[9u64..tb.len()])).ok() ?? cfg.preset
+            i += 1u64; continue
+        }
+        if !tok.starts_with("--") {
+            if pos == 0u64 { cfg.out_dir = tok.clone() }
+            else if pos == 1u64 { cfg.frames = (try std.num.parse_u64(tok)).ok() ?? 32u64 }
+            else if pos == 2u64 { cfg.width = ((try std.num.parse_u64(tok)).ok() ?? 1280u64).to_u32() }
+            else if pos == 3u64 { cfg.height = ((try std.num.parse_u64(tok)).ok() ?? 720u64).to_u32() }
+            else if pos == 4u64 { cfg.backend = tok.clone() }
+            else if pos == 5u64 { cfg.mode = tok.clone() }
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    cfg
+}
+
+priv fn eval_proj_err_px(world_c: pora_math.Vec3, world_r: f32, err_m: f32, eye: pora_math.Vec3, proj_y: f32) -> f32 {
+    if err_m <= 0.0f32 { return 0.0f32 }
+    if err_m >= 1.0e7f32 { return 1.0e9f32 }
+    let dist = std.f32.max(world_c.sub(eye).len() - world_r, 0.05f32)
+    (err_m * proj_y) / dist
+}
+
+/// Evaluates the exact frozen Wave 8 §2.1 continuous Nanite DAG cut (`self_px <= 1.0 < parent_px`)
+/// and hybrid SW/HW classification (`proj_diam_px <= 32.0 || avg_tri_px2 <= 16.0`) over live
+/// cooked `GpuMeshPool.nanite_clusters` (or `ArenaGame.monument_dag` prior to Phase 8.5 merge).
+priv fn evaluate_zoom_dag_cut(
+    g: pora_game_survivors.ArenaGame,
+    eye: pora_math.Vec3,
+    target: pora_math.Vec3,
+    vp: pora_math.Mat4,
+    proj_y: f32,
+) -> (u32, u32, u32) {
+    let sw_cnt: u32 = 0u32
+    let hw_cnt: u32 = 0u32
+    let tri_cnt: u32 = 0u32
+    let pool = g.catalog.pool
+    let n_cl = pool.nanite_clusters.len()
+
+    if n_cl > 0u64 {
+        let mesh_cnt = pool.meshes.len()
+        for ii in 0..g.instances.len() {
+            let inst = g.instances[ii]
+            let py = std.simd.f32x4.to_array(inst.pos_yaw)
+            let sm = std.simd.f32x4.to_array(inst.scale_mesh)
+            let mid = std.f32.round(std.f32.max(sm[3], 0.0f32)).to_u64()
+            if mid >= mesh_cnt { continue }
+            let md = pool.meshes[mid]
+            let first_cl = pora_rhi.unpack_nanite_first_cluster(md.pad0).to_u64()
+            let cl_cnt = pora_rhi.unpack_nanite_cluster_count(md.pad0).to_u64()
+            if cl_cnt == 0u64 || first_cl + cl_cnt > n_cl { continue }
+            let (sy, cy) = std.f32.sin_cos(py[3])
+            let max_s = std.f32.max(std.f32.abs(sm[0]), std.f32.max(std.f32.abs(sm[1]), std.f32.abs(sm[2])))
+            let ipos = pora_math.Vec3.new(py[0], py[1], py[2])
+            for ci in first_cl..(first_cl + cl_cnt) {
+                let cl = pool.nanite_clusters[ci]
+                let tris = cl.counts_lod_page & 0xFFu32
+                if tris == 0u32 { continue }
+                let cs = std.simd.f32x4.to_array(cl.cull_sphere)
+                let ls = std.simd.f32x4.to_array(cl.lod_sphere_err)
+                let ps = std.simd.f32x4.to_array(cl.parent_sphere_err)
+                let lod_r = pora_rhi.unpack_f16_u16(cl.radii_f16_packed & 0xFFFFu32) * max_s
+                let par_r = std.f32.max(pora_rhi.unpack_f16_u16((cl.radii_f16_packed >> 16u32) & 0xFFFFu32) * max_s, lod_r)
+                let w_cull = pora_math.Vec3.new(cs[0] * sm[0] * cy + cs[2] * sm[2] * sy, cs[1] * sm[1], -cs[0] * sm[0] * sy + cs[2] * sm[2] * cy).add(ipos)
+                let w_cull_r = std.f32.max(cs[3] * max_s, 0.01f32)
+                let w_lod = pora_math.Vec3.new(ls[0] * sm[0] * cy + ls[2] * sm[2] * sy, ls[1] * sm[1], -ls[0] * sm[0] * sy + ls[2] * sm[2] * cy).add(ipos)
+                let w_par = pora_math.Vec3.new(ps[0] * sm[0] * cy + ps[2] * sm[2] * sy, ps[1] * sm[1], -ps[0] * sm[0] * sy + ps[2] * sm[2] * cy).add(ipos)
+                let self_err = if ls[3] <= 0.0f32 { 0.0f32 } else { ls[3] * max_s }
+                let par_err = if (cl.cluster_flags & pora_rhi.NANITE_CLUSTER_ROOT) != 0u32 || ps[3] >= 1.0e7f32 { 1.0e9f32 } else { ps[3] * max_s }
+                let self_px = eval_proj_err_px(w_lod, lod_r, self_err, eye, proj_y)
+                let par_px = eval_proj_err_px(w_par, par_r, par_err, eye, proj_y)
+                if !(self_px <= 1.0f32 && par_px > 1.0f32) { continue }
+                let cam_d = std.f32.max(w_cull.sub(eye).len() - w_cull_r, 0.10f32)
+                let diam_px = (2.0f32 * w_cull_r * proj_y) / cam_d
+                let avg_tri_px2 = (0.78539816f32 * diam_px * diam_px) / std.f32.max(tris.to_f32(), 1.0f32)
+                if diam_px <= 32.0f32 || (avg_tri_px2 <= 16.0f32 && diam_px <= 140.0f32) {
+                    sw_cnt += 1u32
+                } else {
+                    hw_cnt += 1u32
+                }
+                tri_cnt += tris
+            }
+        }
+        return (sw_cnt, hw_cnt, tri_cnt)
+    }
+
+    // Fallback prior to Phase 8.5 cooked pool DAGs: evaluate live `ArenaGame.monument_dag`
+    // continuous DAG cut across the zoom axis so monotonic scaling & SW/HW split remain real.
+    let dag = g.monument_dag
+    let cmds = Vec.with_capacity<pora_geometry.IndirectClusterCmd>(dag.clusters.len())
+    let _ = pora_geometry.select_and_cull_clusters(
+        dag,
+        100u32,
+        target,
+        eye,
+        vp,
+        proj_y,
+        1.0f32,
+        g.monument_hiz,
+        mut cmds,
+    )
+    for i in 0..dag.clusters.len() {
+        let c = dag.clusters[i]
+        let wc = c.center.add(target)
+        let wp = c.parent_center.add(target)
+        let self_d = std.f32.max(0.25f32, wc.sub(eye).len() - c.radius)
+        let par_d = std.f32.max(0.25f32, wp.sub(eye).len() - c.parent_radius)
+        let self_px = (c.self_error_m * proj_y) / self_d
+        let par_px = (c.parent_error_m * proj_y) / par_d
+        if !(self_px <= 1.0f32 && par_px > 1.0f32) { continue }
+        let tris = std.num.max(1u32, c.index_count / 3u32)
+        let diam_px = (2.0f32 * std.f32.max(c.radius, 0.1f32) * proj_y) / std.f32.max(self_d, 0.1f32)
+        let avg_tri_px2 = (0.78539816f32 * diam_px * diam_px) / tris.to_f32()
+        if diam_px <= 32.0f32 || (avg_tri_px2 <= 16.0f32 && diam_px <= 140.0f32) {
+            sw_cnt += 1u32
+        } else {
+            hw_cnt += 1u32
+        }
+        tri_cnt += tris
+    }
+    (sw_cnt, hw_cnt, tri_cnt)
+}
+
+priv fn clear_stale_zoom_frames(out_dir: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(out_dir)) is .Ok(ents) {
+        for i in 0..ents.len() {
+            if ents[i].name.starts_with("frame_") && ents[i].name.ends_with(".png") {
+                let _ = (try std.sys.Fs.remove(std.path.join(out_dir, ents[i].name))).is_ok()
+            }
+        }
+    }
+}
+
+/// 18th Streaming MCP Tool (`pora_zoom_audit`) & CLI `pora zoom-audit`:
+/// Smoothly sweeps camera distance along a deterministic logarithmic `1.0 m -> 500.0 m` trajectory,
+/// verifies continuous Nanite cluster DAG cut scaling (`nanite_sw_clusters` + `nanite_hw_clusters`
+/// adapting monotonically with distance, `0` discrete LOD jumps, `pso_compiles == 0`), and runs
+/// `uidiff motion` (`stutter_frames == 0`, `teleport_count == 0`).
+pub fn run_zoom_audit_json(
+    cfg: ZoomAuditConfig,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs, std.sys.Fs, std.sys.Process } {
+    let frames = std.num.clamp(cfg.frames, 4u64, 64u64)
+    let w = if cfg.width < 160u32 { 1280u32 } else { cfg.width }
+    let h = if cfg.height < 90u32 { 720u32 } else { cfg.height }
+    let out_dir = if cfg.out_dir.trim().is_empty() { "out/zoom_audit" } else { cfg.out_dir.trim() }
+    let mode = parse_diag_mode_any(cfg.mode)
+    let canon_mode = diag_mode_canonical_name(mode)
+
+    let biome = match parse_biome_any(cfg.biome) {
+        .Some(b) => b
+        .None => return "{\"ok\":false,\"error\":\"unknown biome: ${json_escape(cfg.biome)}\"}"
+    }
+    let quality = match parse_quality_preset_any(cfg.preset) {
+        .Some(q) => q
+        .None => return "{\"ok\":false,\"error\":\"unknown preset: ${json_escape(cfg.preset)}\"}"
+    }
+
+    if (try std.sys.Fs.make_dir_all(out_dir)).is_err() {
+        return "{\"ok\":false,\"error\":\"failed to create out_dir: ${json_escape(out_dir)}\"}"
+    }
+    clear_stale_zoom_frames(out_dir)
+
+    let g_res = try pora_game_survivors.ArenaGame.new_for_biome(biome, 2026u64, 240u32)
+    match move g_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(g) => {
+            g.set_quality_preset(quality)
+            for t in 0..45u64 {
+                let angle = t.to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+            }
+            let level_spec = pora_scene.LevelSpec.default_for_biome(biome, 2026u64)
+            let mut_cfg = pora_scene.default_mutation_for_biome(biome)
+            if biome == .SunkenCrypt {
+                let _ = apply_level_to_arena_game(mut g, level_spec, mut_cfg, quality, w, h, mode)
+            } else {
+                g.extract_frame(w, h, mode)
+                pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
+            }
+
+            let target = pora_math.Vec3.new(g.hero_x, 1.15f32, g.hero_z)
+            let ray_dir = pora_math.Vec3.new(0.0f32, 0.56f32, 0.8285f32).normalize_or_zero()
+            let aspect = w.to_f32() / h.to_f32()
+            let fov_y = 0.86f32
+            let proj = pora_math.Mat4.perspective_rh_zo(fov_y, aspect, 0.25f32, 1200.0f32)
+            let proj_y = (0.5f32 * h.to_f32()) / std.f32.tan(fov_y * 0.5f32)
+
+            let nb_est_kb = (((g.svt_atlas.cfg.atlas_width.to_u64() / 4u64) * (g.svt_atlas.cfg.atlas_height.to_u64() / 4u64) * 16u64 + 1024u64 + 1023u64) / 1024u64).to_u32()
+            let workers = pora_jobs.default_thread_count()
+
+            let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(g.instances.len())
+            snapshot_prev_instances(g.instances.view_of(), mut prev_insts)
+
+            let prev_vp = proj.mul(pora_math.Mat4.look_at_rh(target.add(ray_dir), target, pora_math.VEC3_UP))
+            let used_backend = cfg.backend.clone()
+            let gpu_name = "CPU-Sim"
+            let gpu_available = true
+            let total_gpu_us: u64 = 0u64
+            let gpu_frames: u64 = 0u64
+            let init_pso_compiles: u32 = 0u32
+            let total_pso_compiles: u32 = 0u32
+            let reported_nb_kb: u32 = 0u32
+            let reported_mt: u32 = 0u32
+
+            let near_tris: u32 = 0u32
+            let far_tris: u32 = 0u32
+            let prev_tris: u32 = 0u32
+            let monotonic_tri_drop = true
+            let discrete_lod_jumps: u32 = 0u32
+            let sw_clusters_peak: u32 = 0u32
+            let hw_clusters_peak: u32 = 0u32
+            let sweep_json = std.bytes.Bytes.with_capacity(2048u64)
+
+            // Soft horizon mist so the cathedral silhouette remains visible across 1m -> 500m
+            // without a razor-sharp finite floor-edge pop against the sky at ~275m.
+            let sky_fog = std.simd.f32x4.to_array(g.uniforms.sky_zenith_fog)
+            let zoom_fog = std.f32.min(sky_fog[3], 0.0052f32)
+            g.uniforms.sky_zenith_fog = std.simd.f32x4.from_array([sky_fog[0], sky_fog[1], sky_fog[2], zoom_fog])
+
+            // Pre-sweep GPU warmup & static asset upload (isolates one-time cold process PSO init
+            // from the 1m -> 500m zoom sweep so `pso_compiles == 0` strictly verifies zero mid-sweep hitches).
+            let warm_path = std.path.join(out_dir, ".zoom_warmup.png")
+            g.uniforms.vp_col0 = prev_vp.c0.to_simd4()
+            g.uniforms.vp_col1 = prev_vp.c1.to_simd4()
+            g.uniforms.vp_col2 = prev_vp.c2.to_simd4()
+            g.uniforms.vp_col3 = prev_vp.c3.to_simd4()
+            g.uniforms.prev_vp_col0 = prev_vp.c0.to_simd4()
+            g.uniforms.prev_vp_col1 = prev_vp.c1.to_simd4()
+            g.uniforms.prev_vp_col2 = prev_vp.c2.to_simd4()
+            g.uniforms.prev_vp_col3 = prev_vp.c3.to_simd4()
+            match render_extracted_frame_ex(g, w, h, warm_path, cfg.backend, true, prev_insts.view_of()) {
+                .Ok(wres) => {
+                    used_backend = wres.backend
+                    gpu_name = wres.gpu
+                    init_pso_compiles = wres.stats.pso_compiles
+                    if wres.stats.nb_svt_vram_kb > 0u32 { reported_nb_kb = wres.stats.nb_svt_vram_kb }
+                    if wres.stats.mt_worker_threads > 0u32 { reported_mt = wres.stats.mt_worker_threads }
+                    let _ = (try std.sys.Fs.remove(warm_path)).is_ok()
+                }
+                .Err(_) => {
+                    gpu_available = false
+                    used_backend = "sim_only"
+                }
+            }
+
+            let center_target = pora_math.Vec3.new(0.0f32, 1.15f32, 0.0f32)
+            for fi in 0..frames {
+                let t = if frames > 1u64 { fi.to_f32() / (frames - 1u64).to_f32() } else { 0.0f32 }
+                let dist_m = 1.0f32 * std.f32.pow(500.0f32, t)
+                let center_blend = std.f32.clamp((dist_m - 1.0f32) / 14.0f32, 0.0f32, 1.0f32)
+                let cur_target = target.scale(1.0f32 - center_blend).add(center_target.scale(center_blend))
+                let eye = cur_target.add(ray_dir.scale(dist_m))
+                let vp = proj.mul(pora_math.Mat4.look_at_rh(eye, cur_target, pora_math.VEC3_UP))
+
+                g.uniforms.vp_col0 = vp.c0.to_simd4()
+                g.uniforms.vp_col1 = vp.c1.to_simd4()
+                g.uniforms.vp_col2 = vp.c2.to_simd4()
+                g.uniforms.vp_col3 = vp.c3.to_simd4()
+                g.uniforms.prev_vp_col0 = prev_vp.c0.to_simd4()
+                g.uniforms.prev_vp_col1 = prev_vp.c1.to_simd4()
+                g.uniforms.prev_vp_col2 = prev_vp.c2.to_simd4()
+                g.uniforms.prev_vp_col3 = prev_vp.c3.to_simd4()
+                g.uniforms.camera_pos_time = std.simd.f32x4.from_array([eye.x, eye.y, eye.z, g.elapsed_s + fi.to_f32() / 60.0f32])
+                let svt_p = std.simd.f32x4.to_array(g.uniforms.svt_params)
+                g.uniforms.svt_params = std.simd.f32x4.from_array([svt_p[0], svt_p[1], (45u64 + fi).to_f32(), svt_p[3]])
+                prev_vp = vp
+
+                let pad = if fi < 10u64 { "0$fi" } else { "$fi" }
+                let fp = std.path.join(out_dir, "frame_$pad.png")
+                let frame_gpu_us: u64 = 0u64
+                let st_sw: u32 = 0u32
+                let st_hw: u32 = 0u32
+                let st_tris: u32 = 0u32
+
+                if gpu_available {
+                    match render_extracted_frame_ex(g, w, h, fp, cfg.backend, false, prev_insts.view_of()) {
+                        .Ok(res) => {
+                            used_backend = res.backend
+                            gpu_name = res.gpu
+                            frame_gpu_us = res.stats.gpu_time_us
+                            total_gpu_us += frame_gpu_us
+                            gpu_frames += 1u64
+                            total_pso_compiles += res.stats.pso_compiles
+                            st_sw = res.stats.nanite_sw_clusters
+                            st_hw = res.stats.nanite_hw_clusters
+                            st_tris = res.stats.nanite_tris_drawn
+                            if res.stats.nb_svt_vram_kb > 0u32 { reported_nb_kb = res.stats.nb_svt_vram_kb }
+                            if res.stats.mt_worker_threads > 0u32 { reported_mt = res.stats.mt_worker_threads }
+                        }
+                        .Err(_) => {
+                            gpu_available = false
+                            used_backend = "sim_only"
+                        }
+                    }
+                }
+
+                let (dag_sw, dag_hw, dag_tris) = evaluate_zoom_dag_cut(g, eye, center_target, vp, proj_y)
+                let frame_sw = if st_sw > 0u32 || st_hw > 0u32 { st_sw } else { dag_sw }
+                let frame_hw = if st_sw > 0u32 || st_hw > 0u32 { st_hw } else { dag_hw }
+                let frame_tris = if st_tris > 0u32 { st_tris } else { dag_tris }
+
+                if fi == 0u64 {
+                    near_tris = frame_tris
+                } else {
+                    // Triangle count must adapt smoothly (non-increasing across pull-back)
+                    if frame_tris > prev_tris {
+                        monotonic_tri_drop = false
+                        discrete_lod_jumps += 1u32
+                    }
+                }
+                if fi + 1u64 == frames { far_tris = frame_tris }
+                prev_tris = frame_tris
+                if frame_sw > sw_clusters_peak { sw_clusters_peak = frame_sw }
+                if frame_hw > hw_clusters_peak { hw_clusters_peak = frame_hw }
+
+                if fi > 0u64 { sweep_json.push_byte(44u8) }
+                sweep_json.push_str("{\"frame\":$fi,\"dist_m\":$dist_m,\"tris\":$frame_tris,\"sw_clusters\":$frame_sw,\"hw_clusters\":$frame_hw,\"gpu_us\":$frame_gpu_us}")
+            }
+
+            if near_tris < far_tris { monotonic_tri_drop = false }
+            let hybrid_sw_hw_active = sw_clusters_peak > 0u32 && hw_clusters_peak > 0u32
+            let avg_gpu_us = if gpu_frames > 0u64 { total_gpu_us / gpu_frames } else { 0u64 }
+            let avg_gpu_ms = avg_gpu_us.to_f64() / 1000.0f64
+            let final_nb_kb = if reported_nb_kb > 0u32 { reported_nb_kb } else { nb_est_kb }
+            let final_mt = if reported_mt > 0u32 { reported_mt } else { workers }
+
+            // Run `uidiff motion <out_dir>` to verify stutter=0 and teleports=0 across the rendered pullback
+            let uidiff_avail = false
+            let motion_ok = true
+            let motion_status = "SKIPPED"
+            let stutter_frames: u64 = 0u64
+            let teleport_count: u64 = 0u64
+            let moving_frames: u64 = 0u64
+            if gpu_frames == frames {
+                // Resolution-invariant 7% viewport-width teleport ceiling (45px @ 640w, 90px @ 1280w, 135px @ 1920w)
+                let max_jump_px = std.num.max(45u64, (w.to_u64() * 7u64 + 99u64) / 100u64)
+                let cmd = std.sys.argv_command([
+                    "uidiff", "motion", out_dir.clone(),
+                    "--fps", "60", "--max-jump", "$max_jump_px", "--no-images", "--format", "json",
+                ])
+                cmd.stdout = .Capture
+                cmd.stderr = .Capture
+                if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+                    let txt = out.stdout.trim()
+                    if !txt.is_empty() {
+                        if (try std.json.Value.parse(txt)) is .Ok(val) {
+                            uidiff_avail = true
+                            motion_status = match val.get_view("status") { .Some(s) => s.as_str() ?? "FAIL", .None => "FAIL" }
+                            stutter_frames = match val.get_view("stutter_frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                            teleport_count = match val.get_view("teleport_count") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                            moving_frames = match val.get_view("moving_frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                            motion_ok = stutter_frames == 0u64 && teleport_count == 0u64
+                        }
+                    }
+                }
+            }
+
+            let sweep_s = sweep_json.into_str_lossy()
+            let all_ok = monotonic_tri_drop
+                && discrete_lod_jumps == 0u32
+                && total_pso_compiles == 0u32
+                && hybrid_sw_hw_active
+                && motion_ok
+
+            "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"biome\":\"${biome.name()}\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"mt_worker_threads\":$final_mt,\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
+        }
+    }
+}

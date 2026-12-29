@@ -42,6 +42,7 @@ function startServer() {
     const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
       if (reqUrl.pathname === "/api/shaders") {
+        const shaderDir = path.join(ROOT, "out", "shaders");
         const v4Files = [
           "mega_geometry.slang.wgsl",
           "vsm_shadow.slang.wgsl",
@@ -50,16 +51,38 @@ function startServer() {
           "radiance_cascades_gi.slang.wgsl",
           "post_agx_bloom.slang.wgsl",
         ];
-        const v4Ready = v4Files.every((f) => fs.existsSync(path.join(ROOT, "out", "shaders", f)));
-        const hasParticles = fs.existsSync(path.join(ROOT, "out", "shaders", "gpu_particles.slang.wgsl"));
-        const hasRtSdf = fs.existsSync(path.join(ROOT, "out", "shaders", "rt_sdf_trace.slang.wgsl"));
+        const v8Files = [
+          "nanite_cull.slang.wgsl",
+          "nanite_raster.slang.wgsl",
+          "nanite_shade.slang.wgsl",
+          "nanite_tsr.slang.wgsl",
+        ];
+        const hasFile = (f) => fs.existsSync(path.join(shaderDir, f));
+        const v4Ready = v4Files.every(hasFile);
+        const hasParticles = hasFile("gpu_particles.slang.wgsl");
+        const hasRtSdf = hasFile("rt_sdf_trace.slang.wgsl");
+        const hasNaniteCull = hasFile(v8Files[0]);
+        const hasNaniteRaster = hasFile(v8Files[1]);
+        const hasNaniteShade = hasFile(v8Files[2]);
+        const hasNaniteTsr = hasFile(v8Files[3]);
         const v5Ready = v4Ready && hasParticles;
         const v6Ready = v5Ready && hasRtSdf;
+        const v8Ready = v6Ready && hasNaniteCull && hasNaniteRaster && hasNaniteShade && hasNaniteTsr;
         const files = v4Ready
-          ? [...v4Files, ...(hasParticles ? ["gpu_particles.slang.wgsl"] : []), ...(hasRtSdf ? ["rt_sdf_trace.slang.wgsl"] : [])]
+          ? [
+              ...v4Files,
+              ...(hasParticles ? ["gpu_particles.slang.wgsl"] : []),
+              ...(hasRtSdf ? ["rt_sdf_trace.slang.wgsl"] : []),
+              ...(v8Ready ? v8Files : []),
+            ]
           : [];
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({ v4Ready, v5Ready, v6Ready, hasParticles, hasRtSdf, files }));
+        res.end(JSON.stringify({
+          v4Ready, v5Ready, v6Ready, v8Ready,
+          hasParticles, hasRtSdf,
+          hasNaniteCull, hasNaniteRaster, hasNaniteShade, hasNaniteTsr,
+          files,
+        }));
         return;
       }
       let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
@@ -97,7 +120,7 @@ async function main() {
   const mode = Number(process.env.PORA_PARITY_MODE ?? 0);
   const biome = process.env.PORA_PARITY_BIOME || "eday_courtyard";
   const preset = process.env.PORA_PARITY_PRESET || "ultra_aaa";
-  const modeName = ["beauty", "albedo", "normals", "depth", "lights", "clusters", "vsm", "gi", "ao", "svt", "rt"][mode] ?? "beauty";
+  const modeName = ["beauty", "albedo", "normals", "depth", "lights", "clusters", "vsm", "gi", "ao", "svt", "rt", "tris", "nanite_rast", "motion"][mode] ?? "beauty";
   const width = 1920;
   const height = 1080;
   const outMetal = path.join(ROOT, "out", `arena_1080p_metal_${modeName}.png`);
@@ -172,7 +195,10 @@ async function main() {
     const meta = await page.evaluate(() => window.__PORA_CAPTURE_READY);
     console.log("WEBGPU:", JSON.stringify(meta));
     if (!meta?.v6Pipeline) {
-      throw new Error(`Expected full Wave 6 WebGPU pipeline (v6Pipeline=true), got: ${JSON.stringify(meta)}`);
+      throw new Error(`Expected full Wave 6/8 WebGPU pipeline (v6Pipeline=true), got: ${JSON.stringify(meta)}`);
+    }
+    if (!meta?.hasNbSvt || !(meta.nbSvtVramKb > 0 && meta.nbSvtVramKb <= 260)) {
+      throw new Error(`Expected Wave 8 8:1 NB-SVT atlas (<= 260 KB), got: ${JSON.stringify(meta)}`);
     }
     if (consoleErrors.length > 0) console.error("WEBGPU_CONSOLE:", consoleErrors.slice(0, 10).join(" || "));
 

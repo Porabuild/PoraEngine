@@ -68,12 +68,12 @@ async function run() {
   try {
     // 1. Request #1 replies IMMEDIATELY while stdin stays open (proves EOF deadlock is fixed)
     const r1 = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    if (r1.msg.result?.protocolVersion !== "2025-03-26" || r1.msg.result?.serverInfo?.version !== "0.7.0") {
+    if (r1.msg.result?.protocolVersion !== "2025-03-26" || r1.msg.result?.serverInfo?.version !== "0.8.0") {
       throw new Error("Unexpected initialize result: " + JSON.stringify(r1.msg));
     }
-    console.log(`[1] initialize (${r1.ms}ms): ok v0.7.0 (stdin still open)`);
+    console.log(`[1] initialize (${r1.ms}ms): ok v0.8.0 (stdin still open)`);
 
-    // 2. Request #2 on SAME open pipe -> verify all 17 tools registered
+    // 2. Request #2 on SAME open pipe -> verify all 18 tools registered
     const r2 = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const names = r2.msg.result.tools.map((t) => t.name);
     const expected = [
@@ -94,14 +94,15 @@ async function run() {
       "pora_load_level",
       "pora_spawn_prefab",
       "pora_export_scene",
+      "pora_zoom_audit",
     ];
     for (const reqTool of expected) {
       if (!names.includes(reqTool)) {
         throw new Error(`Missing expected MCP tool: ${reqTool} (got: ${names.join(", ")})`);
       }
     }
-    if (names.length !== 17) {
-      throw new Error(`Expected exactly 17 MCP tools, got ${names.length}: ${names.join(", ")}`);
+    if (names.length !== 18) {
+      throw new Error(`Expected exactly 18 MCP tools, got ${names.length}: ${names.join(", ")}`);
     }
     console.log(`[2] tools/list (${r2.ms}ms): all ${names.length} tools verified`);
 
@@ -114,12 +115,27 @@ async function run() {
     if (!r4.msg.result.structuredContent.ok) throw new Error("pora_playtest failed");
     console.log(`[4] pora_playtest (${r4.ms}ms): kills=${r4.msg.result.structuredContent.kills}`);
 
+    const wave8Keys = [
+      "pass_nanite_sw_us",
+      "pass_nanite_hw_us",
+      "pass_tsr_us",
+      "nanite_sw_clusters",
+      "nanite_hw_clusters",
+      "nanite_tris_drawn",
+      "nb_svt_vram_kb",
+      "mt_worker_threads",
+    ];
     const r5 = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "pora_streaming_stats", arguments: { ticks: 30 } } });
     const ss = r5.msg.result.structuredContent;
-    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic) {
-      throw new Error("pora_streaming_stats Wave 7D telemetry failed: " + JSON.stringify(ss));
+    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic || ss.nb_svt_vram_kb <= 0 || ss.nb_svt_vram_kb > 260) {
+      throw new Error("pora_streaming_stats Wave 7D/8 telemetry failed: " + JSON.stringify(ss));
     }
-    console.log(`[5] pora_streaming_stats (${r5.ms}ms): ok nvme=${ss.nvme_backend} ppak_us=${ss.ppak_read_us} respawn_us=${ss.respawn_us} world_props=${ss.world_logical_props} jobs_workers=${ss.jobs_workers}`);
+    for (const wk of wave8Keys) {
+      if (typeof ss[wk] !== "number") {
+        throw new Error(`pora_streaming_stats missing Wave 8 field ${wk}: ` + JSON.stringify(ss));
+      }
+    }
+    console.log(`[5] pora_streaming_stats (${r5.ms}ms): ok nvme=${ss.nvme_backend} nb_svt=${ss.nb_svt_vram_kb}KB mt=${ss.mt_worker_threads} world_props=${ss.world_logical_props}`);
 
     const r6 = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "pora_reload", arguments: { ticks: 15, rebuild: true } } }, 60000);
     if (!r6.msg.result.structuredContent.ok || r6.msg.result.structuredContent.generation !== 1) {
@@ -144,12 +160,15 @@ async function run() {
       "pass_pbr_us",
       "pass_particles_us",
       "pass_post_us",
+      "pass_nanite_sw_us",
+      "pass_nanite_hw_us",
+      "pass_tsr_us",
     ];
     const rtKeys = ["rt_mode", "rt_blas_count", "rt_tlas_instances"];
     if (!perf.ok || typeof perf.cpu_p50_ms !== "number" || typeof perf.gpu_p99_ms !== "number" || typeof perf.vsm_cache_hit_pct !== "number" || typeof perf.svt_compression_ratio !== "number" || typeof perf.passes_us !== "object") {
       throw new Error("pora_perf_report missing fields: " + JSON.stringify(perf));
     }
-    const passShortKeys = ["cull", "vsm", "hiz", "restir", "gi_ao", "rt", "pbr", "particles", "post"];
+    const passShortKeys = ["cull", "vsm", "hiz", "restir", "gi_ao", "rt", "pbr", "particles", "post", "nanite_sw", "nanite_hw", "tsr"];
     for (let pi = 0; pi < passKeys.length; pi++) {
       const pk = passKeys[pi];
       const sk = passShortKeys[pi];
@@ -162,7 +181,12 @@ async function run() {
         throw new Error(`pora_perf_report missing Wave 6 RT field ${rk}: ` + JSON.stringify(perf));
       }
     }
-    console.log(`[8] pora_perf_report + 9-pass GPU/RT profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms rt_mode=${perf.rt_mode} pass_rt_us=${perf.pass_rt_us} passes_sum_us=${perf.passes_sum_us}`);
+    for (const wk of wave8Keys) {
+      if (typeof perf[wk] !== "number") {
+        throw new Error(`pora_perf_report missing Wave 8 field ${wk}: ` + JSON.stringify(perf));
+      }
+    }
+    console.log(`[8] pora_perf_report + 12-pass Wave 8 GPU/RT profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms rt_mode=${perf.rt_mode} nb_svt=${perf.nb_svt_vram_kb}KB mt=${perf.mt_worker_threads}`);
 
     const r9 = await rpc({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "pora_shader_check", arguments: { targets: ["spirv", "metal", "wgsl", "hlsl"] } } }, 30000);
     const sc = r9.msg.result.structuredContent;
@@ -343,6 +367,11 @@ async function run() {
         throw new Error(`pora_render_frame missing Wave 6 RT field ${rk}: ` + JSON.stringify(rf));
       }
     }
+    for (const wk of wave8Keys) {
+      if (typeof rf[wk] !== "number") {
+        throw new Error(`pora_render_frame missing Wave 8 field ${wk}: ` + JSON.stringify(rf));
+      }
+    }
     const r23 = await rpc({
       jsonrpc: "2.0", id: 23, method: "tools/call",
       params: { name: "pora_render_frame", arguments: { out_path: renderRtOut, width: 640, height: 360, mode: "rt", ticks: 30 } },
@@ -351,7 +380,24 @@ async function run() {
     if (!rfRt.ok || rfRt.mode !== "rt" || rfRt.mode_id !== 10 || !fs.existsSync(renderRtOut)) {
       throw new Error("pora_render_frame DiagnosticMode.RtReflections(10) failed: " + JSON.stringify(rfRt));
     }
-    console.log(`[22-23] pora_render_frame + 9-pass RT timings & mode 10 (rt) (${r22.ms}ms/${r23.ms}ms): gpu_us=${rf.gpu_time_us} rt_mode=${rf.rt_mode} mode10=${rfRt.mode}(${rfRt.mode_id})`);
+    // Wave 8 Diagnostic Modes 11 (tris), 12 (nanite_rast), 13 (motion)
+    const w8Modes = [
+      { mode: "tris", id: 11, out: "out/test_mcp_mode11_tris.png" },
+      { mode: "nanite_rast", id: 12, out: "out/test_mcp_mode12_nanite_rast.png" },
+      { mode: "motion", id: 13, out: "out/test_mcp_mode13_motion.png" },
+    ];
+    for (const wm of w8Modes) {
+      cleanupFiles.push(wm.out);
+      const rm = await rpc({
+        jsonrpc: "2.0", id: 230 + wm.id, method: "tools/call",
+        params: { name: "pora_render_frame", arguments: { out_path: wm.out, width: 640, height: 360, mode: wm.mode, ticks: 20 } },
+      }, 120000);
+      const rfm = rm.msg.result.structuredContent;
+      if (!rfm.ok || rfm.mode !== wm.mode || rfm.mode_id !== wm.id || !fs.existsSync(wm.out)) {
+        throw new Error(`pora_render_frame Wave 8 mode ${wm.id} (${wm.mode}) failed: ` + JSON.stringify(rfm));
+      }
+    }
+    console.log(`[22-23] pora_render_frame + 12-pass Wave 8 telemetry & modes 10..13 (rt/tris/nanite_rast/motion) (${r22.ms}ms/${r23.ms}ms): gpu_us=${rf.gpu_time_us} nb_svt=${rf.nb_svt_vram_kb}KB`);
 
     // 24..31: Wave 7 Tools #15-#17 (`pora_load_level`, `pora_spawn_prefab`, `pora_export_scene` round-trip)
     // plus `preset: "competitive"` on `pora_scene_mutate` & `pora_perf_report` on the SAME live open pipe!
@@ -493,19 +539,38 @@ async function run() {
     }
     console.log(`[31] pora_perf_report preset=competitive (${r31.ms}ms): gpu_p50=${perfComp.gpu_p50_ms}ms budget=${perfComp.target_gpu_budget_us}us`);
 
+    // 32: Wave 8 18th Streaming MCP Tool — `pora_zoom_audit` (`1m -> 500m`)
+    const zoomDir = "out/test_mcp_zoom_audit";
+    cleanupFiles.push(zoomDir);
+    const r32 = await rpc({
+      jsonrpc: "2.0", id: 32, method: "tools/call",
+      params: {
+        name: "pora_zoom_audit",
+        arguments: { out_dir: zoomDir, frames: 16, width: 640, height: 360, mode: "beauty", biome: "eday_courtyard", preset: "ultra" },
+      },
+    }, 180000);
+    const za = r32.msg.result.structuredContent;
+    if (!za.ok || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb <= 0 || za.nb_svt_vram_kb > 260 || za.mt_worker_threads < 1 || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
+      throw new Error("pora_zoom_audit failed: " + JSON.stringify(za));
+    }
+    if (hasUidiff && (!za.uidiff_available || za.stutter_frames !== 0 || za.teleport_count !== 0)) {
+      throw new Error("pora_zoom_audit uidiff motion gate failed: " + JSON.stringify(za));
+    }
+    console.log(`[32] pora_zoom_audit 1m->500m (${r32.ms}ms): near_tris=${za.near_tris} far_tris=${za.far_tris} sw_peak=${za.sw_clusters_peak} hw_peak=${za.hw_clusters_peak} pso=${za.pso_compiles} nb_svt=${za.nb_svt_vram_kb}KB motion=${za.motion_status}(stutter=${za.stutter_frames},teleports=${za.teleport_count})`);
+
     // Close stdin cleanly and confirm graceful exit code 0
     proc.stdin.end();
     const exitCode = await new Promise((resolve) => proc.on("close", resolve));
     if (exitCode !== 0) {
       throw new Error(`pora mcp exited with code ${exitCode}; stderr=${stderrBuf}`);
     }
-    console.log("ALL 31 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 17 TOOLS + WAVE 7 LEVEL/COMPETITIVE) PASSED (exit=0)!");
+    console.log("ALL 32 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 18 TOOLS + WAVE 8 NANITE ZOOM AUDIT) PASSED (exit=0)!");
   } catch (err) {
     proc.kill("SIGKILL");
     throw err;
   } finally {
     for (const f of cleanupFiles) {
-      try { fs.rmSync(f, { force: true }); } catch {}
+      try { fs.rmSync(f, { force: true, recursive: true }); } catch {}
     }
   }
 }

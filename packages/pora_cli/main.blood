@@ -283,6 +283,7 @@ pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> 
                 g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
             }
             let _ = sync_gpu_assets_metal(g, true)
+            let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(512u64)
             let total_gpu_us: u64 = 0u64
             for fi in 0..frames {
                 let angle = (45u64 + fi).to_f32() * 0.055f32
@@ -290,6 +291,7 @@ pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> 
                 g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
                 g.extract_frame(width, height, .Beauty)
                 let _ = sync_gpu_assets_metal(g, g.svt_atlas.atlas_dirty || g.svt_atlas.indirection_dirty)
+                if prev_insts.len() > 0u64 { let _ = sync_prev_instances_metal(prev_insts.view_of()) }
                 let pad = if fi < 10u64 { "0$fi" } else { "$fi" }
                 let fp = std.path.join(out_dir, "frame_$pad.png")
                 let r = try pora_metal.render_frame_png(
@@ -300,6 +302,7 @@ pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> 
                     height,
                     fp,
                 )
+                snapshot_prev_instances(g.instances.view_of(), mut prev_insts)
                 match r {
                     .Ok(st) => total_gpu_us += st.gpu_time_us
                     .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
@@ -427,7 +430,18 @@ pub fn run_streaming_stats_json(ticks: u64) -> str needs { pora_io_native.Native
                 jobs_ok = jst.items_processed == 512u32
             }
 
-            "{\"ok\":true,\"ticks\":$ticks,\"svt_total_tiles\":${g.svt_atlas.pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${svt_m.physical_vram_bytes},\"svt_max_vram_bytes\":${g.svt_atlas.pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_atlas.pager.max_dma_bytes_per_frame},\"svt_avg_mip_blend\":${svt_m.avg_mip_blend},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mesh_pool_count\":${g.catalog.pool.mesh_count()},\"mesh_pool_tris\":${g.catalog.total_triangles},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()},\"nvme_backend\":\"${json_escape(nvme_backend)}\",\"nvme_page_bytes\":$nvme_page,\"ppak_verified\":${if ppak_ok { "true" } else { "false" }},\"ppak_read_us\":$ppak_read_us,\"respawn_verified\":${if rs_ok { "true" } else { "false" }},\"respawn_us\":$respawn_us,\"world_size_m\":16384,\"world_logical_props\":${wp.total_logical_props},\"world_tick_us\":$world_tick_us,\"world_visible_draws\":${wp_st.active_draw_instances},\"world_origin_rebased\":${if wp_st.rebased_this_tick { "true" } else { "false" }},\"jobs_hw_cores\":$hw_cores,\"jobs_workers\":$workers,\"jobs_parallel_us\":$jobs_us,\"jobs_deterministic\":${if jobs_ok { "true" } else { "false" }}}"
+            // Wave 8 Telemetry: 8:1 NB-SVT atlas footprint + live Nanite DAG cut & worker thread count
+            let nb = encode_nb_svt_from_svt_atlas(g.svt_atlas)
+            let nanite_dag_clusters = g.catalog.pool.nanite_clusters.len()
+            let nanite_dag_tris = g.catalog.pool.nanite_packed_tris.len()
+            let eye_v = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
+            let tgt_v = pora_math.Vec3.new(g.hero_x * 0.65f32, 1.05f32, g.hero_z * 0.65f32)
+            let vp_v = pora_math.Mat4.perspective_rh_zo(0.86f32, 16.0f32 / 9.0f32, 0.2f32, 180.0f32)
+                .mul(pora_math.Mat4.look_at_rh(eye_v, tgt_v, pora_math.VEC3_UP))
+            let proj_y_v = (0.5f32 * 1080.0f32) / std.f32.tan(0.86f32 * 0.5f32)
+            let (nanite_sw_clusters, nanite_hw_clusters, nanite_tris_drawn) = evaluate_zoom_dag_cut(g, eye_v, tgt_v, vp_v, proj_y_v)
+
+            "{\"ok\":true,\"ticks\":$ticks,\"svt_total_tiles\":${g.svt_atlas.pager.tiles.len()},\"svt_resident_tiles\":$res_tiles,\"svt_faded_tiles\":$faded_tiles,\"svt_used_vram_bytes\":${svt_m.physical_vram_bytes},\"svt_max_vram_bytes\":${g.svt_atlas.pager.max_vram_bytes},\"svt_peak_dma_bytes\":$max_dma,\"svt_dma_cap_bytes\":${g.svt_atlas.pager.max_dma_bytes_per_frame},\"svt_avg_mip_blend\":${svt_m.avg_mip_blend},\"ktx2_disk_bytes\":${g.svt_ktx2_disk_bytes},\"ktx2_raw_bytes\":${g.svt_ktx2_raw_bytes},\"mesh_pool_count\":${g.catalog.pool.mesh_count()},\"mesh_pool_tris\":${g.catalog.total_triangles},\"mega_dag_clusters\":${g.monument_dag.clusters.len()},\"mega_dag_leaves\":${g.monument_dag.leaf_count},\"mega_dag_selected\":${g.monument_cull.dag_cut_selected},\"mega_dag_emitted\":${g.monument_cull.emitted_draws},\"mega_dag_culled\":${g.monument_cull.cone_culled + g.monument_cull.frustum_culled + g.monument_cull.hiz_culled},\"xpbd_banners\":${g.banners.len()},\"xpbd_max_stretch\":$max_stretch,\"megalights_active\":${g.lights.len()},\"nvme_backend\":\"${json_escape(nvme_backend)}\",\"nvme_page_bytes\":$nvme_page,\"ppak_verified\":${if ppak_ok { "true" } else { "false" }},\"ppak_read_us\":$ppak_read_us,\"respawn_verified\":${if rs_ok { "true" } else { "false" }},\"respawn_us\":$respawn_us,\"world_size_m\":16384,\"world_logical_props\":${wp.total_logical_props},\"world_tick_us\":$world_tick_us,\"world_visible_draws\":${wp_st.active_draw_instances},\"world_origin_rebased\":${if wp_st.rebased_this_tick { "true" } else { "false" }},\"jobs_hw_cores\":$hw_cores,\"jobs_workers\":$workers,\"jobs_parallel_us\":$jobs_us,\"jobs_deterministic\":${if jobs_ok { "true" } else { "false" }},\"pass_nanite_sw_us\":0,\"pass_nanite_hw_us\":0,\"pass_tsr_us\":0,\"nanite_sw_clusters\":$nanite_sw_clusters,\"nanite_hw_clusters\":$nanite_hw_clusters,\"nanite_tris_drawn\":$nanite_tris_drawn,\"nb_svt_vram_kb\":${nb.vram_kb},\"mt_worker_threads\":$workers,\"nanite_dag_clusters\":$nanite_dag_clusters,\"nanite_dag_tris\":$nanite_dag_tris}"
         }
     }
 }
@@ -493,7 +507,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
         let args = std.os.args()
         if args.len() == 0u64 {
-            let _ = write_line("Pora Engine CLI v0.7.0 — commands: lint | playtest [ticks] [enemies] | render [out.png] [w] [h] [mode:0..10|beauty..rt] [ticks] [auto|metal|vulkan|dx12] [--biome eday_courtyard|sunken_crypt] [--preset ultra|competitive] [--level path.json] | capture-grid [out.png] [w] [h] [m0,m1,m2,m3] [ticks] [backend] | perf [frames] [w] [h] [mode] [backend] [--biome ...] [--preset ultra|competitive] | shader-check [shader] [targets] | query-spatial [radius|frustum] [radius_m] [filter] | mutate [weather] [out.png] [w] [h] [mode] [backend] | net-inspect [room] [ticks] [rtt_ms] [jitter_ms] [loss_pct] [transport] | compare <ref.png> <after.png> [profile] [out_dir] | sequence [dir] [frames] | play [w] [h] [max_frames] [mode] [--backend auto|metal|vulkan|dx12] [--biome eday_courtyard|sunken_crypt] [--preset ultra|competitive] [--level path.json] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787/ws] [--coop-script soak_v1] [--coop-ticks N] [--capture-out out.png] [--stats-out stats.json] | emit-abi [dir] | reload [ticks] | mcp")
+            let _ = write_line("Pora Engine CLI v0.8.0 — commands: lint | playtest [ticks] [enemies] | render [out.png] [w] [h] [mode:0..13|beauty..motion] [ticks] [auto|metal|vulkan|dx12] [--biome eday_courtyard|sunken_crypt] [--preset ultra|competitive] [--level path.json] | zoom-audit [out_dir] [frames] [w] [h] [backend] [mode] [--biome ...] [--preset ...] | capture-grid [out.png] [w] [h] [m0,m1,m2,m3] [ticks] [backend] | perf [frames] [w] [h] [mode] [backend] [--biome ...] [--preset ultra|competitive] | shader-check [shader] [targets] | query-spatial [radius|frustum] [radius_m] [filter] | mutate [weather] [out.png] [w] [h] [mode] [backend] | net-inspect [room] [ticks] [rtt_ms] [jitter_ms] [loss_pct] [transport] | compare <ref.png> <after.png> [profile] [out_dir] | sequence [dir] [frames] | play [w] [h] [max_frames] [mode] [--backend auto|metal|vulkan|dx12] [--biome eday_courtyard|sunken_crypt] [--preset ultra|competitive] [--level path.json] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787/ws] [--coop-script soak_v1] [--coop-ticks N] [--capture-out out.png] [--stats-out stats.json] | emit-abi [dir] | reload [ticks] | mcp")
             return 0u8
         }
         let cmd = args[0]
@@ -545,6 +559,12 @@ pub fn main() -> u8 {
                 rcfg.out_path, rcfg.width, rcfg.height, rcfg.mode, rcfg.ticks,
                 spec.initial_enemies, rcfg.backend, spec, mut_cfg, quality, use_custom,
             )
+            let _ = write_line(out)
+            return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
+        }
+        if cmd == "zoom-audit" {
+            let zcfg = parse_zoom_audit_args(args[1u64..args.len()])
+            let out = run_zoom_audit_json(zcfg)
             let _ = write_line(out)
             return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
         }
