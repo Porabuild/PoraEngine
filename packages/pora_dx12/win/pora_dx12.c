@@ -2,6 +2,7 @@
 // Consumes Blood-generated `pora_abi_gen.h` (192B/64B/32B `_Static_assert`) and Slang-compiled
 // HLSL/DXIL SM 6.6 shaders (`sky_vs`, `sky_fs`, `arena_vs`, `arena_fs`), with 4x MSAA + D32F,
 // DXGI VRR (`ALLOW_TEARING`), and automatic Microsoft WARP headless CI adapter fallback.
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -282,7 +283,13 @@ int32_t pora_dx12_render_png(
     memset(&qd, 0, sizeof(qd));
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ID3D12CommandQueue *queue = NULL;
-    ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&queue);
+    HRESULT hr = ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&queue);
+    if (FAILED(hr) || !queue) {
+        fprintf(stderr, "pora_dx12: CreateCommandQueue failed (hr=0x%08lx)\n", (unsigned long)hr);
+        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
+        ID3D12Device_Release(dev);
+        return -13;
+    }
 
     // Root signature: [0]=CBV b0 (FrameUniforms), [1]=SRV table t1 (DrawInstance[]), [2]=SRV table t2 (PointLightGpu[])
     D3D12_DESCRIPTOR_RANGE r_inst = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
@@ -307,11 +314,28 @@ int32_t pora_dx12_render_png(
     rsd.pParameters = rparams;
     rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     ID3DBlob *rs_blob = NULL, *rs_err = NULL;
-    D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err);
+    hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err);
+    if (FAILED(hr) || !rs_blob) {
+        fprintf(stderr, "pora_dx12: D3D12SerializeRootSignature failed (hr=0x%08lx): %s\n",
+                (unsigned long)hr, rs_err ? (const char *)ID3D10Blob_GetBufferPointer(rs_err) : "no details");
+        if (rs_blob) ID3D10Blob_Release(rs_blob);
+        if (rs_err) ID3D10Blob_Release(rs_err);
+        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
+        ID3D12CommandQueue_Release(queue);
+        ID3D12Device_Release(dev);
+        return -14;
+    }
     ID3D12RootSignature *rootsig = NULL;
-    ID3D12Device_CreateRootSignature(dev, 0, ID3D10Blob_GetBufferPointer(rs_blob), ID3D10Blob_GetBufferSize(rs_blob), &IID_ID3D12RootSignature, (void **)&rootsig);
+    hr = ID3D12Device_CreateRootSignature(dev, 0, ID3D10Blob_GetBufferPointer(rs_blob), ID3D10Blob_GetBufferSize(rs_blob), &IID_ID3D12RootSignature, (void **)&rootsig);
     if (rs_blob) ID3D10Blob_Release(rs_blob);
     if (rs_err) ID3D10Blob_Release(rs_err);
+    if (FAILED(hr) || !rootsig) {
+        fprintf(stderr, "pora_dx12: CreateRootSignature failed (hr=0x%08lx)\n", (unsigned long)hr);
+        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
+        ID3D12CommandQueue_Release(queue);
+        ID3D12Device_Release(dev);
+        return -15;
+    }
 
     // 4x MSAA Sky PSO + Mesh PSO
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_d;
@@ -337,7 +361,15 @@ int32_t pora_dx12_render_png(
     pso_d.SampleDesc.Count = 4;
 
     ID3D12PipelineState *sky_pso = NULL;
-    ID3D12Device_CreateGraphicsPipelineState(dev, &pso_d, &IID_ID3D12PipelineState, (void **)&sky_pso);
+    hr = ID3D12Device_CreateGraphicsPipelineState(dev, &pso_d, &IID_ID3D12PipelineState, (void **)&sky_pso);
+    if (FAILED(hr) || !sky_pso) {
+        fprintf(stderr, "pora_dx12: CreateGraphicsPipelineState (sky_pso) failed (hr=0x%08lx)\n", (unsigned long)hr);
+        free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
+        ID3D12RootSignature_Release(rootsig);
+        ID3D12CommandQueue_Release(queue);
+        ID3D12Device_Release(dev);
+        return -16;
+    }
 
     D3D12_INPUT_ELEMENT_DESC ied[2] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -355,8 +387,16 @@ int32_t pora_dx12_render_png(
     pso_d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
 
     ID3D12PipelineState *mesh_pso = NULL;
-    ID3D12Device_CreateGraphicsPipelineState(dev, &pso_d, &IID_ID3D12PipelineState, (void **)&mesh_pso);
+    hr = ID3D12Device_CreateGraphicsPipelineState(dev, &pso_d, &IID_ID3D12PipelineState, (void **)&mesh_pso);
     free(b_svs); free(b_sfs); free(b_avs); free(b_afs);
+    if (FAILED(hr) || !mesh_pso) {
+        fprintf(stderr, "pora_dx12: CreateGraphicsPipelineState (mesh_pso) failed (hr=0x%08lx)\n", (unsigned long)hr);
+        ID3D12PipelineState_Release(sky_pso);
+        ID3D12RootSignature_Release(rootsig);
+        ID3D12CommandQueue_Release(queue);
+        ID3D12Device_Release(dev);
+        return -17;
+    }
 
     // Geometry + bucketed instance buffer + SRV descriptors (FirstElement = offsets[m])
     PoraGeomData geom;
@@ -376,6 +416,21 @@ int32_t pora_dx12_render_png(
     ID3D12Resource *cbuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, 256u, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *inst_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, total_inst * sizeof(DrawInstance), D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *light_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (light_count > 0 ? light_count : 1u) * sizeof(PointLightGpu), D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!vbuf || !ibuf || !cbuf || !inst_buf || !light_buf) {
+        fprintf(stderr, "pora_dx12: failed to allocate upload buffers\n");
+        pora_geom_free(&geom);
+        if (light_buf) ID3D12Resource_Release(light_buf);
+        if (inst_buf) ID3D12Resource_Release(inst_buf);
+        if (cbuf) ID3D12Resource_Release(cbuf);
+        if (ibuf) ID3D12Resource_Release(ibuf);
+        if (vbuf) ID3D12Resource_Release(vbuf);
+        ID3D12PipelineState_Release(mesh_pso);
+        ID3D12PipelineState_Release(sky_pso);
+        ID3D12RootSignature_Release(rootsig);
+        ID3D12CommandQueue_Release(queue);
+        ID3D12Device_Release(dev);
+        return -18;
+    }
 
     void *ptr = NULL;
     ID3D12Resource_Map(vbuf, 0, NULL, &ptr); memcpy(ptr, geom.verts, geom.v_count * sizeof(PoraVertex)); ID3D12Resource_Unmap(vbuf, 0, NULL);
@@ -424,7 +479,7 @@ int32_t pora_dx12_render_png(
         sd.Format = DXGI_FORMAT_UNKNOWN;
         sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sd.Buffer.FirstElement = offsets[m];
+        sd.Buffer.FirstElement = counts[m] > 0 ? offsets[m] : 0u;
         sd.Buffer.NumElements = (UINT)(counts[m] > 0 ? counts[m] : 1u);
         sd.Buffer.StructureByteStride = sizeof(DrawInstance);
         D3D12_CPU_DESCRIPTOR_HANDLE h = { srv_cpu.ptr + (SIZE_T)m * srv_inc };

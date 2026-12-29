@@ -28,6 +28,12 @@ fi
 
 cmake -S "$SRC" -B "$BUILD" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
+  -DINTERPROCEDURAL_OPTIMIZATION=OFF \
+  -DUSE_STATIC_MSVC_RUNTIME_LIBRARY=OFF \
+  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL \
+  -DCMAKE_CXX_VISIBILITY_PRESET=default \
+  -DCMAKE_C_VISIBILITY_PRESET=default \
   -DJPH_BUILD_SHARED=OFF \
   -DJPH_SAMPLES=OFF \
   -DJPH_TESTS=OFF \
@@ -42,12 +48,20 @@ cmake -S "$SRC" -B "$BUILD" \
   -DJPH_USE_MTL=OFF \
   "${EXTRA_CMAKE[@]}"
 
-cmake --build "$BUILD" --target joltc -j4
+cmake --build "$BUILD" --config Release --target joltc -j4
 
 mkdir -p "$PKG_VENDOR/include" "$PKG_VENDOR/lib"
 cp "$SRC/include/joltc.h" "$PKG_VENDOR/include/joltc.h"
-cp "$BUILD/lib/libjoltc.a" "$PKG_VENDOR/lib/libjoltc.a"
-cp "$BUILD/lib/libJolt.a" "$PKG_VENDOR/lib/libJolt.a"
+if [ -f "$BUILD/lib/Release/joltc.lib" ]; then
+  cp "$BUILD/lib/Release/joltc.lib" "$PKG_VENDOR/lib/joltc.lib"
+  cp "$BUILD/lib/Release/Jolt.lib" "$PKG_VENDOR/lib/Jolt.lib"
+elif [ -f "$BUILD/lib/joltc.lib" ]; then
+  cp "$BUILD/lib/joltc.lib" "$PKG_VENDOR/lib/joltc.lib"
+  cp "$BUILD/lib/Jolt.lib" "$PKG_VENDOR/lib/Jolt.lib"
+else
+  cp "$BUILD/lib/libjoltc.a" "$PKG_VENDOR/lib/libjoltc.a"
+  cp "$BUILD/lib/libJolt.a" "$PKG_VENDOR/lib/libJolt.a"
+fi
 
 ls -lh "$PKG_VENDOR/include/joltc.h" "$PKG_VENDOR/lib/"
 echo "=== Static JoltC (MIT, CROSS_PLATFORM_DETERMINISTIC=ON) ready ==="

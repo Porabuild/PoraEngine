@@ -39,7 +39,7 @@ typedef struct {
 
 static uint64_t vk_now_us(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    timespec_get(&ts, TIME_UTC);
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
@@ -428,14 +428,20 @@ int32_t pora_vulkan_render_png(
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
         .dynamicRendering = VK_TRUE,
     };
+    VkPhysicalDeviceShaderDrawParametersFeatures draw_params_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
+        .pNext = &dyn_feat,
+        .shaderDrawParameters = VK_TRUE,
+    };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &dyn_feat,
+        .pNext = &draw_params_feat,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
     };
     VkDevice dev = VK_NULL_HANDLE;
     if (vkCreateDevice(pd, &dci, NULL, &dev) != VK_SUCCESS) {
+        fprintf(stderr, "pora_vulkan: vkCreateDevice failed (dynamicRendering + shaderDrawParameters)\n");
         vkDestroyInstance(inst, NULL);
         free(spv_bytes);
         return -14;
@@ -470,7 +476,13 @@ int32_t pora_vulkan_render_png(
         .pBindings = bindings,
     };
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-    vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl);
+    if (vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl) != VK_SUCCESS) {
+        fprintf(stderr, "pora_vulkan: vkCreateDescriptorSetLayout failed\n");
+        vkDestroyShaderModule(dev, sm, NULL);
+        vkDestroyDevice(dev, NULL);
+        vkDestroyInstance(inst, NULL);
+        return -16;
+    }
 
     VkPipelineLayoutCreateInfo plci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -478,7 +490,14 @@ int32_t pora_vulkan_render_png(
         .pSetLayouts = &dsl,
     };
     VkPipelineLayout playout = VK_NULL_HANDLE;
-    vkCreatePipelineLayout(dev, &plci, NULL, &playout);
+    if (vkCreatePipelineLayout(dev, &plci, NULL, &playout) != VK_SUCCESS) {
+        fprintf(stderr, "pora_vulkan: vkCreatePipelineLayout failed\n");
+        vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+        vkDestroyShaderModule(dev, sm, NULL);
+        vkDestroyDevice(dev, NULL);
+        vkDestroyInstance(inst, NULL);
+        return -17;
+    }
 
     // Build Dynamic Rendering PSOs (4x MSAA, RGBA8_UNORM + D32_SFLOAT)
     VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
@@ -559,7 +578,15 @@ int32_t pora_vulkan_render_png(
         .layout = playout,
     };
     VkPipeline sky_pso = VK_NULL_HANDLE;
-    vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &sky_pci, NULL, &sky_pso);
+    if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &sky_pci, NULL, &sky_pso) != VK_SUCCESS || sky_pso == VK_NULL_HANDLE) {
+        fprintf(stderr, "pora_vulkan: vkCreateGraphicsPipelines (sky_pso) failed\n");
+        vkDestroyPipelineLayout(dev, playout, NULL);
+        vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+        vkDestroyShaderModule(dev, sm, NULL);
+        vkDestroyDevice(dev, NULL);
+        vkDestroyInstance(inst, NULL);
+        return -18;
+    }
 
     // 2. Mesh PBR PSO
     VkPipelineShaderStageCreateInfo mesh_stages[2] = {
@@ -610,7 +637,16 @@ int32_t pora_vulkan_render_png(
         .layout = playout,
     };
     VkPipeline mesh_pso = VK_NULL_HANDLE;
-    vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &mesh_pci, NULL, &mesh_pso);
+    if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &mesh_pci, NULL, &mesh_pso) != VK_SUCCESS || mesh_pso == VK_NULL_HANDLE) {
+        fprintf(stderr, "pora_vulkan: vkCreateGraphicsPipelines (mesh_pso) failed\n");
+        vkDestroyPipeline(dev, sky_pso, NULL);
+        vkDestroyPipelineLayout(dev, playout, NULL);
+        vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+        vkDestroyShaderModule(dev, sm, NULL);
+        vkDestroyDevice(dev, NULL);
+        vkDestroyInstance(inst, NULL);
+        return -19;
+    }
 
     // Build shared procedural geometry + bucket instances by mesh kind (0..5)
     PoraGeomData geom;
@@ -634,13 +670,30 @@ int32_t pora_vulkan_render_png(
     }
 
     VkMemoryPropertyFlags host_vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkBufAlloc vbuf, ibuf, ubuf, inst_buf, light_buf, readback_buf;
-    vk_create_buffer(dev, &mem_props, geom.v_count * sizeof(PoraVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_vis, &vbuf);
-    vk_create_buffer(dev, &mem_props, geom.i_count * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_vis, &ibuf);
-    vk_create_buffer(dev, &mem_props, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &ubuf);
-    vk_create_buffer(dev, &mem_props, total_inst_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &inst_buf);
-    vk_create_buffer(dev, &mem_props, (light_count > 0 ? light_count : 1u) * sizeof(PointLightGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &light_buf);
-    vk_create_buffer(dev, &mem_props, (VkDeviceSize)width * (VkDeviceSize)height * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_vis, &readback_buf);
+    VkBufAlloc vbuf = {0}, ibuf = {0}, ubuf = {0}, inst_buf = {0}, light_buf = {0}, readback_buf = {0};
+    if (vk_create_buffer(dev, &mem_props, geom.v_count * sizeof(PoraVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_vis, &vbuf) != 0 ||
+        vk_create_buffer(dev, &mem_props, geom.i_count * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_vis, &ibuf) != 0 ||
+        vk_create_buffer(dev, &mem_props, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &ubuf) != 0 ||
+        vk_create_buffer(dev, &mem_props, total_inst_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &inst_buf) != 0 ||
+        vk_create_buffer(dev, &mem_props, (light_count > 0 ? light_count : 1u) * sizeof(PointLightGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &light_buf) != 0 ||
+        vk_create_buffer(dev, &mem_props, (VkDeviceSize)width * (VkDeviceSize)height * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_vis, &readback_buf) != 0) {
+        fprintf(stderr, "pora_vulkan: vk_create_buffer failed\n");
+        pora_geom_free(&geom);
+        vk_destroy_buffer(dev, &readback_buf);
+        vk_destroy_buffer(dev, &light_buf);
+        vk_destroy_buffer(dev, &inst_buf);
+        vk_destroy_buffer(dev, &ubuf);
+        vk_destroy_buffer(dev, &ibuf);
+        vk_destroy_buffer(dev, &vbuf);
+        vkDestroyPipeline(dev, mesh_pso, NULL);
+        vkDestroyPipeline(dev, sky_pso, NULL);
+        vkDestroyPipelineLayout(dev, playout, NULL);
+        vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+        vkDestroyShaderModule(dev, sm, NULL);
+        vkDestroyDevice(dev, NULL);
+        vkDestroyInstance(inst, NULL);
+        return -20;
+    }
 
     void *mapped = NULL;
     vkMapMemory(dev, vbuf.mem, 0, vbuf.size, 0, &mapped);
@@ -720,10 +773,31 @@ int32_t pora_vulkan_render_png(
     }
 
     // Attachments: 4x MSAA color, 1x resolve color, 4x MSAA depth
-    VkImgAlloc msaa_img, res_img, depth_img;
-    vk_create_image(dev, &mem_props, width, height, color_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &msaa_img);
-    vk_create_image(dev, &mem_props, width, height, color_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &res_img);
-    vk_create_image(dev, &mem_props, width, height, depth_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &depth_img);
+    VkImgAlloc msaa_img = {0}, res_img = {0}, depth_img = {0};
+    if (vk_create_image(dev, &mem_props, width, height, color_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &msaa_img) != 0 ||
+        vk_create_image(dev, &mem_props, width, height, color_fmt, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &res_img) != 0 ||
+        vk_create_image(dev, &mem_props, width, height, depth_fmt, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &depth_img) != 0) {
+        fprintf(stderr, "pora_vulkan: vk_create_image failed\n");
+        pora_geom_free(&geom);
+        vk_destroy_image(dev, &depth_img);
+        vk_destroy_image(dev, &res_img);
+        vk_destroy_image(dev, &msaa_img);
+        vkDestroyDescriptorPool(dev, dpool, NULL);
+        vk_destroy_buffer(dev, &readback_buf);
+        vk_destroy_buffer(dev, &light_buf);
+        vk_destroy_buffer(dev, &inst_buf);
+        vk_destroy_buffer(dev, &ubuf);
+        vk_destroy_buffer(dev, &ibuf);
+        vk_destroy_buffer(dev, &vbuf);
+        vkDestroyPipeline(dev, mesh_pso, NULL);
+        vkDestroyPipeline(dev, sky_pso, NULL);
+        vkDestroyPipelineLayout(dev, playout, NULL);
+        vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+        vkDestroyShaderModule(dev, sm, NULL);
+        vkDestroyDevice(dev, NULL);
+        vkDestroyInstance(inst, NULL);
+        return -21;
+    }
 
     VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = gfx_q };
     VkCommandPool cpool = VK_NULL_HANDLE;
