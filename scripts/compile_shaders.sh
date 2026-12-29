@@ -41,11 +41,20 @@ fi
 # 3. Browser WebGPU WGSL
 "$SLANGC" "$SRC" -target wgsl -entry sky_vs -entry sky_fs -entry arena_vs -entry arena_fs -o "$OUT_DIR/arena_pbr.slang.wgsl"
 
-# 4. DirectX 12 HLSL SM 6.6 (+ DXIL if dxc is available)
+# 4. DirectX 12 HLSL SM 6.6 (+ offline DXIL bytecode when dxc is installed)
 "$SLANGC" "$SRC" -target hlsl -profile sm_6_6 -entry arena_vs -o "$OUT_DIR/arena_vs.hlsl"
 "$SLANGC" "$SRC" -target hlsl -profile sm_6_6 -entry arena_fs -o "$OUT_DIR/arena_fs.hlsl"
 "$SLANGC" "$SRC" -target hlsl -profile sm_6_6 -entry sky_vs -o "$OUT_DIR/sky_vs.hlsl"
 "$SLANGC" "$SRC" -target hlsl -profile sm_6_6 -entry sky_fs -o "$OUT_DIR/sky_fs.hlsl"
+if command -v dxc >/dev/null 2>&1; then
+  dxc -T vs_6_6 -E sky_vs   "$OUT_DIR/sky_vs.hlsl"   -Fo "$OUT_DIR/sky_vs.dxil"
+  dxc -T ps_6_6 -E sky_fs   "$OUT_DIR/sky_fs.hlsl"   -Fo "$OUT_DIR/sky_fs.dxil"
+  dxc -T vs_6_6 -E arena_vs "$OUT_DIR/arena_vs.hlsl" -Fo "$OUT_DIR/arena_vs.dxil"
+  dxc -T ps_6_6 -E arena_fs "$OUT_DIR/arena_fs.hlsl" -Fo "$OUT_DIR/arena_fs.dxil"
+  echo "  -> offline DXIL SM 6.6 bytecode built"
+else
+  echo "  -> HLSL SM 6.6 emitted (install DXC / Windows SDK for offline .dxil)"
+fi
 
 ls -lh "$OUT_DIR"
 echo "=== Slang 4-target compilation PASSED ==="

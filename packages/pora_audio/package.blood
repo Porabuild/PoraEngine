@@ -1,0 +1,31 @@
+Package {
+    name: "pora_audio"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pora_math" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["pora_audio_*"]
+        common: Link { include_dirs: ["c", "vendor/include"] }
+        macos: Link {
+            c_sources: ["c/pora_audio.c"]
+            include_dirs: ["c", "vendor/include"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            frameworks: ["CoreFoundation", "CoreAudio", "AudioToolbox"]
+        }
+        linux: Link {
+            c_sources: ["c/pora_audio.c"]
+            include_dirs: ["c", "vendor/include"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            ld_flags: ["-pthread"]
+            libs: ["dl", "m"]
+        }
+        windows: Link {
+            c_sources: ["c/pora_audio.c"]
+            include_dirs: ["c", "vendor/include"]
+            c_flags: ["-std=c23"]
+            libs: ["ole32"]
+        }
+    } }
+}

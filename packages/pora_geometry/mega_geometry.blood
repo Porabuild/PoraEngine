@@ -1,0 +1,554 @@
+/// Pora Engine — "Mega Geometry" Core (Virtualized Meshlet LOD DAG, Two-Phase Frustum/Normal-Cone/Hi-Z
+/// Cluster Culling, & Open Cluster-BLAS Ray Tracing Pool).
+/// 100% Pure Blood, MIT/Apache-2.0 clean-room architecture — the open cross-vendor analog to
+/// UE5 Nanite + Gears of War: E-Day virtualized geometry & Cluster Ray Tracing across Metal 4,
+/// Vulkan 1.4, DirectX 12, and Browser WebGPU.
+namespace pora_geometry
+
+/// GPU-aligned Meshlet Cluster descriptor (64 bytes, zero padding) shared across C/Metal/WGSL/HLSL.
+/// - `bound_sphere`: (center_x, center_y, center_z, radius_m)
+/// - `cone_axis_cutoff`: (axis_x, axis_y, axis_z, backface_cone_cutoff)
+/// - `lod_parent_sphere`: (parent_cx, parent_cy, parent_cz, parent_error_m)
+/// - `meta`: (first_index, index_count, lod_level, self_error_m)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct MeshletClusterGpu {
+    pub bound_sphere: simd<f32, 4>
+    pub cone_axis_cutoff: simd<f32, 4>
+    pub lod_parent_sphere: simd<f32, 4>
+    pub index_lod_err: simd<f32, 4>
+}
+
+/// Compact GPU indirect draw command (16 bytes, zero padding) emitted by GPU/CPU cluster culling.
+@repr(C, nopad)
+@derive(Copy, Eq, Show, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct IndirectClusterCmd {
+    pub cluster_id: u32
+    pub instance_id: u32
+    pub first_index: u32
+    pub index_count: u32
+}
+
+/// CPU/DAG cluster node with strict monotone screen-space error bounds (`parent_error > self_error`).
+@derive(Eq, Show)
+pub struct DagCluster {
+    pub id: u32
+    pub lod_level: u8
+    pub parent_id: u32
+    pub first_index: u32
+    pub index_count: u32
+    pub unique_verts: u32
+    pub leaf_span_start: u32
+    pub leaf_span_end: u32
+    pub center: pora_math.Vec3
+    pub radius: f32
+    pub cone_axis: pora_math.Vec3
+    /// Backface normal-cone cutoff = sin(half_angle). >= 1.0 disables cone cull.
+    pub cone_cutoff: f32
+    pub self_error_m: f32
+    pub parent_error_m: f32
+    pub parent_center: pora_math.Vec3
+    pub parent_radius: f32
+}
+
+pub struct ClusterDag {
+    pub mesh_name: str
+    pub max_lod: u8
+    pub leaf_count: u32
+    pub total_triangles: u32
+    pub clusters: Vec<DagCluster>
+    pub gpu_clusters: Vec<MeshletClusterGpu>
+    pub indices: Vec<u32>
+}
+
+/// Emits C/Metal/WGSL/HLSL ABI declarations for Mega Geometry GPU structs.
+pub fn emit_geometry_c_abi() -> str {
+    abi.c_header("PORA_MEGA_GEOMETRY_ABI_H", [
+        abi.C.c_decl(Option<MeshletClusterGpu>.None),
+        abi.C.c_decl(Option<IndirectClusterCmd>.None),
+        abi.C.c_decl(Option<LightReservoirGpu>.None),
+    ])
+}
+
+priv fn pack_meshlet_gpu(c: DagCluster) -> MeshletClusterGpu {
+    MeshletClusterGpu {
+        bound_sphere: std.simd.f32x4.from_array([c.center.x, c.center.y, c.center.z, c.radius]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([c.cone_axis.x, c.cone_axis.y, c.cone_axis.z, c.cone_cutoff]),
+        lod_parent_sphere: std.simd.f32x4.from_array([c.parent_center.x, c.parent_center.y, c.parent_center.z, c.parent_error_m]),
+        index_lod_err: std.simd.f32x4.from_array([c.first_index.to_f32(), c.index_count.to_f32(), c.lod_level.to_f32(), c.self_error_m]),
+    }
+}
+
+/// Partitions a `pora_assets.MeshSource` into hardware-optimal Meshlets (`<= max_verts`, `<= max_tris`)
+/// and constructs a bottom-up Hierarchical Cluster LOD DAG with monotone screen-space error bounds.
+pub fn build_cluster_dag(mesh: pora_assets.MeshSource, max_verts: u32, max_tris: u32) -> ClusterDag {
+    let mv = std.num.clamp(max_verts, 16u32, 64u32)
+    let mt = std.num.clamp(max_tris, 8u32, 124u32)
+    let tri_total = (mesh.indices.len() / 3u64).to_u32()
+
+    let clusters = Vec.with_capacity<DagCluster>(std.num.max(8u64, (tri_total.to_u64() / mt.to_u64() + 2u64) * 2u64))
+    let out_indices = Vec.with_capacity<u32>(mesh.indices.len() * 2u64)
+
+    // 1. Build LOD 0 leaf meshlets respecting both `max_verts` and `max_tris`
+    let cur_verts = Vec.with_capacity<u32>(mv.to_u64())
+    let cur_tris_start: u32 = 0u32
+    let cur_tri_count: u32 = 0u32
+
+    let t: u32 = 0u32
+    while t < tri_total {
+        let base = t.to_u64() * 3u64
+        let i0 = mesh.indices[base]
+        let i1 = mesh.indices[base + 1u64]
+        let i2 = mesh.indices[base + 2u64]
+
+        // Count how many new unique vertices this triangle adds to the current meshlet
+        let add_v: u32 = 0u32
+        let has0 = false
+        let has1 = false
+        let has2 = false
+        for vi in 0..cur_verts.len() {
+            let v = cur_verts[vi]
+            if v == i0 { has0 = true }
+            if v == i1 { has1 = true }
+            if v == i2 { has2 = true }
+        }
+        if !has0 { add_v += 1u32 }
+        if !has1 && i1 != i0 { add_v += 1u32 }
+        if !has2 && i2 != i0 && i2 != i1 { add_v += 1u32 }
+
+        let must_flush = cur_tri_count > 0u32 && (cur_tri_count >= mt || (cur_verts.len().to_u32() + add_v) > mv)
+        if must_flush {
+            let cid = clusters.len().to_u32()
+            clusters.push(finalize_leaf_cluster(
+                mesh,
+                out_indices.view_of(),
+                cid,
+                cur_tris_start,
+                cur_tri_count * 3u32,
+                cur_verts.len().to_u32(),
+            ))
+            cur_verts.clear()
+            cur_tris_start = out_indices.len().to_u32()
+            cur_tri_count = 0u32
+            has0 = false; has1 = false; has2 = false
+        }
+
+        if !has0 { cur_verts.push(i0) }
+        if !has1 && i1 != i0 { cur_verts.push(i1) }
+        if !has2 && i2 != i0 && i2 != i1 { cur_verts.push(i2) }
+        out_indices.push(i0)
+        out_indices.push(i1)
+        out_indices.push(i2)
+        cur_tri_count += 1u32
+        t += 1u32
+    }
+
+    if cur_tri_count > 0u32 {
+        let cid = clusters.len().to_u32()
+        clusters.push(finalize_leaf_cluster(
+            mesh,
+            out_indices.view_of(),
+            cid,
+            cur_tris_start,
+            cur_tri_count * 3u32,
+            cur_verts.len().to_u32(),
+        ))
+    }
+
+    let leaf_count = clusters.len().to_u32()
+
+    // 2. Build Hierarchical Cluster LOD DAG bottom-up (grouping 2-4 sibling clusters per parent)
+    let level_start: u32 = 0u32
+    let level_end: u32 = leaf_count
+    let cur_lod: u8 = 0u8
+
+    while (level_end - level_start) > 1u32 && cur_lod < 7u8 {
+        let next_lod = cur_lod + 1u8
+        let next_start = clusters.len().to_u32()
+        let ci = level_start
+        while ci < level_end {
+            let group_end = std.num.min(ci + 4u32, level_end)
+            let parent_id = clusters.len().to_u32()
+
+            // Merged bounding sphere + conservative geometric simplification error for parent cluster
+            let sum_c = pora_math.VEC3_ZERO
+            let cnt = (group_end - ci).to_f32()
+            let max_child_err = 0.0f32
+            let span_s = clusters[ci.to_u64()].leaf_span_start
+            let span_e = clusters[(group_end - 1u32).to_u64()].leaf_span_end
+            for k in ci.to_u64()..group_end.to_u64() {
+                sum_c = sum_c.add(clusters[k].center)
+                if clusters[k].self_error_m > max_child_err {
+                    max_child_err = clusters[k].self_error_m
+                }
+            }
+            let p_center = sum_c.scale(1.0f32 / cnt)
+            let p_radius = 0.0f32
+            let cone_sum = pora_math.VEC3_ZERO
+            for k in ci.to_u64()..group_end.to_u64() {
+                let d = clusters[k].center.sub(p_center).len() + clusters[k].radius
+                if d > p_radius { p_radius = d }
+                cone_sum = cone_sum.add(clusters[k].cone_axis)
+            }
+            // Decimated representative index slice (stride-2 coarse triangle proxy for parent LOD)
+            let p_first_idx = out_indices.len().to_u32()
+            for k in ci.to_u64()..group_end.to_u64() {
+                let ch = clusters[k]
+                let n_tris = ch.index_count / 3u32
+                let ti: u32 = 0u32
+                while ti < n_tris {
+                    let src_b = (ch.first_index + ti * 3u32).to_u64()
+                    out_indices.push(out_indices[src_b])
+                    out_indices.push(out_indices[src_b + 1u64])
+                    out_indices.push(out_indices[src_b + 2u64])
+                    ti += 2u32
+                }
+            }
+            let p_idx_count = out_indices.len().to_u32() - p_first_idx
+
+            // Strict monotone parent geometric error: guarantees zero-crack continuous DAG cut
+            let p_err = std.f32.max(max_child_err * 2.15f32, p_radius * 0.035f32 * next_lod.to_f32())
+            let p_axis = cone_sum.normalize_or_zero()
+            let p_cutoff = if p_axis.dot(p_axis) < 0.25f32 { 1.0f32 } else { compute_group_cone_cutoff(clusters.view_of(), ci, group_end, p_axis) }
+
+            for k in ci.to_u64()..group_end.to_u64() {
+                clusters[k].parent_id = parent_id
+                clusters[k].parent_error_m = p_err
+                clusters[k].parent_center = p_center
+                clusters[k].parent_radius = p_radius
+            }
+
+            clusters.push(DagCluster {
+                id: parent_id,
+                lod_level: next_lod,
+                parent_id: std.u32.MAX,
+                first_index: p_first_idx,
+                index_count: p_idx_count,
+                unique_verts: mv,
+                leaf_span_start: span_s,
+                leaf_span_end: span_e,
+                center: p_center,
+                radius: p_radius,
+                cone_axis: p_axis,
+                cone_cutoff: p_cutoff,
+                self_error_m: p_err,
+                parent_error_m: 1.0e9f32,
+                parent_center: p_center,
+                parent_radius: p_radius,
+            })
+
+            ci = group_end
+        }
+        level_start = next_start
+        level_end = clusters.len().to_u32()
+        cur_lod = next_lod
+    }
+
+    let gpu_clusters = Vec.with_capacity<MeshletClusterGpu>(clusters.len())
+    for i in 0..clusters.len() {
+        gpu_clusters.push(pack_meshlet_gpu(clusters[i]))
+    }
+
+    ClusterDag {
+        mesh_name: mesh.name.clone(),
+        max_lod: cur_lod,
+        leaf_count,
+        total_triangles: tri_total,
+        clusters,
+        gpu_clusters,
+        indices: out_indices,
+    }
+}
+
+priv fn finalize_leaf_cluster(
+    mesh: pora_assets.MeshSource,
+    indices: [u32],
+    cid: u32,
+    first_index: u32,
+    index_count: u32,
+    unique_verts: u32,
+) -> DagCluster {
+    let bmin = pora_math.Vec3.splat(1.0e9f32)
+    let bmax = pora_math.Vec3.splat(-1.0e9f32)
+    let n_sum = pora_math.VEC3_ZERO
+    let n_tris = index_count / 3u32
+
+    for t in 0..n_tris.to_u64() {
+        let b = first_index.to_u64() + t * 3u64
+        let p0 = mesh.positions[indices[b].to_u64()]
+        let p1 = mesh.positions[indices[b + 1u64].to_u64()]
+        let p2 = mesh.positions[indices[b + 2u64].to_u64()]
+
+        bmin = pora_math.Vec3.new(
+            std.f32.min(bmin.x, std.f32.min(p0.x, std.f32.min(p1.x, p2.x))),
+            std.f32.min(bmin.y, std.f32.min(p0.y, std.f32.min(p1.y, p2.y))),
+            std.f32.min(bmin.z, std.f32.min(p0.z, std.f32.min(p1.z, p2.z))),
+        )
+        bmax = pora_math.Vec3.new(
+            std.f32.max(bmax.x, std.f32.max(p0.x, std.f32.max(p1.x, p2.x))),
+            std.f32.max(bmax.y, std.f32.max(p0.y, std.f32.max(p1.y, p2.y))),
+            std.f32.max(bmax.z, std.f32.max(p0.z, std.f32.max(p1.z, p2.z))),
+        )
+        let fn_v = p1.sub(p0).cross(p2.sub(p0)).normalize_or_zero()
+        n_sum = n_sum.add(fn_v)
+    }
+
+    let center = bmin.add(bmax).scale(0.5f32)
+    let radius = 0.0f32
+    for i in 0..index_count.to_u64() {
+        let p = mesh.positions[indices[first_index.to_u64() + i].to_u64()]
+        let d = p.sub(center).len()
+        if d > radius { radius = d }
+    }
+
+    let axis = n_sum.normalize_or_zero()
+    let min_dot = 1.0f32
+    if axis.dot(axis) > 0.25f32 {
+        for t in 0..n_tris.to_u64() {
+            let b = first_index.to_u64() + t * 3u64
+            let p0 = mesh.positions[indices[b].to_u64()]
+            let p1 = mesh.positions[indices[b + 1u64].to_u64()]
+            let p2 = mesh.positions[indices[b + 2u64].to_u64()]
+            let fn_v = p1.sub(p0).cross(p2.sub(p0)).normalize_or_zero()
+            let dp = fn_v.dot(axis)
+            if dp < min_dot { min_dot = dp }
+        }
+    } else {
+        min_dot = -1.0f32
+    }
+
+    // Backface cone cutoff: if all triangle normals lie within half-angle alpha (cos alpha = min_dot),
+    // cluster is fully backfacing whenever dot(view_dir, axis) >= sin(alpha) = sqrt(1 - min_dot^2).
+    let cone_cutoff = if min_dot <= 0.1f32 {
+        1.0f32 // wide spread -> disable backface cone cull
+    } else {
+        let sin_a = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - min_dot * min_dot))
+        // Add small conservative angular margin
+        std.f32.min(0.999f32, sin_a + 0.02f32)
+    }
+
+    DagCluster {
+        id: cid,
+        lod_level: 0u8,
+        parent_id: std.u32.MAX,
+        first_index,
+        index_count,
+        unique_verts,
+        leaf_span_start: cid,
+        leaf_span_end: cid + 1u32,
+        center,
+        radius: std.f32.max(radius, 1.0e-4f32),
+        cone_axis: axis,
+        cone_cutoff,
+        self_error_m: 0.0f32,
+        parent_error_m: 1.0e9f32,
+        parent_center: center,
+        parent_radius: std.f32.max(radius, 1.0e-4f32),
+    }
+}
+
+priv fn compute_group_cone_cutoff(clusters: [DagCluster], s: u32, e: u32, axis: pora_math.Vec3) -> f32 {
+    let min_dot = 1.0f32
+    for k in s.to_u64()..e.to_u64() {
+        if clusters[k].cone_cutoff >= 0.99f32 { return 1.0f32 }
+        let dp = clusters[k].cone_axis.dot(axis)
+        if dp < min_dot { min_dot = dp }
+    }
+    if min_dot <= 0.25f32 { 1.0f32 } else { std.f32.min(0.999f32, std.f32.sqrt(1.0f32 - min_dot * min_dot) + 0.08f32) }
+}
+
+/// Projects world-space geometric error `err_m` to screen pixels at distance `dist_m`.
+pub fn projected_error_px(err_m: f32, dist_m: f32, proj_scale_px: f32) -> f32 {
+    if err_m <= 0.0f32 { return 0.0f32 }
+    let d = std.f32.max(dist_m, 0.25f32)
+    (err_m * proj_scale_px) / d
+}
+
+@derive(Copy, Eq, Show)
+pub struct CullStats {
+    pub total_clusters: u32
+    pub dag_cut_selected: u32
+    pub frustum_culled: u32
+    pub cone_culled: u32
+    pub hiz_culled: u32
+    pub emitted_draws: u32
+}
+
+/// Conservative coarse Hi-Z depth pyramid (8x4 tile max-depth buffer) for Phase-1/2 occlusion culling.
+pub struct HiZPyramid {
+    pub cols: u32
+    pub rows: u32
+    pub max_depth: Vec<f32>
+}
+
+pub fn HiZPyramid.new_clear(cols: u32, rows: u32) -> HiZPyramid {
+    let n = (cols * rows).to_u64()
+    HiZPyramid {
+        cols,
+        rows,
+        max_depth: Vec.filled<f32>(n, 1.0f32),
+    }
+}
+
+pub fn HiZPyramid.set_occluder_tile(mut hz: HiZPyramid, tx: u32, ty: u32, depth01: f32) {
+    if tx < hz.cols && ty < hz.rows {
+        let ix = (ty * hz.cols + tx).to_u64()
+        if depth01 < hz.max_depth[ix] {
+            hz.max_depth[ix] = depth01
+        }
+    }
+}
+
+/// Zero-alloc Two-Phase Virtualized Geometry DAG Cut + Frustum + Normal-Cone + Hi-Z Cluster Culler.
+/// Emits surviving `IndirectClusterCmd` draw commands directly into pre-allocated `out_cmds`.
+pub fn select_and_cull_clusters(
+    dag: ClusterDag,
+    instance_id: u32,
+    world_offset: pora_math.Vec3,
+    cam_pos: pora_math.Vec3,
+    vp: pora_math.Mat4,
+    proj_scale_px: f32,
+    error_threshold_px: f32,
+    hiz: HiZPyramid,
+    mut out_cmds: Vec<IndirectClusterCmd>,
+) -> CullStats {
+    out_cmds.clear()
+    let st = CullStats {
+        total_clusters: dag.clusters.len().to_u32(),
+        dag_cut_selected: 0u32,
+        frustum_culled: 0u32,
+        cone_culled: 0u32,
+        hiz_culled: 0u32,
+        emitted_draws: 0u32,
+    }
+
+    for i in 0..dag.clusters.len() {
+        let c = dag.clusters[i]
+        let wc = c.center.add(world_offset)
+        let wp = c.parent_center.add(world_offset)
+
+        // 1. Continuous Nanite DAG Cut: self error <= threshold AND parent error > threshold
+        //    Evaluates parent distance using exact `(parent_center, parent_radius)` so child & parent
+        //    agree bit-for-bit on the cut boundary (mathematically zero cracks, zero overlaps!).
+        let self_dist = std.f32.max(0.25f32, wc.sub(cam_pos).len() - c.radius)
+        let parent_dist = std.f32.max(0.25f32, wp.sub(cam_pos).len() - c.parent_radius)
+        let self_px = projected_error_px(c.self_error_m, self_dist, proj_scale_px)
+        let parent_px = projected_error_px(c.parent_error_m, parent_dist, proj_scale_px)
+        if !(self_px <= error_threshold_px && parent_px > error_threshold_px) {
+            continue
+        }
+        st.dag_cut_selected += 1u32
+
+        // 2. Normal-cone backface cluster cull (1 dot product rejects entire backfacing meshlets!)
+        if c.cone_cutoff < 0.99f32 {
+            let to_cluster = wc.sub(cam_pos)
+            let d = to_cluster.len()
+            if d > c.radius {
+                let view_dir = to_cluster.scale(1.0f32 / d)
+                // Conservative sphere-offset cone test: dot(view_dir, axis) >= cutoff + radius/d
+                if view_dir.dot(c.cone_axis) >= (c.cone_cutoff + c.radius / d) {
+                    st.cone_culled += 1u32
+                    continue
+                }
+            }
+        }
+
+        // 3. Conservative clip-space frustum sphere cull
+        let clip = vp.mul_vec4(pora_math.Vec4.new(wc.x, wc.y, wc.z, 1.0f32))
+        let w_pad = clip.w + c.radius * 2.5f32
+        if clip.w < -c.radius
+            || clip.x < -w_pad || clip.x > w_pad
+            || clip.y < -w_pad || clip.y > w_pad
+            || clip.z > w_pad
+        {
+            st.frustum_culled += 1u32
+            continue
+        }
+
+        // 4. Conservative Hi-Z depth pyramid occlusion test
+        if clip.w > 0.25f32 && hiz.cols > 0u32 && hiz.rows > 0u32 {
+            let ndc_x = clip.x / clip.w
+            let ndc_y = clip.y / clip.w
+            let ndc_z = (clip.z - c.radius * 0.5f32) / clip.w
+            if ndc_x >= -1.0f32 && ndc_x <= 1.0f32 && ndc_y >= -1.0f32 && ndc_y <= 1.0f32 {
+                let u = std.f32.clamp(ndc_x * 0.5f32 + 0.5f32, 0.0f32, 0.9999f32)
+                let v = std.f32.clamp(0.5f32 - ndc_y * 0.5f32, 0.0f32, 0.9999f32)
+                let tx = (u * hiz.cols.to_f32()).to_u32()
+                let ty = (v * hiz.rows.to_f32()).to_u32()
+                let ix = (ty * hiz.cols + tx).to_u64()
+                if ix < hiz.max_depth.len() && ndc_z > hiz.max_depth[ix] {
+                    st.hiz_culled += 1u32
+                    continue
+                }
+            }
+        }
+
+        out_cmds.push(IndirectClusterCmd {
+            cluster_id: c.id,
+            instance_id,
+            first_index: c.first_index,
+            index_count: c.index_count,
+        })
+        st.emitted_draws += 1u32
+    }
+    st
+}
+
+// -----------------------------------------------------------------------------
+// Open Cluster-BLAS Ray Tracing Pool ("Mega Geometry" Cluster RT Residence Manager)
+// -----------------------------------------------------------------------------
+@derive(Copy, Eq, Show)
+pub struct ClusterBlasEntry {
+    pub cluster_id: u32
+    pub lod_level: u8
+    pub last_used_frame: u64
+    pub built: bool
+}
+
+/// Manages LOD-matched per-cluster ray-tracing BLASes under a strict per-frame build cap
+/// (prevents RT BVH rebuild stutter on dense/deforming virtualized geometry).
+pub struct ClusterBlasPool {
+    pub max_builds_per_frame: u32
+    pub entries: Vec<ClusterBlasEntry>
+    pub total_builds: u64
+}
+
+pub fn ClusterBlasPool.new(max_builds_per_frame: u32, cap: u64) -> ClusterBlasPool {
+    ClusterBlasPool {
+        max_builds_per_frame: if max_builds_per_frame == 0u32 { 1u32 } else { max_builds_per_frame },
+        entries: Vec.with_capacity<ClusterBlasEntry>(cap),
+        total_builds: 0u64,
+    }
+}
+
+/// Updates resident Cluster-BLAS set for the currently selected visible DAG cut.
+/// Returns the number of BLAS builds scheduled this frame (guaranteed <= `max_builds_per_frame`).
+pub fn ClusterBlasPool.sync_visible_cut(
+    mut pool: ClusterBlasPool,
+    cmds: [IndirectClusterCmd],
+    dag: ClusterDag,
+    frame_index: u64,
+) -> u32 {
+    let builds: u32 = 0u32
+    for i in 0..cmds.len() {
+        let cid = cmds[i].cluster_id
+        let found = for j in 0..pool.entries.len() {
+            if pool.entries[j].cluster_id == cid {
+                pool.entries[j].last_used_frame = frame_index
+                break true
+            }
+        } else { false }
+        if !found && builds < pool.max_builds_per_frame {
+            let lod = if cid.to_u64() < dag.clusters.len() { dag.clusters[cid.to_u64()].lod_level } else { 0u8 }
+            pool.entries.push(ClusterBlasEntry {
+                cluster_id: cid,
+                lod_level: lod,
+                last_used_frame: frame_index,
+                built: true,
+            })
+            builds += 1u32
+            pool.total_builds += 1u64
+        }
+    }
+    builds
+}

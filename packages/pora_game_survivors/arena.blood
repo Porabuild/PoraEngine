@@ -10,6 +10,16 @@ pub struct PlayerInput {
     pub dash: bool = false
 }
 
+/// Zero-alloc combat audio cue emitted by `ArenaGame.step` for `pora_audio` (miniaudio) & WebAudio.
+/// `kind`: 1=PlasmaShot, 2=EnemyHit, 3=EnemyKill, 4=XpPickup, 5=HeroDash, 6=HeroDamage.
+@derive(Copy, Eq, Show)
+pub struct AudioEvent {
+    pub kind: u32
+    pub x: f32
+    pub z: f32
+    pub pitch: f32
+}
+
 @derive(Copy, std.SoA)
 pub struct Enemy {
     pub x: f32
@@ -89,10 +99,11 @@ pub struct ArenaGame {
     pub bolts: Bolt.SoA
     pub gems: Gem.SoA
 
-    // Reused zero-alloc GPU frame buffers
+    // Reused zero-alloc GPU frame buffers & per-tick spatial audio cue ring
     pub uniforms: pora_rhi.FrameUniforms
     pub instances: Vec<pora_rhi.DrawInstance>
     pub lights: Vec<pora_rhi.PointLightGpu>
+    pub audio_events: Vec<AudioEvent>
 }
 
 /// Declarative Scene IR for the Pora Arena courtyard — resolved & verified by `pora_scene`.
@@ -256,6 +267,7 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_
         },
         instances: Vec.with_capacity<pora_rhi.DrawInstance>(1536u64),
         lights: Vec.with_capacity<pora_rhi.PointLightGpu>(64u64),
+        audio_events: Vec.with_capacity<AudioEvent>(64u64),
     }
 
     let capped = if initial_enemies > 1000u32 { 1000u32 } else { initial_enemies }
@@ -312,10 +324,17 @@ priv fn resolve_prop_collisions(props: [StaticProp], x: f32, z: f32, body_r: f32
     (std.f32.clamp(px, -arena_half, arena_half), std.f32.clamp(pz, -arena_half, arena_half))
 }
 
+priv fn emit_audio_cue(mut g: ArenaGame, kind: u32, x: f32, z: f32, pitch: f32) {
+    if g.audio_events.len() < 64u64 {
+        g.audio_events.push(AudioEvent { kind, x, z, pitch })
+    }
+}
+
 /// Executes one deterministic fixed simulation tick (0 heap allocations after init!).
 pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
     g.elapsed_s = g.elapsed_s + dt
     g.tick += 1u64
+    g.audio_events.clear()
 
     // 1. Hero movement with crisp acceleration, dash impulse, and swept pillar slide collision
     let in_len = std.f32.sqrt(input.move_x * input.move_x + input.move_z * input.move_z)
@@ -327,6 +346,7 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
     if input.dash && g.dash_cd <= 0.0f32 && in_len > 1.0e-4f32 {
         speed = 20.0f32
         g.dash_cd = 1.0f32
+        emit_audio_cue(mut g, 5u32, g.hero_x, g.hero_z, 1.0f32)
     }
 
     let blend = std.f32.min(1.0f32, dt * 14.0f32)
@@ -396,6 +416,7 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
                 })
             }
             g.fire_cd = 0.16f32
+            emit_audio_cue(mut g, 1u32, g.hero_x, g.hero_z, 0.94f32 + ((g.tick % 5u64).to_f32() * 0.03f32))
         }
     }
 
@@ -417,6 +438,7 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
                     g.enemies.flash[ei] = 1.0f32
                     g.enemies.vx[ei] = g.enemies.vx[ei] + g.bolts.vx[bi] * 0.25f32
                     g.enemies.vz[ei] = g.enemies.vz[ei] + g.bolts.vz[bi] * 0.25f32
+                    emit_audio_cue(mut g, 2u32, g.enemies.x[ei], g.enemies.z[ei], 1.0f32)
                     hit = true
                     break
                 }
@@ -445,6 +467,7 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
             if (try g.enemies.swap_remove(ei)).is_err() { break }
             g.kills += 1u32
             g.score += 100u32
+            emit_audio_cue(mut g, 3u32, gx, gz, 0.92f32 + ((g.kills % 4u32).to_f32() * 0.06f32))
             continue
         }
 
@@ -496,8 +519,12 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
         if fl > 0.0f32 { g.enemies.flash[ei] = std.f32.max(0.0f32, fl - dt * 6.0f32) }
 
         if dist < 0.92f32 {
+            let prev_flash = g.hero_flash
             g.hero_hp = std.f32.max(10.0f32, g.hero_hp - dt * 12.0f32)
             g.hero_flash = 0.8f32
+            if prev_flash < 0.1f32 {
+                emit_audio_cue(mut g, 6u32, g.hero_x, g.hero_z, 1.0f32)
+            }
         }
         ei += 1u64
     }
@@ -513,6 +540,7 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
         if d2 < 0.9f32 {
             g.xp += g.gems.value[gi]
             g.score += 25u32
+            emit_audio_cue(mut g, 4u32, gx, gz, 1.0f32 + ((g.xp % 50u32).to_f32() * 0.006f32))
             if (try g.gems.swap_remove(gi)).is_err() { break }
             continue
         }

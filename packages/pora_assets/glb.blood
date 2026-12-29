@@ -1,0 +1,397 @@
+/// Pure-Blood Zero-Dependency glTF 2.0 Binary (`.glb`) Loader & Encoder (`pora_assets`).
+/// Runs identically on macOS, Linux, Windows, Browser WASM32, and Blood VM fuzz tests.
+/// Feeds directly into `pora_geometry` (Meshlet + Cluster LOD DAG builder) and GPU upload paths.
+namespace pora_assets
+
+@derive(Show, Eq)
+pub struct AssetError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct PbrMaterialAsset {
+    pub base_color: pora_math.Vec3
+    pub roughness: f32
+    pub metallic: f32
+}
+
+pub struct MeshSource {
+    pub name: str
+    pub positions: Vec<pora_math.Vec3>
+    pub normals: Vec<pora_math.Vec3>
+    pub uvs: Vec<pora_math.Vec2>
+    pub indices: Vec<u32>
+    pub bounds: pora_math.Aabb
+    pub material: PbrMaterialAsset
+}
+
+pub fn read_u16_le(data: [u8], off: u64) -> u16 fails { AssetError } {
+    if off + 2u64 > data.len() {
+        fail AssetError { message: "unexpected EOF reading u16" }
+    }
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+pub fn read_u32_le(data: [u8], off: u64) -> u32 fails { AssetError } {
+    if off + 4u64 > data.len() {
+        fail AssetError { message: "unexpected EOF reading u32" }
+    }
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_u64_le(data: [u8], off: u64) -> u64 fails { AssetError } {
+    let lo = read_u32_le(data, off)?.to_u64()
+    let hi = read_u32_le(data, off + 4u64)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn read_f32_le(data: [u8], off: u64) -> f32 fails { AssetError } {
+    let bits = read_u32_le(data, off)?
+    std.f32.from_bits(bits)
+}
+
+pub fn push_u16_le(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn push_u64_le(mut dst: Vec<u8>, v: u64) {
+    push_u32_le(mut dst, (v & 0xFFFF_FFFFu64).to_u32())
+    push_u32_le(mut dst, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+pub fn push_f32_le(mut dst: Vec<u8>, v: f32) {
+    push_u32_le(mut dst, v.to_bits())
+}
+
+priv fn json_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64()
+        .None => .None
+    }
+}
+
+priv fn json_f32(v: view std.json.Value, key: str, fallback: f32) -> f32 {
+    match v.get_view(key) {
+        .Some(f) => match f.as_f64() {
+            .Some(x) => x.to_f32()
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn accessor_slice_info(
+    root: std.json.Value,
+    acc_idx: u64,
+    bin_len: u64,
+) -> (u64, u64, u64, u64) fails { AssetError } {
+    let accs = match root.get_view("accessors") {
+        .Some(a) => a
+        .None => fail AssetError { message: "glTF missing accessors array" }
+    }
+    let acc = match accs.at_view(acc_idx) {
+        .Some(a) => a
+        .None => fail AssetError { message: "glTF accessor index out of bounds" }
+    }
+    let bv_idx = match json_u64(acc, "bufferView") {
+        .Some(i) => i
+        .None => fail AssetError { message: "glTF accessor missing bufferView" }
+    }
+    let acc_off = json_u64(acc, "byteOffset") ?? 0u64
+    let count = match json_u64(acc, "count") {
+        .Some(c) => c
+        .None => fail AssetError { message: "glTF accessor missing count" }
+    }
+    let comp_type = match json_u64(acc, "componentType") {
+        .Some(ct) => ct
+        .None => fail AssetError { message: "glTF accessor missing componentType" }
+    }
+
+    let bvs = match root.get_view("bufferViews") {
+        .Some(b) => b
+        .None => fail AssetError { message: "glTF missing bufferViews array" }
+    }
+    let bv = match bvs.at_view(bv_idx) {
+        .Some(b) => b
+        .None => fail AssetError { message: "glTF bufferView index out of bounds" }
+    }
+    let bv_off = json_u64(bv, "byteOffset") ?? 0u64
+    let bv_len = match json_u64(bv, "byteLength") {
+        .Some(l) => l
+        .None => fail AssetError { message: "glTF bufferView missing byteLength" }
+    }
+    let bv_stride = json_u64(bv, "byteStride") ?? 0u64
+
+    let start = bv_off + acc_off
+    if bv_off + bv_len > bin_len || start > bin_len {
+        fail AssetError { message: "glTF bufferView exceeds BIN chunk length" }
+    }
+    (start, count, comp_type, bv_stride)
+}
+
+/// Parses a Khronos glTF 2.0 binary (`.glb`) buffer into an indexed 3D `MeshSource`.
+/// Auto-computes smooth vertex normals if `NORMAL` attribute is omitted.
+pub fn parse_glb(data: [u8]) -> MeshSource fails { AssetError } {
+    if data.len() < 28u64 {
+        fail AssetError { message: "GLB buffer too short (< 28 bytes)" }
+    }
+    let magic = read_u32_le(data, 0u64)?
+    let version = read_u32_le(data, 4u64)?
+    let total_len = read_u32_le(data, 8u64)?.to_u64()
+    if magic != 0x4654_6C67u32 {
+        fail AssetError { message: "invalid GLB magic (expected 'glTF')" }
+    }
+    if version != 2u32 {
+        fail AssetError { message: "unsupported GLB version (expected 2)" }
+    }
+    if total_len > data.len() || total_len < 28u64 {
+        fail AssetError { message: "GLB declared length exceeds buffer size" }
+    }
+
+    // Chunk 0: JSON (0x4E4F534A)
+    let json_len = read_u32_le(data, 12u64)?.to_u64()
+    let json_type = read_u32_le(data, 16u64)?
+    if json_type != 0x4E4F_534Au32 || 20u64 + json_len > total_len {
+        fail AssetError { message: "invalid or truncated GLB JSON chunk" }
+    }
+    let json_slice = data[20u64..(20u64 + json_len)]
+    let json_str = try { std.text.from_utf8_slice(json_slice)? } catch {
+        std.Malformed { .. } => fail AssetError { message: "GLB JSON chunk is not valid UTF-8" }
+    }
+    let root = match try std.json.Value.parse(json_str.trim()) {
+        .Ok(v) => v
+        .Err(_) => fail AssetError { message: "GLB JSON parse failed" }
+    }
+
+    // Chunk 1: BIN (0x004E4942)
+    let bin_hdr = 20u64 + json_len
+    if bin_hdr + 8u64 > total_len {
+        fail AssetError { message: "GLB missing BIN chunk header" }
+    }
+    let bin_len = read_u32_le(data, bin_hdr)?.to_u64()
+    let bin_type = read_u32_le(data, bin_hdr + 4u64)?
+    let bin_start = bin_hdr + 8u64
+    if bin_type != 0x004E_4942u32 || bin_start + bin_len > total_len {
+        fail AssetError { message: "invalid or truncated GLB BIN chunk" }
+    }
+    let bin = data[bin_start..(bin_start + bin_len)]
+
+    // Mesh 0, Primitive 0
+    let meshes = match root.get_view("meshes") {
+        .Some(m) => m
+        .None => fail AssetError { message: "glTF missing meshes" }
+    }
+    let mesh0 = match meshes.at_view(0u64) {
+        .Some(m) => m
+        .None => fail AssetError { message: "glTF meshes array is empty" }
+    }
+    let mesh_name = match mesh0.get_view("name") {
+        .Some(n) => (n.as_str() ?? "glb_mesh").clone()
+        .None => "glb_mesh"
+    }
+    let prims = match mesh0.get_view("primitives") {
+        .Some(p) => p
+        .None => fail AssetError { message: "glTF mesh missing primitives" }
+    }
+    let prim0 = match prims.at_view(0u64) {
+        .Some(p) => p
+        .None => fail AssetError { message: "glTF primitives array is empty" }
+    }
+    let attrs = match prim0.get_view("attributes") {
+        .Some(a) => a
+        .None => fail AssetError { message: "glTF primitive missing attributes" }
+    }
+
+    // Read POSITION (VEC3 f32)
+    let pos_acc = match json_u64(attrs, "POSITION") {
+        .Some(i) => i
+        .None => fail AssetError { message: "glTF primitive missing POSITION attribute" }
+    }
+    let (pos_off, v_count, pos_ct, pos_st) = accessor_slice_info(root, pos_acc, bin.len())?
+    if pos_ct != 5126u64 || v_count == 0u64 {
+        fail AssetError { message: "glTF POSITION must be non-empty FLOAT (5126)" }
+    }
+    let pos_stride = if pos_st == 0u64 { 12u64 } else { pos_st }
+    let positions = Vec.with_capacity<pora_math.Vec3>(v_count)
+    let bmin = pora_math.Vec3.splat(1.0e9f32)
+    let bmax = pora_math.Vec3.splat(-1.0e9f32)
+    for i in 0..v_count {
+        let base = pos_off + i * pos_stride
+        let x = read_f32_le(bin, base)?
+        let y = read_f32_le(bin, base + 4u64)?
+        let z = read_f32_le(bin, base + 8u64)?
+        let p = pora_math.Vec3.new(x, y, z)
+        bmin = pora_math.Vec3.new(std.f32.min(bmin.x, x), std.f32.min(bmin.y, y), std.f32.min(bmin.z, z))
+        bmax = pora_math.Vec3.new(std.f32.max(bmax.x, x), std.f32.max(bmax.y, y), std.f32.max(bmax.z, z))
+        positions.push(p)
+    }
+
+    // Read indices (UNSIGNED_SHORT=5123 or UNSIGNED_INT=5125, or synthesize sequential)
+    let indices = Vec.with_capacity<u32>(v_count)
+    if json_u64(prim0, "indices") is .Some(idx_acc) {
+        let (idx_off, i_count, idx_ct, _) = accessor_slice_info(root, idx_acc, bin.len())?
+        indices.reserve(i_count)
+        for i in 0..i_count {
+            let v_idx = if idx_ct == 5123u64 {
+                read_u16_le(bin, idx_off + i * 2u64)?.to_u32()
+            } else if idx_ct == 5125u64 {
+                read_u32_le(bin, idx_off + i * 4u64)?
+            } else {
+                fail AssetError { message: "unsupported glTF index componentType" }
+            }
+            if v_idx.to_u64() >= v_count {
+                fail AssetError { message: "glTF index out of vertex bounds" }
+            }
+            indices.push(v_idx)
+        }
+    } else {
+        for i in 0..v_count {
+            indices.push(i.to_u32())
+        }
+    }
+
+    // Read NORMAL (VEC3 f32) or auto-generate smooth triangle normals
+    let normals = Vec.with_capacity<pora_math.Vec3>(v_count)
+    if json_u64(attrs, "NORMAL") is .Some(n_acc) {
+        let (n_off, n_count, n_ct, n_st) = accessor_slice_info(root, n_acc, bin.len())?
+        if n_ct != 5126u64 || n_count != v_count {
+            fail AssetError { message: "glTF NORMAL count/type mismatch" }
+        }
+        let n_stride = if n_st == 0u64 { 12u64 } else { n_st }
+        for i in 0..v_count {
+            let base = n_off + i * n_stride
+            let nx = read_f32_le(bin, base)?
+            let ny = read_f32_le(bin, base + 4u64)?
+            let nz = read_f32_le(bin, base + 8u64)?
+            normals.push(pora_math.Vec3.new(nx, ny, nz).normalize_or_zero())
+        }
+    } else {
+        for _ in 0..v_count { normals.push(pora_math.VEC3_ZERO) }
+        let tri_count = indices.len() / 3u64
+        for t in 0..tri_count {
+            let ia = indices[t * 3u64].to_u64()
+            let ib = indices[t * 3u64 + 1u64].to_u64()
+            let ic = indices[t * 3u64 + 2u64].to_u64()
+            let e1 = positions[ib].sub(positions[ia])
+            let e2 = positions[ic].sub(positions[ia])
+            let fn_v = e1.cross(e2)
+            normals[ia] = normals[ia].add(fn_v)
+            normals[ib] = normals[ib].add(fn_v)
+            normals[ic] = normals[ic].add(fn_v)
+        }
+        for i in 0..v_count {
+            let n = normals[i].normalize_or_zero()
+            normals[i] = if n.dot(n) < 1.0e-5f32 { pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) } else { n }
+        }
+    }
+
+    // Read TEXCOORD_0 (optional VEC2 f32)
+    let uvs = Vec.with_capacity<pora_math.Vec2>(v_count)
+    if json_u64(attrs, "TEXCOORD_0") is .Some(uv_acc) {
+        let (u_off, u_count, u_ct, u_st) = accessor_slice_info(root, uv_acc, bin.len())?
+        if u_ct == 5126u64 && u_count == v_count {
+            let u_stride = if u_st == 0u64 { 8u64 } else { u_st }
+            for i in 0..v_count {
+                let base = u_off + i * u_stride
+                uvs.push(pora_math.Vec2 { x: read_f32_le(bin, base)?, y: read_f32_le(bin, base + 4u64)? })
+            }
+        }
+    }
+    if uvs.len() < v_count {
+        uvs.clear()
+        for _ in 0..v_count { uvs.push(pora_math.Vec2 { x: 0.0f32, y: 0.0f32 }) }
+    }
+
+    // Optional PBR material factors
+    let mat = PbrMaterialAsset {
+        base_color: pora_math.Vec3.new(0.8f32, 0.8f32, 0.82f32),
+        roughness: 0.45f32,
+        metallic: 0.0f32,
+    }
+    if root.get_view("materials") is .Some(mats) {
+        if mats.at_view(0u64) is .Some(m0) {
+            if m0.get_view("pbrMetallicRoughness") is .Some(pbr) {
+                mat.roughness = json_f32(pbr, "roughnessFactor", 0.45f32)
+                mat.metallic = json_f32(pbr, "metallicFactor", 0.0f32)
+                if pbr.get_view("baseColorFactor") is .Some(bcf) {
+                    let r = match bcf.at_view(0u64) { .Some(x) => (x.as_f64() ?? 0.8f64).to_f32(), .None => 0.8f32 }
+                    let g = match bcf.at_view(1u64) { .Some(x) => (x.as_f64() ?? 0.8f64).to_f32(), .None => 0.8f32 }
+                    let b = match bcf.at_view(2u64) { .Some(x) => (x.as_f64() ?? 0.82f64).to_f32(), .None => 0.82f32 }
+                    mat.base_color = pora_math.Vec3.new(r, g, b)
+                }
+            }
+        }
+    }
+
+    MeshSource {
+        name: mesh_name,
+        positions,
+        normals,
+        uvs,
+        indices,
+        bounds: pora_math.Aabb { min: bmin, max: bmax },
+        material: mat,
+    }
+}
+
+/// Encodes a `MeshSource` into a spec-compliant Khronos glTF 2.0 binary (`.glb`) buffer.
+pub fn encode_glb(mesh: MeshSource) -> Vec<u8> {
+    let v_count = mesh.positions.len()
+    let i_count = mesh.indices.len()
+    let pos_bytes = v_count * 12u64
+    let norm_bytes = v_count * 12u64
+    let idx_bytes = i_count * 4u64
+    let bin_raw = pos_bytes + norm_bytes + idx_bytes
+    let bin_pad = (4u64 - (bin_raw % 4u64)) % 4u64
+    let bin_len = bin_raw + bin_pad
+
+    let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"PoraEngine\"},\"meshes\":[{\"name\":\"${mesh.name}\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0}]}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[${mesh.material.base_color.x},${mesh.material.base_color.y},${mesh.material.base_color.z},1.0],\"metallicFactor\":${mesh.material.metallic},\"roughnessFactor\":${mesh.material.roughness}}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":$pos_bytes},{\"buffer\":0,\"byteOffset\":$pos_bytes,\"byteLength\":$norm_bytes},{\"buffer\":0,\"byteOffset\":${pos_bytes + norm_bytes},\"byteLength\":$idx_bytes}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$v_count,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":$v_count,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5125,\"count\":$i_count,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":$bin_raw}]}"
+    let jb: [u8] = json
+    let json_pad = (4u64 - (jb.len() % 4u64)) % 4u64
+    let json_len = jb.len() + json_pad
+    let total_len = 12u64 + 8u64 + json_len + 8u64 + bin_len
+
+    let out = Vec.with_capacity<u8>(total_len)
+    // 12-byte GLB header
+    push_u32_le(mut out, 0x4654_6C67u32) // "glTF"
+    push_u32_le(mut out, 2u32)
+    push_u32_le(mut out, total_len.to_u32())
+
+    // JSON chunk
+    push_u32_le(mut out, json_len.to_u32())
+    push_u32_le(mut out, 0x4E4F_534Au32) // "JSON"
+    for i in 0..jb.len() { out.push(jb[i]) }
+    for _ in 0..json_pad { out.push(0x20u8) } // space padding per glTF 2.0 spec
+
+    // BIN chunk
+    push_u32_le(mut out, bin_len.to_u32())
+    push_u32_le(mut out, 0x004E_4942u32) // "BIN\0"
+    for i in 0..v_count {
+        let p = mesh.positions[i]
+        push_f32_le(mut out, p.x)
+        push_f32_le(mut out, p.y)
+        push_f32_le(mut out, p.z)
+    }
+    for i in 0..v_count {
+        let n = if i < mesh.normals.len() { mesh.normals[i] } else { pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+        push_f32_le(mut out, n.x)
+        push_f32_le(mut out, n.y)
+        push_f32_le(mut out, n.z)
+    }
+    for i in 0..i_count {
+        push_u32_le(mut out, mesh.indices[i])
+    }
+    for _ in 0..bin_pad { out.push(0u8) }
+    out
+}

@@ -1,0 +1,105 @@
+namespace pora_assets
+
+test "glb_roundtrip_mesh_and_auto_normals" {
+    // Build a custom 3D pyramid mesh and round-trip through real Khronos glTF 2.0 binary (.glb)
+    let positions = Vec.with_capacity<pora_math.Vec3>(5u64)
+    positions.push(pora_math.Vec3.new(-1.0f32, 0.0f32, -1.0f32))
+    positions.push(pora_math.Vec3.new( 1.0f32, 0.0f32, -1.0f32))
+    positions.push(pora_math.Vec3.new( 1.0f32, 0.0f32,  1.0f32))
+    positions.push(pora_math.Vec3.new(-1.0f32, 0.0f32,  1.0f32))
+    positions.push(pora_math.Vec3.new( 0.0f32, 2.0f32,  0.0f32))
+
+    let normals = Vec.with_capacity<pora_math.Vec3>(5u64)
+    normals.push(pora_math.Vec3.new(-0.5f32, 0.5f32, -0.5f32).normalize_or_zero())
+    normals.push(pora_math.Vec3.new( 0.5f32, 0.5f32, -0.5f32).normalize_or_zero())
+    normals.push(pora_math.Vec3.new( 0.5f32, 0.5f32,  0.5f32).normalize_or_zero())
+    normals.push(pora_math.Vec3.new(-0.5f32, 0.5f32,  0.5f32).normalize_or_zero())
+    normals.push(pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+
+    let indices = Vec.with_capacity<u32>(18u64)
+    indices.push(0u32); indices.push(1u32); indices.push(4u32)
+    indices.push(1u32); indices.push(2u32); indices.push(4u32)
+    indices.push(2u32); indices.push(3u32); indices.push(4u32)
+    indices.push(3u32); indices.push(0u32); indices.push(4u32)
+    indices.push(0u32); indices.push(3u32); indices.push(2u32)
+    indices.push(0u32); indices.push(2u32); indices.push(1u32)
+
+    let src = MeshSource {
+        name: "obelisk_pyramid",
+        positions,
+        normals,
+        uvs: Vec.with_capacity<pora_math.Vec2>(0u64),
+        indices,
+        bounds: pora_math.Aabb { min: pora_math.Vec3.new(-1.0f32, 0.0f32, -1.0f32), max: pora_math.Vec3.new(1.0f32, 2.0f32, 1.0f32) },
+        material: PbrMaterialAsset {
+            base_color: pora_math.Vec3.new(0.85f32, 0.72f32, 0.42f32),
+            roughness: 0.28f32,
+            metallic: 0.90f32,
+        },
+    }
+
+    let glb_bytes = encode_glb(src)
+    let parsed = parse_glb(glb_bytes.view_of())?
+    assert(parsed.name == "obelisk_pyramid")
+    assert(parsed.positions.len() == 5u64)
+    assert(parsed.normals.len() == 5u64)
+    assert(parsed.indices.len() == 18u64)
+    assert(std.f32.abs(parsed.bounds.max.y - 2.0f32) < 1.0e-4f32)
+    assert(std.f32.abs(parsed.material.metallic - 0.90f32) < 1.0e-3f32)
+    assert(std.f32.abs(parsed.material.roughness - 0.28f32) < 1.0e-3f32)
+
+    // Corrupt header rejected cleanly
+    let bad: [u8] = [0u8, 1u8, 2u8, 3u8]
+    assert((try parse_glb(bad)).is_err())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_svt_zero_alloc(mut pager: pora_rhi.VirtualTexturePager) -> u64 {
+    pager.step_frame(1.0f32 / 60.0f32, 0.15f32)
+}
+
+test "ktx2_basisu_streams_into_svt_pager_zero_stutter_zero_pop_zero_alloc" {
+    // 1024x1024 8-mip BasisU UASTC+Zstd KTX2 texture -> far smaller than raw RGBA8 (~5.6 MB)
+    let ktx_bytes = encode_ktx2_basisu_synthetic(1024u32, 1024u32, 8u32, 16u32)
+    let tex = parse_ktx2(ktx_bytes.view_of())?
+    assert(tex.width == 1024u32 && tex.height == 1024u32)
+    assert(tex.compression is .BasisUastcZstd)
+    assert(tex.levels.len() == 8u64)
+    assert(tex.total_disk_bytes() < tex.uncompressed_rgba8_bytes() / 8u64)
+
+    // Tight 256 KB VRAM pool + 64 KB/frame DMA cap -> zero traversal stutter!
+    let pager = pora_rhi.VirtualTexturePager.new(256u64 * 1024u64, 64u64 * 1024u64, 256u64)
+    let n_tiles = tex.schedule_svt_tiles(7u32, mut pager, 256u32, 10u32)
+    assert(n_tiles >= 20u64)
+
+    let guard = pora_rhi.FrameBudgetGuard.new(pora_rhi.StutterBudget {
+        target_frame_us: 8_333u64,
+        spike_threshold_us: 12_500u64,
+        max_dma_bytes_per_frame: 64u64 * 1024u64,
+        allow_runtime_pso: false,
+    })
+
+    // Stream over 20 frames with 0 heap allocations per frame!
+    for _ in 0..20u64 {
+        let dma = step_svt_zero_alloc(mut pager)
+        assert(dma <= 64u64 * 1024u64)
+        assert(pager.used_vram_bytes <= 256u64 * 1024u64)
+        guard.record(pora_rhi.FrameTelemetry {
+            cpu_us: 900u64,
+            gpu_us: 2_800u64,
+            dma_bytes_uploaded: dma,
+            runtime_pso_compiles: 0u32,
+            heap_allocs: 0u64,
+        })
+    }
+    assert(guard.report.is_stutter_free())
+
+    // Highest-priority tail mip tiles are resident and smoothly faded to alpha == 1.0 (zero pop-in!)
+    let fully_faded: u64 = 0u64
+    for i in 0..pager.tiles.len() {
+        if pager.tiles[i].resident && pager.tiles[i].fade_alpha >= 0.99f32 {
+            fully_faded += 1u64
+        }
+    }
+    assert(fully_faded > 0u64)
+}

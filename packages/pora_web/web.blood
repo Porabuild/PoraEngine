@@ -143,6 +143,29 @@ pub fn pora_web_hud_stats(handle: u64, mut out: [u32]) -> u32 {
     }
 }
 
+@export("pora_web_copy_audio_events")
+pub fn pora_web_copy_audio_events(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let taken = std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle)
+    match move taken {
+        .None => 0u32
+        .Some(g) => {
+            let cap_ev = out.len() / 4u64
+            let n = if g.audio_events.len() < cap_ev { g.audio_events.len() } else { cap_ev }
+            for i in 0..n {
+                let ev = g.audio_events[i]
+                let b = i * 4u64
+                out[b] = ev.kind.to_f32()
+                out[b + 1u64] = ev.x - g.hero_x
+                out[b + 2u64] = ev.z - g.hero_z
+                out[b + 3u64] = ev.pitch
+            }
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            n.to_u32()
+        }
+    }
+}
+
 @export("pora_web_destroy")
 pub fn pora_web_destroy(handle: u64) -> u32 {
     if handle == 0u64 { return 0u32 }

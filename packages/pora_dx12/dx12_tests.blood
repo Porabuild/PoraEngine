@@ -1,8 +1,14 @@
-namespace pora_dx12.tests
+namespace pora_dx12
 
-test "DX12 C shim compiles cleanly against Blood-generated pora_abi_gen.h with exact struct layout" {
-    provide { pora_dx12.NativeDx12 } {
-        assert pora_dx12.verify_c_abi()
-        let _ = pora_dx12.probe_dx12()
+test "dx12_c_abi_geom_png_and_probe" {
+    provide { NativeDx12 } {
+        assert(verify_c_abi())
+        assert(selftest_geometry_and_png(""))
+        let info = probe_dx12()
+        let name = gpu_device_name()
+        assert(!name.is_empty())
+        if info.available == 1u32 {
+            assert(info.warp_fallback == 0u32 || info.warp_fallback == 1u32)
+        }
     }
 }

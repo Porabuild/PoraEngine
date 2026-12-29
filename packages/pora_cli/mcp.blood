@@ -19,7 +19,7 @@ priv fn mcp_tools_list_json(id_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":$tools}}"
 }
 
-priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs { pora_metal.NativeMetal, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
+priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
     let parsed = try std.json.Value.parse(trimmed)
@@ -85,7 +85,7 @@ priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs 
                         .Some(a) => match a.get_view("ticks") { .Some(v) => v.as_u64() ?? 90u64, .None => 90u64 }
                         .None => 90u64
                     }
-                    return .Some(mcp_tool_result(id_json, run_render_json(out_p, w, h, mode, ticks, 260u32)))
+                    return .Some(mcp_tool_result(id_json, run_render_json(out_p, w, h, mode, ticks, 260u32, "auto")))
                 }
                 if tool_name == "pora_visual_audit" {
                     let p = match args {
@@ -123,7 +123,7 @@ priv fn handle_mcp_line(line: str, mut hot: McpHotSession) -> Option<str> needs 
     }
 }
 
-pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
+pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, std.sys.Fs, std.sys.Process } {
     let all = try { std.sys.Stdio.read_all_bytes(16_777_216u64)? } catch { std.sys.IoError { .. } => return }
     let text = try { all.to_str()? } catch { std.Malformed { .. } => return }
     let hot = McpHotSession.new("out/pora_hot_tick.dylib")

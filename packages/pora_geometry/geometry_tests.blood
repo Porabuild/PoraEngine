@@ -1,0 +1,190 @@
+namespace pora_geometry
+
+priv fn build_grid_mesh(nx: u32, nz: u32, size_m: f32) -> pora_assets.MeshSource {
+    let vx = nx + 1u32
+    let vz = nz + 1u32
+    let v_count = (vx * vz).to_u64()
+    let positions = Vec.with_capacity<pora_math.Vec3>(v_count)
+    let normals = Vec.with_capacity<pora_math.Vec3>(v_count)
+    for z in 0..vz.to_u64() {
+        for x in 0..vx.to_u64() {
+            let fx = (x.to_f32() / nx.to_f32() - 0.5f32) * size_m
+            let fz = (z.to_f32() / nz.to_f32() - 0.5f32) * size_m
+            let fy = std.f32.sin(fx * 0.5f32) * 0.12f32
+            positions.push(pora_math.Vec3.new(fx, fy, fz))
+            normals.push(pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        }
+    }
+    let indices = Vec.with_capacity<u32>((nx * nz * 6u32).to_u64())
+    for z in 0..nz.to_u64() {
+        for x in 0..nx.to_u64() {
+            let a = (z * vx.to_u64() + x).to_u32()
+            let b = a + 1u32
+            let c = a + vx
+            let d = c + 1u32
+            indices.push(a); indices.push(c); indices.push(b)
+            indices.push(b); indices.push(c); indices.push(d)
+        }
+    }
+    pora_assets.MeshSource {
+        name: "mega_terrain_patch",
+        positions,
+        normals,
+        uvs: Vec.with_capacity<pora_math.Vec2>(0u64),
+        indices,
+        bounds: pora_math.Aabb { min: pora_math.Vec3.new(-size_m * 0.5f32, -0.2f32, -size_m * 0.5f32), max: pora_math.Vec3.new(size_m * 0.5f32, 0.2f32, size_m * 0.5f32) },
+        material: pora_assets.PbrMaterialAsset {
+            base_color: pora_math.Vec3.new(0.5f32, 0.5f32, 0.55f32),
+            roughness: 0.7f32,
+            metallic: 0.0f32,
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cull_zero_alloc(
+    dag: ClusterDag,
+    cam_pos: pora_math.Vec3,
+    vp: pora_math.Mat4,
+    hiz: HiZPyramid,
+    mut cmds: Vec<IndirectClusterCmd>,
+) -> CullStats {
+    select_and_cull_clusters(dag, 0u32, pora_math.VEC3_ZERO, cam_pos, vp, 900.0f32, 1.0f32, hiz, mut cmds)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn megalights_ris_zero_alloc(
+    lights: [pora_rhi.PointLightGpu],
+    shade_pos: pora_math.Vec3,
+    shade_norm: pora_math.Vec3,
+    mut rng: pora_math.Rng,
+) -> ReStirReservoir {
+    sample_megalights_ris(lights, shade_pos, shade_norm, 32u32, mut rng)
+}
+
+test "mega_geometry_glb_to_meshlet_dag_continuous_lod_cull_and_cluster_rt" {
+    // 24x24 grid = 1,152 triangles round-tripped through real glTF 2.0 (.glb) -> Cluster LOD DAG!
+    let raw_mesh = build_grid_mesh(24u32, 24u32, 16.0f32)
+    let glb = pora_assets.encode_glb(raw_mesh)
+    let parsed = pora_assets.parse_glb(glb.view_of())?
+
+    let dag = build_cluster_dag(parsed, 64u32, 124u32)
+    assert(dag.total_triangles == 1152u32)
+    assert(dag.leaf_count >= 10u32)
+    assert(dag.max_lod >= 2u8)
+    assert(dag.gpu_clusters.len() == dag.clusters.len())
+    assert(emit_geometry_c_abi().contains("MeshletClusterGpu"))
+
+    // Every leaf cluster strictly satisfies hardware meshlet limits (<=64 verts, <=124 tris)
+    for i in 0..dag.leaf_count.to_u64() {
+        let c = dag.clusters[i]
+        assert(c.unique_verts <= 64u32)
+        assert(c.index_count / 3u32 <= 124u32)
+        assert(c.parent_error_m > c.self_error_m)
+    }
+
+    let proj = pora_math.Mat4.perspective_rh_zo(1.047197f32, 16.0f32 / 9.0f32, 0.2f32, 400.0f32)
+    let hiz = HiZPyramid.new_clear(8u32, 4u32)
+    let cmds = Vec.with_capacity<IndirectClusterCmd>(dag.clusters.len())
+
+    // 1. Close camera -> high detail (more clusters selected, 0 heap allocs!)
+    let cam_close = pora_math.Vec3.new(0.0f32, 4.0f32, 10.0f32)
+    let view_close = pora_math.Mat4.look_at_rh(cam_close, pora_math.VEC3_ZERO, pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let st_close = cull_zero_alloc(dag, cam_close, proj.mul(view_close), hiz, mut cmds)
+    assert(st_close.dag_cut_selected >= dag.leaf_count / 2u32)
+    assert(st_close.emitted_draws > 0u32)
+
+    // 2. Far camera (380m away) -> continuous DAG cut coarsens cleanly to fewer higher-LOD clusters
+    //    AND covers 100% of leaf clusters with zero gaps and zero overlaps!
+    let proj_far = pora_math.Mat4.perspective_rh_zo(1.047197f32, 16.0f32 / 9.0f32, 0.2f32, 1200.0f32)
+    let cam_far = pora_math.Vec3.new(0.0f32, 80.0f32, 380.0f32)
+    let view_far = pora_math.Mat4.look_at_rh(cam_far, pora_math.VEC3_ZERO, pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let st_far = cull_zero_alloc(dag, cam_far, proj_far.mul(view_far), hiz, mut cmds)
+    assert(st_far.dag_cut_selected > 0u32 && st_far.dag_cut_selected < st_close.dag_cut_selected)
+    let leaf_hits = Vec.filled<u32>(dag.leaf_count.to_u64(), 0u32)
+    for i in 0..cmds.len() {
+        let cl = dag.clusters[cmds[i].cluster_id.to_u64()]
+        for lf in cl.leaf_span_start.to_u64()..cl.leaf_span_end.to_u64() {
+            leaf_hits[lf] += 1u32
+        }
+    }
+    for lf in 0..dag.leaf_count.to_u64() {
+        assert(leaf_hits[lf] == 1u32) // Mathematical proof: ZERO cracks, ZERO duplicate draws!
+    }
+
+    // 3. Camera below terrain looking up -> normal-cone backface cluster culler rejects backfacing clusters!
+    let cam_below = pora_math.Vec3.new(0.0f32, -8.0f32, 0.0f32)
+    let view_below = pora_math.Mat4.look_at_rh(cam_below, pora_math.VEC3_ZERO, pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    let st_below = cull_zero_alloc(dag, cam_below, proj.mul(view_below), hiz, mut cmds)
+    assert(st_below.cone_culled > 0u32)
+
+    // 4. Cluster-BLAS RT pool respects strict per-frame build cap (zero RT BVH build stutter!)
+    let _ = cull_zero_alloc(dag, cam_close, proj.mul(view_close), hiz, mut cmds)
+    let blas_pool = ClusterBlasPool.new(4u32, 64u64)
+    let b1 = blas_pool.sync_visible_cut(cmds.view_of(), dag, 1u64)
+    assert(b1 <= 4u32 && b1 > 0u32)
+    let b2 = blas_pool.sync_visible_cut(cmds.view_of(), dag, 2u64)
+    assert(b2 <= 4u32)
+}
+
+test "megalights_restir_512_lights_zero_alloc_and_vsm_static_cache" {
+    // 512 dynamic scene lights (10x classic forward limit): 1 bright hero light right above (0,2,0)
+    // and 511 dim scattered background lights -> ReSTIR DI selects strong contributor cleanly!
+    let lights = Vec.with_capacity<pora_rhi.PointLightGpu>(512u64)
+    let rng = pora_math.Rng.new(9001u64)
+    lights.push(pora_rhi.PointLightGpu {
+        pos_radius: std.simd.f32x4.from_array([0.0f32, 2.0f32, 0.0f32, 16.0f32]),
+        color_intensity: std.simd.f32x4.from_array([1.0f32, 0.85f32, 0.65f32, 40.0f32]),
+    })
+    for _ in 1..512u64 {
+        let lx = rng.range_f32(-40.0f32, 40.0f32)
+        let lz = rng.range_f32(-40.0f32, 40.0f32)
+        lights.push(pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([lx, 1.8f32, lz, 8.0f32]),
+            color_intensity: std.simd.f32x4.from_array([0.4f32, 0.6f32, 1.0f32, 2.0f32]),
+        })
+    }
+
+    let shade_p = pora_math.VEC3_ZERO
+    let shade_n = pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let r1 = megalights_ris_zero_alloc(lights.view_of(), shade_p, shade_n, mut rng)
+    let r2 = megalights_ris_zero_alloc(lights.view_of(), shade_p, shade_n, mut rng)
+    assert(r1.sample_count == 32u32)
+    // Spatiotemporal merge combines 2 reservoirs -> M = 64
+    let merged = r1
+    if r2.light_id != std.u32.MAX {
+        let p_hat = eval_light_target_pdf(lights[r2.light_id.to_u64()], shade_p, shade_n)
+        merged.merge(r2, p_hat, rng.next_f32())
+        merged.finalize()
+        assert(merged.sample_count == 64u32)
+        assert(merged.final_weight > 0.0f32)
+    }
+
+    // Virtual Shadow Map page table: capped renders/frame + static cache hits on subsequent frames!
+    let vsm = VsmPageTable.new(32u16, 4u32, 64u64)
+    for p in 0..10u16 {
+        vsm.request_page(0u8, p, 0u16, 1u64)
+    }
+    let (ren1, hit1) = vsm.step_frame(1u64)
+    assert(ren1 == 4u32 && hit1 == 0u32) // Strictly capped at 4 pages/frame (0 shadow stutter!)
+
+    // Frame 2: same 10 pages requested -> 4 already cached static, 4 more rendered!
+    for p in 0..10u16 {
+        vsm.request_page(0u8, p, 0u16, 2u64)
+    }
+    let (ren2, hit2) = vsm.step_frame(2u64)
+    assert(ren2 == 4u32 && hit2 == 4u32)
+
+    // Frame 4 after all 10 cached -> 0 renders, 10/10 static cache hits!
+    for p in 0..10u16 { vsm.request_page(0u8, p, 0u16, 3u64) }
+    let _ = vsm.step_frame(3u64)
+    for p in 0..10u16 { vsm.request_page(0u8, p, 0u16, 4u64) }
+    let (ren4, hit4) = vsm.step_frame(4u64)
+    assert(ren4 == 0u32 && hit4 == 10u32)
+
+    // Dynamic object invalidates page 3 -> exactly 1 page re-renders next frame!
+    vsm.invalidate_page(0u8, 3u16, 0u16)
+    for p in 0..10u16 { vsm.request_page(0u8, p, 0u16, 5u64) }
+    let (ren5, hit5) = vsm.step_frame(5u64)
+    assert(ren5 == 1u32 && hit5 == 9u32)
+}

@@ -179,6 +179,46 @@ async function boot() {
   const iPtr = ex.blood_alloc(MAX_INSTANCES * 16 * 4, 16) >>> 0;
   const lPtr = ex.blood_alloc(MAX_LIGHTS * 8 * 4, 16) >>> 0;
   const sPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
+  const aPtr = ex.blood_alloc(64 * 4 * 4, 16) >>> 0;
+
+  // WebAudio API procedural spatial synth (matches native miniaudio SFX voices 1:1)
+  let audioCtx = null;
+  const ensureWebAudio = () => {
+    if (captureMode || audioCtx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) audioCtx = new AC();
+  };
+  const playWebAudioEvent = (kind, dx, dz, pitch) => {
+    if (!audioCtx || audioCtx.state !== "running") return;
+    const dist = Math.hypot(dx, dz);
+    const atten = 1.0 / (1.0 + 0.085 * dist * dist);
+    if (atten < 0.03) return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    const pan = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
+    const p = Math.min(2.2, Math.max(0.5, pitch || 1.0));
+    const dur = kind === 3 ? 0.15 : (kind === 5 || kind === 6) ? 0.13 : kind === 4 ? 0.10 : 0.07;
+    if (kind === 1) { osc.type = "triangle"; osc.frequency.setValueAtTime(880 * p, now); osc.frequency.exponentialRampToValueAtTime(220 * p, now + dur); }
+    else if (kind === 2) { osc.type = "square"; osc.frequency.setValueAtTime(240 * p, now); osc.frequency.exponentialRampToValueAtTime(90 * p, now + dur); }
+    else if (kind === 3) { osc.type = "sine"; osc.frequency.setValueAtTime(145 * p, now); osc.frequency.exponentialRampToValueAtTime(55 * p, now + dur); }
+    else if (kind === 4) { osc.type = "sine"; osc.frequency.setValueAtTime(587 * p, now); osc.frequency.setValueAtTime(880 * p, now + dur * 0.45); }
+    else if (kind === 5) { osc.type = "triangle"; osc.frequency.setValueAtTime(180 * p, now); osc.frequency.exponentialRampToValueAtTime(60 * p, now + dur); }
+    else { osc.type = "sawtooth"; osc.frequency.setValueAtTime(130 * p, now); osc.frequency.exponentialRampToValueAtTime(55 * p, now + dur); }
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.18 * atten, now + 0.006);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    osc.connect(gain);
+    if (pan) {
+      pan.pan.value = Math.max(-1, Math.min(1, dx / (dist + 1.5)));
+      gain.connect(pan);
+      pan.connect(audioCtx.destination);
+    } else {
+      gain.connect(audioCtx.destination);
+    }
+    osc.start(now);
+    osc.stop(now + dur + 0.01);
+  };
 
   const geom = buildGeometry();
   const vBuf = device.createBuffer({ size: geom.verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
@@ -263,8 +303,14 @@ async function boot() {
   setDiag(initialDiagMode);
   document.querySelectorAll("#diag button").forEach((b) => b.addEventListener("click", () => setDiag(Number(b.dataset.mode))));
   window.addEventListener("keydown", (e) => {
+    ensureWebAudio();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     keys.add(e.code);
     if (e.key >= "1" && e.key <= "5") setDiag(Number(e.key) - 1);
+  });
+  window.addEventListener("pointerdown", () => {
+    ensureWebAudio();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
   });
   window.addEventListener("keyup", (e) => keys.delete(e.code));
 
@@ -379,6 +425,13 @@ async function boot() {
     const dash = keys.has("Space") ? 1 : 0;
 
     ex.pora_web_step(game, dt, mx, mz, dash, curW, curH, diagMode);
+    if (audioCtx && audioCtx.state === "running" && typeof ex.pora_web_copy_audio_events === "function") {
+      const nEv = ex.pora_web_copy_audio_events(game, aPtr, 64 * 4) >>> 0;
+      const aView = new Float32Array(ex.memory.buffer, aPtr, nEv * 4);
+      for (let i = 0; i < Math.min(nEv, 8); i++) {
+        playWebAudioEvent(Math.round(aView[i * 4]), aView[i * 4 + 1], aView[i * 4 + 2], aView[i * 4 + 3]);
+      }
+    }
     const { sView } = renderCurrentState();
 
     fpsFrames++;

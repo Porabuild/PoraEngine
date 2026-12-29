@@ -1,5 +1,5 @@
-/// Windows DirectX 12 (DXR 1.2 + Work Graphs + VRR `ALLOW_TEARING` + AMD Anti-Lag 2 hook) Shim.
-/// Consumes Blood's auto-generated `shaders/pora_abi_gen.h` with compile-time `_Static_assert` checks.
+/// Windows DirectX 12 (DXR 1.2 + Mesh Shaders + VRR `ALLOW_TEARING` + WARP CI) Native GPU Backend.
+/// Consumes Blood's auto-generated `pora_abi_gen.h` (192B/64B/32B) and Slang-compiled HLSL/DXIL SM 6.6.
 namespace pora_dx12
 
 @repr(C)
@@ -13,9 +13,42 @@ pub struct Dx12ProbeInfo {
     pub pad0: u32
 }
 
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Dx12RenderStats {
+    pub gpu_time_us: u64
+    pub cpu_time_us: u64
+    pub instances_drawn: u32
+    pub lights_active: u32
+    pub width: u32
+    pub height: u32
+    pub status: i32
+    pub pad0: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dx12Error {
+    Unavailable
+    InvalidPath
+    RenderFailed { code: i32 }
+}
+
 pub extern service NativeDx12 {
     fn probe(mut out: Dx12ProbeInfo) -> i32 = "pora_dx12_probe"
     fn abi_verify() -> i32 = "pora_dx12_abi_verify"
+    fn validate_hlsl_dir(shader_dir: std.ffi.CStr) -> i32 = "pora_dx12_validate_hlsl_dir"
+    fn selftest_geom_png(tmp_png_path: std.ffi.CStr) -> i32 = "pora_dx12_selftest_geom_png"
+    fn render_png(
+        uniforms: pora_rhi.FrameUniforms,
+        instances: [pora_rhi.DrawInstance],
+        lights: [pora_rhi.PointLightGpu],
+        width: u32,
+        height: u32,
+        shader_dir: std.ffi.CStr,
+        out_path: std.ffi.CStr,
+        mut out_stats: Dx12RenderStats,
+    ) -> i32 = "pora_dx12_render_png"
+    fn device_name(mut dst: [u8]) -> u64 = "pora_dx12_device_name"
 }
 
 pub fn probe_dx12() -> Dx12ProbeInfo needs { NativeDx12 } {
@@ -33,4 +66,55 @@ pub fn probe_dx12() -> Dx12ProbeInfo needs { NativeDx12 } {
 
 pub fn verify_c_abi() -> bool needs { NativeDx12 } {
     NativeDx12.abi_verify() == 0i32
+}
+
+pub fn validate_hlsl_shaders(shader_dir: str) -> bool needs { NativeDx12 } {
+    provide { std.mem.Arena } {
+        let cp = try { std.ffi.CStr.from_str(shader_dir)? } catch { std.Malformed { .. } => return false }
+        NativeDx12.validate_hlsl_dir(cp) == 0i32
+    }
+}
+
+pub fn selftest_geometry_and_png(tmp_png_path: str) -> bool needs { NativeDx12 } {
+    provide { std.mem.Arena } {
+        let cp = try { std.ffi.CStr.from_str(tmp_png_path)? } catch { std.Malformed { .. } => return false }
+        NativeDx12.selftest_geom_png(cp) == 0i32
+    }
+}
+
+pub fn render_frame_png(
+    uniforms: pora_rhi.FrameUniforms,
+    instances: [pora_rhi.DrawInstance],
+    lights: [pora_rhi.PointLightGpu],
+    width: u32,
+    height: u32,
+    shader_dir: str,
+    out_path: str,
+) -> Dx12RenderStats needs { NativeDx12 } fails { Dx12Error } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(shader_dir)? } catch { std.Malformed { .. } => fail .InvalidPath }
+        let co = try { std.ffi.CStr.from_str(out_path)? } catch { std.Malformed { .. } => fail .InvalidPath }
+        let stats = Dx12RenderStats {
+            gpu_time_us: 0u64,
+            cpu_time_us: 0u64,
+            instances_drawn: 0u32,
+            lights_active: 0u32,
+            width,
+            height,
+            status: 0i32,
+            pad0: 0i32,
+        }
+        let rc = NativeDx12.render_png(uniforms, instances, lights, width, height, cs, co, mut stats)
+        if rc == -99i32 { fail .Unavailable }
+        if rc != 0i32 { fail .RenderFailed { code: rc } }
+        stats
+    }
+}
+
+pub fn gpu_device_name() -> str needs { NativeDx12 } {
+    let buf = Vec.filled<u8>(256u64, 0u8)
+    let n = NativeDx12.device_name(mut buf.slice_mut(0u64, 256u64))
+    let clamped = if n > 256u64 { 256u64 } else { n }
+    let slice = buf.view_of()[0u64..clamped]
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "DirectX 12 GPU" }
 }

@@ -1,0 +1,84 @@
+/// Pora Engine — `miniaudio` (MIT-0) Native Procedural & Spatial 3D Audio Engine (`pora_audio`).
+/// Provides lock-free 32-voice stereo spatialized procedural SFX for native macOS/Linux/Windows
+/// alongside deterministic offline PCM rendering for guarded CI verification.
+namespace pora_audio
+
+@derive(Copy, Eq, Show)
+pub enum SfxKind {
+    PlasmaShot
+    EnemyHit
+    EnemyKill
+    XpPickup
+    HeroDash
+    HeroDamage
+}
+
+pub fn SfxKind.to_u32(k: SfxKind) -> u32 {
+    match k {
+        .PlasmaShot => 1u32
+        .EnemyHit => 2u32
+        .EnemyKill => 3u32
+        .XpPickup => 4u32
+        .HeroDash => 5u32
+        .HeroDamage => 6u32
+    }
+}
+
+@derive(Show, Eq)
+pub struct AudioError {
+    pub message: str
+}
+
+pub extern service NativeAudio {
+    fn create(sample_rate: u32, headless: u32) -> u64 = "pora_audio_create"
+    fn destroy(handle: u64) = "pora_audio_destroy"
+    fn set_listener(handle: u64, x: f32, y: f32, z: f32, yaw: f32) = "pora_audio_set_listener"
+    fn play_spatial(handle: u64, kind: u32, x: f32, y: f32, z: f32, gain: f32, pitch: f32) = "pora_audio_play_spatial"
+    fn render_pcm(handle: u64, mut out_stereo: [f32]) -> u32 = "pora_audio_render_pcm"
+    fn active_voices(handle: u64) -> u32 = "pora_audio_active_voices"
+    fn has_hardware_device(handle: u64) -> u32 = "pora_audio_has_hardware_device"
+}
+
+/// Linear resource handle wrapping the real-time `miniaudio` playback & DSP mixer context.
+pub linear struct AudioEngine {
+    priv handle: u64
+    pub sample_rate: u32
+}
+
+pub fn AudioEngine.new(sample_rate: u32, headless: bool) -> AudioEngine needs { NativeAudio } fails { AudioError } {
+    let sr = if sample_rate < 16000u32 { 48000u32 } else { sample_rate }
+    let h = NativeAudio.create(sr, if headless { 1u32 } else { 0u32 })
+    if h == 0u64 {
+        fail AudioError { message: "failed to initialize miniaudio engine" }
+    }
+    AudioEngine { handle: h, sample_rate: sr }
+}
+
+pub fn AudioEngine.set_listener(a: AudioEngine, pos: pora_math.Vec3, yaw: f32) needs { NativeAudio } {
+    NativeAudio.set_listener(a.handle, pos.x, pos.y, pos.z, yaw)
+}
+
+pub fn AudioEngine.play_spatial(a: AudioEngine, kind: SfxKind, pos: pora_math.Vec3, gain: f32, pitch: f32) needs { NativeAudio } {
+    NativeAudio.play_spatial(a.handle, kind.to_u32(), pos.x, pos.y, pos.z, gain, pitch)
+}
+
+pub fn AudioEngine.play_spatial_raw(a: AudioEngine, kind_id: u32, x: f32, y: f32, z: f32, gain: f32, pitch: f32) needs { NativeAudio } {
+    NativeAudio.play_spatial(a.handle, kind_id, x, y, z, gain, pitch)
+}
+
+pub fn AudioEngine.render_pcm(a: AudioEngine, mut out_stereo: [f32]) -> u32 needs { NativeAudio } {
+    NativeAudio.render_pcm(a.handle, mut out_stereo)
+}
+
+pub fn AudioEngine.active_voices(a: AudioEngine) -> u32 needs { NativeAudio } {
+    NativeAudio.active_voices(a.handle)
+}
+
+pub fn AudioEngine.has_hardware_output(a: AudioEngine) -> bool needs { NativeAudio } {
+    NativeAudio.has_hardware_device(a.handle) != 0u32
+}
+
+pub fn AudioEngine.destroy(move a: AudioEngine) needs { NativeAudio } {
+    let AudioEngine { handle, .. } = move a
+    NativeAudio.destroy(handle)
+}

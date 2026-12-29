@@ -15,7 +15,7 @@ pub fn run_play_json(
     width: u32,
     height: u32,
     max_frames: u64,
-) -> str needs { pora_metal.NativeMetal, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
     let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
@@ -31,6 +31,17 @@ pub fn run_play_json(
                     let hot = McpHotSession.new("out/pora_hot_tick.dylib")
                     hot.state_box = state_box
                     defer McpHotSession.close(move hot)
+
+                    // Real CoreAudio hardware output when interactive; deterministic headless DSP when bounded
+                    let audio_res = try pora_audio.AudioEngine.new(48000u32, !activate)
+                    let audio_opt: Option<pora_audio.AudioEngine> = match move audio_res {
+                        .Ok(a) => .Some(move a)
+                        .Err(_) => .None
+                    }
+                    defer {
+                        if move audio_opt is .Some(a) { a.destroy() }
+                    }
+                    let audio_cues_played: u64 = 0u64
 
                     let clock = pora_ecs.FixedClock.new(60.0f32)
                     let pacer = pora_rhi.LowLatencyVrrPacer.new(
@@ -97,6 +108,14 @@ pub fn run_play_json(
                                         game.step(clock.step_s, pi)
                                     }
                                 }
+                                if audio_opt is .Some(ref_a) {
+                                    ref_a.set_listener(pora_math.Vec3.new(game.hero_x, 1.0f32, game.hero_z), game.hero_yaw)
+                                    for ai in 0..game.audio_events.len() {
+                                        let ev = game.audio_events[ai]
+                                        ref_a.play_spatial_raw(ev.kind, ev.x, 1.0f32, ev.z, 0.85f32, ev.pitch)
+                                        audio_cues_played += 1u64
+                                    }
+                                }
                                 game.extract_frame(win_inp.width, win_inp.height, mode)
                                 let pr = try win.present(
                                     game.uniforms,
@@ -120,7 +139,7 @@ pub fn run_play_json(
                     let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
                     let avg_cpu = if frames > 0u64 { total_cpu_us / frames } else { 0u64 }
                     let dev = pora_metal.gpu_device_name()
-                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"reloads\":$reloads}"
+                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads}"
                 }
             }
         }

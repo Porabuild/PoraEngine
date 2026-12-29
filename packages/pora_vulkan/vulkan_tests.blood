@@ -1,8 +1,14 @@
-namespace pora_vulkan.tests
+namespace pora_vulkan
 
-test "Vulkan 1.4 C shim compiles cleanly against Blood-generated pora_abi_gen.h with exact struct layout" {
-    provide { pora_vulkan.NativeVulkan } {
-        assert pora_vulkan.verify_c_abi()
-        let _ = pora_vulkan.probe_vulkan()
+test "vulkan_c_abi_geom_png_and_probe" {
+    provide { NativeVulkan } {
+        assert(verify_c_abi())
+        assert(selftest_geometry_and_png(""))
+        let info = probe_vulkan()
+        let name = gpu_device_name()
+        assert(!name.is_empty())
+        if info.available == 1u32 {
+            assert(info.api_major >= 1u32)
+        }
     }
 }

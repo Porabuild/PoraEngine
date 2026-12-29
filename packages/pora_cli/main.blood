@@ -92,7 +92,8 @@ pub fn run_render_json(
     mode_name: str,
     warmup_ticks: u64,
     initial_enemies: u32,
-) -> str needs { pora_metal.NativeMetal } {
+    backend: str,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
     let g_res = try pora_game_survivors.ArenaGame.new(2026u64, initial_enemies)
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
@@ -103,18 +104,62 @@ pub fn run_render_json(
                 g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
             }
             g.extract_frame(width, height, parse_diag_mode(mode_name))
-            let dev = pora_metal.gpu_device_name()
-            let r = try pora_metal.render_frame_png(
-                g.uniforms,
-                g.instances.view_of(),
-                g.lights.view_of(),
-                width,
-                height,
-                out_path,
+
+            if backend == "vulkan" {
+                let dev = pora_vulkan.gpu_device_name()
+                let r = try pora_vulkan.render_frame_png(
+                    g.uniforms, g.instances.view_of(), g.lights.view_of(),
+                    width, height, "out/shaders/arena_pbr.spv", out_path,
+                )
+                return match r {
+                    .Ok(st) => "{\"ok\":true,\"backend\":\"vulkan\",\"gpu\":\"${json_escape(dev)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"${json_escape(mode_name)}\",\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us}}"
+                    .Err(err) => "{\"ok\":false,\"backend\":\"vulkan\",\"error\":\"${json_escape("$err")}\"}"
+                }
+            }
+            if backend == "dx12" {
+                let dev = pora_dx12.gpu_device_name()
+                let r = try pora_dx12.render_frame_png(
+                    g.uniforms, g.instances.view_of(), g.lights.view_of(),
+                    width, height, "out/shaders", out_path,
+                )
+                return match r {
+                    .Ok(st) => "{\"ok\":true,\"backend\":\"dx12\",\"gpu\":\"${json_escape(dev)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"${json_escape(mode_name)}\",\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us}}"
+                    .Err(err) => "{\"ok\":false,\"backend\":\"dx12\",\"error\":\"${json_escape("$err")}\"}"
+                }
+            }
+
+            // Default ("auto" or "metal"): Metal -> Vulkan -> DirectX 12
+            let dev_m = pora_metal.gpu_device_name()
+            let r_m = try pora_metal.render_frame_png(
+                g.uniforms, g.instances.view_of(), g.lights.view_of(),
+                width, height, out_path,
             )
-            match r {
-                .Ok(st) => "{\"ok\":true,\"gpu\":\"${json_escape(dev)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"${json_escape(mode_name)}\",\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us}}"
-                .Err(err) => "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
+            match r_m {
+                .Ok(st) => "{\"ok\":true,\"backend\":\"metal\",\"gpu\":\"${json_escape(dev_m)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"${json_escape(mode_name)}\",\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us}}"
+                .Err(err) => {
+                    if backend == "metal" {
+                        return "{\"ok\":false,\"backend\":\"metal\",\"error\":\"${json_escape("$err")}\"}"
+                    }
+                    let dev_v = pora_vulkan.gpu_device_name()
+                    let r_v = try pora_vulkan.render_frame_png(
+                        g.uniforms, g.instances.view_of(), g.lights.view_of(),
+                        width, height, "out/shaders/arena_pbr.spv", out_path,
+                    )
+                    match r_v {
+                        .Ok(st) => "{\"ok\":true,\"backend\":\"vulkan\",\"gpu\":\"${json_escape(dev_v)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"${json_escape(mode_name)}\",\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us}}"
+                        .Err(_) => {
+                            let dev_d = pora_dx12.gpu_device_name()
+                            let r_d = try pora_dx12.render_frame_png(
+                                g.uniforms, g.instances.view_of(), g.lights.view_of(),
+                                width, height, "out/shaders", out_path,
+                            )
+                            match r_d {
+                                .Ok(st) => "{\"ok\":true,\"backend\":\"dx12\",\"gpu\":\"${json_escape(dev_d)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"${json_escape(mode_name)}\",\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us}}"
+                                .Err(ed) => "{\"ok\":false,\"error\":\"no GPU backend available (dx12: ${json_escape("$ed")})\"}"
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -167,10 +212,11 @@ pub fn run_emit_abi_json(out_dir: str) -> str needs { std.sys.Fs } {
     let w2 = try std.sys.write_text(std.path.join(out_dir, "pora_abi_gen.metal"), pora_rhi.emit_metal_abi_header())
     let w3 = try std.sys.write_text(std.path.join(out_dir, "pora_abi_gen.wgsl"), pora_rhi.emit_wgsl_abi_header())
     let w4 = try std.sys.write_text(std.path.join(out_dir, "pora_abi_gen.hlsl"), pora_rhi.emit_hlsl_abi_header())
-    if w1.is_err() || w2.is_err() || w3.is_err() || w4.is_err() {
+    let w5 = try std.sys.write_text(std.path.join(out_dir, "pora_mega_geometry_abi.h"), pora_geometry.emit_geometry_c_abi())
+    if w1.is_err() || w2.is_err() || w3.is_err() || w4.is_err() || w5.is_err() {
         return "{\"ok\":false,\"error\":\"failed to write abi headers\"}"
     }
-    "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"files\":[\"pora_abi_gen.h\",\"pora_abi_gen.metal\",\"pora_abi_gen.wgsl\",\"pora_abi_gen.hlsl\"]}"
+    "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"files\":[\"pora_abi_gen.h\",\"pora_abi_gen.metal\",\"pora_abi_gen.wgsl\",\"pora_abi_gen.hlsl\",\"pora_mega_geometry_abi.h\"]}"
 }
 
 pub fn run_visual_audit_json(path: str, is_motion: bool) -> str needs { std.sys.Process } {
@@ -203,10 +249,10 @@ priv fn write_line(s: str) -> bool needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pora_metal.NativeMetal, pora_hot.NativeHotHost } {
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost } {
         let args = std.os.args()
         if args.len() == 0u64 {
-            let _ = write_line("Pora Engine CLI v0.1.0 — commands: lint | playtest [ticks] | render [out.png] [w] [h] [mode] [ticks] | sequence [dir] [frames] | play [w] [h] [max_frames] | emit-abi [dir] | reload [ticks] | mcp")
+            let _ = write_line("Pora Engine CLI v0.2.0 — commands: lint | playtest [ticks] | render [out.png] [w] [h] [mode] [ticks] [auto|metal|vulkan|dx12] | sequence [dir] [frames] | play [w] [h] [max_frames] | emit-abi [dir] | reload [ticks] | mcp")
             return 0u8
         }
         let cmd = args[0]
@@ -226,8 +272,10 @@ pub fn main() -> u8 {
             let h = if args.len() > 3u64 { ((try std.num.parse_u64(args[3])).ok() ?? 1080u64).to_u32() } else { 1080u32 }
             let mode = if args.len() > 4u64 { args[4].clone() } else { "beauty" }
             let ticks = if args.len() > 5u64 { (try std.num.parse_u64(args[5])).ok() ?? 90u64 } else { 90u64 }
-            let _ = write_line(run_render_json(out_p, w, h, mode, ticks, 260u32))
-            return 0u8
+            let backend = if args.len() > 6u64 { args[6].clone() } else { "auto" }
+            let out = run_render_json(out_p, w, h, mode, ticks, 260u32, backend)
+            let _ = write_line(out)
+            return if out.contains("\"ok\":true") { 0u8 } else { 1u8 }
         }
         if cmd == "sequence" {
             let out_d = if args.len() > 1u64 { args[1].clone() } else { "out/motion" }
