@@ -162,19 +162,22 @@ async function main() {
     // 1. Spawn Peer 0: Real compiled native macOS Metal `./out/pora play`
     let nativeStdout = "";
     let nativeStderr = "";
+    const location = process.env.PORA_CROSSPLAY_LOCATION || "ashen_highlands";
+    const nativeArgs = [
+      "play",
+      String(width),
+      String(height),
+      "--room", roomCode,
+      "--lobby", lobbyWsUrl,
+      "--coop-script", "soak_v1",
+      "--coop-ticks", String(targetTicks),
+      "--capture-out", nativePng,
+      "--stats-out", nativeStatsPath,
+    ];
+    if (location !== "ashen_highlands") nativeArgs.push("--location", location);
     nativeProc = spawn(
       poraBin,
-      [
-        "play",
-        String(width),
-        String(height),
-        "--room", roomCode,
-        "--lobby", lobbyWsUrl,
-        "--coop-script", "soak_v1",
-        "--coop-ticks", String(targetTicks),
-        "--capture-out", nativePng,
-        "--stats-out", nativeStatsPath,
-      ],
+      nativeArgs,
       {
         cwd: ROOT,
         stdio: ["ignore", "pipe", "pipe"],
@@ -216,11 +219,12 @@ async function main() {
     pageB.on("pageerror", (e) => browserErrors.push(String(e)));
     pageB.on("console", (m) => { if (m.type() === "error") browserErrors.push(m.text()); });
 
+    const locQuery = location !== "ashen_highlands" ? `&location=${encodeURIComponent(location)}` : "";
     const browserUrl =
       `http://127.0.0.1:${port}/web/index.html` +
       `?room=${encodeURIComponent(roomCode)}` +
       `&coopScript=soak_v1&coopTicks=${targetTicks}` +
-      `&hud=0&w=${width}&h=${height}`;
+      `&hud=0&w=${width}&h=${height}${locQuery}`;
     await pageB.goto(browserUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
 
     // 3. Wait for BOTH Peer 1 (Browser WebGPU) AND Peer 0 (Native Metal) to converge to tick 300

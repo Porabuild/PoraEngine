@@ -150,7 +150,9 @@ async function runHarshNetworkDesyncGate(chromium) {
     pageB.on("pageerror", (e) => errorsB.push(String(e)));
     pageB.on("console", (m) => { if (m.type() === "error") errorsB.push(m.text()); });
 
-    const baseUrl = `http://127.0.0.1:${port}/web/index.html?room=${encodeURIComponent(roomCode)}&seed=2026&script_ticks=${targetTicks}&hud=0&w=${width}&h=${height}`;
+    const locParam = process.env.PORA_COOP_LOCATION || "ashen_highlands";
+    const locQuery = locParam !== "ashen_highlands" ? `&location=${encodeURIComponent(locParam)}` : "";
+    const baseUrl = `http://127.0.0.1:${port}/web/index.html?room=${encodeURIComponent(roomCode)}&seed=2026&script_ticks=${targetTicks}&hud=0&w=${width}&h=${height}${locQuery}`;
 
     // Connect Host (Peer A, slot 0), wait until joined room, then connect Friend (Peer B, slot 1)
     await pageA.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
@@ -220,8 +222,14 @@ async function runHarshNetworkDesyncGate(chromium) {
     if (snapA.score <= 0 || snapA.kills <= 0 || snapA.score !== snapB.score || snapA.kills !== snapB.kills) {
       throw new Error(`Combat state mismatch: A=(score=${snapA.score},kills=${snapA.kills}) B=(score=${snapB.score},kills=${snapB.kills})`);
     }
-    if (snapA.meshPoolMeshes !== 20 || snapB.meshPoolMeshes !== 20) {
-      throw new Error(`Expected full 20-mesh E-Day pool on both peers: A=${snapA.meshPoolMeshes}, B=${snapB.meshPoolMeshes}`);
+    if (snapA.meshPoolMeshes !== 27 && snapA.meshPoolMeshes !== 20) {
+      throw new Error(`Expected meshPoolMeshes 27 (Wave 9) or 20 (legacy) on both peers: A=${snapA.meshPoolMeshes}, B=${snapB.meshPoolMeshes}`);
+    }
+    if (snapA.meshPoolMeshes !== snapB.meshPoolMeshes) {
+      throw new Error(`Mesh pool mismatch: A=${snapA.meshPoolMeshes}, B=${snapB.meshPoolMeshes}`);
+    }
+    if (snapA.hasNbSvt && !(snapA.nbSvtVramKb > 0 && snapA.nbSvtVramKb <= 514)) {
+      throw new Error(`Expected 0 < nbSvtVramKb <= 514, got: ${snapA.nbSvtVramKb}`);
     }
     if (snapA.instanceCount < 75 || snapA.instanceCount !== snapB.instanceCount) {
       throw new Error(`Expected >= 75 identical E-Day co-op instances: A=${snapA.instanceCount}, B=${snapB.instanceCount}`);

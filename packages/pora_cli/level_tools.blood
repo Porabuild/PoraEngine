@@ -235,15 +235,15 @@ pub fn parse_quality_preset_any(s: str) -> Option<pora_scene.RenderQualityPreset
     else { .None }
 }
 
-/// Parses `BiomeKind` accepting both canonical snake_case (`eday_courtyard`, `sunken_crypt`)
-/// and PascalCase / UI names (`EdayCourtyard`, `SunkenCrypt`, `cathedral`).
+/// Parses `BiomeKind` accepting both canonical snake_case (`eday_courtyard`, `sunken_crypt`,
+/// Wave 9 `ashen_highlands`, `sunken_mire`) and PascalCase / UI names.
 pub fn parse_biome_any(s: str) -> Option<pora_scene.BiomeKind> {
     if pora_scene.BiomeKind.from_name(s) is .Some(b) {
         return .Some(b)
     }
     let t = s.trim()
-    if t == "EdayCourtyard" || t == "Cathedral" || t == "cathedral" { .Some(.EdayCourtyard) }
-    else if t == "SunkenCrypt" || t == "Sunken Crypt" || t == "sunken-crypt" { .Some(.SunkenCrypt) }
+    if t == "EdayCourtyard" || t == "Cathedral" || t == "cathedral" || t == "ashen_highlands" || t == "AshenHighlands" || t == "highlands" || t == "ashen" { .Some(.EdayCourtyard) }
+    else if t == "SunkenCrypt" || t == "Sunken Crypt" || t == "sunken-crypt" || t == "sunken_mire" || t == "SunkenMire" || t == "mire" || t == "obsidian_mire" || t == "sunken_obsidian_mire" { .Some(.SunkenCrypt) }
     else { .None }
 }
 

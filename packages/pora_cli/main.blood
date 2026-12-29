@@ -89,6 +89,7 @@ pub struct RenderCliConfig {
     pub ticks: u64
     pub backend: str
     pub biome: str
+    pub weapon: str
     pub preset: str
     pub level_path: str
 }
@@ -102,6 +103,7 @@ pub fn parse_render_args(args: [str]) -> RenderCliConfig {
         ticks: 90u64,
         backend: "auto",
         biome: "eday_courtyard",
+        weapon: "greatsword",
         preset: "ultra_aaa",
         level_path: "",
     }
@@ -109,7 +111,7 @@ pub fn parse_render_args(args: [str]) -> RenderCliConfig {
     let i: u64 = 0u64
     while i < args.len() {
         let tok = args[i]
-        if tok == "--biome" && i + 1u64 < args.len() {
+        if (tok == "--biome" || tok == "--location") && i + 1u64 < args.len() {
             cfg.biome = args[i + 1u64].clone()
             i += 2u64
             continue
@@ -117,6 +119,23 @@ pub fn parse_render_args(args: [str]) -> RenderCliConfig {
         if tok.starts_with("--biome=") {
             let tb: [u8] = tok
             cfg.biome = (try std.text.from_utf8_slice(tb[8u64..tb.len()])).ok() ?? cfg.biome
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("--location=") {
+            let tb: [u8] = tok
+            cfg.biome = (try std.text.from_utf8_slice(tb[11u64..tb.len()])).ok() ?? cfg.biome
+            i += 1u64
+            continue
+        }
+        if tok == "--weapon" && i + 1u64 < args.len() {
+            cfg.weapon = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if tok.starts_with("--weapon=") {
+            let tb: [u8] = tok
+            cfg.weapon = (try std.text.from_utf8_slice(tb[9u64..tb.len()])).ok() ?? cfg.weapon
             i += 1u64
             continue
         }
@@ -516,7 +535,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
         let args = std.os.args()
         if args.len() == 0u64 {
-            let _ = write_line("Pora Engine CLI v0.8.0 — commands: lint | playtest [ticks] [enemies] | render [out.png] [w] [h] [mode:0..13|beauty..motion] [ticks] [auto|metal|vulkan|dx12] [--biome eday_courtyard|sunken_crypt] [--preset ultra|competitive] [--level path.json] | zoom-audit [out_dir] [frames] [w] [h] [backend] [mode] [--biome ...] [--preset ...] | capture-grid [out.png] [w] [h] [m0,m1,m2,m3] [ticks] [backend] | perf [frames] [w] [h] [mode] [backend] [--biome ...] [--preset ultra|competitive] | shader-check [shader] [targets] | query-spatial [radius|frustum] [radius_m] [filter] | mutate [weather] [out.png] [w] [h] [mode] [backend] | net-inspect [room] [ticks] [rtt_ms] [jitter_ms] [loss_pct] [transport] | compare <ref.png> <after.png> [profile] [out_dir] | sequence [dir] [frames] | play [w] [h] [max_frames] [mode] [--backend auto|metal|vulkan|dx12] [--biome eday_courtyard|sunken_crypt] [--preset ultra|competitive] [--level path.json] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787/ws] [--coop-script soak_v1] [--coop-ticks N] [--capture-out out.png] [--stats-out stats.json] | emit-abi [dir] | reload [ticks] | mcp")
+            let _ = write_line("Pora Engine CLI v0.9.0 — commands: lint | playtest [ticks] [enemies] | render [out.png] [w] [h] [mode:0..13|beauty..motion] [ticks] [auto|metal|vulkan|dx12] [--location ashen_highlands|sunken_mire] [--weapon greatsword|daggers|staff|hammer] [--biome ...] [--preset ultra|competitive] [--level path.json] | zoom-audit [out_dir] [frames] [w] [h] [backend] [mode] [--location ...] [--weapon ...] [--biome ...] [--preset ...] | capture-grid [out.png] [w] [h] [m0,m1,m2,m3] [ticks] [backend] | perf [frames] [w] [h] [mode] [backend] [--location ...] [--weapon ...] [--biome ...] [--preset ultra|competitive] | shader-check [shader] [targets] | query-spatial [radius|frustum] [radius_m] [filter] | mutate [weather] [out.png] [w] [h] [mode] [backend] | net-inspect [room] [ticks] [rtt_ms] [jitter_ms] [loss_pct] [transport] | compare <ref.png> <after.png> [profile] [out_dir] | sequence [dir] [frames] | play [w] [h] [max_frames] [mode] [--backend auto|metal|vulkan|dx12] [--location ashen_highlands|sunken_mire] [--weapon greatsword|daggers|staff|hammer] [--biome ...] [--preset ultra|competitive] [--level path.json] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787/ws] [--coop-script soak_v1] [--coop-ticks N] [--capture-out out.png] [--stats-out stats.json] | emit-abi [dir] | reload [ticks] | mcp")
             return 0u8
         }
         let cmd = args[0]
@@ -535,9 +554,13 @@ pub fn main() -> u8 {
             let biome = match parse_biome_any(rcfg.biome) {
                 .Some(b) => b
                 .None => {
-                    let _ = write_line("{\"ok\":false,\"error\":\"unknown --biome: ${json_escape(rcfg.biome)} (expected eday_courtyard|sunken_crypt)\"}")
+                    let _ = write_line("{\"ok\":false,\"error\":\"unknown --location/--biome: ${json_escape(rcfg.biome)} (expected ashen_highlands|sunken_mire)\"}")
                     return 1u8
                 }
+            }
+            if parse_weapon_any(rcfg.weapon) is .None {
+                let _ = write_line("{\"ok\":false,\"error\":\"unknown --weapon: ${json_escape(rcfg.weapon)} (expected greatsword|daggers|staff|hammer)\"}")
+                return 1u8
             }
             let quality = match parse_quality_preset_any(rcfg.preset) {
                 .Some(q) => q
@@ -599,17 +622,31 @@ pub fn main() -> u8 {
             let mode = "beauty"
             let backend = "auto"
             let biome_s = "eday_courtyard"
+            let weapon_s = "greatsword"
             let preset_s = "ultra_aaa"
             let pos: u64 = 0u64
             let pi: u64 = 1u64
             while pi < args.len() {
                 let tok = args[pi]
-                if tok == "--biome" && pi + 1u64 < args.len() {
+                if (tok == "--biome" || tok == "--location") && pi + 1u64 < args.len() {
                     biome_s = args[pi + 1u64].clone(); pi += 2u64; continue
                 }
                 if tok.starts_with("--biome=") {
                     let tb: [u8] = tok
                     biome_s = (try std.text.from_utf8_slice(tb[8u64..tb.len()])).ok() ?? biome_s
+                    pi += 1u64; continue
+                }
+                if tok.starts_with("--location=") {
+                    let tb: [u8] = tok
+                    biome_s = (try std.text.from_utf8_slice(tb[11u64..tb.len()])).ok() ?? biome_s
+                    pi += 1u64; continue
+                }
+                if tok == "--weapon" && pi + 1u64 < args.len() {
+                    weapon_s = args[pi + 1u64].clone(); pi += 2u64; continue
+                }
+                if tok.starts_with("--weapon=") {
+                    let tb: [u8] = tok
+                    weapon_s = (try std.text.from_utf8_slice(tb[9u64..tb.len()])).ok() ?? weapon_s
                     pi += 1u64; continue
                 }
                 if (tok == "--preset" || tok == "--quality") && pi + 1u64 < args.len() {
@@ -641,9 +678,13 @@ pub fn main() -> u8 {
             let biome = match parse_biome_any(biome_s) {
                 .Some(b) => b
                 .None => {
-                    let _ = write_line("{\"ok\":false,\"error\":\"unknown --biome: ${json_escape(biome_s)}\"}")
+                    let _ = write_line("{\"ok\":false,\"error\":\"unknown --location/--biome: ${json_escape(biome_s)}\"}")
                     return 1u8
                 }
+            }
+            if parse_weapon_any(weapon_s) is .None {
+                let _ = write_line("{\"ok\":false,\"error\":\"unknown --weapon: ${json_escape(weapon_s)} (expected greatsword|daggers|staff|hammer)\"}")
+                return 1u8
             }
             let quality = match parse_quality_preset_any(preset_s) {
                 .Some(q) => q

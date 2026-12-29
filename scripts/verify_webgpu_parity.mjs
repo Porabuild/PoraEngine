@@ -118,8 +118,10 @@ function startServer() {
 async function main() {
   const ticks = Number(process.env.PORA_PARITY_TICKS ?? 90);
   const mode = Number(process.env.PORA_PARITY_MODE ?? 0);
-  const biome = process.env.PORA_PARITY_BIOME || "eday_courtyard";
+  const location = process.env.PORA_PARITY_LOCATION || process.env.PORA_PARITY_BIOME || "ashen_highlands";
+  const biome = location;
   const preset = process.env.PORA_PARITY_PRESET || "ultra_aaa";
+  const isDefaultLocation = location === "ashen_highlands" || location === "eday_courtyard";
   const modeName = ["beauty", "albedo", "normals", "depth", "lights", "clusters", "vsm", "gi", "ao", "svt", "rt", "tris", "nanite_rast", "motion"][mode] ?? "beauty";
   const width = 1920;
   const height = 1080;
@@ -135,7 +137,7 @@ async function main() {
   }
   const rtPolicy = process.env.PORA_RT_POLICY || "sw_sdf";
   const renderArgs = ["render", outMetal, String(width), String(height), modeName, String(ticks)];
-  if (biome !== "eday_courtyard") renderArgs.push("--biome", biome);
+  if (!isDefaultLocation) renderArgs.push("--location", location);
   if (preset !== "ultra_aaa") renderArgs.push("--preset", preset);
   const metalRun = spawnSync(
     poraBin,
@@ -180,7 +182,7 @@ async function main() {
       if (msg.type() === "error" || msg.type() === "warning") consoleErrors.push(`[${msg.type()}] ${msg.text()}`);
     });
 
-    const extraQ = `${biome !== "eday_courtyard" ? `&biome=${encodeURIComponent(biome)}` : ""}${preset !== "ultra_aaa" ? `&preset=${encodeURIComponent(preset)}` : ""}`;
+    const extraQ = `${!isDefaultLocation ? `&location=${encodeURIComponent(location)}` : ""}${preset !== "ultra_aaa" ? `&preset=${encodeURIComponent(preset)}` : ""}`;
     const url = `http://127.0.0.1:${port}/web/index.html?capture=1&seed=2026&enemies=260&ticks=${ticks}&mode=${mode}&w=${width}&h=${height}${extraQ}`;
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
     await page.waitForFunction(
@@ -195,10 +197,23 @@ async function main() {
     const meta = await page.evaluate(() => window.__PORA_CAPTURE_READY);
     console.log("WEBGPU:", JSON.stringify(meta));
     if (!meta?.v6Pipeline) {
-      throw new Error(`Expected full Wave 6/8 WebGPU pipeline (v6Pipeline=true), got: ${JSON.stringify(meta)}`);
+      throw new Error(`Expected full Wave 6/8/9 WebGPU pipeline (v6Pipeline=true), got: ${JSON.stringify(meta)}`);
     }
-    if (!meta?.hasNbSvt || !(meta.nbSvtVramKb > 0 && meta.nbSvtVramKb <= 260)) {
-      throw new Error(`Expected Wave 8 8:1 NB-SVT atlas (<= 260 KB), got: ${JSON.stringify(meta)}`);
+    if (!meta?.hasNbSvt || !(meta.nbSvtVramKb > 0 && meta.nbSvtVramKb <= 514)) {
+      throw new Error(`Expected Wave 8/9 8:1 NB-SVT atlas (0 < kb <= 514), got: ${JSON.stringify(meta)}`);
+    }
+    if (meta.meshPoolMeshes !== 27 && meta.meshPoolMeshes !== 20) {
+      throw new Error(`Expected meshPoolMeshes 27 (Wave 9) or 20 (legacy), got: ${meta.meshPoolMeshes}`);
+    }
+    const hudHiddenCheck = await page.evaluate(() => {
+      const ids = ["hud-top-left", "hud-top-right", "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls", "weapon-toggle", "telemetry-strip", "controls", "coop-panel"];
+      return ids.every((id) => {
+        const el = document.getElementById(id);
+        return !el || getComputedStyle(el).display === "none";
+      });
+    });
+    if (!hudHiddenCheck) {
+      throw new Error("Expected ALL dark-fantasy Diabloid HUD containers to be display:none under ?capture=1!");
     }
     if (consoleErrors.length > 0) console.error("WEBGPU_CONSOLE:", consoleErrors.slice(0, 10).join(" || "));
 
@@ -206,14 +221,14 @@ async function main() {
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     await page.screenshot({ path: outWebgpu, type: "png" });
 
-    // Wave 7 smoke verification on the same Chromium instance: verify `?biome=sunken_crypt&preset=competitive`
-    // unpacks bit-2 CompetitiveEsports, skips heavy GI/SSR/Bloom/RT passes, and auto-hides #scene-controls in ?capture=1.
-    if (mode === 0 && biome === "eday_courtyard" && preset === "ultra_aaa" && process.env.PORA_SKIP_WAVE7_WEB_SMOKE !== "1") {
+    // Wave 7/9 smoke verification on the same Chromium instance: verify `?location=sunken_mire&preset=competitive`
+    // unpacks bit-2 CompetitiveEsports, skips heavy GI/SSR/Bloom/RT passes, and auto-hides ALL HUD containers in ?capture=1.
+    if (mode === 0 && isDefaultLocation && preset === "ultra_aaa" && process.env.PORA_SKIP_WAVE7_WEB_SMOKE !== "1") {
       const compPage = await context.newPage();
       const compErrors = [];
       compPage.on("pageerror", (e) => compErrors.push(String(e)));
       compPage.on("console", (m) => { if (m.type() === "error") compErrors.push(m.text()); });
-      const compUrl = `http://127.0.0.1:${port}/web/index.html?capture=1&seed=2026&enemies=120&ticks=15&mode=0&biome=sunken_crypt&preset=competitive&w=1280&h=720`;
+      const compUrl = `http://127.0.0.1:${port}/web/index.html?capture=1&seed=2026&enemies=120&ticks=15&mode=0&location=sunken_mire&preset=competitive&w=1280&h=720`;
       await compPage.goto(compUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
       await compPage.waitForFunction(
         () => Boolean(window.__PORA_CAPTURE_READY || window.__PORA_CAPTURE_ERROR),
@@ -221,21 +236,22 @@ async function main() {
       );
       const compErr = await compPage.evaluate(() => window.__PORA_CAPTURE_ERROR || null);
       if (compErr || compErrors.length > 0) {
-        throw new Error(`Wave 7 WebGPU SunkenCrypt+Competitive smoke error: ${compErr || compErrors.join("; ")}`);
+        throw new Error(`Wave 9 WebGPU SunkenMire+Competitive smoke error: ${compErr || compErrors.join("; ")}`);
       }
       const compCheck = await compPage.evaluate(() => {
-        const sc = document.getElementById("scene-controls");
-        return {
-          meta: window.__PORA_CAPTURE_READY,
-          controlsHidden: sc ? getComputedStyle(sc).display === "none" : false,
-        };
+        const ids = ["hud-top-left", "hud-top-right", "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls", "weapon-toggle", "telemetry-strip", "controls", "coop-panel"];
+        const allHidden = ids.every((id) => {
+          const el = document.getElementById(id);
+          return !el || getComputedStyle(el).display === "none";
+        });
+        return { meta: window.__PORA_CAPTURE_READY, controlsHidden: allHidden };
       });
       const cm = compCheck.meta;
       const heavyMask = 4 | 8 | 128 | 256 | 2048; // RESTIR | RC_GI_AO | PARTICLES | SSR | RT
-      if (!cm?.ok || cm.biome !== "sunken_crypt" || cm.biomeId !== 1 || cm.preset !== "competitive_esports" || cm.qualityId !== 1 || !cm.competitiveMode || (cm.activeRenderFlags & 8192) === 0 || (cm.activeRenderFlags & heavyMask) !== 0 || cm.rtMode !== 0 || !compCheck.controlsHidden) {
-        throw new Error(`Wave 7 WebGPU SunkenCrypt+Competitive assertion failed: ${JSON.stringify(compCheck)}`);
+      if (!cm?.ok || cm.biomeId !== 1 || cm.location !== "sunken_mire" || cm.preset !== "competitive_esports" || cm.qualityId !== 1 || !cm.competitiveMode || (cm.activeRenderFlags & 8192) === 0 || (cm.activeRenderFlags & heavyMask) !== 0 || cm.rtMode !== 0 || !compCheck.controlsHidden) {
+        throw new Error(`Wave 9 WebGPU SunkenMire+Competitive assertion failed: ${JSON.stringify(compCheck)}`);
       }
-      console.log("WEBGPU_WAVE7_SMOKE:", JSON.stringify({ biome: cm.biome, preset: cm.preset, flags: cm.activeRenderFlags, rtMode: cm.rtMode, controlsHidden: compCheck.controlsHidden }));
+      console.log("WEBGPU_WAVE9_SMOKE:", JSON.stringify({ location: cm.location, preset: cm.preset, flags: cm.activeRenderFlags, rtMode: cm.rtMode, controlsHidden: compCheck.controlsHidden }));
       await compPage.close();
     }
   } finally {

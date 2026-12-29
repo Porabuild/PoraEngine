@@ -104,8 +104,12 @@ priv fn free_box_impl(handle: u64, kind: u32) -> u32 {
         }
     } else if kind == 2u32 {
         if std.hot.try_box_take<pora_rhi.GpuMeshPool>(handle) is .Some(_) { 1u32 } else { 0u32 }
-    } else {
+    } else if kind == 3u32 {
         if std.hot.try_box_take<pora_assets.SvtGpuAtlas>(handle) is .Some(_) { 1u32 } else { 0u32 }
+    } else if kind == 5u32 {
+        if std.hot.try_box_take<pora_rpg.CoopArpgState>(handle) is .Some(_) { 1u32 } else { 0u32 }
+    } else {
+        0u32
     }
 }
 
@@ -361,6 +365,11 @@ priv fn coop_pack_u8_impl(handle: u64, kind: u32, arg: u32, mut out_pkt: [u8]) -
 pub fn pora_web_create(seed: u32, initial_enemies: u32) -> u64 {
     if (initial_enemies & 0x8000_0000u32) != 0u32 {
         pora_web_coop_create(seed, initial_enemies & 0x7FFF_FFFFu32)
+    } else if (initial_enemies & 0x4000_0000u32) != 0u32 {
+        let biome_id = initial_enemies & 1u32
+        let player_cnt = (((initial_enemies >> 1u32) & 3u32) + 1u32).to_u8()
+        let s64 = if seed == 0u32 { 2026u64 } else { seed.to_u64() }
+        std.hot.box_new<pora_rpg.CoopArpgState>(pora_rpg.CoopArpgState.initial_seeded(s64, biome_id, player_cnt))
     } else {
         create_arena_impl(seed, initial_enemies)
     }
@@ -378,6 +387,9 @@ pub fn pora_web_step(
     diag_mode: u32,
 ) -> u32 {
     if handle == 0u64 { return 0u32 }
+    if dt < -2.5f32 {
+        return arpg_step_impl(handle, move_x, move_z, dash, width, height, diag_mode)
+    }
     if dt < 0.0f32 {
         return pora_web_coop_extract_frame(handle, width, height, diag_mode, if dt < -1.5f32 { 1u32 } else { 0u32 })
     }
@@ -400,6 +412,7 @@ pub fn pora_web_step(
 /// - `group == 1`: co-op `WebCoopHost` (`0=uniforms..7=sdf_occluders`)
 /// - `group == 2`: `GpuMeshPool` (`0=vertices, 1=clusters`)
 /// - `group == 3`: `coop_script_input` (`handle = slot`, `kind = (script_id << 24) | (tick & 0xFFFFFF)`)
+/// - `group == 4`: `CoopArpgState` (`0=ground_loot[x,y,z,rarity]`, `1=heroes[x,y,z,yaw,hp,max_hp,action_tag,weapon_kind]`)
 @export("pora_web_copy_buf_f32")
 pub fn pora_web_copy_buf_f32(handle: u64, group: u32, kind: u32, mut out: [f32]) -> u32 {
     if group == 0u32 {
@@ -408,7 +421,7 @@ pub fn pora_web_copy_buf_f32(handle: u64, group: u32, kind: u32, mut out: [f32])
         coop_copy_f32(handle, kind, mut out)
     } else if group == 2u32 {
         pool_copy_f32_impl(handle, kind, mut out)
-    } else {
+    } else if group == 3u32 {
         if out.len() < 3u64 { return 0u32 }
         let script_id = (kind >> 24u32) & 0xFFu32
         let tick = kind & 0x00FF_FFFFu32
@@ -418,6 +431,8 @@ pub fn pora_web_copy_buf_f32(handle: u64, group: u32, kind: u32, mut out: [f32])
         out[1] = mz
         out[2] = btns.to_f32()
         3u32
+    } else {
+        arpg_copy_f32_impl(handle, kind, mut out)
     }
 }
 
@@ -426,6 +441,7 @@ pub fn pora_web_copy_buf_f32(handle: u64, group: u32, kind: u32, mut out: [f32])
 /// - `group == 1`: `SvtGpuAtlas` (`0=info[5..7], 1=nb_svt_blocks_u32[4/blk], 2=nb_svt_weights_ubo[256..260]`)
 /// - `group == 2`: `WebCoopHost` checksum (`kind = use_confirmed`, `4` u32s)
 /// - `group == 3`: `ArenaGame` HUD stats (`8` u32s)
+/// - `group == 4`: `CoopArpgState` (`0..3=ArpgHudSnapshot[35 u32]`, `4..7=equip[6]+inv[16][88 u32]`, `8=ground_loot items[4 u32 each]`)
 @export("pora_web_copy_buf_u32")
 pub fn pora_web_copy_buf_u32(handle: u64, group: u32, kind: u32, mut out: [u32]) -> u32 {
     if group == 0u32 {
@@ -434,12 +450,14 @@ pub fn pora_web_copy_buf_u32(handle: u64, group: u32, kind: u32, mut out: [u32])
         svt_copy_u32_impl(handle, kind, mut out)
     } else if group == 2u32 {
         coop_checksum_impl(handle, kind, mut out)
-    } else {
+    } else if group == 3u32 {
         hud_stats_impl(handle, mut out)
+    } else {
+        arpg_copy_u32_impl(handle, kind, mut out)
     }
 }
 
-/// Unified resource control/destroy (`kind`: `0=free ArenaGame, 1=free WebCoopHost, 2=free GpuMeshPool, 3=free SvtGpuAtlas, 4=coop_can_predict`).
+/// Unified resource control/destroy (`kind`: `0=free ArenaGame, 1=free WebCoopHost, 2=free GpuMeshPool, 3=free SvtGpuAtlas, 4=coop_can_predict, 5=free CoopArpgState`).
 @export("pora_web_free")
 pub fn pora_web_free(handle: u64, kind: u32) -> u32 {
     if kind == 4u32 {
@@ -459,13 +477,10 @@ pub fn pora_web_asset_create(kind: u32) -> u64 {
     }
 }
 
-@export("pora_web_copy_uniforms")
 pub fn pora_web_copy_uniforms(handle: u64, mut out: [f32]) -> u32 { arena_copy_f32(handle, 0u32, mut out) }
 
-@export("pora_web_copy_instances")
 pub fn pora_web_copy_instances(handle: u64, mut out: [f32]) -> u32 { arena_copy_f32(handle, 1u32, mut out) }
 
-@export("pora_web_copy_lights")
 pub fn pora_web_copy_lights(handle: u64, mut out: [f32]) -> u32 { arena_copy_f32(handle, 2u32, mut out) }
 
 pub fn pora_web_copy_audio_events(handle: u64, mut out: [f32]) -> u32 { arena_copy_f32(handle, 3u32, mut out) }
@@ -499,7 +514,6 @@ priv fn hud_stats_impl(handle: u64, mut out: [u32]) -> u32 {
 
 pub fn pora_web_hud_stats(handle: u64, mut out: [u32]) -> u32 { hud_stats_impl(handle, mut out) }
 
-@export("pora_web_destroy")
 pub fn pora_web_destroy(handle: u64) -> u32 { free_box_impl(handle, 0u32) }
 
 // =============================================================================
@@ -785,7 +799,7 @@ pub fn pora_web_coop_recv(handle: u64, pkt_bytes: [u8], now_ms: u32, mut out_rep
                     let prev_rb = h.peer.rollbacks_executed
                     h.peer.receive_remote_packet_with_ack(pkt, ack)
                     let status: u32 = if h.peer.rollbacks_executed > prev_rb { 101u32 } else { 1u32 }
-                    let rlen: u32 = if ack < h.peer.current_tick && h.peer.confirmed_tick >= h.peer.current_tick && out_reply.len() >= 80u64 {
+                    let rlen: u32 = if ack < h.peer.current_tick && h.peer.confirmed_tick >= h.peer.current_tick && out_reply.len() >= pora_net.REDUNDANT_WIRE_MAX_BYTES.to_u64() {
                         pack_latest_into(h.peer, mut out_reply)
                     } else {
                         0u32
@@ -996,4 +1010,195 @@ pub fn pora_web_coop_script_input(script_id: u32, slot: u32, tick: u32, mut out:
     out[1] = mz
     out[2] = btns.to_f32()
     3u32
+}
+
+// =============================================================================
+// 4. Wave 9 Action-RPG Multiplexed WASM32 Bridge (`pora_rpg.CoopArpgState`)
+//    Zero new WASM exports! Routed via:
+//      - `pora_web_create(seed, 0x4000_0000 | (biome_id & 1) | (((players-1)&3) << 1))`
+//      - `pora_web_step(arpg_h, -3.0, mx, mz, btns|op<<12|arg<<16|pid<<24, aim_yaw_b|aim_dist_q<<8, steps, packed_mode)`
+//      - `pora_web_copy_buf_u32(arpg_h, 4, kind, out)` (`0..3`=ArpgHudSnapshot[35], `4..7`=equip[6]+inv[16][88], `8`=loot items)
+//      - `pora_web_copy_buf_f32(arpg_h, 4, kind, out)` (`0`=loot[x,y,z,rarity], `1`=heroes[8 f32])
+//      - `pora_web_free(arpg_h, 5)`
+// =============================================================================
+priv fn pack_arpg_item_u32(it: pora_rpg.ArpgItem, mut out: [u32], base: u64) {
+    out[base] = it.id.to_u32() | (it.power.to_u32() << 16u32)
+    out[base + 1u64] = it.slot.to_u32()
+        | (it.weapon_kind.to_u32() << 8u32)
+        | (it.rarity.to_u32() << 16u32)
+        | (it.item_level.to_u32() << 24u32)
+    out[base + 2u64] = it.affix_a.to_u32()
+        | (it.val_a.to_u32() << 8u32)
+        | (it.affix_b.to_u32() << 16u32)
+        | (it.val_b.to_u32() << 24u32)
+    out[base + 3u64] = it.visual_tier.to_u32() | (it.flags.to_u32() << 8u32)
+}
+
+priv fn arpg_step_impl(
+    handle: u64,
+    move_x: f32,
+    move_z: f32,
+    cmd_btns: u32,
+    aim_packed: u32,
+    steps_in: u32,
+    packed_mode: u32,
+) -> u32 {
+    match std.hot.try_box_take<pora_rpg.CoopArpgState>(handle) {
+        .None => 0u32
+        .Some(s) => {
+            if (packed_mode & 0x40u32) != 0u32 {
+                let nb = (packed_mode >> 5u32) & 1u32
+                if s.active_biome != nb {
+                    s.active_biome = nb
+                    for hi in 0..4u64 {
+                        if s.heroes[hi].active {
+                            s.heroes[hi].y = pora_math.terrain_height(nb, s.heroes[hi].x, s.heroes[hi].z)
+                        }
+                    }
+                }
+            }
+            let pid = ((cmd_btns >> 24u32) & 3u32).to_u64()
+            let buttons = (cmd_btns & 0x0FFFu32).to_u16()
+            let cmd_op = ((cmd_btns >> 12u32) & 0x0Fu32).to_u8()
+            let cmd_arg = ((cmd_btns >> 16u32) & 0xFFu32).to_u8()
+            let yaw_q = std.num.max(-127i32, std.num.min(127i32, (aim_packed & 0xFFu32).to_i32() - 128i32))
+            let aim_yaw_rad = (yaw_q.to_f32() / 127.0f32) * std.f32.PI
+            let aim_dist_m = (((aim_packed >> 8u32) & 0xFFu32).to_f32() / 255.0f32) * 16.0f32
+            let steps = std.num.min(steps_in, 8u32)
+            for si in 0..steps {
+                let z = pora_net.NetInputFrame.zero(s.tick)
+                let inputs: [pora_net.NetInputFrame; 4] = [z, z, z, z]
+                let op = if si == 0u32 { cmd_op } else { pora_net.RPG_CMD_NONE }
+                let arg = if si == 0u32 { cmd_arg } else { 0u8 }
+                inputs[pid] = pora_net.NetInputFrame.from_arpg(s.tick, move_x, move_z, aim_yaw_rad, aim_dist_m, buttons, op, arg)
+                s.step_tick(inputs)
+            }
+            let t = s.tick
+            std.hot.box_put<pora_rpg.CoopArpgState>(handle, move s)
+            t
+        }
+    }
+}
+
+priv fn arpg_copy_u32_impl(handle: u64, kind: u32, mut out: [u32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_rpg.CoopArpgState>(handle) {
+        .None => 0u32
+        .Some(s) => {
+            let n: u32 = if kind <= 3u32 {
+                if out.len() < 35u64 {
+                    0u32
+                } else {
+                    let h = s.extract_hud_snapshot(kind.to_u8())
+                    out[0] = h.tick
+                    out[1] = h.active_biome
+                    out[2] = h.player_id
+                    out[3] = h.level
+                    out[4] = h.xp
+                    out[5] = h.xp_next
+                    out[6] = h.hp.to_bits()
+                    out[7] = h.max_hp.to_bits()
+                    out[8] = h.mana.to_bits()
+                    out[9] = h.max_mana.to_bits()
+                    out[10] = h.shield.to_bits()
+                    out[11] = h.flask_charges
+                    out[12] = h.stat_points
+                    out[13] = h.skill_points
+                    out[14] = h.stat_str
+                    out[15] = h.stat_dex
+                    out[16] = h.stat_int
+                    out[17] = h.stat_vit
+                    out[18] = h.skill_nodes_mask
+                    out[19] = h.weapon_kind
+                    out[20] = h.armor_tier
+                    out[21] = h.cd_lmb.to_bits()
+                    out[22] = h.cd_rmb.to_bits()
+                    out[23] = h.cd_s1.to_bits()
+                    out[24] = h.cd_s2.to_bits()
+                    out[25] = h.cd_s3.to_bits()
+                    out[26] = h.cd_s4.to_bits()
+                    out[27] = h.kills
+                    out[28] = h.boss_kills
+                    out[29] = h.alive_enemies
+                    out[30] = h.ground_loot_count
+                    out[31] = h.ally_hp_pct
+                    out[32] = h.ally_downed
+                    out[33] = h.checksum_lo
+                    out[34] = h.checksum_hi
+                    35u32
+                }
+            } else if kind <= 7u32 {
+                if out.len() < 88u64 {
+                    0u32
+                } else {
+                    let pid = (kind & 3u32).to_u64()
+                    for ei in 0..6u64 {
+                        pack_arpg_item_u32(s.heroes[pid].equip[ei], mut out, ei * 4u64)
+                    }
+                    for ii in 0..16u64 {
+                        pack_arpg_item_u32(s.heroes[pid].inv[ii], mut out, (6u64 + ii) * 4u64)
+                    }
+                    22u32
+                }
+            } else {
+                let cap = out.len() / 4u64
+                let written: u64 = 0u64
+                for li in 0..32u64 {
+                    if written >= cap { break }
+                    if s.loot[li].active {
+                        pack_arpg_item_u32(s.loot[li].item, mut out, written * 4u64)
+                        written += 1u64
+                    }
+                }
+                written.to_u32()
+            }
+            std.hot.box_put<pora_rpg.CoopArpgState>(handle, move s)
+            n
+        }
+    }
+}
+
+priv fn arpg_copy_f32_impl(handle: u64, kind: u32, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_rpg.CoopArpgState>(handle) {
+        .None => 0u32
+        .Some(s) => {
+            let n: u32 = if kind == 0u32 {
+                let cap = out.len() / 4u64
+                let written: u64 = 0u64
+                for li in 0..32u64 {
+                    if written >= cap { break }
+                    let lt = s.loot[li]
+                    if lt.active {
+                        let b = written * 4u64
+                        out[b] = lt.x
+                        out[b + 1u64] = lt.y
+                        out[b + 2u64] = lt.z
+                        out[b + 3u64] = lt.item.rarity.to_f32()
+                        written += 1u64
+                    }
+                }
+                written.to_u32()
+            } else if kind == 1u32 {
+                let cap = std.num.min(4u64, out.len() / 8u64)
+                for hi in 0..cap {
+                    let p = s.heroes[hi]
+                    let b = hi * 8u64
+                    out[b] = p.x
+                    out[b + 1u64] = p.y
+                    out[b + 2u64] = p.z
+                    out[b + 3u64] = p.yaw
+                    out[b + 4u64] = p.hp
+                    out[b + 5u64] = p.max_hp
+                    out[b + 6u64] = p.action_tag.to_f32()
+                    out[b + 7u64] = p.weapon_kind().to_f32()
+                }
+                cap.to_u32()
+            } else {
+                0u32
+            }
+            std.hot.box_put<pora_rpg.CoopArpgState>(handle, move s)
+            n
+        }
+    }
 }

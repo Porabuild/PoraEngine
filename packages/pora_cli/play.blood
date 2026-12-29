@@ -20,6 +20,7 @@ pub struct PlaySessionConfig {
     pub initial_mode: str
     pub backend: str
     pub biome: str
+    pub weapon: str
     pub preset: str
     pub level_path: str
     pub room_code: str
@@ -40,6 +41,7 @@ pub fn PlaySessionConfig.default_local() -> PlaySessionConfig {
         initial_mode: "beauty",
         backend: "auto",
         biome: "eday_courtyard",
+        weapon: "greatsword",
         preset: "ultra_aaa",
         level_path: "",
         room_code: "",
@@ -160,13 +162,28 @@ pub fn parse_play_args(args: [str]) -> PlaySessionConfig {
             i += 1u64
             continue
         }
-        if tok == "--biome" && i + 1u64 < args.len() {
+        if (tok == "--biome" || tok == "--location") && i + 1u64 < args.len() {
             cfg.biome = args[i + 1u64].clone()
             i += 2u64
             continue
         }
         if strip_prefix_ascii(tok, "--biome=") is .Some(v) {
             cfg.biome = v
+            i += 1u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--location=") is .Some(v) {
+            cfg.biome = v
+            i += 1u64
+            continue
+        }
+        if tok == "--weapon" && i + 1u64 < args.len() {
+            cfg.weapon = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if strip_prefix_ascii(tok, "--weapon=") is .Some(v) {
+            cfg.weapon = v
             i += 1u64
             continue
         }
@@ -1053,8 +1070,13 @@ pub fn run_play_with_config(
     let initial_mode = parse_diag_mode_any(cfg.initial_mode)
     let active_biome = match parse_biome_any(cfg.biome) {
         .Some(b) => b
-        .None => return "{\"ok\":false,\"error\":\"unknown --biome: ${json_escape(cfg.biome)} (expected eday_courtyard|sunken_crypt)\"}"
+        .None => return "{\"ok\":false,\"error\":\"unknown --location/--biome: ${json_escape(cfg.biome)} (expected ashen_highlands|sunken_mire)\"}"
     }
+    let init_weapon = match parse_weapon_any(cfg.weapon) {
+        .Some(wk) => wk
+        .None => return "{\"ok\":false,\"error\":\"unknown --weapon: ${json_escape(cfg.weapon)} (expected greatsword|daggers|staff|hammer)\"}"
+    }
+    let init_loc_id = if active_biome == .SunkenCrypt { pora_math.BIOME_SUNKEN_MIRE } else { pora_math.BIOME_ASHEN_HIGHLANDS }
     let active_quality = match parse_quality_preset_any(cfg.preset) {
         .Some(q) => q
         .None => return "{\"ok\":false,\"error\":\"unknown --preset/--quality: ${json_escape(cfg.preset)} (expected ultra|competitive)\"}"
@@ -1094,6 +1116,13 @@ pub fn run_play_with_config(
     }
     let net_lobby = pora_net.LobbySession.new_joiner(room_val, 1u8, .WebSocketRelay)
     let net_peer = pora_net.RollbackPeer.new_seeded(if mp_enabled { 1u8 } else { 0u8 }, sim_seed)
+    let arpg_state = pora_rpg.CoopArpgState.initial_seeded(sim_seed, init_loc_id, if mp_enabled { 2u8 } else { 1u8 })
+    if init_weapon != pora_rpg.WEAPON_GREATSWORD {
+        let z0 = pora_net.NetInputFrame.zero(0u32)
+        let ini: [pora_net.NetInputFrame; 4] = [z0, z0, z0, z0]
+        ini[0] = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 6.0f32, 0u16, pora_net.RPG_CMD_QUICK_SWAP_WEAPON, init_weapon)
+        arpg_state.step_tick(ini)
+    }
     let net_hello = if mp_enabled { net_lobby.make_hello(0x504F_5241u32) } else { net_lobby.make_hello(0u32) }
     let net_hello_len = if mp_enabled {
         let tmp_w = [0u8; 64]
@@ -1222,6 +1251,17 @@ pub fn run_play_with_config(
                         let steps = clock.advance(dt_s)
                         let run_steps = if steps == 0u32 && max_frames > 0u64 { 1u32 } else { steps }
                         let mode = active_mode
+                        for sub in 0..run_steps.to_u64() {
+                            let arpg_btns: u16 = (win_inp.buttons & 0x0FFFu32).to_u16() | (if win_inp.dash != 0u32 { pora_net.BTN_SKILL_1 } else { 0u16 })
+                            let arpg_yaw = std.f32.atan2(win_inp.cursor_ndc_x, -win_inp.cursor_ndc_y)
+                            let arpg_dist = std.f32.clamp(std.f32.sqrt(win_inp.cursor_ndc_x * win_inp.cursor_ndc_x + win_inp.cursor_ndc_y * win_inp.cursor_ndc_y) * 10.0f32, 0.0f32, 16.0f32)
+                            let arpg_op = if sub == 0u64 { (win_inp.rpg_cmd_op & 0x0Fu32).to_u8() } else { pora_net.RPG_CMD_NONE }
+                            let arpg_arg = if sub == 0u64 { (win_inp.rpg_cmd_arg & 0xFFu32).to_u8() } else { 0u8 }
+                            let az = pora_net.NetInputFrame.zero(arpg_state.tick)
+                            let ains: [pora_net.NetInputFrame; 4] = [az, az, az, az]
+                            ains[0] = pora_net.NetInputFrame.from_arpg(arpg_state.tick, win_inp.move_x, win_inp.move_z, arpg_yaw, arpg_dist, arpg_btns, arpg_op, arpg_arg)
+                            arpg_state.step_tick(ains)
+                        }
 
                         if mp_enabled {
                             let cur_ws = std.mem.replace(mut ws_opt, .None)
@@ -1397,9 +1437,12 @@ pub fn run_play_with_config(
                     let used_backend = win.backend_name.clone()
                     let win_backend = win.window_backend.clone()
                     let net_cs = format_hex_u64(net_peer.confirmed_state().checksum())
+                    let arpg_cs = format_hex_u64(arpg_state.checksum_u64())
+                    let arpg_loc = location_canonical_name(arpg_state.active_biome)
+                    let arpg_wk = weapon_canonical_name(arpg_state.heroes[0].weapon_kind())
                     let transport_s = if mp_enabled { "websocket_relay" } else { "local_offline" }
                     let mt_m = mt.last_metrics
-                    let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"window_backend\":\"${json_escape(win_backend)}\",\"gpu\":\"${json_escape(dev)}\",\"biome\":\"${active_biome.name()}\",\"preset\":\"${active_quality.name()}\",\"quality\":\"${active_quality.name()}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"rt_mode\":$last_rt_mode,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"pass_nanite_sw_us\":$last_pass_nanite_sw_us,\"pass_nanite_hw_us\":$last_pass_nanite_hw_us,\"pass_tsr_us\":$last_pass_tsr_us,\"nanite_sw_clusters\":$last_nanite_sw_clusters,\"nanite_hw_clusters\":$last_nanite_hw_clusters,\"nanite_tris_drawn\":$last_nanite_tris_drawn,\"nb_svt_vram_kb\":$last_nb_svt_vram_kb,\"mt_worker_threads\":$last_mt_worker_threads,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
+                    let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"window_backend\":\"${json_escape(win_backend)}\",\"gpu\":\"${json_escape(dev)}\",\"biome\":\"${active_biome.name()}\",\"location\":\"$arpg_loc\",\"weapon\":\"$arpg_wk\",\"arpg_tick\":${arpg_state.tick},\"arpg_checksum_hex\":\"$arpg_cs\",\"preset\":\"${active_quality.name()}\",\"quality\":\"${active_quality.name()}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"rt_mode\":$last_rt_mode,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"pass_nanite_sw_us\":$last_pass_nanite_sw_us,\"pass_nanite_hw_us\":$last_pass_nanite_hw_us,\"pass_tsr_us\":$last_pass_tsr_us,\"nanite_sw_clusters\":$last_nanite_sw_clusters,\"nanite_hw_clusters\":$last_nanite_hw_clusters,\"nanite_tris_drawn\":$last_nanite_tris_drawn,\"nb_svt_vram_kb\":$last_nb_svt_vram_kb,\"mt_worker_threads\":$last_mt_worker_threads,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
                     write_stats_file_if_requested(cfg.stats_out, out_json)
                     out_json
                 }
