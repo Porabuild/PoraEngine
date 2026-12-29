@@ -95,8 +95,27 @@ pub fn pack_pool_rt_params(mesh_count: u32, sdf_count: u32, rt_refl_strength: f3
     let m = mesh_count & 0xFFu32
     let s = sdf_count & 0xFFu32
     let r = if rt_refl_strength < 0.0f32 { 0.0f32 } else if rt_refl_strength > 1.0f32 { 1.0f32 } else { rt_refl_strength }
-    let rq = (r * 255.0f32 + 0.5f32).to_u32() & 0xFFu32
+    let rq = std.f32.round(r * 255.0f32).to_u32() & 0xFFu32
     (m | (s << 8u32) | (rq << 16u32)).to_f32()
+}
+
+/// Unpacks `mesh_pool_count` (`0..255`) from `FrameUniforms.reserved0.w` (exact across all 24-bit integers).
+pub fn unpack_mesh_pool_count(packed: f32) -> u32 {
+    if packed < 0.0f32 { return 0u32 }
+    std.f32.round(packed).to_u32() & 0xFFu32
+}
+
+/// Unpacks `sdf_occluder_count` (`0..255`) from `FrameUniforms.reserved0.w` (exact across all 24-bit integers).
+pub fn unpack_sdf_occluder_count(packed: f32) -> u32 {
+    if packed < 0.0f32 { return 0u32 }
+    (std.f32.round(packed).to_u32() >> 8u32) & 0xFFu32
+}
+
+/// Unpacks `rt_refl_strength` (`[0.0, 1.0]`, default `0.72` when `rq == 0`) from `FrameUniforms.reserved0.w`.
+pub fn unpack_rt_refl_strength(packed: f32) -> f32 {
+    if packed < 0.0f32 { return 0.72f32 }
+    let rq = (std.f32.round(packed).to_u32() >> 16u32) & 0xFFu32
+    if rq > 0u32 { rq.to_f32() / 255.0f32 } else { 0.72f32 }
 }
 
 /// Packs `(tag12 [0..4095], bone_offset [0..4094])` into `DrawInstance.metal_emit_flash.w`
@@ -110,16 +129,17 @@ pub fn pack_instance_skin_tag(tag12: u32, bone_offset: u32) -> f32 {
 }
 
 /// Extracts the low 12-bit `mat_class_and_cluster_tag` from `DrawInstance.metal_emit_flash.w`.
+/// Uses `round` (never `floor(x + 0.5)`) so odd 24-bit integers with bit 23 set stay bit-exact!
 pub fn unpack_instance_tag12(packed: f32) -> u32 {
     if packed < 0.0f32 { return 0u32 }
-    std.f32.floor(packed + 0.5f32).to_u32() & 0xFFFu32
+    std.f32.round(packed).to_u32() & 0xFFFu32
 }
 
 /// Extracts the optional bone palette base offset (`0..4094`) from `DrawInstance.metal_emit_flash.w`.
 /// Returns `.None` for all static / unskinned instances (`packed < 4096`).
 pub fn unpack_instance_bone_offset(packed: f32) -> Option<u32> {
     if packed < 4096.0f32 { return .None }
-    let slot = (std.f32.floor(packed + 0.5f32).to_u32() >> 12u32) & 0xFFFu32
+    let slot = (std.f32.round(packed).to_u32() >> 12u32) & 0xFFFu32
     if slot == 0u32 { .None } else { .Some(slot - 1u32) }
 }
 

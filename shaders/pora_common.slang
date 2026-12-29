@@ -178,24 +178,24 @@ float unpack_dt_s(float packed) {
 }
 
 uint unpack_mesh_pool_count(float packed) {
-    return ((uint)max(0.0, floor(packed + 0.5))) & 0xFFu;
+    return ((uint)round(max(packed, 0.0))) & 0xFFu;
 }
 
 uint unpack_sdf_occluder_count(float packed) {
-    return (((uint)max(0.0, floor(packed + 0.5))) >> 8u) & 0xFFu;
+    return (((uint)round(max(packed, 0.0))) >> 8u) & 0xFFu;
 }
 
 float unpack_rt_refl_strength(float packed) {
-    uint rq = (((uint)max(0.0, floor(packed + 0.5))) >> 16u) & 0xFFu;
+    uint rq = (((uint)round(max(packed, 0.0))) >> 16u) & 0xFFu;
     return (rq > 0u) ? ((float)rq / 255.0) : 0.72;
 }
 
 uint unpack_instance_tag12(float packed) {
-    return ((uint)max(0.0, floor(packed + 0.5))) & 0xFFFu;
+    return ((uint)round(max(packed, 0.0))) & 0xFFFu;
 }
 
 bool unpack_instance_skin_base(float packed, out uint bone_base) {
-    uint p = (uint)max(0.0, floor(packed + 0.5));
+    uint p = (uint)round(max(packed, 0.0));
     uint slot = (p >> 12u) & 0xFFFu;
     if (slot == 0u) {
         bone_base = 0u;

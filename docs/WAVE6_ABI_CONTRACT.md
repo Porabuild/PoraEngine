@@ -46,13 +46,16 @@ All GPU POD structs are derived directly from Blood (`packages/pora_rhi/rhi.bloo
 
 ### 1.2 Per-Instance Bone Palette Offset Encoding (`DrawInstance.metal_emit_flash.w`)
 Zero bloat to `DrawInstance` (remains 64B) and 100% backwards-compatible with every existing static instance (`packed < 4096`):
-- Exact 24-bit IEEE-754 integer `uint p = (uint)max(0.0, floor(inst.metal_emit_flash.w + 0.5))`:
-  - **bits `0..11` (`p & 0xFFFu`)**: existing `mat_class_and_cluster_tag` (`0..4095`, low 4 bits = `svt_asset_id 0..15`, bits `4..11` = `cluster_tag 0..255`)
+- Exact 24-bit IEEE-754 integer `uint p = (uint)round(max(inst.metal_emit_flash.w, 0.0))` (uses `round` — NEVER `floor(x + 0.5)`, which corrupts odd integers with bit 23 set where `f32` ULP = `1.0`!):
+  - **bits `0..11` (`p & 0xFFFu`)**: existing `mat_class_and_cluster_tag` (`0..4095`, low 4 bits = `svt_asset_id 0..15`, bits `4..11` = `cluster_tag 0..255`). `arena_vs` unpacks `tag12` via `unpack_instance_tag12(...)` before storing into `VSOut.uv_mesh_tag.w` so triangle interpolation never drifts 24-bit values!
   - **bits `12..23` (`(p >> 12u) & 0xFFFu`)**: `skin_slot` (`0` = **unskinned / static mesh**, `1..4095` = **skinned**, with **`bone_base = skin_slot - 1u`** indexing `bone_palettes[bone_base + j]`)
-- CPU helper: `pora_rhi.pack_instance_skin_tag(tag12, bone_offset)`
+- CPU helpers: `pora_rhi.pack_instance_skin_tag(tag12, bone_offset)`, `unpack_instance_tag12(f)`, `unpack_instance_bone_offset(f)`
 - GPU helpers (`shaders/pora_common.slang`): `unpack_instance_tag12(f)` and `unpack_instance_skin_base(f, out uint bone_base)`
 - **Identical Shadow + Depth + Main PBR Skinning Law:**
-  Because `GpuMeshPool` rebases every mesh's indices into global vertex space and ALL 4 backends execute indexed draws with **`baseVertex == 0`**, `SV_VertexID` (`[[vertex_id]]`, `gl_VertexIndex`, `SV_VertexID`, `@builtin(vertex_index)`) resolves to the **exact same global vertex index** (`0 .. total_vertices - 1`) in `vsm_depth_vs`, `depth_prepass_vs`, and `arena_vs`. All three vertex shaders call the shared `apply_skin_4bones(...)` helper in `shaders/pora_common.slang` using `skin_weights[vid]` and `bone_palettes[min(bone_base + j, MAX_SKIN_BONES - 1u)]` when `(flags & PORA_FLAG_GPU_SKINNING) != 0u && unpack_instance_skin_base(inst.metal_emit_flash.w, bone_base)` is true. Thus animated characters cast **pixel-exact animated VSM shadows and depth prepass silhouettes**, while static meshes incur zero skin-buffer reads!
+  Because `GpuMeshPool` rebases every mesh's indices into global vertex space and ALL 4 backends execute indexed draws with **`baseVertex == 0`**, `SV_VertexID` (`[[vertex_id]]`, `gl_VertexIndex`, `SV_VertexID`, `@builtin(vertex_index)`) resolves to the **exact same global vertex index** (`0 .. total_vertices - 1`) in VSM shadow, depth prepass, and main PBR passes.
+  - Vulkan (`pora_vulkan.c`), DX12 (`pora_dx12.c`), and WebGPU (`web/pora_webgpu.js`) reuse Slang `arena_vs` directly for Pass 2 depth prepass, so both depth prepass and main PBR automatically share the exact `apply_skin_4bones(...)` path from `shaders/pora_common.slang` alongside `vsm_depth_vs` in `shaders/vsm_shadow.slang`.
+  - Metal (`pora_metal.m`) currently uses inline MSL `depth_prepass_vs` in `packages/pora_metal/mac/arena_shader_msl.h` (which does not `#include "pora_common.slang"`). WS-6A must either switch Metal `depth_prepass_pso` to Slang `arena_vs` OR mirror `apply_skin_4bones` identically in `arena_shader_msl.h` (`uint vid [[vertex_id]]`, `[[buffer(11)]]`, `[[buffer(12)]]`).
+  - All skinned passes check `(flags & PORA_FLAG_GPU_SKINNING) != 0u && unpack_instance_skin_base(inst.metal_emit_flash.w, bone_base)` and index `skin_weights[vid]` + `bone_palettes[min(bone_base + j, MAX_SKIN_BONES - 1u)]`, so animated characters cast **pixel-exact animated VSM shadows and depth prepass silhouettes** while static meshes incur zero skin-buffer reads!
 
 ### 1.3 `RenderStats` 112-Byte Layout (`Metal` / `Vulkan` / `DX12`)
 Bytes `0..95` are byte-identical to Wave 5 (`gpu_time_us` .. `pass_post_us`).

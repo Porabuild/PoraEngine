@@ -267,7 +267,7 @@ VSOut arena_vs(VertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         inst.metal_emit_flash.y,
         saturate(inst.metal_emit_flash.z)
     );
-    o.uv_mesh_tag = float4(v.pos_u.w, v.norm_v.w, inst.scale_mesh.w, inst.metal_emit_flash.w);
+    o.uv_mesh_tag = float4(v.pos_u.w, v.norm_v.w, inst.scale_mesh.w, (float)unpack_instance_tag12(inst.metal_emit_flash.w));
     o.inst_id = iid;
     o.meshlet_id = vid / 64u;
     return o;
