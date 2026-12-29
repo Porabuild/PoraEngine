@@ -1,0 +1,306 @@
+/// Wave 9 Location 1 — Ashen Highlands (`512m × 512m` Open-World Mountain Valley).
+/// Grounded strictly on frozen `pora_math.terrain_height(BIOME_ASHEN_HIGHLANDS, x, z)`.
+/// Uses ONLY Wave 9 frozen `pora_rhi.W9_MESH_ID_*` and `pora_rhi.NB_MAT_*` slots:
+///   - `8×8 = 64` seamless terrain chunks (`W9_MESH_ID_TERRAIN_HIGHLANDS_CORE = 0`, `64m × 64m`)
+///   - `16` sweeping outer mountain ridge chunks (`W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER = 1`)
+///   - Winding mountain creek water plane (`W9_MESH_ID_WATER_SURFACE_PLANE = 3` at `y = -1.65m`)
+///   - Watch-Camp campfire hearth (`23`) & warm glowing embers + 2 forward trail campfires
+///   - 5 eroded Gothic viaduct aqueduct arches (`21`) straddling the winding mountain creek
+///   - 36 towering Voronoi cliff crags (`16`), 48 mossy boulder clusters (`17`)
+///   - 84 gnarled highland pines (`18`), 14 ruined shrine pillars (`22`), wind-swayed grass (`20`)
+///
+/// Zero `@derive(Show)`, zero `std.json` (WASM32 & VM-fuzz clean!).
+namespace pora_scene
+
+priv fn make_loc_prop(
+    cx: f32, cy: f32, cz: f32,
+    sx: f32, sy: f32, sz: f32,
+    yaw: f32,
+    mesh_id: u32,
+    nb_mat_slot: u32,
+    collider_radius: f32,
+    is_solid: bool,
+    is_destructible_cover: bool,
+    is_skyline: bool,
+    is_water_plane: bool,
+    is_landmark: bool,
+    lr: f32, lg: f32, lb: f32, li: f32, lrad: f32,
+) -> LocationPropPlacement {
+    LocationPropPlacement {
+        cx, cy, cz, sx, sy, sz, yaw,
+        mesh_id,
+        nb_mat_slot,
+        mat: nb_material_for_slot(nb_mat_slot),
+        collider_radius,
+        is_solid,
+        is_destructible_cover,
+        is_skyline,
+        is_water_plane,
+        is_landmark,
+        light_r: lr, light_g: lg, light_b: lb, light_intensity: li, light_radius: lrad,
+    }
+}
+
+priv fn highlands_creek_center_x(z: f32) -> f32 {
+    -32.0f32 + 22.0f32 * std.f32.sin(z * 0.019f32 + 0.5f32) + 7.0f32 * std.f32.cos(z * 0.053f32)
+}
+
+/// Builds the complete `512m × 512m` Ashen Highlands prop, terrain-chunk, landmark & light tables.
+pub fn build_ashen_highlands_props(
+    seed: u64,
+) -> (Vec<LocationPropPlacement>, pora_math.Vec3, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, u32) {
+    let biome = pora_math.BIOME_ASHEN_HIGHLANDS
+    let wl = pora_math.terrain_water_level(biome)
+    let props = Vec.with_capacity<LocationPropPlacement>(320u64)
+    let campfires = Vec.with_capacity<pora_math.Vec3>(4u64)
+    let landmarks = Vec.with_capacity<pora_math.Vec3>(16u64)
+    let covers = Vec.with_capacity<pora_math.Vec3>(16u64)
+    let skyline_cnt: u32 = 0u32
+
+    // 1. 8×8 seamless Nanite core terrain chunks covering `[-256m, +256m]^2`
+    let half_c = pora_math.TERRAIN_CHUNK_SIZE_M * 0.5f32
+    for gz in 0u32..8u32 {
+        for gx in 0u32..8u32 {
+            let cx = -pora_math.PLAYABLE_BASIN_HALF_M + (gx.to_f32() + 0.5f32) * pora_math.TERRAIN_CHUNK_SIZE_M
+            let cz = -pora_math.PLAYABLE_BASIN_HALF_M + (gz.to_f32() + 0.5f32) * pora_math.TERRAIN_CHUNK_SIZE_M
+            let hy = pora_math.terrain_height(biome, cx, cz)
+            let _ = half_c
+            props.push(make_loc_prop(
+                cx, hy, cz,
+                pora_math.TERRAIN_CHUNK_SIZE_M, 1.0f32, pora_math.TERRAIN_CHUNK_SIZE_M, 0.0f32,
+                pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE, pora_rhi.NB_MAT_HIGHLAND_GRASS,
+                0.0f32, false, false, false, false, false,
+                0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            ))
+        }
+    }
+
+    // 2. 16 sweeping outer mountain escarpment ridge chunks extending past `±256m`
+    for ri in 0u32..16u32 {
+        let ang = std.f32.TAU * (ri.to_f32() / 16.0f32)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let cx = cs * 316.0f32
+        let cz = sn * 316.0f32
+        let hy = pora_math.terrain_height(biome, cx, cz)
+        props.push(make_loc_prop(
+            cx, hy, cz,
+            138.0f32, 1.0f32, 138.0f32, -ang,
+            pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER, pora_rhi.NB_MAT_CLIFF_ROCK,
+            0.0f32, false, false, true, false, false,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+        skyline_cnt += 1u32
+    }
+
+    // 3. Mountain creek mirror water surface plane at `WATER_LEVEL_HIGHLANDS = -1.65m`
+    props.push(make_loc_prop(
+        -32.0f32, wl, 0.0f32,
+        160.0f32, 0.04f32, 520.0f32, 0.0f32,
+        pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE, pora_rhi.NB_MAT_MIRROR_WATER,
+        0.0f32, false, false, false, true, false,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ))
+
+    // 4. Watch-Camp campfire hearth + 2 forward outpost hearths along valley trails
+    let cf_xs: [f32; 3] = [0.0f32, 28.0f32, -52.0f32]
+    let cf_zs: [f32; 3] = [-4.2f32, -46.0f32, 34.0f32]
+    for ci in 0u64..3u64 {
+        let fx = cf_xs[ci]
+        let fz = cf_zs[ci]
+        let fy = pora_math.terrain_height(biome, fx, fz)
+        let sy = 1.15f32
+        props.push(make_loc_prop(
+            fx, fy + sy * 0.42f32, fz,
+            2.15f32, sy, 2.15f32, ci.to_f32() * 0.9f32,
+            pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH, pora_rhi.NB_MAT_CAMPFIRE_EMBER,
+            0.95f32, true, false, false, false, true,
+            1.0f32, 0.46f32, 0.14f32, if ci == 0u64 { 42.0f32 } else { 28.0f32 }, 22.0f32,
+        ))
+        campfires.push(pora_math.Vec3.new(fx, fy + 0.72f32, fz))
+        landmarks.push(pora_math.Vec3.new(fx, fy, fz))
+    }
+
+    // 5. 5 Eroded Gothic viaduct aqueduct arches straddling the winding mountain creek
+    let arch_zs: [f32; 5] = [-72.0f32, -38.0f32, -4.0f32, 30.0f32, 64.0f32]
+    for ai in 0u64..5u64 {
+        let az = arch_zs[ai]
+        let ax = highlands_creek_center_x(az)
+        let ax_next = highlands_creek_center_x(az + 4.0f32)
+        // Orient arch span perpendicular to creek tangent
+        let creek_yaw = std.f32.atan2(ax_next - ax, 4.0f32)
+        let ay = pora_math.terrain_height(biome, ax, az)
+        let span_y = 14.5f32
+        props.push(make_loc_prop(
+            ax, ay + span_y * 0.42f32 - 0.8f32, az,
+            16.5f32, span_y, 3.8f32, creek_yaw,
+            pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH, pora_rhi.NB_MAT_MOSSY_RUIN_STONE,
+            0.0f32, false, false, false, false, true,
+            0.96f32, 0.54f32, 0.24f32, 10.0f32, 18.0f32,
+        ))
+        landmarks.push(pora_math.Vec3.new(ax, ay, az))
+    }
+
+    // 6. 36 Towering Voronoi cliff crags framing ridges & valley amphitheater
+    let rng = pora_math.Rng.new(seed ^ 0xA54E_0001u64)
+    for ci in 0u32..36u32 {
+        let ang = std.f32.TAU * (ci.to_f32() / 36.0f32) + rng.range_f32(-0.08f32, 0.08f32)
+        let rad = if (ci & 1u32) == 0u32 { rng.range_f32(155.0f32, 238.0f32) } else { rng.range_f32(62.0f32, 148.0f32) }
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let x = cs * rad
+        let z = sn * rad
+        let y = pora_math.terrain_height(biome, x, z)
+        let sx = rng.range_f32(10.0f32, 22.0f32)
+        let sy = rng.range_f32(12.0f32, 28.0f32)
+        let sz = rng.range_f32(8.0f32, 18.0f32)
+        props.push(make_loc_prop(
+            x, y + sy * 0.36f32 - 1.4f32, z,
+            sx, sy, sz, rng.range_f32(0.0f32, std.f32.TAU),
+            pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE, pora_rhi.NB_MAT_CLIFF_ROCK,
+            std.f32.max(sx, sz) * 0.36f32, true, false, rad > 180.0f32, false, false,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+        if rad > 180.0f32 { skyline_cnt += 1u32 }
+    }
+
+    // 7. 48 Nestled mossy boulder clusters: first 12 tactical cover boulders near Watch-Camp (14..78m),
+    //    remaining 36 scenic boulders across valley slopes & creek banks (18..210m)
+    for ci in 0u32..12u32 {
+        let ang = std.f32.TAU * (ci.to_f32() / 12.0f32) + rng.range_f32(-0.18f32, 0.18f32)
+        let rad = rng.range_f32(14.0f32, 78.0f32)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let x = cs * rad
+        let z = sn * rad
+        let y = pora_math.terrain_height(biome, x, z)
+        let sx = rng.range_f32(2.6f32, 5.2f32)
+        let sy = rng.range_f32(1.4f32, 3.0f32)
+        let sz = rng.range_f32(2.2f32, 4.8f32)
+        props.push(make_loc_prop(
+            x, y + sy * 0.38f32 - 0.35f32, z,
+            sx, sy, sz, rng.range_f32(0.0f32, std.f32.TAU),
+            pora_rhi.W9_MESH_ID_BOULDER_CLUSTER, pora_rhi.NB_MAT_CLIFF_ROCK,
+            std.f32.max(sx, sz) * 0.42f32, true, true, false, false, false,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+        covers.push(pora_math.Vec3.new(x, y, z))
+    }
+    let b_placed: u32 = 12u32
+    let b_tries: u32 = 0u32
+    while b_placed < 48u32 && b_tries < 240u32 {
+        b_tries += 1u32
+        let x = rng.range_f32(-210.0f32, 210.0f32)
+        let z = rng.range_f32(-210.0f32, 210.0f32)
+        if std.f32.sqrt(x * x + z * z) < 18.0f32 { continue }
+        let y = pora_math.terrain_height(biome, x, z)
+        let sx = rng.range_f32(2.4f32, 5.8f32)
+        let sy = rng.range_f32(1.4f32, 3.6f32)
+        let sz = rng.range_f32(2.2f32, 5.2f32)
+        props.push(make_loc_prop(
+            x, y + sy * 0.38f32 - 0.35f32, z,
+            sx, sy, sz, rng.range_f32(0.0f32, std.f32.TAU),
+            pora_rhi.W9_MESH_ID_BOULDER_CLUSTER, pora_rhi.NB_MAT_CLIFF_ROCK,
+            std.f32.max(sx, sz) * 0.42f32, true, false, false, false, false,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+        b_placed += 1u32
+    }
+
+    // 8. 84 Gnarled highland pines across walkable dry terrain (keeping Watch-Camp clear)
+    let t_placed: u32 = 0u32
+    let t_tries: u32 = 0u32
+    while t_placed < 84u32 && t_tries < 520u32 {
+        t_tries += 1u32
+        let x = rng.range_f32(-215.0f32, 215.0f32)
+        let z = rng.range_f32(-215.0f32, 215.0f32)
+        if std.f32.sqrt(x * x + z * z) < 14.0f32 { continue }
+        let y = pora_math.terrain_height(biome, x, z)
+        if y < wl + 0.35f32 { continue }
+        let n = pora_math.terrain_normal(biome, x, z)
+        if n.y < 0.68f32 { continue }
+        let sy = rng.range_f32(7.5f32, 15.5f32)
+        let sw = sy * rng.range_f32(0.40f32, 0.56f32)
+        props.push(make_loc_prop(
+            x, y + sy * 0.46f32 - 0.45f32, z,
+            sw, sy, sw, rng.range_f32(0.0f32, std.f32.TAU),
+            pora_rhi.W9_MESH_ID_GNARLED_PINE_TREE, pora_rhi.NB_MAT_GNARLED_BARK,
+            sw * 0.14f32, true, false, false, false, false,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+        t_placed += 1u32
+    }
+
+    // 9. 14 Ruined shrine pillars marking trails & hilltop lookouts
+    for pi in 0u32..14u32 {
+        let ang = std.f32.TAU * (pi.to_f32() / 14.0f32) + 0.22f32
+        let rad = 26.0f32 + (pi % 4u32).to_f32() * 24.0f32
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let x = cs * rad
+        let z = sn * rad
+        let y = pora_math.terrain_height(biome, x, z)
+        let sy = rng.range_f32(3.8f32, 6.8f32)
+        props.push(make_loc_prop(
+            x, y + sy * 0.46f32 - 0.30f32, z,
+            1.65f32, sy, 1.65f32, ang,
+            pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR, pora_rhi.NB_MAT_MOSSY_RUIN_STONE,
+            0.78f32, true, false, false, false, pi < 4u32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+    }
+
+    // 10. Dynamic swaying highland grass anchor driven by `pora_physics.FoliageField`
+    let gy0 = pora_math.terrain_height(biome, 0.0f32, 0.0f32)
+    props.push(make_loc_prop(
+        0.0f32, gy0, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        pora_rhi.W9_MESH_ID_SWAYING_GRASS_REEDS, pora_rhi.NB_MAT_ORGANIC_FOLIAGE,
+        0.0f32, false, false, false, false, false,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ))
+
+    let spawn = pora_math.Vec3.new(0.0f32, pora_math.terrain_height(biome, 0.0f32, 2.8f32), 2.8f32)
+    (props, spawn, campfires, landmarks, covers, skyline_cnt)
+}
+
+/// Builds a lightweight resolved `LocationSceneBundle` for `AshenHighlands` (zero JSON, zero `mesh_cooker`).
+pub fn load_ashen_highlands(seed: u64) -> LocationSceneBundle fails { ResolveError } {
+    let (props, spawn, campfires, landmarks, covers, skyline_cnt) = build_ashen_highlands_props(seed)
+    let sb = SceneBuilder.new()
+    let ground = sb.add(
+        "highlands_basin", .Ground,
+        pora_math.Vec3.new(512.0f32, 0.5f32, 512.0f32), 0.0f32,
+        MAT_BASALT_FLOOR, .AtWorld { x: 0.0f32, y: spawn.y - 0.25f32, z: 0.0f32 }, .Ground,
+    )
+    let _ = sb.add(
+        "hero_spawn", .Capsule,
+        pora_math.Vec3.new(1.1f32, 1.92f32, 0.9f32), 0.0f32,
+        MAT_HERO_AZURE, .OnTopOf { target_id: ground, offset_x: spawn.x, offset_z: spawn.z }, .SpawnPoint,
+    )
+    for i in 0..campfires.len() {
+        let cf = campfires[i]
+        let nid = sb.add(
+            "campfire_$i", .Box,
+            pora_math.Vec3.new(1.8f32, 1.1f32, 1.8f32), 0.0f32,
+            MAT_EMBER_CORE, .OnTopOf { target_id: ground, offset_x: cf.x, offset_z: cf.z }, .Landmark,
+        )
+        sb.attach_light(nid, pora_math.Vec3.new(1.0f32, 0.46f32, 0.14f32), 36.0f32, 22.0f32)
+    }
+    let scene = sb.resolve()?
+    let lint = lint_scene(scene, 64u32, 0.50f32)
+    LocationSceneBundle {
+        biome: .AshenHighlands,
+        scene,
+        lint,
+        props,
+        hero_spawn: spawn,
+        arena_half_m: pora_math.PLAYABLE_BASIN_HALF_M,
+        water_level_y: pora_math.WATER_LEVEL_HIGHLANDS,
+        campfire_positions: campfires,
+        monolith_positions: Vec.new(),
+        landmark_positions: landmarks,
+        cover_positions: covers,
+        skyline_count: skyline_cnt,
+    }
+}
+
+pub fn load_ashen_highlands_default() -> LocationSceneBundle fails { ResolveError } {
+    load_ashen_highlands(W9_LOCATION_DEFAULT_SEED)?
+}

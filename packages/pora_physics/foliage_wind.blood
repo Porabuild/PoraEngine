@@ -1,10 +1,16 @@
-/// Pure-Blood Zero-Alloc Wind-Animated Foliage & Ash-Reed Solver (`pora_physics`).
-/// Simulates courtyard ash-reeds / charred grass tufts responding to traveling wind gusts,
-/// hero/enemy trample wake, and radial explosion shockwaves with `@budget(max_heap_allocs: 0)` on tick.
-/// Exports curved 3-tier tapered triangle-ribbon vertices (`pora_rhi.VertexGpu`) or instanced draws.
+/// Pure-Blood Zero-Alloc Wind-Animated Foliage & Wetland Reed Solver (`pora_physics`).
+/// Wave 9: Grounded strictly onto frozen `pora_math.terrain_height(biome_id, x, z)` across both
+/// `BIOME_ASHEN_HIGHLANDS` (wind-swept highland grass) and `BIOME_SUNKEN_MIRE` (wetland reeds).
+/// Default tuft count matches Phase 9.0.1 `W9_FOLIAGE_TUFT_COUNT = 64` (`W9_FOLIAGE_VERTS = 448`).
+/// Exports curved 3-tier tapered triangle-ribbon vertices (`pora_rhi.VertexGpu`) with 0 heap allocs.
 namespace pora_physics
 
-@derive(Copy, Eq, Show)
+/// Vertices emitted per grass/reed ribbon (7 verts = 3 paired width rings + 1 pointed tip).
+pub const FOLIAGE_VERTS_PER_TUFT: u32 = 7u32
+/// Triangle indices emitted per grass/reed ribbon (5 triangles = 15 indices).
+pub const FOLIAGE_INDICES_PER_TUFT: u32 = 15u32
+
+@derive(Copy, Eq)
 pub struct WindParams {
     pub dir_x: f32
     pub dir_z: f32
@@ -14,14 +20,33 @@ pub struct WindParams {
     pub turbulence: f32
 }
 
-pub fn WindParams.courtyard_ash() -> WindParams {
+pub fn WindParams.ashen_highlands() -> WindParams {
     WindParams {
         dir_x: 0.84f32,
         dir_z: 0.54f32,
-        base_speed: 2.8f32,
-        gust_strength: 2.2f32,
-        gust_freq: 1.75f32,
-        turbulence: 0.45f32,
+        base_speed: 3.2f32,
+        gust_strength: 2.6f32,
+        gust_freq: 1.85f32,
+        turbulence: 0.55f32,
+    }
+}
+
+pub fn WindParams.sunken_mire() -> WindParams {
+    WindParams {
+        dir_x: 0.62f32,
+        dir_z: -0.78f32,
+        base_speed: 1.6f32,
+        gust_strength: 1.2f32,
+        gust_freq: 1.15f32,
+        turbulence: 0.35f32,
+    }
+}
+
+pub fn WindParams.for_biome(biome_id: u32) -> WindParams {
+    if biome_id == pora_math.BIOME_SUNKEN_MIRE {
+        WindParams.sunken_mire()
+    } else {
+        WindParams.ashen_highlands()
     }
 }
 
@@ -45,6 +70,7 @@ pub struct FoliageField {
     pub tufts: Vec<FoliageTuft>
     pub wind: WindParams
     pub time_s: f32
+    pub biome_id: u32
 }
 
 pub fn FoliageField.new(cap: u64, wind: WindParams) -> FoliageField {
@@ -52,6 +78,16 @@ pub fn FoliageField.new(cap: u64, wind: WindParams) -> FoliageField {
         tufts: Vec.with_capacity<FoliageTuft>(cap),
         wind,
         time_s: 0.0f32,
+        biome_id: pora_math.BIOME_ASHEN_HIGHLANDS,
+    }
+}
+
+pub fn FoliageField.new_for_biome(biome_id: u32, cap: u64) -> FoliageField {
+    FoliageField {
+        tufts: Vec.with_capacity<FoliageTuft>(cap),
+        wind: WindParams.for_biome(biome_id),
+        time_s: 0.0f32,
+        biome_id,
     }
 }
 
@@ -85,34 +121,97 @@ pub fn FoliageField.add_tuft(
     })
 }
 
-/// Deterministically populates wind-swept ash-reeds & charred grass tufts around courtyard flagstones.
-pub fn FoliageField.spawn_courtyard_tufts(
+/// Deterministically populates wind-swept highland grass or wetland reed tufts strictly grounded
+/// on `pora_math.terrain_height(biome_id, x, z)` (defaults smoothly to `W9_FOLIAGE_TUFT_COUNT = 64`).
+pub fn FoliageField.spawn_terrain_tufts(
     mut f: FoliageField,
+    biome_id: u32,
     seed: u64,
     count: u32,
-    floor_y: f32,
+    center_x: f32,
+    center_z: f32,
     inner_radius: f32,
     outer_radius: f32,
 ) {
+    f.biome_id = biome_id
+    f.wind = WindParams.for_biome(biome_id)
     let rng = pora_math.Rng.new(seed)
-    let r_in = std.f32.max(1.0f32, inner_radius)
+    let r_in = std.f32.max(1.5f32, inner_radius)
     let r_out = std.f32.max(r_in + 1.0f32, outer_radius)
-    for _ in 0..count.to_u64() {
+    let wl = pora_math.terrain_water_level(biome_id)
+    let is_mire = biome_id == pora_math.BIOME_SUNKEN_MIRE
+
+    let placed: u32 = 0u32
+    let attempts: u32 = 0u32
+    let max_attempts = count * 8u32
+    while placed < count && attempts < max_attempts {
+        attempts += 1u32
         let ang = rng.range_f32(0.0f32, std.f32.TAU)
         let rad = rng.range_f32(r_in, r_out)
         let (sn, cs) = std.f32.sin_cos(ang)
-        let pos = pora_math.Vec3.new(cs * rad, floor_y, sn * rad)
-        let h = rng.range_f32(0.32f32, 0.88f32)
-        let w = rng.range_f32(0.06f32, 0.14f32)
+        let x = center_x + cs * rad
+        let z = center_z + sn * rad
+        let y = pora_math.terrain_height(biome_id, x, z)
+        let depth = wl - y
+        // Highlands grass stays on dry ground; Mire reeds thrive on mossy banks & shallow water!
+        if !is_mire && depth > 0.15f32 { continue }
+        if is_mire && depth > 0.55f32 { continue }
+
+        let h = if is_mire { rng.range_f32(0.65f32, 1.45f32) } else { rng.range_f32(0.38f32, 0.96f32) }
+        let w = if is_mire { rng.range_f32(0.07f32, 0.14f32) } else { rng.range_f32(0.06f32, 0.13f32) }
         let yaw = rng.range_f32(0.0f32, std.f32.TAU)
-        let k = rng.range_f32(16.0f32, 34.0f32)
+        let k = if is_mire { rng.range_f32(12.0f32, 24.0f32) } else { rng.range_f32(18.0f32, 34.0f32) }
         let phase = rng.range_f32(0.0f32, std.f32.TAU)
         let tint = rng.range_f32(0.15f32, 0.92f32)
-        f.add_tuft(pos, h, w, yaw, k, phase, tint)
+        f.add_tuft(pora_math.Vec3.new(x, y, z), h, w, yaw, k, phase, tint)
+        placed += 1u32
+    }
+    // Guarantee requested count even on steep/flooded pockets by grounding remaining samples directly
+    while placed < count {
+        let ang = rng.range_f32(0.0f32, std.f32.TAU)
+        let rad = rng.range_f32(r_in, r_out)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let x = center_x + cs * rad
+        let z = center_z + sn * rad
+        let y = pora_math.terrain_height(biome_id, x, z)
+        f.add_tuft(pora_math.Vec3.new(x, y, z), 0.55f32, 0.09f32, ang, 22.0f32, ang, 0.5f32)
+        placed += 1u32
     }
 }
 
-/// Applies zero-alloc radial trample bend as the hero or enemies sprint through foliage.
+/// Zero-alloc regrounding of existing tufts onto a new biome's terrain heightfield on location swap.
+pub fn FoliageField.reground_for_biome(
+    mut f: FoliageField,
+    biome_id: u32,
+    center_x: f32,
+    center_z: f32,
+    inner_radius: f32,
+    outer_radius: f32,
+    seed: u64,
+) {
+    f.biome_id = biome_id
+    f.wind = WindParams.for_biome(biome_id)
+    let rng = pora_math.Rng.new(seed ^ biome_id.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
+    let r_in = std.f32.max(1.5f32, inner_radius)
+    let r_out = std.f32.max(r_in + 1.0f32, outer_radius)
+    let is_mire = biome_id == pora_math.BIOME_SUNKEN_MIRE
+    for i in 0..f.tufts.len() {
+        let ang = rng.range_f32(0.0f32, std.f32.TAU)
+        let rad = rng.range_f32(r_in, r_out)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let x = center_x + cs * rad
+        let z = center_z + sn * rad
+        let y = pora_math.terrain_height(biome_id, x, z)
+        f.tufts[i].base_pos = pora_math.Vec3.new(x, y, z)
+        f.tufts[i].height_m = if is_mire { rng.range_f32(0.65f32, 1.45f32) } else { rng.range_f32(0.38f32, 0.96f32) }
+        f.tufts[i].bend_x = 0.0f32
+        f.tufts[i].bend_z = 0.0f32
+        f.tufts[i].vel_x = 0.0f32
+        f.tufts[i].vel_z = 0.0f32
+    }
+}
+
+/// Applies zero-alloc radial trample bend as heroes or enemies sprint through foliage.
 pub fn FoliageField.apply_actor_trample(
     mut f: FoliageField,
     actor_pos: pora_math.Vec3,
@@ -157,7 +256,7 @@ pub fn FoliageField.apply_radial_blast(
         let d2 = dx * dx + dz * dz
         if d2 >= r2 { continue }
         let dist = std.f32.sqrt(d2)
-        let falloff = (1.0f32 - (dist / radius_m))
+        let falloff = 1.0f32 - (dist / radius_m)
         let ff2 = falloff * falloff
         let dir_x = if dist > 1.0e-3f32 { dx / dist } else { 1.0f32 }
         let dir_z = if dist > 1.0e-3f32 { dz / dist } else { 0.0f32 }
@@ -166,7 +265,7 @@ pub fn FoliageField.apply_radial_blast(
     }
 }
 
-/// Zero-alloc damped spring wind integration step for all tufts (`@budget(max_heap_allocs: 0)`).
+/// Zero-alloc damped spring wind integration step for all tufts.
 pub fn FoliageField.step(mut f: FoliageField, dt: f32) {
     if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
     let safe_dt = std.f32.clamp(dt, 0.0005f32, 0.033f32)
@@ -175,7 +274,6 @@ pub fn FoliageField.step(mut f: FoliageField, dt: f32) {
     let w_len = std.f32.sqrt(f.wind.dir_x * f.wind.dir_x + f.wind.dir_z * f.wind.dir_z)
     let wx_dir = if w_len > 1.0e-4f32 { f.wind.dir_x / w_len } else { 1.0f32 }
     let wz_dir = if w_len > 1.0e-4f32 { f.wind.dir_z / w_len } else { 0.0f32 }
-    // Perpendicular cross-wind axis for organic ash-reed swirl
     let perp_x = -wz_dir
     let perp_z = wx_dir
 
@@ -189,7 +287,6 @@ pub fn FoliageField.step(mut f: FoliageField, dt: f32) {
         let fx = wx_dir * wind_mag + perp_x * (f.wind.turbulence * flutter * 2.1f32)
         let fz = wz_dir * wind_mag + perp_z * (f.wind.turbulence * flutter * 2.1f32)
 
-        // Damped Hooke spring restoring tuft toward vertical rest pose
         let ax = fx - t.stiffness * t.bend_x - t.damping * t.vel_x
         let az = fz - t.stiffness * t.bend_z - t.damping * t.vel_z
 
@@ -198,14 +295,12 @@ pub fn FoliageField.step(mut f: FoliageField, dt: f32) {
         t.bend_x = t.bend_x + t.vel_x * safe_dt
         t.bend_z = t.bend_z + t.vel_z * safe_dt
 
-        // Preserve finite arc-length bound: tip bend radius never exceeds 0.82 * height_m
         let max_b = t.height_m * 0.82f32
         let b2 = t.bend_x * t.bend_x + t.bend_z * t.bend_z
         if b2 > max_b * max_b && b2 > 1.0e-8f32 {
             let s = max_b / std.f32.sqrt(b2)
             t.bend_x = t.bend_x * s
             t.bend_z = t.bend_z * s
-            // Damp outward velocity when hitting bend stop
             t.vel_x = t.vel_x * 0.65f32
             t.vel_z = t.vel_z * 0.65f32
         }
@@ -214,13 +309,7 @@ pub fn FoliageField.step(mut f: FoliageField, dt: f32) {
     }
 }
 
-/// Vertices emitted per ash-reed ribbon (7 verts = 3 paired width rings + 1 pointed tip).
-pub const FOLIAGE_VERTS_PER_TUFT: u32 = 7u32
-/// Triangle indices emitted per ash-reed ribbon (5 triangles = 15 indices).
-pub const FOLIAGE_INDICES_PER_TUFT: u32 = 15u32
-
-/// Exports all tufts as curved tapered triangle-ribbon blades (`pora_rhi.VertexGpu`) with 0 heap allocations.
-/// Returns `(vertices_written, indices_written)`.
+/// Exports all tufts as curved tapered triangle-ribbon blades (`pora_rhi.VertexGpu`) with 0 heap allocs.
 pub fn FoliageField.write_ribbon_mesh(
     f: FoliageField,
     mut out_verts: [pora_rhi.VertexGpu],
@@ -235,10 +324,8 @@ pub fn FoliageField.write_ribbon_mesh(
         let (sy, cy) = std.f32.sin_cos(t.yaw)
         let side = pora_math.Vec3.new(cy, 0.0f32, -sy)
         let bend_len_sq = t.bend_x * t.bend_x + t.bend_z * t.bend_z
-        // Tip Y drops smoothly as blade bends to conserve reed length
         let tip_h = std.f32.sqrt(std.f32.max(0.02f32, t.height_m * t.height_m - bend_len_sq))
 
-        // Quadratic Bezier spine points at s = 0.0, 0.35, 0.70, 1.0
         let p0 = t.base_pos
         let p1 = pora_math.Vec3.new(t.base_pos.x + t.bend_x * 0.1225f32, t.base_pos.y + tip_h * 0.35f32, t.base_pos.z + t.bend_z * 0.1225f32)
         let p2 = pora_math.Vec3.new(t.base_pos.x + t.bend_x * 0.49f32,   t.base_pos.y + tip_h * 0.70f32, t.base_pos.z + t.bend_z * 0.49f32)
@@ -276,20 +363,17 @@ pub fn FoliageField.write_ribbon_mesh(
 
         let ib = i * FOLIAGE_INDICES_PER_TUFT.to_u64()
         let vbu = vb.to_u32()
-        // Tier 0 quad (2 tris)
         out_indices[ib +  0u64] = vbu + 0u32; out_indices[ib +  1u64] = vbu + 1u32; out_indices[ib +  2u64] = vbu + 2u32
         out_indices[ib +  3u64] = vbu + 1u32; out_indices[ib +  4u64] = vbu + 3u32; out_indices[ib +  5u64] = vbu + 2u32
-        // Tier 1 quad (2 tris)
         out_indices[ib +  6u64] = vbu + 2u32; out_indices[ib +  7u64] = vbu + 3u32; out_indices[ib +  8u64] = vbu + 4u32
         out_indices[ib +  9u64] = vbu + 3u32; out_indices[ib + 10u64] = vbu + 5u32; out_indices[ib + 11u64] = vbu + 4u32
-        // Tip triangle
         out_indices[ib + 12u64] = vbu + 4u32; out_indices[ib + 13u64] = vbu + 5u32; out_indices[ib + 14u64] = vbu + 6u32
     }
 
     (count.to_u32() * FOLIAGE_VERTS_PER_TUFT, count.to_u32() * FOLIAGE_INDICES_PER_TUFT)
 }
 
-/// Zero-alloc instanced draw export for charred ash-reeds into a pre-reserved `DrawInstance` vec.
+/// Zero-alloc instanced draw export into a pre-reserved `DrawInstance` vec using `W9_MESH_ID_SWAYING_GRASS_REEDS`.
 pub fn FoliageField.pack_draw_instances(
     f: FoliageField,
     mut out: Vec<pora_rhi.DrawInstance>,
@@ -297,6 +381,7 @@ pub fn FoliageField.pack_draw_instances(
     mesh_id: f32,
 ) -> u32 {
     let emitted: u32 = 0u32
+    let is_mire = f.biome_id == pora_math.BIOME_SUNKEN_MIRE
     for i in 0..f.tufts.len() {
         if out.len() >= max_instances { break }
         let t = f.tufts[i]
@@ -304,15 +389,24 @@ pub fn FoliageField.pack_draw_instances(
         let mid_x = t.base_pos.x + t.bend_x * 0.45f32
         let mid_y = t.base_pos.y + t.height_m * 0.48f32
         let mid_z = t.base_pos.z + t.bend_z * 0.45f32
-        // Charred ash-olive palette modulated by `char_tint`
-        let r = std.f32.lerp(0.14f32, 0.28f32, t.char_tint)
-        let g = std.f32.lerp(0.16f32, 0.25f32, t.char_tint)
-        let b = std.f32.lerp(0.11f32, 0.16f32, t.char_tint)
+        let (r, g, b) = if is_mire {
+            (
+                std.f32.lerp(0.08f32, 0.16f32, t.char_tint),
+                std.f32.lerp(0.24f32, 0.38f32, t.char_tint),
+                std.f32.lerp(0.18f32, 0.28f32, t.char_tint),
+            )
+        } else {
+            (
+                std.f32.lerp(0.16f32, 0.32f32, t.char_tint),
+                std.f32.lerp(0.20f32, 0.30f32, t.char_tint),
+                std.f32.lerp(0.09f32, 0.15f32, t.char_tint),
+            )
+        }
         out.push(pora_rhi.DrawInstance {
             pos_yaw: std.simd.f32x4.from_array([mid_x, mid_y, mid_z, bend_yaw]),
             scale_mesh: std.simd.f32x4.from_array([t.width_m, t.height_m, t.width_m * 0.5f32, mesh_id]),
-            albedo_rough: std.simd.f32x4.from_array([r, g, b, 0.88f32]),
-            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, (400u64 + i).to_f32()]),
+            albedo_rough: std.simd.f32x4.from_array([r, g, b, 0.84f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, ((400u64 + i) * 16u64 + pora_rhi.NB_MAT_ORGANIC_FOLIAGE.to_u64()).to_f32()]),
         })
         emitted += 1u32
     }

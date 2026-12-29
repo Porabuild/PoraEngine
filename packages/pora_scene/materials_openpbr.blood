@@ -660,35 +660,145 @@ pub const OPENPBR_AQUATIC_ALGAE_REED: OpenPbrMaterial = OpenPbrMaterial {
     ao_cavity_strength: 0.76f32,
 }
 
-/// Returns `(central_banner_mat, flank_banner_mat)` calibrated for the active biome.
-/// `EdayCourtyard` preserves Wave 5/6 exact Royal Azure + Tattered Crimson cloth.
+/// Returns `(central_banner_mat, flank_banner_mat)` calibrated for the active Wave 9 location.
 pub fn biome_banner_materials(biome: BiomeKind) -> (OpenPbrMaterial, OpenPbrMaterial) {
     match biome {
-        .EdayCourtyard => (OPENPBR_ROYAL_AZURE_CLOTH, OPENPBR_TATTERED_CRIMSON_CLOTH)
-        .SunkenCrypt => (OPENPBR_BIOLUMINESCENT_JADE, OPENPBR_SPECTRAL_AZURE_CLOTH)
+        .AshenHighlands => (OPENPBR_ROYAL_AZURE_CLOTH, OPENPBR_TATTERED_CRIMSON_CLOTH)
+        .SunkenMire => (OPENPBR_BIOLUMINESCENT_JADE, OPENPBR_SPECTRAL_AZURE_CLOTH)
     }
 }
 
-/// Returns the wind-animated foliage OpenPBR recipe calibrated for the active biome.
+/// Returns the wind-animated foliage OpenPBR recipe calibrated for the active Wave 9 location.
 pub fn biome_foliage_material(biome: BiomeKind) -> OpenPbrMaterial {
     match biome {
-        .EdayCourtyard => OPENPBR_WEATHERED_LIMESTONE
-        .SunkenCrypt => OPENPBR_AQUATIC_ALGAE_REED
+        .AshenHighlands => OPENPBR_HIGHLAND_GRASS
+        .SunkenMire => OPENPBR_ORGANIC_FOLIAGE
     }
 }
 
 /// Resolves the biome-calibrated default OpenPBR material for any frozen `PrefabKind`.
 pub fn biome_default_prefab_material(biome: BiomeKind, kind: PrefabKind) -> OpenPbrMaterial {
-    if biome == .EdayCourtyard {
+    if biome == .AshenHighlands {
         return kind.default_material()
     }
     match kind {
-        .FlutedColumn | .GothicArch | .CoverWall | .PerimeterBattlement => OPENPBR_MOSSY_CRYPT_STONE
+        .FlutedColumn | .GothicArch | .CoverWall | .PerimeterBattlement => OPENPBR_MOSSY_RUIN_STONE
         .OrnateBrazier => OPENPBR_VERDIGRIS_BRONZE
         .BannerStandard => OPENPBR_VERDIGRIS_BRONZE
-        .RunicObelisk | .CryptLantern => OPENPBR_BIOLUMINESCENT_JADE
-        .SkylineSpire => OPENPBR_SUBMERGED_OBSIDIAN
-        .BlightSwarm => OPENPBR_BLIGHT_CHITIN
-        .MagmaBrute => OPENPBR_MOLTEN_MAGMA
+        .RunicObelisk | .CryptLantern => OPENPBR_BIOLUM_OBSIDIAN
+        .SkylineSpire => OPENPBR_VOLCANIC_CRUST
+        .BlightSwarm => OPENPBR_CREATURE_FLESH
+        .MagmaBrute => OPENPBR_VOLCANIC_CRUST
     }
+}
+
+// =============================================================================
+// Wave 9 Frozen 16-Slot 8:1 NB-SVT OpenPBR Material Recipes (`pora_rhi.NB_MAT_*`)
+// =============================================================================
+
+pub const OPENPBR_HIGHLAND_GRASS: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WeatheredLimestone, svt_asset_id: 0u8,
+    albedo: pora_math.Vec3 { x: 0.16f32, y: 0.22f32, z: 0.10f32 },
+    roughness: 0.84f32, metallic: 0.0f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.08f32, coat_roughness: 0.42f32, puddle_mask: 0.12f32, puddle_roughness: 0.20f32,
+    sheen_weight: 0.28f32, ao_cavity_strength: 0.86f32,
+}
+
+pub const OPENPBR_CLIFF_ROCK: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WetBasaltCobblestone, svt_asset_id: 1u8,
+    albedo: pora_math.Vec3 { x: 0.18f32, y: 0.175f32, z: 0.17f32 },
+    roughness: 0.72f32, metallic: 0.02f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.24f32, coat_roughness: 0.22f32, puddle_mask: 0.25f32, puddle_roughness: 0.12f32,
+    sheen_weight: 0.0f32, ao_cavity_strength: 0.94f32,
+}
+
+pub const OPENPBR_MUDDY_TRAIL: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WetBasaltCobblestone, svt_asset_id: 2u8,
+    albedo: pora_math.Vec3 { x: 0.12f32, y: 0.095f32, z: 0.072f32 },
+    roughness: 0.54f32, metallic: 0.02f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.48f32, coat_roughness: 0.12f32, puddle_mask: 0.55f32, puddle_roughness: 0.08f32,
+    sheen_weight: 0.0f32, ao_cavity_strength: 0.90f32,
+}
+
+pub const OPENPBR_MIRROR_WATER: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WetBasaltCobblestone, svt_asset_id: 3u8,
+    albedo: pora_math.Vec3 { x: 0.032f32, y: 0.115f32, z: 0.125f32 },
+    roughness: 0.04f32, metallic: 0.18f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 1.0f32, coat_roughness: 0.02f32, puddle_mask: 1.0f32, puddle_roughness: 0.03f32,
+    sheen_weight: 0.0f32, ao_cavity_strength: 0.50f32,
+}
+
+pub const OPENPBR_MOSSY_RUIN_STONE: OpenPbrMaterial = OPENPBR_MOSSY_CRYPT_STONE
+
+pub const OPENPBR_GNARLED_BARK: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WeatheredLimestone, svt_asset_id: 5u8,
+    albedo: pora_math.Vec3 { x: 0.14f32, y: 0.10f32, z: 0.075f32 },
+    roughness: 0.88f32, metallic: 0.0f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.12f32, coat_roughness: 0.36f32, puddle_mask: 0.10f32, puddle_roughness: 0.24f32,
+    sheen_weight: 0.08f32, ao_cavity_strength: 0.95f32,
+}
+
+pub const OPENPBR_ORGANIC_FOLIAGE: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .WeatheredLimestone, svt_asset_id: 6u8,
+    albedo: pora_math.Vec3 { x: 0.11f32, y: 0.24f32, z: 0.13f32 },
+    roughness: 0.62f32, metallic: 0.0f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.20f32, coat_roughness: 0.24f32, puddle_mask: 0.25f32, puddle_roughness: 0.16f32,
+    sheen_weight: 0.24f32, ao_cavity_strength: 0.78f32,
+}
+
+pub const OPENPBR_ANISO_STEEL: OpenPbrMaterial = OpenPbrMaterial {
+    class_id: .ForgedIron, svt_asset_id: 7u8,
+    albedo: pora_math.Vec3 { x: 0.56f32, y: 0.59f32, z: 0.64f32 },
+    roughness: 0.24f32, metallic: 0.95f32,
+    emissive_color: pora_math.VEC3_ZERO, emissive_strength: 0.0f32,
+    coat_weight: 0.28f32, coat_roughness: 0.12f32, puddle_mask: 0.0f32, puddle_roughness: 0.14f32,
+    sheen_weight: 0.0f32, ao_cavity_strength: 0.78f32,
+}
+
+pub const OPENPBR_HERO_PLATE: OpenPbrMaterial = OPENPBR_CERAMITE_ARMOR
+pub const OPENPBR_WOVEN_CLOAK: OpenPbrMaterial = OPENPBR_TATTERED_CRIMSON_CLOTH
+pub const OPENPBR_CREATURE_FLESH: OpenPbrMaterial = OPENPBR_BLIGHT_CHITIN
+pub const OPENPBR_VOLCANIC_CRUST: OpenPbrMaterial = OPENPBR_MOLTEN_MAGMA
+pub const OPENPBR_BIOLUM_OBSIDIAN: OpenPbrMaterial = OPENPBR_BIOLUMINESCENT_JADE
+pub const OPENPBR_CAMPFIRE_EMBER: OpenPbrMaterial = OPENPBR_BRAZIER_EMBER
+pub const OPENPBR_RUNIC_ALLOY: OpenPbrMaterial = OPENPBR_TARNISHED_BRONZE
+pub const OPENPBR_SPELL_VFX: OpenPbrMaterial = OPENPBR_PLASMA_TRAIL
+
+/// Maps any frozen Wave 9 `pora_rhi.NB_MAT_*` slot (`0..15`) to its OpenPBR recipe.
+pub fn nb_material_for_slot(slot: u32) -> OpenPbrMaterial {
+    if slot == pora_rhi.NB_MAT_HIGHLAND_GRASS { OPENPBR_HIGHLAND_GRASS }
+    else if slot == pora_rhi.NB_MAT_CLIFF_ROCK { OPENPBR_CLIFF_ROCK }
+    else if slot == pora_rhi.NB_MAT_MUDDY_TRAIL { OPENPBR_MUDDY_TRAIL }
+    else if slot == pora_rhi.NB_MAT_MIRROR_WATER { OPENPBR_MIRROR_WATER }
+    else if slot == pora_rhi.NB_MAT_MOSSY_RUIN_STONE { OPENPBR_MOSSY_RUIN_STONE }
+    else if slot == pora_rhi.NB_MAT_GNARLED_BARK { OPENPBR_GNARLED_BARK }
+    else if slot == pora_rhi.NB_MAT_ORGANIC_FOLIAGE { OPENPBR_ORGANIC_FOLIAGE }
+    else if slot == pora_rhi.NB_MAT_ANISO_STEEL { OPENPBR_ANISO_STEEL }
+    else if slot == pora_rhi.NB_MAT_HERO_PLATE { OPENPBR_HERO_PLATE }
+    else if slot == pora_rhi.NB_MAT_WOVEN_CLOAK { OPENPBR_WOVEN_CLOAK }
+    else if slot == pora_rhi.NB_MAT_CREATURE_FLESH { OPENPBR_CREATURE_FLESH }
+    else if slot == pora_rhi.NB_MAT_VOLCANIC_CRUST { OPENPBR_VOLCANIC_CRUST }
+    else if slot == pora_rhi.NB_MAT_BIOLUM_OBSIDIAN { OPENPBR_BIOLUM_OBSIDIAN }
+    else if slot == pora_rhi.NB_MAT_CAMPFIRE_EMBER { OPENPBR_CAMPFIRE_EMBER }
+    else if slot == pora_rhi.NB_MAT_RUNIC_ALLOY { OPENPBR_RUNIC_ALLOY }
+    else { OPENPBR_SPELL_VFX }
+}
+
+/// Maps any frozen Wave 9 `pora_rhi.NB_MAT_*` slot (`0..15`) to its `MAT_SHADE_*` bitmask.
+pub fn nb_shade_flags_for_slot(slot: u32) -> u32 {
+    if slot == pora_rhi.NB_MAT_HIGHLAND_GRASS { pora_rhi.MAT_SHADE_TERRAIN_TRIPLANAR }
+    else if slot == pora_rhi.NB_MAT_CLIFF_ROCK || slot == pora_rhi.NB_MAT_MUDDY_TRAIL { pora_rhi.MAT_SHADE_TERRAIN_TRIPLANAR | pora_rhi.MAT_SHADE_CLEARCOAT_RAIN }
+    else if slot == pora_rhi.NB_MAT_MIRROR_WATER { pora_rhi.MAT_SHADE_WATER_MIRROR | pora_rhi.MAT_SHADE_CLEARCOAT_RAIN }
+    else if slot == pora_rhi.NB_MAT_MOSSY_RUIN_STONE || slot == pora_rhi.NB_MAT_BIOLUM_OBSIDIAN { pora_rhi.MAT_SHADE_CLEARCOAT_RAIN }
+    else if slot == pora_rhi.NB_MAT_ORGANIC_FOLIAGE || slot == pora_rhi.NB_MAT_WOVEN_CLOAK || slot == pora_rhi.NB_MAT_CREATURE_FLESH || slot == pora_rhi.NB_MAT_VOLCANIC_CRUST { pora_rhi.MAT_SHADE_SSS_ORGANIC }
+    else if slot == pora_rhi.NB_MAT_ANISO_STEEL || slot == pora_rhi.NB_MAT_HERO_PLATE { pora_rhi.MAT_SHADE_ANISO_STEEL | pora_rhi.MAT_SHADE_CLEARCOAT_RAIN }
+    else if slot == pora_rhi.NB_MAT_RUNIC_ALLOY { pora_rhi.MAT_SHADE_ANISO_STEEL }
+    else if slot == pora_rhi.NB_MAT_SPELL_VFX { pora_rhi.MAT_SHADE_LOOT_BEAM }
+    else { 0u32 }
 }

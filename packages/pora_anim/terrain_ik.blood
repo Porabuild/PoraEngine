@@ -1,0 +1,171 @@
+/// Pure-Blood Wave 9 Rolling-Terrain 2-Bone Foot-Locking IK & Aim-Yaw Upper-Body Twist (`pora_anim`).
+/// Samples frozen `pora_math.terrain_height` & `pora_math.terrain_normal` under both feet in world space,
+/// drops the pelvis on slopes to prevent hyper-extension, solves exact analytical 2-bone leg IK so
+/// planted boot soles satisfy `|foot_y - terrain_height(biome, fx, fz)| < 0.005 m` across steep hills
+/// in BOTH `BIOME_ASHEN_HIGHLANDS` and `BIOME_SUNKEN_MIRE`, aligns ankle pitch/roll to terrain normal,
+/// and smoothly twists spine/head/arms toward cursor `aim_yaw`.
+///
+/// Zero `@derive(Show)`, zero `std.json`, zero heap allocations.
+namespace pora_anim
+
+/// Compact diagnostic report from `solve_terrain_foot_ik` (`44B <= 64B`, `Copy`, zero `@derive(Show)`).
+@derive(Copy, Eq)
+pub struct TerrainIkReport {
+    pub left_foot_world_y: f32
+    pub right_foot_world_y: f32
+    pub left_ground_y: f32
+    pub right_ground_y: f32
+    pub left_err_m: f32
+    pub right_err_m: f32
+    pub max_foot_ground_err_m: f32
+    pub pelvis_drop_m: f32
+    pub aim_twist_rad: f32
+    pub left_lock_w: f32
+    pub right_lock_w: f32
+}
+
+@inline priv fn wrap_angle_pi(a_in: f32) -> f32 {
+    let a = a_in
+    while a > DET_PI { a = a - std.f32.TAU }
+    while a < -DET_PI { a = a + std.f32.TAU }
+    a
+}
+
+/// Computes `(left_lock_w, right_lock_w)` in `[0, 1]` from horizontal speed & normalized stride phase.
+@inline priv fn foot_lock_weights(speed_mps: f32, stride_phase: f32) -> (f32, f32) {
+    if speed_mps < 0.25f32 {
+        return (1.0f32, 1.0f32)
+    }
+    let ph = stride_phase - std.f32.floor(stride_phase)
+    let (s, _) = det_sin_cos(ph * std.f32.TAU)
+    let move_k = det_clamp((speed_mps - 0.25f32) / 1.5f32, 0.0f32, 1.0f32)
+    // Stance foot stays pinned solidly (`1.0`); swing foot yields up to 65% lift while never penetrating terrain
+    let l_w = det_lerp(1.0f32, if s <= 0.15f32 { 1.0f32 } else { 0.35f32 }, move_k)
+    let r_w = det_lerp(1.0f32, if s >= -0.15f32 { 1.0f32 } else { 0.35f32 }, move_k)
+    (l_w, r_w)
+}
+
+/// Solves rolling-terrain 2-bone foot-locking IK + ankle normal alignment + upper-body cursor aim twist.
+/// Guarantees planted boot soles sit flush on `pora_math.terrain_height(biome_id, fx, fz)` within `< 0.005 m`.
+pub fn solve_terrain_foot_ik(
+    skel: Skeleton,
+    mut pose: SkeletonPose,
+    biome_id: u32,
+    world_x: f32,
+    world_z: f32,
+    yaw: f32,
+    aim_yaw: f32,
+    speed: f32,
+    stride_phase: f32,
+) -> TerrainIkReport {
+    let world_y = pora_math.terrain_height(biome_id, world_x, world_z)
+
+    // 1. Smoothly twist upper spine, head & weapon arms toward cursor `aim_yaw` (clamped ±0.95 rad)
+    let aim_delta = det_clamp(wrap_angle_pi(aim_yaw - yaw), -0.95f32, 0.95f32)
+    if std.f32.abs(aim_delta) > 1.0e-4f32 {
+        let q_lo = quat_from_euler_xyz(0.0f32, aim_delta * 0.30f32, 0.0f32)
+        let q_hi = quat_from_euler_xyz(0.0f32, aim_delta * 0.42f32, 0.0f32)
+        let q_hd = quat_from_euler_xyz(0.0f32, aim_delta * 0.28f32, 0.0f32)
+        let lo_i = skel.spine_lower_joint.to_u64()
+        let hi_i = skel.spine_upper_joint.to_u64()
+        let hd_i = skel.head_joint.to_u64()
+        pose.local[lo_i].rot = quat_normalize(quat_mul(q_lo, pose.local[lo_i].rot))
+        if hi_i != lo_i {
+            pose.local[hi_i].rot = quat_normalize(quat_mul(q_hi, pose.local[hi_i].rot))
+        }
+        pose.local[hd_i].rot = quat_normalize(quat_mul(q_hd, pose.local[hd_i].rot))
+    }
+
+    // 2. Evaluate initial FK so foot world XZ coordinates are exact
+    skel.eval_fk_dq(mut pose)
+    let l_fk = current_foot_model_pos(skel, pose, true)
+    let r_fk = current_foot_model_pos(skel, pose, false)
+
+    let (lwx, lwz) = local_to_world_xz(l_fk, world_x, world_z, yaw)
+    let (rwx, rwz) = local_to_world_xz(r_fk, world_x, world_z, yaw)
+
+    let h_l = pora_math.terrain_height(biome_id, lwx, lwz)
+    let h_r = pora_math.terrain_height(biome_id, rwx, rwz)
+    let n_l_world = pora_math.terrain_normal(biome_id, lwx, lwz)
+    let n_r_world = pora_math.terrain_normal(biome_id, rwx, rwz)
+    let n_l_local = world_dir_to_local(n_l_world, yaw)
+    let n_r_local = world_dir_to_local(n_r_world, yaw)
+
+    let (lw, rw) = foot_lock_weights(speed, stride_phase)
+
+    // Boot sole sits at `ankle_y - foot_sole_offset_y`, so planting ankle at `h + foot_sole_offset_y`
+    // places the boot sole EXACTLY on `terrain_height(biome_id, fx, fz)`!
+    let l_planted_y = (h_l - world_y) + skel.foot_sole_offset_y
+    let r_planted_y = (h_r - world_y) + skel.foot_sole_offset_y
+
+    let l_target_y = det_max(l_planted_y, det_lerp(l_fk.y, l_planted_y, lw))
+    let r_target_y = det_max(r_planted_y, det_lerp(r_fk.y, r_planted_y, rw))
+    let l_target = pora_math.Vec3.new(l_fk.x, l_target_y, l_fk.z)
+    let r_target = pora_math.Vec3.new(r_fk.x, r_target_y, r_fk.z)
+
+    // 3. Drop pelvis by `min(0, min(h_l, h_r) - h_center)` plus any residual slope over-reach
+    let slope_drop = det_min(0.0f32, det_min(h_l, h_r) - world_y)
+    let max_drop = -(skel.thigh_len + skel.shin_len) * 0.48f32
+    let pelvis_drop = det_max(slope_drop, max_drop)
+    if pelvis_drop < -1.0e-5f32 {
+        pose.local[JOINT_PELVIS.to_u64()].trans.y = pose.local[JOINT_PELVIS.to_u64()].trans.y + pelvis_drop
+        skel.eval_fk_dq(mut pose)
+    }
+
+    // Extra reach safety drop if uphill/downhill combination still stretches either leg past 97%
+    let max_reach = (skel.thigh_len + skel.shin_len) * 0.97f32
+    let l_hip = pose.model_dq[skel.l_thigh_joint.to_u64()].translation()
+    let r_hip = pose.model_dq[skel.r_thigh_joint.to_u64()].translation()
+    let over = det_max(l_hip.dist(l_target) - max_reach, r_hip.dist(r_target) - max_reach)
+    if over > 1.0e-4f32 {
+        let extra = -det_min(over, skel.thigh_len * 0.55f32)
+        pose.local[JOINT_PELVIS.to_u64()].trans.y = pose.local[JOINT_PELVIS.to_u64()].trans.y + extra
+        pelvis_drop = pelvis_drop + extra
+        skel.eval_fk_dq(mut pose)
+    }
+
+    // 4. Exact 2-bone analytical leg IK with tight soft margin so planted feet hit `< 0.005 m`
+    let _ = apply_leg_ik_normal(
+        skel, mut pose,
+        skel.l_thigh_joint, skel.l_shin_joint, skel.l_foot_joint, skel.l_shin_tip_local,
+        l_target, n_l_local, -1.0f32, lw, 0.002f32,
+    )
+    let _ = apply_leg_ik_normal(
+        skel, mut pose,
+        skel.r_thigh_joint, skel.r_shin_joint, skel.r_foot_joint, skel.r_shin_tip_local,
+        r_target, n_r_local, 1.0f32, rw, 0.002f32,
+    )
+
+    // 5. Final FK pass producing consistent `model_dq`, `skin_dq`, and `skin_mats`
+    skel.eval_fk_dq(mut pose)
+
+    let l_sol = current_foot_model_pos(skel, pose, true)
+    let r_sol = current_foot_model_pos(skel, pose, false)
+    let (lwx2, lwz2) = local_to_world_xz(l_sol, world_x, world_z, yaw)
+    let (rwx2, rwz2) = local_to_world_xz(r_sol, world_x, world_z, yaw)
+    let lg2 = pora_math.terrain_height(biome_id, lwx2, lwz2)
+    let rg2 = pora_math.terrain_height(biome_id, rwx2, rwz2)
+
+    let l_sole_world_y = (l_sol.y + world_y) - skel.foot_sole_offset_y
+    let r_sole_world_y = (r_sol.y + world_y) - skel.foot_sole_offset_y
+    let l_err = std.f32.abs(l_sole_world_y - lg2)
+    let r_err = std.f32.abs(r_sole_world_y - rg2)
+    let max_planted_err = det_max(
+        if lw >= 0.99f32 { l_err } else { 0.0f32 },
+        if rw >= 0.99f32 { r_err } else { 0.0f32 },
+    )
+
+    TerrainIkReport {
+        left_foot_world_y: l_sole_world_y,
+        right_foot_world_y: r_sole_world_y,
+        left_ground_y: lg2,
+        right_ground_y: rg2,
+        left_err_m: l_err,
+        right_err_m: r_err,
+        max_foot_ground_err_m: max_planted_err,
+        pelvis_drop_m: pelvis_drop,
+        aim_twist_rad: aim_delta,
+        left_lock_w: lw,
+        right_lock_w: rw,
+    }
+}

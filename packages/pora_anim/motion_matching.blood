@@ -1,0 +1,768 @@
+/// Pure-Blood Wave 9 Motion Matching + Critically-Damped Exponential-Map Inertialization (`pora_anim`).
+/// - Law #0: Replaces legacy 5-clip crossfade FSM (`clips.blood` deleted!).
+/// - Synthesizes a rich 224-frame pose-feature database using deterministic Cody-Waite `det_sin_cos`
+///   covering all 13 `ACTION_TAG_*` (`0..12`: Idle, Walk, Run, Sprint, StrafeL/R, Dodge,
+///   3-Hit Combo per `WEAPON_KIND_0..3`, Heavy RMB per `WEAPON_KIND_0..3`, Shadow Dash,
+///   Frost Nova, Meteor Call, Warcry Aegis, Hit Flinch, Revive, Death).
+/// - Zero `@derive(Show)`, zero `std.json`, zero heap allocations on hot path (`< 15 us`/actor).
+namespace pora_anim
+
+pub const MM_FRAME_COUNT: u32 = 224u32
+pub const MM_ACTION_TAG_COUNT: u32 = 13u32
+pub const MM_FRAME_DT: f32 = 1.0f32 / 30.0f32
+pub const MM_WEAPON_ANY: u32 = 0xFFu32
+pub const MM_SEARCH_INTERVAL_S: f32 = 0.0666667f32
+pub const MM_CONTINUATION_BIAS: f32 = 0.85f32
+pub const MM_DEFAULT_HALF_LIFE_S: f32 = 0.11f32
+
+// Per-frame pose-matching features (`root_vel_local`, future trajectory `+0.2/+0.4/+0.6s`,
+// FK left/right foot positions & velocities, `action_tag`, `weapon_kind`).
+pub struct MotionFeature {
+    pub root_vel_local: pora_math.Vec2
+    pub traj_p02: pora_math.Vec2
+    pub traj_p04: pora_math.Vec2
+    pub traj_p06: pora_math.Vec2
+    pub l_foot_pos: pora_math.Vec3
+    pub r_foot_pos: pora_math.Vec3
+    pub l_foot_vel: pora_math.Vec3
+    pub r_foot_vel: pora_math.Vec3
+    pub action_tag: u32
+    pub weapon_kind: u32
+    pub stride_phase: f32
+    pub foot_lock_mask: u8
+}
+
+/// Compact runtime Motion Matching query (`<= 64B`, `Copy`, zero `@derive(Show)`).
+@derive(Copy, Eq)
+pub struct MotionQuery {
+    pub root_vel_local: pora_math.Vec2
+    pub traj_p02: pora_math.Vec2
+    pub traj_p04: pora_math.Vec2
+    pub traj_p06: pora_math.Vec2
+    pub action_tag: u32
+    pub weapon_kind: u32
+    pub aim_yaw_offset: f32
+    pub blend_half_life_s: f32
+    pub force_retrigger: bool
+}
+
+pub fn MotionQuery.locomotion(vx_local: f32, vz_local: f32, weapon_kind: u32) -> MotionQuery {
+    let v = pora_math.Vec2.new(vx_local, vz_local)
+    MotionQuery {
+        root_vel_local: v,
+        traj_p02: v.scale(0.2f32),
+        traj_p04: v.scale(0.4f32),
+        traj_p06: v.scale(0.6f32),
+        action_tag: pora_rhi.ACTION_TAG_LOCOMOTION,
+        weapon_kind,
+        aim_yaw_offset: 0.0f32,
+        blend_half_life_s: MM_DEFAULT_HALF_LIFE_S,
+        force_retrigger: false,
+    }
+}
+
+pub fn MotionQuery.action(action_tag: u32, weapon_kind: u32, vx_local: f32, vz_local: f32) -> MotionQuery {
+    let v = pora_math.Vec2.new(vx_local, vz_local)
+    MotionQuery {
+        root_vel_local: v,
+        traj_p02: v.scale(0.2f32),
+        traj_p04: v.scale(0.4f32),
+        traj_p06: v.scale(0.6f32),
+        action_tag,
+        weapon_kind,
+        aim_yaw_offset: 0.0f32,
+        blend_half_life_s: 0.085f32,
+        force_retrigger: true,
+    }
+}
+
+/// Pre-synthesized 224-frame Motion Matching Pose & Feature Database (100% Pure Blood, 0 allocs on search).
+pub struct MotionDatabase {
+    pub frame_count: u32
+    pub features: Vec<MotionFeature>
+    /// Flat `[frame_idx * 16 + joint_idx]` local pose table (`224 * 16 = 3584` entries).
+    pub poses: Vec<JointPose>
+    /// Flat `[frame_idx * 16 + joint_idx]` angular velocity table (rad/s) for C1 inertialization.
+    pub ang_vels: Vec<pora_math.Vec3>
+    /// Flat `[frame_idx * 16 + joint_idx]` linear velocity table (m/s) for C1 inertialization.
+    pub lin_vels: Vec<pora_math.Vec3>
+    pub next_frame: Vec<u16>
+    pub loops: Vec<u8>
+    pub tag_start: [u32; 13]
+    pub tag_count: [u32; 13]
+}
+
+/// Per-actor runtime Motion Matcher + critically-damped inertialization spring state (zero heap allocs).
+pub struct MotionMatcherState {
+    pub frame_idx: u32
+    pub frame_time: f32
+    pub action_tag: u32
+    pub weapon_kind: u32
+    pub stride_phase: f32
+    pub search_accum_s: f32
+    pub last_search_cost: f32
+    pub transition_count: u32
+    pub pos_off: [pora_math.Vec3; 16]
+    pub pos_vel: [pora_math.Vec3; 16]
+    pub rot_off: [pora_math.Vec3; 16]
+    pub rot_vel: [pora_math.Vec3; 16]
+    pub prev_local: [JointPose; 16]
+    pub prev_valid: bool
+}
+
+pub fn MotionMatcherState.new() -> MotionMatcherState {
+    MotionMatcherState {
+        frame_idx: 0u32,
+        frame_time: 0.0f32,
+        action_tag: pora_rhi.ACTION_TAG_LOCOMOTION,
+        weapon_kind: pora_rhi.WEAPON_KIND_GREATSWORD,
+        stride_phase: 0.0f32,
+        search_accum_s: 0.0f32,
+        last_search_cost: 0.0f32,
+        transition_count: 0u32,
+        pos_off: [pora_math.VEC3_ZERO; 16],
+        pos_vel: [pora_math.VEC3_ZERO; 16],
+        rot_off: [pora_math.VEC3_ZERO; 16],
+        rot_vel: [pora_math.VEC3_ZERO; 16],
+        prev_local: [JointPose.identity(); 16],
+        prev_valid: false,
+    }
+}
+
+/// Exact closed-form critically-damped spring decay (Daniel Holden / Gears 5 Inertialization).
+/// Advances `(x, v)` over `dt` seconds with zero overshoot and zero heap allocations.
+@inline pub fn inertialize_scalar_step(x: f32, v: f32, half_life_s: f32, dt: f32) -> (f32, f32) {
+    let hl = det_clamp(half_life_s, 0.015f32, 0.50f32)
+    let w = 2.7725887f32 / hl // 4 * ln(2) / half_life
+    let e = det_exp_neg(w * dt)
+    let j1 = v + x * w
+    let nx = (x + j1 * dt) * e
+    let nv = (v - j1 * w * dt) * e
+    (nx, nv)
+}
+
+@inline priv fn inertialize_vec3_step(x: pora_math.Vec3, v: pora_math.Vec3, half_life_s: f32, dt: f32) -> (pora_math.Vec3, pora_math.Vec3) {
+    let (nx, vx) = inertialize_scalar_step(x.x, v.x, half_life_s, dt)
+    let (ny, vy) = inertialize_scalar_step(x.y, v.y, half_life_s, dt)
+    let (nz, vz) = inertialize_scalar_step(x.z, v.z, half_life_s, dt)
+    (pora_math.Vec3.new(nx, ny, nz), pora_math.Vec3.new(vx, vy, vz))
+}
+
+/// Computes exponential-map critically-damped inertialization offsets transitioning from
+/// `old_pose` -> `new_pose` at frame boundary (eliminates pop on pose cuts with 0 heap allocs).
+pub fn inertialize_pose_offset(
+    mut state: MotionMatcherState,
+    db: MotionDatabase,
+    old_frame: u32,
+    new_frame: u32,
+) {
+    let old_base = (std.num.min(old_frame, db.frame_count - 1u32) * MAX_RIG_JOINTS).to_u64()
+    let new_base = (std.num.min(new_frame, db.frame_count - 1u32) * MAX_RIG_JOINTS).to_u64()
+    for j in 0u64..16u64 {
+        let src_j = if state.prev_valid { state.prev_local[j] } else { db.poses[old_base + j] }
+        let dst_j = db.poses[new_base + j]
+        let dp = src_j.trans.sub(dst_j.trans)
+        let dq = quat_mul(src_j.rot, quat_conjugate(dst_j.rot))
+        let dr = quat_log(dq)
+        let dv = db.lin_vels[old_base + j].sub(db.lin_vels[new_base + j])
+        let dw = db.ang_vels[old_base + j].sub(db.ang_vels[new_base + j])
+
+        state.pos_off[j] = pora_math.Vec3.new(
+            det_clamp(dp.x, -0.8f32, 0.8f32),
+            det_clamp(dp.y, -0.8f32, 0.8f32),
+            det_clamp(dp.z, -0.8f32, 0.8f32),
+        )
+        state.rot_off[j] = pora_math.Vec3.new(
+            det_clamp(dr.x, -3.14f32, 3.14f32),
+            det_clamp(dr.y, -3.14f32, 3.14f32),
+            det_clamp(dr.z, -3.14f32, 3.14f32),
+        )
+        state.pos_vel[j] = pora_math.Vec3.new(
+            det_clamp(dv.x, -6.0f32, 6.0f32),
+            det_clamp(dv.y, -6.0f32, 6.0f32),
+            det_clamp(dv.z, -6.0f32, 6.0f32),
+        )
+        state.rot_vel[j] = pora_math.Vec3.new(
+            det_clamp(dw.x, -16.0f32, 16.0f32),
+            det_clamp(dw.y, -16.0f32, 16.0f32),
+            det_clamp(dw.z, -16.0f32, 16.0f32),
+        )
+    }
+    state.transition_count += 1u32
+}
+
+priv fn reset_pose_array(skel: Skeleton) -> [JointPose; 16] {
+    let arr: [JointPose; 16] = [JointPose.identity(); 16]
+    for j in 0u64..16u64 {
+        arr[j] = JointPose {
+            trans: skel.joints[j].rest_local_pos,
+            rot: pora_math.QUAT_IDENTITY,
+        }
+    }
+    arr
+}
+
+priv fn set_weapon_guard_stance(mut p: [JointPose; 16], weapon_kind: u32) {
+    let ru = JOINT_R_UPPER_ARM.to_u64()
+    let rf = JOINT_R_FOREARM.to_u64()
+    let lu = JOINT_L_UPPER_ARM.to_u64()
+    let lf = JOINT_L_FOREARM.to_u64()
+    let ws_r = JOINT_R_WEAPON_SOCKET.to_u64()
+    let ws_l = JOINT_L_WEAPON_SOCKET.to_u64()
+    if weapon_kind == pora_rhi.WEAPON_KIND_TWIN_DAGGERS {
+        p[ru].rot = quat_from_euler_xyz(0.28f32, -0.25f32, 0.22f32)
+        p[rf].rot = quat_from_euler_xyz(0.55f32, 0.20f32, 0.0f32)
+        p[lu].rot = quat_from_euler_xyz(0.32f32, 0.25f32, -0.22f32)
+        p[lf].rot = quat_from_euler_xyz(0.62f32, -0.18f32, 0.0f32)
+        p[ws_r].rot = quat_from_euler_xyz(-0.35f32, 0.0f32, 0.0f32)
+        p[ws_l].rot = quat_from_euler_xyz(-0.35f32, 0.0f32, 0.0f32)
+    } else if weapon_kind == pora_rhi.WEAPON_KIND_ARCANE_STAFF {
+        p[ru].rot = quat_from_euler_xyz(0.45f32, -0.12f32, 0.14f32)
+        p[rf].rot = quat_from_euler_xyz(0.68f32, 0.0f32, 0.0f32)
+        p[lu].rot = quat_from_euler_xyz(0.18f32, 0.22f32, -0.20f32)
+        p[lf].rot = quat_from_euler_xyz(0.40f32, 0.0f32, 0.0f32)
+        p[ws_r].rot = quat_from_euler_xyz(0.35f32, 0.0f32, 0.0f32)
+    } else if weapon_kind == pora_rhi.WEAPON_KIND_WAR_HAMMER {
+        p[ru].rot = quat_from_euler_xyz(0.22f32, -0.28f32, 0.30f32)
+        p[rf].rot = quat_from_euler_xyz(0.42f32, -0.15f32, 0.0f32)
+        p[lu].rot = quat_from_euler_xyz(0.42f32, 0.45f32, -0.12f32)
+        p[lf].rot = quat_from_euler_xyz(0.55f32, 0.30f32, 0.0f32)
+        p[ws_r].rot = quat_from_euler_xyz(0.15f32, 0.0f32, -0.18f32)
+    } else {
+        // Greatsword high combat guard
+        p[ru].rot = quat_from_euler_xyz(0.30f32, -0.22f32, 0.20f32)
+        p[rf].rot = quat_from_euler_xyz(0.48f32, 0.15f32, 0.0f32)
+        p[lu].rot = quat_from_euler_xyz(0.38f32, 0.42f32, -0.14f32)
+        p[lf].rot = quat_from_euler_xyz(0.58f32, 0.28f32, 0.0f32)
+        p[ws_r].rot = quat_from_euler_xyz(0.18f32, 0.0f32, -0.10f32)
+    }
+}
+
+priv fn synth_locomotion_pose(skel: Skeleton, mode: u32, phase: f32) -> ([JointPose; 16], pora_math.Vec2) {
+    let p = reset_pose_array(skel)
+    let ang = phase * std.f32.TAU
+    let (s, c) = det_sin_cos(ang)
+    let (s2, _) = det_sin_cos(ang * 2.0f32)
+    let sl = JOINT_SPINE_LOWER.to_u64()
+    let su = JOINT_SPINE_UPPER.to_u64()
+    let hd = JOINT_HEAD.to_u64()
+    let lt = JOINT_L_THIGH.to_u64()
+    let ls = JOINT_L_SHIN.to_u64()
+    let lf = JOINT_L_FOOT.to_u64()
+    let rt = JOINT_R_THIGH.to_u64()
+    let rs = JOINT_R_SHIN.to_u64()
+    let rf = JOINT_R_FOOT.to_u64()
+    let lu = JOINT_L_UPPER_ARM.to_u64()
+    let lfa = JOINT_L_FOREARM.to_u64()
+    let ru = JOINT_R_UPPER_ARM.to_u64()
+    let rfa = JOINT_R_FOREARM.to_u64()
+
+    let vel = pora_math.Vec2.new(0.0f32, 0.0f32)
+    if mode == 0u32 {
+        // Idle breathing
+        p[0].trans.y = skel.joints[0].rest_local_pos.y + 0.014f32 * s
+        p[sl].rot = quat_from_euler_xyz(0.03f32 * s, 0.02f32 * c, 0.0f32)
+        p[su].rot = quat_from_euler_xyz(0.04f32 * s, -0.025f32 * c, 0.0f32)
+        p[hd].rot = quat_from_euler_xyz(-0.03f32 * s, 0.02f32 * s, 0.0f32)
+        set_weapon_guard_stance(mut p, pora_rhi.WEAPON_KIND_GREATSWORD)
+    } else if mode == 1u32 || mode == 2u32 || mode == 3u32 {
+        // Walk (2.6 m/s), Run (5.4 m/s), Sprint (7.8 m/s) along -Z forward
+        let spd = if mode == 1u32 { 2.6f32 } else if mode == 2u32 { 5.4f32 } else { 7.8f32 }
+        let stride = if mode == 1u32 { 0.36f32 } else if mode == 2u32 { 0.62f32 } else { 0.82f32 }
+        let knee = if mode == 1u32 { 0.45f32 } else if mode == 2u32 { 0.78f32 } else { 1.05f32 }
+        let lean = if mode == 1u32 { 0.06f32 } else if mode == 2u32 { 0.16f32 } else { 0.28f32 }
+        let bob = if mode == 1u32 { 0.028f32 } else if mode == 2u32 { 0.055f32 } else { 0.075f32 }
+        let arm = if mode == 1u32 { 0.28f32 } else if mode == 2u32 { 0.56f32 } else { 0.78f32 }
+
+        p[0].trans.y = skel.joints[0].rest_local_pos.y + bob * s2 - (if mode == 3u32 { 0.04f32 } else { 0.0f32 })
+        p[0].rot = quat_from_euler_xyz(lean * 0.5f32, 0.09f32 * s, 0.03f32 * c)
+        p[sl].rot = quat_from_euler_xyz(lean * 0.5f32, -0.07f32 * s, 0.0f32)
+        p[su].rot = quat_from_euler_xyz(lean * 0.35f32, -0.10f32 * s, 0.0f32)
+        p[hd].rot = quat_from_euler_xyz(-lean * 0.75f32, 0.04f32 * s, 0.0f32)
+
+        p[lt].rot = quat_from_euler_xyz(stride * s, 0.0f32, 0.0f32)
+        p[ls].rot = quat_from_euler_xyz(-det_max(0.0f32, -s) * knee, 0.0f32, 0.0f32)
+        p[lf].rot = quat_from_euler_xyz(-stride * 0.30f32 * s, 0.0f32, 0.0f32)
+        p[rt].rot = quat_from_euler_xyz(-stride * s, 0.0f32, 0.0f32)
+        p[rs].rot = quat_from_euler_xyz(-det_max(0.0f32, s) * knee, 0.0f32, 0.0f32)
+        p[rf].rot = quat_from_euler_xyz(stride * 0.30f32 * s, 0.0f32, 0.0f32)
+
+        p[lu].rot = quat_from_euler_xyz(-arm * s + 0.12f32, 0.0f32, -0.14f32)
+        p[lfa].rot = quat_from_euler_xyz(0.45f32 + 0.25f32 * det_max(0.0f32, -s), 0.0f32, 0.0f32)
+        p[ru].rot = quat_from_euler_xyz(arm * s + 0.12f32, 0.0f32, 0.14f32)
+        p[rfa].rot = quat_from_euler_xyz(0.45f32 + 0.25f32 * det_max(0.0f32, s), 0.0f32, 0.0f32)
+        vel = pora_math.Vec2.new(0.0f32, -spd)
+    } else {
+        // Strafe Left (mode 4, -X) / Strafe Right (mode 5, +X)
+        let sign = if mode == 4u32 { -1.0f32 } else { 1.0f32 }
+        p[0].trans.y = skel.joints[0].rest_local_pos.y - 0.03f32 + 0.03f32 * s2
+        p[0].rot = quat_from_euler_xyz(0.06f32, -sign * 0.10f32, -sign * 0.10f32)
+        p[sl].rot = quat_from_euler_xyz(0.08f32, sign * 0.08f32, sign * 0.04f32)
+        p[lt].rot = quat_from_euler_xyz(0.10f32 * c, 0.0f32, 0.38f32 * s)
+        p[ls].rot = quat_from_euler_xyz(-0.28f32 - 0.20f32 * det_max(0.0f32, s), 0.0f32, 0.0f32)
+        p[rt].rot = quat_from_euler_xyz(-0.10f32 * c, 0.0f32, -0.38f32 * s)
+        p[rs].rot = quat_from_euler_xyz(-0.28f32 - 0.20f32 * det_max(0.0f32, -s), 0.0f32, 0.0f32)
+        set_weapon_guard_stance(mut p, pora_rhi.WEAPON_KIND_GREATSWORD)
+        vel = pora_math.Vec2.new(sign * 3.8f32, 0.0f32)
+    }
+    (p, vel)
+}
+
+priv fn synth_action_pose(skel: Skeleton, action_tag: u32, weapon_kind: u32, u: f32) -> ([JointPose; 16], pora_math.Vec2) {
+    let p = reset_pose_array(skel)
+    let (su_sin, _) = det_sin_cos(u * DET_PI)
+    let (s2, _) = det_sin_cos(u * std.f32.TAU)
+    let sl = JOINT_SPINE_LOWER.to_u64()
+    let su = JOINT_SPINE_UPPER.to_u64()
+    let hd = JOINT_HEAD.to_u64()
+    let lu = JOINT_L_UPPER_ARM.to_u64()
+    let ru = JOINT_R_UPPER_ARM.to_u64()
+    let rfa = JOINT_R_FOREARM.to_u64()
+    let lt = JOINT_L_THIGH.to_u64()
+    let ls = JOINT_L_SHIN.to_u64()
+    let rt = JOINT_R_THIGH.to_u64()
+    let rs = JOINT_R_SHIN.to_u64()
+    let wsr = JOINT_R_WEAPON_SOCKET.to_u64()
+    let wsl = JOINT_L_WEAPON_SOCKET.to_u64()
+
+    set_weapon_guard_stance(mut p, weapon_kind)
+    let vel = pora_math.Vec2.new(0.0f32, 0.0f32)
+
+    if action_tag == pora_rhi.ACTION_TAG_DODGE {
+        p[0].trans.y = skel.joints[0].rest_local_pos.y - 0.30f32 * su_sin
+        p[0].rot = quat_from_euler_xyz(0.85f32 * su_sin, 0.35f32 * s2, 0.16f32 * su_sin)
+        p[sl].rot = quat_from_euler_xyz(0.45f32 * su_sin, -0.18f32 * su_sin, 0.0f32)
+        p[lt].rot = quat_from_euler_xyz(0.90f32 * su_sin, 0.0f32, 0.0f32)
+        p[ls].rot = quat_from_euler_xyz(-1.10f32 * su_sin, 0.0f32, 0.0f32)
+        p[rt].rot = quat_from_euler_xyz(0.40f32 * su_sin, 0.0f32, 0.0f32)
+        p[rs].rot = quat_from_euler_xyz(-0.90f32 * su_sin, 0.0f32, 0.0f32)
+        vel = pora_math.Vec2.new(0.0f32, -10.5f32 * su_sin)
+    } else if action_tag >= pora_rhi.ACTION_TAG_COMBO_1 && action_tag <= pora_rhi.ACTION_TAG_HEAVY_RMB {
+        let is_heavy = action_tag == pora_rhi.ACTION_TAG_HEAVY_RMB
+        let dir_sign = if action_tag == pora_rhi.ACTION_TAG_COMBO_2 { -1.0f32 } else { 1.0f32 }
+        let swing_env = if u < 0.35f32 {
+            -u / 0.35f32
+        } else if u < 0.72f32 {
+            -1.0f32 + ((u - 0.35f32) / 0.37f32) * 2.25f32
+        } else {
+            1.25f32 * (1.0f32 - (u - 0.72f32) / 0.28f32)
+        }
+        let heav = if is_heavy { 1.38f32 } else if action_tag == pora_rhi.ACTION_TAG_COMBO_3 { 1.24f32 } else { 1.0f32 }
+        p[0].trans.y = skel.joints[0].rest_local_pos.y - 0.08f32 * su_sin * heav
+        p[lt].rot = quat_from_euler_xyz(0.42f32 * su_sin, 0.0f32, 0.0f32)
+        p[rt].rot = quat_from_euler_xyz(-0.34f32 * su_sin, 0.0f32, 0.0f32)
+
+        if weapon_kind == pora_rhi.WEAPON_KIND_TWIN_DAGGERS {
+            // Fast low-stance alternating twin dagger cross-slashes
+            p[sl].rot = quat_from_euler_xyz(0.22f32 * su_sin, dir_sign * 0.42f32 * swing_env, 0.0f32)
+            p[su].rot = quat_from_euler_xyz(0.18f32 * su_sin, dir_sign * 0.56f32 * swing_env, 0.0f32)
+            p[ru].rot = quat_from_euler_xyz(0.55f32 + 0.65f32 * swing_env, -0.45f32 * swing_env, 0.35f32)
+            p[lu].rot = quat_from_euler_xyz(0.55f32 - 0.65f32 * swing_env, 0.45f32 * swing_env, -0.35f32)
+            p[wsr].rot = quat_from_euler_xyz(-0.55f32 * su_sin, 0.0f32, 0.20f32 * swing_env)
+            p[wsl].rot = quat_from_euler_xyz(-0.55f32 * su_sin, 0.0f32, -0.20f32 * swing_env)
+            vel = pora_math.Vec2.new(0.0f32, -3.2f32 * su_sin)
+        } else if weapon_kind == pora_rhi.WEAPON_KIND_ARCANE_STAFF {
+            // Crisp channeling arc & forward crystal thrust
+            p[sl].rot = quat_from_euler_xyz(0.12f32 * swing_env, 0.28f32 * dir_sign * swing_env, 0.0f32)
+            p[ru].rot = quat_from_euler_xyz(0.75f32 + 0.55f32 * swing_env * heav, -0.20f32 * dir_sign, 0.16f32)
+            p[rfa].rot = quat_from_euler_xyz(0.45f32 + 0.35f32 * su_sin, 0.0f32, 0.0f32)
+            p[lu].rot = quat_from_euler_xyz(0.65f32 * su_sin, 0.22f32, -0.35f32 * su_sin)
+            p[wsr].rot = quat_from_euler_xyz(0.75f32 * su_sin, 0.0f32, 0.0f32)
+            vel = pora_math.Vec2.new(0.0f32, -0.9f32 * su_sin)
+        } else if weapon_kind == pora_rhi.WEAPON_KIND_WAR_HAMMER {
+            // Massive two-handed Gothic war hammer overhead windup & earthshatter slam
+            p[sl].rot = quat_from_euler_xyz(-0.34f32 * swing_env * heav, 0.24f32 * dir_sign * swing_env, 0.0f32)
+            p[su].rot = quat_from_euler_xyz(-0.30f32 * swing_env * heav, 0.30f32 * dir_sign * swing_env, 0.0f32)
+            p[ru].rot = quat_from_euler_xyz(1.15f32 - 1.45f32 * swing_env * (if is_heavy { 0.85f32 } else { 0.72f32 }), -0.15f32, 0.28f32)
+            p[lu].rot = quat_from_euler_xyz(1.10f32 - 1.38f32 * swing_env * (if is_heavy { 0.85f32 } else { 0.72f32 }), 0.28f32, -0.20f32)
+            p[wsr].rot = quat_from_euler_xyz(-0.40f32 * swing_env, 0.0f32, 0.0f32)
+            vel = pora_math.Vec2.new(0.0f32, -1.8f32 * su_sin)
+        } else {
+            // Runed Greatsword sweeping cleave / combo3 vertical rend
+            let spin = if action_tag == pora_rhi.ACTION_TAG_COMBO_3 { 0.90f32 * swing_env } else { 0.52f32 * dir_sign * swing_env }
+            p[sl].rot = quat_from_euler_xyz(0.16f32 * su_sin, spin * 0.65f32, 0.0f32)
+            p[su].rot = quat_from_euler_xyz(0.14f32 * su_sin, spin, 0.0f32)
+            p[ru].rot = quat_from_euler_xyz(0.65f32 + 0.58f32 * swing_env * heav, -dir_sign * 0.72f32 * swing_env, 0.26f32 * dir_sign)
+            p[lu].rot = quat_from_euler_xyz(0.60f32 + 0.50f32 * swing_env * heav, -dir_sign * 0.45f32 * swing_env, -0.15f32)
+            p[wsr].rot = quat_from_euler_xyz(0.32f32 * swing_env, -0.25f32 * dir_sign * swing_env, 0.0f32)
+            vel = pora_math.Vec2.new(0.0f32, -2.4f32 * su_sin)
+        }
+    } else if action_tag == pora_rhi.ACTION_TAG_SKILL_DASH {
+        p[0].trans.y = skel.joints[0].rest_local_pos.y - 0.14f32 * su_sin
+        p[0].rot = quat_from_euler_xyz(0.55f32 * su_sin, -0.35f32 * su_sin, 0.0f32)
+        p[su].rot = quat_from_euler_xyz(0.25f32 * su_sin, 0.45f32 * su_sin, 0.0f32)
+        p[ru].rot = quat_from_euler_xyz(0.85f32 * su_sin, -0.55f32, 0.35f32)
+        p[lt].rot = quat_from_euler_xyz(0.75f32 * su_sin, 0.0f32, 0.0f32)
+        p[rt].rot = quat_from_euler_xyz(-0.70f32 * su_sin, 0.0f32, 0.0f32)
+        vel = pora_math.Vec2.new(0.0f32, -14.0f32 * su_sin)
+    } else if action_tag == pora_rhi.ACTION_TAG_SKILL_FROST_NOVA {
+        p[0].trans.y = skel.joints[0].rest_local_pos.y - 0.16f32 * su_sin
+        p[sl].rot = quat_from_euler_xyz(-0.18f32 * su_sin, 0.0f32, 0.0f32)
+        p[lu].rot = quat_from_euler_xyz(0.45f32 * su_sin, 0.0f32, -1.25f32 * su_sin)
+        p[ru].rot = quat_from_euler_xyz(0.45f32 * su_sin, 0.0f32, 1.25f32 * su_sin)
+        p[lt].rot = quat_from_euler_xyz(0.30f32 * su_sin, 0.0f32, -0.18f32 * su_sin)
+        p[rt].rot = quat_from_euler_xyz(0.30f32 * su_sin, 0.0f32, 0.18f32 * su_sin)
+    } else if action_tag == pora_rhi.ACTION_TAG_SKILL_METEOR {
+        p[sl].rot = quat_from_euler_xyz(-0.26f32 * su_sin, 0.0f32, 0.0f32)
+        p[hd].rot = quat_from_euler_xyz(-0.40f32 * su_sin, 0.0f32, 0.0f32)
+        p[ru].rot = quat_from_euler_xyz(1.95f32 * su_sin, 0.0f32, 0.25f32)
+        p[lu].rot = quat_from_euler_xyz(1.75f32 * su_sin, 0.0f32, -0.25f32)
+    } else if action_tag == pora_rhi.ACTION_TAG_SKILL_WARCRY {
+        p[0].trans.y = skel.joints[0].rest_local_pos.y + 0.03f32 * su_sin
+        p[sl].rot = quat_from_euler_xyz(-0.28f32 * su_sin, 0.0f32, 0.0f32)
+        p[su].rot = quat_from_euler_xyz(-0.22f32 * su_sin, 0.0f32, 0.0f32)
+        p[hd].rot = quat_from_euler_xyz(-0.35f32 * su_sin, 0.0f32, 0.0f32)
+        p[lu].rot = quat_from_euler_xyz(0.15f32, 0.0f32, -1.05f32 * su_sin)
+        p[ru].rot = quat_from_euler_xyz(0.15f32, 0.0f32, 1.05f32 * su_sin)
+    } else if action_tag == pora_rhi.ACTION_TAG_HIT_FLINCH {
+        p[sl].rot = quat_from_euler_xyz(-0.32f32 * su_sin, 0.20f32 * su_sin, 0.12f32 * su_sin)
+        p[su].rot = quat_from_euler_xyz(-0.28f32 * su_sin, 0.16f32 * su_sin, 0.08f32 * su_sin)
+        p[hd].rot = quat_from_euler_xyz(-0.24f32 * su_sin, -0.18f32 * su_sin, 0.0f32)
+        vel = pora_math.Vec2.new(0.0f32, 1.8f32 * su_sin)
+    } else if action_tag == pora_rhi.ACTION_TAG_REVIVE {
+        let k = 1.0f32 - u
+        p[0].trans.y = det_lerp(skel.joints[0].rest_local_pos.y, 0.56f32, k)
+        p[sl].rot = quat_from_euler_xyz(0.45f32 * k, 0.0f32, 0.0f32)
+        p[lt].rot = quat_from_euler_xyz(0.95f32 * k, 0.0f32, 0.0f32)
+        p[ls].rot = quat_from_euler_xyz(-1.25f32 * k, 0.0f32, 0.0f32)
+        p[ru].rot = quat_from_euler_xyz(0.65f32 * su_sin, 0.0f32, 0.20f32)
+    } else if action_tag == pora_rhi.ACTION_TAG_DEATH {
+        let fall = u * u
+        p[0].trans.y = det_lerp(skel.joints[0].rest_local_pos.y, 0.20f32, fall)
+        p[0].rot = quat_from_euler_xyz(-1.45f32 * fall, 0.0f32, 0.18f32 * fall)
+        p[lu].rot = quat_from_euler_xyz(-0.45f32 * fall, 0.0f32, -0.55f32 * fall)
+        p[ru].rot = quat_from_euler_xyz(-0.30f32 * fall, 0.0f32, 0.55f32 * fall)
+    }
+    (p, vel)
+}
+
+priv fn push_mm_range(
+    skel: Skeleton,
+    mut scratch_pose: SkeletonPose,
+    mut features: Vec<MotionFeature>,
+    mut poses: Vec<JointPose>,
+    mut next_frame: Vec<u16>,
+    mut loops: Vec<u8>,
+    mut tag_start: [u32; 13],
+    mut tag_count: [u32; 13],
+    action_tag: u32,
+    weapon_kind: u32,
+    count: u32,
+    is_loop: bool,
+    is_loco: bool,
+    loco_mode: u32,
+) {
+    let start = features.len().to_u32()
+    if tag_count[action_tag.to_u64()] == 0u32 {
+        tag_start[action_tag.to_u64()] = start
+    }
+    tag_count[action_tag.to_u64()] = tag_count[action_tag.to_u64()] + count
+
+    for i in 0u32..count {
+        let u = if is_loop {
+            i.to_f32() / count.to_f32()
+        } else if count > 1u32 {
+            i.to_f32() / (count - 1u32).to_f32()
+        } else {
+            0.0f32
+        }
+        let (local_arr, vel) = if is_loco {
+            synth_locomotion_pose(skel, loco_mode, u)
+        } else {
+            synth_action_pose(skel, action_tag, weapon_kind, u)
+        }
+        for j in 0u64..16u64 {
+            scratch_pose.local[j] = local_arr[j]
+            poses.push(local_arr[j])
+        }
+        skel.eval_fk_dq(mut scratch_pose)
+        let lf = current_foot_model_pos(skel, scratch_pose, true)
+        let rf = current_foot_model_pos(skel, scratch_pose, false)
+        let (s_ph, _) = det_sin_cos(u * std.f32.TAU)
+        let lock_mask: u8 = if !is_loco || loco_mode == 0u32 {
+            3u8
+        } else if s_ph >= 0.0f32 {
+            2u8
+        } else {
+            1u8
+        }
+        features.push(MotionFeature {
+            root_vel_local: vel,
+            traj_p02: vel.scale(0.2f32),
+            traj_p04: vel.scale(0.4f32),
+            traj_p06: vel.scale(0.6f32),
+            l_foot_pos: lf,
+            r_foot_pos: rf,
+            l_foot_vel: pora_math.VEC3_ZERO,
+            r_foot_vel: pora_math.VEC3_ZERO,
+            action_tag,
+            weapon_kind,
+            stride_phase: u,
+            foot_lock_mask: lock_mask,
+        })
+        let nf = if i + 1u32 < count {
+            start + i + 1u32
+        } else if is_loop {
+            start
+        } else {
+            start + i
+        }
+        next_frame.push(nf.to_u16())
+        loops.push(if is_loop { 1u8 } else { 0u8 })
+    }
+}
+
+/// Deterministically synthesizes the 224-frame Wave 9 Motion Matching database (called once at boot).
+pub fn MotionDatabase.build() -> MotionDatabase {
+    let skel = Skeleton.wave9_hero()
+    let scratch = SkeletonPose.new(skel)
+    let features = Vec.with_capacity<MotionFeature>(MM_FRAME_COUNT.to_u64())
+    let poses = Vec.with_capacity<JointPose>(MM_FRAME_COUNT.to_u64() * 16u64)
+    let next_frame = Vec.with_capacity<u16>(MM_FRAME_COUNT.to_u64())
+    let loops = Vec.with_capacity<u8>(MM_FRAME_COUNT.to_u64())
+    let tag_start: [u32; 13] = [0u32; 13]
+    let tag_count: [u32; 13] = [0u32; 13]
+
+    // Locomotion (50 frames)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_LOCOMOTION, MM_WEAPON_ANY, 8u32, true, true, 0u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_LOCOMOTION, MM_WEAPON_ANY, 10u32, true, true, 1u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_LOCOMOTION, MM_WEAPON_ANY, 10u32, true, true, 2u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_LOCOMOTION, MM_WEAPON_ANY, 10u32, true, true, 3u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_LOCOMOTION, MM_WEAPON_ANY, 6u32, true, true, 4u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_LOCOMOTION, MM_WEAPON_ANY, 6u32, true, true, 5u32)
+
+    // Dodge (8 frames)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_DODGE, MM_WEAPON_ANY, 8u32, false, false, 0u32)
+
+    // 3-Hit Combo per WEAPON_KIND_0..3 (84 frames) + Heavy RMB per WEAPON_KIND_0..3 (28 frames)
+    for act in pora_rhi.ACTION_TAG_COMBO_1..=pora_rhi.ACTION_TAG_HEAVY_RMB {
+        for wk in 0u32..4u32 {
+            push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, act, wk, 7u32, false, false, 0u32)
+        }
+    }
+
+    // Active ARPG Skills, Hit Flinch, Revive, Death (54 frames -> exact 224 total)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_SKILL_DASH, MM_WEAPON_ANY, 9u32, false, false, 0u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_SKILL_FROST_NOVA, MM_WEAPON_ANY, 9u32, false, false, 0u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_SKILL_METEOR, MM_WEAPON_ANY, 10u32, false, false, 0u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_SKILL_WARCRY, MM_WEAPON_ANY, 9u32, false, false, 0u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_HIT_FLINCH, MM_WEAPON_ANY, 6u32, false, false, 0u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_REVIVE, MM_WEAPON_ANY, 6u32, false, false, 0u32)
+    push_mm_range(skel, mut scratch, mut features, mut poses, mut next_frame, mut loops, mut tag_start, mut tag_count, pora_rhi.ACTION_TAG_DEATH, MM_WEAPON_ANY, 5u32, false, false, 0u32)
+
+    // Precompute exact finite-difference foot & joint linear/angular velocities for C1 inertialization
+    let n_frames = features.len().to_u32()
+    let total_jp = n_frames.to_u64() * 16u64
+    let ang_vels = Vec.filled<pora_math.Vec3>(total_jp, pora_math.VEC3_ZERO)
+    let lin_vels = Vec.filled<pora_math.Vec3>(total_jp, pora_math.VEC3_ZERO)
+    let inv_dt = 1.0f32 / MM_FRAME_DT
+    for fi in 0u64..n_frames.to_u64() {
+        let nf = next_frame[fi].to_u64()
+        let f_next = features[nf]
+        let f_cur = features[fi]
+        features[fi].l_foot_vel = f_next.l_foot_pos.sub(f_cur.l_foot_pos).scale(inv_dt)
+        features[fi].r_foot_vel = f_next.r_foot_pos.sub(f_cur.r_foot_pos).scale(inv_dt)
+        for j in 0u64..16u64 {
+            let p0 = poses[fi * 16u64 + j]
+            let p1 = poses[nf * 16u64 + j]
+            lin_vels[fi * 16u64 + j] = p1.trans.sub(p0.trans).scale(inv_dt)
+            ang_vels[fi * 16u64 + j] = quat_log(quat_mul(p1.rot, quat_conjugate(p0.rot))).scale(inv_dt)
+        }
+    }
+
+    MotionDatabase {
+        frame_count: n_frames,
+        features,
+        poses,
+        ang_vels,
+        lin_vels,
+        next_frame,
+        loops,
+        tag_start,
+        tag_count,
+    }
+}
+
+/// Evaluates weighted L2 Motion Matching feature cost against frame `idx`.
+priv fn feature_cost(
+    db: MotionDatabase,
+    idx: u32,
+    cur_idx: u32,
+    query: MotionQuery,
+    l_foot_cur: pora_math.Vec3,
+    r_foot_cur: pora_math.Vec3,
+) -> f32 {
+    let f = db.features[idx.to_u64()]
+    let dvx = f.root_vel_local.x - query.root_vel_local.x
+    let dvz = f.root_vel_local.y - query.root_vel_local.y
+    let p2x = f.traj_p02.x - query.traj_p02.x
+    let p2z = f.traj_p02.y - query.traj_p02.y
+    let p4x = f.traj_p04.x - query.traj_p04.x
+    let p4z = f.traj_p04.y - query.traj_p04.y
+    let p6x = f.traj_p06.x - query.traj_p06.x
+    let p6z = f.traj_p06.y - query.traj_p06.y
+
+    let dl = f.l_foot_pos.sub(l_foot_cur)
+    let dr = f.r_foot_pos.sub(r_foot_cur)
+
+    let cost = 1.4f32 * (dvx * dvx + dvz * dvz)
+        + 1.6f32 * (p2x * p2x + p2z * p2z)
+        + 1.2f32 * (p4x * p4x + p4z * p4z)
+        + 0.9f32 * (p6x * p6x + p6z * p6z)
+        + 2.2f32 * dl.len_sq()
+        + 2.2f32 * dr.len_sq()
+
+    // Continuation hysteresis favors continuing the active pose stream to suppress flicker
+    if idx == cur_idx || idx == db.next_frame[cur_idx.to_u64()].to_u32() {
+        cost = cost * MM_CONTINUATION_BIAS
+    }
+    cost
+}
+
+/// Fast deterministic action+time lookup for stateless batch evaluation (`eval_w9_actor_poses_batch_serial`).
+pub fn MotionDatabase.best_frame_for_action_time(
+    db: MotionDatabase,
+    action_tag: u32,
+    weapon_kind: u32,
+    speed_mps: f32,
+    action_time: f32,
+    stride_phase: f32,
+) -> u32 {
+    let tag = if action_tag < MM_ACTION_TAG_COUNT { action_tag } else { 0u32 }
+    if tag == pora_rhi.ACTION_TAG_LOCOMOTION {
+        let ph = stride_phase - std.f32.floor(stride_phase)
+        if speed_mps < 0.35f32 {
+            return (ph * 8.0f32).to_u32() % 8u32
+        } else if speed_mps < 3.9f32 {
+            return 8u32 + ((ph * 10.0f32).to_u32() % 10u32)
+        } else if speed_mps < 6.6f32 {
+            return 18u32 + ((ph * 10.0f32).to_u32() % 10u32)
+        } else {
+            return 28u32 + ((ph * 10.0f32).to_u32() % 10u32)
+        }
+    }
+    let start = db.tag_start[tag.to_u64()]
+    let cnt = db.tag_count[tag.to_u64()]
+    if tag >= pora_rhi.ACTION_TAG_COMBO_1 && tag <= pora_rhi.ACTION_TAG_HEAVY_RMB {
+        let wk = weapon_kind & 3u32
+        let w_start = start + wk * 7u32
+        let idx = std.num.min((det_clamp(action_time / 0.42f32, 0.0f32, 0.999f32) * 7.0f32).to_u32(), 6u32)
+        return w_start + idx
+    }
+    if cnt == 0u32 { return 0u32 }
+    let idx = std.num.min((det_clamp(action_time / 0.55f32, 0.0f32, 0.999f32) * cnt.to_f32()).to_u32(), cnt - 1u32)
+    start + idx
+}
+
+/// Copies raw DB frame poses directly into `out_pose` (0 heap allocations).
+pub fn MotionDatabase.copy_frame_pose(db: MotionDatabase, frame_idx: u32, mut out_pose: SkeletonPose) {
+    let base = (std.num.min(frame_idx, db.frame_count - 1u32) * MAX_RIG_JOINTS).to_u64()
+    out_pose.joint_count = HERO_JOINT_COUNT
+    for j in 0u64..16u64 {
+        out_pose.local[j] = db.poses[base + j]
+    }
+}
+
+/// Zero-alloc Motion Matching update with O(1) action-group weighted L2 search, continuation
+/// hysteresis, and closed-form critically-damped exponential-map Inertialization.
+pub fn MotionMatcher.update(
+    db: MotionDatabase,
+    mut state: MotionMatcherState,
+    query: MotionQuery,
+    dt_in: f32,
+) {
+    let dt = det_clamp(dt_in, 0.0f32, 0.05f32)
+    let hl = if query.blend_half_life_s > 0.01f32 { query.blend_half_life_s } else { MM_DEFAULT_HALF_LIFE_S }
+    let tag = if query.action_tag < MM_ACTION_TAG_COUNT { query.action_tag } else { 0u32 }
+    let wk = query.weapon_kind & 3u32
+
+    let tag_changed = tag != state.action_tag
+    let wk_changed = wk != state.weapon_kind && (tag >= pora_rhi.ACTION_TAG_COMBO_1 && tag <= pora_rhi.ACTION_TAG_HEAVY_RMB)
+    let must_jump = tag_changed || wk_changed || query.force_retrigger
+
+    // 1. Advance current playback frame monotonically
+    state.frame_time = state.frame_time + dt
+    while state.frame_time >= MM_FRAME_DT {
+        state.frame_time = state.frame_time - MM_FRAME_DT
+        let cur = std.num.min(state.frame_idx, db.frame_count - 1u32).to_u64()
+        state.frame_idx = db.next_frame[cur].to_u32()
+    }
+    state.search_accum_s = state.search_accum_s + dt
+
+    // 2. Decay active critically-damped inertialization spring offsets (0 allocs)
+    for j in 0u64..16u64 {
+        let (np, vp) = inertialize_vec3_step(state.pos_off[j], state.pos_vel[j], hl, dt)
+        let (nr, vr) = inertialize_vec3_step(state.rot_off[j], state.rot_vel[j], hl, dt)
+        state.pos_off[j] = np
+        state.pos_vel[j] = vp
+        state.rot_off[j] = nr
+        state.rot_vel[j] = vr
+    }
+
+    // 3. Run Motion Matching search on trigger changes, sharp velocity delta, or periodic cadence (`15 Hz`)
+    let cur_idx_chk = std.num.min(state.frame_idx, db.frame_count - 1u32)
+    let cur_vel = db.features[cur_idx_chk.to_u64()].root_vel_local
+    let vel_jump_sq = (query.root_vel_local.x - cur_vel.x) * (query.root_vel_local.x - cur_vel.x)
+        + (query.root_vel_local.y - cur_vel.y) * (query.root_vel_local.y - cur_vel.y)
+    let sharp_loco_change = tag == pora_rhi.ACTION_TAG_LOCOMOTION && vel_jump_sq > 3.24f32
+    if must_jump || sharp_loco_change || state.search_accum_s >= MM_SEARCH_INTERVAL_S {
+        state.search_accum_s = 0.0f32
+        let cur_idx = std.num.min(state.frame_idx, db.frame_count - 1u32)
+        let best_idx = cur_idx
+        let best_cost = 1.0e30f32
+
+        let start = db.tag_start[tag.to_u64()]
+        let cnt = db.tag_count[tag.to_u64()]
+        if must_jump && tag != pora_rhi.ACTION_TAG_LOCOMOTION {
+            // Crisp entry at start of triggered combat/skill/flinch/revive/death animation
+            if tag >= pora_rhi.ACTION_TAG_COMBO_1 && tag <= pora_rhi.ACTION_TAG_HEAVY_RMB {
+                best_idx = start + wk * 7u32
+            } else {
+                best_idx = start
+            }
+            best_cost = 0.0f32
+        } else if tag == pora_rhi.ACTION_TAG_LOCOMOTION {
+            let l_cur = db.features[cur_idx.to_u64()].l_foot_pos
+            let r_cur = db.features[cur_idx.to_u64()].r_foot_pos
+            let end = start + cnt
+            for i in start..end {
+                let c = feature_cost(db, i, cur_idx, query, l_cur, r_cur)
+                if c < best_cost {
+                    best_cost = c
+                    best_idx = i
+                }
+            }
+        }
+
+        state.last_search_cost = if best_cost < 1.0e20f32 { best_cost } else { 0.0f32 }
+        if best_idx != cur_idx && (must_jump || best_idx != db.next_frame[cur_idx.to_u64()].to_u32()) {
+            inertialize_pose_offset(mut state, db, cur_idx, best_idx)
+            state.frame_idx = best_idx
+            state.frame_time = 0.0f32
+        }
+        state.action_tag = tag
+        state.weapon_kind = wk
+    }
+
+    state.stride_phase = db.features[std.num.min(state.frame_idx, db.frame_count - 1u32).to_u64()].stride_phase
+}
+
+/// Samples the inertialized 16-joint local pose into `out_pose` (0 heap allocations) and
+/// caches `state.prev_local` for seamless C1 continuity on any subsequent pose cut.
+pub fn MotionMatcher.sample_pose(
+    db: MotionDatabase,
+    mut state: MotionMatcherState,
+    mut out_pose: SkeletonPose,
+) {
+    let base = (std.num.min(state.frame_idx, db.frame_count - 1u32) * MAX_RIG_JOINTS).to_u64()
+    out_pose.joint_count = HERO_JOINT_COUNT
+    for j in 0u64..16u64 {
+        let bp = db.poses[base + j]
+        let t = bp.trans.add(state.pos_off[j])
+        let r = quat_normalize(quat_mul(quat_exp(state.rot_off[j]), bp.rot))
+        let jp = JointPose { trans: t, rot: r }
+        out_pose.local[j] = jp
+        state.prev_local[j] = jp
+    }
+    state.prev_valid = true
+}

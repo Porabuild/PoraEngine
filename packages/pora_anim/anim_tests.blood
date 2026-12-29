@@ -14,370 +14,200 @@ priv fn assert_bone_mat_near(a: pora_rhi.BoneMatGpu, b: pora_rhi.BoneMatGpu, eps
     }
 }
 
-test "dual_quat_hemisphere_nlerp_inverse_bone_mat_and_no_candy_wrapper_collapse" {
-    // 1. Unit norm, inverse round-trip, and DualQuat <-> BoneMatGpu transform parity
-    let rot = pora_anim.quat_from_euler_xyz(0.45f32, -0.82f32, 0.27f32)
-    let trans = pora_math.Vec3.new(1.75f32, -0.40f32, 2.30f32)
-    let dq = pora_anim.DualQuat.from_rot_trans(rot, trans)
-    assert std.f32.abs(pora_anim.quat_norm_sq(dq.real) - 1.0f32) < 1.0e-5f32
-    assert std.f32.abs(pora_anim.quat_dot(dq.real, dq.dual)) < 1.0e-5f32
+test "w9_dual_quat_exp_log_and_16_12_joint_skeletons_bind_identity" {
+    // 1. Exponential map log/exp round-trip & DualQuat parity
+    let q0 = pora_anim.quat_from_euler_xyz(0.45f32, -0.82f32, 0.27f32)
+    let q1 = pora_anim.quat_exp(pora_anim.quat_log(q0))
+    let d = std.f32.abs(pora_anim.quat_dot(q0, q1))
+    assert d > 0.9999f32
 
-    let round = dq.mul(dq.inverse())
-    assert_bone_mat_near(round.to_bone_mat(), pora_rhi.BoneMatGpu.identity(), 1.0e-4f32)
+    let dq = pora_anim.DualQuat.from_rot_trans(q0, pora_math.Vec3.new(1.75f32, -0.40f32, 2.30f32))
+    assert_bone_mat_near(dq.mul(dq.inverse()).to_bone_mat(), pora_rhi.BoneMatGpu.identity(), 1.0e-4f32)
 
-    let p = pora_math.Vec3.new(0.42f32, 1.15f32, -0.68f32)
-    let p_dq = dq.transform_point(p)
-    let p_bm = pora_anim.bone_mat_transform_point(dq.to_bone_mat(), p)
-    assert p_dq.dist(p_bm) < 1.0e-4f32
-
-    // 2. Hemisphere-aligned NLERP produces identical transform even when b is sign-flipped (-r, -d)
-    let dq_a = pora_anim.DualQuat.from_rot_trans(pora_math.Quat.from_yaw(0.20f32), pora_math.Vec3.new(0.0f32, 0.5f32, 0.0f32))
-    let dq_b = pora_anim.DualQuat.from_rot_trans(pora_math.Quat.from_yaw(1.40f32), pora_math.Vec3.new(1.0f32, 1.5f32, -0.5f32))
-    let dq_b_neg = pora_anim.DualQuat {
-        real: pora_anim.quat_neg(dq_b.real),
-        dual: pora_anim.quat_neg(dq_b.dual),
-    }
-    let m1 = pora_anim.DualQuat.nlerp(dq_a, dq_b, 0.40f32)
-    let m2 = pora_anim.DualQuat.nlerp(dq_a, dq_b_neg, 0.40f32)
-    assert m1.transform_point(p).dist(m2.transform_point(p)) < 1.0e-4f32
-    assert_bone_mat_near(m1.to_bone_mat(), m2.to_bone_mat(), 1.0e-4f32)
-
-    // 3. Volume-preserving 180-deg twist test: LBS suffers candy-wrapper collapse (radius -> 0),
-    //    whereas DualQuat skinning preserves 100% cylinder radius!
-    let b0_dq = pora_anim.DualQuat.identity()
-    let b1_dq = pora_anim.DualQuat.from_rot_trans(
-        pora_math.Quat.from_axis_angle(pora_math.VEC3_UP, std.f32.PI),
-        pora_math.VEC3_ZERO,
-    )
-    let dq_pal: [pora_anim.DualQuat; 2] = [b0_dq, b1_dq]
-    let bm_pal: [pora_rhi.BoneMatGpu; 2] = [b0_dq.to_bone_mat(), b1_dq.to_bone_mat()]
-    let sw = pora_rhi.SkinWeightGpu {
-        j0: 0u32, j1: 1u32, j2: 0u32, j3: 0u32,
-        weights: std.simd.f32x4.from_array([0.5f32, 0.5f32, 0.0f32, 0.0f32]),
-    }
-    let cyl_v = pora_math.Vec3.new(0.25f32, 0.50f32, 0.0f32)
-    let cyl_n = pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
-    let (lbs_p, _) = pora_anim.skin_vertex_lbs(cyl_v, cyl_n, sw, bm_pal)
-    let (dqs_p, dqs_n) = pora_anim.skin_vertex_dqs(cyl_v, cyl_n, sw, dq_pal)
-    let lbs_r = std.f32.sqrt(lbs_p.x * lbs_p.x + lbs_p.z * lbs_p.z)
-    let dqs_r = std.f32.sqrt(dqs_p.x * dqs_p.x + dqs_p.z * dqs_p.z)
-    assert lbs_r < 0.01f32 // LBS candy-wrapper collapse!
-    assert std.f32.abs(dqs_r - 0.25f32) < 1.0e-4f32 // DQS preserves 100% limb volume!
-    assert std.f32.abs(dqs_n.len() - 1.0f32) < 1.0e-4f32
-}
-
-test "all_3_skeletons_rest_pose_identity_and_fk_dq_vs_lbs_parity" {
-    let archs: [pora_anim.ArchetypeKind; 3] = [.VanguardHero, .BlightSwarm, .MagmaBrute]
-    for ai in 0u64..3u64 {
+    // 2. All 5 Wave 9 skeletons (16-joint Hero + 4x 12-joint organic enemies) match frozen Phase 9.0.1 constants
+    let archs: [pora_anim.ArchetypeKind; 5] = [.Hero, .AshStalker, .DreadRavager, .BrimstoneColossus, .MireWraith]
+    for ai in 0u64..5u64 {
         let skel = pora_anim.Skeleton.for_archetype(archs[ai])
-        assert skel.joint_count >= 8u32 && skel.joint_count <= 12u32
-        assert skel.thigh_len > 0.20f32 && skel.shin_len > 0.20f32
-
-        let pose_dq = pora_anim.SkeletonPose.new(skel)
-        let pose_lbs = pora_anim.SkeletonPose.new(skel)
-        skel.eval_fk_dq(mut pose_dq)
-        skel.eval_fk_lbs(mut pose_lbs)
-
-        // Exact identity skinning matrices in bind/rest pose under BOTH modes
-        for j in 0..skel.joint_count.to_u64() {
-            assert_bone_mat_near(pose_dq.skin_mats[j], pora_rhi.BoneMatGpu.identity(), 1.0e-4f32)
-            assert_bone_mat_near(pose_lbs.skin_mats[j], pora_rhi.BoneMatGpu.identity(), 1.0e-4f32)
-            assert pose_dq.model_dq[j].translation().dist(skel.joints[j].rest_model_pos) < 1.0e-4f32
+        if ai == 0u64 {
+            assert skel.joint_count == pora_rhi.W9_HERO_JOINT_COUNT
+            assert skel.joints[pora_rhi.W9_JOINT_R_WEAPON_SOCKET.to_u64()].parent == pora_rhi.W9_JOINT_R_FOREARM.to_i32()
+            assert skel.joints[pora_rhi.W9_JOINT_L_WEAPON_SOCKET.to_u64()].parent == pora_rhi.W9_JOINT_L_FOREARM.to_i32()
+            assert std.f32.abs(skel.mesh_scale.x - pora_rhi.W9_HERO_SCALE_X) < 1.0e-5f32
+            assert std.f32.abs(skel.mesh_scale.y - pora_rhi.W9_HERO_SCALE_Y) < 1.0e-5f32
+            assert std.f32.abs(skel.mesh_scale.z - pora_rhi.W9_HERO_SCALE_Z) < 1.0e-5f32
+            assert std.f32.abs(skel.mesh_center_offset.y - pora_rhi.W9_HERO_CENTER_Y) < 1.0e-5f32
+            assert std.f32.abs(skel.foot_sole_offset_y - pora_rhi.W9_HERO_FOOT_SOLE_Y) < 1.0e-5f32
+        } else {
+            assert skel.joint_count == pora_rhi.W9_ENEMY_JOINT_COUNT
         }
-
-        // Non-trivial hierarchical rotation chain -> DQ FK and LBS FK agree bit-closely!
-        pose_dq.local[pora_anim.JOINT_PELVIS.to_u64()].rot = pora_anim.quat_from_euler_xyz(0.15f32, 0.35f32, -0.08f32)
-        pose_dq.local[pora_anim.JOINT_SPINE.to_u64()].rot = pora_anim.quat_from_euler_xyz(-0.22f32, -0.40f32, 0.12f32)
-        pose_dq.local[pora_anim.JOINT_R_ARM.to_u64()].rot = pora_anim.quat_from_euler_xyz(0.60f32, -0.25f32, -0.15f32)
-        pose_dq.local[pora_anim.JOINT_L_THIGH.to_u64()].rot = pora_anim.quat_from_euler_xyz(0.45f32, 0.0f32, 0.05f32)
-        pose_dq.local[pora_anim.JOINT_L_SHIN.to_u64()].rot = pora_anim.quat_from_euler_xyz(-0.70f32, 0.0f32, 0.0f32)
-        for j in 0..skel.joint_count.to_u64() {
-            pose_lbs.local[j] = pose_dq.local[j]
-        }
-        skel.eval_fk_dq(mut pose_dq)
-        skel.eval_fk_lbs(mut pose_lbs)
-        for j in 0..skel.joint_count.to_u64() {
-            assert_bone_mat_near(pose_dq.skin_mats[j], pose_lbs.skin_mats[j], 1.0e-3f32)
-            assert std.f32.abs(pora_anim.bone_mat_det3x3(pose_dq.skin_mats[j]) - 1.0f32) < 1.0e-3f32
+        let pose = pora_anim.SkeletonPose.new(skel)
+        skel.eval_fk_dq(mut pose)
+        for j in 0u64..skel.joint_count.to_u64() {
+            assert_bone_mat_near(pose.skin_mats[j], pora_rhi.BoneMatGpu.identity(), 1.0e-4f32)
         }
     }
+
+    // 3. Brimstone Colossus is 4.2m tall & weapon socket world transform tracks arm rotation rigidly
+    let boss = pora_anim.Skeleton.brimstone_colossus()
+    assert std.f32.abs(boss.mesh_scale.y - 4.20f32) < 1.0e-4f32
+
+    let hero = pora_anim.Skeleton.wave9_hero()
+    let hp = pora_anim.SkeletonPose.new(hero)
+    hero.eval_fk_dq(mut hp)
+    let (wp0, _) = hp.joint_world_transform(pora_rhi.W9_JOINT_R_WEAPON_SOCKET, 10.0f32, 2.0f32, -5.0f32, 0.0f32)
+    hp.local[pora_rhi.W9_JOINT_R_UPPER_ARM.to_u64()].rot = pora_anim.quat_from_euler_xyz(1.0f32, 0.0f32, 0.0f32)
+    hero.eval_fk_dq(mut hp)
+    let (wp1, wq1) = hp.joint_world_transform(pora_rhi.W9_JOINT_R_WEAPON_SOCKET, 10.0f32, 2.0f32, -5.0f32, 0.0f32)
+    assert wp1.dist(wp0) > 0.25f32
+    assert std.f32.abs(pora_anim.quat_norm_sq(wq1) - 1.0f32) < 1.0e-4f32
 }
 
-test "two_bone_ik_exact_law_of_cosines_pole_alignment_soft_clamp_and_courtyard_ground" {
-    // 1. Exact courtyard ground height query across dais tiers, flat flagstones, and outer skirt
-    assert std.f32.abs(pora_anim.courtyard_ground_height(0.0f32, 0.0f32) - pora_anim.DAIS_STEP3_Y_M) < 1.0e-5f32
-    assert std.f32.abs(pora_anim.courtyard_ground_height(1.55f32, 0.0f32) - pora_anim.DAIS_STEP2_Y_M) < 1.0e-5f32
-    assert std.f32.abs(pora_anim.courtyard_ground_height(2.00f32, 0.0f32) - pora_anim.DAIS_STEP1_Y_M) < 1.0e-5f32
-    assert std.f32.abs(pora_anim.courtyard_ground_height(0.0f32, 5.4f32)) < 1.0e-5f32
-    assert std.f32.abs(pora_anim.courtyard_ground_height(25.0f32, 0.0f32) - pora_anim.OUTER_GROUND_Y_M) < 1.0e-5f32
-    assert pora_anim.courtyard_is_in_bounds(23.5f32, -23.5f32)
-    assert !pora_anim.courtyard_is_in_bounds(24.5f32, 0.0f32)
+@budget(max_heap_allocs: 0)
+priv fn mm_step_zero_alloc(
+    db: pora_anim.MotionDatabase,
+    mut st: pora_anim.MotionMatcherState,
+    q: pora_anim.MotionQuery,
+    mut pose: pora_anim.SkeletonPose,
+    dt: f32,
+) {
+    pora_anim.MotionMatcher.update(db, mut st, q, dt)
+    pora_anim.MotionMatcher.sample_pose(db, mut st, mut pose)
+}
 
-    // 2. Reachable analytical 2-bone IK preserves exact bone lengths and bends toward pole
-    let hip = pora_math.Vec3.new(0.0f32, 0.94f32, 0.0f32)
-    let tgt = pora_math.Vec3.new(0.0f32, 0.30f32, -0.18f32)
-    let pole = pora_math.Vec3.new(0.0f32, 0.55f32, -0.80f32)
-    let l1 = 0.42f32
-    let l2 = 0.40f32
-    let res = pora_anim.solve_two_bone_ik(hip, tgt, pole, l1, l2, 0.03f32)
-    assert !res.clamped
-    assert res.end_pos.dist(tgt) < 1.0e-4f32
-    assert std.f32.abs(res.knee_pos.dist(hip) - l1) < 1.0e-4f32
-    assert std.f32.abs(res.end_pos.dist(res.knee_pos) - l2) < 1.0e-4f32
-    assert res.knee_pos.z < tgt.z // Knee cleanly bends toward -Z pole!
-    assert res.knee_bend_rad > 0.1f32 && res.knee_bend_rad < std.f32.PI
+test "w9_motion_matching_224_frames_all_tags_inertialization_zero_alloc_under_15us" {
+    let db = pora_anim.MotionDatabase.build()
+    assert db.frame_count == pora_anim.MM_FRAME_COUNT
+    assert db.frame_count == 224u32
+    assert db.poses.len() == 224u64 * 16u64
 
-    // 3. Soft reach clamping: far target never produces NaN or hyperextension past (l1 + l2)
-    let far_tgt = pora_math.Vec3.new(0.0f32, -10.0f32, 0.0f32)
-    let res_far = pora_anim.solve_two_bone_ik(hip, far_tgt, pole, l1, l2, 0.03f32)
-    assert res_far.clamped
-    assert res_far.knee_pos.is_finite() && res_far.end_pos.is_finite()
-    assert res_far.end_pos.dist(hip) <= (l1 + l2) * 0.9985f32
-    assert std.f32.abs(res_far.knee_pos.dist(hip) - l1) < 1.0e-3f32
-    assert std.f32.abs(res_far.end_pos.dist(res_far.knee_pos) - l2) < 1.0e-3f32
+    // Every ACTION_TAG 0..12 is populated with distinct frames
+    for tag in 0u64..13u64 {
+        assert db.tag_count[tag] >= 5u32
+    }
 
-    // 4. Degenerate collinear target == hip & pole == hip stays NaN-free with valid bone lengths
-    let res_deg = pora_anim.solve_two_bone_ik(hip, hip, hip, l1, l2, 0.03f32)
-    assert res_deg.clamped
-    assert res_deg.knee_pos.is_finite() && res_deg.end_pos.is_finite()
-    assert std.f32.abs(res_deg.knee_pos.dist(hip) - l1) < 1.0e-3f32
-    assert std.f32.abs(res_deg.end_pos.dist(res_deg.knee_pos) - l2) < 1.0e-3f32
-
-    // 5. Foot-locking IK on Hero straddling obsidian dais step edge (one foot at y=0.27m, other at y=0.0m)
-    let hero = pora_anim.Skeleton.vanguard_hero()
+    // Exercise inertialized transitions across Idle -> Run -> Sprint -> Combos (all 4 weapons) -> Skills -> Flinch -> Revive -> Death
+    let hero = pora_anim.Skeleton.wave9_hero()
     let pose = pora_anim.SkeletonPose.new(hero)
-    hero.eval_fk_dq(mut pose)
-    let edge_pos = pora_math.Vec3.new(2.18f32, 0.0f32, 0.0f32)
-    let _ = pora_anim.apply_foot_locking_ik(hero, mut pose, edge_pos, 0.0f32, 1.0f32, 1.0f32, .DualQuat)
-    let lf = pora_anim.current_foot_model_pos(hero, pose, true)
-    let rf = pora_anim.current_foot_model_pos(hero, pose, false)
-    // Left foot (`x ≈ 2.01 <= 2.20`) climbs onto Tier 1 obsidian dais (`0.27m + 0.14m = 0.41m`)!
-    // Right foot (`x ≈ 2.35 > 2.20`) stays planted flush on cobblestone (`0.0m + 0.14m = 0.14m`)!
-    assert lf.y >= pora_anim.DAIS_STEP1_Y_M + hero.foot_sole_offset_y - 0.02f32
-    assert rf.y >= hero.foot_sole_offset_y - 0.02f32
-    assert lf.y > rf.y + 0.18f32
+    let st = pora_anim.MotionMatcherState.new()
 
-    // Verify normalized-mesh-space bone matrix preserves exact millimeter foot height through shader scale!
-    let packer = pora_anim.AnimPalettePacker.new(64u32)
-    let bones = Vec.filled<pora_rhi.BoneMatGpu>(64u64, pora_rhi.BoneMatGpu.identity())
-    let off_opt = packer.pack_pose(hero, pose, true, mut bones.slice_mut(0u64, 64u64))
-    assert off_opt == .Some(0u32)
-    let lf_bind = hero.joints[pora_anim.JOINT_HERO_L_FOOT.to_u64()].rest_model_pos
-    let lf_unit = pora_math.Vec3.new(
-        (lf_bind.x - hero.mesh_center_offset.x) / hero.mesh_scale.x,
-        (lf_bind.y - hero.mesh_center_offset.y) / hero.mesh_scale.y,
-        (lf_bind.z - hero.mesh_center_offset.z) / hero.mesh_scale.z,
-    )
-    let skinned_unit = pora_anim.bone_mat_transform_point(bones[pora_anim.JOINT_HERO_L_FOOT.to_u64()], lf_unit)
-    let skinned_meter = pora_math.Vec3.new(
-        skinned_unit.x * hero.mesh_scale.x + hero.mesh_center_offset.x,
-        skinned_unit.y * hero.mesh_scale.y + hero.mesh_center_offset.y,
-        skinned_unit.z * hero.mesh_scale.z + hero.mesh_center_offset.z,
-    )
-    assert skinned_meter.dist(lf) < 1.0e-3f32
-}
+    mm_step_zero_alloc(db, mut st, pora_anim.MotionQuery.locomotion(0.0f32, 0.0f32, 0u32), mut pose, 1.0f32 / 60.0f32)
+    mm_step_zero_alloc(db, mut st, pora_anim.MotionQuery.locomotion(0.0f32, -5.6f32, 0u32), mut pose, 0.1f32)
+    assert st.transition_count >= 1u32
 
-@budget(max_heap_allocs: 0)
-priv fn eval_and_pack_frame_zero_alloc(
-    hero_skel: pora_anim.Skeleton,
-    swarm_skel: pora_anim.Skeleton,
-    brute_skel: pora_anim.Skeleton,
-    mut hero_sm: pora_anim.AnimStateMachine,
-    mut swarm_sm: pora_anim.AnimStateMachine,
-    mut brute_sm: pora_anim.AnimStateMachine,
-    mut pose_buf: pora_anim.SkeletonPose,
-    mut scratch_buf: pora_anim.SkeletonPose,
-    mut packer: pora_anim.AnimPalettePacker,
-    mut out_bones: [pora_rhi.BoneMatGpu],
-    dt_s: f32,
-) -> (u32, u32) {
-    packer.reset()
-    hero_sm.advance(dt_s, 5.2f32, 6.0f32)
-    swarm_sm.advance(dt_s, 3.3f32, 3.5f32)
-    brute_sm.advance(dt_s, 2.2f32, 2.5f32)
-
-    pora_anim.evaluate_actor_pose(
-        hero_skel, hero_sm, pora_math.Vec3.new(0.0f32, 0.0f32, 5.4f32), 0.3f32,
-        true, .DualQuat, mut pose_buf, mut scratch_buf,
-    )
-    let h_off = packer.pack_pose(hero_skel, pose_buf, true, mut out_bones) ?? 9999u32
-
-    pora_anim.evaluate_actor_pose(
-        swarm_skel, swarm_sm, pora_math.Vec3.new(-3.0f32, 0.0f32, -2.0f32), 1.1f32,
-        true, .DualQuat, mut pose_buf, mut scratch_buf,
-    )
-    let _ = packer.pack_pose(swarm_skel, pose_buf, true, mut out_bones)
-
-    pora_anim.evaluate_actor_pose(
-        brute_skel, brute_sm, pora_math.Vec3.new(4.0f32, 0.0f32, -4.0f32), -0.8f32,
-        true, .DualQuat, mut pose_buf, mut scratch_buf,
-    )
-    let _ = packer.pack_pose(brute_skel, pose_buf, true, mut out_bones)
-    (h_off, packer.bone_count())
-}
-
-test "clips_crossfade_all_archetypes_and_zero_alloc_palette_packing" {
-    let hero_skel = pora_anim.Skeleton.vanguard_hero()
-    let swarm_skel = pora_anim.Skeleton.blight_swarm()
-    let brute_skel = pora_anim.Skeleton.magma_brute()
-
-    let hero_sm = pora_anim.AnimStateMachine.new(.Idle)
-    let swarm_sm = pora_anim.AnimStateMachine.new(.Walk)
-    let brute_sm = pora_anim.AnimStateMachine.new(.Attack)
-    hero_sm.transition_to(.Walk, 0.12f32)
-    hero_sm.trigger_recoil(0.8f32)
-
-    let pose_buf = pora_anim.SkeletonPose.new(hero_skel)
-    let scratch_buf = pora_anim.SkeletonPose.new(hero_skel)
-    let packer = pora_anim.AnimPalettePacker.new(128u32)
-    let out_bones = Vec.filled<pora_rhi.BoneMatGpu>(128u64, pora_rhi.BoneMatGpu.identity())
-
-    let expected_total = pora_anim.HERO_JOINT_COUNT + pora_anim.SWARM_JOINT_COUNT + pora_anim.BRUTE_JOINT_COUNT
-    for step in 0u64..18u64 {
-        if step == 5u64 { hero_sm.transition_to(.Dash, 0.06f32) }
-        if step == 9u64 { hero_sm.transition_to(.Attack, 0.08f32) }
-        if step == 13u64 { hero_sm.transition_to(.HitReact, 0.05f32) }
-        let (h_off, total_b) = eval_and_pack_frame_zero_alloc(
-            hero_skel, swarm_skel, brute_skel,
-            mut hero_sm, mut swarm_sm, mut brute_sm,
-            mut pose_buf, mut scratch_buf, mut packer,
-            mut out_bones.slice_mut(0u64, 128u64),
-            1.0f32 / 60.0f32,
-        )
-        assert h_off == 0u32
-        assert total_b == expected_total
-        assert packer.skeletons_packed == 3u32
-        for bi in 0..total_b.to_u64() {
-            let det = pora_anim.bone_mat_det3x3(out_bones[bi])
-            assert std.f32.is_finite(det) && det > 0.5f32 && det < 1.5f32
+    for wk in 0u32..4u32 {
+        for act in pora_rhi.ACTION_TAG_COMBO_1..=pora_rhi.ACTION_TAG_HEAVY_RMB {
+            mm_step_zero_alloc(db, mut st, pora_anim.MotionQuery.action(act, wk, 0.0f32, -1.5f32), mut pose, 1.0f32 / 60.0f32)
+            assert st.action_tag == act && st.weapon_kind == wk
         }
     }
-
-    // Verify Brute two-handed overhead slam raises arms high during windup and drives them down on slam!
-    let windup_pose = pora_anim.SkeletonPose.new(brute_skel)
-    let impact_pose = pora_anim.SkeletonPose.new(brute_skel)
-    let _ = pora_anim.sample_clip_pose(brute_skel, .Attack, 0.45f32, 0.0f32, 0.0f32, 0.0f32, mut windup_pose)
-    let _ = pora_anim.sample_clip_pose(brute_skel, .Attack, 0.72f32, 0.0f32, 0.0f32, 0.0f32, mut impact_pose)
-    brute_skel.eval_fk_dq(mut windup_pose)
-    brute_skel.eval_fk_dq(mut impact_pose)
-    let windup_y = windup_pose.model_dq[pora_anim.JOINT_BRUTE_L_GAUNTLET.to_u64()].translation().y
-    let impact_y = impact_pose.model_dq[pora_anim.JOINT_BRUTE_L_GAUNTLET.to_u64()].translation().y
-    assert windup_y > impact_y + 0.35f32
-
-    // Verify Blight Swarm & Magma Brute 2-bone foot-locking IK prevents ground penetration & preserves bone lengths
-    let enemy_archs: [pora_anim.ArchetypeKind; 2] = [.BlightSwarm, .MagmaBrute]
-    for ei in 0u64..2u64 {
-        let eskel = pora_anim.Skeleton.for_archetype(enemy_archs[ei])
-        let epose = pora_anim.SkeletonPose.new(eskel)
-        let esm = pora_anim.AnimStateMachine.new(.Walk)
-        esm.advance(0.25f32, 3.0f32, 3.5f32)
-        pora_anim.evaluate_actor_pose(
-            eskel, esm, pora_math.Vec3.new(2.18f32, 0.0f32, 0.0f32), 0.0f32,
-            true, .DualQuat, mut epose, mut scratch_buf,
-        )
-        let l_hip = epose.model_dq[pora_anim.JOINT_L_THIGH.to_u64()].translation()
-        let l_knee = epose.model_dq[pora_anim.JOINT_L_SHIN.to_u64()].translation()
-        let l_foot = pora_anim.current_foot_model_pos(eskel, epose, true)
-        let r_foot = pora_anim.current_foot_model_pos(eskel, epose, false)
-        assert std.f32.abs(l_knee.dist(l_hip) - eskel.thigh_len) < 2.0e-3f32
-        assert std.f32.abs(l_foot.dist(l_knee) - eskel.shin_len) < 2.0e-3f32
-        assert l_foot.y >= pora_anim.DAIS_STEP1_Y_M + eskel.foot_sole_offset_y - 0.04f32
-        assert r_foot.y >= eskel.foot_sole_offset_y - 0.04f32
+    for act in pora_rhi.ACTION_TAG_SKILL_DASH..=pora_rhi.ACTION_TAG_DEATH {
+        mm_step_zero_alloc(db, mut st, pora_anim.MotionQuery.action(act, 0u32, 0.0f32, 0.0f32), mut pose, 1.0f32 / 60.0f32)
+        assert st.action_tag == act
     }
 
-    // Verify CombatAnimSignals selector, retrigger, SLERP, blend_skin_dq_poses, and DualQuatGpu packing
-    let sel_sm = pora_anim.AnimStateMachine.new(.Idle)
-    sel_sm.select_combat_clip(pora_anim.CombatAnimSignals { move_speed_mps: 3.2f32, is_dashing: false, is_attacking: false, hit_flash: 0.0f32 })
-    assert sel_sm.current_clip == .Walk
-    sel_sm.select_combat_clip(pora_anim.CombatAnimSignals { move_speed_mps: 3.2f32, is_dashing: false, is_attacking: true, hit_flash: 0.0f32 })
-    assert sel_sm.current_clip == .Attack
-    sel_sm.select_combat_clip(pora_anim.CombatAnimSignals { move_speed_mps: 3.2f32, is_dashing: true, is_attacking: true, hit_flash: 0.0f32 })
-    assert sel_sm.current_clip == .Dash
-    sel_sm.select_combat_clip(pora_anim.CombatAnimSignals { move_speed_mps: 3.2f32, is_dashing: true, is_attacking: true, hit_flash: 0.8f32 })
-    assert sel_sm.current_clip == .HitReact
-    sel_sm.retrigger(.HitReact, 0.04f32)
-    assert sel_sm.current_time == 0.0f32 && sel_sm.blend_alpha == 0.0f32
+    // Verify critically-damped inertialization starts smoothly without pop & decays toward zero
+    let st_i = pora_anim.MotionMatcherState.new()
+    mm_step_zero_alloc(db, mut st_i, pora_anim.MotionQuery.locomotion(0.0f32, -7.8f32, 0u32), mut pose, 0.016f32)
+    let err0 = st_i.rot_off[pora_rhi.W9_JOINT_L_THIGH.to_u64()].len()
+    for _ in 0u32..24u32 {
+        mm_step_zero_alloc(db, mut st_i, pora_anim.MotionQuery.locomotion(0.0f32, -7.8f32, 0u32), mut pose, 1.0f32 / 60.0f32)
+    }
+    let err1 = st_i.rot_off[pora_rhi.W9_JOINT_L_THIGH.to_u64()].len()
+    assert err1 <= err0 * 0.15f32 + 1.0e-3f32
 
-    let qa = pora_math.Quat.from_yaw(0.1f32)
-    let qb = pora_math.Quat.from_yaw(1.1f32)
-    let qm = pora_anim.quat_slerp(qa, qb, 0.5f32)
-    assert std.f32.abs(pora_anim.quat_norm_sq(qm) - 1.0f32) < 1.0e-5f32
-
-    let dq_blended = pora_anim.SkeletonPose.new(brute_skel)
-    pora_anim.blend_skin_dq_poses(windup_pose, impact_pose, 0.5f32, mut dq_blended)
-    let dq_out = Vec.filled<pora_rhi.DualQuatGpu>(32u64, pora_rhi.DualQuatGpu.identity())
-    let dq_packer = pora_anim.AnimPalettePacker.new(32u32)
-    assert dq_packer.pack_dual_quats(brute_skel, dq_blended, mut dq_out.slice_mut(0u64, 32u64)) == .Some(0u32)
-    assert dq_packer.bone_count() == pora_anim.BRUTE_JOINT_COUNT
-
-    // Verify AnimPalettePacker cleanly rejects overflow without panic or corruption
-    let tiny_packer = pora_anim.AnimPalettePacker.new(10u32)
-    assert tiny_packer.pack_pose(hero_skel, pose_buf, false, mut out_bones.slice_mut(0u64, 10u64)) is .None
+    // Benchmark hot-path MotionMatcher.update + sample_pose (< 15 us per actor!)
+    let n_iters: u64 = 1000u64
+    let q_run = pora_anim.MotionQuery.locomotion(0.4f32, -5.4f32, 0u32)
+    let t0 = std.perf.now_ns()
+    for _ in 0u64..n_iters {
+        mm_step_zero_alloc(db, mut st, q_run, mut pose, 1.0f32 / 60.0f32)
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let avg_us = elapsed_ns.to_f64() / (n_iters.to_f64() * 1000.0f64)
+    assert avg_us < 15.0f64
 }
 
 @budget(max_heap_allocs: 0)
-priv fn eval_batch_zero_alloc_guard(
-    inputs: [pora_anim.ActorAnimInput],
+priv fn terrain_ik_zero_alloc(
+    skel: pora_anim.Skeleton,
+    mut pose: pora_anim.SkeletonPose,
+    biome_id: u32,
+    wx: f32,
+    wz: f32,
+    yaw: f32,
+    aim_yaw: f32,
+    speed: f32,
+    stride: f32,
+) -> pora_anim.TerrainIkReport {
+    pora_anim.solve_terrain_foot_ik(skel, mut pose, biome_id, wx, wz, yaw, aim_yaw, speed, stride)
+}
+
+test "w9_terrain_2bone_foot_ik_under_5mm_across_steep_hills_both_biomes" {
+    let hero = pora_anim.Skeleton.wave9_hero()
+    let pose = pora_anim.SkeletonPose.new(hero)
+    let max_err: f32 = 0.0f32
+
+    // Test steep rolling hills in BOTH Ashen Highlands (0) and Sunken Mire (1)
+    let biomes: [u32; 2] = [pora_math.BIOME_ASHEN_HIGHLANDS, pora_math.BIOME_SUNKEN_MIRE]
+    let xs: [f32; 6] = [0.0f32, 18.0f32, -45.0f32, 72.0f32, -110.0f32, 155.0f32]
+    let zs: [f32; 6] = [0.0f32, -28.0f32, 64.0f32, -88.0f32, 42.0f32, -135.0f32]
+
+    for bi in 0u64..2u64 {
+        let biome = biomes[bi]
+        for pi in 0u64..6u64 {
+            pose.reset_to_bind(hero)
+            let rep = terrain_ik_zero_alloc(hero, mut pose, biome, xs[pi], zs[pi], 0.65f32, 1.25f32, 0.0f32, 0.0f32)
+            assert std.f32.is_finite(rep.left_foot_world_y) && std.f32.is_finite(rep.right_foot_world_y)
+            assert rep.left_err_m < 0.005f32
+            assert rep.right_err_m < 0.005f32
+            assert rep.max_foot_ground_err_m < 0.005f32
+            if rep.max_foot_ground_err_m > max_err { max_err = rep.max_foot_ground_err_m }
+            assert std.f32.abs(rep.aim_twist_rad - 0.60f32) < 1.0e-3f32
+        }
+    }
+    assert max_err < 0.005f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eval_w9_batch_zero_alloc(
+    db: pora_anim.MotionDatabase,
+    inputs: [pora_anim.W9ActorAnimInput],
     mut out_bones: [pora_rhi.BoneMatGpu],
 ) -> u32 {
-    pora_anim.eval_actor_poses_batch_serial(inputs, mut out_bones)
+    pora_anim.eval_w9_actor_poses_batch_serial(db, inputs, mut out_bones)
 }
 
-test "wave8_batch_actor_anim_zero_alloc_and_single_actor_parity" {
-    assert std.mem.size_of<pora_anim.ActorAnimInput>() == 64u64
-
-    // Verify Cody-Waite det_sin_cos matches standard trig within < 1e-6 across [-100, 100]
-    for i in 0u32..200u32 {
-        let x = (i.to_f32() - 100.0f32) * 0.37f32
-        let (ds, dc) = pora_anim.det_sin_cos(x)
-        let (rs, rc) = std.f32.sin_cos(x)
-        assert std.f32.abs(ds - rs) < 1.0e-5f32
-        assert std.f32.abs(dc - rc) < 1.0e-5f32
+test "w9_batch_actor_anim_16_and_12_joint_zero_alloc_deterministic" {
+    assert std.mem.size_of<pora_anim.W9ActorAnimInput>() == 64u64
+    let db = pora_anim.MotionDatabase.build()
+    let inputs = Vec.with_capacity<pora_anim.W9ActorAnimInput>(5u64)
+    for a in 0u32..5u32 {
+        inputs.push(pora_anim.W9ActorAnimInput {
+            world_x: a.to_f32() * 6.0f32,
+            world_y: pora_math.terrain_height(a & 1u32, a.to_f32() * 6.0f32, -8.0f32),
+            world_z: -8.0f32,
+            world_yaw: 0.35f32 * a.to_f32(),
+            aim_yaw: 0.70f32,
+            speed_mps: 3.5f32,
+            stride_phase: 0.25f32 * a.to_f32(),
+            action_time: 0.18f32,
+            blend_alpha: 1.0f32,
+            recoil_impulse: 0.0f32,
+            archetype: a,
+            action_tag: if a == 0u32 { pora_rhi.ACTION_TAG_COMBO_1 } else { pora_rhi.ACTION_TAG_LOCOMOTION },
+            weapon_kind: pora_rhi.WEAPON_KIND_GREATSWORD,
+            biome_id: a & 1u32,
+            bone_offset: 0u32,
+            flags: pora_anim.ACTOR_ANIM_FLAGS_DEFAULT,
+        })
     }
+    let total = pora_anim.assign_w9_actor_bone_offsets(mut inputs.slice_mut(0u64, 5u64), 128u32)
+    assert total == 16u32 + 12u32 * 4u32
 
-    let hero_skel = pora_anim.Skeleton.vanguard_hero()
-    let swarm_skel = pora_anim.Skeleton.blight_swarm()
-    let brute_skel = pora_anim.Skeleton.magma_brute()
-
-    let sm_h = pora_anim.AnimStateMachine.new(.Idle)
-    sm_h.transition_to(.Walk, 0.14f32)
-    sm_h.advance(0.07f32, 5.5f32, 7.2f32)
-    sm_h.trigger_recoil(0.6f32)
-    sm_h.aim_yaw_offset = 0.25f32
-
-    let sm_s = pora_anim.AnimStateMachine.new(.Attack)
-    sm_s.advance(0.42f32, 3.1f32, 3.5f32)
-
-    let sm_b = pora_anim.AnimStateMachine.new(.HitReact)
-    sm_b.advance(0.11f32, 1.5f32, 2.5f32)
-
-    let inputs = Vec.with_capacity<pora_anim.ActorAnimInput>(3u64)
-    inputs.push(pora_anim.ActorAnimInput.from_state_machine(.VanguardHero, sm_h, pora_math.Vec3.new(2.18f32, 0.0f32, 0.0f32), 0.45f32, 0u32, pora_anim.ACTOR_ANIM_FLAGS_DEFAULT, 1u32))
-    inputs.push(pora_anim.ActorAnimInput.from_state_machine(.BlightSwarm, sm_s, pora_math.Vec3.new(-4.0f32, 0.0f32, 3.2f32), -1.2f32, 0u32, pora_anim.ACTOR_ANIM_FLAGS_DEFAULT, 2u32))
-    inputs.push(pora_anim.ActorAnimInput.from_state_machine(.MagmaBrute, sm_b, pora_math.Vec3.new(1.55f32, 0.0f32, -0.4f32), 2.1f32, 0u32, pora_anim.ACTOR_ANIM_FLAG_FOOT_IK, 3u32))
-
-    let total_bones = pora_anim.assign_actor_bone_offsets(mut inputs.slice_mut(0u64, 3u64), 64u32)
-    assert total_bones == pora_anim.HERO_JOINT_COUNT + pora_anim.SWARM_JOINT_COUNT + pora_anim.BRUTE_JOINT_COUNT
-
-    let batch_bones = Vec.filled<pora_rhi.BoneMatGpu>(64u64, pora_rhi.BoneMatGpu.identity())
-    let eval_n = eval_batch_zero_alloc_guard(inputs.view_of(), mut batch_bones.slice_mut(0u64, 64u64))
-    assert eval_n == 3u32
-
-    // Compare bit-for-bit against direct single-actor `evaluate_actor_pose_dq` + `AnimPalettePacker`
-    let ref_bones = Vec.filled<pora_rhi.BoneMatGpu>(64u64, pora_rhi.BoneMatGpu.identity())
-    let packer = pora_anim.AnimPalettePacker.new(64u32)
-    let pose = pora_anim.SkeletonPose.new(hero_skel)
-    let scratch = pora_anim.SkeletonPose.new(hero_skel)
-
-    pora_anim.evaluate_actor_pose_dq(hero_skel, sm_h, pora_math.Vec3.new(2.18f32, 0.0f32, 0.0f32), 0.45f32, true, mut pose, mut scratch)
-    let _ = packer.pack_pose(hero_skel, pose, true, mut ref_bones.slice_mut(0u64, 64u64))
-    pora_anim.evaluate_actor_pose_dq(swarm_skel, sm_s, pora_math.Vec3.new(-4.0f32, 0.0f32, 3.2f32), -1.2f32, true, mut pose, mut scratch)
-    let _ = packer.pack_pose(swarm_skel, pose, true, mut ref_bones.slice_mut(0u64, 64u64))
-    pora_anim.evaluate_actor_pose_dq(brute_skel, sm_b, pora_math.Vec3.new(1.55f32, 0.0f32, -0.4f32), 2.1f32, true, mut pose, mut scratch)
-    let _ = packer.pack_pose(brute_skel, pose, false, mut ref_bones.slice_mut(0u64, 64u64))
-
-    assert pora_anim.fnv1a_bone_mats_bits(batch_bones.view_of(), total_bones.to_u64())
-        == pora_anim.fnv1a_bone_mats_bits(ref_bones.view_of(), total_bones.to_u64())
-    assert pora_anim.fnv1a_actor_bones_bits(inputs.view_of(), batch_bones.view_of())
-        == pora_anim.fnv1a_bone_mats_bits(ref_bones.view_of(), total_bones.to_u64())
+    let bones = Vec.filled<pora_rhi.BoneMatGpu>(128u64, pora_rhi.BoneMatGpu.identity())
+    let n_eval = eval_w9_batch_zero_alloc(db, inputs.view_of(), mut bones.slice_mut(0u64, 128u64))
+    assert n_eval == 5u32
+    let h1 = pora_anim.fnv1a_w9_actor_bones_bits(inputs.view_of(), bones.view_of())
+    let h2 = pora_anim.fnv1a_bone_mats_bits(bones.view_of(), total.to_u64())
+    assert h1 == h2 && h1 != 0u64
 }

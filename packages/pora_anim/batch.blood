@@ -1,19 +1,14 @@
-/// Deterministic Pure-Blood SoA Batch Animation Evaluator & Cross-Platform IEEE-754 Trig (`pora_anim`).
-/// - Strictly Pure Blood (`caps: []`, WASM32 SIMD128 & Blood VM-fuzz safe, 0 heap allocs).
-/// - Shares bit-exact Cody-Waite polynomial `det_sin_cos` + IEEE-754 math with native multi-threaded
-///   `pora_jobs.parallel_eval_actor_poses_and_ik` so WASM32, Native 1-thread, and Native N-thread
-///   produce **100% bit-identical `BoneMatGpu[]` palettes & FNV-1a checksums** (zero multiplayer desync!).
+/// Wave 9 Deterministic Pure-Blood SoA Batch Animation Evaluator & Cross-Platform IEEE-754 Trig (`pora_anim`).
+/// - Strictly Pure Blood (`caps: []`, zero `@derive(Show)`, zero `std.json`, WASM32 SIMD128 & VM-fuzz safe).
+/// - Shares bit-exact Cody-Waite `det_sin_cos` and IEEE-754 `det_exp_neg` so Native 1-thread,
+///   Native N-thread (`pora_jobs` Phase 9.5 alignment), and Browser WASM32 stay bit-identical.
 namespace pora_anim
 
-pub const ARCHETYPE_VANGUARD_HERO: u32 = 0u32
-pub const ARCHETYPE_BLIGHT_SWARM: u32 = 1u32
-pub const ARCHETYPE_MAGMA_BRUTE: u32 = 2u32
-
-pub const CLIP_IDLE: u32 = 0u32
-pub const CLIP_WALK: u32 = 1u32
-pub const CLIP_DASH: u32 = 2u32
-pub const CLIP_ATTACK: u32 = 3u32
-pub const CLIP_HIT_REACT: u32 = 4u32
+pub const ARCHETYPE_HERO: u32 = 0u32
+pub const ARCHETYPE_ASH_STALKER: u32 = 1u32
+pub const ARCHETYPE_DREAD_RAVAGER: u32 = 2u32
+pub const ARCHETYPE_BRIMSTONE_COLOSSUS: u32 = 3u32
+pub const ARCHETYPE_MIRE_WRAITH: u32 = 4u32
 
 pub const ACTOR_ANIM_FLAG_FOOT_IK: u32 = 1u32
 pub const ACTOR_ANIM_FLAG_NORMALIZED_MESH: u32 = 2u32
@@ -38,9 +33,7 @@ pub const DET_PI: f32 = 3.1415927f32
     a + (b - a) * t
 }
 
-/// Pure IEEE-754 Cody-Waite + degree-9/8 minimax `sin_cos(x)` accurate to `< 1 ULP` of `f32`
-/// (`max_err < 9e-8`). Produces bit-identical results across macOS ARM64, Linux x86_64,
-/// Windows x86_64, Browser WASM32, Blood VM, and C23 `#pragma STDC FP_CONTRACT OFF`!
+/// Pure IEEE-754 Cody-Waite + degree-9/8 minimax `sin_cos(x)` accurate to `< 1 ULP` of `f32`.
 pub fn det_sin_cos(x_in: f32) -> (f32, f32) {
     if !std.f32.is_finite(x_in) || std.f32.abs(x_in) > 1048576.0f32 {
         return (0.0f32, 1.0f32)
@@ -73,109 +66,67 @@ pub fn det_sin(x: f32) -> f32 {
     s
 }
 
+/// Pure IEEE-754 deterministic `exp(-x)` for `x >= 0` (`< 1e-5` error across `[0, 20]`).
+pub fn det_exp_neg(x_in: f32) -> f32 {
+    if !std.f32.is_finite(x_in) || x_in <= 0.0f32 { return 1.0f32 }
+    if x_in >= 20.0f32 { return 0.0f32 }
+    let y = -x_in * 0.03125f32
+    let p = 1.0f32 + y * (1.0f32 + y * (0.5f32 + y * (0.16666667f32 + y * (0.041666668f32 + y * 0.008333334f32))))
+    p = p * p
+    p = p * p
+    p = p * p
+    p = p * p
+    p = p * p
+    p
+}
+
 pub fn archetype_to_u32(kind: ArchetypeKind) -> u32 {
     match kind {
-        .VanguardHero => ARCHETYPE_VANGUARD_HERO
-        .BlightSwarm => ARCHETYPE_BLIGHT_SWARM
-        .MagmaBrute => ARCHETYPE_MAGMA_BRUTE
+        .Hero => ARCHETYPE_HERO
+        .AshStalker => ARCHETYPE_ASH_STALKER
+        .DreadRavager => ARCHETYPE_DREAD_RAVAGER
+        .BrimstoneColossus => ARCHETYPE_BRIMSTONE_COLOSSUS
+        .MireWraith => ARCHETYPE_MIRE_WRAITH
     }
 }
 
 pub fn archetype_from_u32(code: u32) -> ArchetypeKind {
-    if code == ARCHETYPE_BLIGHT_SWARM {
-        .BlightSwarm
-    } else if code == ARCHETYPE_MAGMA_BRUTE {
-        .MagmaBrute
-    } else {
-        .VanguardHero
-    }
+    if code == ARCHETYPE_ASH_STALKER { .AshStalker }
+    else if code == ARCHETYPE_DREAD_RAVAGER { .DreadRavager }
+    else if code == ARCHETYPE_BRIMSTONE_COLOSSUS { .BrimstoneColossus }
+    else if code == ARCHETYPE_MIRE_WRAITH { .MireWraith }
+    else { .Hero }
 }
 
 pub fn archetype_joint_count(code: u32) -> u32 {
-    if code == ARCHETYPE_BLIGHT_SWARM {
-        SWARM_JOINT_COUNT
-    } else if code == ARCHETYPE_MAGMA_BRUTE {
-        BRUTE_JOINT_COUNT
-    } else {
-        HERO_JOINT_COUNT
-    }
+    if code == ARCHETYPE_HERO { HERO_JOINT_COUNT } else { ENEMY_JOINT_COUNT }
 }
 
-pub fn clip_to_u32(clip: AnimClipKind) -> u32 {
-    match clip {
-        .Idle => CLIP_IDLE
-        .Walk => CLIP_WALK
-        .Dash => CLIP_DASH
-        .Attack => CLIP_ATTACK
-        .HitReact => CLIP_HIT_REACT
-    }
-}
-
-pub fn clip_from_u32(code: u32) -> AnimClipKind {
-    if code == CLIP_WALK { .Walk }
-    else if code == CLIP_DASH { .Dash }
-    else if code == CLIP_ATTACK { .Attack }
-    else if code == CLIP_HIT_REACT { .HitReact }
-    else { .Idle }
-}
-
-/// 64-byte C-ABI SoA batch input for one articulated combat actor (`Copy <= 64B`, zero padding).
-/// Drives BOTH Pure-Blood WASM32 `eval_actor_poses_batch_serial` and Native multi-threaded
-/// `pora_jobs.parallel_eval_actor_poses_and_ik` with 100% bit-identical `BoneMatGpu[]` output!
+/// 64-byte Wave 9 C-ABI SoA batch animation input (`Copy`, zero padding, zero `@derive(Show)`).
+/// Designed for 1:1 C struct mirroring in `packages/pora_jobs/c/pora_jobs.c` (Phase 9.5).
 @repr(C)
-@derive(Copy, Eq, Show)
-pub struct ActorAnimInput {
+@derive(Copy, Eq)
+pub struct W9ActorAnimInput {
     pub world_x: f32
     pub world_y: f32
     pub world_z: f32
     pub world_yaw: f32
-    pub current_time: f32
-    pub prev_time: f32
+    pub aim_yaw: f32
+    pub speed_mps: f32
+    pub stride_phase: f32
+    pub action_time: f32
     pub blend_alpha: f32
-    pub speed_ratio: f32
-    pub aim_yaw_offset: f32
     pub recoil_impulse: f32
     pub archetype: u32
-    pub current_clip: u32
-    pub prev_clip: u32
+    pub action_tag: u32
+    pub weapon_kind: u32
+    pub biome_id: u32
     pub bone_offset: u32
     pub flags: u32
-    pub actor_id: u32
 }
 
-pub fn ActorAnimInput.from_state_machine(
-    archetype: ArchetypeKind,
-    sm: AnimStateMachine,
-    world_pos: pora_math.Vec3,
-    world_yaw: f32,
-    bone_offset: u32,
-    flags: u32,
-    actor_id: u32,
-) -> ActorAnimInput {
-    ActorAnimInput {
-        world_x: world_pos.x,
-        world_y: world_pos.y,
-        world_z: world_pos.z,
-        world_yaw,
-        current_time: sm.current_time,
-        prev_time: sm.prev_time,
-        blend_alpha: sm.blend_alpha,
-        speed_ratio: sm.speed_ratio,
-        aim_yaw_offset: sm.aim_yaw_offset,
-        recoil_impulse: sm.recoil_impulse,
-        archetype: archetype_to_u32(archetype),
-        current_clip: clip_to_u32(sm.current_clip),
-        prev_clip: clip_to_u32(sm.prev_clip),
-        bone_offset,
-        flags,
-        actor_id,
-    }
-}
-
-/// Deterministically assigns contiguous disjoint `bone_offset` slots in ascending actor order
-/// (0 heap allocations). Actors exceeding `bone_capacity` receive `ACTOR_BONE_OFFSET_NONE`.
-/// Returns total `BoneMatGpu` slots assigned.
-pub fn assign_actor_bone_offsets(mut inputs: [ActorAnimInput], bone_capacity: u32) -> u32 {
+/// Deterministically assigns contiguous disjoint `bone_offset` slots in ascending actor order.
+pub fn assign_w9_actor_bone_offsets(mut inputs: [W9ActorAnimInput], bone_capacity: u32) -> u32 {
     let cursor: u32 = 0u32
     for i in 0u64..inputs.len() {
         let jc = archetype_joint_count(inputs[i].archetype)
@@ -189,37 +140,100 @@ pub fn assign_actor_bone_offsets(mut inputs: [ActorAnimInput], bone_capacity: u3
     cursor
 }
 
-/// Single-threaded Pure-Blood (`caps: []`, WASM32 + VM-fuzz safe) batch evaluator for articulated
-/// Dual-Quaternion skeletal poses + 2-bone analytical foot-locking IK + `BoneMatGpu` packing.
-/// Writes each actor directly into its disjoint `out_bones[bone_offset .. bone_offset + joint_count]`
-/// slice with 0 heap allocations and **100% bit-identical** output to `pora_jobs.parallel_eval_actor_poses_and_ik`!
-/// Returns the number of actors evaluated into `out_bones`.
-pub fn eval_actor_poses_batch_serial(
-    inputs: [ActorAnimInput],
+/// Evaluates a deterministic 12-joint organic enemy pose for `ACTION_TAG_*` directly into `pose`.
+pub fn eval_enemy_procedural_pose(
+    skel: Skeleton,
+    inp: W9ActorAnimInput,
+    mut pose: SkeletonPose,
+) {
+    pose.reset_to_bind(skel)
+    let arch = inp.archetype
+    let speed = det_clamp(inp.speed_mps, 0.0f32, 12.0f32)
+    let loco = det_clamp(speed / 4.5f32, 0.0f32, 1.0f32)
+    let t = inp.action_time
+    let ph = inp.stride_phase * std.f32.TAU
+    let (s_ph, c_ph) = det_sin_cos(ph)
+    let (s_2ph, _) = det_sin_cos(ph * 2.0f32)
+    let (s_br, _) = det_sin_cos(t * 2.6f32)
+
+    let bob_amp = if arch == ARCHETYPE_BRIMSTONE_COLOSSUS { 0.10f32 } else if arch == ARCHETYPE_MIRE_WRAITH { 0.07f32 } else { 0.055f32 }
+    let stride_amp = if arch == ARCHETYPE_ASH_STALKER { 0.62f32 } else if arch == ARCHETYPE_BRIMSTONE_COLOSSUS { 0.36f32 } else { 0.48f32 }
+    let arm_amp = if arch == ARCHETYPE_MIRE_WRAITH { 0.25f32 } else { 0.44f32 }
+    let lean_fwd = if arch == ARCHETYPE_ASH_STALKER { 0.28f32 } else if arch == ARCHETYPE_BRIMSTONE_COLOSSUS { 0.12f32 } else { 0.14f32 }
+
+    let sp = EJOINT_SPINE.to_u64()
+    let hd = EJOINT_HEAD.to_u64()
+    let la = EJOINT_L_UPPER_ARM.to_u64()
+    let lf = EJOINT_L_FOREARM.to_u64()
+    let ra = EJOINT_R_UPPER_ARM.to_u64()
+    let rf = EJOINT_R_FOREARM.to_u64()
+    let lt = EJOINT_L_THIGH.to_u64()
+    let ls = EJOINT_L_SHIN.to_u64()
+    let rt = EJOINT_R_THIGH.to_u64()
+    let rs = EJOINT_R_SHIN.to_u64()
+    let jt = EJOINT_JAW_TAIL.to_u64()
+
+    pose.local[EJOINT_PELVIS.to_u64()].trans.y = skel.joints[0].rest_local_pos.y + bob_amp * loco * s_2ph + 0.015f32 * s_br
+    pose.local[EJOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(lean_fwd * loco, 0.08f32 * loco * s_ph, 0.04f32 * loco * c_ph)
+    pose.local[sp].rot = quat_from_euler_xyz(0.08f32 * s_br + lean_fwd * 0.5f32 * loco, -0.14f32 * loco * s_ph, 0.0f32)
+    pose.local[hd].rot = quat_from_euler_xyz(-0.08f32 * loco + 0.04f32 * s_br, 0.06f32 * s_ph, 0.0f32)
+    pose.local[jt].rot = quat_from_euler_xyz(-0.18f32 * det_max(0.0f32, s_br), 0.0f32, 0.0f32)
+
+    pose.local[lt].rot = quat_from_euler_xyz(stride_amp * loco * s_ph, 0.0f32, 0.0f32)
+    pose.local[ls].rot = quat_from_euler_xyz(-det_max(0.0f32, -s_ph) * 0.55f32 * loco, 0.0f32, 0.0f32)
+    pose.local[rt].rot = quat_from_euler_xyz(-stride_amp * loco * s_ph, 0.0f32, 0.0f32)
+    pose.local[rs].rot = quat_from_euler_xyz(-det_max(0.0f32, s_ph) * 0.55f32 * loco, 0.0f32, 0.0f32)
+
+    pose.local[la].rot = quat_from_euler_xyz(-arm_amp * loco * s_ph + 0.14f32, 0.0f32, -0.12f32)
+    pose.local[lf].rot = quat_from_euler_xyz(0.35f32 + 0.15f32 * loco, 0.0f32, 0.0f32)
+    pose.local[ra].rot = quat_from_euler_xyz(arm_amp * loco * s_ph + 0.14f32, 0.0f32, 0.12f32)
+    pose.local[rf].rot = quat_from_euler_xyz(0.35f32 + 0.15f32 * loco, 0.0f32, 0.0f32)
+
+    let tag = inp.action_tag
+    if tag == pora_rhi.ACTION_TAG_COMBO_1 || tag == pora_rhi.ACTION_TAG_COMBO_2 || tag == pora_rhi.ACTION_TAG_COMBO_3 || tag == pora_rhi.ACTION_TAG_HEAVY_RMB {
+        let u = det_clamp(t * 1.8f32, 0.0f32, 1.0f32)
+        let (sw, _) = det_sin_cos(u * DET_PI)
+        let slam = if u < 0.45f32 { u / 0.45f32 } else { 1.0f32 - ((u - 0.45f32) / 0.55f32) * 1.85f32 }
+        pose.local[sp].rot = quat_from_euler_xyz(-0.32f32 * slam, 0.18f32 * sw, 0.0f32)
+        pose.local[la].rot = quat_from_euler_xyz(1.35f32 * slam, 0.0f32, -0.25f32)
+        pose.local[ra].rot = quat_from_euler_xyz(1.35f32 * slam, 0.0f32, 0.25f32)
+        pose.local[jt].rot = quat_from_euler_xyz(-0.55f32 * det_max(0.0f32, sw), 0.0f32, 0.0f32)
+    } else if tag == pora_rhi.ACTION_TAG_HIT_FLINCH {
+        let (fl, _) = det_sin_cos(det_clamp(t * 3.5f32, 0.0f32, 1.0f32) * DET_PI)
+        pose.local[sp].rot = quat_from_euler_xyz(-0.38f32 * fl, 0.22f32 * fl, 0.10f32 * fl)
+        pose.local[hd].rot = quat_from_euler_xyz(-0.28f32 * fl, -0.18f32 * fl, 0.0f32)
+    } else if tag == pora_rhi.ACTION_TAG_DEATH {
+        let d = det_clamp(t * 1.4f32, 0.0f32, 1.0f32)
+        let fall = d * d
+        pose.local[EJOINT_PELVIS.to_u64()].trans.y = det_lerp(skel.joints[0].rest_local_pos.y, 0.24f32, fall)
+        pose.local[EJOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-1.42f32 * fall, 0.0f32, 0.15f32 * fall)
+    }
+}
+
+/// Zero-alloc serial Wave 9 batch evaluator driving 16-joint Motion-Matched Hero + 12-joint
+/// organic enemies through rolling-terrain 2-bone foot-locking IK and `BoneMatGpu` packing.
+pub fn eval_w9_actor_poses_batch_serial(
+    db: MotionDatabase,
+    inputs: [W9ActorAnimInput],
     mut out_bones: [pora_rhi.BoneMatGpu],
 ) -> u32 {
     if inputs.len() == 0u64 || out_bones.len() == 0u64 {
         return 0u32
     }
-    let skels: [Skeleton; 3] = [
-        Skeleton.vanguard_hero(),
-        Skeleton.blight_swarm(),
-        Skeleton.magma_brute(),
+    let skels: [Skeleton; 5] = [
+        Skeleton.wave9_hero(),
+        Skeleton.ash_stalker(),
+        Skeleton.dread_ravager(),
+        Skeleton.brimstone_colossus(),
+        Skeleton.mire_wraith(),
     ]
     let pose_buf = SkeletonPose.new(skels[0])
-    let prev_buf = SkeletonPose.new(skels[0])
     let out_cap = out_bones.len()
     let evaluated: u32 = 0u32
 
     for i in 0u64..inputs.len() {
         let inp = inputs[i]
-        let s_idx = if inp.archetype == ARCHETYPE_BLIGHT_SWARM {
-            1u64
-        } else if inp.archetype == ARCHETYPE_MAGMA_BRUTE {
-            2u64
-        } else {
-            0u64
-        }
+        let s_idx = if inp.archetype <= ARCHETYPE_MIRE_WRAITH { inp.archetype.to_u64() } else { 0u64 }
         let skel = skels[s_idx]
         let jc = skel.joint_count.to_u64()
         let base = inp.bone_offset.to_u64()
@@ -227,29 +241,24 @@ pub fn eval_actor_poses_batch_serial(
             continue
         }
 
-        let sm = AnimStateMachine {
-            current_clip: clip_from_u32(inp.current_clip),
-            prev_clip: clip_from_u32(inp.prev_clip),
-            current_time: inp.current_time,
-            prev_time: inp.prev_time,
-            blend_alpha: inp.blend_alpha,
-            blend_duration: 0.12f32,
-            speed_ratio: inp.speed_ratio,
-            aim_yaw_offset: inp.aim_yaw_offset,
-            recoil_impulse: inp.recoil_impulse,
+        if inp.archetype == ARCHETYPE_HERO {
+            let f_idx = db.best_frame_for_action_time(inp.action_tag, inp.weapon_kind, inp.speed_mps, inp.action_time, inp.stride_phase)
+            db.copy_frame_pose(f_idx, mut pose_buf)
+        } else {
+            eval_enemy_procedural_pose(skel, inp, mut pose_buf)
         }
+
         let enable_ik = (inp.flags & ACTOR_ANIM_FLAG_FOOT_IK) != 0u32
         let norm_mesh = (inp.flags & ACTOR_ANIM_FLAG_NORMALIZED_MESH) != 0u32
-
-        evaluate_actor_pose_dq(
-            skel,
-            sm,
-            pora_math.Vec3.new(inp.world_x, inp.world_y, inp.world_z),
-            inp.world_yaw,
-            enable_ik,
-            mut pose_buf,
-            mut prev_buf,
-        )
+        if enable_ik {
+            let _ = solve_terrain_foot_ik(
+                skel, mut pose_buf, inp.biome_id,
+                inp.world_x, inp.world_z, inp.world_yaw, inp.aim_yaw,
+                inp.speed_mps, inp.stride_phase,
+            )
+        } else {
+            skel.eval_fk_dq(mut pose_buf)
+        }
 
         for j in 0u64..jc {
             let m = pose_buf.skin_mats[j]
@@ -264,7 +273,6 @@ pub fn eval_actor_poses_batch_serial(
     evaluated
 }
 
-/// Exact IEEE-754 bitwise 64-bit FNV-1a checksum over `count` `BoneMatGpu` matrices.
 @overflow(wrap)
 pub fn fnv1a_bone_mats_bits(bones: [pora_rhi.BoneMatGpu], count: u64) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325u64
@@ -274,23 +282,15 @@ pub fn fnv1a_bone_mats_bits(bones: [pora_rhi.BoneMatGpu], count: u64) -> u64 {
         let r0 = std.simd.f32x4.to_array(bones[i].row0)
         let r1 = std.simd.f32x4.to_array(bones[i].row1)
         let r2 = std.simd.f32x4.to_array(bones[i].row2)
-        for k in 0u64..4u64 {
-            h = (h ^ std.f32.to_bits(r0[k]).to_u64()) * prime
-        }
-        for k in 0u64..4u64 {
-            h = (h ^ std.f32.to_bits(r1[k]).to_u64()) * prime
-        }
-        for k in 0u64..4u64 {
-            h = (h ^ std.f32.to_bits(r2[k]).to_u64()) * prime
-        }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(r0[k]).to_u64()) * prime }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(r1[k]).to_u64()) * prime }
+        for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(r2[k]).to_u64()) * prime }
     }
     h
 }
 
-/// Exact IEEE-754 bitwise 64-bit FNV-1a checksum in actor order over every valid actor's bone slice.
-/// Matches `pora_jobs_parallel_eval_actor_poses_and_ik`'s `out_stats.output_fnv64` bit-for-bit!
 @overflow(wrap)
-pub fn fnv1a_actor_bones_bits(inputs: [ActorAnimInput], bones: [pora_rhi.BoneMatGpu]) -> u64 {
+pub fn fnv1a_w9_actor_bones_bits(inputs: [W9ActorAnimInput], bones: [pora_rhi.BoneMatGpu]) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325u64
     let prime: u64 = 0x0000_0100_0000_01B3u64
     let cap = bones.len()
@@ -305,15 +305,9 @@ pub fn fnv1a_actor_bones_bits(inputs: [ActorAnimInput], bones: [pora_rhi.BoneMat
             let r0 = std.simd.f32x4.to_array(bones[base + j].row0)
             let r1 = std.simd.f32x4.to_array(bones[base + j].row1)
             let r2 = std.simd.f32x4.to_array(bones[base + j].row2)
-            for k in 0u64..4u64 {
-                h = (h ^ std.f32.to_bits(r0[k]).to_u64()) * prime
-            }
-            for k in 0u64..4u64 {
-                h = (h ^ std.f32.to_bits(r1[k]).to_u64()) * prime
-            }
-            for k in 0u64..4u64 {
-                h = (h ^ std.f32.to_bits(r2[k]).to_u64()) * prime
-            }
+            for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(r0[k]).to_u64()) * prime }
+            for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(r1[k]).to_u64()) * prime }
+            for k in 0u64..4u64 { h = (h ^ std.f32.to_bits(r2[k]).to_u64()) * prime }
         }
     }
     h

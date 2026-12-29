@@ -254,8 +254,51 @@ pub fn NanitePagePool.new() -> NanitePagePool {
     }
 }
 
+/// Zero-alloc `.ppak` namespace key isolating `AshenHighlands` (0) and `SunkenMire` (1)
+/// inside a single shared `.ppak` (`WORLD_SECTOR_COUNT = 4096 << 65536` => zero collisions!).
+@inline
+pub fn ppak_sector_key(biome_id: u32, sector_id: u32) -> u32 {
+    (biome_id << 16u32) | (sector_id & 0xFFFFu32)
+}
+
+@inline
+priv fn biome_mesh_id_for_cluster(biome_id: u8, r: u64) -> u32 {
+    let pick = r & 7u64
+    if biome_id.to_u32() == pora_math.BIOME_SUNKEN_MIRE {
+        if pick == 0u64 { pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE }
+        else if pick == 1u64 { pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE }
+        else if pick == 2u64 { pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH }
+        else if pick == 3u64 { pora_rhi.W9_MESH_ID_SWAMP_CYPRESS_TREE }
+        else if pick == 4u64 { pora_rhi.W9_MESH_ID_SWAMP_CYPRESS_TREE }
+        else if pick == 5u64 { pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR }
+        else if pick == 6u64 { pora_rhi.W9_MESH_ID_BOULDER_CLUSTER }
+        else { pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE }
+    } else {
+        if pick == 0u64 { pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE }
+        else if pick == 1u64 { pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER }
+        else if pick == 2u64 { pora_rhi.W9_MESH_ID_GNARLED_PINE_TREE }
+        else if pick == 3u64 { pora_rhi.W9_MESH_ID_GNARLED_PINE_TREE }
+        else if pick == 4u64 { pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE }
+        else if pick == 5u64 { pora_rhi.W9_MESH_ID_BOULDER_CLUSTER }
+        else if pick == 6u64 { pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH }
+        else { pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR }
+    }
+}
+
+@inline
+priv fn biome_nb_mat_for_mesh(mesh_id: u32) -> u32 {
+    if mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE { pora_rhi.NB_MAT_HIGHLAND_GRASS }
+    else if mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER || mesh_id == pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE || mesh_id == pora_rhi.W9_MESH_ID_BOULDER_CLUSTER { pora_rhi.NB_MAT_CLIFF_ROCK }
+    else if mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE { pora_rhi.NB_MAT_MUDDY_TRAIL }
+    else if mesh_id == pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE { pora_rhi.NB_MAT_MIRROR_WATER }
+    else if mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH { pora_rhi.NB_MAT_BIOLUM_OBSIDIAN }
+    else if mesh_id == pora_rhi.W9_MESH_ID_GNARLED_PINE_TREE || mesh_id == pora_rhi.W9_MESH_ID_SWAMP_CYPRESS_TREE { pora_rhi.NB_MAT_GNARLED_BARK }
+    else if mesh_id == pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH { pora_rhi.NB_MAT_CAMPFIRE_EMBER }
+    else { pora_rhi.NB_MAT_MOSSY_RUIN_STONE }
+}
+
 /// Deterministically synthesizes a sector's LOD 0 or LOD 1 `NaniteClusterGpu` records into
-/// `out_clusters` (sector-local coordinates relative to sector SW corner, 0 heap allocations!).
+/// `out_clusters` grounded on `pora_math.terrain_height` using Wave 9 `W9_MESH_ID_*` & `NB_MAT_*`.
 priv fn build_sector_page_clusters(
     meta: NaniteSectorMeta,
     sector_id: u32,
@@ -268,6 +311,8 @@ priv fn build_sector_page_clusters(
     } else {
         std.num.min(meta.lod1_cluster_count.to_u64(), NANITE_CLUSTERS_PER_PAGE)
     }
+    let sec_x0 = (-WORLD_HALF_EXTENT_F64 + meta.sx.to_f64() * WORLD_SECTOR_SIZE_F64).to_f32()
+    let sec_z0 = (-WORLD_HALF_EXTENT_F64 + meta.sz.to_f64() * WORLD_SECTOR_SIZE_F64).to_f32()
     let rng = pora_math.Rng.new(meta.sector_seed ^ lod_level.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
     let self_err = if lod_level == NANITE_LOD_LEAF { NANITE_LOD0_ERR_M } else { NANITE_LOD1_ERR_M }
     let parent_err = if lod_level == NANITE_LOD_LEAF { NANITE_LOD1_ERR_M } else { NANITE_SECTOR_ROOT_ERR_M }
@@ -278,8 +323,7 @@ priv fn build_sector_page_clusters(
             rng.next_f32() * (WORLD_SECTOR_SIZE_M - 16.0f32) + 8.0f32
         } else {
             let gx = (i & 3u64).to_f32()
-            let gz = (i >> 2u64).to_f32()
-            32.0f32 + gx * 64.0f32 + (rng.next_f32() - 0.5f32) * 16.0f32 + gz * 0.0f32
+            32.0f32 + gx * 64.0f32 + (rng.next_f32() - 0.5f32) * 16.0f32
         }
         let lz: f32 = if lod_level == NANITE_LOD_LEAF {
             rng.next_f32() * (WORLD_SECTOR_SIZE_M - 16.0f32) + 8.0f32
@@ -287,6 +331,7 @@ priv fn build_sector_page_clusters(
             let gz = (i >> 2u64).to_f32()
             64.0f32 + gz * 128.0f32 + (rng.next_f32() - 0.5f32) * 16.0f32
         }
+        let ly = pora_math.terrain_height(meta.biome_id.to_u32(), sec_x0 + lx, sec_z0 + lz)
         let rad = if lod_level == NANITE_LOD_LEAF {
             6.0f32 + rng.next_f32() * 10.0f32
         } else {
@@ -294,23 +339,23 @@ priv fn build_sector_page_clusters(
         }
         let parent_rad = if lod_level == NANITE_LOD_LEAF { NANITE_LOD1_RADIUS_M } else { NANITE_SECTOR_RADIUS_M }
         let tris = if lod_level == NANITE_LOD_LEAF {
-            72u32 + (rng.next_u64() % 52u64).to_u32() // 72..123 tris (<= 124 hw limit!)
+            72u32 + (rng.next_u64() % 52u64).to_u32()
         } else {
-            88u32 + (rng.next_u64() % 36u64).to_u32() // 88..123 tris
+            88u32 + (rng.next_u64() % 36u64).to_u32()
         }
         let verts = std.num.min(64u32, (tris / 2u32) + 12u32)
-        let mesh_id = (rng.next_u64() % 17u64).to_u32()
-        let mat_id = (meta.biome_id.to_u32() + (i.to_u32() & 3u32)) % 6u32
+        let mesh_id = biome_mesh_id_for_cluster(meta.biome_id, rng.next_u64())
+        let mat_id = biome_nb_mat_for_mesh(mesh_id)
         out_clusters[i] = pora_rhi.NaniteClusterGpu {
-            cull_sphere: std.simd.f32x4.from_array([lx, meta.elevation_m, lz, rad]),
+            cull_sphere: std.simd.f32x4.from_array([lx, ly, lz, rad]),
             cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, -0.5f32]),
-            lod_sphere_err: std.simd.f32x4.from_array([lx, meta.elevation_m, lz, self_err]),
+            lod_sphere_err: std.simd.f32x4.from_array([lx, ly, lz, self_err]),
             parent_sphere_err: std.simd.f32x4.from_array([128.0f32, meta.elevation_m, 128.0f32, parent_err]),
             first_vertex: i.to_u32() * 64u32,
             first_tri: i.to_u32() * 124u32,
             counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(tris, verts, lod_level.to_u32(), page_slot & 0xFFFu32),
             radii_f16_packed: pora_rhi.pack_f16_ceil_u16(rad) | (pora_rhi.pack_f16_ceil_u16(parent_rad) << 16u32),
-            group_id: (sector_id << 4u32) | (i.to_u32() / 4u32),
+            group_id: (ppak_sector_key(meta.biome_id.to_u32(), sector_id) << 4u32) | (i.to_u32() / 4u32),
             material_slot_tag: mat_id,
             mesh_id,
             cluster_flags: c_flags,
@@ -319,8 +364,8 @@ priv fn build_sector_page_clusters(
     count
 }
 
-/// Loads one 4096B `.ppak` Nanite Cluster Page directly from a caller-provided `.ppak` image
-/// into resident slot `slot` with 0 heap allocations and full FNV-1a verification!
+/// Loads one biome-namespaced 4096B `.ppak` Nanite Cluster Page directly from a caller-provided
+/// `.ppak` image into resident slot `slot` with 0 heap allocations and full FNV-1a verification!
 pub fn NanitePagePool.load_page_from_ppak_into_slot(
     mut pool: NanitePagePool,
     reader: pora_io.PpakReader,
@@ -332,12 +377,28 @@ pub fn NanitePagePool.load_page_from_ppak_into_slot(
     priority_px: f32,
     is_prefetch: bool,
 ) -> bool fails { pora_io.PpakError } {
+    pool.load_biome_page_from_ppak_into_slot(reader, pack_bytes, pora_math.BIOME_ASHEN_HIGHLANDS, sector_id, lod_level, slot, tick, priority_px, is_prefetch)?
+}
+
+pub fn NanitePagePool.load_biome_page_from_ppak_into_slot(
+    mut pool: NanitePagePool,
+    reader: pora_io.PpakReader,
+    pack_bytes: [u8],
+    biome_id: u32,
+    sector_id: u32,
+    lod_level: u8,
+    slot: u64,
+    tick: u32,
+    priority_px: f32,
+    is_prefetch: bool,
+) -> bool fails { pora_io.PpakError } {
     if slot >= NANITE_MAX_RESIDENT_PAGES { return false }
     let base = slot * NANITE_CLUSTERS_PER_PAGE
+    let key = ppak_sector_key(biome_id, sector_id)
     let hdr = pora_io.read_nanite_page_from_ppak_into(
         reader,
         pack_bytes,
-        sector_id,
+        key,
         lod_level,
         mut pool.staging_page_4k.slice_mut(0u64, pora_io.NANITE_PAGE_BYTES),
         mut pool.cluster_storage.slice_mut(base, base + NANITE_CLUSTERS_PER_PAGE),
@@ -350,13 +411,13 @@ pub fn NanitePagePool.load_page_from_ppak_into_slot(
         prefetched: is_prefetch,
         lod_level: hdr.lod_level,
         biome_id: hdr.biome_id,
-        sector_id: hdr.sector_id,
+        sector_id,
         cluster_count: hdr.cluster_count,
         pad0: 0u16,
         last_touch_tick: tick,
         last_priority_px: priority_px,
         page_fnv64: hdr.page_fnv64,
-        asset_id: pora_io.nanite_page_asset_id(sector_id, lod_level),
+        asset_id: pora_io.nanite_page_asset_id(key, lod_level),
     }
     pool.total_pages_loaded += 1u64
     pool.total_ppak_bytes_decoded += pora_io.NANITE_PAGE_BYTES
@@ -366,8 +427,7 @@ pub fn NanitePagePool.load_page_from_ppak_into_slot(
     true
 }
 
-/// Zero-alloc `.ppak` 4096B page materializer + decoder into `slot`: exercises the exact 4096B
-/// `encode_nanite_cluster_page_into` -> `decode_nanite_cluster_page_into` NVMe page codec + FNV-1a!
+/// Zero-alloc `.ppak` 4096B page materializer + decoder into `slot`.
 priv fn load_synthesized_ppak_page_into_slot(
     mut pool: NanitePagePool,
     meta: NaniteSectorMeta,
@@ -379,6 +439,7 @@ priv fn load_synthesized_ppak_page_into_slot(
     is_prefetch: bool,
 ) -> bool {
     if slot >= NANITE_MAX_RESIDENT_PAGES { return false }
+    let key = ppak_sector_key(meta.biome_id.to_u32(), sector_id)
     let n = build_sector_page_clusters(
         meta,
         sector_id,
@@ -388,7 +449,7 @@ priv fn load_synthesized_ppak_page_into_slot(
     )
     let enc_res = try pora_io.encode_nanite_cluster_page_into(
         slot.to_u32(),
-        sector_id,
+        key,
         lod_level,
         meta.biome_id,
         pool.scratch_clusters.view_of()[0u64..n],
@@ -414,13 +475,13 @@ priv fn load_synthesized_ppak_page_into_slot(
         prefetched: is_prefetch,
         lod_level: hdr.lod_level,
         biome_id: hdr.biome_id,
-        sector_id: hdr.sector_id,
+        sector_id,
         cluster_count: hdr.cluster_count,
         pad0: 0u16,
         last_touch_tick: tick,
         last_priority_px: priority_px,
         page_fnv64: hdr.page_fnv64,
-        asset_id: pora_io.nanite_page_asset_id(sector_id, lod_level),
+        asset_id: pora_io.nanite_page_asset_id(key, lod_level),
     }
     pool.total_pages_loaded += 1u64
     pool.total_ppak_bytes_decoded += pora_io.NANITE_PAGE_BYTES
@@ -431,8 +492,9 @@ priv fn load_synthesized_ppak_page_into_slot(
 }
 
 /// Complete 64-bit Large-World (`16 km × 16 km`, `100,000+` logical props) Unified Nanite Cluster
-/// Page Streamer (`@budget(max_heap_allocs: 0)` on `tick`, ZERO discrete HLOD rings!).
+/// Page Streamer (`@budget(max_heap_allocs: 0)` on `tick` and `tick_with_ppak`).
 pub struct NaniteWorldStreamer {
+    pub biome_id: u32
     pub world_seed: u64
     pub total_logical_props: u64
     pub tick_counter: u32
@@ -442,15 +504,13 @@ pub struct NaniteWorldStreamer {
     pub macro_roots: Vec<NaniteMacroRoot>
     pub sectors: Vec<NaniteSectorMeta>
     pub page_pool: NanitePagePool
-    /// Fixed pre-allocated visible Nanite cluster draw output (`<= NANITE_MAX_VISIBLE_CLUSTERS`).
     pub visible_clusters: Vec<NaniteWorldDrawCluster>
     pub visible_cluster_count: u32
+    pub ppak_live_hits: u64
+    pub ppak_synth_fallbacks: u64
 }
 
-/// Builds the full deterministic `16 km × 16 km` (`268.4 km²`) Nanite Cluster DAG world with
-/// `100,000+` logical props (`~114,688` props), 256 always-resident macro roots, 4,096 sector roots,
-/// and a pre-allocated 96-page (384 KiB) 4096B NVMe `.ppak` `NanitePagePool`.
-pub fn NaniteWorldStreamer.new(world_seed: u64) -> NaniteWorldStreamer {
+pub fn NaniteWorldStreamer.new_for_biome(biome_id: u32, world_seed: u64) -> NaniteWorldStreamer {
     let sectors = Vec.with_capacity<NaniteSectorMeta>(WORLD_SECTOR_COUNT)
     let macro_roots = Vec.with_capacity<NaniteMacroRoot>(WORLD_MACRO_COUNT)
     let total_props: u64 = 0u64
@@ -458,14 +518,12 @@ pub fn NaniteWorldStreamer.new(world_seed: u64) -> NaniteWorldStreamer {
     for sz in 0u32..WORLD_GRID_DIM {
         for sx in 0u32..WORLD_GRID_DIM {
             let sid = sz * WORLD_GRID_DIM + sx
-            let sseed = splitmix64(world_seed ^ sid.to_u64().wrapping_mul(0x517C_C1B7_2722_0A95u64))
-            // 25..31 sub-pixel leaf clusters/props per sector => ~114,688 logical props across 4,096 sectors!
+            let sseed = splitmix64(world_seed ^ (ppak_sector_key(biome_id, sid)).to_u64().wrapping_mul(0x517C_C1B7_2722_0A95u64))
             let leaves = 25u16 + (sseed & 7u64).to_u16()
             let leaves_clamped = if leaves > 31u16 { 31u16 } else { leaves }
             let lod1_n = 8u16
-            let biome = ((sx >> 4u32) ^ (sz >> 4u32)) & 1u32
-            let elev_u = ((sseed >> 16u64) & 0xFFu64).to_f32()
-            let elev_m = (elev_u / 255.0f32) * 18.0f32 - 2.0f32
+            let (wx, wz) = sector_center_f64(sx, sz)
+            let elev_m = pora_math.terrain_height(biome_id, wx.to_f32(), wz.to_f32())
 
             total_props += leaves_clamped.to_u64()
             sectors.push(NaniteSectorMeta {
@@ -475,7 +533,7 @@ pub fn NaniteWorldStreamer.new(world_seed: u64) -> NaniteWorldStreamer {
                 lod1_cluster_count: lod1_n,
                 resident_slot_lod0: NANITE_SLOT_NONE,
                 resident_slot_lod1: NANITE_SLOT_NONE,
-                biome_id: biome.to_u8(),
+                biome_id: biome_id.to_u8(),
                 prefetched_mask: 0u8,
                 elevation_m: elev_m,
                 sector_seed: sseed,
@@ -487,26 +545,26 @@ pub fn NaniteWorldStreamer.new(world_seed: u64) -> NaniteWorldStreamer {
     for mz in 0u32..WORLD_MACRO_DIM {
         for mx in 0u32..WORLD_MACRO_DIM {
             let mid = mz * WORLD_MACRO_DIM + mx
-            let mseed = splitmix64(world_seed ^ (mid.to_u64() + 0xA5A5_0001u64))
+            let mseed = splitmix64(world_seed ^ ((ppak_sector_key(biome_id, mid)).to_u64() + 0xA5A5_0001u64))
             let (wx, wz) = macro_center_f64(mx, mz)
-            let biome = ((mx >> 2u32) ^ (mz >> 2u32)) & 1u32
-            let elev_m = (((mseed >> 8u64) & 0xFFu64).to_f32() / 255.0f32) * 24.0f32
+            let elev_m = pora_math.terrain_height(biome_id, wx.to_f32(), wz.to_f32())
             let tris = 96u16 + (mseed & 0x1Fu64).to_u16()
             macro_roots.push(NaniteMacroRoot {
                 mx: mx.to_u16(),
                 mz: mz.to_u16(),
-                biome_id: biome.to_u8(),
+                biome_id: biome_id.to_u8(),
                 pad0: 0u8,
                 tri_count: tris,
                 pos: WorldPos64.from_f64(wx, elev_m.to_f64(), wz),
                 bound_radius_m: NANITE_MACRO_RADIUS_M,
                 self_error_m: NANITE_MACRO_ROOT_ERR_M,
-                page_asset_id: pora_io.nanite_page_asset_id(mid, NANITE_LOD_MACRO_ROOT),
+                page_asset_id: pora_io.nanite_page_asset_id(ppak_sector_key(biome_id, mid), NANITE_LOD_MACRO_ROOT),
             })
         }
     }
 
     NaniteWorldStreamer {
+        biome_id,
         world_seed,
         total_logical_props: total_props,
         tick_counter: 0u32,
@@ -518,7 +576,13 @@ pub fn NaniteWorldStreamer.new(world_seed: u64) -> NaniteWorldStreamer {
         page_pool: NanitePagePool.new(),
         visible_clusters: Vec.filled<NaniteWorldDrawCluster>(NANITE_MAX_VISIBLE_CLUSTERS, NaniteWorldDrawCluster.zeroed()),
         visible_cluster_count: 0u32,
+        ppak_live_hits: 0u64,
+        ppak_synth_fallbacks: 0u64,
     }
+}
+
+pub fn NaniteWorldStreamer.new(world_seed: u64) -> NaniteWorldStreamer {
+    NaniteWorldStreamer.new_for_biome(pora_math.BIOME_ASHEN_HIGHLANDS, world_seed)
 }
 
 /// Configures screen-space error target (`px`) and perspective projection scale (`H / (2*tan(fov/2))`).
@@ -544,6 +608,7 @@ pub fn NaniteWorldStreamer.cook_sectors_ppak(
         let sid = sector_ids[i]
         if sid.to_u64() >= s.sectors.len() { continue }
         let meta = s.sectors[sid.to_u64()]
+        let key = ppak_sector_key(meta.biome_id.to_u32(), sid)
         for lod_i in 0u32..2u32 {
             let lod = lod_i.to_u8()
             let nc = build_sector_page_clusters(
@@ -556,13 +621,13 @@ pub fn NaniteWorldStreamer.cook_sectors_ppak(
             let p_off = p_idx * pora_io.NANITE_PAGE_BYTES
             let _ = pora_io.encode_nanite_cluster_page_into(
                 p_idx.to_u32(),
-                sid,
+                key,
                 lod,
                 meta.biome_id,
                 scratch.view_of()[0u64..nc],
                 mut pages_4k.slice_mut(p_off, p_off + pora_io.NANITE_PAGE_BYTES),
             )?
-            asset_ids.push(pora_io.nanite_page_asset_id(sid, lod))
+            asset_ids.push(pora_io.nanite_page_asset_id(key, lod))
             p_idx += 1u64
         }
     }
@@ -790,13 +855,18 @@ pub fn NaniteWorldStreamer.tick(
             ((mdx * fx + mdz * fz) / mdist) >= 0.10f32
         }
 
+        let root_mesh = if mr.biome_id.to_u32() == pora_math.BIOME_SUNKEN_MIRE {
+            pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE.to_u16()
+        } else {
+            pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER.to_u16()
+        }
         // Case A: Macro root already satisfies `error_px <= target_error_px` for both camera & prefetch!
         if macro_err_px <= tau_px && pred_macro_err_px <= tau_px {
             if in_frustum {
                 let rel = s.origin.to_render_pos(mr.pos)
                 if emit_world_cluster(
                     mut s, rel, mr.bound_radius_m, macro_err_px, mi.to_u32(), NANITE_SLOT_NONE, 0u16,
-                    mr.tri_count, 8u16, NANITE_LOD_MACRO_ROOT, mr.biome_id, mut checksum,
+                    mr.tri_count, root_mesh, NANITE_LOD_MACRO_ROOT, mr.biome_id, mut checksum,
                 ) {
                     lod3_cnt += 1u32
                     total_tris += mr.tri_count.to_u32()
@@ -925,9 +995,14 @@ pub fn NaniteWorldStreamer.tick(
                 let swp = WorldPos64.from_f64(swx, meta.elevation_m.to_f64(), swz)
                 let rel = s.origin.to_render_pos(swp)
                 let tris2 = 96u16
+                let sec_mesh = if meta.biome_id.to_u32() == pora_math.BIOME_SUNKEN_MIRE {
+                    pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE.to_u16()
+                } else {
+                    pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE.to_u16()
+                }
                 if emit_world_cluster(
                     mut s, rel, NANITE_SECTOR_RADIUS_M, err_lod2_cam, sid, NANITE_SLOT_NONE, 0u16,
-                    tris2, 7u16, NANITE_LOD_SECTOR_ROOT, meta.biome_id, mut checksum,
+                    tris2, sec_mesh, NANITE_LOD_SECTOR_ROOT, meta.biome_id, mut checksum,
                 ) {
                     lod2_cnt += 1u32
                     total_tris += tris2.to_u32()
@@ -984,4 +1059,149 @@ pub fn NaniteWorldStreamer.tick(
         max_drawn_error_px: max_err_px,
         draw_checksum: checksum,
     }
+}
+
+/// Live `.ppak`-backed zero-alloc tick: attempts O(1) biome-namespaced `(biome_id << 16) | sid`
+/// page reads from `reader` + `pack_bytes` with FNV-1a verification, falling back cleanly to
+/// synthesized terrain-grounded pages for sectors outside the packed window.
+pub fn NaniteWorldStreamer.tick_with_ppak(
+    mut s: NaniteWorldStreamer,
+    reader: pora_io.PpakReader,
+    pack_bytes: [u8],
+    cam_pos: WorldPos64,
+    cam_vel: pora_math.Vec3,
+    cam_fwd_xz: pora_math.Vec2,
+    dt_s: f32,
+) -> NaniteWorldTickStats {
+    let _ = dt_s
+    let saved_tick = s.tick_counter
+    let st = s.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    // Reload any newly populated slots that exist inside the caller-provided `.ppak` archive!
+    let tick = saved_tick + 1u32
+    for slot in 0u64..NANITE_MAX_RESIDENT_PAGES {
+        let info = s.page_pool.slots[slot]
+        if !info.occupied || info.last_touch_tick != tick { continue }
+        let res = try s.page_pool.load_biome_page_from_ppak_into_slot(
+            reader, pack_bytes, s.biome_id, info.sector_id, info.lod_level,
+            slot, tick, info.last_priority_px, info.prefetched,
+        )
+        if res is .Ok(ok) && ok {
+            s.ppak_live_hits += 1u64
+        } else {
+            s.ppak_synth_fallbacks += 1u64
+        }
+    }
+    st
+}
+
+// =============================================================================
+// Wave 9 Zero-Alloc Multi-Biome Open-World Location Bank (`.ppak` Isolated!)
+// =============================================================================
+
+pub struct WorldLocationBank {
+    pub active_biome: u32
+    pub swap_count: u32
+    pub world_seed: u64
+    pub highlands: NaniteWorldStreamer
+    pub mire: NaniteWorldStreamer
+}
+
+pub fn WorldLocationBank.new(world_seed: u64) -> WorldLocationBank {
+    WorldLocationBank {
+        active_biome: pora_math.BIOME_ASHEN_HIGHLANDS,
+        swap_count: 0u32,
+        world_seed,
+        highlands: NaniteWorldStreamer.new_for_biome(pora_math.BIOME_ASHEN_HIGHLANDS, world_seed),
+        mire: NaniteWorldStreamer.new_for_biome(pora_math.BIOME_SUNKEN_MIRE, world_seed),
+    }
+}
+
+/// Switches the active `16 km × 16 km` Nanite world location completely in-place (0 heap allocs!).
+pub fn WorldLocationBank.swap_location_zero_alloc(mut bank: WorldLocationBank, next_biome_id: u32) {
+    bank.active_biome = if next_biome_id == pora_math.BIOME_SUNKEN_MIRE {
+        pora_math.BIOME_SUNKEN_MIRE
+    } else {
+        pora_math.BIOME_ASHEN_HIGHLANDS
+    }
+    bank.swap_count += 1u32
+}
+
+pub fn WorldLocationBank.tick(
+    mut bank: WorldLocationBank,
+    cam_pos: WorldPos64,
+    cam_vel: pora_math.Vec3,
+    cam_fwd_xz: pora_math.Vec2,
+    dt_s: f32,
+) -> NaniteWorldTickStats {
+    if bank.active_biome == pora_math.BIOME_SUNKEN_MIRE {
+        bank.mire.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    } else {
+        bank.highlands.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    }
+}
+
+pub fn WorldLocationBank.tick_with_ppak(
+    mut bank: WorldLocationBank,
+    reader: pora_io.PpakReader,
+    pack_bytes: [u8],
+    cam_pos: WorldPos64,
+    cam_vel: pora_math.Vec3,
+    cam_fwd_xz: pora_math.Vec2,
+    dt_s: f32,
+) -> NaniteWorldTickStats {
+    if bank.active_biome == pora_math.BIOME_SUNKEN_MIRE {
+        bank.mire.tick_with_ppak(reader, pack_bytes, cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    } else {
+        bank.highlands.tick_with_ppak(reader, pack_bytes, cam_pos, cam_vel, cam_fwd_xz, dt_s)
+    }
+}
+
+/// Cooks BOTH `AshenHighlands` (`biome=0`) and `SunkenMire` (`biome=1`) sectors into ONE shared
+/// 4096B-LBA-aligned `.ppak` archive with zero key collisions via `(biome_id << 16) | sector_id`!
+pub fn WorldLocationBank.cook_shared_ppak(
+    bank: WorldLocationBank,
+    highlands_sectors: [u32],
+    mire_sectors: [u32],
+    compress: bool,
+) -> Vec<u8> fails { pora_io.PpakError } {
+    let total_pages = (highlands_sectors.len() + mire_sectors.len()) * 2u64
+    let asset_ids = Vec.with_capacity<u64>(total_pages)
+    let pages_4k = Vec.filled<u8>(total_pages * pora_io.NANITE_PAGE_BYTES, 0u8)
+    let scratch = Vec.filled<pora_rhi.NaniteClusterGpu>(NANITE_CLUSTERS_PER_PAGE, pora_io.zero_nanite_cluster_gpu())
+    let p_idx: u64 = 0u64
+
+    for i in 0u64..highlands_sectors.len() {
+        let sid = highlands_sectors[i]
+        if sid.to_u64() >= bank.highlands.sectors.len() { continue }
+        let meta = bank.highlands.sectors[sid.to_u64()]
+        let key = ppak_sector_key(pora_math.BIOME_ASHEN_HIGHLANDS, sid)
+        for lod_i in 0u32..2u32 {
+            let lod = lod_i.to_u8()
+            let nc = build_sector_page_clusters(meta, sid, lod, p_idx.to_u32(), mut scratch.slice_mut(0u64, NANITE_CLUSTERS_PER_PAGE))
+            let p_off = p_idx * pora_io.NANITE_PAGE_BYTES
+            let _ = pora_io.encode_nanite_cluster_page_into(p_idx.to_u32(), key, lod, meta.biome_id, scratch.view_of()[0u64..nc], mut pages_4k.slice_mut(p_off, p_off + pora_io.NANITE_PAGE_BYTES))?
+            asset_ids.push(pora_io.nanite_page_asset_id(key, lod))
+            p_idx += 1u64
+        }
+    }
+    for i in 0u64..mire_sectors.len() {
+        let sid = mire_sectors[i]
+        if sid.to_u64() >= bank.mire.sectors.len() { continue }
+        let meta = bank.mire.sectors[sid.to_u64()]
+        let key = ppak_sector_key(pora_math.BIOME_SUNKEN_MIRE, sid)
+        for lod_i in 0u32..2u32 {
+            let lod = lod_i.to_u8()
+            let nc = build_sector_page_clusters(meta, sid, lod, p_idx.to_u32(), mut scratch.slice_mut(0u64, NANITE_CLUSTERS_PER_PAGE))
+            let p_off = p_idx * pora_io.NANITE_PAGE_BYTES
+            let _ = pora_io.encode_nanite_cluster_page_into(p_idx.to_u32(), key, lod, meta.biome_id, scratch.view_of()[0u64..nc], mut pages_4k.slice_mut(p_off, p_off + pora_io.NANITE_PAGE_BYTES))?
+            asset_ids.push(pora_io.nanite_page_asset_id(key, lod))
+            p_idx += 1u64
+        }
+    }
+
+    pora_io.pack_nanite_pages_to_ppak(
+        asset_ids.view_of(),
+        pages_4k.view_of()[0u64..(p_idx * pora_io.NANITE_PAGE_BYTES)],
+        compress,
+    )?
 }
