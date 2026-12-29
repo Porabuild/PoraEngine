@@ -9,12 +9,12 @@ test "web bridge exports step, extract POD buffers, and report HUD stats cleanly
 
     let ubuf = Vec.filled<f32>(48u64, 0.0f32)
     let ibuf = Vec.filled<f32>(2048u64 * 16u64, 0.0f32)
-    let lbuf = Vec.filled<f32>(64u64 * 8u64, 0.0f32)
+    let lbuf = Vec.filled<f32>(256u64 * 8u64, 0.0f32)
     let stats = Vec.filled<u32>(8u64, 0u32)
 
     assert pora_web.pora_web_copy_uniforms(h, mut ubuf.slice_mut(0u64, 48u64)) == 48u32
     assert pora_web.pora_web_copy_instances(h, mut ibuf.slice_mut(0u64, 2048u64 * 16u64)) == inst_n
-    assert pora_web.pora_web_copy_lights(h, mut lbuf.slice_mut(0u64, 64u64 * 8u64)) >= 5u32
+    assert pora_web.pora_web_copy_lights(h, mut lbuf.slice_mut(0u64, 256u64 * 8u64)) >= 5u32
     assert pora_web.pora_web_hud_stats(h, mut stats.slice_mut(0u64, 8u64)) == 8u32
     assert stats[4] == 64u32
     assert pora_web.pora_web_destroy(h) == 1u32

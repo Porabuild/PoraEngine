@@ -36,11 +36,12 @@ test -s shaders/pora_mega_geometry_abi.h
 echo "=== 5. State-preserving live hot-reload (blood build --dev --emit dylib --state-type) ==="
 ./out/pora reload 30
 
-echo "=== 6. Native GPU 1080p renders, live window + spatial audio (pora play) & uidiff motion QA ==="
+echo "=== 6. Native GPU 1080p renders (Beauty, Normals, Lights, Clusters), live window + spatial audio (pora play) & uidiff motion QA ==="
 if [ "$(uname -s)" = "Darwin" ]; then
   ./out/pora render out/arena_1080p_beauty.png 1920 1080 beauty 120 metal
   ./out/pora render out/arena_1080p_normals.png 1920 1080 normals 120 metal
   ./out/pora render out/arena_1080p_lights.png 1920 1080 lights 120 metal
+  ./out/pora render out/arena_1080p_clusters.png 1920 1080 clusters 120 metal
   ./out/pora sequence out/motion 8 1280 720
   ./out/pora play 1280 720 6
 
@@ -53,14 +54,15 @@ elif [ "$(uname -s)" = "Linux" ]; then
   ./out/pora render out/arena_1080p_vulkan_beauty.png 1920 1080 beauty 90 vulkan || echo "Vulkan headless device unavailable on this host"
 fi
 
-echo "=== 7. Native MCP JSON-RPC 2.0 stdio smoke test (incl. live pora_reload gen 1 -> gen 2) ==="
-printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+echo "=== 7. Native MCP JSON-RPC 2.0 stdio smoke test (incl. live pora_reload & pora_streaming_stats) ==="
+printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pora_scene_lint","arguments":{}}}' \
   '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pora_playtest","arguments":{"ticks":120,"enemies":180}}}' \
   '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pora_reload","arguments":{"ticks":20,"rebuild":true}}}' \
   '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"pora_reload","arguments":{"ticks":25,"rebuild":true}}}' \
+  '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"pora_streaming_stats","arguments":{"ticks":60}}}' \
   | ./out/pora mcp
 
 echo "=== 8. Browser WASM32 cdylib build & live Bun execution + WebAudio cue benchmark ==="
@@ -74,7 +76,7 @@ if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
 const game = ex.pora_web_create(2026, 260);
 const uPtr = ex.blood_alloc(48 * 4, 16) >>> 0;
 const iPtr = ex.blood_alloc(1536 * 16 * 4, 16) >>> 0;
-const lPtr = ex.blood_alloc(64 * 8 * 4, 16) >>> 0;
+const lPtr = ex.blood_alloc(256 * 8 * 4, 16) >>> 0;
 const sPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
 const aPtr = ex.blood_alloc(64 * 4 * 4, 16) >>> 0;
 const t0 = performance.now();
@@ -86,7 +88,7 @@ for (let i = 0; i < 300; i++) {
 const ms = performance.now() - t0;
 const uLen = ex.pora_web_copy_uniforms(game, uPtr, 48) >>> 0;
 const iLen = ex.pora_web_copy_instances(game, iPtr, 1536 * 16) >>> 0;
-const lLen = ex.pora_web_copy_lights(game, lPtr, 64 * 8) >>> 0;
+const lLen = ex.pora_web_copy_lights(game, lPtr, 256 * 8) >>> 0;
 ex.pora_web_hud_stats(game, sPtr, 8);
 const stats = new Uint32Array(ex.memory.buffer, sPtr, 8);
 if (uLen !== 48 || iLen < 200 || lLen < 5 || stats[1] === 0 || totalAudioCues === 0) process.exit(1);
@@ -95,8 +97,9 @@ ex.pora_web_destroy(game);
 '
 
 if [ "$(uname -s)" = "Darwin" ] && command -v node >/dev/null 2>&1 && command -v uidiff >/dev/null 2>&1; then
-  echo "=== 9. Playwright Browser WebGPU 1080p vs macOS Metal 1080p uidiff parity gate ==="
+  echo "=== 9. Playwright Browser WebGPU 1080p vs macOS Metal 1080p uidiff parity gate (Beauty & Clusters) ==="
   node scripts/verify_webgpu_parity.mjs
+  PORA_PARITY_MODE=5 node scripts/verify_webgpu_parity.mjs
 fi
 
-echo "=== ALL PORA ENGINE WAVE 2 CHECKS PASSED ==="
+echo "=== ALL PORA ENGINE WAVE 3 CHECKS PASSED ==="

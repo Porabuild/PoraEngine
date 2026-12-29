@@ -8,6 +8,7 @@ priv fn diag_mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
     else if m == 2u32 { .WorldNormals }
     else if m == 3u32 { .Depth }
     else if m == 4u32 { .LightHeatmap }
+    else if m == 5u32 { .ClusterHeatmap }
     else { .Beauty }
 }
 
@@ -21,7 +22,7 @@ pub fn run_play_json(
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
             let activate = max_frames == 0u64
-            let title = "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-5 Diag | R Hot-Reload | Esc Quit]"
+            let title = "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-6 Diag | R Hot-Reload | Esc Quit]"
             let win_res = try pora_metal.MetalWindow.open(width, height, title, activate)
             match move win_res {
                 .Err(err) => "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"

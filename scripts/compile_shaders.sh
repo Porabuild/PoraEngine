@@ -56,5 +56,24 @@ else
   echo "  -> HLSL SM 6.6 emitted (install DXC / Windows SDK for offline .dxil)"
 fi
 
+# 5. Mega Geometry Compute & V-Buffer Shaders (`shaders/mega_geometry.slang` -> 4 targets)
+MEGA_SRC="shaders/mega_geometry.slang"
+if [ -f "$MEGA_SRC" ]; then
+  "$SLANGC" "$MEGA_SRC" -target spirv -profile spirv_1_6 -emit-spirv-directly \
+    -entry mega_cull_cs -entry megalights_restir_cs -entry xpbd_cloth_cs \
+    -entry mega_vbuf_vs -entry mega_vbuf_fs -o "$OUT_DIR/mega_geometry.spv"
+  "$SLANGC" "$MEGA_SRC" -target metal \
+    -entry mega_cull_cs -entry megalights_restir_cs -entry xpbd_cloth_cs \
+    -entry mega_vbuf_vs -entry mega_vbuf_fs -o "$OUT_DIR/mega_geometry.slang.metal"
+  "$SLANGC" "$MEGA_SRC" -target wgsl \
+    -entry mega_cull_cs -entry megalights_restir_cs -entry xpbd_cloth_cs \
+    -entry mega_vbuf_vs -entry mega_vbuf_fs -o "$OUT_DIR/mega_geometry.slang.wgsl"
+  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry mega_cull_cs -o "$OUT_DIR/mega_cull_cs.hlsl"
+  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry megalights_restir_cs -o "$OUT_DIR/megalights_restir_cs.hlsl"
+  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry xpbd_cloth_cs -o "$OUT_DIR/xpbd_cloth_cs.hlsl"
+  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry mega_vbuf_vs -o "$OUT_DIR/mega_vbuf_vs.hlsl"
+  "$SLANGC" "$MEGA_SRC" -target hlsl -profile sm_6_6 -entry mega_vbuf_fs -o "$OUT_DIR/mega_vbuf_fs.hlsl"
+fi
+
 ls -lh "$OUT_DIR"
 echo "=== Slang 4-target compilation PASSED ==="

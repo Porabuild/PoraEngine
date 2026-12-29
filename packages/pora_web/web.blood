@@ -7,6 +7,7 @@ priv fn mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
     else if m == 2u32 { .WorldNormals }
     else if m == 3u32 { .Depth }
     else if m == 4u32 { .LightHeatmap }
+    else if m == 5u32 { .ClusterHeatmap }
     else { .Beauty }
 }
 

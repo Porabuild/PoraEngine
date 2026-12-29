@@ -48,3 +48,34 @@ test "raycast hits closest body accurately" {
         assert false
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn step_cloth_zero_alloc(mut b: pora_physics.XpbdClothBanner, time_s: f32) {
+    b.step(1.0f32 / 60.0f32, time_s)
+}
+
+test "xpbd_cloth_banner_zero_alloc_wind_flutter_and_stability" {
+    let b = pora_physics.XpbdClothBanner.new(
+        pora_math.Vec3.new(0.0f32, 4.0f32, 0.0f32),
+        0.0f32,
+        0.75f32,
+        1.8f32,
+        3u32,
+        6u32,
+        0.5f32,
+    )
+    let top0 = b.particles[0].pos
+    let bot0 = b.particles[b.particles.len() - 1u64].pos
+
+    for t in 0..90u64 {
+        step_cloth_zero_alloc(mut b, t.to_f32() * (1.0f32 / 60.0f32))
+    }
+
+    // Top row stays strictly pinned, bottom row flutters smoothly under wind without blowing up
+    let top1 = b.particles[0].pos
+    let bot1 = b.particles[b.particles.len() - 1u64].pos
+    assert(top1.sub(top0).len() < 1.0e-5f32)
+    assert(bot1.sub(bot0).len() > 0.15f32)
+    assert(std.f32.is_finite(bot1.x) && std.f32.is_finite(bot1.y) && std.f32.is_finite(bot1.z))
+    assert(b.max_stretch_ratio() < 0.08f32)
+}

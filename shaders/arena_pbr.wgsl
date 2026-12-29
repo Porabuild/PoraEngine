@@ -43,7 +43,7 @@ struct VSOut {
     @location(1) world_norm: vec3<f32>,
     @location(2) albedo: vec3<f32>,
     @location(3) pbr_params: vec4<f32>, // roughness, metallic, emissive, flash
-    @location(4) mesh_id: f32,
+    @location(4) mesh_cluster: vec2<f32>, // mesh_id, cluster_tag
 };
 
 struct SkyOut {
@@ -99,7 +99,8 @@ fn sky_vs(@builtin(vertex_index) vid: u32) -> SkyOut {
 fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
     let mode = u.ground_color_mode.w;
     if (mode > 2.5 && mode < 3.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
-    if (mode > 3.5) { return vec4<f32>(0.01, 0.01, 0.03, 1.0); }
+    if (mode > 3.5 && mode < 4.5) { return vec4<f32>(0.01, 0.01, 0.03, 1.0); }
+    if (mode > 4.5) { return vec4<f32>(0.06, 0.07, 0.10, 1.0); }
     let t = clamp(in.uv.y * 1.1, 0.0, 1.0);
     var sky = mix(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.6));
     let d = length(in.uv - vec2<f32>(0.76, 0.84));
@@ -132,7 +133,7 @@ fn arena_vs(v: VertexIn, @builtin(instance_index) iid: u32) -> VSOut {
         inst.metal_emit_flash.y,
         clamp(inst.metal_emit_flash.z, 0.0, 1.0)
     );
-    o.mesh_id = inst.scale_mesh.w;
+    o.mesh_cluster = vec2<f32>(inst.scale_mesh.w, inst.metal_emit_flash.w);
     return o;
 }
 
@@ -148,7 +149,7 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
     var floor_emissive = 0.0;
     var floor_emit_col = vec3<f32>(0.0);
 
-    if (in.mesh_id > 4.5) {
+    if (in.mesh_cluster.x > 4.5) {
         let tile_uv = in.world_pos.xz * 0.5;
         let f = fract(tile_uv);
         let seam = smoothstep(0.02, 0.05, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
@@ -178,6 +179,17 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
         let d = clamp(length(u.camera_pos_time.xyz - in.world_pos) / 48.0, 0.0, 1.0);
         return vec4<f32>(vec3<f32>(1.0 - d), 1.0);
     }
+    if (mode > 4.5) {
+        let cid = u32(max(0.0, floor(in.mesh_cluster.y + 0.5))) * 977u + u32(max(0.0, floor(in.mesh_cluster.x + 0.5))) * 131u;
+        let cx = i32(floor(in.world_pos.x * 0.5));
+        let cz = i32(floor(in.world_pos.z * 0.5));
+        var h = (cid ^ (bitcast<u32>(cx * 73856093) ^ bitcast<u32>(cz * 19349663))) * 747796405u + 2891336453u;
+        h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+        h = (h >> 22u) ^ h;
+        let c = vec3<f32>(0.28 + 0.68 * f32(h & 255u) / 255.0, 0.28 + 0.68 * f32((h >> 8u) & 255u) / 255.0, 0.28 + 0.68 * f32((h >> 16u) & 255u) / 255.0);
+        let shade = 0.45 + 0.55 * max(dot(N, normalize(u.sun_dir_intensity.xyz)), 0.0);
+        return vec4<f32>(c * shade, 1.0);
+    }
 
     let sunL = normalize(u.sun_dir_intensity.xyz);
     let direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w);
@@ -186,7 +198,7 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
     var ambient = sky_col * albedo * (1.0 - metallic * 0.65) * u.sun_color_ambient.w * 1.6;
     ambient += mix(u.sky_horizon_exp.rgb, vec3<f32>(0.35, 0.55, 0.85), 0.4) * (pow(1.0 - max(dot(N, V), 0.0), 3.5) * (0.16 + metallic * 0.45)) * 0.5;
 
-    let light_count = min(u32(u.viewport_counts.z), 48u);
+    let light_count = min(u32(u.viewport_counts.z), 256u);
     var pt_total = vec3<f32>(0.0);
     var heat = 0.0;
     for (var li: u32 = 0u; li < light_count; li = li + 1u) {
@@ -204,8 +216,8 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
         }
     }
 
-    if (mode > 3.5) {
-        let h = clamp(heat / 6.0, 0.0, 1.0);
+    if (mode > 3.5 && mode < 4.5) {
+        let h = clamp(heat / 8.0, 0.0, 1.0);
         let col = mix(vec3<f32>(0.05, 0.12, 0.45), mix(vec3<f32>(0.1, 0.85, 0.4), vec3<f32>(1.0, 0.2, 0.08), clamp((h - 0.5) * 2.0, 0.0, 1.0)), clamp(h * 2.0, 0.0, 1.0));
         return vec4<f32>(col, 1.0);
     }

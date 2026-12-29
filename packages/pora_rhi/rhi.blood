@@ -24,6 +24,7 @@ pub enum DiagnosticMode {
     WorldNormals
     Depth
     LightHeatmap
+    ClusterHeatmap
 }
 
 pub fn DiagnosticMode.to_f32(m: DiagnosticMode) -> f32 {
@@ -33,6 +34,7 @@ pub fn DiagnosticMode.to_f32(m: DiagnosticMode) -> f32 {
         .WorldNormals => 2.0f32
         .Depth => 3.0f32
         .LightHeatmap => 4.0f32
+        .ClusterHeatmap => 5.0f32
     }
 }
 
@@ -63,7 +65,7 @@ pub fn DeviceCaps.metal_apple_silicon() -> DeviceCaps {
         metal_tensor_ml: true,
         subgroups: true,
         shader_f16: true,
-        max_point_lights: 64u32,
+        max_point_lights: 256u32,
     }
 }
 
@@ -79,7 +81,7 @@ pub fn DeviceCaps.browser_webgpu() -> DeviceCaps {
         metal_tensor_ml: false,
         subgroups: true,
         shader_f16: true,
-        max_point_lights: 32u32,
+        max_point_lights: 256u32,
     }
 }
 
@@ -105,7 +107,7 @@ pub struct FrameUniforms {
 /// - `pos_yaw`: (world_x, world_y, world_z, yaw_radians)
 /// - `scale_mesh`: (scale_x, scale_y, scale_z, mesh_kind_id)
 /// - `albedo_rough`: (linear_r, linear_g, linear_b, roughness)
-/// - `metal_emit_flash`: (metallic, emissive_strength, hit_flash, ambient_occlusion)
+/// - `metal_emit_flash`: (metallic, emissive_strength, hit_flash, cluster_tag)
 @repr(C, nopad)
 @derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
 pub struct DrawInstance {

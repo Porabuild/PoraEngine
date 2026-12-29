@@ -49,7 +49,7 @@ struct VSOut {
     float3 world_norm : TEXCOORD1;
     float3 albedo : TEXCOORD2;
     float4 pbr_params : TEXCOORD3; // roughness, metallic, emissive, flash
-    float mesh_id : TEXCOORD4;
+    float2 mesh_cluster : TEXCOORD4; // mesh_id, cluster_tag
 };
 
 struct SkyOut {
@@ -113,7 +113,8 @@ SkyOut sky_vs(uint vid : SV_VertexID) {
 float4 sky_fs(SkyOut inp) : SV_Target {
     float mode = u.ground_color_mode.w;
     if (mode > 2.5 && mode < 3.5) return float4(1.0, 1.0, 1.0, 1.0);
-    if (mode > 3.5) return float4(0.01, 0.01, 0.03, 1.0);
+    if (mode > 3.5 && mode < 4.5) return float4(0.01, 0.01, 0.03, 1.0);
+    if (mode > 4.5) return float4(0.06, 0.07, 0.10, 1.0);
     float t = saturate(inp.uv.y * 1.1);
     float3 sky = lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.6));
     float d = length(inp.uv - float2(0.76, 0.84));
@@ -148,7 +149,7 @@ VSOut arena_vs(VertexIn v, uint iid : SV_InstanceID) {
         inst.metal_emit_flash.y,
         saturate(inst.metal_emit_flash.z)
     );
-    o.mesh_id = inst.scale_mesh.w;
+    o.mesh_cluster = float2(inst.scale_mesh.w, inst.metal_emit_flash.w);
     return o;
 }
 
@@ -164,7 +165,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
     float floor_emissive = 0.0;
     float3 floor_emit_col = float3(0.0, 0.0, 0.0);
 
-    if (inp.mesh_id > 4.5) {
+    if (inp.mesh_cluster.x > 4.5) {
         float2 tile_uv = inp.world_pos.xz * 0.5;
         float2 f = frac(tile_uv);
         float seam = smoothstep(0.02, 0.05, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
@@ -191,6 +192,17 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float d = saturate(length(u.camera_pos_time.xyz - inp.world_pos) / 48.0);
         return float4(1.0 - d, 1.0 - d, 1.0 - d, 1.0);
     }
+    if (mode > 4.5) {
+        uint cid = (uint)max(0.0, floor(inp.mesh_cluster.y + 0.5)) * 977u + (uint)max(0.0, floor(inp.mesh_cluster.x + 0.5)) * 131u;
+        int cx = (int)floor(inp.world_pos.x * 0.5);
+        int cz = (int)floor(inp.world_pos.z * 0.5);
+        uint h = (cid ^ ((uint)(cx * 73856093) ^ (uint)(cz * 19349663))) * 747796405u + 2891336453u;
+        h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+        h = (h >> 22u) ^ h;
+        float3 c = float3(0.28 + 0.68 * (float)(h & 255u) / 255.0, 0.28 + 0.68 * (float)((h >> 8u) & 255u) / 255.0, 0.28 + 0.68 * (float)((h >> 16u) & 255u) / 255.0);
+        float shade = 0.45 + 0.55 * max(dot(N, normalize(u.sun_dir_intensity.xyz)), 0.0);
+        return float4(c * shade, 1.0);
+    }
 
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float3 direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w);
@@ -199,7 +211,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
     float3 ambient = sky_col * albedo * (1.0 - metallic * 0.65) * u.sun_color_ambient.w * 1.6;
     ambient += lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * (pow(1.0 - max(dot(N, V), 0.0), 3.5) * (0.16 + metallic * 0.45)) * 0.5;
 
-    uint light_count = min((uint)u.viewport_counts.z, 48u);
+    uint light_count = min((uint)u.viewport_counts.z, 256u);
     float3 pt_total = float3(0.0, 0.0, 0.0);
     float heat = 0.0;
     for (uint li = 0u; li < light_count; li++) {
@@ -217,8 +229,8 @@ float4 arena_fs(VSOut inp) : SV_Target {
         }
     }
 
-    if (mode > 3.5) {
-        float h = saturate(heat / 6.0);
+    if (mode > 3.5 && mode < 4.5) {
+        float h = saturate(heat / 8.0);
         float3 col = lerp(float3(0.05, 0.12, 0.45), lerp(float3(0.1, 0.85, 0.4), float3(1.0, 0.2, 0.08), saturate((h - 0.5) * 2.0)), saturate(h * 2.0));
         return float4(col, 1.0);
     }

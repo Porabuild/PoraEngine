@@ -104,6 +104,74 @@ pub struct ArenaGame {
     pub instances: Vec<pora_rhi.DrawInstance>
     pub lights: Vec<pora_rhi.PointLightGpu>
     pub audio_events: Vec<AudioEvent>
+
+    // Wave 3: Pure-Blood XPBD cloth banners, glTF 2.0 (.glb) Mega Geometry DAG, & KTX2 SVT pager
+    pub banners: Vec<pora_physics.XpbdClothBanner>
+    pub monument_dag: pora_geometry.ClusterDag
+    pub monument_hiz: pora_geometry.HiZPyramid
+    pub monument_cmds: Vec<pora_geometry.IndirectClusterCmd>
+    pub monument_cull: pora_geometry.CullStats
+    pub svt_pager: pora_rhi.VirtualTexturePager
+    pub svt_last_dma_bytes: u64
+    pub svt_ktx2_disk_bytes: u64
+    pub svt_ktx2_raw_bytes: u64
+}
+
+/// Builds a sculpted 3D Runic Crown Arch monument mesh, round-trips it through a real Khronos
+/// glTF 2.0 binary (`.glb`) buffer, and compiles it into a Mega Geometry Hierarchical Cluster DAG.
+priv fn build_monument_glb_dag() -> pora_geometry.ClusterDag {
+    let segs: u32 = 24u32
+    let rings: u32 = 8u32
+    let v_cap = ((segs + 1u32) * (rings + 1u32)).to_u64()
+    let positions = Vec.with_capacity<pora_math.Vec3>(v_cap)
+    let normals = Vec.with_capacity<pora_math.Vec3>(v_cap)
+    for r in 0..(rings + 1u32) {
+        let phi = (r.to_f32() / rings.to_f32()) * std.f32.TAU
+        let (sp, cp) = std.f32.sin_cos(phi)
+        for s in 0..(segs + 1u32) {
+            let theta = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let (st, ct) = std.f32.sin_cos(theta)
+            let major = 2.05f32
+            let minor = 0.24f32
+            let rad = major + minor * cp
+            positions.push(pora_math.Vec3.new(rad * ct, 3.65f32 + minor * sp, rad * st))
+            normals.push(pora_math.Vec3.new(cp * ct, sp, cp * st).normalize_or_zero())
+        }
+    }
+    let stride = segs + 1u32
+    let indices = Vec.with_capacity<u32>((segs * rings * 6u32).to_u64())
+    for r in 0..rings {
+        for s in 0..segs {
+            let a = r * stride + s
+            let b = a + 1u32
+            let c = a + stride
+            let d = c + 1u32
+            indices.push(a); indices.push(c); indices.push(b)
+            indices.push(b); indices.push(c); indices.push(d)
+        }
+    }
+    let raw = pora_assets.MeshSource {
+        name: "arena_runic_crown_glb",
+        positions,
+        normals,
+        uvs: Vec.with_capacity<pora_math.Vec2>(0u64),
+        indices,
+        bounds: pora_math.Aabb {
+            min: pora_math.Vec3.new(-2.3f32, 3.4f32, -2.3f32),
+            max: pora_math.Vec3.new( 2.3f32, 3.9f32,  2.3f32),
+        },
+        material: pora_assets.PbrMaterialAsset {
+            base_color: pora_math.Vec3.new(0.86f32, 0.72f32, 0.34f32),
+            roughness: 0.24f32,
+            metallic: 0.88f32,
+        },
+    }
+    let glb = pora_assets.encode_glb(raw)
+    let parsed = match try pora_assets.parse_glb(glb.view_of()) {
+        .Ok(m) => m
+        .Err(_) => raw
+    }
+    pora_geometry.build_cluster_dag(parsed, 64u32, 124u32)
 }
 
 /// Declarative Scene IR for the Pora Arena courtyard — resolved & verified by `pora_scene`.
@@ -232,6 +300,47 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_
         })
     }
 
+    // Build real glTF 2.0 (.glb) Mega Geometry Monument DAG + KTX2 SVT pager + 5 XPBD cloth banners
+    let monument_dag = build_monument_glb_dag()
+    let monument_cmds = Vec.with_capacity<pora_geometry.IndirectClusterCmd>(monument_dag.clusters.len())
+    let monument_hiz = pora_geometry.HiZPyramid.new_clear(8u32, 4u32)
+    let zero_cull = pora_geometry.CullStats {
+        total_clusters: monument_dag.clusters.len().to_u32(),
+        dag_cut_selected: 0u32,
+        frustum_culled: 0u32,
+        cone_culled: 0u32,
+        hiz_culled: 0u32,
+        emitted_draws: 0u32,
+    }
+
+    let svt_pager = pora_rhi.VirtualTexturePager.new(512u64 * 1024u64, 64u64 * 1024u64, 256u64)
+    let ktx_bytes = pora_assets.encode_ktx2_basisu_synthetic(1024u32, 1024u32, 8u32, 16u32)
+    let svt_disk: u64 = 0u64
+    let svt_raw: u64 = 0u64
+    if (try pora_assets.parse_ktx2(ktx_bytes.view_of())) is .Ok(ktx) {
+        svt_disk = ktx.total_disk_bytes()
+        svt_raw = ktx.uncompressed_rgba8_bytes()
+        let _ = ktx.schedule_svt_tiles(1u32, mut svt_pager, 256u32, 10u32)
+    }
+
+    let banners = Vec.with_capacity<pora_physics.XpbdClothBanner>(5u64)
+    // Central obelisk royal banner
+    banners.push(pora_physics.XpbdClothBanner.new(pora_math.Vec3.new(0.0f32, 3.85f32, -0.58f32), 0.0f32, 0.72f32, 1.85f32, 3u32, 6u32, 0.0f32))
+    // 4 inner brazier crimson war banners
+    for bi in 0..4u32 {
+        let ang = (bi.to_f32() / 4.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        banners.push(pora_physics.XpbdClothBanner.new(
+            pora_math.Vec3.new(ca * 8.5f32, 2.35f32, sa * 8.5f32),
+            ang + 1.5707963f32,
+            0.52f32,
+            1.35f32,
+            3u32,
+            5u32,
+            bi.to_f32() * 1.4f32,
+        ))
+    }
+
     let zero4 = std.simd.f32x4.splat(0.0f32)
     let g = ArenaGame {
         seed,
@@ -266,8 +375,17 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_
             viewport_counts: zero4, player_pos_aura: zero4,
         },
         instances: Vec.with_capacity<pora_rhi.DrawInstance>(1536u64),
-        lights: Vec.with_capacity<pora_rhi.PointLightGpu>(64u64),
+        lights: Vec.with_capacity<pora_rhi.PointLightGpu>(256u64),
         audio_events: Vec.with_capacity<AudioEvent>(64u64),
+        banners,
+        monument_dag,
+        monument_hiz,
+        monument_cmds,
+        monument_cull: zero_cull,
+        svt_pager,
+        svt_last_dma_bytes: 0u64,
+        svt_ktx2_disk_bytes: svt_disk,
+        svt_ktx2_raw_bytes: svt_raw,
     }
 
     let capped = if initial_enemies > 1000u32 { 1000u32 } else { initial_enemies }
@@ -562,6 +680,12 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
     g.cam_x = std.f32.lerp(g.cam_x, g.hero_x * 0.72f32, cam_t)
     g.cam_y = std.f32.lerp(g.cam_y, 13.5f32, cam_t)
     g.cam_z = std.f32.lerp(g.cam_z, g.hero_z * 0.72f32 + 15.5f32, cam_t)
+
+    // 7. Zero-alloc XPBD cloth banners & KTX2 Sparse Virtual Texture smooth mip fade/streaming
+    for bi in 0..g.banners.len() {
+        g.banners[bi].step(dt, g.elapsed_s)
+    }
+    g.svt_last_dma_bytes = g.svt_pager.step_frame(dt, 0.18f32)
 }
 
 /// Extracts flat zero-alloc GPU POD frame buffers (identical across Metal, WebGPU, Vulkan, DX12).
@@ -584,7 +708,7 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
             albedo_rough: std.simd.f32x4.from_array([p.mat.r, p.mat.g, p.mat.b, p.mat.roughness]),
             metal_emit_flash: std.simd.f32x4.from_array([p.mat.metallic, p.mat.emissive, 0.0f32, 1.0f32]),
         })
-        if p.light_intensity > 0.0f32 && g.lights.len() < 48u64 {
+        if p.light_intensity > 0.0f32 && g.lights.len() < 256u64 {
             let flicker = 0.92f32 + 0.08f32 * std.f32.sin(g.elapsed_s * 9.0f32 + i.to_f32() * 1.7f32)
             g.lights.push(pora_rhi.PointLightGpu {
                 pos_radius: std.simd.f32x4.from_array([p.cx, p.cy + 1.15f32, p.cz, p.light_radius]),
@@ -601,7 +725,7 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         albedo_rough: std.simd.f32x4.from_array([hero_mat.r, hero_mat.g, hero_mat.b, hero_mat.roughness]),
         metal_emit_flash: std.simd.f32x4.from_array([hero_mat.metallic, hero_mat.emissive, g.hero_flash, 1.0f32]),
     })
-    if g.lights.len() < 48u64 {
+    if g.lights.len() < 256u64 {
         g.lights.push(pora_rhi.PointLightGpu {
             pos_radius: std.simd.f32x4.from_array([g.hero_x, 1.6f32, g.hero_z, 11.0f32]),
             color_intensity: std.simd.f32x4.from_array([0.28f32, 0.72f32, 1.0f32, 10.5f32]),
@@ -642,7 +766,7 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
             albedo_rough: std.simd.f32x4.from_array([br, bg, bb, bolt_mat.roughness]),
             metal_emit_flash: std.simd.f32x4.from_array([0.0f32, bolt_mat.emissive, 0.0f32, 1.0f32]),
         })
-        if g.lights.len() < 48u64 {
+        if g.lights.len() < 256u64 {
             g.lights.push(pora_rhi.PointLightGpu {
                 pos_radius: std.simd.f32x4.from_array([bx, 1.0f32, bz, 6.5f32]),
                 color_intensity: std.simd.f32x4.from_array([br, bg, bb, 6.0f32]),
@@ -662,7 +786,7 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         })
     }
 
-    // 6. Camera view-projection & physical atmosphere uniforms
+    // 6. Camera view-projection & Mega Geometry DAG Cull + XPBD Cloth Banners + MegaLights (up to 256!)
     let w = if width == 0u32 { 1920u32 } else { width }
     let h = if height == 0u32 { 1080u32 } else { height }
     let aspect = w.to_f32() / h.to_f32()
@@ -671,6 +795,84 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
     let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
     let proj = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 160.0f32)
     let vp = proj.mul(view)
+
+    // 6a. Zero-alloc glTF 2.0 (.glb) Mega Geometry Monument Cluster DAG cut & visible cluster draw packets
+    g.monument_cull = pora_geometry.select_and_cull_clusters(
+        g.monument_dag,
+        100u32,
+        pora_math.VEC3_ZERO,
+        eye,
+        vp,
+        900.0f32,
+        1.0f32,
+        g.monument_hiz,
+        mut g.monument_cmds,
+    )
+    for ci in 0..g.monument_cmds.len() {
+        let cid = g.monument_cmds[ci].cluster_id
+        if cid.to_u64() < g.monument_dag.clusters.len() {
+            let cl = g.monument_dag.clusters[cid.to_u64()]
+            let rot = g.elapsed_s * 0.35f32 + cid.to_f32() * 0.45f32
+            let sc = std.f32.clamp(cl.radius * 0.72f32, 0.32f32, 0.78f32)
+            g.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([cl.center.x, cl.center.y, cl.center.z, rot]),
+                scale_mesh: std.simd.f32x4.from_array([sc * 1.15f32, sc * 0.55f32, sc * 1.15f32, pora_scene.MeshKind.Crystal.to_f32()]),
+                albedo_rough: std.simd.f32x4.from_array([0.88f32, 0.72f32, 0.32f32, 0.24f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.88f32, 0.35f32, 0.0f32, (cid + 10u32).to_f32()]),
+            })
+        }
+    }
+
+    // 6b. Fluttering Pure-Blood XPBD Cloth Banners attached to obelisk & 4 braziers
+    for bi in 0..g.banners.len() {
+        let is_royal = bi == 0u64
+        let br = if is_royal { 0.12f32 } else { 0.68f32 }
+        let bg = if is_royal { 0.42f32 } else { 0.14f32 }
+        let bb = if is_royal { 0.88f32 } else { 0.18f32 }
+        let seg_count = g.banners[bi].rows - 1u32
+        for sr in 0..seg_count {
+            let c = g.banners[bi].segment_center(sr)
+            let p_top = g.banners[bi].particles[(sr * g.banners[bi].cols).to_u64()].pos
+            let p_bot = g.banners[bi].particles[((sr + 1u32) * g.banners[bi].cols).to_u64()].pos
+            let seg_h = std.f32.max(0.18f32, p_top.sub(p_bot).len() * 1.04f32)
+            let seg_w = if is_royal { 0.72f32 } else { 0.50f32 }
+            let wave_yaw = g.banners[bi].yaw + (p_bot.x - p_top.x) * 0.75f32
+            g.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([c.x, c.y, c.z, wave_yaw]),
+                scale_mesh: std.simd.f32x4.from_array([seg_w, seg_h, 0.07f32, pora_scene.MeshKind.Box.to_f32()]),
+                albedo_rough: std.simd.f32x4.from_array([br, bg, bb, 0.76f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.08f32, 0.12f32, 0.0f32, (200u64 + bi * 16u64 + sr.to_u64()).to_f32()]),
+            })
+        }
+    }
+
+    // 6c. MegaLights expansion (up to 256 live point lights: colonnade uplights + elite cores + XP gems!)
+    for ci in 0..12u32 {
+        if g.lights.len() >= 256u64 { break }
+        let ang = (ci.to_f32() / 12.0f32) * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        g.lights.push(pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([ca * 14.4f32, 0.65f32, sa * 14.4f32, 7.5f32]),
+            color_intensity: std.simd.f32x4.from_array([0.96f32, 0.62f32, 0.28f32, 3.2f32]),
+        })
+    }
+    for i in 0..g.enemies.len() {
+        if g.lights.len() >= 256u64 { break }
+        if g.enemies.kind[i] == 1u8 {
+            g.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([g.enemies.x[i], 1.1f32, g.enemies.z[i], 4.8f32]),
+                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.34f32, 0.10f32, 1.8f32]),
+            })
+        }
+    }
+    for i in 0..g.gems.len() {
+        if g.lights.len() >= 256u64 { break }
+        g.lights.push(pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([g.gems.x[i], 0.55f32, g.gems.z[i], 3.4f32]),
+            color_intensity: std.simd.f32x4.from_array([0.18f32, 0.95f32, 0.55f32, 1.1f32]),
+        })
+    }
+
     let sun_dir = pora_math.Vec3.new(0.55f32, 0.72f32, 0.42f32).normalize_or_zero()
 
     g.uniforms = pora_rhi.FrameUniforms {

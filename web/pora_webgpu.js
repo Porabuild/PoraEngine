@@ -3,7 +3,7 @@
 
 const MESH_COUNT = 6;
 const MAX_INSTANCES = 1536;
-const MAX_LIGHTS = 64;
+const MAX_LIGHTS = 256;
 
 function buildGeometry() {
   const verts = [];
@@ -306,7 +306,7 @@ async function boot() {
     ensureWebAudio();
     if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     keys.add(e.code);
-    if (e.key >= "1" && e.key <= "5") setDiag(Number(e.key) - 1);
+    if (e.key >= "1" && e.key <= "6") setDiag(Number(e.key) - 1);
   });
   window.addEventListener("pointerdown", () => {
     ensureWebAudio();

@@ -579,6 +579,7 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
                 else if (kc == 20) box.diagMode = 2;        // 3: Normals
                 else if (kc == 21) box.diagMode = 3;        // 4: Depth
                 else if (kc == 23) box.diagMode = 4;        // 5: Light Heatmap
+                else if (kc == 22) box.diagMode = 5;        // 6: Cluster Heatmap (Mega Geometry)
                 else if (kc == 15) box.reloadRequested = YES; // R: Hot-Reload
                 continue;
             }
