@@ -2,6 +2,10 @@
 /// 100% open MIT/Apache-2.0 (zero proprietary NVIDIA PhysX/Apex/NvCloth deps).
 /// Runs bit-identically across macOS Metal, Linux Vulkan, Windows DX12, Browser WASM32,
 /// and Blood VM fuzz tests — enforcing `@budget(max_heap_allocs: 0)` per simulation step.
+///
+/// Wave 4 upgrade: exports true continuous deformed triangle mesh vertices (`pora_rhi.VertexGpu`
+/// with smooth area-weighted vertex normals, UVs, and wind-rippled 3D folds) + GPU compute
+/// particle & constraint buffer packing (`ClothParticleGpu` / `ClothConstraintGpu`).
 namespace pora_physics
 
 @derive(Copy)
@@ -19,6 +23,26 @@ pub struct ClothLink {
     pub compliance: f32
 }
 
+/// GPU-aligned cloth particle matching `shaders/mega_geometry.slang` (`ClothParticleGpu`, 32 bytes).
+/// - `pos_inv_mass`: (x, y, z, inv_mass)
+/// - `prev_pos_pad`: (prev_x, prev_y, prev_z, wind_phase)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct ClothParticleGpu {
+    pub pos_inv_mass: simd<f32, 4>
+    pub prev_pos_pad: simd<f32, 4>
+}
+
+/// GPU-aligned XPBD distance constraint (16 bytes, zero padding) for compute cloth passes.
+@repr(C, nopad)
+@derive(Copy, Eq, Show, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct ClothConstraintGpu {
+    pub idx_a: u32
+    pub idx_b: u32
+    pub rest_len: f32
+    pub compliance: f32
+}
+
 pub struct XpbdClothBanner {
     pub cols: u32
     pub rows: u32
@@ -27,6 +51,14 @@ pub struct XpbdClothBanner {
     pub wind_phase: f32
     pub particles: Vec<ClothParticle>
     pub links: Vec<ClothLink>
+}
+
+/// Emits C11 ABI header with `_Static_assert` checks for GPU cloth buffers.
+pub fn emit_cloth_c_abi() -> str {
+    abi.c_header("PORA_CLOTH_GPU_ABI_H", [
+        abi.C.c_decl(Option<ClothParticleGpu>.None),
+        abi.C.c_decl(Option<ClothConstraintGpu>.None),
+    ])
 }
 
 /// Creates a vertical hanging cloth banner (`cols x rows` grid) anchored along its top edge (`row == 0`)
@@ -40,22 +72,24 @@ pub fn XpbdClothBanner.new(
     rows: u32,
     wind_phase: f32,
 ) -> XpbdClothBanner {
-    let c = std.num.clamp(cols, 2u32, 8u32)
-    let r = std.num.clamp(rows, 2u32, 10u32)
+    let c = std.num.clamp(cols, 2u32, 16u32)
+    let r = std.num.clamp(rows, 2u32, 24u32)
     let count = (c * r).to_u64()
     let particles = Vec.with_capacity<ClothParticle>(count)
-    let links = Vec.with_capacity<ClothLink>(count * 5u64)
+    let links = Vec.with_capacity<ClothLink>(count * 6u64)
 
+    let safe_w = std.f32.max(0.15f32, width_m)
+    let safe_h = std.f32.max(0.15f32, height_m)
     let (sy, cy) = std.f32.sin_cos(yaw)
     let right = pora_math.Vec3.new(cy, 0.0f32, -sy)
-    let dx = width_m / (c - 1u32).to_f32()
-    let dy = height_m / (r - 1u32).to_f32()
+    let dx = safe_w / (c - 1u32).to_f32()
+    let dy = safe_h / (r - 1u32).to_f32()
 
     for row in 0..r {
         for col in 0..c {
             let u = (col.to_f32() / (c - 1u32).to_f32()) - 0.5f32
             let p = anchor
-                .add(right.scale(u * width_m))
+                .add(right.scale(u * safe_w))
                 .add(pora_math.Vec3.new(0.0f32, -row.to_f32() * dy, 0.0f32))
             let inv_m = if row == 0u32 { 0.0f32 } else { 1.0f32 }
             particles.push(ClothParticle { pos: p, prev_pos: p, inv_mass: inv_m })
@@ -83,32 +117,63 @@ pub fn XpbdClothBanner.new(
             if row + 2u32 < r {
                 links.push(ClothLink { a: ix, b: ((row + 2u32) * c + col).to_u16(), rest_len: dy * 2.0f32, compliance: 0.012f32 })
             }
+            // Horizontal bending constraint (smooth cross-banner wind ripples)
+            if col + 2u32 < c {
+                links.push(ClothLink { a: ix, b: (row * c + col + 2u32).to_u16(), rest_len: dx * 2.0f32, compliance: 0.016f32 })
+            }
         }
     }
 
     XpbdClothBanner { cols: c, rows: r, anchor, yaw, wind_phase, particles, links }
 }
 
-/// Steps XPBD cloth integration + 4 constraint solver iterations with 0 heap allocations.
-pub fn XpbdClothBanner.step(mut b: XpbdClothBanner, dt: f32, time_s: f32) {
-    let sub_dt = std.f32.clamp(dt, 0.001f32, 0.033f32)
-    let dt2 = sub_dt * sub_dt
-    let n = b.particles.len()
+/// Applies a zero-alloc radial blast or hero-dash gust impulse to non-pinned cloth particles.
+pub fn XpbdClothBanner.apply_radial_gust(
+    mut b: XpbdClothBanner,
+    origin: pora_math.Vec3,
+    radius_m: f32,
+    strength: f32,
+) {
+    if !origin.is_finite() || !std.f32.is_finite(radius_m) || radius_m <= 0.05f32 { return }
+    let safe_str = if std.f32.is_finite(strength) { std.f32.clamp(strength, -0.35f32, 0.35f32) } else { 0.0f32 }
+    for i in 0..b.particles.len() {
+        if b.particles[i].inv_mass <= 0.0f32 { continue }
+        let delta = b.particles[i].pos.sub(origin)
+        let d = delta.len()
+        if d >= radius_m { continue }
+        let falloff = 1.0f32 - (d / radius_m)
+        let dir = if d > 1.0e-3f32 { delta.scale(1.0f32 / d) } else { pora_math.Vec3.new(1.0f32, 0.2f32, 0.0f32) }
+        // Shift prev_pos backward to inject Verlet velocity smoothly without violating position bounds
+        b.particles[i].prev_pos = b.particles[i].prev_pos.sub(dir.scale(safe_str * falloff))
+    }
+}
 
-    // 1. Predict particle positions under gravity + coherent swirling arena wind
+/// Steps XPBD cloth integration + 6 constraint solver iterations with 0 heap allocations.
+pub fn XpbdClothBanner.step(mut b: XpbdClothBanner, dt: f32, time_s: f32) {
+    let safe_dt = if std.f32.is_finite(dt) { std.f32.clamp(dt, 0.001f32, 0.033f32) } else { 1.0f32 / 60.0f32 }
+    let safe_t = if std.f32.is_finite(time_s) { time_s } else { 0.0f32 }
+    let dt2 = safe_dt * safe_dt
+    let n = b.particles.len()
+    let cols_u64 = b.cols.to_u64()
+
+    // 1. Predict particle positions under gravity + swirling 2D wind-rippled fold field
     for i in 0..n {
         let im = b.particles[i].inv_mass
         if im <= 0.0f32 { continue }
         let p = b.particles[i].pos
         let prev = b.particles[i].prev_pos
-        let vel = p.sub(prev).scale(0.975f32)
+        let raw_vel = p.sub(prev).scale(0.972f32)
+        // Guard Verlet step velocity against extreme external impulses
+        let v_len = raw_vel.len()
+        let vel = if v_len > 0.45f32 { raw_vel.scale(0.45f32 / v_len) } else { raw_vel }
 
-        let row_f = (i / b.cols.to_u64()).to_f32()
-        let gust = 1.0f32
-            + 0.45f32 * std.f32.sin(time_s * 3.1f32 + b.wind_phase + row_f * 0.45f32)
-            + 0.25f32 * std.f32.cos(time_s * 5.7f32 + b.wind_phase * 1.3f32 + p.y * 1.6f32)
+        let row_f = (i / cols_u64).to_f32()
+        let col_f = (i % cols_u64).to_f32()
+        let wave_phase = safe_t * 3.4f32 + b.wind_phase + row_f * 0.55f32 + col_f * 0.85f32
+        let ripple = 0.35f32 * std.f32.cos(safe_t * 6.2f32 + b.wind_phase * 1.3f32 + p.y * 1.9f32 - col_f * 1.15f32)
+        let gust = 1.0f32 + 0.48f32 * std.f32.sin(wave_phase) + ripple
         let wx = 4.6f32 * gust
-        let wz = 1.9f32 * std.f32.sin(time_s * 2.3f32 + b.wind_phase + row_f * 0.6f32)
+        let wz = 2.1f32 * std.f32.sin(safe_t * 2.6f32 + b.wind_phase + row_f * 0.65f32 - col_f * 0.7f32)
         let accel = pora_math.Vec3.new(wx, -9.81f32, wz)
 
         b.particles[i].prev_pos = p
@@ -117,7 +182,7 @@ pub fn XpbdClothBanner.step(mut b: XpbdClothBanner, dt: f32, time_s: f32) {
 
     // 2. XPBD distance constraint Gauss-Seidel iterations (stiff & unconditionally stable)
     let n_links = b.links.len()
-    for _ in 0..4u64 {
+    for _ in 0..6u64 {
         for li in 0..n_links {
             let lk = b.links[li]
             let ia = lk.a.to_u64()
@@ -144,8 +209,225 @@ pub fn XpbdClothBanner.step(mut b: XpbdClothBanner, dt: f32, time_s: f32) {
     }
 }
 
-/// Returns the center position & approximate yaw of cloth strip segment `(row -> row + 1)`
-/// for zero-alloc instanced GPU banner rendering across Metal, WebGPU, Vulkan, and DX12.
+/// Number of vertices exported by `write_mesh_vertices` (single-sided or front+back double-sided).
+pub fn XpbdClothBanner.mesh_vertex_count(b: XpbdClothBanner, double_sided: bool) -> u32 {
+    let base = b.cols * b.rows
+    if double_sided { base * 2u32 } else { base }
+}
+
+/// Number of triangle indices exported by `write_mesh_indices` (6 per quad per side).
+pub fn XpbdClothBanner.mesh_index_count(b: XpbdClothBanner, double_sided: bool) -> u32 {
+    let quads = (b.cols - 1u32) * (b.rows - 1u32)
+    let front = quads * 6u32
+    if double_sided { front * 2u32 } else { front }
+}
+
+/// Writes true continuous deformed cloth triangle-mesh vertices (`pora_rhi.VertexGpu`) with smooth
+/// area-weighted interpolated vertex normals and UVs into pre-allocated slices (0 heap allocations!).
+/// `scratch_normals` must have length >= `b.cols * b.rows`.
+/// When `double_sided == true`, emits both front (+N) and back (-N, offset -0.003m) vertex sheets
+/// so banners shade accurately from every camera angle without dark inverted backfaces.
+pub fn XpbdClothBanner.write_mesh_vertices(
+    b: XpbdClothBanner,
+    mut out_verts: [pora_rhi.VertexGpu],
+    mut scratch_normals: [pora_math.Vec3],
+    double_sided: bool,
+) -> u32 {
+    let base_v = (b.cols * b.rows).to_u64()
+    let need_v = if double_sided { base_v * 2u64 } else { base_v }
+    if out_verts.len() < need_v || scratch_normals.len() < base_v { return 0u32 }
+
+    for i in 0..base_v {
+        scratch_normals[i] = pora_math.VEC3_ZERO
+    }
+
+    // Accumulate area-weighted face normals from every triangle of the continuous cloth grid
+    let cols_u64 = b.cols.to_u64()
+    for row in 0..(b.rows - 1u32).to_u64() {
+        for col in 0..(b.cols - 1u32).to_u64() {
+            let i00 = row * cols_u64 + col
+            let i10 = i00 + 1u64
+            let i01 = i00 + cols_u64
+            let i11 = i01 + 1u64
+
+            let p00 = b.particles[i00].pos
+            let p10 = b.particles[i10].pos
+            let p01 = b.particles[i01].pos
+            let p11 = b.particles[i11].pos
+
+            // Alternating quad diagonal reduces directional shading bias across cloth folds
+            if ((row + col) & 1u64) == 0u64 {
+                let n0 = p01.sub(p00).cross(p10.sub(p00))
+                let n1 = p10.sub(p11).cross(p01.sub(p11))
+                scratch_normals[i00] = scratch_normals[i00].add(n0)
+                scratch_normals[i01] = scratch_normals[i01].add(n0).add(n1)
+                scratch_normals[i10] = scratch_normals[i10].add(n0).add(n1)
+                scratch_normals[i11] = scratch_normals[i11].add(n1)
+            } else {
+                let n0 = p01.sub(p00).cross(p11.sub(p00))
+                let n1 = p11.sub(p00).cross(p10.sub(p00))
+                scratch_normals[i00] = scratch_normals[i00].add(n0).add(n1)
+                scratch_normals[i01] = scratch_normals[i01].add(n0)
+                scratch_normals[i11] = scratch_normals[i11].add(n0).add(n1)
+                scratch_normals[i10] = scratch_normals[i10].add(n1)
+            }
+        }
+    }
+
+    let inv_u = 1.0f32 / (b.cols - 1u32).to_f32()
+    let inv_v = 1.0f32 / (b.rows - 1u32).to_f32()
+    let (sy, cy) = std.f32.sin_cos(b.yaw)
+    let fallback_n = pora_math.Vec3.new(sy, 0.0f32, cy).normalize_or_zero()
+
+    for row in 0..b.rows.to_u64() {
+        let v_uv = row.to_f32() * inv_v
+        for col in 0..b.cols.to_u64() {
+            let u_uv = col.to_f32() * inv_u
+            let idx = row * cols_u64 + col
+            let pos = b.particles[idx].pos
+            let acc = scratch_normals[idx]
+            let nrm = if acc.len_sq() > 1.0e-10f32 { acc.normalize_or_zero() } else { fallback_n }
+
+            out_verts[idx] = pora_rhi.VertexGpu {
+                pos_u: std.simd.f32x4.from_array([pos.x, pos.y, pos.z, u_uv]),
+                norm_v: std.simd.f32x4.from_array([nrm.x, nrm.y, nrm.z, v_uv]),
+            }
+
+            if double_sided {
+                let back_pos = pos.sub(nrm.scale(0.003f32))
+                out_verts[base_v + idx] = pora_rhi.VertexGpu {
+                    pos_u: std.simd.f32x4.from_array([back_pos.x, back_pos.y, back_pos.z, 1.0f32 - u_uv]),
+                    norm_v: std.simd.f32x4.from_array([-nrm.x, -nrm.y, -nrm.z, v_uv]),
+                }
+            }
+        }
+    }
+    need_v.to_u32()
+}
+
+/// Writes continuous cloth triangle indices into `out_indices` (0 heap allocations!).
+pub fn XpbdClothBanner.write_mesh_indices(
+    b: XpbdClothBanner,
+    mut out_indices: [u32],
+    base_vertex: u32,
+    double_sided: bool,
+) -> u32 {
+    let need = b.mesh_index_count(double_sided).to_u64()
+    if out_indices.len() < need { return 0u32 }
+
+    let w_idx: u64 = 0u64
+    let cols_u32 = b.cols
+    let back_offset = base_vertex + b.cols * b.rows
+
+    // Front face CCW triangles
+    for row in 0..(b.rows - 1u32) {
+        for col in 0..(b.cols - 1u32) {
+            let i00 = base_vertex + row * cols_u32 + col
+            let i10 = i00 + 1u32
+            let i01 = i00 + cols_u32
+            let i11 = i01 + 1u32
+
+            if ((row + col) & 1u32) == 0u32 {
+                out_indices[w_idx + 0u64] = i00; out_indices[w_idx + 1u64] = i01; out_indices[w_idx + 2u64] = i10
+                out_indices[w_idx + 3u64] = i10; out_indices[w_idx + 4u64] = i01; out_indices[w_idx + 5u64] = i11
+            } else {
+                out_indices[w_idx + 0u64] = i00; out_indices[w_idx + 1u64] = i01; out_indices[w_idx + 2u64] = i11
+                out_indices[w_idx + 3u64] = i00; out_indices[w_idx + 4u64] = i11; out_indices[w_idx + 5u64] = i10
+            }
+            w_idx += 6u64
+        }
+    }
+
+    // Back face reversed winding referencing flipped-normal back sheet
+    if double_sided {
+        for row in 0..(b.rows - 1u32) {
+            for col in 0..(b.cols - 1u32) {
+                let i00 = back_offset + row * cols_u32 + col
+                let i10 = i00 + 1u32
+                let i01 = i00 + cols_u32
+                let i11 = i01 + 1u32
+
+                if ((row + col) & 1u32) == 0u32 {
+                    out_indices[w_idx + 0u64] = i00; out_indices[w_idx + 1u64] = i10; out_indices[w_idx + 2u64] = i01
+                    out_indices[w_idx + 3u64] = i10; out_indices[w_idx + 4u64] = i11; out_indices[w_idx + 5u64] = i01
+                } else {
+                    out_indices[w_idx + 0u64] = i00; out_indices[w_idx + 1u64] = i11; out_indices[w_idx + 2u64] = i01
+                    out_indices[w_idx + 3u64] = i00; out_indices[w_idx + 4u64] = i10; out_indices[w_idx + 5u64] = i11
+                }
+                w_idx += 6u64
+            }
+        }
+    }
+    w_idx.to_u32()
+}
+
+/// Convenience helper allocating and returning `(vertices, indices)` for the deformed cloth banner.
+pub fn XpbdClothBanner.build_triangle_mesh(
+    b: XpbdClothBanner,
+    double_sided: bool,
+) -> (Vec<pora_rhi.VertexGpu>, Vec<u32>) {
+    let v_cnt = b.mesh_vertex_count(double_sided).to_u64()
+    let i_cnt = b.mesh_index_count(double_sided).to_u64()
+    let zero_v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.splat(0.0f32),
+        norm_v: std.simd.f32x4.splat(0.0f32),
+    }
+    let verts = Vec.filled<pora_rhi.VertexGpu>(v_cnt, zero_v)
+    let indices = Vec.filled<u32>(i_cnt, 0u32)
+    let scratch = Vec.filled<pora_math.Vec3>((b.cols * b.rows).to_u64(), pora_math.VEC3_ZERO)
+    let _ = b.write_mesh_vertices(mut verts.slice_mut(0u64, v_cnt), mut scratch.slice_mut(0u64, (b.cols * b.rows).to_u64()), double_sided)
+    let _ = b.write_mesh_indices(mut indices.slice_mut(0u64, i_cnt), 0u32, double_sided)
+    (verts, indices)
+}
+
+/// Registers this banner's continuous deformed triangle mesh into a `pora_rhi.GpuMeshPool`.
+pub fn XpbdClothBanner.register_into_mesh_pool(
+    b: XpbdClothBanner,
+    mut pool: pora_rhi.GpuMeshPool,
+    double_sided: bool,
+    material_flags: u32,
+) -> u32 {
+    let (verts, indices) = b.build_triangle_mesh(double_sided)
+    let empty_clusters = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(0u64)
+    pool.register_mesh(verts.view_of(), indices.view_of(), empty_clusters.view_of(), material_flags)
+}
+
+/// Packs XPBD cloth particles into GPU compute buffer layout (`ClothParticleGpu`, 0 heap allocs).
+pub fn XpbdClothBanner.pack_gpu_particles(
+    b: XpbdClothBanner,
+    mut out: [ClothParticleGpu],
+) -> u32 {
+    let n = std.num.min(b.particles.len(), out.len())
+    for i in 0..n {
+        let p = b.particles[i]
+        out[i] = ClothParticleGpu {
+            pos_inv_mass: std.simd.f32x4.from_array([p.pos.x, p.pos.y, p.pos.z, p.inv_mass]),
+            prev_pos_pad: std.simd.f32x4.from_array([p.prev_pos.x, p.prev_pos.y, p.prev_pos.z, b.wind_phase]),
+        }
+    }
+    n.to_u32()
+}
+
+/// Packs XPBD distance constraints into GPU compute buffer layout (`ClothConstraintGpu`, 0 heap allocs).
+pub fn XpbdClothBanner.pack_gpu_constraints(
+    b: XpbdClothBanner,
+    mut out: [ClothConstraintGpu],
+) -> u32 {
+    let n = std.num.min(b.links.len(), out.len())
+    for i in 0..n {
+        let lk = b.links[i]
+        out[i] = ClothConstraintGpu {
+            idx_a: lk.a.to_u32(),
+            idx_b: lk.b.to_u32(),
+            rest_len: lk.rest_len,
+            compliance: lk.compliance,
+        }
+    }
+    n.to_u32()
+}
+
+/// Returns the center position of cloth strip segment `(row -> row + 1)`
+/// (backwards-compatible helper retained for legacy instanced callers).
 pub fn XpbdClothBanner.segment_center(b: XpbdClothBanner, row: u32) -> pora_math.Vec3 {
     let r0 = std.num.min(row, b.rows - 1u32)
     let r1 = std.num.min(row + 1u32, b.rows - 1u32)

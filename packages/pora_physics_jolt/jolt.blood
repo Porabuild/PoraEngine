@@ -1,10 +1,11 @@
 /// Pora Engine — Jolt Physics (`joltc`, MIT) Native C23 Backend (`pora_physics_jolt`).
 /// Shares the exact `pora_physics` types (`BodyKind`, `Shape`, `BodyHandle`, `RayHit`) while
-/// backing rigid bodies, Continuous Collision Detection (`LinearCast`), and narrowphase raycasts
+/// backing rigid bodies, Continuous Collision Detection (`LinearCast`), narrowphase raycasts,
+/// destructible masonry fracture chunks, radial explosion impulses, and settled-debris sleep
 /// with Jolt Physics v5.7.0 (`CROSS_PLATFORM_DETERMINISTIC=ON`).
 ///
-/// Use `pora_physics_jolt.JoltWorld` for AAA native 3D physics and `pora_physics.PhysicsWorld`
-/// for zero-FFI Blood VM fuzzing (`sim_fuzz`) and minimal WASM32 builds.
+/// Use `pora_physics_jolt.JoltWorld` for AAA native 3D physics and `pora_physics.PhysicsWorld` /
+/// `pora_physics.DestructionWorld` for zero-FFI Blood VM fuzzing (`sim_fuzz`) and minimal WASM32 builds.
 namespace pora_physics_jolt
 
 @derive(Show, Eq)
@@ -19,6 +20,26 @@ pub struct JoltVec3 {
     pub y: f32
     pub z: f32
     pub pad: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct JoltQuat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct JoltBodyState {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub qw: f32
+    pub active: u32
 }
 
 @repr(C) @derive(Copy)
@@ -52,10 +73,59 @@ pub extern service NativeJolt {
         restitution: f32,
         ccd_enabled: u32,
     ) -> u32 = "pora_jolt_add_body"
+    fn remove_body(handle: u64, body_id: u32) = "pora_jolt_remove_body"
+    fn add_debris_chunk(
+        handle: u64,
+        hx: f32,
+        hy: f32,
+        hz: f32,
+        x: f32,
+        y: f32,
+        z: f32,
+        mass: f32,
+        friction: f32,
+        restitution: f32,
+        lin_damp: f32,
+        ang_damp: f32,
+    ) -> u32 = "pora_jolt_add_debris_chunk"
+    fn fracture_box(
+        handle: u64,
+        source_body_id: u32,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        hx: f32,
+        hy: f32,
+        hz: f32,
+        nx: u32,
+        ny: u32,
+        nz: u32,
+        blast_ox: f32,
+        blast_oy: f32,
+        blast_oz: f32,
+        blast_impulse: f32,
+        upward_bias: f32,
+        seed: u64,
+        mut out_ids: [u32],
+    ) -> u32 = "pora_jolt_fracture_box"
+    fn apply_radial_explosion(
+        handle: u64,
+        body_ids: [u32],
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        radius: f32,
+        impulse: f32,
+        upward_bias: f32,
+    ) -> u32 = "pora_jolt_apply_radial_explosion"
     fn set_velocity(handle: u64, body_id: u32, vx: f32, vy: f32, vz: f32) = "pora_jolt_set_velocity"
     fn apply_impulse(handle: u64, body_id: u32, ix: f32, iy: f32, iz: f32) = "pora_jolt_apply_impulse"
     fn get_pos(handle: u64, body_id: u32, mut out: JoltVec3) = "pora_jolt_get_pos"
     fn get_vel(handle: u64, body_id: u32, mut out: JoltVec3) = "pora_jolt_get_vel"
+    fn get_rot(handle: u64, body_id: u32, mut out: JoltQuat) = "pora_jolt_get_rot"
+    fn is_active(handle: u64, body_id: u32) -> u32 = "pora_jolt_is_active"
+    fn settle_debris(handle: u64, body_ids: [u32], lin_thresh: f32, ang_thresh: f32) -> u32 = "pora_jolt_settle_debris"
+    fn get_chunk_states(handle: u64, body_ids: [u32], mut out_states: [JoltBodyState]) -> u32 = "pora_jolt_get_chunk_states"
     fn step(handle: u64, dt: f32, collision_steps: u32) -> i32 = "pora_jolt_step"
     fn raycast(
         handle: u64,
@@ -114,6 +184,83 @@ pub fn JoltWorld.add_body(
     pora_physics.BodyHandle { index: bid, gen: 1u32 }
 }
 
+pub fn JoltWorld.remove_body(mut w: JoltWorld, h: pora_physics.BodyHandle) needs { NativeJolt } {
+    NativeJolt.remove_body(w.raw, h.index)
+}
+
+pub fn JoltWorld.add_debris_chunk(
+    mut w: JoltWorld,
+    half_extents: pora_math.Vec3,
+    pos: pora_math.Vec3,
+    mass: f32,
+    friction: f32,
+    restitution: f32,
+    lin_damp: f32,
+    ang_damp: f32,
+) -> pora_physics.BodyHandle needs { NativeJolt } {
+    let bid = NativeJolt.add_debris_chunk(
+        w.raw,
+        half_extents.x, half_extents.y, half_extents.z,
+        pos.x, pos.y, pos.z,
+        mass, friction, restitution, lin_damp, ang_damp,
+    )
+    pora_physics.BodyHandle { index: bid, gen: 1u32 }
+}
+
+/// Fractures a cover wall or stone pillar (`source_opt`) into `nx * ny * nz` dynamic Jolt masonry chunks
+/// with deterministic blast velocities & angular spin. Writes created body IDs into `out_ids`.
+pub fn JoltWorld.fracture_masonry(
+    mut w: JoltWorld,
+    source_opt: Option<pora_physics.BodyHandle>,
+    center: pora_math.Vec3,
+    half_extents: pora_math.Vec3,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    blast_origin: pora_math.Vec3,
+    blast_impulse: f32,
+    upward_bias: f32,
+    seed: u64,
+    mut out_ids: [u32],
+) -> u32 needs { NativeJolt } {
+    let src_id = match source_opt {
+        .Some(h) => h.index
+        .None => 0xFFFF_FFFFu32
+    }
+    NativeJolt.fracture_box(
+        w.raw,
+        src_id,
+        center.x, center.y, center.z,
+        half_extents.x, half_extents.y, half_extents.z,
+        nx, ny, nz,
+        blast_origin.x, blast_origin.y, blast_origin.z,
+        blast_impulse,
+        upward_bias,
+        seed,
+        mut out_ids,
+    )
+}
+
+/// Applies a radial explosion (waking sleeping bodies + linear outward/upward impulse + angular tumble)
+/// across `body_ids` (or all dynamic bodies in the Jolt world when `body_ids` is empty).
+pub fn JoltWorld.apply_radial_explosion(
+    mut w: JoltWorld,
+    body_ids: [u32],
+    origin: pora_math.Vec3,
+    radius_m: f32,
+    impulse: f32,
+    upward_bias: f32,
+) -> u32 needs { NativeJolt } {
+    NativeJolt.apply_radial_explosion(
+        w.raw,
+        body_ids,
+        origin.x, origin.y, origin.z,
+        radius_m,
+        impulse,
+        upward_bias,
+    )
+}
+
 pub fn JoltWorld.set_velocity(mut w: JoltWorld, h: pora_physics.BodyHandle, vel: pora_math.Vec3) needs { NativeJolt } {
     NativeJolt.set_velocity(w.raw, h.index, vel.x, vel.y, vel.z)
 }
@@ -132,6 +279,35 @@ pub fn JoltWorld.body_vel(w: JoltWorld, h: pora_physics.BodyHandle) -> pora_math
     let out = JoltVec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32, pad: 0.0f32 }
     NativeJolt.get_vel(w.raw, h.index, mut out)
     pora_math.Vec3.new(out.x, out.y, out.z)
+}
+
+pub fn JoltWorld.body_rot(w: JoltWorld, h: pora_physics.BodyHandle) -> pora_math.Quat needs { NativeJolt } {
+    let out = JoltQuat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    NativeJolt.get_rot(w.raw, h.index, mut out)
+    pora_math.Quat { x: out.x, y: out.y, z: out.z, w: out.w }
+}
+
+pub fn JoltWorld.is_body_active(w: JoltWorld, h: pora_physics.BodyHandle) -> bool needs { NativeJolt } {
+    NativeJolt.is_active(w.raw, h.index) != 0u32
+}
+
+/// Puts slow settled debris chunks cleanly to sleep and returns total sleeping count.
+pub fn JoltWorld.settle_debris(
+    mut w: JoltWorld,
+    body_ids: [u32],
+    lin_speed_thresh: f32,
+    ang_speed_thresh: f32,
+) -> u32 needs { NativeJolt } {
+    NativeJolt.settle_debris(w.raw, body_ids, lin_speed_thresh, ang_speed_thresh)
+}
+
+/// Bulk reads `(pos, rot, is_active)` for all debris chunk IDs in a single zero-alloc FFI call.
+pub fn JoltWorld.get_chunk_states(
+    w: JoltWorld,
+    body_ids: [u32],
+    mut out_states: [JoltBodyState],
+) -> u32 needs { NativeJolt } {
+    NativeJolt.get_chunk_states(w.raw, body_ids, mut out_states)
 }
 
 pub fn JoltWorld.step(mut w: JoltWorld, dt: f32) -> i32 needs { NativeJolt } {

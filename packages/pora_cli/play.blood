@@ -1,6 +1,7 @@
-/// Live macOS Interactive Metal Window (`pora play [width] [height] [max_frames]`).
+/// Live macOS Interactive Metal Window (`pora play [width] [height] [max_frames] [mode]`).
 /// Drives AppKit + CAMetalLayer (4x MSAA, BGRA8Unorm, ProMotion VRR) using `pora_ecs.FixedClock`,
-/// `pora_rhi.LowLatencyVrrPacer`, and live state-preserving hot-reload on pressing `R`.
+/// `pora_rhi.LowLatencyVrrPacer`, all 10 `DiagnosticMode` passes (`0..9`), and live state-preserving
+/// hot-reload on pressing `R`.
 namespace pora_cli
 
 priv fn diag_mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
@@ -12,12 +13,22 @@ pub fn run_play_json(
     height: u32,
     max_frames: u64,
 ) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+    run_play_json_mode(width, height, max_frames, "beauty")
+}
+
+pub fn run_play_json_mode(
+    width: u32,
+    height: u32,
+    max_frames: u64,
+    initial_mode_name: str,
+) -> str needs { pora_metal.NativeMetal, pora_audio.NativeAudio, pora_hot.NativeHotHost, std.sys.Process, std.sys.Fs } {
+    let initial_mode = parse_diag_mode_any(initial_mode_name)
     let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 260u32)
     match move g_res {
         .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
         .Ok(g) => {
             let activate = max_frames == 0u64
-            let title = "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-6 Diag | R Hot-Reload | Esc Quit]"
+            let title = "Pora Engine — Pora Arena [WASD Move | Space Dash | 1-9,0 Diag (0..9) | R Hot-Reload | Esc Quit]"
             let win_res = try pora_metal.MetalWindow.open(width, height, title, activate)
             match move win_res {
                 .Err(err) => "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
@@ -37,6 +48,10 @@ pub fn run_play_json(
                     defer {
                         if move audio_opt is .Some(a) { a.destroy() }
                     }
+                    let acoustic_scene = pora_audio.AcousticScene.for_courtyard_arena()
+                    if audio_opt is .Some(ref_a) {
+                        ref_a.set_courtyard_reverb(acoustic_scene.reverb)
+                    }
                     let audio_cues_played: u64 = 0u64
 
                     let clock = pora_ecs.FixedClock.new(60.0f32)
@@ -51,6 +66,8 @@ pub fn run_play_json(
                     let reloads: u32 = 0u32
                     let last_ns = std.perf.now_ns()
                     let last_advice = pacer.update_and_advise(500u64, 2000u64)
+                    let last_win_mode: u32 = 0u32
+                    let active_mode = initial_mode
 
                     while max_frames == 0u64 || frames < max_frames {
                         let win_inp = win.poll()
@@ -59,6 +76,11 @@ pub fn run_play_json(
                         if win_inp.reload_requested != 0u32 {
                             let rj = hot.reload_and_step(0u64, true)
                             if rj.contains("\"ok\":true") { reloads += 1u32 }
+                        }
+
+                        if win_inp.diag_mode != last_win_mode {
+                            last_win_mode = win_inp.diag_mode
+                            active_mode = diag_mode_from_u32(win_inp.diag_mode)
                         }
 
                         let now_ns = std.perf.now_ns()
@@ -71,7 +93,7 @@ pub fn run_play_json(
 
                         let steps = clock.advance(dt_s)
                         let run_steps = if steps == 0u32 && max_frames > 0u64 { 1u32 } else { steps }
-                        let mode = diag_mode_from_u32(win_inp.diag_mode)
+                        let mode = active_mode
 
                         // If hot-reloaded dylib is active (user pressed R), step through live reloaded code!
                         let stepped_hot = false
@@ -105,10 +127,22 @@ pub fn run_play_json(
                                     }
                                 }
                                 if audio_opt is .Some(ref_a) {
-                                    ref_a.set_listener(pora_math.Vec3.new(game.hero_x, 1.0f32, game.hero_z), game.hero_yaw)
+                                    let listener_pos = pora_math.Vec3.new(game.hero_x, 1.2f32, game.hero_z)
+                                    ref_a.set_listener(listener_pos, game.hero_yaw)
                                     for ai in 0..game.audio_events.len() {
                                         let ev = game.audio_events[ai]
-                                        ref_a.play_spatial_raw(ev.kind, ev.x, 1.0f32, ev.z, 0.85f32, ev.pitch)
+                                        let src_pos = pora_math.Vec3.new(ev.x, 1.2f32, ev.z)
+                                        let occ = acoustic_scene.trace_occlusion(listener_pos, src_pos)
+                                        // Use occluded spatial playback for every combat cue
+                                        let kind = if ev.kind == 1u32 { pora_audio.SfxKind.PlasmaShot }
+                                            else if ev.kind == 2u32 { pora_audio.SfxKind.EnemyHit }
+                                            else if ev.kind == 3u32 { pora_audio.SfxKind.EnemyKill }
+                                            else if ev.kind == 4u32 { pora_audio.SfxKind.XpPickup }
+                                            else if ev.kind == 5u32 { pora_audio.SfxKind.HeroDash }
+                                            else if ev.kind == 7u32 { pora_audio.SfxKind.MasonryShatter }
+                                            else if ev.kind == 8u32 { pora_audio.SfxKind.AmbientRumble }
+                                            else { pora_audio.SfxKind.HeroDamage }
+                                        ref_a.play_spatial_ex(kind, src_pos, 0.85f32, ev.pitch, occ.occlusion, occ.lowpass_hz, occ.reverb_send)
                                         audio_cues_played += 1u64
                                     }
                                 }
@@ -135,7 +169,7 @@ pub fn run_play_json(
                     let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
                     let avg_cpu = if frames > 0u64 { total_cpu_us / frames } else { 0u64 }
                     let dev = pora_metal.gpu_device_name()
-                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads}"
+                    "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"gpu\":\"${json_escape(dev)}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads}"
                 }
             }
         }

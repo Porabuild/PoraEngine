@@ -54,14 +54,30 @@ priv fn step_cloth_zero_alloc(mut b: pora_physics.XpbdClothBanner, time_s: f32) 
     b.step(1.0f32 / 60.0f32, time_s)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn export_cloth_zero_alloc(
+    b: pora_physics.XpbdClothBanner,
+    mut verts: [pora_rhi.VertexGpu],
+    mut scratch: [pora_math.Vec3],
+    mut idxs: [u32],
+    mut gpu_p: [pora_physics.ClothParticleGpu],
+    mut gpu_c: [pora_physics.ClothConstraintGpu],
+) -> (u32, u32, u32, u32) {
+    let nv = b.write_mesh_vertices(mut verts, mut scratch, true)
+    let ni = b.write_mesh_indices(mut idxs, 0u32, true)
+    let np = b.pack_gpu_particles(mut gpu_p)
+    let nc = b.pack_gpu_constraints(mut gpu_c)
+    (nv, ni, np, nc)
+}
+
 test "xpbd_cloth_banner_zero_alloc_wind_flutter_and_stability" {
     let b = pora_physics.XpbdClothBanner.new(
         pora_math.Vec3.new(0.0f32, 4.0f32, 0.0f32),
         0.0f32,
         0.75f32,
         1.8f32,
-        3u32,
-        6u32,
+        4u32,
+        7u32,
         0.5f32,
     )
     let top0 = b.particles[0].pos
@@ -78,4 +94,176 @@ test "xpbd_cloth_banner_zero_alloc_wind_flutter_and_stability" {
     assert(bot1.sub(bot0).len() > 0.15f32)
     assert(std.f32.is_finite(bot1.x) && std.f32.is_finite(bot1.y) && std.f32.is_finite(bot1.z))
     assert(b.max_stretch_ratio() < 0.08f32)
+
+    // True continuous double-sided triangle mesh + GPU particle & constraint packing (0 heap allocs!)
+    let v_cnt = b.mesh_vertex_count(true).to_u64()
+    let i_cnt = b.mesh_index_count(true).to_u64()
+    let zero_v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.splat(0.0f32),
+        norm_v: std.simd.f32x4.splat(0.0f32),
+    }
+    let verts = Vec.filled<pora_rhi.VertexGpu>(v_cnt, zero_v)
+    let scratch = Vec.filled<pora_math.Vec3>((b.cols * b.rows).to_u64(), pora_math.VEC3_ZERO)
+    let idxs = Vec.filled<u32>(i_cnt, 0u32)
+    let gpu_p = Vec.filled<pora_physics.ClothParticleGpu>(
+        b.particles.len(),
+        pora_physics.ClothParticleGpu {
+            pos_inv_mass: std.simd.f32x4.splat(0.0f32),
+            prev_pos_pad: std.simd.f32x4.splat(0.0f32),
+        },
+    )
+    let gpu_c = Vec.filled<pora_physics.ClothConstraintGpu>(
+        b.links.len(),
+        pora_physics.ClothConstraintGpu { idx_a: 0u32, idx_b: 0u32, rest_len: 0.0f32, compliance: 0.0f32 },
+    )
+
+    let (nv, ni, np, nc) = export_cloth_zero_alloc(
+        b,
+        mut verts.slice_mut(0u64, v_cnt),
+        mut scratch.slice_mut(0u64, (b.cols * b.rows).to_u64()),
+        mut idxs.slice_mut(0u64, i_cnt),
+        mut gpu_p.slice_mut(0u64, b.particles.len()),
+        mut gpu_c.slice_mut(0u64, b.links.len()),
+    )
+    assert(nv == v_cnt.to_u32() && ni == i_cnt.to_u32())
+    assert(np == b.particles.len().to_u32() && nc == b.links.len().to_u32())
+
+    // Every vertex normal is unit-length & finite, UVs in [0, 1], indices in-bounds
+    for i in 0..v_cnt {
+        let pu = std.simd.f32x4.to_array(verts[i].pos_u)
+        let nrm = std.simd.f32x4.to_array(verts[i].norm_v)
+        assert(std.f32.is_finite(pu[0]) && std.f32.is_finite(pu[1]) && std.f32.is_finite(pu[2]))
+        assert(pu[3] >= 0.0f32 && pu[3] <= 1.0f32)
+        assert(nrm[3] >= 0.0f32 && nrm[3] <= 1.0f32)
+        let nlen = std.f32.sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2])
+        assert(std.f32.abs(nlen - 1.0f32) < 0.02f32)
+    }
+    for i in 0..i_cnt {
+        assert(idxs[i] < nv)
+    }
+
+    // Registers cleanly into GpuMeshPool
+    let pool = pora_rhi.GpuMeshPool.new(128u64, 512u64, 8u64)
+    let mid = b.register_into_mesh_pool(mut pool, true, 0u32)
+    assert(mid == 0u32 && pool.total_vertices() == nv && pool.total_indices() == ni)
+    assert(pora_physics.emit_cloth_c_abi().contains("ClothParticleGpu"))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_destruction_zero_alloc(mut dw: pora_physics.DestructionWorld) {
+    dw.step(1.0f32 / 60.0f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blast_destruction_zero_alloc(mut dw: pora_physics.DestructionWorld, origin: pora_math.Vec3) -> u32 {
+    dw.apply_radial_explosion(origin, 6.0f32, 22.0f32, 150.0f32, 4.5f32)
+}
+
+test "destruction_zero_alloc_fracture_blast_bounce_and_settled_sleep" {
+    let dw = pora_physics.DestructionWorld.new(-9.81f32, 0.0f32, 20.0f32, 8u64, 64u64)
+    let _p1 = dw.add_prop(.StonePillar, pora_math.Vec3.new(2.5f32, 1.8f32, 0.0f32), pora_math.Vec3.new(0.55f32, 1.8f32, 0.55f32), 100.0f32, 42u64)
+    let _p2 = dw.add_prop(.CoverWall, pora_math.Vec3.new(-3.0f32, 0.65f32, 0.0f32), pora_math.Vec3.new(1.1f32, 0.65f32, 0.35f32), 80.0f32, 99u64)
+    assert(dw.intact_prop_count() == 2u32)
+
+    // Blast near pillar fractures it with 0 heap allocations; cover wall outside radius stays intact
+    let spawned = blast_destruction_zero_alloc(mut dw, pora_math.Vec3.new(1.2f32, 1.0f32, 0.0f32))
+    assert(spawned == 12u32)
+    assert(dw.intact_prop_count() == 1u32)
+    assert(dw.active_chunk_count() == 12u32)
+    assert(dw.awake_chunk_count() == 12u32)
+
+    // Simulate 4 seconds: chunks scatter, bounce on floor_y=0, stay finite & in-bounds, and settle to sleep
+    for _ in 0..240u64 {
+        step_destruction_zero_alloc(mut dw)
+        for i in 0..dw.chunks.len() {
+            if !dw.chunks[i].active { continue }
+            let c = dw.chunks[i]
+            assert(c.pos.is_finite() && c.vel.is_finite())
+            assert(c.pos.y >= -0.05f32)
+            assert(std.f32.abs(c.pos.x) <= 20.05f32 && std.f32.abs(c.pos.z) <= 20.05f32)
+        }
+    }
+    assert(dw.sleeping_chunk_count() >= 10u32)
+
+    // Second radial explosion at debris centroid wakes sleeping chunks back up!
+    let sum_x = 0.0f32
+    let sum_z = 0.0f32
+    let cnt = 0.0f32
+    for i in 0..dw.chunks.len() {
+        if dw.chunks[i].active {
+            sum_x = sum_x + dw.chunks[i].pos.x
+            sum_z = sum_z + dw.chunks[i].pos.z
+            cnt = cnt + 1.0f32
+        }
+    }
+    let cx = if cnt > 0.0f32 { sum_x / cnt } else { 3.0f32 }
+    let cz = if cnt > 0.0f32 { sum_z / cnt } else { 0.0f32 }
+    let _ = blast_destruction_zero_alloc(mut dw, pora_math.Vec3.new(cx, 0.4f32, cz))
+    assert(dw.awake_chunk_count() >= 4u32)
+
+    // Deterministic replay: two fresh worlds with identical seed & blasts produce bit-identical poses
+    let dw_a = pora_physics.DestructionWorld.new(-9.81f32, 0.0f32, 20.0f32, 4u64, 32u64)
+    let dw_b = pora_physics.DestructionWorld.new(-9.81f32, 0.0f32, 20.0f32, 4u64, 32u64)
+    let _ = dw_a.add_prop(.CoverWall, pora_math.Vec3.new(1.5f32, 0.65f32, 0.0f32), pora_math.Vec3.new(1.0f32, 0.65f32, 0.35f32), 50.0f32, 1234u64)
+    let _ = dw_b.add_prop(.CoverWall, pora_math.Vec3.new(1.5f32, 0.65f32, 0.0f32), pora_math.Vec3.new(1.0f32, 0.65f32, 0.35f32), 50.0f32, 1234u64)
+    let _ = blast_destruction_zero_alloc(mut dw_a, pora_math.Vec3.new(0.5f32, 0.6f32, 0.0f32))
+    let _ = blast_destruction_zero_alloc(mut dw_b, pora_math.Vec3.new(0.5f32, 0.6f32, 0.0f32))
+    for _ in 0..90u64 {
+        step_destruction_zero_alloc(mut dw_a)
+        step_destruction_zero_alloc(mut dw_b)
+    }
+    for i in 0..dw_a.chunks.len() {
+        assert(dw_a.chunks[i].active == dw_b.chunks[i].active)
+        assert(dw_a.chunks[i].pos == dw_b.chunks[i].pos)
+        assert(dw_a.chunks[i].rot == dw_b.chunks[i].rot)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_foliage_zero_alloc(
+    mut ff: pora_physics.FoliageField,
+    hero: pora_math.Vec3,
+    mut out_v: [pora_rhi.VertexGpu],
+    mut out_i: [u32],
+) -> (u32, u32) {
+    ff.apply_actor_trample(hero, pora_math.Vec3.new(6.0f32, 0.0f32, 0.0f32), 2.5f32, 9.0f32)
+    ff.step(1.0f32 / 60.0f32)
+    ff.write_ribbon_mesh(mut out_v, mut out_i)
+}
+
+test "foliage_wind_zero_alloc_gusts_trample_blast_and_ribbon_mesh" {
+    let ff = pora_physics.FoliageField.new(48u64, pora_physics.WindParams.courtyard_ash())
+    ff.spawn_courtyard_tufts(777u64, 32u32, 0.0f32, 3.0f32, 14.0f32)
+    assert(ff.tufts.len() == 32u64)
+
+    let zero_v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.splat(0.0f32),
+        norm_v: std.simd.f32x4.splat(0.0f32),
+    }
+    let v_cap = 32u64 * pora_physics.FOLIAGE_VERTS_PER_TUFT.to_u64()
+    let i_cap = 32u64 * pora_physics.FOLIAGE_INDICES_PER_TUFT.to_u64()
+    let verts = Vec.filled<pora_rhi.VertexGpu>(v_cap, zero_v)
+    let idxs = Vec.filled<u32>(i_cap, 0u32)
+
+    ff.apply_radial_blast(pora_math.Vec3.new(5.0f32, 0.2f32, 0.0f32), 6.0f32, 18.0f32)
+
+    let last_nv: u32 = 0u32
+    let last_ni: u32 = 0u32
+    for t in 0..90u64 {
+        let hx = 4.0f32 + t.to_f32() * 0.05f32
+        let (nv, ni) = step_foliage_zero_alloc(
+            mut ff,
+            pora_math.Vec3.new(hx, 0.0f32, 0.0f32),
+            mut verts.slice_mut(0u64, v_cap),
+            mut idxs.slice_mut(0u64, i_cap),
+        )
+        last_nv = nv
+        last_ni = ni
+    }
+    assert(last_nv == v_cap.to_u32() && last_ni == i_cap.to_u32())
+    assert(ff.max_bend_ratio() > 0.02f32 && ff.max_bend_ratio() <= 0.83f32)
+    for i in 0..v_cap {
+        let pu = std.simd.f32x4.to_array(verts[i].pos_u)
+        assert(std.f32.is_finite(pu[0]) && std.f32.is_finite(pu[1]) && std.f32.is_finite(pu[2]))
+    }
 }

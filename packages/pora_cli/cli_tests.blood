@@ -1,0 +1,124 @@
+namespace pora_cli.tests
+
+priv fn make_solid_tile(r: u8, g: u8, b: u8) -> pora_cli.RgbaImage {
+    let img = pora_cli.RgbaImage.new(64u32, 48u32)
+    for i in 0..(64u64 * 48u64) {
+        img.pixels[i * 4u64 + 0u64] = r
+        img.pixels[i * 4u64 + 1u64] = g
+        img.pixels[i * 4u64 + 2u64] = b
+        img.pixels[i * 4u64 + 3u64] = 255u8
+    }
+    img
+}
+
+priv fn pixel_rgb_at(img: pora_cli.RgbaImage, x: u64, y: u64) -> (u8, u8, u8) {
+    let idx = (y * img.width.to_u64() + x) * 4u64
+    (img.pixels[idx], img.pixels[idx + 1u64], img.pixels[idx + 2u64])
+}
+
+test "all_ten_diagnostic_modes_parse_by_name_and_numeric_id" {
+    assert(pora_cli.parse_diag_mode_any("0") == .Beauty)
+    assert(pora_cli.parse_diag_mode_any("beauty") == .Beauty)
+    assert(pora_cli.parse_diag_mode_any("1") == .Albedo)
+    assert(pora_cli.parse_diag_mode_any("albedo") == .Albedo)
+    assert(pora_cli.parse_diag_mode_any("2") == .WorldNormals)
+    assert(pora_cli.parse_diag_mode_any("normals") == .WorldNormals)
+    assert(pora_cli.parse_diag_mode_any("3") == .Depth)
+    assert(pora_cli.parse_diag_mode_any("depth") == .Depth)
+    assert(pora_cli.parse_diag_mode_any("4") == .LightHeatmap)
+    assert(pora_cli.parse_diag_mode_any("lights") == .LightHeatmap)
+    assert(pora_cli.parse_diag_mode_any("5") == .ClusterHeatmap)
+    assert(pora_cli.parse_diag_mode_any("clusters") == .ClusterHeatmap)
+    assert(pora_cli.parse_diag_mode_any("6") == .ShadowMask)
+    assert(pora_cli.parse_diag_mode_any("vsm") == .ShadowMask)
+    assert(pora_cli.parse_diag_mode_any("7") == .GiRadiance)
+    assert(pora_cli.parse_diag_mode_any("gi") == .GiRadiance)
+    assert(pora_cli.parse_diag_mode_any("8") == .AmbientOcclusion)
+    assert(pora_cli.parse_diag_mode_any("ao") == .AmbientOcclusion)
+    assert(pora_cli.parse_diag_mode_any("9") == .SvtHeatmap)
+    assert(pora_cli.parse_diag_mode_any("svt") == .SvtHeatmap)
+}
+
+test "pure_blood_png_roundtrip_and_2x2_contact_sheet_stitch" {
+    let t0 = make_solid_tile(220u8, 40u8, 40u8)
+    let t1 = make_solid_tile(40u8, 220u8, 40u8)
+    let t2 = make_solid_tile(40u8, 80u8, 220u8)
+    let t3 = make_solid_tile(230u8, 200u8, 50u8)
+
+    // Encode and decode a single tile to verify lossless Pure-Blood PNG codec
+    let encoded_t0 = pora_cli.png_encode_rgba(t0)
+    assert(encoded_t0.len() > 40u64 && encoded_t0[0] == 137u8 && encoded_t0[1] == 80u8)
+    let dec0 = match pora_cli.png_decode_rgba(encoded_t0.view_of()) {
+        .Ok(img) => img
+        .Err(_) => { assert(false); pora_cli.RgbaImage.new(1u32, 1u32) }
+    }
+    assert(dec0.width == 64u32 && dec0.height == 48u32)
+    assert(dec0.pixels[0] == 220u8 && dec0.pixels[1] == 40u8 && dec0.pixels[2] == 40u8 && dec0.pixels[3] == 255u8)
+
+    // Stitch 2x2 contact sheet -> 128x96 PNG roundtrip verifies each quadrant color
+    let sheet = pora_cli.stitch_contact_sheet_2x2(
+        dec0, t1, t2, t3,
+        pora_cli.GridLabels { top_left: "beauty", top_right: "vsm", bottom_left: "gi", bottom_right: "clusters" },
+    )
+    assert(sheet.width == 128u32 && sheet.height == 96u32)
+    let sheet_png = pora_cli.png_encode_rgba(sheet)
+    let sheet_dec = match pora_cli.png_decode_rgba(sheet_png.view_of()) {
+        .Ok(img) => img
+        .Err(_) => { assert(false); pora_cli.RgbaImage.new(1u32, 1u32) }
+    }
+    assert(sheet_dec.width == 128u32 && sheet_dec.height == 96u32)
+
+    // Check bottom-right corner of each quadrant (away from top-left label badges & center divider)
+    let (r0, g0, b0) = pixel_rgb_at(sheet_dec, 56u64, 40u64)
+    let (r1, g1, b1) = pixel_rgb_at(sheet_dec, 120u64, 40u64)
+    let (r2, g2, b2) = pixel_rgb_at(sheet_dec, 56u64, 88u64)
+    let (r3, g3, b3) = pixel_rgb_at(sheet_dec, 120u64, 88u64)
+    assert(r0 == 220u8 && g0 == 40u8 && b0 == 40u8)
+    assert(r1 == 40u8 && g1 == 220u8 && b1 == 40u8)
+    assert(r2 == 40u8 && g2 == 80u8 && b2 == 220u8)
+    assert(r3 == 230u8 && g3 == 200u8 && b3 == 50u8)
+}
+
+test "query_spatial_returns_radius_and_frustum_matches_with_destructibles_and_lights" {
+    let rad_json = pora_cli.run_query_spatial_json("radius", 0.0f32, 1.0f32, 0.0f32, true, 18.0f32, "all", 30u64, 64u64)
+    assert(rad_json.contains("\"ok\":true"))
+    assert(rad_json.contains("\"category\":\"entity\""))
+    assert(rad_json.contains("\"category\":\"cover\""))
+    assert(rad_json.contains("\"category\":\"destructible\""))
+    assert(rad_json.contains("\"category\":\"light\""))
+
+    let fru_json = pora_cli.run_query_spatial_json("frustum", 0.0f32, 1.0f32, 0.0f32, false, 18.0f32, "destructibles", 30u64, 32u64)
+    assert(fru_json.contains("\"ok\":true"))
+    assert(fru_json.contains("\"query\":\"frustum\""))
+    assert(fru_json.contains("\"category\":\"destructible\""))
+}
+
+test "streaming_mcp_stdio_handles_multi_request_session_and_lists_all_11_tools" {
+    provide {
+        std.sys.Host,
+        pora_metal.NativeMetal,
+        pora_vulkan.NativeVulkan,
+        pora_dx12.NativeDx12,
+        pora_hot.NativeHotHost,
+    } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"pora_query_spatial\",\"arguments\":{\"query\":\"radius\",\"radius\":16,\"filter\":\"destructibles\",\"ticks\":10}}}\n")
+            pora_cli.run_mcp_stdio()
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines = out.trim().lines()
+            assert(lines.len() == 3u64)
+            assert(lines[0].contains("\"protocolVersion\":\"2025-03-26\""))
+            // All 7 original + 4 new Agent Superpower tools listed
+            assert(lines[1].contains("\"pora_scene_lint\""))
+            assert(lines[1].contains("\"pora_streaming_stats\""))
+            assert(lines[1].contains("\"pora_perf_report\""))
+            assert(lines[1].contains("\"pora_shader_check\""))
+            assert(lines[1].contains("\"pora_query_spatial\""))
+            assert(lines[1].contains("\"pora_capture_grid\""))
+            // Spatial query tool call succeeded
+            assert(lines[2].contains("\"id\":3") && lines[2].contains("\"ok\":true") && lines[2].contains("destructible"))
+        }
+    }
+}

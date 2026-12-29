@@ -1,0 +1,330 @@
+/// Pure-Blood Zero-Alloc Wind-Animated Foliage & Ash-Reed Solver (`pora_physics`).
+/// Simulates courtyard ash-reeds / charred grass tufts responding to traveling wind gusts,
+/// hero/enemy trample wake, and radial explosion shockwaves with `@budget(max_heap_allocs: 0)` on tick.
+/// Exports curved 3-tier tapered triangle-ribbon vertices (`pora_rhi.VertexGpu`) or instanced draws.
+namespace pora_physics
+
+@derive(Copy, Eq, Show)
+pub struct WindParams {
+    pub dir_x: f32
+    pub dir_z: f32
+    pub base_speed: f32
+    pub gust_strength: f32
+    pub gust_freq: f32
+    pub turbulence: f32
+}
+
+pub fn WindParams.courtyard_ash() -> WindParams {
+    WindParams {
+        dir_x: 0.84f32,
+        dir_z: 0.54f32,
+        base_speed: 2.8f32,
+        gust_strength: 2.2f32,
+        gust_freq: 1.75f32,
+        turbulence: 0.45f32,
+    }
+}
+
+@derive(Copy)
+pub struct FoliageTuft {
+    pub base_pos: pora_math.Vec3
+    pub height_m: f32
+    pub width_m: f32
+    pub yaw: f32
+    pub stiffness: f32
+    pub damping: f32
+    pub phase: f32
+    pub bend_x: f32
+    pub bend_z: f32
+    pub vel_x: f32
+    pub vel_z: f32
+    pub char_tint: f32
+}
+
+pub struct FoliageField {
+    pub tufts: Vec<FoliageTuft>
+    pub wind: WindParams
+    pub time_s: f32
+}
+
+pub fn FoliageField.new(cap: u64, wind: WindParams) -> FoliageField {
+    FoliageField {
+        tufts: Vec.with_capacity<FoliageTuft>(cap),
+        wind,
+        time_s: 0.0f32,
+    }
+}
+
+pub fn FoliageField.add_tuft(
+    mut f: FoliageField,
+    base_pos: pora_math.Vec3,
+    height_m: f32,
+    width_m: f32,
+    yaw: f32,
+    stiffness: f32,
+    phase: f32,
+    char_tint: f32,
+) {
+    let h = std.f32.clamp(height_m, 0.12f32, 2.2f32)
+    let w = std.f32.clamp(width_m, 0.03f32, 0.45f32)
+    let k = std.f32.clamp(stiffness, 6.0f32, 64.0f32)
+    let damp = std.f32.sqrt(k) * 1.15f32
+    f.tufts.push(FoliageTuft {
+        base_pos,
+        height_m: h,
+        width_m: w,
+        yaw,
+        stiffness: k,
+        damping: damp,
+        phase,
+        bend_x: 0.0f32,
+        bend_z: 0.0f32,
+        vel_x: 0.0f32,
+        vel_z: 0.0f32,
+        char_tint: std.f32.clamp(char_tint, 0.0f32, 1.0f32),
+    })
+}
+
+/// Deterministically populates wind-swept ash-reeds & charred grass tufts around courtyard flagstones.
+pub fn FoliageField.spawn_courtyard_tufts(
+    mut f: FoliageField,
+    seed: u64,
+    count: u32,
+    floor_y: f32,
+    inner_radius: f32,
+    outer_radius: f32,
+) {
+    let rng = pora_math.Rng.new(seed)
+    let r_in = std.f32.max(1.0f32, inner_radius)
+    let r_out = std.f32.max(r_in + 1.0f32, outer_radius)
+    for _ in 0..count.to_u64() {
+        let ang = rng.range_f32(0.0f32, std.f32.TAU)
+        let rad = rng.range_f32(r_in, r_out)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let pos = pora_math.Vec3.new(cs * rad, floor_y, sn * rad)
+        let h = rng.range_f32(0.32f32, 0.88f32)
+        let w = rng.range_f32(0.06f32, 0.14f32)
+        let yaw = rng.range_f32(0.0f32, std.f32.TAU)
+        let k = rng.range_f32(16.0f32, 34.0f32)
+        let phase = rng.range_f32(0.0f32, std.f32.TAU)
+        let tint = rng.range_f32(0.15f32, 0.92f32)
+        f.add_tuft(pos, h, w, yaw, k, phase, tint)
+    }
+}
+
+/// Applies zero-alloc radial trample bend as the hero or enemies sprint through foliage.
+pub fn FoliageField.apply_actor_trample(
+    mut f: FoliageField,
+    actor_pos: pora_math.Vec3,
+    actor_vel: pora_math.Vec3,
+    radius_m: f32,
+    strength: f32,
+) {
+    if !actor_pos.is_finite() || !actor_vel.is_finite() || !std.f32.is_finite(radius_m) || radius_m <= 0.05f32 {
+        return
+    }
+    let safe_str = if std.f32.is_finite(strength) { std.f32.clamp(strength, 0.0f32, 24.0f32) } else { 0.0f32 }
+    let r2 = radius_m * radius_m
+    for i in 0..f.tufts.len() {
+        let dx = f.tufts[i].base_pos.x - actor_pos.x
+        let dz = f.tufts[i].base_pos.z - actor_pos.z
+        let d2 = dx * dx + dz * dz
+        if d2 >= r2 { continue }
+        let dist = std.f32.sqrt(d2)
+        let falloff = 1.0f32 - (dist / radius_m)
+        let dir_x = if dist > 1.0e-3f32 { dx / dist } else { 1.0f32 }
+        let dir_z = if dist > 1.0e-3f32 { dz / dist } else { 0.0f32 }
+        let push_x = dir_x * safe_str * falloff + std.f32.clamp(actor_vel.x, -12.0f32, 12.0f32) * 0.25f32 * falloff
+        let push_z = dir_z * safe_str * falloff + std.f32.clamp(actor_vel.z, -12.0f32, 12.0f32) * 0.25f32 * falloff
+        f.tufts[i].vel_x = std.f32.clamp(f.tufts[i].vel_x + push_x, -14.0f32, 14.0f32)
+        f.tufts[i].vel_z = std.f32.clamp(f.tufts[i].vel_z + push_z, -14.0f32, 14.0f32)
+    }
+}
+
+/// Applies zero-alloc outward shockwave impulse across all foliage tufts within `radius_m`.
+pub fn FoliageField.apply_radial_blast(
+    mut f: FoliageField,
+    origin: pora_math.Vec3,
+    radius_m: f32,
+    impulse: f32,
+) {
+    if !origin.is_finite() || !std.f32.is_finite(radius_m) || radius_m <= 0.05f32 { return }
+    let safe_imp = if std.f32.is_finite(impulse) { std.f32.clamp(impulse, 0.0f32, 32.0f32) } else { 0.0f32 }
+    let r2 = radius_m * radius_m
+    for i in 0..f.tufts.len() {
+        let dx = f.tufts[i].base_pos.x - origin.x
+        let dz = f.tufts[i].base_pos.z - origin.z
+        let d2 = dx * dx + dz * dz
+        if d2 >= r2 { continue }
+        let dist = std.f32.sqrt(d2)
+        let falloff = (1.0f32 - (dist / radius_m))
+        let ff2 = falloff * falloff
+        let dir_x = if dist > 1.0e-3f32 { dx / dist } else { 1.0f32 }
+        let dir_z = if dist > 1.0e-3f32 { dz / dist } else { 0.0f32 }
+        f.tufts[i].vel_x = std.f32.clamp(f.tufts[i].vel_x + dir_x * safe_imp * ff2, -16.0f32, 16.0f32)
+        f.tufts[i].vel_z = std.f32.clamp(f.tufts[i].vel_z + dir_z * safe_imp * ff2, -16.0f32, 16.0f32)
+    }
+}
+
+/// Zero-alloc damped spring wind integration step for all tufts (`@budget(max_heap_allocs: 0)`).
+pub fn FoliageField.step(mut f: FoliageField, dt: f32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let safe_dt = std.f32.clamp(dt, 0.0005f32, 0.033f32)
+    f.time_s = f.time_s + safe_dt
+
+    let w_len = std.f32.sqrt(f.wind.dir_x * f.wind.dir_x + f.wind.dir_z * f.wind.dir_z)
+    let wx_dir = if w_len > 1.0e-4f32 { f.wind.dir_x / w_len } else { 1.0f32 }
+    let wz_dir = if w_len > 1.0e-4f32 { f.wind.dir_z / w_len } else { 0.0f32 }
+    // Perpendicular cross-wind axis for organic ash-reed swirl
+    let perp_x = -wz_dir
+    let perp_z = wx_dir
+
+    let n = f.tufts.len()
+    for i in 0..n {
+        let t = f.tufts[i]
+        let travel = (t.base_pos.x * wx_dir + t.base_pos.z * wz_dir) * 0.28f32 - f.time_s * f.wind.gust_freq
+        let wave = 0.5f32 + 0.5f32 * std.f32.sin(travel + t.phase * 0.35f32)
+        let flutter = std.f32.sin(f.time_s * 5.3f32 + t.phase + t.base_pos.x * 0.7f32)
+        let wind_mag = (f.wind.base_speed + f.wind.gust_strength * wave) * 0.65f32
+        let fx = wx_dir * wind_mag + perp_x * (f.wind.turbulence * flutter * 2.1f32)
+        let fz = wz_dir * wind_mag + perp_z * (f.wind.turbulence * flutter * 2.1f32)
+
+        // Damped Hooke spring restoring tuft toward vertical rest pose
+        let ax = fx - t.stiffness * t.bend_x - t.damping * t.vel_x
+        let az = fz - t.stiffness * t.bend_z - t.damping * t.vel_z
+
+        t.vel_x = std.f32.clamp(t.vel_x + ax * safe_dt, -16.0f32, 16.0f32)
+        t.vel_z = std.f32.clamp(t.vel_z + az * safe_dt, -16.0f32, 16.0f32)
+        t.bend_x = t.bend_x + t.vel_x * safe_dt
+        t.bend_z = t.bend_z + t.vel_z * safe_dt
+
+        // Preserve finite arc-length bound: tip bend radius never exceeds 0.82 * height_m
+        let max_b = t.height_m * 0.82f32
+        let b2 = t.bend_x * t.bend_x + t.bend_z * t.bend_z
+        if b2 > max_b * max_b && b2 > 1.0e-8f32 {
+            let s = max_b / std.f32.sqrt(b2)
+            t.bend_x = t.bend_x * s
+            t.bend_z = t.bend_z * s
+            // Damp outward velocity when hitting bend stop
+            t.vel_x = t.vel_x * 0.65f32
+            t.vel_z = t.vel_z * 0.65f32
+        }
+
+        f.tufts[i] = t
+    }
+}
+
+/// Vertices emitted per ash-reed ribbon (7 verts = 3 paired width rings + 1 pointed tip).
+pub const FOLIAGE_VERTS_PER_TUFT: u32 = 7u32
+/// Triangle indices emitted per ash-reed ribbon (5 triangles = 15 indices).
+pub const FOLIAGE_INDICES_PER_TUFT: u32 = 15u32
+
+/// Exports all tufts as curved tapered triangle-ribbon blades (`pora_rhi.VertexGpu`) with 0 heap allocations.
+/// Returns `(vertices_written, indices_written)`.
+pub fn FoliageField.write_ribbon_mesh(
+    f: FoliageField,
+    mut out_verts: [pora_rhi.VertexGpu],
+    mut out_indices: [u32],
+) -> (u32, u32) {
+    let max_by_v = out_verts.len() / FOLIAGE_VERTS_PER_TUFT.to_u64()
+    let max_by_i = out_indices.len() / FOLIAGE_INDICES_PER_TUFT.to_u64()
+    let count = std.num.min(f.tufts.len(), std.num.min(max_by_v, max_by_i))
+
+    for i in 0..count {
+        let t = f.tufts[i]
+        let (sy, cy) = std.f32.sin_cos(t.yaw)
+        let side = pora_math.Vec3.new(cy, 0.0f32, -sy)
+        let bend_len_sq = t.bend_x * t.bend_x + t.bend_z * t.bend_z
+        // Tip Y drops smoothly as blade bends to conserve reed length
+        let tip_h = std.f32.sqrt(std.f32.max(0.02f32, t.height_m * t.height_m - bend_len_sq))
+
+        // Quadratic Bezier spine points at s = 0.0, 0.35, 0.70, 1.0
+        let p0 = t.base_pos
+        let p1 = pora_math.Vec3.new(t.base_pos.x + t.bend_x * 0.1225f32, t.base_pos.y + tip_h * 0.35f32, t.base_pos.z + t.bend_z * 0.1225f32)
+        let p2 = pora_math.Vec3.new(t.base_pos.x + t.bend_x * 0.49f32,   t.base_pos.y + tip_h * 0.70f32, t.base_pos.z + t.bend_z * 0.49f32)
+        let p3 = pora_math.Vec3.new(t.base_pos.x + t.bend_x,             t.base_pos.y + tip_h,           t.base_pos.z + t.bend_z)
+
+        let tan0 = p1.sub(p0).normalize_or_zero()
+        let tan1 = p2.sub(p0).normalize_or_zero()
+        let tan2 = p3.sub(p1).normalize_or_zero()
+        let tan3 = p3.sub(p2).normalize_or_zero()
+
+        let n0 = side.cross(tan0).normalize_or_zero()
+        let n1 = side.cross(tan1).normalize_or_zero()
+        let n2 = side.cross(tan2).normalize_or_zero()
+        let n3 = side.cross(tan3).normalize_or_zero()
+
+        let hw0 = t.width_m * 0.50f32
+        let hw1 = t.width_m * 0.38f32
+        let hw2 = t.width_m * 0.22f32
+
+        let vb = i * FOLIAGE_VERTS_PER_TUFT.to_u64()
+        let v0l = p0.sub(side.scale(hw0))
+        let v0r = p0.add(side.scale(hw0))
+        let v1l = p1.sub(side.scale(hw1))
+        let v1r = p1.add(side.scale(hw1))
+        let v2l = p2.sub(side.scale(hw2))
+        let v2r = p2.add(side.scale(hw2))
+
+        out_verts[vb + 0u64] = pora_rhi.VertexGpu { pos_u: v0l.to_simd4(0.0f32), norm_v: n0.to_simd4(0.0f32) }
+        out_verts[vb + 1u64] = pora_rhi.VertexGpu { pos_u: v0r.to_simd4(1.0f32), norm_v: n0.to_simd4(0.0f32) }
+        out_verts[vb + 2u64] = pora_rhi.VertexGpu { pos_u: v1l.to_simd4(0.0f32), norm_v: n1.to_simd4(0.35f32) }
+        out_verts[vb + 3u64] = pora_rhi.VertexGpu { pos_u: v1r.to_simd4(1.0f32), norm_v: n1.to_simd4(0.35f32) }
+        out_verts[vb + 4u64] = pora_rhi.VertexGpu { pos_u: v2l.to_simd4(0.0f32), norm_v: n2.to_simd4(0.70f32) }
+        out_verts[vb + 5u64] = pora_rhi.VertexGpu { pos_u: v2r.to_simd4(1.0f32), norm_v: n2.to_simd4(0.70f32) }
+        out_verts[vb + 6u64] = pora_rhi.VertexGpu { pos_u: p3.to_simd4(0.5f32),  norm_v: n3.to_simd4(1.0f32) }
+
+        let ib = i * FOLIAGE_INDICES_PER_TUFT.to_u64()
+        let vbu = vb.to_u32()
+        // Tier 0 quad (2 tris)
+        out_indices[ib +  0u64] = vbu + 0u32; out_indices[ib +  1u64] = vbu + 1u32; out_indices[ib +  2u64] = vbu + 2u32
+        out_indices[ib +  3u64] = vbu + 1u32; out_indices[ib +  4u64] = vbu + 3u32; out_indices[ib +  5u64] = vbu + 2u32
+        // Tier 1 quad (2 tris)
+        out_indices[ib +  6u64] = vbu + 2u32; out_indices[ib +  7u64] = vbu + 3u32; out_indices[ib +  8u64] = vbu + 4u32
+        out_indices[ib +  9u64] = vbu + 3u32; out_indices[ib + 10u64] = vbu + 5u32; out_indices[ib + 11u64] = vbu + 4u32
+        // Tip triangle
+        out_indices[ib + 12u64] = vbu + 4u32; out_indices[ib + 13u64] = vbu + 5u32; out_indices[ib + 14u64] = vbu + 6u32
+    }
+
+    (count.to_u32() * FOLIAGE_VERTS_PER_TUFT, count.to_u32() * FOLIAGE_INDICES_PER_TUFT)
+}
+
+/// Zero-alloc instanced draw export for charred ash-reeds into a pre-reserved `DrawInstance` vec.
+pub fn FoliageField.pack_draw_instances(
+    f: FoliageField,
+    mut out: Vec<pora_rhi.DrawInstance>,
+    max_instances: u64,
+    mesh_id: f32,
+) -> u32 {
+    let emitted: u32 = 0u32
+    for i in 0..f.tufts.len() {
+        if out.len() >= max_instances { break }
+        let t = f.tufts[i]
+        let bend_yaw = t.yaw + std.f32.atan2(t.bend_x, t.bend_z + 0.15f32) * 0.35f32
+        let mid_x = t.base_pos.x + t.bend_x * 0.45f32
+        let mid_y = t.base_pos.y + t.height_m * 0.48f32
+        let mid_z = t.base_pos.z + t.bend_z * 0.45f32
+        // Charred ash-olive palette modulated by `char_tint`
+        let r = std.f32.lerp(0.14f32, 0.28f32, t.char_tint)
+        let g = std.f32.lerp(0.16f32, 0.25f32, t.char_tint)
+        let b = std.f32.lerp(0.11f32, 0.16f32, t.char_tint)
+        out.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([mid_x, mid_y, mid_z, bend_yaw]),
+            scale_mesh: std.simd.f32x4.from_array([t.width_m, t.height_m, t.width_m * 0.5f32, mesh_id]),
+            albedo_rough: std.simd.f32x4.from_array([r, g, b, 0.88f32]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, (400u64 + i).to_f32()]),
+        })
+        emitted += 1u32
+    }
+    emitted
+}
+
+pub fn FoliageField.max_bend_ratio(f: FoliageField) -> f32 {
+    let worst = 0.0f32
+    for i in 0..f.tufts.len() {
+        let t = f.tufts[i]
+        let b = std.f32.sqrt(t.bend_x * t.bend_x + t.bend_z * t.bend_z) / std.f32.max(t.height_m, 0.05f32)
+        if b > worst { worst = b }
+    }
+    worst
+}

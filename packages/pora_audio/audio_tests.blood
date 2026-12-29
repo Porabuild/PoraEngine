@@ -11,10 +11,39 @@ priv fn channel_rms(stereo: [f32], ch: u64) -> f32 {
     std.f32.sqrt(sum / frames.to_f32())
 }
 
+/// Estimates high-frequency energy via first-order sample difference RMS (sensitive to low-pass damping).
+priv fn high_freq_rms(stereo: [f32]) -> f32 {
+    let frames = stereo.len() / 2u64
+    if frames < 2u64 { return 0.0f32 }
+    let sum = 0.0f32
+    for i in 1..frames {
+        let dl = stereo[i * 2u64] - stereo[(i - 1u64) * 2u64]
+        let dr = stereo[i * 2u64 + 1u64] - stereo[(i - 1u64) * 2u64 + 1u64]
+        sum = sum + 0.5f32 * (dl * dl + dr * dr)
+    }
+    std.f32.sqrt(sum / (frames - 1u64).to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trace_occlusion_zero_alloc(
+    scene: AcousticScene,
+    listener: pora_math.Vec3,
+    source: pora_math.Vec3,
+) -> OcclusionResult {
+    scene.trace_occlusion(listener, source)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fdn_reverb_zero_alloc(mut rev: FdnReverbState, mut stereo: [f32]) {
+    rev.process_stereo_inplace(mut stereo)
+}
+
 test "miniaudio_procedural_sfx_spatial_panning_and_distance_attenuation" {
     provide { NativeAudio } {
         let eng = AudioEngine.new(48000u32, true)?
         defer AudioEngine.destroy(move eng)
+        // Disable reverb for pure dry pan/attenuation verification
+        eng.set_courtyard_reverb(FdnReverbParams.stone_courtyard(36.0f32, 1.0f32, 0.0f32))
         eng.set_listener(pora_math.VEC3_ZERO, 0.0f32)
 
         // 1. Play right-panned PlasmaShot (+5m on X axis -> right channel MUST dominate left channel)
@@ -43,18 +72,135 @@ test "miniaudio_procedural_sfx_spatial_panning_and_distance_attenuation" {
         assert(rms_near > rms_far * 3.0f32 && rms_far > 0.002f32)
         let _ = eng.render_pcm(mut drain.slice_mut(0u64, 16384u64))
 
-        // 3. Polyphonic stress test: all 6 SFX fired simultaneously stay finite and soft-limited [-1, 1]
+        // 3. Polyphonic stress test: all 8 SFX (incl. MasonryShatter & AmbientRumble) stay finite [-1, 1]
         eng.play_spatial(.PlasmaShot, pora_math.VEC3_ZERO, 1.5f32, 1.0f32)
         eng.play_spatial(.EnemyHit, pora_math.VEC3_ZERO, 1.5f32, 1.1f32)
         eng.play_spatial(.EnemyKill, pora_math.VEC3_ZERO, 1.5f32, 0.9f32)
         eng.play_spatial(.XpPickup, pora_math.VEC3_ZERO, 1.5f32, 1.2f32)
         eng.play_spatial(.HeroDash, pora_math.VEC3_ZERO, 1.5f32, 1.0f32)
         eng.play_spatial(.HeroDamage, pora_math.VEC3_ZERO, 1.5f32, 1.0f32)
-        assert(eng.active_voices() == 6u32)
+        eng.play_spatial(.MasonryShatter, pora_math.VEC3_ZERO, 1.4f32, 1.0f32)
+        eng.play_spatial(.AmbientRumble, pora_math.VEC3_ZERO, 0.9f32, 1.0f32)
+        assert(eng.active_voices() == 8u32)
         let _ = eng.render_pcm(mut buf.slice_mut(0u64, 2048u64))
         for i in 0..buf.len() {
             assert(std.f32.is_finite(buf[i]))
             assert(buf[i] >= -1.0f32 && buf[i] <= 1.0f32)
         }
     }
+}
+
+test "voice_stealing_uses_free_slots_first_then_steals_quietest_oldest_under_horde_load" {
+    provide { NativeAudio } {
+        let eng = AudioEngine.new(48000u32, true)?
+        defer AudioEngine.destroy(move eng)
+        eng.set_courtyard_reverb(FdnReverbParams.stone_courtyard(36.0f32, 1.0f32, 0.0f32))
+        eng.set_listener(pora_math.VEC3_ZERO, 0.0f32)
+
+        // 1. Trigger a long high-energy AmbientRumble (slot 0) + 35 short shots that finish between spawns.
+        //    Blind modulo stealing would have overwritten slot 0 at spawn #32!
+        //    Free-slot-first MUST preserve AmbientRumble with 0 stolen voices!
+        eng.play_spatial(.AmbientRumble, pora_math.VEC3_ZERO, 1.0f32, 1.0f32)
+        let small = Vec.filled<f32>(8192u64, 0.0f32) // ~85ms (drains 75ms PlasmaShot completely)
+        for _ in 0..40u64 {
+            eng.play_spatial(.PlasmaShot, pora_math.Vec3.new(2.0f32, 0.0f32, 0.0f32), 0.7f32, 1.0f32)
+            let _ = eng.render_pcm(mut small.slice_mut(0u64, 8192u64))
+        }
+        assert(eng.voices_stolen() == 0u32)
+
+        // 2. Now saturate all 32 voices with quiet distant pickups, then fire loud nearby MasonryShatter!
+        let eng2 = AudioEngine.new(48000u32, true)?
+        defer AudioEngine.destroy(move eng2)
+        eng2.set_courtyard_reverb(FdnReverbParams.stone_courtyard(36.0f32, 1.0f32, 0.0f32))
+        eng2.set_listener(pora_math.VEC3_ZERO, 0.0f32)
+
+        for i in 0..32u64 {
+            // Distant quiet pickups at 9m
+            eng2.play_spatial(.XpPickup, pora_math.Vec3.new(9.0f32, 0.0f32, i.to_f32() * 0.01f32), 0.35f32, 1.0f32)
+        }
+        assert(eng2.active_voices() == 32u32)
+        assert(eng2.voices_stolen() == 0u32)
+
+        // Fire 4 loud close MasonryShatter cues -> must steal 4 quiet victims (no dropouts!)
+        for _ in 0..4u64 {
+            eng2.play_spatial(.MasonryShatter, pora_math.Vec3.new(0.5f32, 0.0f32, 0.0f32), 1.4f32, 1.0f32)
+        }
+        assert(eng2.active_voices() == 32u32)
+        assert(eng2.voices_stolen() == 4u32)
+
+        let out = Vec.filled<f32>(2048u64, 0.0f32)
+        let _ = eng2.render_pcm(mut out.slice_mut(0u64, 2048u64))
+        // Loud shatter dominates output (not dropped!)
+        assert(channel_rms(out.view_of(), 0u64) > 0.25f32)
+    }
+}
+
+test "courtyard_ray_occlusion_lowpass_damping_and_fdn_stone_reverb" {
+    let scene = AcousticScene.new(8u64, FdnReverbParams.default_courtyard())
+    scene.add_pillar(0.0f32, -4.0f32, 1.0f32, 5.0f32, 0.80f32)
+
+    let listener = pora_math.Vec3.new(0.0f32, 1.5f32, 0.0f32)
+    let clear_src = pora_math.Vec3.new(5.0f32, 1.5f32, 0.0f32)
+    let blocked_src = pora_math.Vec3.new(0.0f32, 1.5f32, -8.0f32)
+
+    // 1. Zero-alloc 1st-order occlusion query
+    let occ_clear = trace_occlusion_zero_alloc(scene, listener, clear_src)
+    let occ_blocked = trace_occlusion_zero_alloc(scene, listener, blocked_src)
+    assert(occ_clear.occluder_count == 0u32 && occ_clear.occlusion < 0.01f32 && occ_clear.lowpass_hz > 17000.0f32)
+    assert(occ_blocked.occluder_count == 1u32 && occ_blocked.occlusion > 0.75f32 && occ_blocked.lowpass_hz < 1800.0f32)
+    assert(occ_blocked.reverb_send > occ_clear.reverb_send)
+
+    // 2. Native miniaudio engine verifies real high-frequency low-pass damping when occluded behind stone pillar
+    provide { NativeAudio } {
+        let eng_clear = AudioEngine.new(48000u32, true)?
+        defer AudioEngine.destroy(move eng_clear)
+        eng_clear.set_courtyard_reverb(FdnReverbParams.stone_courtyard(36.0f32, 1.0f32, 0.0f32))
+        eng_clear.set_listener(listener, 0.0f32)
+
+        let eng_occ = AudioEngine.new(48000u32, true)?
+        defer AudioEngine.destroy(move eng_occ)
+        eng_occ.set_courtyard_reverb(FdnReverbParams.stone_courtyard(36.0f32, 1.0f32, 0.0f32))
+        eng_occ.set_listener(listener, 0.0f32)
+
+        // Same distance (8m), one clear (+X) vs one occluded (-Z behind pillar)
+        let _ = eng_clear.play_spatial_occluded(scene, listener, .MasonryShatter, pora_math.Vec3.new(8.0f32, 1.5f32, 0.0f32), 1.5f32, 1.0f32)
+        let _ = eng_occ.play_spatial_occluded(scene, listener, .MasonryShatter, blocked_src, 1.5f32, 1.0f32)
+
+        let buf_clear = Vec.filled<f32>(4096u64, 0.0f32)
+        let buf_occ = Vec.filled<f32>(4096u64, 0.0f32)
+        let _ = eng_clear.render_pcm(mut buf_clear.slice_mut(0u64, 4096u64))
+        let _ = eng_occ.render_pcm(mut buf_occ.slice_mut(0u64, 4096u64))
+        assert(high_freq_rms(buf_clear.view_of()) > high_freq_rms(buf_occ.view_of()) * 3.0f32)
+
+        // 3. FDN stone courtyard reverb produces sustained finite tail AFTER the dry voice ends
+        let eng_rev = AudioEngine.new(48000u32, true)?
+        defer AudioEngine.destroy(move eng_rev)
+        eng_rev.set_courtyard_reverb(FdnReverbParams.stone_courtyard(36.0f32, 1.6f32, 0.45f32))
+        eng_rev.set_listener(listener, 0.0f32)
+        eng_rev.play_spatial(.PlasmaShot, pora_math.Vec3.new(1.0f32, 1.5f32, 0.0f32), 1.4f32, 1.0f32)
+
+        // Render first 120ms (dry 75ms shot finishes completely)
+        let head = Vec.filled<f32>(12000u64, 0.0f32)
+        let _ = eng_rev.render_pcm(mut head.slice_mut(0u64, 12000u64))
+        assert(eng_rev.active_voices() == 0u32)
+
+        // Render next 45ms: stone courtyard FDN tail MUST still ring audibly & stay finite!
+        let tail = Vec.filled<f32>(4320u64, 0.0f32)
+        let _ = eng_rev.render_pcm(mut tail.slice_mut(0u64, 4320u64))
+        let tail_rms = channel_rms(tail.view_of(), 0u64)
+        assert(tail_rms > 0.002f32 && std.f32.is_finite(tail_rms))
+    }
+
+    // 4. Pure-Blood FDN reverb DSP reference runs with 0 heap allocations & decays smoothly
+    let rev = FdnReverbState.new(48000u32, FdnReverbParams.stone_courtyard(36.0f32, 1.4f32, 0.45f32))
+    let imp = Vec.filled<f32>(8192u64, 0.0f32)
+    imp[0] = 0.85f32
+    imp[1] = 0.85f32
+    fdn_reverb_zero_alloc(mut rev, mut imp.slice_mut(0u64, 8192u64))
+    let tail_energy = 0.0f32
+    for i in 2048..8192u64 {
+        assert(std.f32.is_finite(imp[i]) && imp[i] >= -1.0f32 && imp[i] <= 1.0f32)
+        tail_energy = tail_energy + imp[i] * imp[i]
+    }
+    assert(tail_energy > 0.005f32)
 }
