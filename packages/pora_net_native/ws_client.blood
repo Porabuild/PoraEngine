@@ -232,7 +232,10 @@ pub fn NativeWsClient.poll_frame(
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     ]
 
-    for attempt in 0..8u32 {
+    let start_ms = if timeout_ms > 0u32 { monotonic_now_ms() } else { 0u64 }
+    let max_wait = timeout_ms.to_u64()
+
+    for _ in 0..64u32 {
         match pora_net.ws_decode_frame(c.recv_buf.view_of(), mut out_payload) {
             .Frame { opcode, payload_len, consumed, .. } => {
                 shift_left_vec(mut c.recv_buf, consumed.to_u64())
@@ -263,22 +266,34 @@ pub fn NativeWsClient.poll_frame(
                 return .Closed
             }
             .NeedMore => {
-                let wait = if attempt == 0u32 { timeout_ms } else { 0u32 }
-                if wait > 0u32 {
-                    let prc = c.sock.poll_read(wait)
-                    if prc < 0 {
-                        c.open = false
-                        return .Closed
-                    }
-                    if prc == 0 { return .None }
-                }
                 let n = c.sock.recv(mut tmp)
                 if n < 0 {
                     c.open = false
                     return .Closed
                 }
-                if n == 0 { return .None }
-                for i in 0..n.to_u64() { c.recv_buf.push(tmp[i]) }
+                if n > 0 {
+                    for i in 0..n.to_u64() { c.recv_buf.push(tmp[i]) }
+                    continue
+                }
+                if timeout_ms == 0u32 { return .None }
+                let now = monotonic_now_ms()
+                let elapsed = if now >= start_ms { now - start_ms } else { 0u64 }
+                if elapsed >= max_wait { return .None }
+                let rem = (max_wait - elapsed).to_u32()
+                let prc = c.sock.poll_read(rem)
+                if prc < 0 {
+                    c.open = false
+                    return .Closed
+                }
+                if prc == 0 { return .None }
+                let n2 = c.sock.recv(mut tmp)
+                if n2 < 0 {
+                    c.open = false
+                    return .Closed
+                }
+                if n2 > 0 {
+                    for i in 0..n2.to_u64() { c.recv_buf.push(tmp[i]) }
+                }
             }
         }
     }

@@ -1548,8 +1548,46 @@ async function boot() {
 
   const wasmRes = await fetch("./pora_web.wasm");
   const { instance } = await WebAssembly.instantiate(await wasmRes.arrayBuffer(), {});
-  const ex = instance.exports;
-  if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
+  const rawEx = instance.exports;
+  if (typeof rawEx.__wasm_call_ctors === "function") rawEx.__wasm_call_ctors();
+  const ex = {
+    ...rawEx,
+    pora_web_mesh_pool_create: rawEx.pora_web_mesh_pool_create || (() => rawEx.pora_web_asset_create(0)),
+    pora_web_svt_create: rawEx.pora_web_svt_create || (() => rawEx.pora_web_asset_create(1)),
+    pora_web_hud_stats: rawEx.pora_web_hud_stats || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 3, 0, p, n)),
+    pora_web_svt_info: rawEx.pora_web_svt_info || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 1, 0, p, n)),
+    pora_web_coop_checksum: rawEx.pora_web_coop_checksum || ((h, uc, p, n) => rawEx.pora_web_copy_buf_u32(h, 2, uc, p, n)),
+    pora_web_coop_can_predict: rawEx.pora_web_coop_can_predict || ((h) => rawEx.pora_web_free(h, 4)),
+    pora_web_coop_script_input: rawEx.pora_web_coop_script_input || ((sid, slot, tick, p, n) => rawEx.pora_web_copy_buf_f32(BigInt(slot & 3), 3, (((sid & 0xFF) << 24) | (tick & 0xFFFFFF)) >>> 0, p, n)),
+    pora_web_copy_audio_events: rawEx.pora_web_copy_audio_events || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 3, p, n)),
+    pora_web_copy_dynamic_meshes: rawEx.pora_web_copy_dynamic_meshes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 4, p, n)),
+    pora_web_copy_particle_emitters: rawEx.pora_web_copy_particle_emitters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 5, p, n)),
+    pora_web_copy_bone_palettes: rawEx.pora_web_copy_bone_palettes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 6, p, n)),
+    pora_web_copy_sdf_occluders: rawEx.pora_web_copy_sdf_occluders || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 7, p, n)),
+    pora_web_coop_copy_uniforms: rawEx.pora_web_coop_copy_uniforms || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 0, p, n)),
+    pora_web_coop_copy_instances: rawEx.pora_web_coop_copy_instances || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 1, p, n)),
+    pora_web_coop_copy_lights: rawEx.pora_web_coop_copy_lights || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 2, p, n)),
+    pora_web_coop_copy_audio_events: rawEx.pora_web_coop_copy_audio_events || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 3, p, n)),
+    pora_web_coop_copy_dynamic_meshes: rawEx.pora_web_coop_copy_dynamic_meshes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 4, p, n)),
+    pora_web_coop_copy_particle_emitters: rawEx.pora_web_coop_copy_particle_emitters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 5, p, n)),
+    pora_web_coop_copy_bone_palettes: rawEx.pora_web_coop_copy_bone_palettes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 6, p, n)),
+    pora_web_coop_copy_sdf_occluders: rawEx.pora_web_coop_copy_sdf_occluders || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 7, p, n)),
+    pora_web_coop_destroy: rawEx.pora_web_coop_destroy || ((h) => rawEx.pora_web_free(h, 1)),
+    pora_web_mesh_pool_destroy: rawEx.pora_web_mesh_pool_destroy || ((h) => rawEx.pora_web_free(h, 2)),
+    pora_web_svt_destroy: rawEx.pora_web_svt_destroy || ((h) => rawEx.pora_web_free(h, 3)),
+    pora_web_mesh_pool_counts: rawEx.pora_web_mesh_pool_counts || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 0, p, n)),
+    pora_web_copy_mesh_pool_indices: rawEx.pora_web_copy_mesh_pool_indices || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 1, p, n)),
+    pora_web_copy_mesh_pool_descriptors: rawEx.pora_web_copy_mesh_pool_descriptors || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 2, p, n)),
+    pora_web_copy_skin_weights: rawEx.pora_web_copy_skin_weights || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 0, 3, p, n)),
+    pora_web_copy_mesh_pool_vertices: rawEx.pora_web_copy_mesh_pool_vertices || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 2, 0, p, n)),
+    pora_web_copy_mesh_pool_clusters: rawEx.pora_web_copy_mesh_pool_clusters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 2, 1, p, n)),
+    pora_web_svt_copy_physical: rawEx.pora_web_svt_copy_physical || ((h, p, n) => rawEx.pora_web_svt_copy_u8(h, 0, p, n)),
+    pora_web_svt_copy_indirection: rawEx.pora_web_svt_copy_indirection || ((h, p, n) => rawEx.pora_web_svt_copy_u8(h, 1, p, n)),
+    pora_web_svt_copy_normal: rawEx.pora_web_svt_copy_normal || ((h, p, n) => rawEx.pora_web_svt_copy_u8(h, 2, p, n)),
+    pora_web_coop_pack_latest: rawEx.pora_web_coop_pack_latest || ((h, p, n) => rawEx.pora_web_coop_pack_u8(h, 0, 0, p, n)),
+    pora_web_coop_make_ping: rawEx.pora_web_coop_make_ping || ((h, t, p, n) => rawEx.pora_web_coop_pack_u8(h, 1, t, p, n)),
+    pora_web_coop_make_audit: rawEx.pora_web_coop_make_audit || ((h, p, n) => rawEx.pora_web_coop_pack_u8(h, 2, 0, p, n)),
+  };
 
   const game = ex.pora_web_create(seed, initialEnemies);
   if (game === 0n) {
