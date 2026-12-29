@@ -31,6 +31,24 @@ int32_t pora_metal_upload_svt_atlas(
     return -99;
 }
 
+int32_t pora_metal_upload_svt_normal_atlas(
+    const uint8_t *normal_rgba,
+    size_t normal_len,
+    uint32_t width,
+    uint32_t height
+) {
+    (void)normal_rgba; (void)normal_len; (void)width; (void)height;
+    return -99;
+}
+
+int32_t pora_metal_upload_particle_emitters(
+    const PoraParticleEmitterGpu *emitters,
+    size_t emitter_count
+) {
+    (void)emitters; (void)emitter_count;
+    return -99;
+}
+
 int32_t pora_metal_render_png(
     const PoraFrameUniforms *uniforms,
     const PoraDrawInstance *instances,

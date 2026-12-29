@@ -140,4 +140,24 @@ _Static_assert(offsetof(SvtFeedbackGpu, mip_level) == 4, "SvtFeedbackGpu.mip_lev
 _Static_assert(offsetof(SvtFeedbackGpu, tile_x) == 8, "SvtFeedbackGpu.tile_x: offset");
 _Static_assert(offsetof(SvtFeedbackGpu, tile_y) == 12, "SvtFeedbackGpu.tile_y: offset");
 
+typedef struct ParticleGpu {
+    blood_f32x4 pos_age;
+    blood_f32x4 vel_life;
+    blood_f32x4 color_size;
+} ParticleGpu;
+_Static_assert(sizeof(ParticleGpu) == 48, "ParticleGpu: size");
+_Static_assert(_Alignof(ParticleGpu) == 16, "ParticleGpu: align");
+_Static_assert(offsetof(ParticleGpu, pos_age) == 0, "ParticleGpu.pos_age: offset");
+_Static_assert(offsetof(ParticleGpu, vel_life) == 16, "ParticleGpu.vel_life: offset");
+_Static_assert(offsetof(ParticleGpu, color_size) == 32, "ParticleGpu.color_size: offset");
+
+typedef struct ParticleEmitterGpu {
+    blood_f32x4 pos_radius;
+    blood_f32x4 rate_kind_vel;
+} ParticleEmitterGpu;
+_Static_assert(sizeof(ParticleEmitterGpu) == 32, "ParticleEmitterGpu: size");
+_Static_assert(_Alignof(ParticleEmitterGpu) == 16, "ParticleEmitterGpu: align");
+_Static_assert(offsetof(ParticleEmitterGpu, pos_radius) == 0, "ParticleEmitterGpu.pos_radius: offset");
+_Static_assert(offsetof(ParticleEmitterGpu, rate_kind_vel) == 16, "ParticleEmitterGpu.rate_kind_vel: offset");
+
 #endif

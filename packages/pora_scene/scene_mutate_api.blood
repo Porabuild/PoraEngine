@@ -1,0 +1,326 @@
+/// Wave 5 Live AI-Agent Scene Mutation & Weather Preset Contract (`packages/pora_scene/scene_mutate_api.blood`).
+/// Frozen in Phase 5.0 so WS-5B (E-Day look-dev & scene extraction), WS-5D (`pora_mutate_scene` MCP + web HUD),
+/// and WS-5A (SSR / god-rays / RCAS / GPU particles) build against one deterministic, pure-Blood interface.
+namespace pora_scene
+
+pub const MAX_MUTATION_UNDO_DEPTH: u64 = 32u64
+
+/// Cinematic E-Day atmospheric weather & lighting presets.
+@derive(Copy, Eq, Show)
+pub enum WeatherPreset {
+    /// Default Gears E-Day storm-lit ruined courtyard at dusk (slate sky, warm sodium/lantern key).
+    StormDusk
+    /// Crimson emergence eclipse (high-contrast rim light, dense ash & embers, low sun).
+    BloodEclipse
+    /// Heavy rainstorm on wet basalt cobbles (high wetness + SSR reflections, cool overcast sky).
+    OvercastRain
+    /// Cold post-battle dawn breaking through ash haze (low golden-amber god-rays, drifting dust).
+    AshDawn
+}
+
+pub fn WeatherPreset.to_name(p: WeatherPreset) -> str {
+    match p {
+        .StormDusk => "storm_dusk"
+        .BloodEclipse => "blood_eclipse"
+        .OvercastRain => "overcast_rain"
+        .AshDawn => "ash_dawn"
+    }
+}
+
+pub fn WeatherPreset.from_name(s: str) -> Option<WeatherPreset> {
+    let t = s.trim()
+    if t == "storm_dusk" || t == "dusk" || t == "default" { .Some(.StormDusk) }
+    else if t == "blood_eclipse" || t == "eclipse" || t == "blood" { .Some(.BloodEclipse) }
+    else if t == "overcast_rain" || t == "rain" || t == "storm" { .Some(.OvercastRain) }
+    else if t == "ash_dawn" || t == "dawn" || t == "ash" { .Some(.AshDawn) }
+    else { .None }
+}
+
+/// Linear RGB sky/sun/fog parameters derived deterministically from a `WeatherPreset` (44 bytes).
+@derive(Copy, Eq, Show)
+pub struct WeatherAtmosphere {
+    pub sun_color_r: f32
+    pub sun_color_g: f32
+    pub sun_color_b: f32
+    pub sun_intensity: f32
+    pub sky_zenith_r: f32
+    pub sky_zenith_g: f32
+    pub sky_zenith_b: f32
+    pub sky_horizon_r: f32
+    pub sky_horizon_g: f32
+    pub sky_horizon_b: f32
+    pub ambient_strength: f32
+}
+
+pub fn WeatherPreset.atmosphere(p: WeatherPreset) -> WeatherAtmosphere {
+    match p {
+        .StormDusk => WeatherAtmosphere {
+            sun_color_r: 1.00f32, sun_color_g: 0.72f32, sun_color_b: 0.44f32, sun_intensity: 2.65f32,
+            sky_zenith_r: 0.032f32, sky_zenith_g: 0.048f32, sky_zenith_b: 0.095f32,
+            sky_horizon_r: 0.165f32, sky_horizon_g: 0.115f32, sky_horizon_b: 0.125f32,
+            ambient_strength: 0.22f32,
+        }
+        .BloodEclipse => WeatherAtmosphere {
+            sun_color_r: 1.00f32, sun_color_g: 0.26f32, sun_color_b: 0.16f32, sun_intensity: 2.35f32,
+            sky_zenith_r: 0.045f32, sky_zenith_g: 0.014f32, sky_zenith_b: 0.022f32,
+            sky_horizon_r: 0.240f32, sky_horizon_g: 0.055f32, sky_horizon_b: 0.048f32,
+            ambient_strength: 0.16f32,
+        }
+        .OvercastRain => WeatherAtmosphere {
+            sun_color_r: 0.68f32, sun_color_g: 0.78f32, sun_color_b: 0.94f32, sun_intensity: 1.55f32,
+            sky_zenith_r: 0.038f32, sky_zenith_g: 0.052f32, sky_zenith_b: 0.078f32,
+            sky_horizon_r: 0.110f32, sky_horizon_g: 0.135f32, sky_horizon_b: 0.165f32,
+            ambient_strength: 0.28f32,
+        }
+        .AshDawn => WeatherAtmosphere {
+            sun_color_r: 1.00f32, sun_color_g: 0.64f32, sun_color_b: 0.34f32, sun_intensity: 3.10f32,
+            sky_zenith_r: 0.048f32, sky_zenith_g: 0.058f32, sky_zenith_b: 0.088f32,
+            sky_horizon_r: 0.260f32, sky_horizon_g: 0.165f32, sky_horizon_b: 0.110f32,
+            ambient_strength: 0.24f32,
+        }
+    }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Live mutable scene configuration driven by `pora_mutate_scene` MCP, `pora play` shortcuts, and web HUD (60 bytes <= 64B).
+@derive(Copy, Eq, Show)
+pub struct SceneMutationConfig {
+    pub weather: WeatherPreset
+    pub sun_azimuth_deg: f32
+    pub sun_elevation_deg: f32
+    pub fog_density: f32
+    pub exposure_ev: f32
+    pub bloom_intensity: f32
+    pub ssr_strength: f32
+    pub wetness: f32
+    pub godray_strength: f32
+    pub sharpen_strength: f32
+    pub cam_yaw_offset_deg: f32
+    pub cam_pitch_offset_deg: f32
+    pub cam_zoom_scale: f32
+    pub blast_cover_mask: u32
+}
+
+pub fn SceneMutationConfig.default_eday() -> SceneMutationConfig {
+    SceneMutationConfig {
+        weather: .StormDusk,
+        sun_azimuth_deg: -42.0f32,
+        sun_elevation_deg: 24.0f32,
+        fog_density: 0.0115f32,
+        exposure_ev: 1.08f32,
+        bloom_intensity: 0.28f32,
+        ssr_strength: 0.65f32,
+        wetness: 0.55f32,
+        godray_strength: 0.35f32,
+        sharpen_strength: 0.38f32,
+        cam_yaw_offset_deg: 0.0f32,
+        cam_pitch_offset_deg: 0.0f32,
+        cam_zoom_scale: 1.0f32,
+        blast_cover_mask: 0u32,
+    }
+}
+
+pub fn SceneMutationConfig.from_weather(preset: WeatherPreset) -> SceneMutationConfig {
+    match preset {
+        .StormDusk => SceneMutationConfig.default_eday()
+        .BloodEclipse => SceneMutationConfig {
+            weather: .BloodEclipse,
+            sun_azimuth_deg: -68.0f32,
+            sun_elevation_deg: 16.0f32,
+            fog_density: 0.0165f32,
+            exposure_ev: 1.02f32,
+            bloom_intensity: 0.36f32,
+            ssr_strength: 0.55f32,
+            wetness: 0.40f32,
+            godray_strength: 0.55f32,
+            sharpen_strength: 0.40f32,
+            cam_yaw_offset_deg: 0.0f32,
+            cam_pitch_offset_deg: 0.0f32,
+            cam_zoom_scale: 1.0f32,
+            blast_cover_mask: 0u32,
+        }
+        .OvercastRain => SceneMutationConfig {
+            weather: .OvercastRain,
+            sun_azimuth_deg: -24.0f32,
+            sun_elevation_deg: 38.0f32,
+            fog_density: 0.0180f32,
+            exposure_ev: 1.12f32,
+            bloom_intensity: 0.22f32,
+            ssr_strength: 0.90f32,
+            wetness: 0.92f32,
+            godray_strength: 0.18f32,
+            sharpen_strength: 0.32f32,
+            cam_yaw_offset_deg: 0.0f32,
+            cam_pitch_offset_deg: 0.0f32,
+            cam_zoom_scale: 1.0f32,
+            blast_cover_mask: 0u32,
+        }
+        .AshDawn => SceneMutationConfig {
+            weather: .AshDawn,
+            sun_azimuth_deg: -82.0f32,
+            sun_elevation_deg: 14.0f32,
+            fog_density: 0.0145f32,
+            exposure_ev: 1.15f32,
+            bloom_intensity: 0.34f32,
+            ssr_strength: 0.48f32,
+            wetness: 0.35f32,
+            godray_strength: 0.72f32,
+            sharpen_strength: 0.42f32,
+            cam_yaw_offset_deg: 0.0f32,
+            cam_pitch_offset_deg: 0.0f32,
+            cam_zoom_scale: 1.0f32,
+            blast_cover_mask: 0u32,
+        }
+    }
+}
+
+pub fn SceneMutationConfig.clone_cfg(c: SceneMutationConfig) -> SceneMutationConfig {
+    SceneMutationConfig {
+        weather: c.weather,
+        sun_azimuth_deg: c.sun_azimuth_deg,
+        sun_elevation_deg: c.sun_elevation_deg,
+        fog_density: c.fog_density,
+        exposure_ev: c.exposure_ev,
+        bloom_intensity: c.bloom_intensity,
+        ssr_strength: c.ssr_strength,
+        wetness: c.wetness,
+        godray_strength: c.godray_strength,
+        sharpen_strength: c.sharpen_strength,
+        cam_yaw_offset_deg: c.cam_yaw_offset_deg,
+        cam_pitch_offset_deg: c.cam_pitch_offset_deg,
+        cam_zoom_scale: c.cam_zoom_scale,
+        blast_cover_mask: c.blast_cover_mask,
+    }
+}
+
+pub fn SceneMutationConfig.clamped(c: SceneMutationConfig) -> SceneMutationConfig {
+    SceneMutationConfig {
+        weather: c.weather,
+        sun_azimuth_deg: clamp_f32(c.sun_azimuth_deg, -180.0f32, 180.0f32),
+        sun_elevation_deg: clamp_f32(c.sun_elevation_deg, 5.0f32, 85.0f32),
+        fog_density: clamp_f32(c.fog_density, 0.0f32, 0.08f32),
+        exposure_ev: clamp_f32(c.exposure_ev, 0.25f32, 3.0f32),
+        bloom_intensity: clamp_f32(c.bloom_intensity, 0.0f32, 1.5f32),
+        ssr_strength: clamp_f32(c.ssr_strength, 0.0f32, 1.0f32),
+        wetness: clamp_f32(c.wetness, 0.0f32, 1.0f32),
+        godray_strength: clamp_f32(c.godray_strength, 0.0f32, 2.0f32),
+        sharpen_strength: clamp_f32(c.sharpen_strength, 0.0f32, 0.995f32),
+        cam_yaw_offset_deg: clamp_f32(c.cam_yaw_offset_deg, -180.0f32, 180.0f32),
+        cam_pitch_offset_deg: clamp_f32(c.cam_pitch_offset_deg, -45.0f32, 45.0f32),
+        cam_zoom_scale: clamp_f32(c.cam_zoom_scale, 0.45f32, 2.5f32),
+        blast_cover_mask: c.blast_cover_mask,
+    }
+}
+
+/// Computes normalized sun direction vector from `sun_azimuth_deg` and `sun_elevation_deg`.
+pub fn SceneMutationConfig.sun_direction(c: SceneMutationConfig) -> pora_math.Vec3 {
+    let deg2rad = 0.0174532925f32
+    let (sin_az, cos_az) = std.f32.sin_cos(c.sun_azimuth_deg * deg2rad)
+    let (sin_el, cos_el) = std.f32.sin_cos(c.sun_elevation_deg * deg2rad)
+    pora_math.Vec3.new(cos_az * cos_el, sin_el, sin_az * cos_el)
+}
+
+/// Packs `godray_strength` and `sharpen_strength` for `FrameUniforms.reserved0.y`.
+pub fn SceneMutationConfig.packed_godray_sharpen(c: SceneMutationConfig) -> f32 {
+    pora_rhi.pack_godray_sharpen(c.godray_strength, c.sharpen_strength)
+}
+
+/// Bounded deterministic undo history for live AI-agent scene mutations.
+pub struct SceneMutationHistory {
+    pub current: SceneMutationConfig
+    pub undo_stack: Vec<SceneMutationConfig>
+    pub max_depth: u64
+}
+
+pub fn SceneMutationHistory.new() -> SceneMutationHistory {
+    SceneMutationHistory {
+        current: SceneMutationConfig.default_eday(),
+        undo_stack: Vec.new(),
+        max_depth: MAX_MUTATION_UNDO_DEPTH,
+    }
+}
+
+pub fn SceneMutationHistory.depth(h: SceneMutationHistory) -> u64 {
+    h.undo_stack.len()
+}
+
+pub fn SceneMutationHistory.push_and_apply(mut h: SceneMutationHistory, next_cfg: SceneMutationConfig) {
+    if h.undo_stack.len() >= h.max_depth && h.max_depth > 0u64 {
+        let trimmed: Vec<SceneMutationConfig> = Vec.new()
+        for i in 1u64..h.undo_stack.len() {
+            trimmed.push(h.undo_stack[i].clone_cfg())
+        }
+        h.undo_stack = trimmed
+    }
+    h.undo_stack.push(h.current.clone_cfg())
+    h.current = next_cfg.clamped()
+}
+
+pub fn SceneMutationHistory.undo(mut h: SceneMutationHistory) -> bool {
+    let n = h.undo_stack.len()
+    if n == 0u64 {
+        return false
+    }
+    let prev = h.undo_stack[n - 1u64].clone_cfg()
+    let kept: Vec<SceneMutationConfig> = Vec.new()
+    for i in 0u64..(n - 1u64) {
+        kept.push(h.undo_stack[i].clone_cfg())
+    }
+    h.undo_stack = kept
+    h.current = prev
+    true
+}
+
+pub fn SceneMutationHistory.reset(mut h: SceneMutationHistory) {
+    h.push_and_apply(SceneMutationConfig.default_eday())
+}
+
+test "Phase 5.0 Wave 5 ABI POD sizes, godray-sharpen packing, and WeatherPreset mutation undo" {
+    // 1. Verify frozen Wave 5 GPU PODs & flag constants
+    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 320u64
+    assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64
+    assert std.mem.size_of<pora_rhi.ParticleEmitterGpu>() == 32u64
+    assert pora_rhi.PORA_FLAG_SVT_NORMAL == 64u32
+    assert pora_rhi.PORA_FLAG_GPU_PARTICLES == 128u32
+    assert pora_rhi.PORA_FLAG_SSR == 256u32
+    assert pora_rhi.PORA_FLAG_CLUSTER_INDIRECT == 512u32
+    assert pora_rhi.PORA_FLAG_WAVE5_ALL == 1023u32
+
+    // 2. Verify godray/sharpen packer backwards compatibility and precision
+    assert pora_rhi.pack_godray_sharpen(0.0f32, 0.0f32) == 0.0f32
+    let packed = pora_rhi.pack_godray_sharpen(0.5f32, 0.42f32)
+    assert packed > 128.41f32 && packed < 128.43f32
+
+    // 3. Verify WeatherPreset round-trip & SceneMutationConfig clamping
+    assert WeatherPreset.from_name("storm_dusk") == .Some(.StormDusk)
+    assert WeatherPreset.from_name("blood_eclipse") == .Some(.BloodEclipse)
+    assert WeatherPreset.from_name("overcast_rain") == .Some(.OvercastRain)
+    assert WeatherPreset.from_name("ash_dawn") == .Some(.AshDawn)
+    assert WeatherPreset.from_name("unknown_mode") == .None
+    assert WeatherPreset.OvercastRain.to_name() == "overcast_rain"
+
+    let rain = SceneMutationConfig.from_weather(.OvercastRain)
+    assert rain.wetness > 0.85f32 && rain.ssr_strength > 0.85f32
+    let sun = rain.sun_direction()
+    assert sun.y > 0.5f32 && sun.y < 0.75f32
+
+    // 4. Verify bounded deterministic undo history
+    let hist = SceneMutationHistory.new()
+    assert hist.depth() == 0u64
+    assert hist.current.weather == .StormDusk
+    let extreme = SceneMutationConfig.from_weather(.BloodEclipse)
+    extreme.fog_density = 99.0f32
+    extreme.ssr_strength = 4.0f32
+    hist.push_and_apply(extreme)
+    assert hist.depth() == 1u64
+    assert hist.current.weather == .BloodEclipse
+    assert hist.current.fog_density == 0.08f32
+    assert hist.current.ssr_strength == 1.0f32
+    assert hist.undo()
+    assert hist.depth() == 0u64
+    assert hist.current.weather == .StormDusk
+    assert !hist.undo()
+}

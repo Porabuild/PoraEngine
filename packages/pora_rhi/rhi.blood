@@ -1,14 +1,39 @@
-/// Pora Engine v4 GPU ABI, capability tiers, and Render Hardware Interface (RHI) contract.
+/// Pora Engine v5 GPU ABI, capability tiers, and Render Hardware Interface (RHI) contract.
 /// Every GPU POD struct derives C11, Metal, WGSL, and HLSL headers directly from Blood
 /// via `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` — zero CPU/GPU drift across all 4 platforms.
-/// See `docs/WAVE4_ABI_CONTRACT.md` for the frozen cross-backend slot & entry-point specification.
+/// See `docs/WAVE5_ABI_CONTRACT.md` for the frozen cross-backend slot & entry-point specification.
 namespace pora_rhi
 
 pub const MAX_POINT_LIGHTS: u32 = 1024u32
 pub const MAX_MESH_ASSETS: u32 = 64u32
 pub const MAX_DRAW_INSTANCES: u32 = 4096u32
+pub const MAX_GPU_PARTICLES: u32 = 4096u32
+pub const MAX_PARTICLE_EMITTERS: u32 = 16u32
 pub const FRAME_UNIFORMS_BYTES: u32 = 320u32
 pub const FRAME_UNIFORMS_FLOATS: u32 = 80u32
+
+// Frozen cross-backend `render_flags` telemetry bitmask (bits 0..5 Wave 4, bits 6..9 Wave 5).
+pub const PORA_FLAG_MEGA_GEOM: u32 = 1u32
+pub const PORA_FLAG_VSM: u32 = 2u32
+pub const PORA_FLAG_RESTIR: u32 = 4u32
+pub const PORA_FLAG_RC_GI_AO: u32 = 8u32
+pub const PORA_FLAG_HDR_POST: u32 = 16u32
+pub const PORA_FLAG_SVT_ATLAS: u32 = 32u32
+pub const PORA_FLAG_SVT_NORMAL: u32 = 64u32
+pub const PORA_FLAG_GPU_PARTICLES: u32 = 128u32
+pub const PORA_FLAG_SSR: u32 = 256u32
+pub const PORA_FLAG_CLUSTER_INDIRECT: u32 = 512u32
+pub const PORA_FLAG_WAVE4_ALL: u32 = 63u32
+pub const PORA_FLAG_WAVE5_ALL: u32 = 1023u32
+
+/// Packs volumetric god-ray strength (`[0.0, 4.0]`) and RCAS sharpen strength (`[0.0, 0.995]`)
+/// into `FrameUniforms.reserved0.y` (`0.0` remains backwards-compatible with Wave 4).
+pub fn pack_godray_sharpen(godray_strength: f32, sharpen_strength: f32) -> f32 {
+    let g = if godray_strength < 0.0f32 { 0.0f32 } else if godray_strength > 4.0f32 { 4.0f32 } else { godray_strength }
+    let s = if sharpen_strength < 0.0f32 { 0.0f32 } else if sharpen_strength > 0.995f32 { 0.995f32 } else { sharpen_strength }
+    let g_q = (g * 256.0f32 + 0.5f32).to_u32()
+    g_q.to_f32() + s
+}
 
 @derive(Copy, Eq, Show)
 pub enum RenderTier {
@@ -140,7 +165,7 @@ pub fn DeviceCaps.browser_webgpu() -> DeviceCaps {
 /// - `post_params`: (exposure_ev, bloom_threshold, bloom_intensity, fog_height_falloff)
 /// - `gi_vsm_params`: (vsm_atlas_dim, vsm_depth_bias, rc_probe_scale, ao_strength)
 /// - `svt_params`: (svt_mip_blend, svt_tile_dim, frame_index_f, render_flags_f)
-/// - `reserved0`: (cam_jitter_x, cam_jitter_y, dt_s, mesh_pool_count_f)
+/// - `reserved0`: (ssr_strength, godray_sharpen_packed, dt_s, mesh_pool_count_f)
 @repr(C, nopad)
 @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
 pub struct FrameUniforms {
@@ -250,7 +275,29 @@ pub struct SvtFeedbackGpu {
     pub tile_y: u32
 }
 
-/// Emits C11 header declaring all Pora Engine v4 GPU ABI structs with `_Static_assert` checks.
+/// GPU-simulated atmospheric particle (48 bytes = 3 x float4, 16-byte aligned, zero implicit padding).
+/// - `pos_age`: (world_x, world_y, world_z, age_s)
+/// - `vel_life`: (vel_x, vel_y, vel_z, lifetime_s)
+/// - `color_size`: (linear_r, linear_g, linear_b, packed_size_kind)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct ParticleGpu {
+    pub pos_age: simd<f32, 4>
+    pub vel_life: simd<f32, 4>
+    pub color_size: simd<f32, 4>
+}
+
+/// GPU particle emitter descriptor (32 bytes = 2 x float4, 16-byte aligned, zero implicit padding).
+/// - `pos_radius`: (world_x, world_y, world_z, spawn_radius_m)
+/// - `rate_kind_vel`: (spawn_rate_hz, kind_f32 [0=ember,1=rain,2=smoke,3=spark], init_speed_mps, spread_rad)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct ParticleEmitterGpu {
+    pub pos_radius: simd<f32, 4>
+    pub rate_kind_vel: simd<f32, 4>
+}
+
+/// Emits C11 header declaring all Pora Engine v5 GPU ABI structs with `_Static_assert` checks.
 pub fn emit_c_abi_header() -> str {
     abi.c_header("PORA_GPU_ABI_H", [
         abi.C.c_decl(Option<FrameUniforms>.None),
@@ -260,6 +307,8 @@ pub fn emit_c_abi_header() -> str {
         abi.C.c_decl(Option<MeshDescriptorGpu>.None),
         abi.C.c_decl(Option<MeshletClusterGpu>.None),
         abi.C.c_decl(Option<SvtFeedbackGpu>.None),
+        abi.C.c_decl(Option<ParticleGpu>.None),
+        abi.C.c_decl(Option<ParticleEmitterGpu>.None),
     ])
 }
 
@@ -273,6 +322,8 @@ pub fn emit_metal_abi_header() -> str {
         abi.Metal.metal_decl(Option<MeshDescriptorGpu>.None),
         abi.Metal.metal_decl(Option<MeshletClusterGpu>.None),
         abi.Metal.metal_decl(Option<SvtFeedbackGpu>.None),
+        abi.Metal.metal_decl(Option<ParticleGpu>.None),
+        abi.Metal.metal_decl(Option<ParticleEmitterGpu>.None),
     ])
 }
 
@@ -286,6 +337,8 @@ pub fn emit_wgsl_abi_header() -> str {
         abi.Wgsl.wgsl_decl(Option<MeshDescriptorGpu>.None),
         abi.Wgsl.wgsl_decl(Option<MeshletClusterGpu>.None),
         abi.Wgsl.wgsl_decl(Option<SvtFeedbackGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<ParticleGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<ParticleEmitterGpu>.None),
     ])
 }
 
@@ -299,5 +352,7 @@ pub fn emit_hlsl_abi_header() -> str {
         abi.Hlsl.hlsl_decl(Option<MeshDescriptorGpu>.None),
         abi.Hlsl.hlsl_decl(Option<MeshletClusterGpu>.None),
         abi.Hlsl.hlsl_decl(Option<SvtFeedbackGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<ParticleGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<ParticleEmitterGpu>.None),
     ])
 }

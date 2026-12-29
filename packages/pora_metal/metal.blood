@@ -3,9 +3,9 @@
 /// `VertexGpu` 32B, `MeshDescriptorGpu` 32B, `MeshletClusterGpu` 64B) with zero drift.
 namespace pora_metal
 
-/// Extended v4 GPU render telemetry (64 bytes, C-aligned, matches `PoraRenderStats`).
+/// Extended v5 GPU render telemetry (96 bytes, C-aligned, matches `PoraRenderStats`).
 @repr(C)
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct RenderStats {
     pub gpu_time_us: u64
     pub cpu_time_us: u64
@@ -21,6 +21,14 @@ pub struct RenderStats {
     pub vram_used_kb: u32
     pub svt_resident_pages: u32
     pub render_flags: u32
+    pub pass_cull_us: u32
+    pub pass_vsm_us: u32
+    pub pass_hiz_us: u32
+    pub pass_restir_us: u32
+    pub pass_gi_ao_us: u32
+    pub pass_pbr_us: u32
+    pub pass_particles_us: u32
+    pub pass_post_us: u32
 }
 
 pub fn RenderStats.zeroed(width: u32, height: u32) -> RenderStats {
@@ -39,6 +47,14 @@ pub fn RenderStats.zeroed(width: u32, height: u32) -> RenderStats {
         vram_used_kb: 0u32,
         svt_resident_pages: 0u32,
         render_flags: 0u32,
+        pass_cull_us: 0u32,
+        pass_vsm_us: 0u32,
+        pass_hiz_us: 0u32,
+        pass_restir_us: 0u32,
+        pass_gi_ao_us: 0u32,
+        pass_pbr_us: 0u32,
+        pass_particles_us: 0u32,
+        pass_post_us: 0u32,
     }
 }
 
@@ -71,6 +87,16 @@ pub extern service NativeMetal {
         indirection_width: u32,
         indirection_height: u32,
     ) -> i32 = "pora_metal_upload_svt_atlas"
+
+    fn upload_svt_normal_atlas(
+        normal_rgba: [u8],
+        width: u32,
+        height: u32,
+    ) -> i32 = "pora_metal_upload_svt_normal_atlas"
+
+    fn upload_particle_emitters(
+        emitters: [pora_rhi.ParticleEmitterGpu],
+    ) -> i32 = "pora_metal_upload_particle_emitters"
 
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
@@ -130,6 +156,24 @@ pub fn upload_svt_atlas(
         indirection_width,
         indirection_height,
     )
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_svt_normal_atlas(
+    normal_rgba: [u8],
+    width: u32,
+    height: u32,
+) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_svt_normal_atlas(normal_rgba, width, height)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_particle_emitters(
+    emitters: [pora_rhi.ParticleEmitterGpu],
+) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_particle_emitters(emitters)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }

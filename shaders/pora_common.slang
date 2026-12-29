@@ -81,15 +81,40 @@ struct LightReservoirGpu {
     float hit_z;
 };
 
-static const uint PORA_FLAG_MEGA_GEOM = 1u;
-static const uint PORA_FLAG_VSM       = 2u;
-static const uint PORA_FLAG_RESTIR    = 4u;
-static const uint PORA_FLAG_RC_GI_AO  = 8u;
-static const uint PORA_FLAG_HDR_POST  = 16u;
-static const uint PORA_FLAG_SVT_ATLAS = 32u;
+struct ParticleGpu {
+    float4 pos_age;    // (world_x, world_y, world_z, age_s)
+    float4 vel_life;   // (vel_x, vel_y, vel_z, lifetime_s)
+    float4 color_size; // (linear_r, linear_g, linear_b, packed_size_kind)
+};
 
-static const uint RESTIR_TILE_COLS = 120u;
-static const uint RESTIR_TILE_ROWS = 68u;
+struct ParticleEmitterGpu {
+    float4 pos_radius;    // (world_x, world_y, world_z, spawn_radius_m)
+    float4 rate_kind_vel; // (spawn_rate_hz, kind_f32, init_speed_mps, spread_rad)
+};
+
+static const uint PORA_FLAG_MEGA_GEOM        = 1u;
+static const uint PORA_FLAG_VSM              = 2u;
+static const uint PORA_FLAG_RESTIR           = 4u;
+static const uint PORA_FLAG_RC_GI_AO         = 8u;
+static const uint PORA_FLAG_HDR_POST         = 16u;
+static const uint PORA_FLAG_SVT_ATLAS        = 32u;
+static const uint PORA_FLAG_SVT_NORMAL       = 64u;
+static const uint PORA_FLAG_GPU_PARTICLES    = 128u;
+static const uint PORA_FLAG_SSR              = 256u;
+static const uint PORA_FLAG_CLUSTER_INDIRECT = 512u;
+
+static const uint MAX_GPU_PARTICLES          = 4096u;
+static const uint MAX_PARTICLE_EMITTERS      = 16u;
+static const uint RESTIR_TILE_COLS           = 120u;
+static const uint RESTIR_TILE_ROWS           = 68u;
+
+float unpack_godray_strength(float packed) {
+    return floor(max(packed, 0.0)) / 256.0;
+}
+
+float unpack_sharpen_strength(float packed) {
+    return frac(max(packed, 0.0));
+}
 
 uint pcg_hash(uint v) {
     uint state = v * 747796405u + 2891336453u;

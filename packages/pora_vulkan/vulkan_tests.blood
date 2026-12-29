@@ -1,7 +1,7 @@
 namespace pora_vulkan
 
 test "vulkan_c_abi_geom_png_pool_svt_and_probe" {
-    assert(std.mem.size_of<VulkanRenderStats>() == 64u64)
+    assert(std.mem.size_of<VulkanRenderStats>() == 96u64)
     provide { NativeVulkan } {
         assert(verify_c_abi())
         assert(selftest_geometry_and_png(""))
@@ -26,6 +26,12 @@ test "vulkan_c_abi_geom_png_pool_svt_and_probe" {
         let px = Vec.filled<u8>(64u64, 255u8)
         let ind = Vec.filled<u8>(16u64, 255u8)
         upload_svt_atlas(px.view_of(), 4u32, 4u32, ind.view_of(), 2u32, 2u32)?
+        upload_svt_normal_atlas(px.view_of(), 4u32, 4u32)?
+        let em = [pora_rhi.ParticleEmitterGpu {
+            pos_radius: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.5f32]),
+            rate_kind_vel: std.simd.f32x4.from_array([32.0f32, 0.0f32, 2.0f32, 0.4f32]),
+        }]
+        upload_particle_emitters(em)?
 
         let info = probe_vulkan()
         let name = gpu_device_name()

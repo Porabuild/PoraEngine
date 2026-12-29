@@ -1521,6 +1521,34 @@ int32_t pora_metal_upload_svt_atlas(
     }
 }
 
+int32_t pora_metal_upload_svt_normal_atlas(
+    const uint8_t *normal_rgba,
+    size_t normal_len,
+    uint32_t width,
+    uint32_t height
+) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if (width == 0u || height == 0u || width > 16384u || height > 16384u) return -1;
+        size_t need = (size_t)width * (size_t)height * 4u;
+        if (!normal_rgba || normal_len < need) return -1;
+        return 0;
+    }
+}
+
+int32_t pora_metal_upload_particle_emitters(
+    const PoraParticleEmitterGpu *emitters,
+    size_t emitter_count
+) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if (emitter_count > 16u || (emitter_count > 0u && !emitters)) return -1;
+        return 0;
+    }
+}
+
 int32_t pora_metal_render_png(
     const PoraFrameUniforms *uniforms,
     const PoraDrawInstance *instances,

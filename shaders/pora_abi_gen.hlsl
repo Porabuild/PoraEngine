@@ -72,3 +72,16 @@ struct SvtFeedbackGpu {
     uint tile_y; // offset 12
 };
 
+// abi: size=48 align=16
+struct ParticleGpu {
+    float4 pos_age; // offset 0
+    float4 vel_life; // offset 16
+    float4 color_size; // offset 32
+};
+
+// abi: size=32 align=16
+struct ParticleEmitterGpu {
+    float4 pos_radius; // offset 0
+    float4 rate_kind_vel; // offset 16
+};
+

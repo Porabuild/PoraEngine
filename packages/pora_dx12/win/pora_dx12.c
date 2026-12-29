@@ -66,9 +66,19 @@ typedef struct {
     uint32_t vram_used_kb;
     uint32_t svt_resident_pages;
     uint32_t render_flags;
+    uint32_t pass_cull_us;
+    uint32_t pass_vsm_us;
+    uint32_t pass_hiz_us;
+    uint32_t pass_restir_us;
+    uint32_t pass_gi_ao_us;
+    uint32_t pass_pbr_us;
+    uint32_t pass_particles_us;
+    uint32_t pass_post_us;
 } PoraDx12RenderStats;
 
-_Static_assert(sizeof(PoraDx12RenderStats) == 64, "DX12 RenderStats v4 ABI mismatch");
+_Static_assert(sizeof(PoraDx12RenderStats) == 96, "DX12 RenderStats v5 ABI mismatch");
+_Static_assert(sizeof(ParticleGpu) == 48, "DX12 ParticleGpu v5 ABI mismatch");
+_Static_assert(sizeof(ParticleEmitterGpu) == 32, "DX12 ParticleEmitterGpu v5 ABI mismatch");
 
 typedef struct {
     float cam_pos_proj_scale[4];
@@ -147,7 +157,9 @@ int32_t pora_dx12_abi_verify(void) {
         && sizeof(MeshDescriptorGpu) == 32
         && sizeof(MeshletClusterGpu) == 64
         && sizeof(SvtFeedbackGpu) == 16
-        && sizeof(PoraDx12RenderStats) == 64) ? 0 : -1;
+        && sizeof(ParticleGpu) == 48
+        && sizeof(ParticleEmitterGpu) == 32
+        && sizeof(PoraDx12RenderStats) == 96) ? 0 : -1;
 }
 
 int32_t pora_dx12_upload_mesh_pool(
@@ -241,6 +253,26 @@ int32_t pora_dx12_upload_svt_atlas(
     g_dx_svt.ind_h = indirection_height;
     g_dx_svt.resident_pages = res_pages;
     g_dx_svt.uploaded = 1;
+    return 0;
+}
+
+int32_t pora_dx12_upload_svt_normal_atlas(
+    const uint8_t *normal_rgba,
+    size_t normal_len,
+    uint32_t width,
+    uint32_t height
+) {
+    if (width == 0u || height == 0u || width > 16384u || height > 16384u) return -1;
+    size_t need = (size_t)width * (size_t)height * 4u;
+    if (!normal_rgba || normal_len < need) return -1;
+    return 0;
+}
+
+int32_t pora_dx12_upload_particle_emitters(
+    const ParticleEmitterGpu *emitters,
+    size_t emitter_count
+) {
+    if (emitter_count > 16u || (emitter_count > 0u && !emitters)) return -1;
     return 0;
 }
 

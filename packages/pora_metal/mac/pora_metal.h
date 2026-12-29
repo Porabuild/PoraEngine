@@ -72,6 +72,17 @@ typedef struct {
 } PoraSvtFeedbackGpu;
 
 typedef struct {
+    pora_f32x4 pos_age;
+    pora_f32x4 vel_life;
+    pora_f32x4 color_size;
+} PoraParticleGpu;
+
+typedef struct {
+    pora_f32x4 pos_radius;
+    pora_f32x4 rate_kind_vel;
+} PoraParticleEmitterGpu;
+
+typedef struct {
     uint64_t gpu_time_us;
     uint64_t cpu_time_us;
     uint32_t instances_drawn;
@@ -86,16 +97,26 @@ typedef struct {
     uint32_t vram_used_kb;
     uint32_t svt_resident_pages;
     uint32_t render_flags;
+    uint32_t pass_cull_us;
+    uint32_t pass_vsm_us;
+    uint32_t pass_hiz_us;
+    uint32_t pass_restir_us;
+    uint32_t pass_gi_ao_us;
+    uint32_t pass_pbr_us;
+    uint32_t pass_particles_us;
+    uint32_t pass_post_us;
 } PoraRenderStats;
 
-_Static_assert(sizeof(PoraFrameUniforms) == 320, "FrameUniforms size must match Blood 320B v4 ABI");
+_Static_assert(sizeof(PoraFrameUniforms) == 320, "FrameUniforms size must match Blood 320B v5 ABI");
 _Static_assert(sizeof(PoraDrawInstance) == 64, "DrawInstance size must match Blood 64B ABI");
 _Static_assert(sizeof(PoraPointLightGpu) == 32, "PointLightGpu size must match Blood 32B ABI");
 _Static_assert(sizeof(PoraVertexGpu) == 32, "VertexGpu size must match Blood 32B ABI");
 _Static_assert(sizeof(PoraMeshDescriptorGpu) == 32, "MeshDescriptorGpu size must match Blood 32B ABI");
 _Static_assert(sizeof(PoraMeshletClusterGpu) == 64, "MeshletClusterGpu size must match Blood 64B ABI");
 _Static_assert(sizeof(PoraSvtFeedbackGpu) == 16, "SvtFeedbackGpu size must match Blood 16B ABI");
-_Static_assert(sizeof(PoraRenderStats) == 64, "RenderStats size must match Blood 64B v4 ABI");
+_Static_assert(sizeof(PoraParticleGpu) == 48, "ParticleGpu size must match Blood 48B v5 ABI");
+_Static_assert(sizeof(PoraParticleEmitterGpu) == 32, "ParticleEmitterGpu size must match Blood 32B v5 ABI");
+_Static_assert(sizeof(PoraRenderStats) == 96, "RenderStats size must match Blood 96B v5 ABI");
 
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,
@@ -117,6 +138,18 @@ int32_t pora_metal_upload_svt_atlas(
     size_t indirection_len,
     uint32_t indirection_width,
     uint32_t indirection_height
+);
+
+int32_t pora_metal_upload_svt_normal_atlas(
+    const uint8_t *normal_rgba,
+    size_t normal_len,
+    uint32_t width,
+    uint32_t height
+);
+
+int32_t pora_metal_upload_particle_emitters(
+    const PoraParticleEmitterGpu *emitters,
+    size_t emitter_count
 );
 
 int32_t pora_metal_render_png(

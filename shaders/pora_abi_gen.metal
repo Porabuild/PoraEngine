@@ -124,3 +124,23 @@ static_assert(__builtin_offsetof(SvtFeedbackGpu, mip_level) == 4, "SvtFeedbackGp
 static_assert(__builtin_offsetof(SvtFeedbackGpu, tile_x) == 8, "SvtFeedbackGpu.tile_x: offset");
 static_assert(__builtin_offsetof(SvtFeedbackGpu, tile_y) == 12, "SvtFeedbackGpu.tile_y: offset");
 
+struct ParticleGpu {
+    float4 pos_age;
+    float4 vel_life;
+    float4 color_size;
+};
+static_assert(sizeof(ParticleGpu) == 48, "ParticleGpu: size");
+static_assert(alignof(ParticleGpu) == 16, "ParticleGpu: align");
+static_assert(__builtin_offsetof(ParticleGpu, pos_age) == 0, "ParticleGpu.pos_age: offset");
+static_assert(__builtin_offsetof(ParticleGpu, vel_life) == 16, "ParticleGpu.vel_life: offset");
+static_assert(__builtin_offsetof(ParticleGpu, color_size) == 32, "ParticleGpu.color_size: offset");
+
+struct ParticleEmitterGpu {
+    float4 pos_radius;
+    float4 rate_kind_vel;
+};
+static_assert(sizeof(ParticleEmitterGpu) == 32, "ParticleEmitterGpu: size");
+static_assert(alignof(ParticleEmitterGpu) == 16, "ParticleEmitterGpu: align");
+static_assert(__builtin_offsetof(ParticleEmitterGpu, pos_radius) == 0, "ParticleEmitterGpu.pos_radius: offset");
+static_assert(__builtin_offsetof(ParticleEmitterGpu, rate_kind_vel) == 16, "ParticleEmitterGpu.rate_kind_vel: offset");
+
