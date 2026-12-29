@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compiles ALL 7 single-source Khronos Slang Wave 5 GPU Pipeline shader modules (23 entry points)
+# Compiles ALL 8 single-source Khronos Slang Wave 6 GPU Pipeline shader modules (24 entry points)
 # to ALL 4 GPU targets:
 #   1. SPIR-V 1.6 (Linux / Windows Vulkan 1.4, explicit OpEntryPoint names preserved)
 #   2. Metal Shading Language + .metallib binary archive (macOS / iOS Metal 4)
@@ -36,7 +36,7 @@ if [ -z "$DXC_BIN" ] && [ -d "/c/Program Files (x86)/Windows Kits/10/bin" ]; the
   DXC_BIN="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name "dxc.exe" 2>/dev/null | grep x64 | sort | tail -n 1 || true)"
 fi
 
-echo "=== Slang $($SLANGC -version 2>&1) Wave 5 single-source 4-target compile ==="
+echo "=== Slang $($SLANGC -version 2>&1) Wave 6 single-source 4-target compile ==="
 
 compile_slang_module() {
   local src="$1"
@@ -99,6 +99,10 @@ compile_slang_module "shaders/arena_pbr.slang" "arena_pbr" \
 compile_slang_module "shaders/radiance_cascades_gi.slang" "radiance_cascades_gi" \
   rc_gtao_cs rc_cascade_merge_cs
 
+# Pass 4B: Deterministic Cross-Backend Software SDF Ray-Traced Shadows & Specular Reflections
+compile_slang_module "shaders/rt_sdf_trace.slang" "rt_sdf_trace" \
+  rt_sdf_trace_cs
+
 # Pass 5B: GPU Particle System (4,096 deterministic HDR embers/ash/motes/sparks)
 compile_slang_module "shaders/gpu_particles.slang" "gpu_particles" \
   particle_sim_cs particle_vs particle_fs
@@ -108,15 +112,15 @@ compile_slang_module "shaders/post_agx_bloom.slang" "post_agx_bloom" \
   ssr_trace_cs bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs
 
 if [ "$HAS_METAL_CLI" -eq 1 ]; then
-  echo "  -> offline .metallib binary archives built for all 7 Wave 5 modules"
+  echo "  -> offline .metallib binary archives built for all 8 Wave 6 modules"
 else
   echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib; runtime MTLBinaryArchive cache active)"
 fi
 if [ -n "$DXC_BIN" ]; then
-  echo "  -> offline DXIL SM 6.6 bytecode built for all 23 entry points ($DXC_BIN)"
+  echo "  -> offline DXIL SM 6.6 bytecode built for all 24 entry points ($DXC_BIN)"
 else
   echo "  -> HLSL SM 6.6 emitted (install DXC / Windows SDK for offline .dxil)"
 fi
 
 ls -lh "$OUT_DIR"
-echo "=== Slang 4-target compilation PASSED (7 modules, 23 entry points) ==="
+echo "=== Slang 4-target compilation PASSED (8 modules, 24 entry points) ==="

@@ -134,6 +134,21 @@ test "mega_geometry_glb_to_meshlet_dag_continuous_lod_cull_and_cluster_rt" {
     assert(b1 <= 4u32 && b1 > 0u32)
     let b2 = blas_pool.sync_visible_cut(cmds.view_of(), dag, 2u64)
     assert(b2 <= 4u32)
+
+    // 5. Wave 6 grazing-angle Hi-Z epsilon safety: an occluder within `PORA_HIZ_CULL_EPS` does NOT false-cull
+    let hiz_grazing = HiZPyramid.new_clear(8u32, 4u32)
+    let cam_front = pora_math.Vec3.new(0.0f32, 4.0f32, 10.0f32)
+    let vp_front = proj.mul(pora_math.Mat4.look_at_rh(cam_front, pora_math.VEC3_ZERO, pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)))
+    let st_open = cull_zero_alloc(dag, cam_front, vp_front, hiz_grazing, mut cmds)
+    // Put a very near occluder (depth 0.01) covering all tiles -> deeply occluded clusters MUST cull
+    let hiz_wall = HiZPyramid.new_clear(8u32, 4u32)
+    for ty in 0..4u32 {
+        for tx in 0..8u32 {
+            hiz_wall.set_occluder_tile(tx, ty, 0.01f32)
+        }
+    }
+    let st_wall = cull_zero_alloc(dag, cam_front, vp_front, hiz_wall, mut cmds)
+    assert(st_open.emitted_draws > 0u32 && st_wall.hiz_culled > 0u32 && st_wall.emitted_draws < st_open.emitted_draws)
 }
 
 test "megalights_restir_512_lights_zero_alloc_and_vsm_static_cache" {

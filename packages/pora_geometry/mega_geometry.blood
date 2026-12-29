@@ -452,24 +452,27 @@ pub fn select_and_cull_clusters(
         }
         st.dag_cut_selected += 1u32
 
-        // 2. Normal-cone backface cluster cull (1 dot product rejects entire backfacing meshlets!)
-        if c.cone_cutoff < 0.99f32 {
+        // 2. Normal-cone backface cluster cull (Wave 6 grazing-safe epsilon `PORA_CONE_CULL_EPS = 0.06`)
+        if c.cone_cutoff < 0.92f32 {
             let to_cluster = wc.sub(cam_pos)
             let d = to_cluster.len()
-            if d > c.radius {
-                let view_dir = to_cluster.scale(1.0f32 / d)
-                // Conservative sphere-offset cone test: dot(view_dir, axis) >= cutoff + radius/d
-                if view_dir.dot(c.cone_axis) >= (c.cone_cutoff + c.radius / d) {
-                    st.cone_culled += 1u32
-                    continue
+            if d > c.radius * 1.15f32 {
+                let axis_n = c.cone_axis.normalize_or_zero()
+                if axis_n.dot(axis_n) > 0.25f32 {
+                    let view_dir = to_cluster.scale(1.0f32 / d)
+                    // Conservative sphere-offset + grazing-epsilon cone test
+                    if view_dir.dot(axis_n) >= (c.cone_cutoff + c.radius / d + pora_rhi.PORA_CONE_CULL_EPS) {
+                        st.cone_culled += 1u32
+                        continue
+                    }
                 }
             }
         }
 
         // 3. Conservative clip-space frustum sphere cull
         let clip = vp.mul_vec4(pora_math.Vec4.new(wc.x, wc.y, wc.z, 1.0f32))
-        let w_pad = clip.w + c.radius * 2.5f32
-        if clip.w < -c.radius
+        let w_pad = clip.w + c.radius * 2.0f32
+        if clip.w < -c.radius * 1.15f32
             || clip.x < -w_pad || clip.x > w_pad
             || clip.y < -w_pad || clip.y > w_pad
             || clip.z > w_pad
@@ -478,7 +481,7 @@ pub fn select_and_cull_clusters(
             continue
         }
 
-        // 4. Conservative Hi-Z depth pyramid occlusion test
+        // 4. Conservative Hi-Z depth pyramid occlusion test (Wave 6 `PORA_HIZ_CULL_EPS = 0.0025`)
         if clip.w > 0.25f32 && hiz.cols > 0u32 && hiz.rows > 0u32 {
             let ndc_x = clip.x / clip.w
             let ndc_y = clip.y / clip.w
@@ -489,7 +492,7 @@ pub fn select_and_cull_clusters(
                 let tx = (u * hiz.cols.to_f32()).to_u32()
                 let ty = (v * hiz.rows.to_f32()).to_u32()
                 let ix = (ty * hiz.cols + tx).to_u64()
-                if ix < hiz.max_depth.len() && ndc_z > hiz.max_depth[ix] {
+                if ix < hiz.max_depth.len() && ndc_z > (hiz.max_depth[ix] + pora_rhi.PORA_HIZ_CULL_EPS) {
                     st.hiz_culled += 1u32
                     continue
                 }

@@ -247,6 +247,15 @@ test "Wave 5 8-pass GPU-driven render graph includes particles + Hi-Z SSR, infer
     assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
 }
 
+test "Wave 6 9-pass GPU-driven render graph includes RT ray_query/SDF pass, infers barriers, and aliases VRAM" {
+    let g = pora_rhi.build_wave6_render_graph(1920u32, 1080u32)
+    let compiled = g.compile()
+    assert compiled.culled_passes == 0u32
+    assert compiled.ordered_passes.len() == 9u64
+    assert compiled.barriers.len() >= 20u64
+    assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
+}
+
 test "Tier 0 Gpu.Sim executes linear handle pass lifecycle cleanly" {
     provide { gpu.Gpu.Sim } {
         let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {

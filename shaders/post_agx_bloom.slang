@@ -90,7 +90,8 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    // 16-step jittered world-space raymarch + 2-step binary refinement
+    // Jittered world-space raymarch + 2-step binary refinement (10 steps when Wave 6 RT reflections active, 16 otherwise)
+    uint ssr_steps = ((((uint)u.svt_params.w) & PORA_FLAG_RT_SHADOWS_REFL) != 0u) ? 10u : 16u;
     float jitter = interleaved_gradient_noise(float2((float)tid.x, (float)tid.y), u.svt_params.z);
     float3 origin = P + N * 0.06;
     float t_prev = 0.0;
@@ -99,7 +100,7 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     bool hit = false;
     float2 hit_uv = float2(0.0, 0.0);
 
-    for (uint s = 0u; s < 16u; s++) {
+    for (uint s = 0u; s < ssr_steps; s++) {
         float3 sp = origin + R * t_cur;
         float4 sc = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(sp, 1.0));
         if (sc.w <= 0.12) break;

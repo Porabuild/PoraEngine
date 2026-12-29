@@ -75,41 +75,46 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
     }
     draw_counter[2].add(1u); // dag_cut_selected
 
-    // 2. Normal-cone backface cluster culling
+    // 2. Normal-cone backface cluster culling (Wave 6 grazing-safe epsilon `PORA_CONE_CULL_EPS = 0.06` ~3.4 deg)
     float cutoff = c.cone_axis_cutoff.w;
-    if (cutoff < 0.99) {
+    if (cutoff < 0.92) {
         float3 to_c = wc - cam_pos;
         float d = length(to_c);
-        if (d > radius) {
-            if (dot(to_c / d, c.cone_axis_cutoff.xyz) >= (cutoff + radius / d)) {
-                draw_counter[1].add(1u); // cone-culled
-                return;
+        if (d > radius * 1.15) {
+            float3 axis_raw = c.cone_axis_cutoff.xyz;
+            float axis_len = length(axis_raw);
+            if (axis_len > 1e-4) {
+                float3 axis_n = axis_raw / axis_len;
+                if (dot(to_c / d, axis_n) >= (cutoff + radius / d + PORA_CONE_CULL_EPS)) {
+                    draw_counter[1].add(1u); // cone-culled
+                    return;
+                }
             }
         }
     }
 
-    // 3. Conservative clip-space frustum sphere cull
+    // 3. Conservative clip-space frustum sphere cull (Wave 6 padded for oblique & skinned silhouettes)
     float4 clip = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(wc, 1.0));
-    float w_pad = clip.w + radius * 1.85;
-    if (clip.w < -radius || clip.x < -w_pad || clip.x > w_pad || clip.y < -w_pad || clip.y > w_pad || clip.z > w_pad) {
+    float w_pad = clip.w + radius * 2.0;
+    if (clip.w < -radius * 1.15 || clip.x < -w_pad || clip.x > w_pad || clip.y < -w_pad || clip.y > w_pad || clip.z > w_pad) {
         draw_counter[1].add(1u); // frustum-culled
         return;
     }
 
-    // 4. Real conservative Hi-Z occlusion test across sphere's projected screen AABB
+    // 4. Real conservative Hi-Z occlusion test across sphere's projected screen AABB (Wave 6 `PORA_HIZ_CULL_EPS = 0.0025`)
     uint hiz_cols = (uint)cu.hiz_dims_cloth.x;
     uint hiz_rows = (uint)cu.hiz_dims_cloth.y;
     if (hiz_cols > 0u && hiz_rows > 0u) {
         float3 to_cam = cam_pos - wc;
         float cam_d = length(to_cam);
-        if (cam_d > radius + 0.35) {
+        if (cam_d > radius * 1.25 + 0.35) {
             float3 closest_pt = wc + (to_cam / cam_d) * radius;
             float4 clip_near = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(closest_pt, 1.0));
             if (clip_near.w > 0.15 && clip.w > 0.25) {
                 float min_ndc_z = clip_near.z / clip_near.w;
                 float ndc_x = clip.x / clip.w;
                 float ndc_y = clip.y / clip.w;
-                float r_ndc = min(0.5, (radius * 1.45) / max(clip_near.w, 0.25));
+                float r_ndc = min(0.5, (radius * 1.55) / max(clip_near.w, 0.25));
                 float u0 = clamp((ndc_x - r_ndc) * 0.5 + 0.5, 0.0, 0.9999);
                 float u1 = clamp((ndc_x + r_ndc) * 0.5 + 0.5, 0.0, 0.9999);
                 float v0 = clamp(0.5 - (ndc_y + r_ndc) * 0.5, 0.0, 0.9999);
@@ -125,7 +130,7 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
                             max_tile_d = max(max_tile_d, hiz_depth[ty * hiz_cols + tx]);
                         }
                     }
-                    if (min_ndc_z > max_tile_d + 0.0005) {
+                    if (min_ndc_z > max_tile_d + PORA_HIZ_CULL_EPS) {
                         draw_counter[1].add(1u); // Hi-Z occluded!
                         return;
                     }
