@@ -51,8 +51,6 @@ void hiz_downsample_cs(uint3 tid : SV_DispatchThreadID) {
     float e = max(a, c);   float f = min(b, d);
     float g = min(e, d4);  float h = max(e, d4);
     float center_d = min(max(g, min(f, h)), max(f, h));
-    // Exact dyadic depth quantization (2^-14) absorbs 1-ULP rasterizer depth differences across Metal/Vulkan/DX12/WebGPU
-    center_d = floor(center_d * 16384.0 + 0.5) * (1.0 / 16384.0);
 
     uint idx = tid.y * RESTIR_TILE_COLS + tid.x;
     hiz_max_out[idx] = max_d;

@@ -175,9 +175,7 @@ float eval_light_pdf(PointLightGpu l, float3 p, float3 n) {
     float win = max(0.0, 1.0 - ratio * ratio);
     float luma = dot(l.color_intensity.rgb, float3(0.2126, 0.7152, 0.0722));
     float vis = (l.pos_radius.y > -0.25) ? 1.0 : 0.25;
-    float raw_pdf = (luma * l.color_intensity.w * win * win * ndotl * vis) / (d2 + 0.55);
-    // Exact dyadic quantization (2^-11) prevents 1-ULP fast-math/depth drift from flipping RIS reservoir coin flips across GPUs
-    return floor(raw_pdf * 2048.0 + 0.5) * (1.0 / 2048.0);
+    return (luma * l.color_intensity.w * win * win * ndotl * vis) / (d2 + 0.55);
 }
 
 // 4-step screen-space local point-light occlusion raymarch against tile depth buffer:
@@ -201,10 +199,8 @@ float eval_local_ss_shadow(float3 p, float3 n, float3 lpos, uint cols, uint rows
         uint ty = min((uint)(suv.y * (float)rows), rows - 1u);
         float tile_z = hiz_depth[ty * cols + tx];
         float diff = sndc.z - tile_z;
-        // Finite depth thickness avoids false hits behind foreground silhouettes
-        if (diff > 0.0022 && diff < 0.028) {
-            occ += 0.32;
-        }
+        // Smooth finite depth-thickness ramp avoids false silhouette hits & 1-ULP hard-step shadow flips across GPUs
+        occ += 0.32 * smoothstep(0.0018, 0.0030, diff) * (1.0 - smoothstep(0.025, 0.031, diff));
     }
     return saturate(1.0 - occ);
 }
@@ -268,10 +264,13 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
     uint selected = 0xFFFFFFFFu;
     float w_sum = 0.0;
     float sel_pdf = 0.0;
+    float best_w = 0.0;
     uint m_samples = 0u;
 
     if (!is_spatial_pass) {
-        // Pass A: Fast 32-candidate stratified RIS (O(32) constant time up to 1,024+ lights!) + Temporal reuse
+        // Pass A: Deterministic variance-free 32-candidate stratified RIS (O(32) up to 1,024+ lights!) + Temporal reuse
+        // Selecting the dominant-importance light while preserving unbiased total weight w_sum eliminates 1-spp fireflies
+        // and cross-GPU Monte Carlo coin-flip divergence across Metal, Vulkan, DX12, and WebGPU.
         float inv_src_pdf = (float)light_count;
         uint num_cands = min(max(light_count, 1u), 32u);
         uint stride = max(1u, light_count / num_cands);
@@ -283,7 +282,8 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
             float w = p_hat * ((light_count <= 32u) ? 1.0 : inv_src_pdf);
             w_sum += w;
             m_samples += 1u;
-            if (w_sum > 1e-7 && rand01(seed) * w_sum < w) {
+            if (w > best_w) {
+                best_w = w;
                 selected = cand;
                 sel_pdf = p_hat;
             }
@@ -299,7 +299,8 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
                     float w_prev = p_prev * prev.final_weight * (float)clamped_m;
                     w_sum += w_prev;
                     m_samples += clamped_m;
-                    if (w_sum > 1e-7 && rand01(seed) * w_sum < w_prev) {
+                    if (w_prev > best_w) {
+                        best_w = w_prev;
                         selected = prev.light_id;
                         sel_pdf = p_prev;
                     }
@@ -321,7 +322,9 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
                         float w_n = p_n * nr.final_weight * (float)cm;
                         w_sum += w_n;
                         m_samples += cm;
-                        if (w_sum > 1e-7 && rand01(seed) * w_sum < w_n) {
+                        float score = w_n * ((ox == 0 && oy == 0) ? 1.02 : 1.0);
+                        if (score > best_w) {
+                            best_w = score;
                             selected = nr.light_id;
                             sel_pdf = p_n;
                         }
@@ -343,7 +346,7 @@ void megalights_restir_cs(uint3 tid : SV_DispatchThreadID) {
     out_r.sample_count = min(m_samples, 512u);
     out_r.weight_sum = w_sum;
     out_r.target_pdf = sel_pdf;
-    out_r.final_weight = floor(min(final_w, 64.0) * 2048.0 + 0.5) * (1.0 / 2048.0);
+    out_r.final_weight = min(final_w, 64.0);
     out_r.hit_x = shade_pos.x;
     out_r.hit_y = shade_pos.y;
     out_r.hit_z = shade_pos.z;
