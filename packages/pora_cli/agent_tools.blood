@@ -375,36 +375,55 @@ pub fn run_perf_report_json(
     }
 }
 
-/// Discovers `[shader("...")]` entry point function names in a Slang source file.
+/// Discovers `[shader("...")]` entry point function names in a Slang source file
+/// (handles both multi-line and inline `[shader("...")] float4 fn(...)` declarations).
 priv fn extract_slang_entries(src: str) -> Vec<str> {
     let entries = Vec.with_capacity<str>(8u64)
     let lines = src.lines()
     let pending = false
     for i in 0..lines.len() {
         let ln = lines[i].trim()
+        let b_raw: [u8] = ln
+        let scan_from: u64 = 0u64
         if ln.contains("[shader(\"") {
             pending = true
-            continue
+            // Skip past all `[...]` attributes on this line in case the function header is inline
+            let depth: u32 = 0u32
+            let last_close: u64 = std.u64.MAX
+            for k in 0..b_raw.len() {
+                if b_raw[k] == 91u8 { depth += 1u32 } // '['
+                else if b_raw[k] == 93u8 && depth > 0u32 { // ']'
+                    depth -= 1u32
+                    if depth == 0u32 { last_close = k + 1u64 }
+                }
+            }
+            if last_close == std.u64.MAX || last_close >= b_raw.len() {
+                continue
+            }
+            // Check whether non-whitespace remains after the closing `]`
+            let rem = last_close
+            while rem < b_raw.len() && (b_raw[rem] == 32u8 || b_raw[rem] == 9u8) { rem += 1u64 }
+            if rem >= b_raw.len() { continue }
+            scan_from = rem
         }
         if !pending { continue }
-        if ln.is_empty() || ln.starts_with("[") || ln.starts_with("//") { continue }
-        // Function header line looks like: `void mega_cull_cs(...)` or `float4 arena_fs(...) : SV_Target`
-        let b: [u8] = ln
+        if scan_from == 0u64 && (ln.is_empty() || ln.starts_with("[") || ln.starts_with("//")) { continue }
+        // Function header slice looks like: `void mega_cull_cs(...)` or `float4 arena_fs(...) : SV_Target`
         let paren: u64 = std.u64.MAX
-        for k in 0..b.len() {
-            if b[k] == 40u8 { // '('
+        for k in scan_from..b_raw.len() {
+            if b_raw[k] == 40u8 { // '('
                 paren = k
                 break
             }
         }
-        if paren != std.u64.MAX && paren > 0u64 {
+        if paren != std.u64.MAX && paren > scan_from {
             let end = paren
-            while end > 0u64 && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
+            while end > scan_from && (b_raw[end - 1u64] == 32u8 || b_raw[end - 1u64] == 9u8) {
                 end -= 1u64
             }
             let start = end
-            while start > 0u64 {
-                let ch = b[start - 1u64]
+            while start > scan_from {
+                let ch = b_raw[start - 1u64]
                 let is_id = (ch >= 97u8 && ch <= 122u8)
                     || (ch >= 65u8 && ch <= 90u8)
                     || (ch >= 48u8 && ch <= 57u8)
@@ -413,7 +432,7 @@ priv fn extract_slang_entries(src: str) -> Vec<str> {
                 start -= 1u64
             }
             if end > start {
-                if slice_to_utf8_opt(b[start..end]) is .Some(name) {
+                if slice_to_utf8_opt(b_raw[start..end]) is .Some(name) {
                     if !name.is_empty() {
                         entries.push(name)
                     }
@@ -470,6 +489,10 @@ priv fn find_slangc() -> str needs { std.sys.Fs } {
     if (try std.sys.Fs.exists(local)).ok() ?? false {
         return local
     }
+    let local_win = ".tools/slang/bin/slangc.exe"
+    if (try std.sys.Fs.exists(local_win)).ok() ?? false {
+        return local_win
+    }
     "slangc"
 }
 
@@ -486,9 +509,11 @@ priv fn run_slang_compile_step(
         let combined = std.bytes.Bytes.with_capacity(256u64)
         let all_ok = true
         for ei in 0..entries.len() {
-            let argv = Vec.with_capacity<str>(12u64)
+            let argv = Vec.with_capacity<str>(14u64)
             argv.push(slangc.clone())
             argv.push(shader_path.clone())
+            argv.push("-I")
+            argv.push("shaders")
             argv.push("-target")
             argv.push("hlsl")
             argv.push("-profile")
@@ -517,9 +542,11 @@ priv fn run_slang_compile_step(
         return (all_ok, ms, msg)
     }
 
-    let argv = Vec.with_capacity<str>(24u64)
+    let argv = Vec.with_capacity<str>(26u64)
     argv.push(slangc.clone())
     argv.push(shader_path.clone())
+    argv.push("-I")
+    argv.push("shaders")
     argv.push("-target")
     let ext = if target == "spirv" {
         argv.push("spirv")
@@ -571,8 +598,9 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
     }
 
     // Resolve shader file list
+    let explicit_shader = !shader_opt.trim().is_empty()
     let shaders = Vec.with_capacity<str>(8u64)
-    if !shader_opt.trim().is_empty() {
+    if explicit_shader {
         shaders.push(shader_opt.trim())
     } else {
         let dir_res = try std.sys.Fs.list("shaders")
@@ -616,6 +644,7 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
     let results_buf = std.bytes.Bytes.with_capacity(1024u64)
     let checked_count: u32 = 0u32
     let passed_count: u32 = 0u32
+    let skipped_headers: u32 = 0u32
     let total_errors: u32 = 0u32
     let total_warnings: u32 = 0u32
 
@@ -633,6 +662,11 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
             }
         }
         if entries.len() == 0u64 {
+            if !explicit_shader {
+                // Skip shared `#include` shader libraries (e.g. `shaders/pora_common.slang`) during auto-scan
+                skipped_headers += 1u32
+                continue
+            }
             if checked_count > 0u32 { results_buf.push_byte(44u8) }
             results_buf.push_str("{\"shader\":\"${json_escape(sp)}\",\"target\":\"parse\",\"ok\":false,\"compile_ms\":0,\"errors\":[{\"file\":\"${json_escape(sp)}\",\"line\":0,\"message\":\"no [shader(...)] entry points found\"}],\"warnings\":[]}")
             checked_count += 1u32
@@ -666,7 +700,7 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
 
     let results_s = results_buf.into_str_lossy()
     let all_ok = checked_count > 0u32 && passed_count == checked_count && total_errors == 0u32
-    "{\"ok\":${if all_ok { "true" } else { "false" }},\"slangc\":\"${json_escape(slangc)}\",\"slang_version\":\"${json_escape(slang_ver)}\",\"checked_count\":$checked_count,\"passed_count\":$passed_count,\"error_count\":$total_errors,\"warning_count\":$total_warnings,\"results\":[$results_s]}"
+    "{\"ok\":${if all_ok { "true" } else { "false" }},\"slangc\":\"${json_escape(slangc)}\",\"slang_version\":\"${json_escape(slang_ver)}\",\"checked_count\":$checked_count,\"passed_count\":$passed_count,\"skipped_headers\":$skipped_headers,\"error_count\":$total_errors,\"warning_count\":$total_warnings,\"results\":[$results_s]}"
 }
 
 priv fn point_in_frustum(vp: pora_math.Mat4, p: pora_math.Vec3, pad_m: f32) -> bool {

@@ -142,6 +142,18 @@ async function run() {
     }
     console.log(`[10] pora_shader_check negative (${r10.ms}ms): caught error_count=${scBad.error_count} cleanly`);
 
+    // Explicit header-only shader still reports missing entry points when explicitly targeted,
+    // while `#include` from `shaders/` resolves cleanly via `-I shaders`!
+    const incShader = "out/.tmp_inc_test.slang";
+    fs.writeFileSync(incShader, '#include "pora_abi_gen.hlsl"\n[shader("fragment")] float4 inc_fs() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n');
+    const r10b = await rpc({ jsonrpc: "2.0", id: 101, method: "tools/call", params: { name: "pora_shader_check", arguments: { shader: incShader, targets: ["spirv", "hlsl"] } } }, 20000);
+    fs.rmSync(incShader, { force: true });
+    const scInc = r10b.msg.result.structuredContent;
+    if (!scInc.ok || scInc.checked_count !== 2 || scInc.error_count !== 0) {
+      throw new Error("pora_shader_check -I shaders include test failed: " + JSON.stringify(scInc));
+    }
+    console.log(`[10b] pora_shader_check -I shaders include (${r10b.ms}ms): passed=${scInc.passed_count}/2`);
+
     const r11 = await rpc({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "pora_query_spatial", arguments: { query: "radius", x: 0, y: 1, z: 0, radius: 18, filter: "all", ticks: 30 } } });
     const qs = r11.msg.result.structuredContent;
     if (!qs.ok || qs.returned < 5) throw new Error("pora_query_spatial radius failed");
