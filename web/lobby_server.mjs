@@ -475,6 +475,7 @@ export function createLobbyServer(options = {}) {
     }
 
     if (pathname === "/api/shaders") {
+      const shaderDir = path.join(ROOT, "out", "shaders");
       const v4Files = [
         "mega_geometry.slang.wgsl",
         "vsm_shadow.slang.wgsl",
@@ -483,16 +484,38 @@ export function createLobbyServer(options = {}) {
         "radiance_cascades_gi.slang.wgsl",
         "post_agx_bloom.slang.wgsl",
       ];
-      const v4Ready = v4Files.every((f) => fs.existsSync(path.join(ROOT, "out", "shaders", f)));
-      const hasParticles = fs.existsSync(path.join(ROOT, "out", "shaders", "gpu_particles.slang.wgsl"));
-      const hasRtSdf = fs.existsSync(path.join(ROOT, "out", "shaders", "rt_sdf_trace.slang.wgsl"));
+      const v8Files = [
+        "nanite_cull.slang.wgsl",
+        "nanite_raster.slang.wgsl",
+        "nanite_shade.slang.wgsl",
+        "nanite_tsr.slang.wgsl",
+      ];
+      const hasFile = (f) => fs.existsSync(path.join(shaderDir, f));
+      const v4Ready = v4Files.every(hasFile);
+      const hasParticles = hasFile("gpu_particles.slang.wgsl");
+      const hasRtSdf = hasFile("rt_sdf_trace.slang.wgsl");
+      const hasNaniteCull = hasFile(v8Files[0]);
+      const hasNaniteRaster = hasFile(v8Files[1]);
+      const hasNaniteShade = hasFile(v8Files[2]);
+      const hasNaniteTsr = hasFile(v8Files[3]);
       const v5Ready = v4Ready && hasParticles;
       const v6Ready = v5Ready && hasRtSdf;
+      const v8Ready = v6Ready && hasNaniteCull && hasNaniteRaster && hasNaniteShade && hasNaniteTsr;
       const files = v4Ready
-        ? [...v4Files, ...(hasParticles ? ["gpu_particles.slang.wgsl"] : []), ...(hasRtSdf ? ["rt_sdf_trace.slang.wgsl"] : [])]
+        ? [
+            ...v4Files,
+            ...(hasParticles ? ["gpu_particles.slang.wgsl"] : []),
+            ...(hasRtSdf ? ["rt_sdf_trace.slang.wgsl"] : []),
+            ...(v8Ready ? v8Files : []),
+          ]
         : [];
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ v4Ready, v5Ready, v6Ready, hasParticles, hasRtSdf, files }));
+      res.end(JSON.stringify({
+        v4Ready, v5Ready, v6Ready, v8Ready,
+        hasParticles, hasRtSdf,
+        hasNaniteCull, hasNaniteRaster, hasNaniteShade, hasNaniteTsr,
+        files,
+      }));
       return;
     }
 

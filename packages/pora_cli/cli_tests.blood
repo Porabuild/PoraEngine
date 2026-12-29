@@ -156,7 +156,7 @@ test "net_inspect_verifies_zero_desync_checksum_match_under_jitter_and_loss" {
     assert(bad.contains("\"ok\":false"))
 }
 
-test "streaming_mcp_stdio_handles_multi_request_session_lists_17_tools_and_persists_level_and_undo" {
+test "streaming_mcp_stdio_handles_multi_request_session_lists_18_tools_and_persists_level_and_undo" {
     provide {
         std.sys.Host,
         pora_metal.NativeMetal,
@@ -184,8 +184,8 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_17_tools_and_persi
             let lines = out.trim().lines()
             assert(lines.len() == 12u64)
             assert(lines[0].contains("\"protocolVersion\":\"2025-03-26\""))
-            assert(lines[0].contains("\"version\":\"0.7.0\""))
-            // All 17 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5 + 3 Wave 7)
+            assert(lines[0].contains("\"version\":\"0.8.0\""))
+            // All 18 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5 + 3 Wave 7 + 1 Wave 8)
             assert(lines[1].contains("\"pora_scene_lint\""))
             assert(lines[1].contains("\"pora_streaming_stats\""))
             assert(lines[1].contains("\"pora_perf_report\""))
@@ -198,6 +198,7 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_17_tools_and_persi
             assert(lines[1].contains("\"pora_load_level\""))
             assert(lines[1].contains("\"pora_spawn_prefab\""))
             assert(lines[1].contains("\"pora_export_scene\""))
+            assert(lines[1].contains("\"pora_zoom_audit\""))
             // Spatial query tool call succeeded
             assert(lines[2].contains("\"id\":3") && lines[2].contains("\"ok\":true") && lines[2].contains("destructible"))
             // Persistent scene mutation -> push 1 -> push 2 -> undo restores BloodEclipse + cover mask 3!
@@ -349,7 +350,7 @@ test "sunken_crypt_frame_styling_is_strictly_idempotent_across_60_frames_with_ex
     }
     assert(col_r_frame61 == col_r_frame1)
 
-    // Verify Wave 7D live NVMe / Respawn / 16km^2 World / Parallel Jobs telemetry in streaming stats
+    // Verify Wave 7D + Wave 8 live telemetry in streaming stats
     provide { pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
         let st_j = pora_cli.run_streaming_stats_json(15u64)
         assert(st_j.contains("\"ok\":true"))
@@ -358,5 +359,41 @@ test "sunken_crypt_frame_styling_is_strictly_idempotent_across_60_frames_with_ex
         assert(st_j.contains("\"respawn_verified\":true"))
         assert(st_j.contains("\"world_size_m\":16384"))
         assert(st_j.contains("\"jobs_deterministic\":true"))
+        assert(st_j.contains("\"pass_nanite_sw_us\":"))
+        assert(st_j.contains("\"pass_nanite_hw_us\":"))
+        assert(st_j.contains("\"pass_tsr_us\":"))
+        assert(st_j.contains("\"nanite_sw_clusters\":"))
+        assert(st_j.contains("\"nanite_hw_clusters\":"))
+        assert(st_j.contains("\"nanite_tris_drawn\":"))
+        assert(st_j.contains("\"nb_svt_vram_kb\":257"))
+        assert(st_j.contains("\"mt_worker_threads\":"))
+    }
+}
+
+test "wave8_nb_svt_encoder_prev_instances_and_zoom_audit_args" {
+    let zc = pora_cli.parse_zoom_audit_args([
+        "out/za_unit", "16", "640", "360", "metal", "tris", "--biome", "sunken_crypt", "--preset=competitive",
+    ])
+    assert(zc.out_dir == "out/za_unit" && zc.frames == 16u64 && zc.width == 640u32 && zc.height == 360u32)
+    assert(zc.backend == "metal" && zc.mode == "tris" && zc.biome == "sunken_crypt" && zc.preset == "competitive")
+
+    let svt = pora_game_survivors.build_eday_svt_atlas()
+    let nb = pora_cli.encode_nb_svt_from_svt_atlas(svt)
+    assert(nb.blocks_w == 128u32 && nb.blocks_h == 128u32)
+    assert(nb.blocks.len() == 16384u64 && nb.weights.len() == 16u64)
+    assert(nb.vram_kb == 257u32) // 256 KB blocks + 1 KB micro-MLP weights = 7.97x reduction vs 2048 KB raw!
+    // Verify bit-exact parity of material slots 0, 4 & neutral 6..15 against WASM centi-unit table (`k/100`)
+    assert(std.simd.f32x4.to_array(nb.weights[0].layer0_scale)[0].to_bits() == (7.0f32 / 100.0f32).to_bits())
+    assert(std.simd.f32x4.to_array(nb.weights[4].wear_tint_rough)[0].to_bits() == (94.0f32 / 100.0f32).to_bits())
+    assert(std.simd.f32x4.to_array(nb.weights[6].wear_tint_rough)[3].to_bits() == (42.0f32 / 100.0f32).to_bits())
+
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 16u32)
+    if move g_res is .Ok(g) {
+        g.extract_frame(640u32, 360u32, .MotionVectors)
+        let prev = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(g.instances.len())
+        pora_cli.snapshot_prev_instances(g.instances.view_of(), mut prev)
+        assert(prev.len() == g.instances.len() && prev.len() > 20u64)
+    } else {
+        assert(false)
     }
 }
