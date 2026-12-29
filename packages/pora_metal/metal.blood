@@ -1,0 +1,74 @@
+/// Native macOS Metal 3D PBR + AgX Renderer Bridge for Pora Engine.
+/// Uses Blood-derived GPU POD structs (`FrameUniforms`, `DrawInstance`, `PointLightGpu`) with zero drift.
+namespace pora_metal
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct RenderStats {
+    pub gpu_time_us: u64
+    pub cpu_time_us: u64
+    pub instances_drawn: u32
+    pub lights_active: u32
+    pub width: u32
+    pub height: u32
+    pub status: i32
+    pub pad0: i32
+}
+
+pub extern service NativeMetal {
+    fn render_png(
+        uniforms: pora_rhi.FrameUniforms,
+        instances: [pora_rhi.DrawInstance],
+        lights: [pora_rhi.PointLightGpu],
+        width: u32,
+        height: u32,
+        out_path: std.ffi.CStr,
+        mut out_stats: RenderStats,
+    ) -> i32 = "pora_metal_render_png"
+
+    fn device_name(mut dst: [u8]) -> u64 = "pora_metal_device_name"
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetalError {
+    Unavailable
+    InvalidPath
+    RenderFailed { code: i32 }
+}
+
+/// Renders one 3D frame on Apple Silicon Metal (4x MSAA, Depth32Float, GGX PBR, dynamic lights, AgX)
+/// and writes a lossless PNG to `out_path`, returning exact GPU + CPU microsecond timings.
+pub fn render_frame_png(
+    uniforms: pora_rhi.FrameUniforms,
+    instances: [pora_rhi.DrawInstance],
+    lights: [pora_rhi.PointLightGpu],
+    width: u32,
+    height: u32,
+    out_path: str,
+) -> RenderStats needs { NativeMetal } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(out_path)? } catch { std.Malformed { .. } => fail .InvalidPath }
+        let stats = RenderStats {
+            gpu_time_us: 0u64,
+            cpu_time_us: 0u64,
+            instances_drawn: 0u32,
+            lights_active: 0u32,
+            width,
+            height,
+            status: 0i32,
+            pad0: 0i32,
+        }
+        let rc = NativeMetal.render_png(uniforms, instances, lights, width, height, cpath, mut stats)
+        if rc == -99i32 { fail .Unavailable }
+        if rc != 0i32 { fail .RenderFailed { code: rc } }
+        stats
+    }
+}
+
+pub fn gpu_device_name() -> str needs { NativeMetal } {
+    let buf = Vec.filled<u8>(128u64, 0u8)
+    let n = NativeMetal.device_name(mut buf.slice_mut(0u64, 128u64))
+    let clamped = if n > 128u64 { 128u64 } else { n }
+    let slice = buf.view_of()[0u64..clamped]
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "Metal GPU" }
+}

@@ -1,0 +1,209 @@
+/// Blood-idiomatic Hybrid ECS: Generational EntityId + `@derive(std.SoA)` columnar tables + O(1) SparseSet.
+/// Designed for zero `dyn` overhead, zero GC, zero lifetime syntax, SIMD-friendly SoA sweeps,
+/// and 100% deterministic execution across native, WASM32, and Blood VM.
+namespace pora_ecs
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EntityId {
+    pub index: u32
+    pub gen: u32
+}
+
+pub const INVALID_ENTITY: EntityId = EntityId { index: std.u32.MAX, gen: 0u32 }
+
+pub struct EntityPool {
+    priv gens: Vec<u32>
+    priv alive: Vec<bool>
+    priv free_list: Vec<u32>
+    priv live_count: u32
+}
+
+pub fn EntityPool.new(cap: u64) -> EntityPool {
+    EntityPool {
+        gens: Vec.with_capacity<u32>(cap),
+        alive: Vec.with_capacity<bool>(cap),
+        free_list: Vec.with_capacity<u32>(cap / 4u64),
+        live_count: 0u32,
+    }
+}
+
+pub fn EntityPool.spawn(mut p: EntityPool) -> EntityId {
+    p.live_count += 1u32
+    if !p.free_list.is_empty() {
+        let ix = p.free_list.pop() ?? 0u32
+        let uix = ix.to_u64()
+        p.alive[uix] = true
+        EntityId { index: ix, gen: p.gens[uix] }
+    } else {
+        let ix = p.gens.len().to_u32()
+        p.gens.push(1u32)
+        p.alive.push(true)
+        EntityId { index: ix, gen: 1u32 }
+    }
+}
+
+pub fn EntityPool.is_alive(p: EntityPool, e: EntityId) -> bool {
+    let uix = e.index.to_u64()
+    if uix >= p.alive.len() { return false }
+    p.alive[uix] && p.gens[uix] == e.gen
+}
+
+pub fn EntityPool.despawn(mut p: EntityPool, e: EntityId) -> bool {
+    if !p.is_alive(e) { return false }
+    let uix = e.index.to_u64()
+    p.alive[uix] = false
+    p.gens[uix] = p.gens[uix] + 1u32
+    p.free_list.push(e.index)
+    p.live_count -= 1u32
+    true
+}
+
+pub fn EntityPool.len(p: EntityPool) -> u32 { p.live_count }
+
+/// O(1) swap-remove SparseSet for high-churn sparse gameplay components (status effects, AI targets, tags).
+pub struct SparseSet<T: Copy> {
+    priv sparse: Vec<u32>
+    priv dense_entities: Vec<EntityId>
+    priv dense_vals: Vec<T>
+}
+
+pub const SPARSE_EMPTY: u32 = std.u32.MAX
+
+pub fn SparseSet.new<T: Copy>(cap: u64) -> SparseSet<T> {
+    SparseSet {
+        sparse: Vec.with_capacity<u32>(cap),
+        dense_entities: Vec.with_capacity<EntityId>(cap),
+        dense_vals: Vec.with_capacity<T>(cap),
+    }
+}
+
+pub fn SparseSet.insert<T: Copy>(mut s: SparseSet<T>, e: EntityId, val: T) {
+    let uix = e.index.to_u64()
+    let need = uix + 1u64
+    if s.sparse.len() < need {
+        s.sparse.reserve(need - s.sparse.len())
+        while s.sparse.len() < need {
+            s.sparse.push(SPARSE_EMPTY)
+        }
+    }
+    let slot = s.sparse[uix]
+    if slot != SPARSE_EMPTY && slot.to_u64() < s.dense_entities.len() {
+        let uslot = slot.to_u64()
+        s.dense_entities[uslot] = e
+        s.dense_vals[uslot] = val.clone()
+    } else {
+        let new_slot = s.dense_vals.len().to_u32()
+        s.sparse[uix] = new_slot
+        s.dense_entities.push(e)
+        s.dense_vals.push(val.clone())
+    }
+}
+
+pub fn SparseSet.get<T: Copy>(s: SparseSet<T>, e: EntityId) -> Option<T> {
+    let uix = e.index.to_u64()
+    if uix >= s.sparse.len() { return .None }
+    let slot = s.sparse[uix]
+    if slot == SPARSE_EMPTY { return .None }
+    let uslot = slot.to_u64()
+    if uslot >= s.dense_entities.len() { return .None }
+    if s.dense_entities[uslot] == e { .Some(s.dense_vals[uslot]) } else { .None }
+}
+
+pub fn SparseSet.remove<T: Copy>(mut s: SparseSet<T>, e: EntityId) -> bool {
+    let uix = e.index.to_u64()
+    if uix >= s.sparse.len() { return false }
+    let slot = s.sparse[uix]
+    if slot == SPARSE_EMPTY { return false }
+    let uslot = slot.to_u64()
+    if uslot >= s.dense_entities.len() || s.dense_entities[uslot] != e { return false }
+
+    let last = s.dense_vals.len() - 1u64
+    if uslot != last {
+        let moved_ent = s.dense_entities[last]
+        let moved_val = s.dense_vals[last].clone()
+        s.dense_entities[uslot] = moved_ent
+        s.dense_vals[uslot] = move moved_val
+        s.sparse[moved_ent.index.to_u64()] = slot
+    }
+    s.dense_entities.truncate(last)
+    s.dense_vals.truncate(last)
+    s.sparse[uix] = SPARSE_EMPTY
+    true
+}
+
+pub fn SparseSet.len<T: Copy>(s: SparseSet<T>) -> u64 { s.dense_vals.len() }
+
+/// Hot columnar SoA body for high-count swarm/projectile/physics sweeps.
+/// Blood's `@derive(std.SoA)` automatically generates `Body.SoA` with contiguous per-field `Vec`s.
+@derive(Copy, std.SoA)
+pub struct Body {
+    pub entity_index: u32
+    pub entity_gen: u32
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub radius: f32
+    pub yaw: f32
+    pub hp: f32
+    pub flash: f32
+}
+
+/// Zero-alloc SoA Euler position integration & hit-flash decay (operates directly on contiguous columns).
+pub fn integrate_bodies_soa(mut table: Body.SoA, dt: f32) {
+    let n = table.len()
+    let decay = dt * 5.0f32
+    for i in 0..n {
+        table.px[i] = table.px[i] + table.vx[i] * dt
+        table.py[i] = table.py[i] + table.vy[i] * dt
+        table.pz[i] = table.pz[i] + table.vz[i] * dt
+        let fl = table.flash[i]
+        if fl > 0.0f32 {
+            let next_fl = fl - decay
+            table.flash[i] = if next_fl > 0.0f32 { next_fl } else { 0.0f32 }
+        }
+    }
+}
+
+/// Deterministic fixed-timestep accumulator preventing frame-rate-dependent drift & spiral-of-death.
+@derive(Copy, Eq, Show)
+pub struct FixedClock {
+    pub step_s: f32
+    pub accum_s: f32
+    pub max_frame_s: f32
+    pub tick_count: u64
+}
+
+pub fn FixedClock.new(hz: f32) -> FixedClock {
+    FixedClock {
+        step_s: 1.0f32 / hz,
+        accum_s: 0.0f32,
+        max_frame_s: 0.1f32,
+        tick_count: 0u64,
+    }
+}
+
+/// Feeds variable frame delta and returns exact number of fixed simulation ticks to execute.
+pub fn FixedClock.advance(mut c: FixedClock, frame_dt_s: f32) -> u32 {
+    let clamped = if frame_dt_s < 0.0f32 {
+        0.0f32
+    } else if frame_dt_s > c.max_frame_s {
+        c.max_frame_s
+    } else {
+        frame_dt_s
+    }
+    c.accum_s = c.accum_s + clamped
+    let steps: u32 = 0u32
+    while c.accum_s >= c.step_s {
+        c.accum_s = c.accum_s - c.step_s
+        c.tick_count += 1u64
+        steps += 1u32
+    }
+    steps
+}
+
+pub fn FixedClock.alpha(c: FixedClock) -> f32 {
+    c.accum_s / c.step_s
+}

@@ -1,0 +1,50 @@
+namespace pora_physics.tests
+
+@budget(max_heap_allocs: 0)
+priv fn step_physics_zero_alloc(mut w: pora_physics.PhysicsWorld) {
+    w.step(1.0f32 / 60.0f32)
+}
+
+test "fast projectile with CCD substeps stops against thin wall instead of tunneling" {
+    let w = pora_physics.PhysicsWorld.new(-9.81f32, 0.0f32, 16u64)
+    let _wall = w.add_body(
+        .Static,
+        .Box { hx: 0.25f32, hy: 3.0f32, hz: 5.0f32 },
+        pora_math.Vec3.new(2.0f32, 3.0f32, 0.0f32),
+        0.0f32,
+        0.5f32,
+        false,
+    )
+    let ball = w.add_body(
+        .Dynamic,
+        .Sphere { radius: 0.3f32 },
+        pora_math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        1.0f32,
+        0.6f32,
+        true,
+    )
+    w.set_velocity(ball, pora_math.Vec3.new(28.0f32, 0.0f32, 0.0f32))
+
+    for _ in 0..30 {
+        step_physics_zero_alloc(mut w)
+        // Must NEVER cross x = 2.0 wall!
+        assert w.bodies[ball.index.to_u64()].pos.x < 1.85f32
+    }
+    // Bounced back with negative X velocity
+    assert w.bodies[ball.index.to_u64()].vel.x < 0.0f32
+}
+
+test "raycast hits closest body accurately" {
+    let w = pora_physics.PhysicsWorld.new(-9.81f32, 0.0f32, 8u64)
+    let far = w.add_body(.Static, .Box { hx: 1.0f32, hy: 1.0f32, hz: 1.0f32 }, pora_math.Vec3.new(0.0f32, 1.0f32, -10.0f32), 0.0f32, 0.0f32, false)
+    let near = w.add_body(.Static, .Box { hx: 1.0f32, hy: 1.0f32, hz: 1.0f32 }, pora_math.Vec3.new(0.0f32, 1.0f32, -4.0f32), 0.0f32, 0.0f32, false)
+    let _ = far
+    let ray = pora_math.Ray { origin: pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), dir: pora_math.VEC3_FORWARD }
+    let hit = w.raycast(ray, 50.0f32)
+    if hit is .Some(h) {
+        assert h.body == near
+        assert std.f32.abs(h.distance - 3.0f32) < 1.0e-3f32
+    } else {
+        assert false
+    }
+}

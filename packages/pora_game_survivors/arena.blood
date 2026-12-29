@@ -1,0 +1,662 @@
+/// "Pora Arena" — Wave 0 Vibe-Coder Vertical Slice Showcase (3D Stylized Survivors-Like Arena).
+/// Runs bit-identically across macOS Metal, Browser WebGPU (WASM32), Linux Vulkan, Windows DX12,
+/// and Blood VM fuzz tests — with zero heap allocations per simulation tick and render extract.
+namespace pora_game_survivors
+
+@derive(Copy, Eq, Show)
+pub struct PlayerInput {
+    pub move_x: f32 = 0.0f32
+    pub move_z: f32 = 0.0f32
+    pub dash: bool = false
+}
+
+@derive(Copy, std.SoA)
+pub struct Enemy {
+    pub x: f32
+    pub z: f32
+    pub vx: f32
+    pub vz: f32
+    pub yaw: f32
+    pub hp: f32
+    pub flash: f32
+    pub kind: u8
+    pub phase: f32
+}
+
+@derive(Copy, std.SoA)
+pub struct Bolt {
+    pub x: f32
+    pub z: f32
+    pub vx: f32
+    pub vz: f32
+    pub life: f32
+    pub hue: u8
+}
+
+@derive(Copy, std.SoA)
+pub struct Gem {
+    pub x: f32
+    pub z: f32
+    pub bob: f32
+    pub value: u32
+}
+
+pub struct StaticProp {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub yaw: f32
+    pub mesh_id: f32
+    pub mat: pora_scene.MaterialDef
+    pub collider_radius: f32
+    pub light_r: f32
+    pub light_g: f32
+    pub light_b: f32
+    pub light_intensity: f32
+    pub light_radius: f32
+}
+
+pub struct ArenaGame {
+    pub seed: u64
+    pub rng: pora_math.Rng
+    pub elapsed_s: f32
+    pub tick: u64
+    pub wave: u32
+    pub score: u32
+    pub kills: u32
+    pub xp: u32
+
+    pub hero_x: f32
+    pub hero_z: f32
+    pub hero_vx: f32
+    pub hero_vz: f32
+    pub hero_yaw: f32
+    pub hero_hp: f32
+    pub hero_flash: f32
+    pub fire_cd: f32
+    pub dash_cd: f32
+
+    pub cam_x: f32
+    pub cam_y: f32
+    pub cam_z: f32
+
+    pub arena_half: f32
+    pub static_props: Vec<StaticProp>
+    pub enemies: Enemy.SoA
+    pub bolts: Bolt.SoA
+    pub gems: Gem.SoA
+
+    // Reused zero-alloc GPU frame buffers
+    pub uniforms: pora_rhi.FrameUniforms
+    pub instances: Vec<pora_rhi.DrawInstance>
+    pub lights: Vec<pora_rhi.PointLightGpu>
+}
+
+/// Declarative Scene IR for the Pora Arena courtyard — resolved & verified by `pora_scene`.
+pub fn build_arena_scene() -> pora_scene.ResolvedScene fails { pora_scene.ResolveError } {
+    let b = pora_scene.SceneBuilder.new()
+    let floor = b.add(
+        "arena_floor",
+        .Ground,
+        pora_math.Vec3.new(44.0f32, 0.5f32, 44.0f32),
+        0.0f32,
+        pora_scene.MAT_BASALT_FLOOR,
+        .AtWorld { x: 0.0f32, y: -0.25f32, z: 0.0f32 },
+        .Ground,
+    )
+
+    // 12 ringed marble columns anchored cleanly flush on the courtyard floor
+    for i in 0..12 {
+        let _ = b.add(
+            "column_$i",
+            .Column,
+            pora_math.Vec3.new(1.15f32, 5.2f32, 1.15f32),
+            0.0f32,
+            pora_scene.MAT_MARBLE_CARRARA,
+            .OnRing { surface_id: floor, center_x: 0.0f32, center_z: 0.0f32, radius_m: 15.5f32, index: i.to_u32(), count: 12u32 },
+            .SolidProp,
+        )
+    }
+
+    // 4 inner glowing brass/ember braziers lighting the arena dynamically
+    for i in 0..4 {
+        let bid = b.add(
+            "brazier_$i",
+            .Box,
+            pora_math.Vec3.new(0.9f32, 1.35f32, 0.9f32),
+            0.785398f32,
+            pora_scene.MAT_BRUSHED_BRASS,
+            .OnRing { surface_id: floor, center_x: 0.0f32, center_z: 0.0f32, radius_m: 8.5f32, index: i.to_u32(), count: 4u32 },
+            .SolidProp,
+        )
+        let _ = b.add(
+            "brazier_flame_$i",
+            .Crystal,
+            pora_math.Vec3.new(0.55f32, 0.85f32, 0.55f32),
+            0.0f32,
+            pora_scene.MAT_EMBER_CORE,
+            .OnTopOf { target_id: bid, offset_x: 0.0f32, offset_z: 0.0f32 },
+            .Decoration,
+        )
+        b.attach_light(bid, pora_math.Vec3.new(1.0f32, 0.52f32, 0.18f32), 18.0f32, 15.0f32)
+    }
+
+    // Central raised dais (walk-around focal monument)
+    let plinth = b.add(
+        "center_plinth",
+        .Box,
+        pora_math.Vec3.new(2.2f32, 0.7f32, 2.2f32),
+        0.0f32,
+        pora_scene.MAT_OBSIDIAN_METAL,
+        .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 0.0f32 },
+        .SolidProp,
+    )
+    let obelisk = b.add(
+        "center_obelisk",
+        .Crystal,
+        pora_math.Vec3.new(0.85f32, 3.2f32, 0.85f32),
+        0.785398f32,
+        pora_scene.MAT_PLASMA_BOLT,
+        .OnTopOf { target_id: plinth, offset_x: 0.0f32, offset_z: 0.0f32 },
+        .Decoration,
+    )
+    b.attach_light(obelisk, pora_math.Vec3.new(0.25f32, 0.85f32, 1.0f32), 22.0f32, 18.0f32)
+
+    // Hero spawn point (clear of center plinth) + 4 cardinal landmarks for navmesh lint
+    let _ = b.add(
+        "hero_spawn",
+        .Capsule,
+        pora_math.Vec3.new(0.8f32, 1.8f32, 0.8f32),
+        0.0f32,
+        pora_scene.MAT_HERO_AZURE,
+        .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 4.5f32 },
+        .SpawnPoint,
+    )
+    let _ = b.add("landmark_north", .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32, pora_scene.MAT_LIMESTONE, .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: -12.0f32 }, .Landmark)
+    let _ = b.add("landmark_south", .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32, pora_scene.MAT_LIMESTONE, .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 12.0f32 }, .Landmark)
+    let _ = b.add("landmark_east", .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32, pora_scene.MAT_LIMESTONE, .OnTopOf { target_id: floor, offset_x: 12.0f32, offset_z: 0.0f32 }, .Landmark)
+    let _ = b.add("landmark_west", .Box, pora_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), 0.0f32, pora_scene.MAT_LIMESTONE, .OnTopOf { target_id: floor, offset_x: -12.0f32, offset_z: 0.0f32 }, .Landmark)
+
+    b.resolve()?
+}
+
+pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_scene.ResolveError } {
+    let resolved = build_arena_scene()?
+    let static_props = Vec.with_capacity<StaticProp>(resolved.nodes.len())
+    let hero_x = 0.0f32
+    let hero_z = 4.5f32
+
+    for i in 0..resolved.nodes.len() {
+        let n = resolved.nodes[i]
+        if n.role is .SpawnPoint {
+            hero_x = n.center.x
+            hero_z = n.center.z
+            continue
+        }
+        if n.role is .Landmark { continue }
+        let col_r = if n.role is .SolidProp {
+            std.f32.max(n.scale.x, n.scale.z) * 0.55f32
+        } else {
+            0.0f32
+        }
+        static_props.push(StaticProp {
+            cx: n.center.x,
+            cy: n.center.y,
+            cz: n.center.z,
+            sx: n.scale.x,
+            sy: n.scale.y,
+            sz: n.scale.z,
+            yaw: n.yaw_rad,
+            mesh_id: n.mesh.to_f32(),
+            mat: n.mat,
+            collider_radius: col_r,
+            light_r: n.light_color.x,
+            light_g: n.light_color.y,
+            light_b: n.light_color.z,
+            light_intensity: n.light_intensity,
+            light_radius: n.light_radius,
+        })
+    }
+
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let g = ArenaGame {
+        seed,
+        rng: pora_math.Rng.new(seed),
+        elapsed_s: 0.0f32,
+        tick: 0u64,
+        wave: 1u32,
+        score: 0u32,
+        kills: 0u32,
+        xp: 0u32,
+        hero_x,
+        hero_z,
+        hero_vx: 0.0f32,
+        hero_vz: 0.0f32,
+        hero_yaw: 0.0f32,
+        hero_hp: 100.0f32,
+        hero_flash: 0.0f32,
+        fire_cd: 0.0f32,
+        dash_cd: 0.0f32,
+        cam_x: hero_x,
+        cam_y: 13.5f32,
+        cam_z: hero_z + 15.5f32,
+        arena_half: 20.5f32,
+        static_props,
+        enemies: Enemy.SoA.with_capacity(1024u64),
+        bolts: Bolt.SoA.with_capacity(128u64),
+        gems: Gem.SoA.with_capacity(256u64),
+        uniforms: pora_rhi.FrameUniforms {
+            vp_col0: zero4, vp_col1: zero4, vp_col2: zero4, vp_col3: zero4,
+            camera_pos_time: zero4, sun_dir_intensity: zero4, sun_color_ambient: zero4,
+            sky_zenith_fog: zero4, sky_horizon_exp: zero4, ground_color_mode: zero4,
+            viewport_counts: zero4, player_pos_aura: zero4,
+        },
+        instances: Vec.with_capacity<pora_rhi.DrawInstance>(1536u64),
+        lights: Vec.with_capacity<pora_rhi.PointLightGpu>(64u64),
+    }
+
+    let capped = if initial_enemies > 1000u32 { 1000u32 } else { initial_enemies }
+    for _ in 0..capped.to_u64() {
+        g.spawn_enemy_ring()
+    }
+    g
+}
+
+priv fn ArenaGame.spawn_enemy_ring(mut g: ArenaGame) {
+    if g.enemies.len() >= 1000u64 { return }
+    let angle = g.rng.range_f32(0.0f32, std.f32.TAU)
+    let radius = g.rng.range_f32(10.5f32, 19.2f32)
+    let (sn, cs) = std.f32.sin_cos(angle)
+    let ex = cs * radius
+    let ez = sn * radius
+    let kind: u8 = if g.rng.next_f32() > 0.82f32 { 1u8 } else { 0u8 }
+    let hp = if kind == 1u8 { 75.0f32 } else { 30.0f32 }
+    g.enemies.push(Enemy {
+        x: ex,
+        z: ez,
+        vx: 0.0f32,
+        vz: 0.0f32,
+        yaw: angle + std.f32.PI,
+        hp,
+        flash: 0.0f32,
+        kind,
+        phase: g.rng.range_f32(0.0f32, std.f32.TAU),
+    })
+}
+
+/// Resolves circle-vs-static-prop slide collision so neither hero nor enemies can ever tunnel into pillars.
+priv fn resolve_prop_collisions(props: [StaticProp], x: f32, z: f32, body_r: f32, arena_half: f32) -> (f32, f32) {
+    let px = std.f32.clamp(x, -arena_half, arena_half)
+    let pz = std.f32.clamp(z, -arena_half, arena_half)
+    for i in 0..props.len() {
+        let p = props[i]
+        if p.collider_radius <= 0.0f32 { continue }
+        let dx = px - p.cx
+        let dz = pz - p.cz
+        let min_d = p.collider_radius + body_r
+        let d2 = dx * dx + dz * dz
+        if d2 < min_d * min_d {
+            let d = std.f32.sqrt(d2)
+            if d > 1.0e-5f32 {
+                let push = (min_d - d) / d
+                px = px + dx * push
+                pz = pz + dz * push
+            } else {
+                px = px + min_d
+            }
+        }
+    }
+    (std.f32.clamp(px, -arena_half, arena_half), std.f32.clamp(pz, -arena_half, arena_half))
+}
+
+/// Executes one deterministic fixed simulation tick (0 heap allocations after init!).
+pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
+    g.elapsed_s = g.elapsed_s + dt
+    g.tick += 1u64
+
+    // 1. Hero movement with crisp acceleration, dash impulse, and swept pillar slide collision
+    let in_len = std.f32.sqrt(input.move_x * input.move_x + input.move_z * input.move_z)
+    let dir_x = if in_len > 1.0e-4f32 { input.move_x / in_len } else { 0.0f32 }
+    let dir_z = if in_len > 1.0e-4f32 { input.move_z / in_len } else { 0.0f32 }
+
+    if g.dash_cd > 0.0f32 { g.dash_cd = std.f32.max(0.0f32, g.dash_cd - dt) }
+    let speed = 7.2f32
+    if input.dash && g.dash_cd <= 0.0f32 && in_len > 1.0e-4f32 {
+        speed = 20.0f32
+        g.dash_cd = 1.0f32
+    }
+
+    let blend = std.f32.min(1.0f32, dt * 14.0f32)
+    g.hero_vx = std.f32.lerp(g.hero_vx, dir_x * speed, blend)
+    g.hero_vz = std.f32.lerp(g.hero_vz, dir_z * speed, blend)
+
+    // Sub-step hero if fast (continuous collision anti-tunneling)
+    let sub_x = g.hero_x + g.hero_vx * (dt * 0.5f32)
+    let sub_z = g.hero_z + g.hero_vz * (dt * 0.5f32)
+    let (mx, mz) = resolve_prop_collisions(g.static_props.view_of(), sub_x, sub_z, 0.48f32, g.arena_half)
+    let (nx, nz) = resolve_prop_collisions(g.static_props.view_of(), mx + g.hero_vx * (dt * 0.5f32), mz + g.hero_vz * (dt * 0.5f32), 0.48f32, g.arena_half)
+    g.hero_x = nx
+    g.hero_z = nz
+
+    if in_len > 1.0e-4f32 {
+        g.hero_yaw = std.f32.atan2(dir_x, dir_z)
+    }
+    if g.hero_flash > 0.0f32 {
+        g.hero_flash = std.f32.max(0.0f32, g.hero_flash - dt * 4.0f32)
+    }
+
+    // 2. Auto-aim Survivors weapon: fires glowing plasma bolts at nearest enemy
+    g.fire_cd = g.fire_cd - dt
+    if g.fire_cd <= 0.0f32 && g.enemies.len() > 0u64 && g.bolts.len() < 120u64 {
+        let best_d2 = 1.0e9f32
+        let best_dx = 0.0f32
+        let best_dz = -1.0f32
+        let found = false
+        for i in 0..g.enemies.len() {
+            let dx = g.enemies.x[i] - g.hero_x
+            let dz = g.enemies.z[i] - g.hero_z
+            let d2 = dx * dx + dz * dz
+            if d2 < best_d2 && d2 > 1.0e-5f32 {
+                best_d2 = d2
+                best_dx = dx
+                best_dz = dz
+                found = true
+            }
+        }
+        if found {
+            let inv = 1.0f32 / std.f32.sqrt(best_d2)
+            let bdx = best_dx * inv
+            let bdz = best_dz * inv
+            let bolt_speed = 22.0f32
+            g.bolts.push(Bolt {
+                x: g.hero_x + bdx * 0.6f32,
+                z: g.hero_z + bdz * 0.6f32,
+                vx: bdx * bolt_speed,
+                vz: bdz * bolt_speed,
+                life: 1.4f32,
+                hue: (g.tick & 1u64).to_u8(),
+            })
+            // Triple-spread burst every 4th shot for juicy visual energy
+            if (g.tick % 4u64) == 0u64 && g.bolts.len() + 2u64 < 120u64 {
+                let (s1, c1) = std.f32.sin_cos(0.22f32)
+                g.bolts.push(Bolt {
+                    x: g.hero_x, z: g.hero_z,
+                    vx: (bdx * c1 - bdz * s1) * bolt_speed,
+                    vz: (bdx * s1 + bdz * c1) * bolt_speed,
+                    life: 1.1f32, hue: 1u8,
+                })
+                g.bolts.push(Bolt {
+                    x: g.hero_x, z: g.hero_z,
+                    vx: (bdx * c1 + bdz * s1) * bolt_speed,
+                    vz: (-bdx * s1 + bdz * c1) * bolt_speed,
+                    life: 1.1f32, hue: 1u8,
+                })
+            }
+            g.fire_cd = 0.16f32
+        }
+    }
+
+    // 3. Advance plasma bolts + hit enemies (swap-remove dead bolts)
+    let bi: u64 = 0u64
+    while bi < g.bolts.len() {
+        let bx = g.bolts.x[bi] + g.bolts.vx[bi] * dt
+        let bz = g.bolts.z[bi] + g.bolts.vz[bi] * dt
+        let life = g.bolts.life[bi] - dt
+        let hit = life <= 0.0f32 || std.f32.abs(bx) > g.arena_half + 1.0f32 || std.f32.abs(bz) > g.arena_half + 1.0f32
+
+        if !hit {
+            let n_en = g.enemies.len()
+            for ei in 0..n_en {
+                let dx = g.enemies.x[ei] - bx
+                let dz = g.enemies.z[ei] - bz
+                if dx * dx + dz * dz < 0.72f32 {
+                    g.enemies.hp[ei] = g.enemies.hp[ei] - 32.0f32
+                    g.enemies.flash[ei] = 1.0f32
+                    g.enemies.vx[ei] = g.enemies.vx[ei] + g.bolts.vx[bi] * 0.25f32
+                    g.enemies.vz[ei] = g.enemies.vz[ei] + g.bolts.vz[bi] * 0.25f32
+                    hit = true
+                    break
+                }
+            }
+        }
+
+        if hit {
+            if (try g.bolts.swap_remove(bi)).is_err() { break }
+        } else {
+            g.bolts.x[bi] = bx
+            g.bolts.z[bi] = bz
+            g.bolts.life[bi] = life
+            bi += 1u64
+        }
+    }
+
+    // 4. Advance SoA enemy horde (pursuit + lightweight local repulsion + pillar slide + death -> XP gem)
+    let ei: u64 = 0u64
+    while ei < g.enemies.len() {
+        if g.enemies.hp[ei] <= 0.0f32 {
+            let gx = g.enemies.x[ei]
+            let gz = g.enemies.z[ei]
+            if g.gems.len() < 250u64 {
+                g.gems.push(Gem { x: gx, z: gz, bob: g.elapsed_s, value: 10u32 })
+            }
+            if (try g.enemies.swap_remove(ei)).is_err() { break }
+            g.kills += 1u32
+            g.score += 100u32
+            continue
+        }
+
+        let ex = g.enemies.x[ei]
+        let ez = g.enemies.z[ei]
+        let dx = g.hero_x - ex
+        let dz = g.hero_z - ez
+        let d2 = dx * dx + dz * dz
+        let dist = std.f32.sqrt(d2)
+        let spd = if g.enemies.kind[ei] == 1u8 { 2.4f32 } else { 3.3f32 }
+        let tx = if dist > 0.05f32 { (dx / dist) * spd } else { 0.0f32 }
+        let tz = if dist > 0.05f32 { (dz / dist) * spd } else { 0.0f32 }
+
+        // Lightweight ring neighbor separation (O(1) per enemy, avoids O(N^2) pileup)
+        let n_en = g.enemies.len()
+        let sep_x = 0.0f32
+        let sep_z = 0.0f32
+        if n_en > 1u64 {
+            let k1 = (ei + 1u64) % n_en
+            let k2 = (ei + 7u64) % n_en
+            let sdx1 = ex - g.enemies.x[k1]
+            let sdz1 = ez - g.enemies.z[k1]
+            let sd1 = sdx1 * sdx1 + sdz1 * sdz1
+            if sd1 > 1.0e-5f32 && sd1 < 1.3f32 {
+                let f = 2.5f32 / (sd1 + 0.15f32)
+                sep_x = sep_x + sdx1 * f
+                sep_z = sep_z + sdz1 * f
+            }
+            let sdx2 = ex - g.enemies.x[k2]
+            let sdz2 = ez - g.enemies.z[k2]
+            let sd2 = sdx2 * sdx2 + sdz2 * sdz2
+            if sd2 > 1.0e-5f32 && sd2 < 1.3f32 {
+                let f = 2.5f32 / (sd2 + 0.15f32)
+                sep_x = sep_x + sdx2 * f
+                sep_z = sep_z + sdz2 * f
+            }
+        }
+
+        let nvx = std.f32.lerp(g.enemies.vx[ei], tx + sep_x, std.f32.min(1.0f32, dt * 6.0f32))
+        let nvz = std.f32.lerp(g.enemies.vz[ei], tz + sep_z, std.f32.min(1.0f32, dt * 6.0f32))
+        let (rx, rz) = resolve_prop_collisions(g.static_props.view_of(), ex + nvx * dt, ez + nvz * dt, 0.38f32, g.arena_half)
+
+        g.enemies.x[ei] = rx
+        g.enemies.z[ei] = rz
+        g.enemies.vx[ei] = nvx
+        g.enemies.vz[ei] = nvz
+        g.enemies.yaw[ei] = std.f32.atan2(dx, dz)
+        let fl = g.enemies.flash[ei]
+        if fl > 0.0f32 { g.enemies.flash[ei] = std.f32.max(0.0f32, fl - dt * 6.0f32) }
+
+        if dist < 0.92f32 {
+            g.hero_hp = std.f32.max(10.0f32, g.hero_hp - dt * 12.0f32)
+            g.hero_flash = 0.8f32
+        }
+        ei += 1u64
+    }
+
+    // 5. XP Gem magnet pickup
+    let gi: u64 = 0u64
+    while gi < g.gems.len() {
+        let gx = g.gems.x[gi]
+        let gz = g.gems.z[gi]
+        let dx = g.hero_x - gx
+        let dz = g.hero_z - gz
+        let d2 = dx * dx + dz * dz
+        if d2 < 0.9f32 {
+            g.xp += g.gems.value[gi]
+            g.score += 25u32
+            if (try g.gems.swap_remove(gi)).is_err() { break }
+            continue
+        }
+        if d2 < 25.0f32 && d2 > 1.0e-5f32 {
+            let inv = 1.0f32 / std.f32.sqrt(d2)
+            g.gems.x[gi] = gx + dx * inv * 11.0f32 * dt
+            g.gems.z[gi] = gz + dz * inv * 11.0f32 * dt
+        }
+        gi += 1u64
+    }
+
+    // 6. Keep horde lively + spring-damped camera tracking
+    if (g.tick % 12u64) == 0u64 && g.enemies.len() < 320u64 {
+        g.spawn_enemy_ring()
+    }
+    g.wave = 1u32 + (g.kills / 25u32)
+
+    let cam_t = std.f32.min(1.0f32, dt * 6.5f32)
+    g.cam_x = std.f32.lerp(g.cam_x, g.hero_x * 0.72f32, cam_t)
+    g.cam_y = std.f32.lerp(g.cam_y, 13.5f32, cam_t)
+    g.cam_z = std.f32.lerp(g.cam_z, g.hero_z * 0.72f32 + 15.5f32, cam_t)
+}
+
+/// Extracts flat zero-alloc GPU POD frame buffers (identical across Metal, WebGPU, Vulkan, DX12).
+pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: pora_rhi.DiagnosticMode) {
+    g.instances.clear()
+    g.lights.clear()
+
+    // 1. Static architecture & brazier point lights
+    for i in 0..g.static_props.len() {
+        let p = g.static_props[i]
+        let bob_y = if p.mat.emissive > 2.0f32 {
+            std.f32.sin(g.elapsed_s * 3.5f32 + i.to_f32()) * 0.08f32
+        } else {
+            0.0f32
+        }
+        let rot = if p.mat.emissive > 2.0f32 { p.yaw + g.elapsed_s * 0.9f32 } else { p.yaw }
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([p.cx, p.cy + bob_y, p.cz, rot]),
+            scale_mesh: std.simd.f32x4.from_array([p.sx, p.sy, p.sz, p.mesh_id]),
+            albedo_rough: std.simd.f32x4.from_array([p.mat.r, p.mat.g, p.mat.b, p.mat.roughness]),
+            metal_emit_flash: std.simd.f32x4.from_array([p.mat.metallic, p.mat.emissive, 0.0f32, 1.0f32]),
+        })
+        if p.light_intensity > 0.0f32 && g.lights.len() < 48u64 {
+            let flicker = 0.92f32 + 0.08f32 * std.f32.sin(g.elapsed_s * 9.0f32 + i.to_f32() * 1.7f32)
+            g.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([p.cx, p.cy + 1.15f32, p.cz, p.light_radius]),
+                color_intensity: std.simd.f32x4.from_array([p.light_r, p.light_g, p.light_b, p.light_intensity * flicker]),
+            })
+        }
+    }
+
+    // 2. Hero character (capsule body + bright azure aura point light)
+    let hero_mat = pora_scene.MAT_HERO_AZURE
+    g.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([g.hero_x, 0.95f32, g.hero_z, g.hero_yaw]),
+        scale_mesh: std.simd.f32x4.from_array([0.82f32, 1.85f32, 0.82f32, pora_scene.MeshKind.Capsule.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([hero_mat.r, hero_mat.g, hero_mat.b, hero_mat.roughness]),
+        metal_emit_flash: std.simd.f32x4.from_array([hero_mat.metallic, hero_mat.emissive, g.hero_flash, 1.0f32]),
+    })
+    if g.lights.len() < 48u64 {
+        g.lights.push(pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([g.hero_x, 1.6f32, g.hero_z, 11.0f32]),
+            color_intensity: std.simd.f32x4.from_array([0.28f32, 0.72f32, 1.0f32, 10.5f32]),
+        })
+    }
+
+    // 3. SoA enemy horde (up to 1,000+ instances)
+    let swarm_mat = pora_scene.MAT_CRIMSON_SWARM
+    for i in 0..g.enemies.len() {
+        let is_elite = g.enemies.kind[i] == 1u8
+        let sc = if is_elite { 1.12f32 } else { 0.74f32 }
+        let h = if is_elite { 1.65f32 } else { 1.15f32 }
+        let bounce = std.f32.abs(std.f32.sin(g.elapsed_s * 6.5f32 + g.enemies.phase[i])) * 0.14f32
+        let r = if is_elite { 0.98f32 } else { swarm_mat.r }
+        let gr = if is_elite { 0.34f32 } else { swarm_mat.g }
+        let b = if is_elite { 0.08f32 } else { swarm_mat.b }
+        let mesh_id = if is_elite { pora_scene.MeshKind.Crystal.to_f32() } else { pora_scene.MeshKind.Capsule.to_f32() }
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([g.enemies.x[i], h * 0.5f32 + bounce, g.enemies.z[i], g.enemies.yaw[i]]),
+            scale_mesh: std.simd.f32x4.from_array([sc, h, sc, mesh_id]),
+            albedo_rough: std.simd.f32x4.from_array([r, gr, b, swarm_mat.roughness]),
+            metal_emit_flash: std.simd.f32x4.from_array([swarm_mat.metallic, if is_elite { 0.9f32 } else { swarm_mat.emissive }, g.enemies.flash[i], 1.0f32]),
+        })
+    }
+
+    // 4. Glowing plasma projectiles + dynamic spell point lights
+    let bolt_mat = pora_scene.MAT_PLASMA_BOLT
+    for i in 0..g.bolts.len() {
+        let bx = g.bolts.x[i]
+        let bz = g.bolts.z[i]
+        let alt = g.bolts.hue[i] == 1u8
+        let br = if alt { 0.98f32 } else { bolt_mat.r }
+        let bg = if alt { 0.52f32 } else { bolt_mat.g }
+        let bb = if alt { 1.0f32 } else { bolt_mat.b }
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([bx, 0.95f32, bz, g.elapsed_s * 8.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([0.34f32, 0.34f32, 0.34f32, pora_scene.MeshKind.Sphere.to_f32()]),
+            albedo_rough: std.simd.f32x4.from_array([br, bg, bb, bolt_mat.roughness]),
+            metal_emit_flash: std.simd.f32x4.from_array([0.0f32, bolt_mat.emissive, 0.0f32, 1.0f32]),
+        })
+        if g.lights.len() < 48u64 {
+            g.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([bx, 1.0f32, bz, 6.5f32]),
+                color_intensity: std.simd.f32x4.from_array([br, bg, bb, 6.0f32]),
+            })
+        }
+    }
+
+    // 5. XP emerald gems
+    let gem_mat = pora_scene.MAT_XP_EMERALD
+    for i in 0..g.gems.len() {
+        let bob = 0.45f32 + 0.14f32 * std.f32.sin(g.elapsed_s * 5.0f32 + g.gems.bob[i])
+        g.instances.push(pora_rhi.DrawInstance {
+            pos_yaw: std.simd.f32x4.from_array([g.gems.x[i], bob, g.gems.z[i], g.elapsed_s * 3.0f32]),
+            scale_mesh: std.simd.f32x4.from_array([0.32f32, 0.55f32, 0.32f32, pora_scene.MeshKind.Crystal.to_f32()]),
+            albedo_rough: std.simd.f32x4.from_array([gem_mat.r, gem_mat.g, gem_mat.b, gem_mat.roughness]),
+            metal_emit_flash: std.simd.f32x4.from_array([gem_mat.metallic, gem_mat.emissive, 0.0f32, 1.0f32]),
+        })
+    }
+
+    // 6. Camera view-projection & physical atmosphere uniforms
+    let w = if width == 0u32 { 1920u32 } else { width }
+    let h = if height == 0u32 { 1080u32 } else { height }
+    let aspect = w.to_f32() / h.to_f32()
+    let eye = pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
+    let target = pora_math.Vec3.new(g.hero_x * 0.65f32, 0.9f32, g.hero_z * 0.65f32)
+    let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
+    let proj = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 160.0f32)
+    let vp = proj.mul(view)
+    let sun_dir = pora_math.Vec3.new(0.55f32, 0.72f32, 0.42f32).normalize_or_zero()
+
+    g.uniforms = pora_rhi.FrameUniforms {
+        vp_col0: vp.c0.to_simd4(),
+        vp_col1: vp.c1.to_simd4(),
+        vp_col2: vp.c2.to_simd4(),
+        vp_col3: vp.c3.to_simd4(),
+        camera_pos_time: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, g.elapsed_s]),
+        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.25f32]),
+        sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.84f32, 0.64f32, 0.22f32]),
+        sky_zenith_fog: std.simd.f32x4.from_array([0.025f32, 0.045f32, 0.11f32, 0.009f32]),
+        sky_horizon_exp: std.simd.f32x4.from_array([0.14f32, 0.11f32, 0.20f32, 1.05f32]),
+        ground_color_mode: std.simd.f32x4.from_array([0.04f32, 0.045f32, 0.06f32, diag.to_f32()]),
+        viewport_counts: std.simd.f32x4.from_array([w.to_f32(), h.to_f32(), g.lights.len().to_f32(), g.instances.len().to_f32()]),
+        player_pos_aura: std.simd.f32x4.from_array([g.hero_x, 0.95f32, g.hero_z, 3.2f32]),
+    }
+}

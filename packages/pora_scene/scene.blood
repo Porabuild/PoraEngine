@@ -1,0 +1,443 @@
+/// Declarative Blood Scene IR + 3D Spatial Constraint Solver & Automated Linter.
+/// Eliminates AI-agent spatial blindness (floating props, overlapping geometry, unreachable arenas)
+/// by resolving semantic anchors against exact primitive AABBs before a single frame renders.
+namespace pora_scene
+
+@derive(Copy, Eq, Show)
+pub enum MeshKind {
+    Box
+    Column
+    Sphere
+    Capsule
+    Crystal
+    Ground
+}
+
+pub fn MeshKind.to_f32(k: MeshKind) -> f32 {
+    match k {
+        .Box => 0.0f32
+        .Column => 1.0f32
+        .Sphere => 2.0f32
+        .Capsule => 3.0f32
+        .Crystal => 4.0f32
+        .Ground => 5.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MaterialDef {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub roughness: f32
+    pub metallic: f32
+    pub emissive: f32 = 0.0f32
+}
+
+/// Curated OpenPBR-calibrated materials ("AAA by default" — agents never guess raw linear values).
+pub const MAT_LIMESTONE: MaterialDef = MaterialDef { r: 0.48f32, g: 0.45f32, b: 0.40f32, roughness: 0.78f32, metallic: 0.0f32 }
+pub const MAT_BASALT_FLOOR: MaterialDef = MaterialDef { r: 0.14f32, g: 0.15f32, b: 0.18f32, roughness: 0.62f32, metallic: 0.05f32 }
+pub const MAT_MARBLE_CARRARA: MaterialDef = MaterialDef { r: 0.86f32, g: 0.85f32, b: 0.82f32, roughness: 0.28f32, metallic: 0.0f32 }
+pub const MAT_BRUSHED_BRASS: MaterialDef = MaterialDef { r: 0.88f32, g: 0.69f32, b: 0.32f32, roughness: 0.26f32, metallic: 0.92f32 }
+pub const MAT_OBSIDIAN_METAL: MaterialDef = MaterialDef { r: 0.10f32, g: 0.11f32, b: 0.14f32, roughness: 0.24f32, metallic: 0.85f32 }
+pub const MAT_HERO_AZURE: MaterialDef = MaterialDef { r: 0.16f32, g: 0.56f32, b: 0.96f32, roughness: 0.25f32, metallic: 0.45f32, emissive: 0.35f32 }
+pub const MAT_EMBER_CORE: MaterialDef = MaterialDef { r: 1.0f32, g: 0.42f32, b: 0.10f32, roughness: 0.20f32, metallic: 0.0f32, emissive: 5.5f32 }
+pub const MAT_CRIMSON_SWARM: MaterialDef = MaterialDef { r: 0.84f32, g: 0.14f32, b: 0.22f32, roughness: 0.35f32, metallic: 0.15f32, emissive: 0.25f32 }
+pub const MAT_PLASMA_BOLT: MaterialDef = MaterialDef { r: 0.22f32, g: 0.92f32, b: 1.0f32, roughness: 0.10f32, metallic: 0.0f32, emissive: 7.5f32 }
+pub const MAT_XP_EMERALD: MaterialDef = MaterialDef { r: 0.15f32, g: 0.95f32, b: 0.52f32, roughness: 0.12f32, metallic: 0.20f32, emissive: 3.2f32 }
+
+@derive(Copy, Eq, Show)
+pub enum Anchor {
+    AtWorld { x: f32, y: f32, z: f32 }
+    /// Rests bottom of this node's AABB flush on the top surface of `target_id`.
+    OnTopOf { target_id: u32, offset_x: f32, offset_z: f32 }
+    /// Places this node next to `target_id` along (dir_x, dir_z) with `gap_m` clearance, matching floor Y.
+    Beside { target_id: u32, dir_x: f32, dir_z: f32, gap_m: f32 }
+    /// Places item `index` of `count` on a circle around `(center_x, center_z)` flush on `surface_id`.
+    OnRing { surface_id: u32, center_x: f32, center_z: f32, radius_m: f32, index: u32, count: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeRole {
+    Ground
+    SolidProp
+    Decoration
+    SpawnPoint
+    Landmark
+}
+
+pub struct NodeSpec {
+    pub id: u32
+    pub name: str
+    pub mesh: MeshKind
+    pub scale: pora_math.Vec3
+    pub yaw_rad: f32
+    pub mat: MaterialDef
+    pub anchor: Anchor
+    pub role: NodeRole
+    pub light_radius: f32
+    pub light_intensity: f32
+    pub light_color: pora_math.Vec3
+}
+
+pub struct ResolvedNode {
+    pub id: u32
+    pub name: str
+    pub mesh: MeshKind
+    pub center: pora_math.Vec3
+    pub scale: pora_math.Vec3
+    pub yaw_rad: f32
+    pub aabb: pora_math.Aabb
+    pub mat: MaterialDef
+    pub role: NodeRole
+    pub light_radius: f32
+    pub light_intensity: f32
+    pub light_color: pora_math.Vec3
+}
+
+pub struct SceneBuilder {
+    priv nodes: Vec<NodeSpec>
+}
+
+pub fn SceneBuilder.new() -> SceneBuilder {
+    SceneBuilder { nodes: [] }
+}
+
+pub fn SceneBuilder.add(
+    mut b: SceneBuilder,
+    name: str,
+    mesh: MeshKind,
+    scale: pora_math.Vec3,
+    yaw_rad: f32,
+    mat: MaterialDef,
+    anchor: Anchor,
+    role: NodeRole,
+) -> u32 {
+    let id = b.nodes.len().to_u32()
+    b.nodes.push(NodeSpec {
+        id,
+        name: name.clone(),
+        mesh,
+        scale,
+        yaw_rad,
+        mat,
+        anchor,
+        role,
+        light_radius: 0.0f32,
+        light_intensity: 0.0f32,
+        light_color: pora_math.VEC3_ZERO,
+    })
+    id
+}
+
+pub fn SceneBuilder.attach_light(
+    mut b: SceneBuilder,
+    id: u32,
+    color: pora_math.Vec3,
+    intensity: f32,
+    radius: f32,
+) {
+    let uix = id.to_u64()
+    if uix < b.nodes.len() {
+        b.nodes[uix].light_color = color
+        b.nodes[uix].light_intensity = intensity
+        b.nodes[uix].light_radius = radius
+    }
+}
+
+/// Computes world-space half extents of a unit primitive scaled by `s` (accounting for XZ yaw envelope).
+pub fn primitive_half_extents(scale: pora_math.Vec3, yaw_rad: f32) -> pora_math.Vec3 {
+    let (sn, cs) = std.f32.sin_cos(yaw_rad)
+    let ac = std.f32.abs(cs)
+    let asn = std.f32.abs(sn)
+    let hx = scale.x * 0.5f32
+    let hy = scale.y * 0.5f32
+    let hz = scale.z * 0.5f32
+    pora_math.Vec3.new(hx * ac + hz * asn, hy, hx * asn + hz * ac)
+}
+
+pub struct ResolvedScene {
+    pub nodes: Vec<ResolvedNode>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResolveError {
+    InvalidAnchorTarget { node_id: u32, target_id: u32 }
+    ZeroRingCount { node_id: u32 }
+}
+
+/// Deterministically resolves all semantic anchors in topological declaration order.
+pub fn SceneBuilder.resolve(b: SceneBuilder) -> ResolvedScene fails { ResolveError } {
+    let out = Vec.with_capacity<ResolvedNode>(b.nodes.len())
+    for i in 0..b.nodes.len() {
+        let n = b.nodes[i]
+        let half = primitive_half_extents(n.scale, n.yaw_rad)
+        let center = match n.anchor {
+            .AtWorld { x, y, z } => pora_math.Vec3.new(x, y, z)
+            .OnTopOf { target_id, offset_x, offset_z } => {
+                if target_id.to_u64() >= out.len() {
+                    fail .InvalidAnchorTarget { node_id: n.id, target_id }
+                }
+                let tgt = out[target_id.to_u64()]
+                pora_math.Vec3.new(
+                    tgt.center.x + offset_x,
+                    tgt.aabb.max.y + half.y,
+                    tgt.center.z + offset_z,
+                )
+            }
+            .Beside { target_id, dir_x, dir_z, gap_m } => {
+                if target_id.to_u64() >= out.len() {
+                    fail .InvalidAnchorTarget { node_id: n.id, target_id }
+                }
+                let tgt = out[target_id.to_u64()]
+                let d = pora_math.Vec3.new(dir_x, 0.0f32, dir_z).normalize_or_zero()
+                let tgt_half = tgt.aabb.half_extents()
+                let step_x = (tgt_half.x + half.x + gap_m) * d.x
+                let step_z = (tgt_half.z + half.z + gap_m) * d.z
+                pora_math.Vec3.new(
+                    tgt.center.x + step_x,
+                    tgt.aabb.min.y + half.y,
+                    tgt.center.z + step_z,
+                )
+            }
+            .OnRing { surface_id, center_x, center_z, radius_m, index, count } => {
+                if surface_id.to_u64() >= out.len() {
+                    fail .InvalidAnchorTarget { node_id: n.id, target_id: surface_id }
+                }
+                if count == 0u32 {
+                    fail .ZeroRingCount { node_id: n.id }
+                }
+                let surf = out[surface_id.to_u64()]
+                let angle = std.f32.TAU * (index.to_f32() / count.to_f32())
+                let (sn, cs) = std.f32.sin_cos(angle)
+                pora_math.Vec3.new(
+                    center_x + cs * radius_m,
+                    surf.aabb.max.y + half.y,
+                    center_z + sn * radius_m,
+                )
+            }
+        }
+
+        let aabb = pora_math.Aabb.from_center_half(center, half)
+        out.push(ResolvedNode {
+            id: n.id,
+            name: n.name.clone(),
+            mesh: n.mesh,
+            center,
+            scale: n.scale,
+            yaw_rad: n.yaw_rad,
+            aabb,
+            mat: n.mat,
+            role: n.role,
+            light_radius: n.light_radius,
+            light_intensity: n.light_intensity,
+            light_color: n.light_color,
+        })
+    }
+    ResolvedScene { nodes: out }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LintKind {
+    Overlap
+    Floating
+    Unreachable
+    LightBudget
+}
+
+pub struct LintFinding {
+    pub kind: LintKind
+    pub node_a: str
+    pub node_b: str
+    pub magnitude: f32
+    pub fix_hint: str
+}
+
+pub struct LintReport {
+    pub findings: Vec<LintFinding>
+    pub node_count: u32
+    pub light_count: u32
+    pub reachable_landmarks: u32
+    pub total_landmarks: u32
+}
+
+pub fn LintReport.passed(r: LintReport) -> bool {
+    r.findings.is_empty()
+}
+
+/// Audits a resolved 3D scene for interpenetration, floating props, light budgets, and navmesh reachability.
+pub fn lint_scene(scene: ResolvedScene, max_lights: u32, agent_radius_m: f32) -> LintReport {
+    let findings: Vec<LintFinding> = []
+    let ground_top = 0.0f32
+    let has_ground = false
+    let light_count: u32 = 0u32
+    let spawn_pos = pora_math.VEC3_ZERO
+    let has_spawn = false
+
+    for i in 0..scene.nodes.len() {
+        let n = scene.nodes[i]
+        if n.role is .Ground {
+            ground_top = n.aabb.max.y
+            has_ground = true
+        }
+        if n.role is .SpawnPoint {
+            spawn_pos = n.center
+            has_spawn = true
+        }
+        if n.light_intensity > 0.0f32 {
+            light_count += 1u32
+        }
+    }
+
+    if light_count > max_lights {
+        findings.push(LintFinding {
+            kind: .LightBudget,
+            node_a: "scene",
+            node_b: "",
+            magnitude: (light_count - max_lights).to_f32(),
+            fix_hint: "reduce active point lights to <= $max_lights or rely on emissive GI",
+        })
+    }
+
+    // 1. Pairwise overlap check between solid props / spawn / landmarks (ignoring Ground contact)
+    for i in 0..scene.nodes.len() {
+        let a = scene.nodes[i]
+        if a.role is .Ground | .Decoration { continue }
+        for j in (i + 1u64)..scene.nodes.len() {
+            let b = scene.nodes[j]
+            if b.role is .Ground | .Decoration { continue }
+            if a.aabb.overlap(b.aabb, 0.005f32) is .Some(ov) {
+                let axis_label = if std.f32.abs(ov.axis.x) > 0.5f32 {
+                    "X"
+                } else if std.f32.abs(ov.axis.y) > 0.5f32 {
+                    "Y"
+                } else {
+                    "Z"
+                }
+                findings.push(LintFinding {
+                    kind: .Overlap,
+                    node_a: a.name.clone(),
+                    node_b: b.name.clone(),
+                    magnitude: ov.depth,
+                    fix_hint: "separate ${a.name} and ${b.name} along $axis_label by >= ${ov.depth}m",
+                })
+            }
+        }
+    }
+
+    // 2. Floating check: every SolidProp / SpawnPoint / Landmark should rest on Ground or another solid
+    if has_ground {
+        for i in 0..scene.nodes.len() {
+            let a = scene.nodes[i]
+            if a.role is .Ground | .Decoration { continue }
+            let gap = a.aabb.min.y - ground_top
+            if gap > 0.02f32 {
+                let supported = false
+                for j in 0..scene.nodes.len() {
+                    if i == j { continue }
+                    let b = scene.nodes[j]
+                    if b.role is .Decoration { continue }
+                    let vert_gap = std.f32.abs(a.aabb.min.y - b.aabb.max.y)
+                    let xz_ok = a.aabb.max.x > b.aabb.min.x && a.aabb.min.x < b.aabb.max.x
+                        && a.aabb.max.z > b.aabb.min.z && a.aabb.min.z < b.aabb.max.z
+                    if vert_gap <= 0.02f32 && xz_ok {
+                        supported = true
+                    }
+                }
+                if !supported {
+                    findings.push(LintFinding {
+                        kind: .Floating,
+                        node_a: a.name.clone(),
+                        node_b: "ground",
+                        magnitude: gap,
+                        fix_hint: "anchor ${a.name} with .OnTopOf(ground) or lower Y by ${gap}m",
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. 2D grid navigability BFS (0.5m cells covering [-24, 24]m) from SpawnPoint to every Landmark
+    let total_landmarks: u32 = 0u32
+    let reachable_landmarks: u32 = 0u32
+    if has_spawn {
+        let grid_n: u64 = 96u64
+        let cell: f32 = 0.5f32
+        let half_world: f32 = 24.0f32
+        let blocked = Vec.filled<bool>(grid_n * grid_n, false)
+
+        for i in 0..scene.nodes.len() {
+            let n = scene.nodes[i]
+            if !(n.role is .SolidProp) { continue }
+            let min_gx = std.num.clamp(((n.aabb.min.x - agent_radius_m + half_world) / cell).to_i64(), 0, (grid_n - 1u64).to_i64()).to_u64()
+            let max_gx = std.num.clamp(((n.aabb.max.x + agent_radius_m + half_world) / cell).to_i64(), 0, (grid_n - 1u64).to_i64()).to_u64()
+            let min_gz = std.num.clamp(((n.aabb.min.z - agent_radius_m + half_world) / cell).to_i64(), 0, (grid_n - 1u64).to_i64()).to_u64()
+            let max_gz = std.num.clamp(((n.aabb.max.z + agent_radius_m + half_world) / cell).to_i64(), 0, (grid_n - 1u64).to_i64()).to_u64()
+            for gz in min_gz..=max_gz {
+                for gx in min_gx..=max_gx {
+                    blocked[gz * grid_n + gx] = true
+                }
+            }
+        }
+
+        let sx = std.num.clamp(((spawn_pos.x + half_world) / cell).to_i64(), 0, (grid_n - 1u64).to_i64()).to_u64()
+        let sz = std.num.clamp(((spawn_pos.z + half_world) / cell).to_i64(), 0, (grid_n - 1u64).to_i64()).to_u64()
+        let visited = Vec.filled<bool>(grid_n * grid_n, false)
+        let queue = Vec.with_capacity<u64>(grid_n * grid_n)
+        let start_idx = sz * grid_n + sx
+        if !blocked[start_idx] {
+            visited[start_idx] = true
+            queue.push(start_idx)
+        }
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1u64
+            let cx = cur % grid_n
+            let cz = cur / grid_n
+            if cx > 0u64 {
+                let ni = cur - 1u64
+                if !blocked[ni] && !visited[ni] { visited[ni] = true; queue.push(ni) }
+            }
+            if cx + 1u64 < grid_n {
+                let ni = cur + 1u64
+                if !blocked[ni] && !visited[ni] { visited[ni] = true; queue.push(ni) }
+            }
+            if cz > 0u64 {
+                let ni = cur - grid_n
+                if !blocked[ni] && !visited[ni] { visited[ni] = true; queue.push(ni) }
+            }
+            if cz + 1u64 < grid_n {
+                let ni = cur + grid_n
+                if !blocked[ni] && !visited[ni] { visited[ni] = true; queue.push(ni) }
+            }
+        }
+
+        for i in 0..scene.nodes.len() {
+            let n = scene.nodes[i]
+            if !(n.role is .Landmark) { continue }
+            total_landmarks += 1u32
+            let lx = std.num.clamp(((n.center.x + half_world) / cell).to_i64(), 0, (grid_n - 1u64).to_i64()).to_u64()
+            let lz = std.num.clamp(((n.center.z + half_world) / cell).to_i64(), 0, (grid_n - 1u64).to_i64()).to_u64()
+            if visited[lz * grid_n + lx] {
+                reachable_landmarks += 1u32
+            } else {
+                findings.push(LintFinding {
+                    kind: .Unreachable,
+                    node_a: n.name.clone(),
+                    node_b: "spawn",
+                    magnitude: 1.0f32,
+                    fix_hint: "widen obstacle gap around ${n.name} to >= ${agent_radius_m * 2.0f32}m",
+                })
+            }
+        }
+    }
+
+    LintReport {
+        findings,
+        node_count: scene.nodes.len().to_u32(),
+        light_count,
+        reachable_landmarks,
+        total_landmarks,
+    }
+}

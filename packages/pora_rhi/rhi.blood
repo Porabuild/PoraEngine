@@ -1,0 +1,162 @@
+/// Pora Engine GPU ABI, capability tiers, and Render Hardware Interface (RHI) contract.
+/// Every GPU POD struct derives C11, Metal, WGSL, and HLSL headers directly from Blood
+/// via `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` — zero CPU/GPU drift across all 4 platforms.
+namespace pora_rhi
+
+@derive(Copy, Eq, Show)
+pub enum RenderTier {
+    /// Tier 0: Pure-Blood `gpu.Gpu.Sim` + Blood VM deterministic simulation & CI.
+    Sim0
+    /// Tier 1: Browser WebGPU + Blood WASM32 SIMD128 (compute culling, Radiance Cascades / SW-BVH).
+    WebGpu1
+    /// Tier 2: Native Raster + Compute GI (Vulkan 1.4 / DX12 / Metal 3 + AMD Brixelizer GI).
+    RasterGi2
+    /// Tier 3: Apple Silicon Metal 4 (Hardware RT, Mesh Shaders, MTLTensor Shader ML, MetalFX 4).
+    Metal4Neural3
+    /// Tier 4: High-end Native Hardware RT (DX12 DXR 1.2 OMM+SER / Vulkan 1.4 RT + Cooperative Matrix).
+    RtxPathTraced4
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiagnosticMode {
+    Beauty
+    Albedo
+    WorldNormals
+    Depth
+    LightHeatmap
+}
+
+pub fn DiagnosticMode.to_f32(m: DiagnosticMode) -> f32 {
+    match m {
+        .Beauty => 0.0f32
+        .Albedo => 1.0f32
+        .WorldNormals => 2.0f32
+        .Depth => 3.0f32
+        .LightHeatmap => 4.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeviceCaps {
+    pub tier: RenderTier
+    pub mesh_shaders: bool
+    pub bindless_descriptor_heap: bool
+    pub hw_ray_tracing: bool
+    pub opacity_micromaps: bool
+    pub shader_exec_reorder: bool
+    pub cooperative_matrix: bool
+    pub metal_tensor_ml: bool
+    pub subgroups: bool
+    pub shader_f16: bool
+    pub max_point_lights: u32
+}
+
+pub fn DeviceCaps.metal_apple_silicon() -> DeviceCaps {
+    DeviceCaps {
+        tier: .Metal4Neural3,
+        mesh_shaders: true,
+        bindless_descriptor_heap: true,
+        hw_ray_tracing: true,
+        opacity_micromaps: false,
+        shader_exec_reorder: false,
+        cooperative_matrix: true,
+        metal_tensor_ml: true,
+        subgroups: true,
+        shader_f16: true,
+        max_point_lights: 64u32,
+    }
+}
+
+pub fn DeviceCaps.browser_webgpu() -> DeviceCaps {
+    DeviceCaps {
+        tier: .WebGpu1,
+        mesh_shaders: false,
+        bindless_descriptor_heap: false,
+        hw_ray_tracing: false,
+        opacity_micromaps: false,
+        shader_exec_reorder: false,
+        cooperative_matrix: false,
+        metal_tensor_ml: false,
+        subgroups: true,
+        shader_f16: true,
+        max_point_lights: 32u32,
+    }
+}
+
+/// Per-frame global uniforms (192 bytes, 16-byte aligned, zero implicit padding).
+@repr(C, nopad)
+@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct FrameUniforms {
+    pub vp_col0: simd<f32, 4>
+    pub vp_col1: simd<f32, 4>
+    pub vp_col2: simd<f32, 4>
+    pub vp_col3: simd<f32, 4>
+    pub camera_pos_time: simd<f32, 4>
+    pub sun_dir_intensity: simd<f32, 4>
+    pub sun_color_ambient: simd<f32, 4>
+    pub sky_zenith_fog: simd<f32, 4>
+    pub sky_horizon_exp: simd<f32, 4>
+    pub ground_color_mode: simd<f32, 4>
+    pub viewport_counts: simd<f32, 4>
+    pub player_pos_aura: simd<f32, 4>
+}
+
+/// Per-instance 3D mesh draw packet (64 bytes, 16-byte aligned, zero implicit padding).
+/// - `pos_yaw`: (world_x, world_y, world_z, yaw_radians)
+/// - `scale_mesh`: (scale_x, scale_y, scale_z, mesh_kind_id)
+/// - `albedo_rough`: (linear_r, linear_g, linear_b, roughness)
+/// - `metal_emit_flash`: (metallic, emissive_strength, hit_flash, ambient_occlusion)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct DrawInstance {
+    pub pos_yaw: simd<f32, 4>
+    pub scale_mesh: simd<f32, 4>
+    pub albedo_rough: simd<f32, 4>
+    pub metal_emit_flash: simd<f32, 4>
+}
+
+/// Dynamic point light packet (32 bytes, 16-byte aligned, zero implicit padding).
+/// - `pos_radius`: (world_x, world_y, world_z, radius_m)
+/// - `color_intensity`: (linear_r, linear_g, linear_b, intensity)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct PointLightGpu {
+    pub pos_radius: simd<f32, 4>
+    pub color_intensity: simd<f32, 4>
+}
+
+/// Emits C11 header declaring all Pora Engine GPU ABI structs with `_Static_assert` checks.
+pub fn emit_c_abi_header() -> str {
+    abi.c_header("PORA_GPU_ABI_H", [
+        abi.C.c_decl(Option<FrameUniforms>.None),
+        abi.C.c_decl(Option<DrawInstance>.None),
+        abi.C.c_decl(Option<PointLightGpu>.None),
+    ])
+}
+
+/// Emits Metal Shading Language struct header directly from Blood structs.
+pub fn emit_metal_abi_header() -> str {
+    abi.metal_header([
+        abi.Metal.metal_decl(Option<FrameUniforms>.None),
+        abi.Metal.metal_decl(Option<DrawInstance>.None),
+        abi.Metal.metal_decl(Option<PointLightGpu>.None),
+    ])
+}
+
+/// Emits WebGPU WGSL struct header directly from Blood structs.
+pub fn emit_wgsl_abi_header() -> str {
+    abi.wgsl_header([
+        abi.Wgsl.wgsl_decl(Option<FrameUniforms>.None),
+        abi.Wgsl.wgsl_decl(Option<DrawInstance>.None),
+        abi.Wgsl.wgsl_decl(Option<PointLightGpu>.None),
+    ])
+}
+
+/// Emits HLSL struct header directly from Blood structs.
+pub fn emit_hlsl_abi_header() -> str {
+    abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<FrameUniforms>.None),
+        abi.Hlsl.hlsl_decl(Option<DrawInstance>.None),
+        abi.Hlsl.hlsl_decl(Option<PointLightGpu>.None),
+    ])
+}

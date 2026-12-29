@@ -1,0 +1,12 @@
+Package {
+    name: "pora_sim_fuzz"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pora_math" }
+        Dep { name: "pora_ecs" }
+        Dep { name: "pora_scene" }
+        Dep { name: "pora_rhi" }
+        Dep { name: "pora_game_survivors" }
+    ]
+}

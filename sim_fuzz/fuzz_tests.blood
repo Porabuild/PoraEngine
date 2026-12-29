@@ -1,0 +1,22 @@
+/// Deterministic Blood VM property & fuzzing suite (`blood test --tag vm_fuzz --engine vm --fuzz 40`).
+namespace pora_sim_fuzz
+
+@tag("vm_fuzz")
+test "fuzz: random player inputs never cause NaN, out-of-bounds, or central plinth tunneling" (seed: u64, mut tape: std.Tape) {
+    let g = pora_game_survivors.ArenaGame.new(seed, 32u32)?
+    for _ in 0..45 {
+        let mx = (tape.pick(3u64).to_i64() - 1).to_f32()
+        let mz = (tape.pick(3u64).to_i64() - 1).to_f32()
+        let dash = tape.pick(8u64) == 0u64
+        g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: mx, move_z: mz, dash })
+
+        assert std.f32.is_finite(g.hero_x)
+        assert std.f32.is_finite(g.hero_z)
+        assert std.f32.abs(g.hero_x) <= g.arena_half + 0.01f32
+        assert std.f32.abs(g.hero_z) <= g.arena_half + 0.01f32
+        let d_center = std.f32.sqrt(g.hero_x * g.hero_x + g.hero_z * g.hero_z)
+        assert d_center >= 1.55f32
+    }
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    assert g.instances.len() >= 20u64
+}

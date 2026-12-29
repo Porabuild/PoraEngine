@@ -1,0 +1,125 @@
+/// Native stdio JSON-RPC 2.0 MCP Server (2025-03-26) for AI Coding Agents (Claude Code, Codex, Cursor, Antigravity).
+namespace pora_cli
+
+priv fn mcp_id_json(req: std.json.Value) -> str {
+    let id_v = req.get_view("id")
+    match id_v {
+        .Some(v) => v.encode()
+        .None => "null"
+    }
+}
+
+priv fn mcp_tool_result(id_json: str, payload_json: str) -> str {
+    let esc = json_escape(payload_json)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$esc\"}],\"structuredContent\":$payload_json}}"
+}
+
+priv fn mcp_tools_list_json(id_json: str) -> str {
+    let tools = "[{\"name\":\"pora_scene_lint\",\"description\":\"Run 3D spatial constraint solver, overlap, floating, light budget, and navmesh reachability linter on Pora Arena.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"pora_playtest\",\"description\":\"Run deterministic fixed-step headless playtest and check zero-tunneling & performance invariants.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\"},\"enemies\":{\"type\":\"integer\"}}}},{\"name\":\"pora_render_frame\",\"description\":\"Render a 1080p 3D frame on native Apple Silicon Metal (modes: beauty, albedo, normals, depth, lights).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"ticks\":{\"type\":\"integer\"}}}},{\"name\":\"pora_visual_audit\",\"description\":\"Run uidiff reference-free inspect or animation motion/teleport audit on rendered frames.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"motion\":{\"type\":\"boolean\"}}}},{\"name\":\"pora_emit_abi\",\"description\":\"Emit byte-verified C11, Metal, WGSL, and HLSL GPU ABI headers directly from Blood structs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\"}}}}]"
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":$tools}}"
+}
+
+priv fn handle_mcp_line(line: str) -> Option<str> needs { pora_metal.NativeMetal, std.sys.Fs, std.sys.Process } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = try std.json.Value.parse(trimmed)
+    match move parsed {
+        .Err(_) => .Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+        .Ok(val) => {
+            let id_json = mcp_id_json(val)
+            let method = match val.get_view("method") {
+                .Some(m) => m.as_str() ?? ""
+                .None => ""
+            }
+            if method == "notifications/initialized" || method == "notifications/cancelled" {
+                return .None
+            }
+            if method == "initialize" {
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"pora-engine\",\"version\":\"0.1.0\"}}}")
+            }
+            if method == "tools/list" {
+                return .Some(mcp_tools_list_json(id_json))
+            }
+            if method == "tools/call" {
+                let params = val.get_view("params")
+                let tool_name = match params {
+                    .Some(p) => match p.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+                    .None => ""
+                }
+                let args: Option<view std.json.Value> = match params {
+                    .Some(p) => p.get_view("arguments")
+                    .None => Option<view std.json.Value>.None
+                }
+                if tool_name == "pora_scene_lint" {
+                    return .Some(mcp_tool_result(id_json, run_lint_json()))
+                }
+                if tool_name == "pora_playtest" {
+                    let ticks = match args {
+                        .Some(a) => match a.get_view("ticks") { .Some(v) => v.as_u64() ?? 300u64, .None => 300u64 }
+                        .None => 300u64
+                    }
+                    let enemies = match args {
+                        .Some(a) => match a.get_view("enemies") { .Some(v) => (v.as_u64() ?? 260u64).to_u32(), .None => 260u32 }
+                        .None => 260u32
+                    }
+                    return .Some(mcp_tool_result(id_json, run_playtest_json(ticks, enemies, 2026u64)))
+                }
+                if tool_name == "pora_render_frame" {
+                    let out_p = match args {
+                        .Some(a) => match a.get_view("out_path") { .Some(v) => v.as_str() ?? "out/mcp_frame.png", .None => "out/mcp_frame.png" }
+                        .None => "out/mcp_frame.png"
+                    }
+                    let w = match args {
+                        .Some(a) => match a.get_view("width") { .Some(v) => (v.as_u64() ?? 1920u64).to_u32(), .None => 1920u32 }
+                        .None => 1920u32
+                    }
+                    let h = match args {
+                        .Some(a) => match a.get_view("height") { .Some(v) => (v.as_u64() ?? 1080u64).to_u32(), .None => 1080u32 }
+                        .None => 1080u32
+                    }
+                    let mode = match args {
+                        .Some(a) => match a.get_view("mode") { .Some(v) => v.as_str() ?? "beauty", .None => "beauty" }
+                        .None => "beauty"
+                    }
+                    let ticks = match args {
+                        .Some(a) => match a.get_view("ticks") { .Some(v) => v.as_u64() ?? 90u64, .None => 90u64 }
+                        .None => 90u64
+                    }
+                    return .Some(mcp_tool_result(id_json, run_render_json(out_p, w, h, mode, ticks, 260u32)))
+                }
+                if tool_name == "pora_visual_audit" {
+                    let p = match args {
+                        .Some(a) => match a.get_view("path") { .Some(v) => v.as_str() ?? "out/mcp_frame.png", .None => "out/mcp_frame.png" }
+                        .None => "out/mcp_frame.png"
+                    }
+                    let is_motion = match args {
+                        .Some(a) => match a.get_view("motion") { .Some(v) => v.as_bool() ?? false, .None => false }
+                        .None => false
+                    }
+                    return .Some(mcp_tool_result(id_json, run_visual_audit_json(p, is_motion)))
+                }
+                if tool_name == "pora_emit_abi" {
+                    let d = match args {
+                        .Some(a) => match a.get_view("out_dir") { .Some(v) => v.as_str() ?? "shaders", .None => "shaders" }
+                        .None => "shaders"
+                    }
+                    return .Some(mcp_tool_result(id_json, run_emit_abi_json(d)))
+                }
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Unknown tool: ${json_escape(tool_name)}\"}}")
+            }
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Unknown method: ${json_escape(method)}\"}}")
+        }
+    }
+}
+
+pub fn run_mcp_stdio() needs { std.sys.Stdio, pora_metal.NativeMetal, std.sys.Fs, std.sys.Process } {
+    let all = try { std.sys.Stdio.read_all_bytes(16_777_216u64)? } catch { std.sys.IoError { .. } => return }
+    let text = try { all.to_str()? } catch { std.Malformed { .. } => return }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let resp = handle_mcp_line(lines[i])
+        if resp is .Some(out) {
+            let _ = try { std.sys.Stdio.write_out("$out\n")? } catch { std.sys.IoError { .. } => return }
+        }
+    }
+}

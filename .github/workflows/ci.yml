@@ -1,0 +1,48 @@
+name: Pora Engine CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-and-test:
+    strategy:
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.25
+        shell: bash
+        run: |
+          ver=0.0.25
+          platform=$(uname -sm)
+          case "$platform" in
+            "Darwin arm64") host=macos-arm64 ;;
+            "Linux x86_64") host=linux-x86_64 ;;
+            "Linux aarch64") host=linux-arm64 ;;
+            *) echo "unsupported $platform"; exit 1 ;;
+          esac
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${ver}/blood-${ver}-${host}.tar.gz" | tar -xz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - name: Blood check, lint, and guarded tests
+        shell: bash
+        run: |
+          blood pkg lock
+          blood check --all-errors
+          blood lint
+          blood test --guard --skip-tag vm_fuzz
+      - name: Blood VM deterministic fuzz tests
+        shell: bash
+        run: |
+          blood test --tag vm_fuzz --engine vm --fuzz 40
+      - name: Build native CLI and Browser WASM32 target
+        shell: bash
+        run: |
+          mkdir -p out
+          blood build pora_cli.main --release -o out/pora
+          ./out/pora lint
+          ./out/pora playtest 180 200
+          blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release -o web/pora_web.wasm

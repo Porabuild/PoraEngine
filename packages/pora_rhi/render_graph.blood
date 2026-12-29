@@ -1,0 +1,210 @@
+/// Declarative Render Graph (Frame Graph) DAG compiler in pure Blood.
+/// Compiles declared render/compute passes into:
+///   1. Culled topological execution order (unused passes automatically pruned)
+///   2. Exact resource state transition barriers
+///   3. Aliased transient VRAM slot assignments across non-overlapping lifetimes
+namespace pora_rhi
+
+@derive(Copy, Eq, Show)
+pub enum ResourceUsage {
+    Undefined
+    RenderTarget
+    DepthWrite
+    ShaderRead
+    StorageWrite
+    CopySrc
+    Present
+}
+
+@derive(Copy, Eq, Show)
+pub enum PassKind {
+    Graphics
+    Compute
+    Copy
+}
+
+pub struct VirtualResource {
+    pub id: u32
+    pub name: str
+    pub size_bytes: u64
+    pub imported: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResourceAccess {
+    pub res_id: u32
+    pub usage: ResourceUsage
+    pub is_write: bool
+}
+
+pub struct PassNode {
+    pub id: u32
+    pub name: str
+    pub kind: PassKind
+    pub side_effect: bool
+    pub accesses: Vec<ResourceAccess>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Barrier {
+    pub before_pass_id: u32
+    pub res_id: u32
+    pub from_usage: ResourceUsage
+    pub to_usage: ResourceUsage
+}
+
+pub struct CompiledGraph {
+    pub ordered_passes: Vec<u32>
+    pub culled_passes: u32
+    pub barriers: Vec<Barrier>
+    pub transient_slots: Vec<u32>
+    pub peak_aliased_bytes: u64
+    pub unaliased_bytes: u64
+}
+
+pub struct RenderGraph {
+    priv resources: Vec<VirtualResource>
+    priv passes: Vec<PassNode>
+}
+
+pub fn RenderGraph.new() -> RenderGraph {
+    RenderGraph { resources: [], passes: [] }
+}
+
+pub fn RenderGraph.create_transient(mut g: RenderGraph, name: str, size_bytes: u64) -> u32 {
+    let id = g.resources.len().to_u32()
+    g.resources.push(VirtualResource { id, name: name.clone(), size_bytes, imported: false })
+    id
+}
+
+pub fn RenderGraph.import_external(mut g: RenderGraph, name: str, size_bytes: u64) -> u32 {
+    let id = g.resources.len().to_u32()
+    g.resources.push(VirtualResource { id, name: name.clone(), size_bytes, imported: true })
+    id
+}
+
+pub fn RenderGraph.add_pass(
+    mut g: RenderGraph,
+    name: str,
+    kind: PassKind,
+    side_effect: bool,
+    move accesses: Vec<ResourceAccess>,
+) -> u32 {
+    let id = g.passes.len().to_u32()
+    g.passes.push(PassNode { id, name: name.clone(), kind, side_effect, accesses })
+    id
+}
+
+/// Compiles the Render Graph: backwards liveness pruning, barrier inference, and transient VRAM aliasing.
+pub fn RenderGraph.compile(g: RenderGraph) -> CompiledGraph {
+    let np = g.passes.len()
+    let nr = g.resources.len()
+
+    // 1. Track latest writer per resource and mark live passes backwards from side-effect sinks.
+    let res_needed = Vec.filled<bool>(nr, false)
+    let pass_live = Vec.filled<bool>(np, false)
+
+    let rev = np
+    while rev > 0u64 {
+        rev -= 1u64
+        let p = g.passes[rev]
+        let keep = p.side_effect
+        if !keep {
+            for ai in 0..p.accesses.len() {
+                let acc = p.accesses[ai]
+                if acc.is_write && acc.res_id.to_u64() < nr && res_needed[acc.res_id.to_u64()] {
+                    keep = true
+                }
+            }
+        }
+        if keep {
+            pass_live[rev] = true
+            for ai in 0..p.accesses.len() {
+                let acc = p.accesses[ai]
+                if !acc.is_write && acc.res_id.to_u64() < nr {
+                    res_needed[acc.res_id.to_u64()] = true
+                }
+            }
+        }
+    }
+
+    let ordered_passes: Vec<u32> = []
+    let culled_passes: u32 = 0u32
+    for i in 0..np {
+        if pass_live[i] {
+            ordered_passes.push(i.to_u32())
+        } else {
+            culled_passes += 1u32
+        }
+    }
+
+    // 2. Emit exact state-transition barriers + compute first/last execution step for transient aliasing.
+    let last_usage = Vec.filled<ResourceUsage>(nr, .Undefined)
+    let first_use = Vec.filled<u32>(nr, std.u32.MAX)
+    let last_use = Vec.filled<u32>(nr, 0u32)
+    let barriers: Vec<Barrier> = []
+
+    for step in 0..ordered_passes.len() {
+        let pid = ordered_passes[step]
+        let p = g.passes[pid.to_u64()]
+        for ai in 0..p.accesses.len() {
+            let acc = p.accesses[ai]
+            let rid = acc.res_id.to_u64()
+            if rid >= nr { continue }
+            let prev = last_usage[rid]
+            if prev != acc.usage {
+                barriers.push(Barrier {
+                    before_pass_id: pid,
+                    res_id: acc.res_id,
+                    from_usage: prev,
+                    to_usage: acc.usage,
+                })
+                last_usage[rid] = acc.usage
+            }
+            let s32 = step.to_u32()
+            if first_use[rid] == std.u32.MAX { first_use[rid] = s32 }
+            last_use[rid] = s32
+        }
+    }
+
+    // 3. Greedy interval-graph coloring for transient VRAM slot aliasing.
+    let transient_slots = Vec.filled<u32>(nr, std.u32.MAX)
+    let slot_free_after: Vec<u32> = []
+    let slot_bytes: Vec<u64> = []
+    let unaliased_bytes: u64 = 0u64
+
+    for rid in 0..nr {
+        let r = g.resources[rid]
+        if r.imported || first_use[rid] == std.u32.MAX { continue }
+        unaliased_bytes += r.size_bytes
+        let assigned = std.u32.MAX
+        for si in 0..slot_free_after.len() {
+            if slot_free_after[si] < first_use[rid] {
+                assigned = si.to_u32()
+                slot_free_after[si] = last_use[rid]
+                if r.size_bytes > slot_bytes[si] { slot_bytes[si] = r.size_bytes }
+                break
+            }
+        }
+        if assigned == std.u32.MAX {
+            assigned = slot_free_after.len().to_u32()
+            slot_free_after.push(last_use[rid])
+            slot_bytes.push(r.size_bytes)
+        }
+        transient_slots[rid] = assigned
+    }
+
+    let peak_aliased_bytes: u64 = 0u64
+    for si in 0..slot_bytes.len() {
+        peak_aliased_bytes += slot_bytes[si]
+    }
+
+    CompiledGraph {
+        ordered_passes,
+        culled_passes,
+        barriers,
+        transient_slots,
+        peak_aliased_bytes,
+        unaliased_bytes,
+    }
+}

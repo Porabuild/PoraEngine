@@ -1,0 +1,13 @@
+Package {
+    name: "pora_web"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pora_game_survivors" }
+        Dep { name: "pora_rhi" }
+        Dep { name: "pora_math" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["pora_web_*"]
+    } }
+}

@@ -1,0 +1,131 @@
+namespace pora_rhi.tests
+
+test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL headers" {
+    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 192u64
+    assert std.mem.size_of<pora_rhi.DrawInstance>() == 64u64
+    assert std.mem.size_of<pora_rhi.PointLightGpu>() == 32u64
+
+    let c_hdr = pora_rhi.emit_c_abi_header()
+    assert c_hdr.contains("FrameUniforms")
+    assert c_hdr.contains("DrawInstance")
+    assert c_hdr.contains("PointLightGpu")
+
+    let m_hdr = pora_rhi.emit_metal_abi_header()
+    assert m_hdr.contains("FrameUniforms")
+    assert m_hdr.contains("DrawInstance")
+
+    let w_hdr = pora_rhi.emit_wgsl_abi_header()
+    assert w_hdr.contains("FrameUniforms")
+    assert w_hdr.contains("PointLightGpu")
+
+    let h_hdr = pora_rhi.emit_hlsl_abi_header()
+    assert h_hdr.contains("FrameUniforms")
+}
+
+test "render graph culls dead passes, infers barriers, and aliases transient VRAM" {
+    let g = pora_rhi.RenderGraph.new()
+    let depth = g.create_transient("depth_32f", 1920u64 * 1080u64 * 4u64)
+    let hdr_a = g.create_transient("hdr_color", 1920u64 * 1080u64 * 8u64)
+    let scratch_bloom = g.create_transient("bloom_tmp", 1920u64 * 1080u64 * 8u64)
+    let dead_rt = g.create_transient("unused_debug", 1920u64 * 1080u64 * 4u64)
+    let swapchain = g.import_external("swapchain", 1920u64 * 1080u64 * 4u64)
+
+    let _ = g.add_pass("geometry", .Graphics, false, [
+        pora_rhi.ResourceAccess { res_id: depth, usage: .DepthWrite, is_write: true },
+        pora_rhi.ResourceAccess { res_id: hdr_a, usage: .RenderTarget, is_write: true },
+    ])
+    let _ = g.add_pass("unused_pass", .Compute, false, [
+        pora_rhi.ResourceAccess { res_id: dead_rt, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("bloom", .Compute, false, [
+        pora_rhi.ResourceAccess { res_id: hdr_a, usage: .ShaderRead, is_write: false },
+        pora_rhi.ResourceAccess { res_id: scratch_bloom, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("tonemap_present", .Graphics, true, [
+        pora_rhi.ResourceAccess { res_id: hdr_a, usage: .ShaderRead, is_write: false },
+        pora_rhi.ResourceAccess { res_id: scratch_bloom, usage: .ShaderRead, is_write: false },
+        pora_rhi.ResourceAccess { res_id: swapchain, usage: .Present, is_write: true },
+    ])
+
+    let compiled = g.compile()
+    assert compiled.culled_passes == 1u32
+    assert compiled.ordered_passes.len() == 3u64
+    assert compiled.barriers.len() >= 5u64
+    // depth (pass 0 only) and scratch_bloom (passes 1..2) share a transient VRAM slot!
+    assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
+}
+
+test "Tier 0 Gpu.Sim executes linear handle pass lifecycle cleanly" {
+    provide { gpu.Gpu.Sim } {
+        let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: 192u64,
+            usage: gpu.BufferUsage.empty().with(gpu.BUF_UNIFORM).with(gpu.BUF_COPY_DST),
+            memory: .HostVisible,
+        })?
+        defer gpu.Gpu.destroy_buffer(move ubo)
+
+        let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: 64u32,
+            height: 64u32,
+            format: .Rgba8Unorm,
+            usage: gpu.TextureUsage.empty().with(gpu.TEX_RENDER_ATTACHMENT),
+        })?
+        defer gpu.Gpu.destroy_texture(move target)
+
+        let enc = gpu.Gpu.begin_encoder()?
+        let pass = gpu.Gpu.begin_render(move enc, target, .Clear, .Store, gpu.ClearColor { r: 0.05f32, g: 0.06f32, b: 0.09f32, a: 1.0f32 })?
+        let enc2 = gpu.Gpu.end_render(move pass)?
+        let cmd = gpu.Gpu.finish(move enc2)?
+        let fence = gpu.Gpu.submit(move cmd)?
+        gpu.Gpu.wait_fence(fence)?
+        assert gpu.Gpu.poll_fence(fence)
+    }
+}
+
+test "stutter budget guard catches PSO, DMA, spike, and alloc violations" {
+    let guard = pora_rhi.FrameBudgetGuard.new(pora_rhi.StutterBudget.desktop_120hz())
+    guard.record(pora_rhi.FrameTelemetry {
+        cpu_us: 120u64, gpu_us: 1572u64, dma_bytes_uploaded: 262_144u64, runtime_pso_compiles: 0u32, heap_allocs: 0u64,
+    })
+    assert guard.report.is_stutter_free()
+
+    guard.record(pora_rhi.FrameTelemetry {
+        cpu_us: 14_000u64, gpu_us: 1800u64, dma_bytes_uploaded: 4_000_000u64, runtime_pso_compiles: 1u32, heap_allocs: 3u64,
+    })
+    assert !guard.report.is_stutter_free()
+    assert guard.report.stutter_spikes == 1u64
+    assert guard.report.pso_violations == 1u64
+    assert guard.report.dma_cap_violations == 1u64
+    assert guard.report.alloc_violations == 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_svt_zero_alloc(mut pager: pora_rhi.VirtualTexturePager) -> u64 {
+    pager.step_frame(1.0f32 / 60.0f32, 0.15f32)
+}
+
+test "SVT pager enforces hard DMA cap, VRAM eviction ceiling, and smooth zero-pop fade with 0 allocs" {
+    // 256 KiB VRAM ceiling, 128 KiB per-frame DMA cap
+    let pager = pora_rhi.VirtualTexturePager.new(256u64 * 1024u64, 128u64 * 1024u64, 16u64)
+    for i in 0..4 {
+        pager.request_tile(1u32, 0u8, i.to_u16(), 0u16, 64u32 * 1024u32, (10 + i * 10).to_u32())
+    }
+    // Frame 1: uploads at most 2 tiles (128 KiB), fades from 0.0 (no pop-in!)
+    let dma1 = step_svt_zero_alloc(mut pager)
+    assert dma1 == 128u64 * 1024u64
+    assert pager.used_vram_bytes == 128u64 * 1024u64
+
+    // Frame 2: uploads remaining 2 tiles (still <= 128 KiB), prior tiles smoothly fade > 0.0
+    let dma2 = step_svt_zero_alloc(mut pager)
+    assert dma2 == 128u64 * 1024u64
+    assert pager.used_vram_bytes == 256u64 * 1024u64
+    assert pager.tiles[3].fade_alpha > 0.0f32 && pager.tiles[3].fade_alpha < 1.0f32
+
+    // High-priority tile forces clean eviction of lowest-priority tile without exceeding 256 KiB VRAM!
+    pager.request_tile(2u32, 0u8, 0u16, 0u16, 64u32 * 1024u32, 100u32)
+    let dma3 = step_svt_zero_alloc(mut pager)
+    assert dma3 == 64u64 * 1024u64
+    assert pager.used_vram_bytes <= 256u64 * 1024u64
+    assert pager.tiles[4].resident
+    assert !pager.tiles[0].resident
+}

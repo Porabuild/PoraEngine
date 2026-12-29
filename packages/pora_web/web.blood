@@ -1,0 +1,150 @@
+/// Freestanding WebAssembly (`wasm32-unknown-unknown --emit cdylib --export-memory`) host bridge
+/// for Pora Engine's Browser WebGPU runtime. Zero JS imports, zero `std.Unsafe`, flat POD transfers.
+namespace pora_web
+
+priv fn mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
+    if m == 1u32 { .Albedo }
+    else if m == 2u32 { .WorldNormals }
+    else if m == 3u32 { .Depth }
+    else if m == 4u32 { .LightHeatmap }
+    else { .Beauty }
+}
+
+priv fn write_simd4(mut out: [f32], base: u64, v: simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(v)
+    out[base] = a[0]
+    out[base + 1u64] = a[1]
+    out[base + 2u64] = a[2]
+    out[base + 3u64] = a[3]
+}
+
+@export("pora_web_create")
+pub fn pora_web_create(seed: u32, initial_enemies: u32) -> u64 {
+    let res = try pora_game_survivors.ArenaGame.new(seed.to_u64(), initial_enemies)
+    match move res {
+        .Ok(game) => std.hot.box_new<pora_game_survivors.ArenaGame>(move game)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pora_web_step")
+pub fn pora_web_step(
+    handle: u64,
+    dt: f32,
+    move_x: f32,
+    move_z: f32,
+    dash: u32,
+    width: u32,
+    height: u32,
+    diag_mode: u32,
+) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let taken = std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle)
+    match move taken {
+        .None => 0u32
+        .Some(g) => {
+            let inp = pora_game_survivors.PlayerInput { move_x, move_z, dash: dash != 0u32 }
+            g.step(dt, inp)
+            g.extract_frame(width, height, mode_from_u32(diag_mode))
+            let n = g.instances.len().to_u32()
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            n
+        }
+    }
+}
+
+@export("pora_web_copy_uniforms")
+pub fn pora_web_copy_uniforms(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 || out.len() < 48u64 { return 0u32 }
+    let taken = std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle)
+    match move taken {
+        .None => 0u32
+        .Some(g) => {
+            write_simd4(mut out, 0u64, g.uniforms.vp_col0)
+            write_simd4(mut out, 4u64, g.uniforms.vp_col1)
+            write_simd4(mut out, 8u64, g.uniforms.vp_col2)
+            write_simd4(mut out, 12u64, g.uniforms.vp_col3)
+            write_simd4(mut out, 16u64, g.uniforms.camera_pos_time)
+            write_simd4(mut out, 20u64, g.uniforms.sun_dir_intensity)
+            write_simd4(mut out, 24u64, g.uniforms.sun_color_ambient)
+            write_simd4(mut out, 28u64, g.uniforms.sky_zenith_fog)
+            write_simd4(mut out, 32u64, g.uniforms.sky_horizon_exp)
+            write_simd4(mut out, 36u64, g.uniforms.ground_color_mode)
+            write_simd4(mut out, 40u64, g.uniforms.viewport_counts)
+            write_simd4(mut out, 44u64, g.uniforms.player_pos_aura)
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            48u32
+        }
+    }
+}
+
+@export("pora_web_copy_instances")
+pub fn pora_web_copy_instances(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let taken = std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle)
+    match move taken {
+        .None => 0u32
+        .Some(g) => {
+            let cap_insts = out.len() / 16u64
+            let n = if g.instances.len() < cap_insts { g.instances.len() } else { cap_insts }
+            for i in 0..n {
+                let inst = g.instances[i]
+                let b = i * 16u64
+                write_simd4(mut out, b, inst.pos_yaw)
+                write_simd4(mut out, b + 4u64, inst.scale_mesh)
+                write_simd4(mut out, b + 8u64, inst.albedo_rough)
+                write_simd4(mut out, b + 12u64, inst.metal_emit_flash)
+            }
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            n.to_u32()
+        }
+    }
+}
+
+@export("pora_web_copy_lights")
+pub fn pora_web_copy_lights(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let taken = std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle)
+    match move taken {
+        .None => 0u32
+        .Some(g) => {
+            let cap_lights = out.len() / 8u64
+            let n = if g.lights.len() < cap_lights { g.lights.len() } else { cap_lights }
+            for i in 0..n {
+                let l = g.lights[i]
+                let b = i * 8u64
+                write_simd4(mut out, b, l.pos_radius)
+                write_simd4(mut out, b + 4u64, l.color_intensity)
+            }
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            n.to_u32()
+        }
+    }
+}
+
+@export("pora_web_hud_stats")
+pub fn pora_web_hud_stats(handle: u64, mut out: [u32]) -> u32 {
+    if handle == 0u64 || out.len() < 8u64 { return 0u32 }
+    let taken = std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle)
+    match move taken {
+        .None => 0u32
+        .Some(g) => {
+            out[0] = g.score
+            out[1] = g.kills
+            out[2] = g.xp
+            out[3] = g.wave
+            out[4] = g.enemies.len().to_u32()
+            out[5] = g.bolts.len().to_u32()
+            out[6] = g.lights.len().to_u32()
+            out[7] = std.f32.clamp(g.hero_hp, 0.0f32, 100.0f32).to_u32()
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            8u32
+        }
+    }
+}
+
+@export("pora_web_destroy")
+pub fn pora_web_destroy(handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    if std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle) is .Some(_) { 1u32 } else { 0u32 }
+}

@@ -1,0 +1,55 @@
+namespace pora_game_survivors.tests
+
+test "Pora Arena scene passes spatial constraint linter with zero overlaps and full reachability" {
+    let scene = pora_game_survivors.build_arena_scene()?
+    let report = pora_scene.lint_scene(scene, 16u32, 0.45f32)
+    assert report.passed()
+    assert report.reachable_landmarks == 4u32
+    assert report.total_landmarks == 4u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_and_extract_zero_alloc(mut g: pora_game_survivors.ArenaGame) {
+    let inp = pora_game_survivors.PlayerInput { move_x: 0.7f32, move_z: -0.7f32, dash: false }
+    g.step(1.0f32 / 60.0f32, inp)
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+}
+
+test "Pora Arena 240-enemy simulation + GPU extract runs with zero heap allocations" {
+    let g = pora_game_survivors.ArenaGame.new(2026u64, 240u32)?
+    // Warm up 2 frames to stabilize pre-reserved capacities
+    let inp = pora_game_survivors.PlayerInput { move_x: 1.0f32, move_z: 0.0f32, dash: false }
+    g.step(1.0f32 / 60.0f32, inp)
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+
+    tick_and_extract_zero_alloc(mut g)
+    assert g.instances.len() >= 250u64
+    assert g.lights.len() >= 6u64
+}
+
+test "Pora Arena simulation is bit-exact deterministic across identical seeds" {
+    let g1 = pora_game_survivors.ArenaGame.new(777u64, 120u32)?
+    let g2 = pora_game_survivors.ArenaGame.new(777u64, 120u32)?
+    for t in 0..180 {
+        let angle = t.to_f32() * 0.07f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        let inp = pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: (t % 60) == 0 }
+        g1.step(1.0f32 / 60.0f32, inp)
+        g2.step(1.0f32 / 60.0f32, inp)
+    }
+    assert g1.hero_x.to_bits() == g2.hero_x.to_bits()
+    assert g1.hero_z.to_bits() == g2.hero_z.to_bits()
+    assert g1.score == g2.score
+    assert g1.kills == g2.kills
+    assert g1.kills > 0u32
+}
+
+test "hero never tunnels through central plinth even while dashing directly into it" {
+    let g = pora_game_survivors.ArenaGame.new(42u64, 10u32)?
+    let inp = pora_game_survivors.PlayerInput { move_x: 0.0f32, move_z: -1.0f32, dash: true }
+    for _ in 0..120 {
+        g.step(1.0f32 / 60.0f32, inp)
+        let d = std.f32.sqrt(g.hero_x * g.hero_x + g.hero_z * g.hero_z)
+        assert d >= 1.65f32
+    }
+}

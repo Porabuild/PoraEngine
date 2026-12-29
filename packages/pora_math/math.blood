@@ -1,0 +1,308 @@
+/// Deterministic 3D math primitives for Pora Engine.
+/// Global coordinate invariant: right-handed, Y-up, -Z forward, 1 unit = 1 meter, [0, 1] clip depth.
+namespace pora_math
+
+@derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec4 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub w: f32 = 0.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub w: f32 = 1.0f32
+}
+
+/// Column-major 4x4 matrix (matches Metal, Vulkan, DX12, and WGSL column-major conventions).
+@derive(Copy, Eq, Show)
+pub struct Mat4 {
+    pub c0: Vec4
+    pub c1: Vec4
+    pub c2: Vec4
+    pub c3: Vec4
+}
+
+@derive(Copy, Eq, Show)
+pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ray {
+    pub origin: Vec3
+    pub dir: Vec3
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverlapInfo {
+    pub depth: f32
+    pub axis: Vec3
+}
+
+/// Deterministic splitmix64 PRNG (bit-exact across macOS, Linux, Windows, WASM, and Blood VM).
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    pub state: u64
+}
+
+pub const VEC3_ZERO: Vec3 = Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+pub const VEC3_UP: Vec3 = Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+pub const VEC3_FORWARD: Vec3 = Vec3 { x: 0.0f32, y: 0.0f32, z: -1.0f32 }
+pub const VEC3_RIGHT: Vec3 = Vec3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 }
+pub const QUAT_IDENTITY: Quat = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+
+@inline pub fn Vec2.new(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+@inline pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+@inline pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+@inline pub fn Vec2.scale(a: Vec2, s: f32) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+@inline pub fn Vec2.len_sq(a: Vec2) -> f32 { a.x * a.x + a.y * a.y }
+@inline pub fn Vec2.len(a: Vec2) -> f32 { std.f32.sqrt(a.len_sq()) }
+
+@inline pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+@inline pub fn Vec3.splat(v: f32) -> Vec3 { Vec3 { x: v, y: v, z: v } }
+@inline pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+@inline pub fn Vec3.neg(a: Vec3) -> Vec3 { Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+@inline pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+@inline pub fn Vec3.len_sq(a: Vec3) -> f32 { a.dot(a) }
+@inline pub fn Vec3.len(a: Vec3) -> f32 { std.f32.sqrt(a.len_sq()) }
+@inline pub fn Vec3.dist(a: Vec3, b: Vec3) -> f32 { a.sub(b).len() }
+@inline pub fn Vec3.dist_xz(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x
+    let dz = a.z - b.z
+    std.f32.sqrt(dx * dx + dz * dz)
+}
+@inline pub fn Vec3.normalize_or_zero(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 1.0e-6f32 { a.scale(1.0f32 / l) } else { VEC3_ZERO }
+}
+@inline pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 {
+        x: std.f32.lerp(a.x, b.x, t),
+        y: std.f32.lerp(a.y, b.y, t),
+        z: std.f32.lerp(a.z, b.z, t),
+    }
+}
+@inline pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z)
+}
+@inline pub fn Vec3.to_simd4(a: Vec3, w: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.x, a.y, a.z, w])
+}
+
+@inline pub fn Vec4.new(x: f32, y: f32, z: f32, w: f32) -> Vec4 { Vec4 { x, y, z, w } }
+@inline pub fn Vec4.to_simd4(a: Vec4) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.x, a.y, a.z, a.w])
+}
+
+@inline pub fn Quat.from_yaw(radians: f32) -> Quat {
+    let half = radians * 0.5f32
+    let (s, c) = std.f32.sin_cos(half)
+    Quat { x: 0.0f32, y: s, z: 0.0f32, w: c }
+}
+
+@inline pub fn Quat.from_axis_angle(axis: Vec3, radians: f32) -> Quat {
+    let n = axis.normalize_or_zero()
+    let half = radians * 0.5f32
+    let (s, c) = std.f32.sin_cos(half)
+    Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+@inline pub fn Quat.to_simd4(q: Quat) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([q.x, q.y, q.z, q.w])
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        c0: Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        c1: Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+        c2: Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        c3: Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+    }
+}
+
+pub fn Mat4.mul_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    Vec4 {
+        x: m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z + m.c3.x * v.w,
+        y: m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z + m.c3.y * v.w,
+        z: m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z + m.c3.z * v.w,
+        w: m.c0.w * v.x + m.c1.w * v.y + m.c2.w * v.z + m.c3.w * v.w,
+    }
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4 {
+        c0: a.mul_vec4(b.c0),
+        c1: a.mul_vec4(b.c1),
+        c2: a.mul_vec4(b.c2),
+        c3: a.mul_vec4(b.c3),
+    }
+}
+
+/// Right-handed look-at view matrix (Y-up, camera looks toward -Z in view space).
+pub fn Mat4.look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = target.sub(eye).normalize_or_zero()
+    let s = f.cross(up).normalize_or_zero()
+    let u = s.cross(f)
+    Mat4 {
+        c0: Vec4.new(s.x, u.x, -f.x, 0.0f32),
+        c1: Vec4.new(s.y, u.y, -f.y, 0.0f32),
+        c2: Vec4.new(s.z, u.z, -f.z, 0.0f32),
+        c3: Vec4.new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0f32),
+    }
+}
+
+/// Right-handed perspective projection with [0, 1] depth range (native Metal, Vulkan, DX12, WebGPU).
+pub fn Mat4.perspective_rh_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
+    let f = 1.0f32 / std.f32.tan(fov_y_rad * 0.5f32)
+    let nf = 1.0f32 / (z_near - z_far)
+    Mat4 {
+        c0: Vec4.new(f / aspect, 0.0f32, 0.0f32, 0.0f32),
+        c1: Vec4.new(0.0f32, f, 0.0f32, 0.0f32),
+        c2: Vec4.new(0.0f32, 0.0f32, z_far * nf, -1.0f32),
+        c3: Vec4.new(0.0f32, 0.0f32, z_far * z_near * nf, 0.0f32),
+    }
+}
+
+pub fn Mat4.to_simd4_cols(m: Mat4) -> [simd<f32, 4>; 4] {
+    [m.c0.to_simd4(), m.c1.to_simd4(), m.c2.to_simd4(), m.c3.to_simd4()]
+}
+
+pub fn Aabb.from_center_half(center: Vec3, half: Vec3) -> Aabb {
+    Aabb {
+        min: center.sub(half),
+        max: center.add(half),
+    }
+}
+
+pub fn Aabb.center(b: Aabb) -> Vec3 {
+    b.min.add(b.max).scale(0.5f32)
+}
+
+pub fn Aabb.half_extents(b: Aabb) -> Vec3 {
+    b.max.sub(b.min).scale(0.5f32)
+}
+
+pub fn Aabb.size(b: Aabb) -> Vec3 {
+    b.max.sub(b.min)
+}
+
+pub fn Aabb.contains_point(b: Aabb, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x
+        && p.y >= b.min.y && p.y <= b.max.y
+        && p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Returns minimum translation overlap if two AABBs strictly interpenetrate beyond `eps`.
+pub fn Aabb.overlap(a: Aabb, b: Aabb, eps: f32) -> Option<OverlapInfo> {
+    let ox = std.f32.min(a.max.x, b.max.x) - std.f32.max(a.min.x, b.min.x)
+    if ox <= eps { return .None }
+    let oy = std.f32.min(a.max.y, b.max.y) - std.f32.max(a.min.y, b.min.y)
+    if oy <= eps { return .None }
+    let oz = std.f32.min(a.max.z, b.max.z) - std.f32.max(a.min.z, b.min.z)
+    if oz <= eps { return .None }
+
+    let ca = a.center()
+    let cb = b.center()
+    if ox <= oy && ox <= oz {
+        let sign = if ca.x < cb.x { -1.0f32 } else { 1.0f32 }
+        .Some(OverlapInfo { depth: ox, axis: Vec3.new(sign, 0.0f32, 0.0f32) })
+    } else if oy <= ox && oy <= oz {
+        let sign = if ca.y < cb.y { -1.0f32 } else { 1.0f32 }
+        .Some(OverlapInfo { depth: oy, axis: Vec3.new(0.0f32, sign, 0.0f32) })
+    } else {
+        let sign = if ca.z < cb.z { -1.0f32 } else { 1.0f32 }
+        .Some(OverlapInfo { depth: oz, axis: Vec3.new(0.0f32, 0.0f32, sign) })
+    }
+}
+
+pub fn Ray.intersect_aabb(r: Ray, b: Aabb) -> Option<f32> {
+    let tmin = -std.f32.INFINITY
+    let tmax = std.f32.INFINITY
+
+    if std.f32.abs(r.dir.x) < 1.0e-7f32 {
+        if r.origin.x < b.min.x || r.origin.x > b.max.x { return .None }
+    } else {
+        let inv = 1.0f32 / r.dir.x
+        let t1 = (b.min.x - r.origin.x) * inv
+        let t2 = (b.max.x - r.origin.x) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    if std.f32.abs(r.dir.y) < 1.0e-7f32 {
+        if r.origin.y < b.min.y || r.origin.y > b.max.y { return .None }
+    } else {
+        let inv = 1.0f32 / r.dir.y
+        let t1 = (b.min.y - r.origin.y) * inv
+        let t2 = (b.max.y - r.origin.y) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    if std.f32.abs(r.dir.z) < 1.0e-7f32 {
+        if r.origin.z < b.min.z || r.origin.z > b.max.z { return .None }
+    } else {
+        let inv = 1.0f32 / r.dir.z
+        let t1 = (b.min.z - r.origin.z) * inv
+        let t2 = (b.max.z - r.origin.z) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    if tmax >= std.f32.max(tmin, 0.0f32) {
+        .Some(if tmin >= 0.0f32 { tmin } else { tmax })
+    } else {
+        .None
+    }
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed } }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Uniform float in [0.0, 1.0).
+pub fn Rng.next_f32(mut r: Rng) -> f32 {
+    let bits = (r.next_u64() >> 40u64).to_u32()
+    bits.to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+pub fn Rng.range_f32(mut r: Rng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * r.next_f32()
+}

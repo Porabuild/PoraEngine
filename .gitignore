@@ -1,0 +1,24 @@
+# Build & local outputs
+/target/
+/dist/
+/out/
+/captures/
+/*.wasm
+/web/pora_web.wasm
+/shaders/*.metallib
+/shaders/*.air
+*.o
+*.dylib
+*.so
+*.dll
+*.exe
+*.profdata
+*.profraw
+
+# Blood local stores / caches (never commit stores inside checkout)
+/.blood-db/
+/.blood/
+.DS_Store
+__pycache__/
+*.pyc
+node_modules/

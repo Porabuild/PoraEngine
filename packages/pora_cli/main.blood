@@ -1,0 +1,252 @@
+/// Pora Engine Unified CLI & Native AI-Agent MCP Server (`pora`).
+namespace pora_cli
+
+priv fn parse_diag_mode(s: str) -> pora_rhi.DiagnosticMode {
+    if s == "albedo" { .Albedo }
+    else if s == "normals" { .WorldNormals }
+    else if s == "depth" { .Depth }
+    else if s == "lights" { .LightHeatmap }
+    else { .Beauty }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn run_lint_json() -> str {
+    let resolved_res = try pora_game_survivors.build_arena_scene()
+    match move resolved_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(scene) => {
+            let rep = pora_scene.lint_scene(scene, 16u32, 0.45f32)
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("{\"ok\":")
+            out.push_str(if rep.passed() { "true" } else { "false" })
+            out.push_str(",\"node_count\":")
+            out.push_u64(rep.node_count.to_u64())
+            out.push_str(",\"light_count\":")
+            out.push_u64(rep.light_count.to_u64())
+            out.push_str(",\"reachable_landmarks\":")
+            out.push_u64(rep.reachable_landmarks.to_u64())
+            out.push_str(",\"total_landmarks\":")
+            out.push_u64(rep.total_landmarks.to_u64())
+            out.push_str(",\"findings\":[")
+            for i in 0..rep.findings.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                let f = rep.findings[i]
+                let kind_s = "${f.kind}"
+                out.push_str("{\"kind\":\"${json_escape(kind_s)}\",\"node_a\":\"${json_escape(f.node_a)}\",\"node_b\":\"${json_escape(f.node_b)}\",\"fix_hint\":\"${json_escape(f.fix_hint)}\"}")
+            }
+            out.push_str("]}")
+            try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+        }
+    }
+}
+
+pub fn run_playtest_json(ticks: u64, initial_enemies: u32, seed: u64) -> str {
+    let g_res = try pora_game_survivors.ArenaGame.new(seed, initial_enemies)
+    match move g_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(g) => {
+            let t0 = std.perf.now_ns()
+            let tunneled = false
+            let finite_ok = true
+            for t in 0..ticks {
+                let angle = t.to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                let inp = pora_game_survivors.PlayerInput {
+                    move_x: cs,
+                    move_z: sn,
+                    dash: (t % 75u64) == 30u64,
+                }
+                g.step(1.0f32 / 60.0f32, inp)
+                let d_center = std.f32.sqrt(g.hero_x * g.hero_x + g.hero_z * g.hero_z)
+                if d_center < 1.55f32 { tunneled = true }
+                if !std.f32.is_finite(g.hero_x) || !std.f32.is_finite(g.hero_z) { finite_ok = false }
+            }
+            g.extract_frame(1920u32, 1080u32, .Beauty)
+            let dt_ns = std.perf.now_ns() - t0
+            let wall_us = dt_ns / 1000u64
+            let us_per_tick = if ticks > 0u64 { wall_us / ticks } else { 0u64 }
+            let ok = !tunneled && finite_ok
+            "{\"ok\":${if ok { "true" } else { "false" }},\"ticks\":$ticks,\"wall_us\":$wall_us,\"us_per_tick\":$us_per_tick,\"score\":${g.score},\"kills\":${g.kills},\"xp\":${g.xp},\"wave\":${g.wave},\"enemies\":${g.enemies.len()},\"instances\":${g.instances.len()},\"lights\":${g.lights.len()},\"tunneled\":${if tunneled { "true" } else { "false" }}}"
+        }
+    }
+}
+
+pub fn run_render_json(
+    out_path: str,
+    width: u32,
+    height: u32,
+    mode_name: str,
+    warmup_ticks: u64,
+    initial_enemies: u32,
+) -> str needs { pora_metal.NativeMetal } {
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, initial_enemies)
+    match move g_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(g) => {
+            for t in 0..warmup_ticks {
+                let angle = t.to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+            }
+            g.extract_frame(width, height, parse_diag_mode(mode_name))
+            let dev = pora_metal.gpu_device_name()
+            let r = try pora_metal.render_frame_png(
+                g.uniforms,
+                g.instances.view_of(),
+                g.lights.view_of(),
+                width,
+                height,
+                out_path,
+            )
+            match r {
+                .Ok(st) => "{\"ok\":true,\"gpu\":\"${json_escape(dev)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"${json_escape(mode_name)}\",\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us}}"
+                .Err(err) => "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
+            }
+        }
+    }
+}
+
+pub fn run_sequence_json(out_dir: str, frames: u64, width: u32, height: u32) -> str needs { pora_metal.NativeMetal, std.sys.Fs } {
+    let mk = try std.sys.Fs.make_dir_all(out_dir)
+    if mk.is_err() { return "{\"ok\":false,\"error\":\"failed to create out_dir\"}" }
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+    match move g_res {
+        .Err(e) => "{\"ok\":false,\"error\":\"${json_escape("$e")}\"}"
+        .Ok(g) => {
+            // Warm up 45 ticks so projectiles and horde motion are active
+            for t in 0..45u64 {
+                let angle = t.to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+            }
+            let total_gpu_us: u64 = 0u64
+            for fi in 0..frames {
+                let angle = (45u64 + fi).to_f32() * 0.055f32
+                let (sn, cs) = std.f32.sin_cos(angle)
+                g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
+                g.extract_frame(width, height, .Beauty)
+                let pad = if fi < 10u64 { "0$fi" } else { "$fi" }
+                let fp = std.path.join(out_dir, "frame_$pad.png")
+                let r = try pora_metal.render_frame_png(
+                    g.uniforms,
+                    g.instances.view_of(),
+                    g.lights.view_of(),
+                    width,
+                    height,
+                    fp,
+                )
+                match r {
+                    .Ok(st) => total_gpu_us += st.gpu_time_us
+                    .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape("$err")}\"}"
+                }
+            }
+            let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
+            "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"frames\":$frames,\"width\":$width,\"height\":$height,\"avg_gpu_time_us\":$avg_gpu}"
+        }
+    }
+}
+
+pub fn run_emit_abi_json(out_dir: str) -> str needs { std.sys.Fs } {
+    let mk = try std.sys.Fs.make_dir_all(out_dir)
+    if mk.is_err() { return "{\"ok\":false,\"error\":\"failed to create shader dir\"}" }
+    let w1 = try std.sys.write_text(std.path.join(out_dir, "pora_abi_gen.h"), pora_rhi.emit_c_abi_header())
+    let w2 = try std.sys.write_text(std.path.join(out_dir, "pora_abi_gen.metal"), pora_rhi.emit_metal_abi_header())
+    let w3 = try std.sys.write_text(std.path.join(out_dir, "pora_abi_gen.wgsl"), pora_rhi.emit_wgsl_abi_header())
+    let w4 = try std.sys.write_text(std.path.join(out_dir, "pora_abi_gen.hlsl"), pora_rhi.emit_hlsl_abi_header())
+    if w1.is_err() || w2.is_err() || w3.is_err() || w4.is_err() {
+        return "{\"ok\":false,\"error\":\"failed to write abi headers\"}"
+    }
+    "{\"ok\":true,\"out_dir\":\"${json_escape(out_dir)}\",\"files\":[\"pora_abi_gen.h\",\"pora_abi_gen.metal\",\"pora_abi_gen.wgsl\",\"pora_abi_gen.hlsl\"]}"
+}
+
+pub fn run_visual_audit_json(path: str, is_motion: bool) -> str needs { std.sys.Process } {
+    let cmd = if is_motion {
+        std.sys.argv_command(["uidiff", "motion", path.clone(), "--fps", "60", "--max-jump", "45"])
+    } else {
+        std.sys.argv_command(["uidiff", "inspect", path.clone()])
+    }
+    let res = try std.sys.Process.run_status(cmd)
+    match move res {
+        .Ok(out) => {
+            let code = match out.status {
+                .Code { code } => code
+                .Signal { .. } | .Unknown => 1u8
+            }
+            let ok = code == 0u8
+            "{\"ok\":${if ok { "true" } else { "false" }},\"exit_code\":$code,\"tool\":\"uidiff\",\"output\":\"${json_escape(out.stdout.trim())}\"}"
+        }
+        .Err(e) => "{\"ok\":false,\"tool\":\"uidiff\",\"error\":\"${json_escape("$e")}\"}"
+    }
+}
+
+priv fn write_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pora_metal.NativeMetal } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            let _ = write_line("Pora Engine CLI v0.1.0 — commands: lint | playtest [ticks] | render [out.png] [w] [h] [mode] [ticks] | sequence [dir] [frames] | emit-abi [dir] | mcp")
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "lint" {
+            let _ = write_line(run_lint_json())
+            return 0u8
+        }
+        if cmd == "playtest" {
+            let ticks = if args.len() > 1u64 { (try std.num.parse_u64(args[1])).ok() ?? 300u64 } else { 300u64 }
+            let enemies = if args.len() > 2u64 { ((try std.num.parse_u64(args[2])).ok() ?? 260u64).to_u32() } else { 260u32 }
+            let _ = write_line(run_playtest_json(ticks, enemies, 2026u64))
+            return 0u8
+        }
+        if cmd == "render" {
+            let out_p = if args.len() > 1u64 { args[1].clone() } else { "out/arena_1080p.png" }
+            let w = if args.len() > 2u64 { ((try std.num.parse_u64(args[2])).ok() ?? 1920u64).to_u32() } else { 1920u32 }
+            let h = if args.len() > 3u64 { ((try std.num.parse_u64(args[3])).ok() ?? 1080u64).to_u32() } else { 1080u32 }
+            let mode = if args.len() > 4u64 { args[4].clone() } else { "beauty" }
+            let ticks = if args.len() > 5u64 { (try std.num.parse_u64(args[5])).ok() ?? 90u64 } else { 90u64 }
+            let _ = write_line(run_render_json(out_p, w, h, mode, ticks, 260u32))
+            return 0u8
+        }
+        if cmd == "sequence" {
+            let out_d = if args.len() > 1u64 { args[1].clone() } else { "out/motion" }
+            let frames = if args.len() > 2u64 { (try std.num.parse_u64(args[2])).ok() ?? 8u64 } else { 8u64 }
+            let w = if args.len() > 3u64 { ((try std.num.parse_u64(args[3])).ok() ?? 1280u64).to_u32() } else { 1280u32 }
+            let h = if args.len() > 4u64 { ((try std.num.parse_u64(args[4])).ok() ?? 720u64).to_u32() } else { 720u32 }
+            let _ = write_line(run_sequence_json(out_d, frames, w, h))
+            return 0u8
+        }
+        if cmd == "emit-abi" {
+            let out_d = if args.len() > 1u64 { args[1].clone() } else { "shaders" }
+            let _ = write_line(run_emit_abi_json(out_d))
+            return 0u8
+        }
+        if cmd == "mcp" {
+            run_mcp_stdio()
+            return 0u8
+        }
+        let _ = write_line("{\"ok\":false,\"error\":\"unknown command: $cmd\"}")
+        1u8
+    }
+}

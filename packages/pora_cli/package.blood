@@ -1,0 +1,13 @@
+Package {
+    name: "pora_cli"
+    version: "0.1.0"
+    entry: "pora_cli.main"
+    deps: [
+        Dep { name: "pora_math" }
+        Dep { name: "pora_ecs" }
+        Dep { name: "pora_scene" }
+        Dep { name: "pora_rhi" }
+        Dep { name: "pora_game_survivors" }
+        Dep { name: "pora_metal", allow_ffi: true }
+    ]
+}

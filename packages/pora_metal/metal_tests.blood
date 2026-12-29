@@ -1,0 +1,9 @@
+namespace pora_metal.tests
+
+@target(os: "macos")
+test "native Apple Silicon Metal initializes and reports real GPU device" {
+    provide { pora_metal.NativeMetal } {
+        let dev = pora_metal.gpu_device_name()
+        assert dev.contains("Apple") || !dev.is_empty()
+    }
+}

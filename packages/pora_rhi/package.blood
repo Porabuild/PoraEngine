@@ -1,0 +1,10 @@
+Package {
+    name: "pora_rhi"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "abi", source: .Blood }
+        Dep { name: "gpu", source: .Blood }
+        Dep { name: "pora_math" }
+    ]
+}

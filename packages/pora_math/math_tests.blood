@@ -1,0 +1,57 @@
+namespace pora_math.tests
+
+test "vec3 cross, dot, normalize and lerp" {
+    let x = pora_math.VEC3_RIGHT
+    let y = pora_math.VEC3_UP
+    let z = x.cross(y)
+    assert std.f32.abs(z.x) < 1.0e-6f32
+    assert std.f32.abs(z.y) < 1.0e-6f32
+    assert std.f32.abs(z.z - 1.0f32) < 1.0e-6f32
+    assert std.f32.abs(x.dot(y)) < 1.0e-6f32
+
+    let v = pora_math.Vec3.new(3.0f32, 4.0f32, 0.0f32).normalize_or_zero()
+    assert std.f32.abs(v.len() - 1.0f32) < 1.0e-5f32
+}
+
+test "look_at_rh and perspective_rh_zo map target into [0,1] depth" {
+    let eye = pora_math.Vec3.new(0.0f32, 5.0f32, 10.0f32)
+    let target = pora_math.VEC3_ZERO
+    let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
+    let proj = pora_math.Mat4.perspective_rh_zo(1.0472f32, 16.0f32 / 9.0f32, 0.1f32, 200.0f32)
+    let vp = proj.mul(view)
+    let clip = vp.mul_vec4(pora_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let ndc_x = clip.x / clip.w
+    let ndc_y = clip.y / clip.w
+    let ndc_z = clip.z / clip.w
+    assert std.f32.abs(ndc_x) < 1.0e-4f32
+    assert std.f32.abs(ndc_y) < 1.0e-4f32
+    assert ndc_z > 0.0f32 && ndc_z < 1.0f32
+}
+
+test "aabb overlap and raycast" {
+    let a = pora_math.Aabb.from_center_half(pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pora_math.Vec3.splat(1.0f32))
+    let b = pora_math.Aabb.from_center_half(pora_math.Vec3.new(1.5f32, 1.0f32, 0.0f32), pora_math.Vec3.splat(1.0f32))
+    let ov = a.overlap(b, 1.0e-4f32)
+    if ov is .Some(info) {
+        assert std.f32.abs(info.depth - 0.5f32) < 1.0e-4f32
+        assert std.f32.abs(info.axis.x + 1.0f32) < 1.0e-4f32
+    } else {
+        assert false
+    }
+
+    let ray = pora_math.Ray { origin: pora_math.Vec3.new(0.0f32, 1.0f32, 5.0f32), dir: pora_math.VEC3_FORWARD }
+    let hit = ray.intersect_aabb(a)
+    if hit is .Some(t) {
+        assert std.f32.abs(t - 4.0f32) < 1.0e-4f32
+    } else {
+        assert false
+    }
+}
+
+test "deterministic rng produces identical sequences for same seed" {
+    let r1 = pora_math.Rng.new(42u64)
+    let r2 = pora_math.Rng.new(42u64)
+    for _ in 0..64 {
+        assert r1.next_u64() == r2.next_u64()
+    }
+}

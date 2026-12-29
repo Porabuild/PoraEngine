@@ -1,0 +1,84 @@
+namespace pora_scene.tests
+
+test "semantic OnTopOf and OnRing constraints produce zero floating and zero overlap" {
+    let b = pora_scene.SceneBuilder.new()
+    let floor = b.add(
+        "floor",
+        .Ground,
+        pora_math.Vec3.new(40.0f32, 0.5f32, 40.0f32),
+        0.0f32,
+        pora_scene.MAT_BASALT_FLOOR,
+        .AtWorld { x: 0.0f32, y: -0.25f32, z: 0.0f32 },
+        .Ground,
+    )
+    for i in 0..8 {
+        let _ = b.add(
+            "pillar_$i",
+            .Column,
+            pora_math.Vec3.new(1.2f32, 5.0f32, 1.2f32),
+            0.0f32,
+            pora_scene.MAT_MARBLE_CARRARA,
+            .OnRing { surface_id: floor, center_x: 0.0f32, center_z: 0.0f32, radius_m: 12.0f32, index: i.to_u32(), count: 8u32 },
+            .SolidProp,
+        )
+    }
+    let _ = b.add(
+        "spawn",
+        .Capsule,
+        pora_math.Vec3.new(0.8f32, 1.8f32, 0.8f32),
+        0.0f32,
+        pora_scene.MAT_HERO_AZURE,
+        .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: 0.0f32 },
+        .SpawnPoint,
+    )
+    let _ = b.add(
+        "north_gate",
+        .Box,
+        pora_math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        0.0f32,
+        pora_scene.MAT_BRUSHED_BRASS,
+        .OnTopOf { target_id: floor, offset_x: 0.0f32, offset_z: -16.0f32 },
+        .Landmark,
+    )
+
+    let resolved = b.resolve()?
+    let report = pora_scene.lint_scene(resolved, 16u32, 0.45f32)
+    assert report.passed()
+    assert report.reachable_landmarks == 1u32
+    assert report.total_landmarks == 1u32
+}
+
+test "linter detects overlap and floating props with actionable fix hints" {
+    let b = pora_scene.SceneBuilder.new()
+    let _ = b.add(
+        "floor",
+        .Ground,
+        pora_math.Vec3.new(40.0f32, 0.5f32, 40.0f32),
+        0.0f32,
+        pora_scene.MAT_BASALT_FLOOR,
+        .AtWorld { x: 0.0f32, y: -0.25f32, z: 0.0f32 },
+        .Ground,
+    )
+    let _ = b.add(
+        "crate_a",
+        .Box,
+        pora_math.Vec3.new(2.0f32, 2.0f32, 2.0f32),
+        0.0f32,
+        pora_scene.MAT_LIMESTONE,
+        .AtWorld { x: 0.0f32, y: 1.0f32, z: 0.0f32 },
+        .SolidProp,
+    )
+    let _ = b.add(
+        "crate_b",
+        .Box,
+        pora_math.Vec3.new(2.0f32, 2.0f32, 2.0f32),
+        0.0f32,
+        pora_scene.MAT_LIMESTONE,
+        .AtWorld { x: 1.2f32, y: 1.5f32, z: 0.0f32 },
+        .SolidProp,
+    )
+    let resolved = b.resolve()?
+    let report = pora_scene.lint_scene(resolved, 16u32, 0.45f32)
+    assert !report.passed()
+    assert report.findings.len() == 2u64
+}

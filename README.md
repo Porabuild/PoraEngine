@@ -1,0 +1,79 @@
+# Pora Engine
+
+**The AI-agent-first, cross-platform next-generation game engine built in [Blood](https://github.com/anomalyco/blood).**
+
+Dual-licensed under **MIT OR Apache-2.0** · Targets **macOS (Metal 4)**, **Linux (Vulkan 1.4)**, **Windows (DirectX 12 / DXR 1.2)**, and **Browser (WebAssembly SIMD128 + WebGPU)**.
+
+---
+
+## Why Pora Engine Exists
+
+Existing engines were built for humans clicking visual editors (Unreal, Unity, Godot) or fighting borrow-checker lifetimes (Bevy) or compromising native GPU fidelity (Three.js). When **Claude Code**, **Codex**, or **Cursor** writes a game on them, it hits opaque binary scene state, slow compiles, coordinate blindness, broken lighting, and no automated way to *see* or *playtest* the result.
+
+**Pora Engine** is designed from line 1 so AI coding agents produce **better-working, better-looking, faster-running games in less time than any engine on the market**:
+
+- **Built Exclusively for AI Agents (Zero Human-Editor Bloat):** Zero visual node editors, zero dynamic scripting VMs, zero opaque binary state — 100% statically typed Blood + compact JSON diagnostics.
+- **Zero-Stutter Architecture by Law (`docs/ZERO_STUTTER_AND_TEXTURE_ARCHITECTURE.md`):** Fixed pre-compiled uber-PSO sets (0 runtime shader compiles), hard per-frame DMA streaming caps (`FrameBudgetGuard`), predictive lookahead paging, zero GC, and `@budget(max_heap_allocs: 0)` per simulation tick.
+- **High-Res / Low-VRAM / Zero-Pop Textures (Open License):** Infinite-res procedural OpenPBR detail shaders (0 VRAM) + KTX2/Basis Universal (Apache-2.0) + Sparse Virtual Texturing with smooth mip cross-fade (`VirtualTexturePager`) + open on-GPU detail super-resolution.
+- **Modern Open PhysX Analog:** `pora_physics` deterministic CCD solver (0-alloc native/WASM/VM) engineered to host **Jolt Physics (`joltc`, MIT)** + cross-vendor **GPU Compute XPBD** for soft-body cloth, hair, and destruction.
+- **~30 ms incremental `blood check`** (4–6× faster than Rust/Cargo), zero GC pauses, zero lifetime syntax, and native LLVM performance.
+- **Zero Opaque State:** Scenes, spatial constraints, render graphs, and GPU PODs live in strongly typed Blood code.
+- **Semantic 3D Spatial Constraint Solver & Linter:** Agents write `.OnTopOf`, `.Beside`, `.OnRing`, `.Facing` instead of guessing world coordinates; the linter flags overlaps, floating geometry, and unreachable areas with exact numeric `fix_hint`s.
+- **Zero-Drift Cross-Platform GPU ABI:** Every CPU-GPU struct uses Blood's `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` to emit byte-verified C11, Metal, WGSL, and HLSL headers automatically.
+- **"AAA by Default" Look-Dev:** Cook-Torrance GGX PBR, physical sky, dynamic point lights, AgX filmic tonemapping, and diagnostic render modes (`Beauty`, `Albedo`, `WorldNormals`, `Depth`, `LightHeatmap`) out of the box.
+- **Closed-Loop Multimodal QA (`pora mcp` + `uidiff`):** Native stdio JSON-RPC 2.0 MCP server paired with [`uidiff`](https://github.com/Porabuild/uidiff) gives agents deterministic headless playtesting, 1080p renders, OKLab visual checks, and animation teleport/stutter detection.
+- **100% Permissive Open-License Core:** Zero NVIDIA RTX proprietary SDK lock-in and zero Inria non-commercial 3DGS encumbrance — built on **AMD GPUOpen FidelityFX (MIT)**, **Khronos Vulkan 1.4 & Slang (Apache-2.0)**, **Microsoft DirectX 12 / DXR 1.2**, **Apple Metal 4**, **KTX2/Basis Universal (Apache-2.0)**, **Intel OIDN (Apache-2.0)**, **Jolt Physics (MIT)**, **`meshoptimizer` (MIT)**, **`miniaudio` (MIT-0)**, and **Steam Audio (Apache-2.0)**.
+
+---
+
+## Wave 0 Vertical Slice: **Pora Arena** (3D Survivors-Like Showcase)
+
+Market research across 2025–2026 vibe-coded games (`docs/VIBE_CODER_MARKET_RESEARCH.md`) shows **Survivors-likes / 3D arena horde shooters**, **incremental/tycoon HUD games**, and **instant-share 3D browser sandboxes** are the #1 genres users ask AI agents to build.
+
+Wave 0 ships **Pora Arena** (`packages/pora_game_survivors`) — 1,000+ `@derive(std.SoA)` enemies, swept-capsule player movement, glowing dynamic-light projectiles, and constraint-placed marble columns running identically on **macOS Metal (1080p)** and **Browser WebGPU (WASM32)** with **0 heap allocations per simulation tick**.
+
+## Quickstart
+
+Requires **Blood `0.0.25`**, Clang 16+, Xcode Command Line Tools (macOS Metal), and [`uidiff`](https://github.com/Porabuild/uidiff) (optional for visual audit):
+
+```sh
+# 1. Check, lint, and run all native guarded + 0-alloc budget tests
+blood check
+blood lint
+blood test --guard
+
+# 2. Run deterministic Blood VM property/fuzz tests (separate package)
+(cd sim_fuzz && blood test --engine vm --fuzz 50)
+
+# 3. Build unified CLI + native macOS Metal renderer
+blood build pora_cli.main --release -o out/pora
+./out/pora lint
+./out/pora playtest --ticks 300
+./out/pora render --out out/arena_1080p.png --width 1920 --height 1080 --mode beauty
+
+# 4. Build Browser WebAssembly + WebGPU target and launch local server (COOP/COEP)
+blood build pora_web --target wasm32-unknown-unknown --emit cdylib --export-memory --release -o web/pora_web.wasm
+python3 web/serve.py
+
+# 5. Start native MCP server for Claude Code / Codex / Cursor
+./out/pora mcp
+
+# 6. Run full verification suite (native + VM fuzz + Metal 1080p + uidiff + WASM + MCP)
+bash scripts/verify_all.sh
+```
+
+## Documentation
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Master engine architecture & roadmap
+- [`docs/LICENSING_AND_STACK.md`](docs/LICENSING_AND_STACK.md) — Open-license strategy (zero proprietary/patent traps)
+- [`docs/VIBE_CODER_MARKET_RESEARCH.md`](docs/VIBE_CODER_MARKET_RESEARCH.md) — What vibe coders actually build most & benchmark design
+- [`docs/NEURAL_AND_RTX_TECH.md`](docs/NEURAL_AND_RTX_TECH.md) — 2026 GPU-driven, RTX, Metal 4 & Neural Rendering reference
+- [`docs/AGENT_FIRST_DESIGN.md`](docs/AGENT_FIRST_DESIGN.md) — Eliminating the 5 AI-agent 3D failure modes
+
+## License
+
+Dual-licensed under either of:
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
