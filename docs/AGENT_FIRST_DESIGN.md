@@ -41,19 +41,19 @@ flowchart TD
     A["Claude / Codex / Antigravity edits Blood, LevelSpec v1, or Slang"] --> B["pora_reload (~30ms blood check + state-preserving dylib swap)"]
     B --> C["pora_scene_lint + pora_shader_check (smoothstep + SPIR-V cap isolation + 4-target compile)"]
     C --> D["pora_playtest (Fixed-step headless input script -> Wave 10: 1,000x multi-threaded batch RL)"]
-    D --> E["pora_capture / pora_capture_grid (Beauty, Normals, VSM, GI, RT, Clusters, NaniteTriangles, NaniteRasterSplit)"]
-    E --> F["pora_visual_audit (uidiff OKLab boxes=[] + uidiff motion stutter=0, teleports=0 + 1m->500m zoom-audit)"]
+    D --> E["pora_render_frame / pora_capture_grid (Beauty, Normals, VSM, GI, RT, Clusters, NaniteTriangles, NaniteRasterSplit)"]
+    E --> F["pora_visual_audit + pora_compare_renders (uidiff OKLab boxes=[] + uidiff motion stutter=0, teleports=0 + 1m->500m zoom-audit)"]
     F --> G["pora_perf_report + pora_streaming_stats (GPU pass us, SW/HW cluster split, NB-SVT VRAM, NVMe .ppak us)"]
 ```
 
 ### Canonical Streaming MCP Tool Surface (`packages/pora_cli/mcp.blood`, stdio JSON-RPC 2.0)
 
-| Tool Group | MCP Tools (17+ Shipped, Persistent-Pipe Zero-Deadlock) | Structured Output for Agents |
+| Tool Group | MCP Tools (All 17 Shipped, Persistent-Pipe Zero-Deadlock) | Structured Output for Agents |
 | --- | --- | --- |
-| **Code & Hot-Reload** | `pora_map`, `pora_reload`, `pora_shader_check`, `pora_emit_abi` | Symbol/ECS topology, ~30ms check diagnostics, live state-preserving swap, 4-target Slang + ABI parity |
-| **Declarative Level Authoring** | `pora_load_level`, `pora_spawn_prefab`, `pora_export_scene`, `pora_scene_lint`, `pora_query_spatial` | Live biome/JSON level loading, ground-snapped overlap-checked prefab spawning, JSON export, exact geometric `fix_hint`s |
-| **Multimodal Visual & Motion QA** | `pora_capture`, `pora_capture_grid`, `pora_visual_audit`, `pora_sequence` (Wave 8: + `zoom_audit`) | 1080p Beauty + **13 Diagnostic Modes** (`0=beauty .. 10=rt`, **`5=clusters`**, **`11=nanite_triangles`**, **`12=nanite_raster_split`**), 2×2 contact sheets, `uidiff` OKLab + motion verdicts |
-| **Performance, Streaming & Netcode** | `pora_playtest`, `pora_perf_report`, `pora_streaming_stats`, `pora_net_inspect` | Per-pass GPU µs, SW vs HW Nanite cluster telemetry, NB-SVT VRAM, NVMe `.ppak` read µs, `<0.1ms` respawn µs, live `pora_jobs` speedup, rollback desync = 0 |
+| **Code & Hot-Reload (3)** | `pora_reload`, `pora_shader_check`, `pora_emit_abi` | ~30ms check diagnostics, live state-preserving dylib swap, 4-target Slang + ABI byte-parity |
+| **Declarative Level Authoring (6)** | `pora_load_level`, `pora_spawn_prefab`, `pora_export_scene`, `pora_scene_lint`, `pora_query_spatial`, `pora_scene_mutate` | Live biome/JSON level loading, ground-snapped overlap-checked prefab spawning, live scene mutation + undo, JSON export, exact geometric `fix_hint`s |
+| **Multimodal Visual & Motion QA (4)** | `pora_render_frame`, `pora_capture_grid`, `pora_visual_audit`, `pora_compare_renders` | 1080p Beauty + **13 Diagnostic Modes** (`0=beauty .. 10=rt`, **`5=clusters`**, **`11=nanite_triangles`**, **`12=nanite_raster_split`**), 2×2 contact sheets, `uidiff` OKLab parity & motion verdicts |
+| **Performance, Streaming & Netcode (4)** | `pora_playtest`, `pora_perf_report`, `pora_streaming_stats`, `pora_net_inspect` | Per-pass GPU µs, SW vs HW Nanite cluster telemetry, NB-SVT VRAM, NVMe `.ppak` read µs, `<0.1ms` respawn µs, live `pora_jobs` speedup, rollback desync = 0 |
 
 ### Authentic UE 5.9 Nanite Diagnostic Modes (Wave 8)
 When debugging micropolygon geometry or LOD cuts, agents never guess from Beauty RGB alone:
