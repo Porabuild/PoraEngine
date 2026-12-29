@@ -66,22 +66,26 @@ function startServer() {
         const hasNaniteRaster = hasFile(v8Files[1]);
         const hasNaniteShade = hasFile(v8Files[2]);
         const hasNaniteTsr = hasFile(v8Files[3]);
+        const hasPcgScatter = hasFile("pcg_scatter.slang.wgsl");
         const v5Ready = v4Ready && hasParticles;
         const v6Ready = v5Ready && hasRtSdf;
         const v8Ready = v6Ready && hasNaniteCull && hasNaniteRaster && hasNaniteShade && hasNaniteTsr;
+        const w10Ready = v8Ready && hasPcgScatter;
         const files = v4Ready
           ? [
               ...v4Files,
               ...(hasParticles ? ["gpu_particles.slang.wgsl"] : []),
               ...(hasRtSdf ? ["rt_sdf_trace.slang.wgsl"] : []),
               ...(v8Ready ? v8Files : []),
+              ...(w10Ready ? ["pcg_scatter.slang.wgsl"] : []),
             ]
           : [];
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         res.end(JSON.stringify({
-          v4Ready, v5Ready, v6Ready, v8Ready,
+          v4Ready, v5Ready, v6Ready, v8Ready, w10Ready,
           hasParticles, hasRtSdf,
           hasNaniteCull, hasNaniteRaster, hasNaniteShade, hasNaniteTsr,
+          hasPcgScatter,
           files,
         }));
         return;
@@ -151,10 +155,12 @@ async function main() {
   console.log("METAL:", metalRun.stdout.trim());
   const metalMeta = JSON.parse(metalRun.stdout.trim());
   const expMetalFlagsOk = preset === "ultra_aaa"
-    ? (rtPolicy === "sw_sdf" ? metalMeta.render_flags === 118687 : (metalMeta.render_flags === 122783 || metalMeta.render_flags === 118687))
+    ? (rtPolicy === "sw_sdf"
+      ? (metalMeta.render_flags === 249759 || metalMeta.render_flags === 118687)
+      : (metalMeta.render_flags === 253855 || metalMeta.render_flags === 249759 || metalMeta.render_flags === 122783 || metalMeta.render_flags === 118687))
     : (metalMeta.render_flags & 8192) !== 0;
   if (!metalMeta.ok || !expMetalFlagsOk || metalMeta.rt_blas_count !== 27 || metalMeta.nb_svt_vram_kb !== 513) {
-    throw new Error(`Wave 9 Metal reference gate failed (expected rt_blas_count=27, nb_svt_vram_kb=513, flags=122783/118687): ${JSON.stringify(metalMeta)}`);
+    throw new Error(`Wave 10 Metal reference gate failed (expected rt_blas_count=27, nb_svt_vram_kb=513, flags=253855/249759): ${JSON.stringify(metalMeta)}`);
   }
 
   // Ensure Wave 9 cooked asset pack exists and is fresh relative to out/pora before serving.
@@ -224,7 +230,7 @@ async function main() {
       throw new Error(`Expected Wave 9 meshPoolMeshes === 27, got: ${meta.meshPoolMeshes}`);
     }
     const hudHiddenCheck = await page.evaluate(() => {
-      const ids = ["hud-top-left", "hud-top-right", "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls", "weapon-toggle", "telemetry-strip", "controls", "coop-panel"];
+      const ids = ["hud-top-left", "party-frames", "hud-top-right", "boss-hp-bar", "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls", "weapon-toggle", "telemetry-strip", "controls", "coop-panel"];
       return ids.every((id) => {
         const el = document.getElementById(id);
         return !el || getComputedStyle(el).display === "none";
@@ -257,7 +263,7 @@ async function main() {
         throw new Error(`Wave 9 WebGPU SunkenMire+Competitive smoke error: ${compErr || compErrors.join("; ")}`);
       }
       const compCheck = await compPage.evaluate(() => {
-        const ids = ["hud-top-left", "hud-top-right", "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls", "weapon-toggle", "telemetry-strip", "controls", "coop-panel"];
+        const ids = ["hud-top-left", "party-frames", "hud-top-right", "boss-hp-bar", "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls", "weapon-toggle", "telemetry-strip", "controls", "coop-panel"];
         const allHidden = ids.every((id) => {
           const el = document.getElementById(id);
           return !el || getComputedStyle(el).display === "none";

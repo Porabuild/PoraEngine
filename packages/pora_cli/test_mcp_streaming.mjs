@@ -75,7 +75,7 @@ async function run() {
     }
     console.log(`[1] initialize (${r1.ms}ms): ok v0.9.0 (stdin still open)`);
 
-    // 2. Request #2 on SAME open pipe -> verify all 20 tools registered
+    // 2. Request #2 on SAME open pipe -> verify all 21 tools registered
     const r2 = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const names = r2.msg.result.tools.map((t) => t.name);
     const expected = [
@@ -99,14 +99,15 @@ async function run() {
       "pora_zoom_audit",
       "pora_arpg_inspect",
       "pora_arpg_action",
+      "pora_import_glb",
     ];
     for (const reqTool of expected) {
       if (!names.includes(reqTool)) {
         throw new Error(`Missing expected MCP tool: ${reqTool} (got: ${names.join(", ")})`);
       }
     }
-    if (names.length !== 20) {
-      throw new Error(`Expected exactly 20 MCP tools, got ${names.length}: ${names.join(", ")}`);
+    if (names.length !== 21) {
+      throw new Error(`Expected exactly 21 MCP tools, got ${names.length}: ${names.join(", ")}`);
     }
     console.log(`[2] tools/list (${r2.ms}ms): all ${names.length} tools verified`);
 
@@ -574,7 +575,8 @@ async function run() {
       params: { name: "pora_arpg_inspect", arguments: { ticks: 5, player_id: 0 } },
     });
     const ai0 = r33.msg.result.structuredContent;
-    if (!ai0.ok || ai0.location !== "ashen_highlands" || ai0.tick !== 5 || ai0.hero?.weapon !== "greatsword" || !ai0.checksum?.startsWith("0x") || ai0.hero?.foot_ik_err_m > 0.001) {
+    const hasBossObj = ai0.boss && typeof ai0.boss.active === "boolean" && typeof ai0.boss.hp === "number" && typeof ai0.boss.max_hp === "number" && typeof ai0.boss.phase === "number" && typeof ai0.boss.flags === "number" && typeof ai0.boss.x === "number" && typeof ai0.boss.y === "number" && typeof ai0.boss.z === "number";
+    if (!ai0.ok || ai0.location !== "ashen_highlands" || ai0.tick !== 5 || ai0.hero?.weapon !== "greatsword" || !ai0.checksum?.startsWith("0x") || ai0.hero?.foot_ik_err_m > 0.001 || !hasBossObj) {
       throw new Error("pora_arpg_inspect initial failed: " + JSON.stringify(ai0));
     }
 
@@ -637,7 +639,18 @@ async function run() {
     if (!aiEnd.ok || aiEnd.location !== "sunken_mire" || aiEnd.hero?.weapon !== "staff" || aiEnd.ground_loot_count !== 3 || aiEnd.checksum === ai0.checksum) {
       throw new Error("pora_arpg_inspect persistence check failed: " + JSON.stringify(aiEnd));
     }
-    console.log(`[33-38] pora_arpg_inspect & pora_arpg_action (swap/switch/loot/cast/stat/node/equip/neg): ok loc=${aiEnd.location} weapon=${aiEnd.hero.weapon} loot=${aiEnd.ground_loot_count} cs=${aiEnd.checksum}`);
+    console.log(`[33-38] pora_arpg_inspect & pora_arpg_action (swap/switch/loot/cast/stat/node/equip/neg): ok loc=${aiEnd.location} weapon=${aiEnd.hero.weapon} loot=${aiEnd.ground_loot_count} boss=${JSON.stringify(aiEnd.boss)} cs=${aiEnd.checksum}`);
+
+    // 39: Wave 10 MCP Tool #21 — `pora_import_glb` structured validation probe
+    const r39 = await rpc({
+      jsonrpc: "2.0", id: 39, method: "tools/call",
+      params: { name: "pora_import_glb", arguments: { in_path: "nonexistent.glb", out_path: "out/test.ppak", tile_res: 256 } },
+    });
+    const ig = r39.msg.result.structuredContent;
+    if (ig.ok !== false || !String(ig.error || "").includes("not found")) {
+      throw new Error("pora_import_glb validation check failed: " + JSON.stringify(ig));
+    }
+    console.log(`[39] pora_import_glb (#21): ok validation=${ig.error}`);
 
     // Close stdin cleanly and confirm graceful exit code 0
     proc.stdin.end();
@@ -645,7 +658,7 @@ async function run() {
     if (exitCode !== 0) {
       throw new Error(`pora mcp exited with code ${exitCode}; stderr=${stderrBuf}`);
     }
-    console.log("ALL 38 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 20 TOOLS + WAVE 9 ARPG SESSION) PASSED (exit=0)!");
+    console.log("ALL 39 PERSISTENT-PIPE STREAMING MCP CHECKS (ALL 21 TOOLS + WAVE 10 ARPG/GLB) PASSED (exit=0)!");
   } catch (err) {
     proc.kill("SIGKILL");
     throw err;

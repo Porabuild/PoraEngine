@@ -1,12 +1,14 @@
-// Pora Engine — Browser Play-With-Friends Net Client (`web/net_client.js`)
-// Supports direct P2P WebRTC `RTCDataChannel` (`ordered: false, maxRetransmits: 0`) via SDP/ICE
-// signaling over `web/lobby_server.mjs` with automatic zero-config WebSocket binary relay fallback.
+// Pora Engine — Browser Play-With-Friends 4-Player WebRTC Mesh Net Client (`web/net_client.js`)
+// Supports direct P2P 4-player WebRTC `RTCDataChannel` mesh (`slot 0..3`, `ordered: false, maxRetransmits: 0`)
+// via targeted SDP/ICE signaling over `web/lobby_server.mjs` with automatic zero-config WebSocket
+// binary relay fallback. Host-authoritative locked 64-bit `seed` + `biome` propagated across all peers.
 // All wire input/ping/pong/audit framing executes in compiled Blood WASM32 (`pora_web.wasm`).
 
 export const TRANSPORT_LOCAL = 0;
 export const TRANSPORT_WEBRTC = 1;
 export const TRANSPORT_WEBTRANSPORT = 2;
 export const TRANSPORT_WS_RELAY = 3;
+export const MAX_PLAYERS = 4;
 
 export class PoraNetClient {
   constructor(opts = {}) {
@@ -16,18 +18,22 @@ export class PoraNetClient {
     this.onStateChange = opts.onStateChange || (() => {});
     this.onBinaryPacket = opts.onBinaryPacket || (() => {});
     this.onMatchStart = opts.onMatchStart || (() => {});
+    this.onWorldUpdate = opts.onWorldUpdate || (() => {});
     this.onError = opts.onError || (() => {});
 
     this.ws = null;
-    this.pc = null;
-    this.dc = null;
+    // Keyed by remote slot (0..3) -> { pc, dc, dcOpen, iceQueue, fallbackTimer }
+    this.mesh = new Map();
     this.dcOpen = false;
-    this.dcFallbackTimer = null;
 
     this.roomCode = null;
     this.slot = -1;
+    this.hostSlot = 0;
     this.seed = 2026;
+    this.seed64 = "2026";
+    this.biome = 0;
     this.peers = 0;
+    this.peerSlots = [];
     this.connected = false;
     this.impairment = { rttMs: 0, jitterMs: 0, lossPct: 0, reorderPct: 0, forceRelay: false };
     this.activeTransport = TRANSPORT_WS_RELAY;
@@ -38,7 +44,6 @@ export class PoraNetClient {
     this.bytesReceived = 0;
     this.disconnectCount = 0;
     this.leaving = false;
-    this.iceQueue = [];
   }
 
   transportName() {
@@ -48,13 +53,28 @@ export class PoraNetClient {
     return "Local";
   }
 
+  _recomputeTransport() {
+    let openDc = 0;
+    for (const entry of this.mesh.values()) {
+      if (entry.dcOpen && entry.dc && entry.dc.readyState === "open") openDc++;
+    }
+    this.dcOpen = openDc > 0;
+    this.activeTransport = openDc > 0 ? TRANSPORT_WEBRTC : TRANSPORT_WS_RELAY;
+  }
+
   _emitState() {
+    this._recomputeTransport();
     this.onStateChange({
       connected: this.connected,
       roomCode: this.roomCode,
       slot: this.slot,
+      hostSlot: this.hostSlot,
       seed: this.seed,
+      seed64: this.seed64,
+      biome: this.biome,
+      maxPlayers: MAX_PLAYERS,
       peers: this.peers,
+      peerSlots: [...this.peerSlots],
       transport: this.activeTransport,
       transportName: this.transportName(),
       dcOpen: this.dcOpen,
@@ -90,7 +110,7 @@ export class PoraNetClient {
       ws.addEventListener("close", () => {
         const wasConnected = this.connected;
         this.connected = false;
-        this._teardownPeerConnection();
+        this._teardownAllPeers();
         if (wasConnected && !this.leaving) {
           this.disconnectCount++;
         }
@@ -109,24 +129,55 @@ export class PoraNetClient {
     });
   }
 
-  async createRoom(customRoom = null, seed = null) {
+  async createRoom(customRoom = null, seed = null, biome = 0) {
     await this.connect();
-    this._sendJson({ type: "create_room", room: customRoom || undefined, seed: seed || undefined });
+    const seedStr = seed !== null && seed !== undefined ? String(seed) : undefined;
+    this._sendJson({
+      type: "create_room",
+      room: customRoom || undefined,
+      seed: typeof seed === "number" ? seed : undefined,
+      seed64: seedStr,
+      biome: biome | 0,
+    });
   }
 
-  async joinRoom(roomCode, seed = null) {
+  async joinRoom(roomCode, seed = null, biome = 0) {
     await this.connect();
-    this._sendJson({ type: "join_room", room: roomCode, seed: seed || undefined });
+    const seedStr = seed !== null && seed !== undefined ? String(seed) : undefined;
+    this._sendJson({
+      type: "join_room",
+      room: roomCode,
+      seed: typeof seed === "number" ? seed : undefined,
+      seed64: seedStr,
+      biome: biome | 0,
+    });
   }
 
-  startMatch(seed = null) {
+  startMatch(seed = null, biome = null) {
     if (!this.roomCode) return;
-    this._sendJson({ type: "start_match", seed: seed || this.seed });
+    const useSeed = seed !== null && seed !== undefined ? seed : this.seed;
+    const useBiome = biome !== null && biome !== undefined ? (biome | 0) : this.biome;
+    this._sendJson({
+      type: "start_match",
+      seed: Number(useSeed) >>> 0,
+      seed64: String(useSeed),
+      biome: useBiome,
+    });
+  }
+
+  setWorld(seed, biome) {
+    if (!this.roomCode || this.slot !== this.hostSlot) return;
+    this._sendJson({
+      type: "set_world",
+      seed: Number(seed) >>> 0,
+      seed64: String(seed),
+      biome: biome | 0,
+    });
   }
 
   leaveRoom() {
     this.leaving = true;
-    this._teardownPeerConnection();
+    this._teardownAllPeers();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this._sendJson({ type: "leave_room" });
       this.ws.close();
@@ -135,33 +186,37 @@ export class PoraNetClient {
     this.roomCode = null;
     this.slot = -1;
     this.peers = 0;
+    this.peerSlots = [];
     this.connected = false;
     this._emitState();
   }
 
   sendBinary(uint8View) {
     if (!this.roomCode || !uint8View || uint8View.byteLength === 0) return false;
-    // Prefer direct P2P unreliable unordered RTCDataChannel unless server/pref requests relay
-    if (this.activeTransport === TRANSPORT_WEBRTC && this.dc && this.dc.readyState === "open") {
-      try {
-        this.dc.send(uint8View);
-        this.packetsSent++;
-        this.bytesSent += uint8View.byteLength;
-        return true;
-      } catch {
-        // Automatic seamless fallback to WS binary relay
-        this.dcOpen = false;
-        this.activeTransport = TRANSPORT_WS_RELAY;
-        this._emitState();
+    let sent = false;
+    let dcDelivered = 0;
+    for (const entry of this.mesh.values()) {
+      if (entry.dcOpen && entry.dc && entry.dc.readyState === "open") {
+        try {
+          entry.dc.send(uint8View);
+          dcDelivered++;
+          sent = true;
+        } catch {
+          entry.dcOpen = false;
+        }
       }
     }
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    const remoteTargets = Math.max(0, this.peers - 1);
+    const needRelay = remoteTargets === 0 || dcDelivered < remoteTargets;
+    if (needRelay && this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(uint8View);
+      sent = true;
+    }
+    if (sent) {
       this.packetsSent++;
       this.bytesSent += uint8View.byteLength;
-      return true;
     }
-    return false;
+    return sent;
   }
 
   _sendJson(obj) {
@@ -190,100 +245,124 @@ export class PoraNetClient {
     }
     if (msg.type === "room_joined") {
       this.roomCode = msg.room;
-      this.slot = msg.slot;
+      this.slot = msg.slot | 0;
+      this.hostSlot = msg.hostSlot ?? 0;
       this.seed = msg.seed || 2026;
+      this.seed64 = msg.seed64 ? String(msg.seed64) : String(this.seed);
+      this.biome = msg.biome ?? 0;
       this.peers = msg.peers || 1;
+      this.peerSlots = Array.isArray(msg.peerSlots) ? msg.peerSlots : [this.slot];
       this.impairment = msg.impairment || this.impairment;
-      this.activeTransport = TRANSPORT_WS_RELAY;
       this._emitState();
-      if (this.peers >= 2 && this.slot === 0) {
-        if (this._shouldAttemptWebRtc()) {
-          this._initiateWebRtcOffer().catch(() => this._fallbackToRelay());
-        }
-        this.startMatch(this.seed);
+      if (this.peers >= 2 && this.slot === this.hostSlot) {
+        this.startMatch(this.seed64, this.biome);
       }
       return;
     }
     if (msg.type === "peer_joined") {
       this.peers = msg.peers || this.peers + 1;
+      this.peerSlots = Array.isArray(msg.peerSlots) ? msg.peerSlots : this.peerSlots;
+      const remoteSlot = msg.slot | 0;
       this._emitState();
-      if (this.slot === 0 && this.peers >= 2) {
-        if (this._shouldAttemptWebRtc()) {
-          this._initiateWebRtcOffer().catch(() => this._fallbackToRelay());
-        }
-        // Host auto-starts synchronized co-op match as soon as friend joins!
-        this.startMatch(this.seed);
+      // Deterministic glare-free mesh: lower slot always initiates offer to higher slot
+      if (remoteSlot !== this.slot && this.slot >= 0 && this.slot < remoteSlot && this._shouldAttemptWebRtc()) {
+        this._initiateWebRtcOffer(remoteSlot).catch(() => this._fallbackPeerToRelay(remoteSlot));
+      }
+      if (this.slot === this.hostSlot && this.peers >= 2) {
+        this.startMatch(this.seed64, this.biome);
       }
       return;
     }
     if (msg.type === "peer_left") {
       this.peers = msg.peers || 1;
-      this._teardownPeerConnection();
+      const leftSlot = msg.slot | 0;
+      this.peerSlots = this.peerSlots.filter((s) => s !== leftSlot);
+      this._teardownPeer(leftSlot);
       this._emitState();
       return;
     }
     if (msg.type === "start_match") {
+      this.hostSlot = msg.hostSlot ?? this.hostSlot;
       this.seed = msg.seed || this.seed;
+      this.seed64 = msg.seed64 ? String(msg.seed64) : String(this.seed);
+      this.biome = msg.biome ?? this.biome;
       this.peers = msg.peers || Math.max(this.peers, 2);
+      if (Array.isArray(msg.peerSlots)) this.peerSlots = msg.peerSlots;
       this._emitState();
-      this.onMatchStart({ roomCode: this.roomCode, slot: this.slot, seed: this.seed, peers: this.peers });
+      this.onMatchStart({
+        roomCode: this.roomCode,
+        slot: this.slot,
+        seed: this.seed,
+        seed64: this.seed64,
+        biome: this.biome,
+        peers: this.peers,
+      });
+      return;
+    }
+    if (msg.type === "world_updated") {
+      this.seed = msg.seed || this.seed;
+      this.seed64 = msg.seed64 ? String(msg.seed64) : String(this.seed);
+      this.biome = msg.biome ?? this.biome;
+      this._emitState();
+      this.onWorldUpdate({ seed: this.seed, seed64: this.seed64, biome: this.biome });
       return;
     }
     if (msg.type === "signal" && msg.payload) {
       if (!this._shouldAttemptWebRtc()) return;
-      this._handleWebRtcSignal(msg.payload).catch(() => this._fallbackToRelay());
+      const fromSlot = typeof msg.from === "number" ? (msg.from | 0) : 0;
+      this._handleWebRtcSignal(fromSlot, msg.payload).catch(() => this._fallbackPeerToRelay(fromSlot));
     }
   }
 
-  _createPeerConnection() {
-    this._teardownPeerConnection();
+  _createPeerEntry(remoteSlot) {
+    this._teardownPeer(remoteSlot);
     const isLocal = location.hostname === "127.0.0.1" || location.hostname === "localhost";
     const pc = new RTCPeerConnection({
       iceServers: isLocal ? [] : [{ urls: "stun:stun.l.google.com:19302" }],
     });
-    this.pc = pc;
-    this.iceQueue = [];
+    const entry = { pc, dc: null, dcOpen: false, iceQueue: [], fallbackTimer: null };
+    this.mesh.set(remoteSlot, entry);
 
     pc.addEventListener("icecandidate", (ev) => {
       if (ev.candidate) {
-        this._sendJson({ type: "signal", payload: { kind: "ice", candidate: ev.candidate } });
+        this._sendJson({ type: "signal", to: remoteSlot, payload: { kind: "ice", candidate: ev.candidate } });
       }
     });
     pc.addEventListener("iceconnectionstatechange", () => {
       if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected") {
-        this._fallbackToRelay();
+        this._fallbackPeerToRelay(remoteSlot);
       }
     });
     pc.addEventListener("datachannel", (ev) => {
-      this._bindDataChannel(ev.channel);
+      this._bindDataChannel(remoteSlot, ev.channel);
     });
 
     // If direct P2P channel doesn't open within 2.5s (strict NAT / offline), stay smoothly on WS binary relay
-    this.dcFallbackTimer = setTimeout(() => {
-      if (!this.dcOpen) this._fallbackToRelay();
+    entry.fallbackTimer = setTimeout(() => {
+      if (!entry.dcOpen) this._fallbackPeerToRelay(remoteSlot);
     }, 2500);
 
-    return pc;
+    return entry;
   }
 
-  _bindDataChannel(dc) {
-    this.dc = dc;
+  _bindDataChannel(remoteSlot, dc) {
+    const entry = this.mesh.get(remoteSlot);
+    if (!entry) return;
+    entry.dc = dc;
     dc.binaryType = "arraybuffer";
     dc.addEventListener("open", () => {
-      if (this.dcFallbackTimer) {
-        clearTimeout(this.dcFallbackTimer);
-        this.dcFallbackTimer = null;
+      if (entry.fallbackTimer) {
+        clearTimeout(entry.fallbackTimer);
+        entry.fallbackTimer = null;
       }
-      this.dcOpen = true;
-      this.activeTransport = TRANSPORT_WEBRTC;
+      entry.dcOpen = true;
       this._emitState();
     });
     dc.addEventListener("close", () => {
-      this.dcOpen = false;
-      this.activeTransport = TRANSPORT_WS_RELAY;
+      entry.dcOpen = false;
       this._emitState();
     });
-    dc.addEventListener("error", () => this._fallbackToRelay());
+    dc.addEventListener("error", () => this._fallbackPeerToRelay(remoteSlot));
     dc.addEventListener("message", (ev) => {
       if (ev.data instanceof ArrayBuffer) {
         const bytes = new Uint8Array(ev.data);
@@ -294,58 +373,68 @@ export class PoraNetClient {
     });
   }
 
-  async _initiateWebRtcOffer() {
-    const pc = this._createPeerConnection();
-    // Unreliable, unordered UDP-style DataChannel (matches GGPO/Quake netcode semantics!)
-    const dc = pc.createDataChannel("pora-net", { ordered: false, maxRetransmits: 0 });
-    this._bindDataChannel(dc);
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    this._sendJson({ type: "signal", payload: { kind: "offer", sdp: offer } });
+  async _initiateWebRtcOffer(remoteSlot) {
+    const entry = this._createPeerEntry(remoteSlot);
+    const dc = entry.pc.createDataChannel(`pora-net-${this.slot}-${remoteSlot}`, { ordered: false, maxRetransmits: 0 });
+    this._bindDataChannel(remoteSlot, dc);
+    const offer = await entry.pc.createOffer();
+    await entry.pc.setLocalDescription(offer);
+    this._sendJson({ type: "signal", to: remoteSlot, payload: { kind: "offer", sdp: offer } });
   }
 
-  async _handleWebRtcSignal(payload) {
+  async _handleWebRtcSignal(fromSlot, payload) {
     if (payload.kind === "offer") {
-      const pc = this._createPeerConnection();
-      await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-      for (const c of this.iceQueue) await pc.addIceCandidate(new RTCIceCandidate(c));
-      this.iceQueue = [];
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      this._sendJson({ type: "signal", payload: { kind: "answer", sdp: answer } });
-    } else if (payload.kind === "answer" && this.pc) {
-      await this.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-      for (const c of this.iceQueue) await this.pc.addIceCandidate(new RTCIceCandidate(c));
-      this.iceQueue = [];
+      const entry = this._createPeerEntry(fromSlot);
+      await entry.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+      for (const c of entry.iceQueue) await entry.pc.addIceCandidate(new RTCIceCandidate(c));
+      entry.iceQueue = [];
+      const answer = await entry.pc.createAnswer();
+      await entry.pc.setLocalDescription(answer);
+      this._sendJson({ type: "signal", to: fromSlot, payload: { kind: "answer", sdp: answer } });
+    } else if (payload.kind === "answer") {
+      const entry = this.mesh.get(fromSlot);
+      if (!entry) return;
+      await entry.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+      for (const c of entry.iceQueue) await entry.pc.addIceCandidate(new RTCIceCandidate(c));
+      entry.iceQueue = [];
     } else if (payload.kind === "ice" && payload.candidate) {
-      if (this.pc && this.pc.remoteDescription) {
-        await this.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+      const entry = this.mesh.get(fromSlot);
+      if (!entry) return;
+      if (entry.pc.remoteDescription) {
+        await entry.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
       } else {
-        this.iceQueue.push(payload.candidate);
+        entry.iceQueue.push(payload.candidate);
       }
     }
   }
 
-  _fallbackToRelay() {
-    if (this.dcFallbackTimer) {
-      clearTimeout(this.dcFallbackTimer);
-      this.dcFallbackTimer = null;
+  _fallbackPeerToRelay(remoteSlot) {
+    const entry = this.mesh.get(remoteSlot);
+    if (!entry) return;
+    if (entry.fallbackTimer) {
+      clearTimeout(entry.fallbackTimer);
+      entry.fallbackTimer = null;
     }
-    this.dcOpen = false;
-    this.activeTransport = TRANSPORT_WS_RELAY;
+    entry.dcOpen = false;
     this._emitState();
   }
 
-  _teardownPeerConnection() {
-    if (this.dcFallbackTimer) {
-      clearTimeout(this.dcFallbackTimer);
-      this.dcFallbackTimer = null;
+  _teardownPeer(remoteSlot) {
+    const entry = this.mesh.get(remoteSlot);
+    if (!entry) return;
+    if (entry.fallbackTimer) {
+      clearTimeout(entry.fallbackTimer);
+      entry.fallbackTimer = null;
     }
-    try { this.dc?.close(); } catch {}
-    try { this.pc?.close(); } catch {}
-    this.dc = null;
-    this.pc = null;
-    this.dcOpen = false;
-    this.activeTransport = TRANSPORT_WS_RELAY;
+    try { entry.dc?.close(); } catch {}
+    try { entry.pc?.close(); } catch {}
+    this.mesh.delete(remoteSlot);
+  }
+
+  _teardownAllPeers() {
+    for (const remoteSlot of Array.from(this.mesh.keys())) {
+      this._teardownPeer(remoteSlot);
+    }
+    this._recomputeTransport();
   }
 }

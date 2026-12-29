@@ -17,6 +17,35 @@ const ROOT = path.resolve(__dirname, "..");
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const MAX_PLAYERS = 4;
+
+function normalizeBiome(raw) {
+  const n = Number(raw);
+  if (Number.isInteger(n) && n >= 0 && n <= 2) return n;
+  return 0;
+}
+
+function normalizeSeed(raw, fallback) {
+  if (typeof raw === "bigint" && raw > 0n) return raw.toString();
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const v = BigInt(raw.trim());
+    if (v > 0n) return v.toString();
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return String(Math.floor(raw) >>> 0);
+  }
+  return String(fallback >>> 0);
+}
+
+function seedNumberForWire(seedStr) {
+  try {
+    const bi = BigInt(seedStr);
+    if (bi <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(bi);
+    return Number(bi & 0xFFFFFFFFn) >>> 0;
+  } catch {
+    return 2026;
+  }
+}
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -301,7 +330,7 @@ export function createLobbyServer(options = {}) {
     }
   }
 
-  function joinOrCreateRoom(client, requestedCode, preferredSeed) {
+  function joinOrCreateRoom(client, requestedCode, preferredSeed, preferredBiome) {
     leaveCurrentRoom(client);
     let code = normalizeRoomCode(requestedCode);
     if (!code) {
@@ -319,51 +348,61 @@ export function createLobbyServer(options = {}) {
     if (!room) {
       room = {
         code,
-        seed: typeof preferredSeed === "number" && preferredSeed > 0 ? (preferredSeed >>> 0) : roomCodeSeed(code),
+        seedStr: normalizeSeed(preferredSeed, roomCodeSeed(code)),
+        biome: normalizeBiome(preferredBiome),
+        hostSlot: 0,
         slots: new Map(),
       };
       rooms.set(code, room);
     }
+    // Host-authoritative invariant: non-host joiners NEVER overwrite existing room.seedStr or room.biome!
 
     let slot = -1;
-    for (let s = 0; s < 4; s++) {
+    for (let s = 0; s < MAX_PLAYERS; s++) {
       if (!room.slots.has(s)) {
         slot = s;
         break;
       }
     }
     if (slot < 0) {
-      wsSendText(client, { type: "error", code: "ROOM_FULL", message: `Room ${code} is full (4/4)` });
+      wsSendText(client, { type: "error", code: "ROOM_FULL", message: `Room ${code} is full (${MAX_PLAYERS}/${MAX_PLAYERS})` });
       return;
     }
 
     room.slots.set(slot, client);
     client.roomCode = code;
     client.slot = slot;
+    if (room.slots.size === 1) room.hostSlot = slot;
 
     const peerSlots = Array.from(room.slots.keys()).sort((a, b) => a - b);
     wsSendText(client, {
       type: "room_joined",
       room: code,
       slot,
-      seed: room.seed,
+      hostSlot: room.hostSlot,
+      seed: seedNumberForWire(room.seedStr),
+      seed64: room.seedStr,
+      biome: room.biome,
+      maxPlayers: MAX_PLAYERS,
       peers: room.slots.size,
       peerSlots,
       impairment: impairmentInfo(),
     });
 
-    for (const [otherSlot, peer] of room.slots.entries()) {
+    for (const [, peer] of room.slots.entries()) {
       if (peer === client) continue;
       wsSendText(peer, {
         type: "peer_joined",
         room: code,
         slot,
+        hostSlot: room.hostSlot,
+        seed: seedNumberForWire(room.seedStr),
+        seed64: room.seedStr,
+        biome: room.biome,
+        maxPlayers: MAX_PLAYERS,
         peers: room.slots.size,
         peerSlots,
       });
-      if (otherSlot === 0 && slot === 1 && !opts.quiet) {
-        // Both Host (0) and Friend (1) are ready
-      }
     }
   }
 
@@ -407,14 +446,14 @@ export function createLobbyServer(options = {}) {
   function handleJsonMessage(client, msg) {
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "create_room") {
-      joinOrCreateRoom(client, msg.room, msg.seed);
+      joinOrCreateRoom(client, msg.room, msg.seed64 ?? msg.seed, msg.biome);
     } else if (msg.type === "join_room") {
       const code = normalizeRoomCode(msg.room);
       if (!code) {
         wsSendText(client, { type: "error", code: "INVALID_ROOM", message: "Room code must match XXXX-XXXX" });
         return;
       }
-      joinOrCreateRoom(client, code, msg.seed);
+      joinOrCreateRoom(client, code, msg.seed64 ?? msg.seed, msg.biome);
     } else if (msg.type === "leave_room") {
       leaveCurrentRoom(client);
       wsSendText(client, { type: "room_left" });
@@ -436,10 +475,52 @@ export function createLobbyServer(options = {}) {
       if (!client.roomCode) return;
       const room = rooms.get(client.roomCode);
       if (!room) return;
-      const seed = typeof msg.seed === "number" && msg.seed > 0 ? (msg.seed >>> 0) : room.seed;
-      room.seed = seed;
+      if (client.slot !== room.hostSlot) {
+        wsSendText(client, { type: "error", code: "NOT_HOST", message: "Only the room host may modify seed/biome or start the match" });
+        return;
+      }
+      if (msg.seed64 !== undefined || msg.seed !== undefined) {
+        room.seedStr = normalizeSeed(msg.seed64 ?? msg.seed, seedNumberForWire(room.seedStr));
+      }
+      if (msg.biome !== undefined) {
+        room.biome = normalizeBiome(msg.biome);
+      }
+      const peerSlots = Array.from(room.slots.keys()).sort((a, b) => a - b);
       for (const peer of room.slots.values()) {
-        wsSendText(peer, { type: "start_match", room: room.code, seed, peers: room.slots.size });
+        wsSendText(peer, {
+          type: "start_match",
+          room: room.code,
+          hostSlot: room.hostSlot,
+          seed: seedNumberForWire(room.seedStr),
+          seed64: room.seedStr,
+          biome: room.biome,
+          maxPlayers: MAX_PLAYERS,
+          peers: room.slots.size,
+          peerSlots,
+        });
+      }
+    } else if (msg.type === "set_world") {
+      if (!client.roomCode) return;
+      const room = rooms.get(client.roomCode);
+      if (!room) return;
+      if (client.slot !== room.hostSlot) {
+        wsSendText(client, { type: "error", code: "NOT_HOST", message: "Only the room host may change room seed or biome" });
+        return;
+      }
+      if (msg.seed64 !== undefined || msg.seed !== undefined) {
+        room.seedStr = normalizeSeed(msg.seed64 ?? msg.seed, seedNumberForWire(room.seedStr));
+      }
+      if (msg.biome !== undefined) {
+        room.biome = normalizeBiome(msg.biome);
+      }
+      for (const peer of room.slots.values()) {
+        wsSendText(peer, {
+          type: "world_updated",
+          room: room.code,
+          seed: seedNumberForWire(room.seedStr),
+          seed64: room.seedStr,
+          biome: room.biome,
+        });
       }
     }
   }
@@ -498,22 +579,26 @@ export function createLobbyServer(options = {}) {
       const hasNaniteRaster = hasFile(v8Files[1]);
       const hasNaniteShade = hasFile(v8Files[2]);
       const hasNaniteTsr = hasFile(v8Files[3]);
+      const hasPcgScatter = hasFile("pcg_scatter.slang.wgsl");
       const v5Ready = v4Ready && hasParticles;
       const v6Ready = v5Ready && hasRtSdf;
       const v8Ready = v6Ready && hasNaniteCull && hasNaniteRaster && hasNaniteShade && hasNaniteTsr;
+      const w10Ready = v8Ready && hasPcgScatter;
       const files = v4Ready
         ? [
             ...v4Files,
             ...(hasParticles ? ["gpu_particles.slang.wgsl"] : []),
             ...(hasRtSdf ? ["rt_sdf_trace.slang.wgsl"] : []),
             ...(v8Ready ? v8Files : []),
+            ...(w10Ready ? ["pcg_scatter.slang.wgsl"] : []),
           ]
         : [];
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       res.end(JSON.stringify({
-        v4Ready, v5Ready, v6Ready, v8Ready,
+        v4Ready, v5Ready, v6Ready, v8Ready, w10Ready,
         hasParticles, hasRtSdf,
         hasNaniteCull, hasNaniteRaster, hasNaniteShade, hasNaniteTsr,
+        hasPcgScatter,
         files,
       }));
       return;

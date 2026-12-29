@@ -144,6 +144,15 @@ test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
     assert(r1.has_cam_dist && r1.has_cam_yaw && r1.has_cam_pitch && r1.cam_dist == 32.5f32 && r1.cam_yaw_deg == -25.0f32 && r1.cam_pitch_deg == 18.5f32)
     let r2 = pora_cli.parse_render_args(["--biome=sunken_mire", "--quality=competitive_esports", "--level=out/lvl.json", "--ticks=15"])
     assert(r2.biome == "sunken_mire" && r2.preset == "competitive_esports" && r2.level_path == "out/lvl.json" && r2.ticks == 15u64)
+
+    // Wave 10 CLI flags: --seed <u64>, --asset-pack <path.ppak>, --players 1..4, --location obsidian_catacombs
+    let r3 = pora_cli.parse_render_args(["--location", "obsidian_catacombs", "--seed", "9999999999", "--asset-pack", "out/prop.ppak"])
+    assert(r3.biome == "obsidian_catacombs" && r3.has_seed && r3.seed == 9999999999u64 && r3.asset_pack == "out/prop.ppak")
+    let p3 = pora_cli.parse_play_args(["--location=obsidian_catacombs", "--seed=9876543210", "--asset-pack=out/hero.ppak", "--players=4"])
+    assert(p3.biome == "obsidian_catacombs" && p3.seed_override == 9876543210u64 && p3.asset_pack == "out/hero.ppak" && p3.player_count == 4u8)
+    let z3 = pora_cli.parse_zoom_audit_args(["--location=obsidian_catacombs", "--seed=424242", "--asset-pack=out/z.ppak"])
+    assert(z3.biome == "obsidian_catacombs" && z3.seed == 424242u64 && z3.asset_pack == "out/z.ppak")
+    assert(pora_cli.parse_location_any("obsidian_catacombs") == .Some(pora_math.BIOME_OBSIDIAN_CATACOMBS))
 }
 
 test "net_inspect_verifies_zero_desync_checksum_match_under_jitter_and_loss" {
@@ -189,7 +198,7 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_20_tools_and_persi
             assert(lines.len() == 14u64)
             assert(lines[0].contains("\"protocolVersion\":\"2025-03-26\""))
             assert(lines[0].contains("\"version\":\"0.9.0\""))
-            // All 20 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5 + 3 Wave 7 + 1 Wave 8 + 2 Wave 9)
+            // All 21 MCP tools listed (7 original + 4 Wave 4 + 3 Wave 5 + 3 Wave 7 + 1 Wave 8 + 2 Wave 9 + 1 Wave 10)
             assert(lines[1].contains("\"pora_scene_lint\""))
             assert(lines[1].contains("\"pora_streaming_stats\""))
             assert(lines[1].contains("\"pora_perf_report\""))
@@ -205,6 +214,7 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_20_tools_and_persi
             assert(lines[1].contains("\"pora_zoom_audit\""))
             assert(lines[1].contains("\"pora_arpg_inspect\""))
             assert(lines[1].contains("\"pora_arpg_action\""))
+            assert(lines[1].contains("\"pora_import_glb\""))
             // Spatial query tool call succeeded
             assert(lines[2].contains("\"id\":3") && lines[2].contains("\"ok\":true") && lines[2].contains("destructible"))
             // Persistent scene mutation -> push 1 -> push 2 -> undo restores BloodEclipse + cover mask 3!
@@ -222,8 +232,8 @@ test "streaming_mcp_stdio_handles_multi_request_session_lists_20_tools_and_persi
             assert(lines[10].contains("\"id\":11") && lines[10].contains("level_spec") && lines[10].contains("sunken_mire") && lines[10].contains("crypt_lantern"))
             // Wave 7: unified undo removes the spawned crypt_lantern cleanly
             assert(lines[11].contains("\"id\":12") && lines[11].contains("undone\\\":true") && lines[11].contains("placement_count\\\":0"))
-            // Wave 9: persistent ARPG inspect + swap_weapon action
-            assert(lines[12].contains("\"id\":13") && lines[12].contains("ashen_highlands") && lines[12].contains("greatsword"))
+            // Wave 9/10: persistent ARPG inspect (with top-level boss object) + swap_weapon action
+            assert(lines[12].contains("\"id\":13") && lines[12].contains("ashen_highlands") && lines[12].contains("greatsword") && lines[12].contains("boss\\\":{"))
             assert(lines[13].contains("\"id\":14") && lines[13].contains("swap_weapon") && lines[13].contains("hammer"))
         }
     }

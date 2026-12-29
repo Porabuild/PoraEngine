@@ -67,8 +67,37 @@
       display: flex; flex-direction: column; gap: 8px; width: 292px;
     }
     #hud {
-      display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 6px;
+      display: flex; flex-direction: column; gap: 4px; padding: 6px; border-radius: 6px;
     }
+    #party-frames {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px;
+    }
+    .party-card {
+      display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 4px;
+      background: rgba(10, 8, 12, 0.65); border: 1px solid rgba(139, 106, 59, 0.30);
+      opacity: 0.45; transition: opacity 0.14s ease, border-color 0.14s ease;
+    }
+    .party-card.active { opacity: 1; border-color: rgba(195, 145, 70, 0.58); }
+    .party-card.local { border-color: var(--bronze-bright); box-shadow: inset 0 0 8px rgba(212, 167, 92, 0.16); }
+    .party-card.downed { border-color: #ef4444; animation: pulseWarn 0.9s ease-in-out infinite alternate; }
+    .party-crest {
+      width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center;
+      font-family: var(--font-display); font-size: 9px; font-weight: 700;
+      color: #f4d69f; background: radial-gradient(circle at 35% 30%, #2d2530, #100e14);
+      border: 1px solid var(--bronze-bright);
+    }
+    .party-meta { flex: 1; min-width: 0; }
+    .party-row { display: flex; justify-content: space-between; font-size: 9.5px; margin-bottom: 2px; gap: 4px; }
+    .party-name { font-family: var(--font-display); letter-spacing: 0.04em; font-size: 9px; color: #efe4cf; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .party-hp-txt { font-size: 9px; color: #d8d0c3; font-variant-numeric: tabular-nums; }
+    .seed-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 7px; border-radius: 4px; font-size: 10px;
+      color: #d8c39b; font-variant-numeric: tabular-nums;
+      background: rgba(14, 11, 14, 0.78); border: 1px solid rgba(139, 106, 59, 0.42);
+    }
+    .seed-chip strong { color: #f6e1b8; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 10px; }
     .ally-crest {
       width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0;
       display: flex; align-items: center; justify-content: center;
@@ -185,6 +214,45 @@
     #boss-hp-bar.hit .boss-trough {
       border-color: #f97316;
       box-shadow: inset 0 2px 7px rgba(0, 0, 0, 0.85), 0 0 18px rgba(239, 68, 68, 0.85);
+    }
+    #boss-phase-badge {
+      font-family: var(--font-display); font-size: 9px; font-weight: 700;
+      letter-spacing: 0.12em; padding: 1px 6px; border-radius: 3px;
+      color: #fde68a; background: rgba(120, 53, 15, 0.55);
+      border: 1px solid rgba(217, 168, 87, 0.65); text-transform: uppercase;
+    }
+    #boss-hp-txt {
+      position: absolute; inset: 0; z-index: 4;
+      display: flex; align-items: center; justify-content: center;
+      font-family: ui-monospace, SFMono-Regular, monospace; font-size: 10px; font-weight: 700;
+      color: #fff6e0; text-shadow: 0 1px 3px #000, 0 0 6px rgba(0, 0, 0, 0.9);
+      letter-spacing: 0.04em; font-variant-numeric: tabular-nums;
+    }
+    #boss-hp-bar.enraged #boss-hp-fill {
+      background: linear-gradient(180deg, #ff5436 0%, #b91c1c 28%, #7f1d1d 70%, #3b040c 100%);
+      animation: enragedPulse 1.1s ease-in-out infinite alternate;
+    }
+    #boss-hp-bar.enraged #boss-phase-badge {
+      color: #fecaca; background: rgba(153, 27, 27, 0.78); border-color: #f87171;
+    }
+    #boss-hp-bar.cataclysm #boss-hp-fill {
+      background: linear-gradient(180deg, #ff9966 0%, #ef4444 22%, #9333ea 68%, #2e063f 100%);
+      animation: enragedPulse 0.65s ease-in-out infinite alternate;
+    }
+    #boss-hp-bar.cataclysm #boss-phase-badge {
+      color: #f5d0fe; background: rgba(107, 33, 168, 0.85); border-color: #e879f9;
+    }
+    #boss-hp-bar.slam-warn .boss-trough {
+      border-color: #fde047;
+      box-shadow: inset 0 2px 7px rgba(0, 0, 0, 0.8), 0 0 22px rgba(250, 204, 21, 0.9);
+    }
+    #boss-hp-bar.slam-warn #boss-hp-fill::after {
+      background: linear-gradient(105deg, transparent 0%, rgba(254, 240, 138, 0.48) 46%, rgba(251, 146, 60, 0.62) 54%, transparent 66%);
+      animation: moltenSheen 0.8s linear infinite;
+    }
+    @keyframes enragedPulse {
+      from { filter: brightness(1.0); box-shadow: 0 0 12px rgba(220, 38, 38, 0.55); }
+      to { filter: brightness(1.22); box-shadow: 0 0 24px rgba(248, 113, 113, 0.95); }
     }
     #boss-hp-fill {
       position: relative; height: 100%; width: 100%;
@@ -654,18 +722,40 @@
 <body>
   <canvas id="viewport"></canvas>
 
-  <!-- Top-Left: Party Ally Status & Zero-Desync Co-Op Panel -->
+  <!-- Top-Left: 4-Player Party Frames & Zero-Desync Co-Op Panel -->
   <div id="hud-top-left" class="pora-hud-root">
     <div id="hud" class="bezel">
-      <div class="ally-crest">P2</div>
-      <div class="ally-meta">
-        <div class="ally-row">
-          <span class="ally-name">Oathsworn Ally</span>
-          <span id="h-ally-hp">100%</span>
+      <div id="party-frames" class="pora-hud-root" aria-label="Party Frames">
+        <div class="party-card active local" data-slot="0">
+          <div class="party-crest">P1</div>
+          <div class="party-meta">
+            <div class="party-row"><span class="party-name">Hero</span><span id="p0-hp-txt" class="party-hp-txt">100%</span></div>
+            <div class="ally-bar-bg"><div id="p0-hp-fill" class="ally-bar-fill"></div></div>
+          </div>
         </div>
-        <div class="ally-bar-bg"><div id="h-ally-fill" class="ally-bar-fill"></div></div>
-        <div id="ally-downed-alert">Ally Downed &mdash; Press Space to Revive</div>
+        <div class="party-card" data-slot="1">
+          <div class="party-crest">P2</div>
+          <div class="party-meta">
+            <div class="party-row"><span class="party-name">Ally II</span><span id="p1-hp-txt" class="party-hp-txt">&mdash;</span></div>
+            <div class="ally-bar-bg"><div id="p1-hp-fill" class="ally-bar-fill" style="width:0%"></div></div>
+          </div>
+        </div>
+        <div class="party-card" data-slot="2">
+          <div class="party-crest">P3</div>
+          <div class="party-meta">
+            <div class="party-row"><span class="party-name">Ally III</span><span id="p2-hp-txt" class="party-hp-txt">&mdash;</span></div>
+            <div class="ally-bar-bg"><div id="p2-hp-fill" class="ally-bar-fill" style="width:0%"></div></div>
+          </div>
+        </div>
+        <div class="party-card" data-slot="3">
+          <div class="party-crest">P4</div>
+          <div class="party-meta">
+            <div class="party-row"><span class="party-name">Ally IV</span><span id="p3-hp-txt" class="party-hp-txt">&mdash;</span></div>
+            <div class="ally-bar-bg"><div id="p3-hp-fill" class="ally-bar-fill" style="width:0%"></div></div>
+          </div>
+        </div>
       </div>
+      <div id="ally-downed-alert">Ally Downed &mdash; Press Space to Revive</div>
     </div>
 
     <div id="coop-panel" class="bezel pora-hud-root">
@@ -687,7 +777,7 @@
           </div>
         </div>
         <div class="net-metrics">
-          <div class="metric-box"><div class="metric-k">Peers / Link</div><div id="m-transport" class="metric-v">1/2 &middot; WS</div></div>
+          <div class="metric-box"><div class="metric-k">Peers / Link</div><div id="m-transport" class="metric-v">1/4 &middot; WS</div></div>
           <div class="metric-box"><div class="metric-k">RTT / Jitter</div><div id="m-rtt" class="metric-v">0 ms / 0 ms</div></div>
           <div class="metric-box"><div class="metric-k">Rollbacks / Loss</div><div id="m-rollbacks" class="metric-v">0 &middot; 0.0%</div></div>
           <div class="metric-box"><div class="metric-k">Desync / Tick</div><div id="m-tick" class="metric-v">0 &middot; 0 (0)</div></div>
@@ -727,10 +817,11 @@
     </defs>
   </svg>
 
-  <!-- Top-Center: Ornate Gothic World Boss Health Bar (auto-shown when Boss mesh 14 is alive) -->
+  <!-- Top-Center: Ornate Gothic World Boss Health Bar (authoritative ArpgHudSnapshot[35..38]) -->
   <div id="boss-hp-bar" class="pora-hud-root" role="status" aria-live="polite">
     <div class="boss-header">
       <span id="boss-name">BRIMSTONE COLOSSUS &mdash; ASHEN LORD</span>
+      <span id="boss-phase-badge">PHASE I</span>
       <span id="boss-sub">WORLD BOSS &middot; ACTIVE</span>
     </div>
     <div class="boss-bar-assembly">
@@ -742,9 +833,10 @@
       </svg>
       <div class="boss-trough">
         <div id="boss-hp-fill"></div>
-        <span class="boss-filigree-notch" style="left:25%"></span>
+        <span id="boss-hp-txt">1200 / 1200</span>
+        <span class="boss-filigree-notch" style="left:20%"></span>
         <span class="boss-filigree-notch" style="left:50%"></span>
-        <span class="boss-filigree-notch" style="left:75%"></span>
+        <span class="boss-filigree-notch" style="left:80%"></span>
       </div>
       <svg class="boss-endcap right" viewBox="0 0 28 28" aria-hidden="true">
         <polygon points="14,1 27,14 14,27 1,14" fill="url(#g-iron)" stroke="url(#g-bronze)" stroke-width="1.8"/>
@@ -763,6 +855,11 @@
         <span class="seg-label">Realm</span>
         <button type="button" class="seg-btn active" data-biome="0">Ashen Highlands</button>
         <button type="button" class="seg-btn" data-biome="1">Sunken Obsidian Mire</button>
+        <button type="button" class="seg-btn" data-biome="2">Obsidian Catacombs</button>
+      </div>
+      <div id="seed-controls" class="seg-group bezel" role="group" aria-label="World Seed">
+        <span class="seed-chip">SEED <strong id="h-seed">2026</strong></span>
+        <button id="btn-reroll-seed" type="button" class="g-btn subtle">Reroll Seed</button>
       </div>
       <div id="preset-toggle" class="seg-group bezel" role="group" aria-label="Quality">
         <span class="seg-label">Quality</span>
