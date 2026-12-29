@@ -42,9 +42,22 @@ pub fn WindParams.sunken_mire() -> WindParams {
     }
 }
 
+pub fn WindParams.obsidian_catacombs() -> WindParams {
+    WindParams {
+        dir_x: 0.45f32,
+        dir_z: 0.89f32,
+        base_speed: 0.9f32,
+        gust_strength: 0.7f32,
+        gust_freq: 0.85f32,
+        turbulence: 0.25f32,
+    }
+}
+
 pub fn WindParams.for_biome(biome_id: u32) -> WindParams {
     if biome_id == pora_math.BIOME_SUNKEN_MIRE {
         WindParams.sunken_mire()
+    } else if biome_id == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+        WindParams.obsidian_catacombs()
     } else {
         WindParams.ashen_highlands()
     }
@@ -71,6 +84,7 @@ pub struct FoliageField {
     pub wind: WindParams
     pub time_s: f32
     pub biome_id: u32
+    pub world_seed: u64
 }
 
 pub fn FoliageField.new(cap: u64, wind: WindParams) -> FoliageField {
@@ -79,6 +93,7 @@ pub fn FoliageField.new(cap: u64, wind: WindParams) -> FoliageField {
         wind,
         time_s: 0.0f32,
         biome_id: pora_math.BIOME_ASHEN_HIGHLANDS,
+        world_seed: pora_math.W10_DEFAULT_WORLD_SEED,
     }
 }
 
@@ -88,6 +103,7 @@ pub fn FoliageField.new_for_biome(biome_id: u32, cap: u64) -> FoliageField {
         wind: WindParams.for_biome(biome_id),
         time_s: 0.0f32,
         biome_id,
+        world_seed: pora_math.W10_DEFAULT_WORLD_SEED,
     }
 }
 
@@ -121,12 +137,13 @@ pub fn FoliageField.add_tuft(
     })
 }
 
-/// Deterministically populates wind-swept highland grass or wetland reed tufts strictly grounded
-/// on `pora_math.terrain_height(biome_id, x, z)` (defaults smoothly to `W9_FOLIAGE_TUFT_COUNT = 64`).
-pub fn FoliageField.spawn_terrain_tufts(
+/// Deterministically populates wind-swept grass, wetland reeds, or cavern lichen tufts strictly
+/// grounded on `pora_math.terrain_height_seeded(biome_id, world_seed, x, z)`.
+pub fn FoliageField.spawn_terrain_tufts_seeded(
     mut f: FoliageField,
     biome_id: u32,
-    seed: u64,
+    world_seed: u64,
+    scatter_seed: u64,
     count: u32,
     center_x: f32,
     center_z: f32,
@@ -134,12 +151,14 @@ pub fn FoliageField.spawn_terrain_tufts(
     outer_radius: f32,
 ) {
     f.biome_id = biome_id
+    f.world_seed = if world_seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { world_seed }
     f.wind = WindParams.for_biome(biome_id)
-    let rng = pora_math.Rng.new(seed)
+    let rng = pora_math.Rng.new(scatter_seed)
     let r_in = std.f32.max(1.5f32, inner_radius)
     let r_out = std.f32.max(r_in + 1.0f32, outer_radius)
     let wl = pora_math.terrain_water_level(biome_id)
     let is_mire = biome_id == pora_math.BIOME_SUNKEN_MIRE
+    let is_cat = biome_id == pora_math.BIOME_OBSIDIAN_CATACOMBS
 
     let placed: u32 = 0u32
     let attempts: u32 = 0u32
@@ -151,13 +170,14 @@ pub fn FoliageField.spawn_terrain_tufts(
         let (sn, cs) = std.f32.sin_cos(ang)
         let x = center_x + cs * rad
         let z = center_z + sn * rad
-        let y = pora_math.terrain_height(biome_id, x, z)
+        let y = pora_math.terrain_height_seeded(biome_id, f.world_seed, x, z)
         let depth = wl - y
-        // Highlands grass stays on dry ground; Mire reeds thrive on mossy banks & shallow water!
-        if !is_mire && depth > 0.15f32 { continue }
-        if is_mire && depth > 0.55f32 { continue }
+        if !is_mire && !is_cat && depth > 0.15f32 { continue }
+        if (is_mire || is_cat) && depth > 0.55f32 { continue }
 
-        let h = if is_mire { rng.range_f32(0.65f32, 1.45f32) } else { rng.range_f32(0.38f32, 0.96f32) }
+        let h = if is_mire { rng.range_f32(0.65f32, 1.45f32) }
+            else if is_cat { rng.range_f32(0.32f32, 0.78f32) }
+            else { rng.range_f32(0.38f32, 0.96f32) }
         let w = if is_mire { rng.range_f32(0.07f32, 0.14f32) } else { rng.range_f32(0.06f32, 0.13f32) }
         let yaw = rng.range_f32(0.0f32, std.f32.TAU)
         let k = if is_mire { rng.range_f32(12.0f32, 24.0f32) } else { rng.range_f32(18.0f32, 34.0f32) }
@@ -166,20 +186,70 @@ pub fn FoliageField.spawn_terrain_tufts(
         f.add_tuft(pora_math.Vec3.new(x, y, z), h, w, yaw, k, phase, tint)
         placed += 1u32
     }
-    // Guarantee requested count even on steep/flooded pockets by grounding remaining samples directly
     while placed < count {
         let ang = rng.range_f32(0.0f32, std.f32.TAU)
         let rad = rng.range_f32(r_in, r_out)
         let (sn, cs) = std.f32.sin_cos(ang)
         let x = center_x + cs * rad
         let z = center_z + sn * rad
-        let y = pora_math.terrain_height(biome_id, x, z)
+        let y = pora_math.terrain_height_seeded(biome_id, f.world_seed, x, z)
         f.add_tuft(pora_math.Vec3.new(x, y, z), 0.55f32, 0.09f32, ang, 22.0f32, ang, 0.5f32)
         placed += 1u32
     }
 }
 
-/// Zero-alloc regrounding of existing tufts onto a new biome's terrain heightfield on location swap.
+/// Default-world-seed (`2026`) wrapper preserving Wave 9 callers until Phase 10.5 integration.
+pub fn FoliageField.spawn_terrain_tufts(
+    mut f: FoliageField,
+    biome_id: u32,
+    seed: u64,
+    count: u32,
+    center_x: f32,
+    center_z: f32,
+    inner_radius: f32,
+    outer_radius: f32,
+) {
+    f.spawn_terrain_tufts_seeded(biome_id, pora_math.W10_DEFAULT_WORLD_SEED, seed, count, center_x, center_z, inner_radius, outer_radius)
+}
+
+/// Zero-alloc regrounding of existing tufts onto a biome & `world_seed` heightfield on swap/reroll.
+pub fn FoliageField.reground_for_biome_seeded(
+    mut f: FoliageField,
+    biome_id: u32,
+    world_seed: u64,
+    center_x: f32,
+    center_z: f32,
+    inner_radius: f32,
+    outer_radius: f32,
+    scatter_seed: u64,
+) {
+    f.biome_id = biome_id
+    f.world_seed = if world_seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { world_seed }
+    f.wind = WindParams.for_biome(biome_id)
+    let rng = pora_math.Rng.new(scatter_seed ^ biome_id.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
+    let r_in = std.f32.max(1.5f32, inner_radius)
+    let r_out = std.f32.max(r_in + 1.0f32, outer_radius)
+    let is_mire = biome_id == pora_math.BIOME_SUNKEN_MIRE
+    let is_cat = biome_id == pora_math.BIOME_OBSIDIAN_CATACOMBS
+    for i in 0..f.tufts.len() {
+        let ang = rng.range_f32(0.0f32, std.f32.TAU)
+        let rad = rng.range_f32(r_in, r_out)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let x = center_x + cs * rad
+        let z = center_z + sn * rad
+        let y = pora_math.terrain_height_seeded(biome_id, f.world_seed, x, z)
+        f.tufts[i].base_pos = pora_math.Vec3.new(x, y, z)
+        f.tufts[i].height_m = if is_mire { rng.range_f32(0.65f32, 1.45f32) }
+            else if is_cat { rng.range_f32(0.32f32, 0.78f32) }
+            else { rng.range_f32(0.38f32, 0.96f32) }
+        f.tufts[i].bend_x = 0.0f32
+        f.tufts[i].bend_z = 0.0f32
+        f.tufts[i].vel_x = 0.0f32
+        f.tufts[i].vel_z = 0.0f32
+    }
+}
+
+/// Default-world-seed (`2026`) wrapper preserving Wave 9 callers until Phase 10.5 integration.
 pub fn FoliageField.reground_for_biome(
     mut f: FoliageField,
     biome_id: u32,
@@ -189,26 +259,7 @@ pub fn FoliageField.reground_for_biome(
     outer_radius: f32,
     seed: u64,
 ) {
-    f.biome_id = biome_id
-    f.wind = WindParams.for_biome(biome_id)
-    let rng = pora_math.Rng.new(seed ^ biome_id.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
-    let r_in = std.f32.max(1.5f32, inner_radius)
-    let r_out = std.f32.max(r_in + 1.0f32, outer_radius)
-    let is_mire = biome_id == pora_math.BIOME_SUNKEN_MIRE
-    for i in 0..f.tufts.len() {
-        let ang = rng.range_f32(0.0f32, std.f32.TAU)
-        let rad = rng.range_f32(r_in, r_out)
-        let (sn, cs) = std.f32.sin_cos(ang)
-        let x = center_x + cs * rad
-        let z = center_z + sn * rad
-        let y = pora_math.terrain_height(biome_id, x, z)
-        f.tufts[i].base_pos = pora_math.Vec3.new(x, y, z)
-        f.tufts[i].height_m = if is_mire { rng.range_f32(0.65f32, 1.45f32) } else { rng.range_f32(0.38f32, 0.96f32) }
-        f.tufts[i].bend_x = 0.0f32
-        f.tufts[i].bend_z = 0.0f32
-        f.tufts[i].vel_x = 0.0f32
-        f.tufts[i].vel_z = 0.0f32
-    }
+    f.reground_for_biome_seeded(biome_id, pora_math.W10_DEFAULT_WORLD_SEED, center_x, center_z, inner_radius, outer_radius, seed)
 }
 
 /// Applies zero-alloc radial trample bend as heroes or enemies sprint through foliage.
@@ -389,7 +440,13 @@ pub fn FoliageField.pack_draw_instances(
         let mid_x = t.base_pos.x + t.bend_x * 0.45f32
         let mid_y = t.base_pos.y + t.height_m * 0.48f32
         let mid_z = t.base_pos.z + t.bend_z * 0.45f32
-        let (r, g, b) = if is_mire {
+        let (r, g, b) = if f.biome_id == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+            (
+                std.f32.lerp(0.10f32, 0.22f32, t.char_tint),
+                std.f32.lerp(0.08f32, 0.16f32, t.char_tint),
+                std.f32.lerp(0.18f32, 0.34f32, t.char_tint),
+            )
+        } else if is_mire {
             (
                 std.f32.lerp(0.08f32, 0.16f32, t.char_tint),
                 std.f32.lerp(0.24f32, 0.38f32, t.char_tint),

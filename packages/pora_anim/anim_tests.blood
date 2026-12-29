@@ -211,3 +211,25 @@ test "w9_batch_actor_anim_16_and_12_joint_zero_alloc_deterministic" {
     let h2 = pora_anim.fnv1a_bone_mats_bits(bones.view_of(), total.to_u64())
     assert h1 == h2 && h1 != 0u64
 }
+
+test "w10_seeded_3biome_terrain_foot_ik_under_5mm" {
+    let hero = pora_anim.Skeleton.wave9_hero()
+    let pose = pora_anim.SkeletonPose.new(hero)
+    let seeds: [u64; 2] = [pora_math.W10_DEFAULT_WORLD_SEED, 9001u64]
+    let xs: [f32; 4] = [0.0f32, 16.0f32, -48.0f32, 84.0f32]
+    let zs: [f32; 4] = [0.0f32, -24.0f32, 52.0f32, -76.0f32]
+
+    for si in 0u64..2u64 {
+        let ws = seeds[si]
+        for biome in 0u32..3u32 {
+            for pi in 0u64..4u64 {
+                pose.reset_to_bind(hero)
+                let rep = pora_anim.solve_terrain_foot_ik_seeded(
+                    hero, mut pose, biome, ws, xs[pi], zs[pi], 0.45f32, 1.05f32, 0.0f32, 0.0f32,
+                )
+                assert std.f32.is_finite(rep.left_foot_world_y) && std.f32.is_finite(rep.right_foot_world_y)
+                assert rep.max_foot_ground_err_m < 0.005f32
+            }
+        }
+    }
+}

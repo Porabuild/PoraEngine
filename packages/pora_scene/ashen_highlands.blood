@@ -1,5 +1,5 @@
-/// Wave 9 Location 1 — Ashen Highlands (`512m × 512m` Open-World Mountain Valley).
-/// Grounded strictly on frozen `pora_math.terrain_height(BIOME_ASHEN_HIGHLANDS, x, z)`.
+/// Wave 10 Location 1 — Ashen Highlands (`512m × 512m` Open-World Mountain Valley).
+/// Grounded strictly on frozen `pora_math.terrain_height_seeded(BIOME_ASHEN_HIGHLANDS, seed, x, z)`.
 /// Uses ONLY Wave 9 frozen `pora_rhi.W9_MESH_ID_*` and `pora_rhi.NB_MAT_*` slots:
 ///   - `8×8 = 64` seamless terrain chunks (`W9_MESH_ID_TERRAIN_HIGHLANDS_CORE = 0`, `64m × 64m`)
 ///   - `16` sweeping outer mountain ridge chunks (`W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER = 1`)
@@ -46,16 +46,21 @@ priv fn highlands_creek_center_x(z: f32) -> f32 {
     -32.0f32 + 22.0f32 * std.f32.sin(z * 0.019f32 + 0.5f32) + 7.0f32 * std.f32.cos(z * 0.053f32)
 }
 
-/// Builds the complete `512m × 512m` Ashen Highlands prop, terrain-chunk, landmark & light tables.
-pub fn build_ashen_highlands_props(
+/// Populates the complete `512m × 512m` Ashen Highlands prop, terrain-chunk, landmark & light tables
+/// completely in-place (zero heap allocs when destination `Vec`s are pre-reserved).
+pub fn build_ashen_highlands_props_into(
     seed: u64,
-) -> (Vec<LocationPropPlacement>, pora_math.Vec3, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, u32) {
+    mut props: Vec<LocationPropPlacement>,
+    mut campfires: Vec<pora_math.Vec3>,
+    mut landmarks: Vec<pora_math.Vec3>,
+    mut covers: Vec<pora_math.Vec3>,
+) -> (pora_math.Vec3, u32) {
     let biome = pora_math.BIOME_ASHEN_HIGHLANDS
     let wl = pora_math.terrain_water_level(biome)
-    let props = Vec.with_capacity<LocationPropPlacement>(320u64)
-    let campfires = Vec.with_capacity<pora_math.Vec3>(4u64)
-    let landmarks = Vec.with_capacity<pora_math.Vec3>(16u64)
-    let covers = Vec.with_capacity<pora_math.Vec3>(16u64)
+    props.clear()
+    campfires.clear()
+    landmarks.clear()
+    covers.clear()
     let skyline_cnt: u32 = 0u32
 
     // 1. Single seamless full-basin Nanite core terrain mesh covering `[-256m, +256m]^2`
@@ -94,7 +99,7 @@ pub fn build_ashen_highlands_props(
     for ci in 0u64..6u64 {
         let fx = cf_xs[ci]
         let fz = cf_zs[ci]
-        let fy = pora_math.terrain_height(biome, fx, fz)
+        let fy = pora_math.terrain_height_seeded(biome, seed, fx, fz)
         let sy = 1.15f32
         let is_courtyard = ci < 4u64
         props.push(make_loc_prop(
@@ -115,7 +120,7 @@ pub fn build_ashen_highlands_props(
     //    + 5 additional eroded viaduct arches along the winding mountain creek
     let vx_hero = -18.5f32
     let vz_hero = -24.0f32
-    let vy_hero = pora_math.terrain_height(biome, vx_hero, vz_hero)
+    let vy_hero = pora_math.terrain_height_seeded(biome, seed, vx_hero, vz_hero)
     let v_span_y = 12.5f32
     props.push(make_loc_prop(
         vx_hero, vy_hero + v_span_y * 0.42f32 - 0.8f32, vz_hero,
@@ -133,7 +138,7 @@ pub fn build_ashen_highlands_props(
         let ax_next = highlands_creek_center_x(az + 4.0f32)
         // Orient arch span perpendicular to creek tangent
         let creek_yaw = std.f32.atan2(ax_next - ax, 4.0f32)
-        let ay = pora_math.terrain_height(biome, ax, az)
+        let ay = pora_math.terrain_height_seeded(biome, seed, ax, az)
         let span_y = 14.5f32
         props.push(make_loc_prop(
             ax, ay + span_y * 0.42f32 - 0.8f32, az,
@@ -153,7 +158,7 @@ pub fn build_ashen_highlands_props(
         let (sn, cs) = std.f32.sin_cos(ang)
         let x = cs * rad
         let z = sn * rad
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sx = rng.range_f32(10.0f32, 22.0f32)
         let sy = rng.range_f32(12.0f32, 28.0f32)
         let sz = rng.range_f32(8.0f32, 18.0f32)
@@ -173,7 +178,7 @@ pub fn build_ashen_highlands_props(
     for fbi in 0u64..6u64 {
         let bx = fb_xs[fbi]
         let bz = fb_zs[fbi]
-        let by = pora_math.terrain_height(biome, bx, bz)
+        let by = pora_math.terrain_height_seeded(biome, seed, bx, bz)
         let bsx = 2.8f32 + (fbi % 3u64).to_f32() * 0.9f32
         let bsy = 1.55f32 + (fbi % 2u64).to_f32() * 0.75f32
         let bsz = 2.5f32 + ((fbi + 1u64) % 3u64).to_f32() * 0.8f32
@@ -202,7 +207,7 @@ pub fn build_ashen_highlands_props(
             x0
         }
         let z = if ci == 0u32 { -11.0f32 } else { z0 }
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sx = rng.range_f32(2.6f32, 5.2f32)
         let sy = rng.range_f32(1.4f32, 3.0f32)
         let sz = rng.range_f32(2.2f32, 4.8f32)
@@ -223,7 +228,7 @@ pub fn build_ashen_highlands_props(
         let z = rng.range_f32(-210.0f32, 210.0f32)
         if std.f32.sqrt(x * x + z * z) < 18.0f32 { continue }
         if std.f32.abs(x) < 6.5f32 && z > 4.0f32 && z < 26.0f32 { continue }
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sx = rng.range_f32(2.4f32, 5.8f32)
         let sy = rng.range_f32(1.4f32, 3.6f32)
         let sz = rng.range_f32(2.2f32, 5.2f32)
@@ -243,7 +248,7 @@ pub fn build_ashen_highlands_props(
     for fpi in 0u64..8u64 {
         let px = fp_xs[fpi]
         let pz = fp_zs[fpi]
-        let py = pora_math.terrain_height(biome, px, pz)
+        let py = pora_math.terrain_height_seeded(biome, seed, px, pz)
         if py >= wl + 0.25f32 {
             let psy = 10.5f32 + (fpi % 4u64).to_f32() * 1.45f32
             let psw = psy * 0.46f32
@@ -266,9 +271,9 @@ pub fn build_ashen_highlands_props(
         let z = rng.range_f32(-215.0f32, 215.0f32)
         if std.f32.sqrt(x * x + z * z) < 16.0f32 { continue }
         if std.f32.abs(x) < 7.0f32 && z > 4.0f32 && z < 28.0f32 { continue }
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         if y < wl + 0.35f32 { continue }
-        let n = pora_math.terrain_normal(biome, x, z)
+        let n = pora_math.terrain_normal_seeded(biome, seed, x, z)
         if n.y < 0.68f32 { continue }
         let sy = rng.range_f32(7.5f32, 15.5f32)
         let sw = sy * rng.range_f32(0.40f32, 0.56f32)
@@ -288,7 +293,7 @@ pub fn build_ashen_highlands_props(
     for tpi in 0u64..6u64 {
         let px = tp_xs[tpi]
         let pz = tp_zs[tpi]
-        let py = pora_math.terrain_height(biome, px, pz)
+        let py = pora_math.terrain_height_seeded(biome, seed, px, pz)
         let psy = 5.4f32 + (tpi % 2u64).to_f32() * 1.4f32
         props.push(make_loc_prop(
             px, py + psy * 0.46f32 - 0.30f32, pz,
@@ -309,7 +314,7 @@ pub fn build_ashen_highlands_props(
         if std.f32.abs(x0) < 6.5f32 && z0 > 4.0f32 && z0 < 26.0f32 { continue }
         let x = x0
         let z = z0
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sy = rng.range_f32(3.8f32, 6.8f32)
         props.push(make_loc_prop(
             x, y + sy * 0.46f32 - 0.30f32, z,
@@ -321,7 +326,7 @@ pub fn build_ashen_highlands_props(
     }
 
     // 10. Dynamic swaying highland grass anchor driven by `pora_physics.FoliageField`
-    let gy0 = pora_math.terrain_height(biome, 0.0f32, 0.0f32)
+    let gy0 = pora_math.terrain_height_seeded(biome, seed, 0.0f32, 0.0f32)
     props.push(make_loc_prop(
         0.0f32, gy0, 0.0f32,
         1.0f32, 1.0f32, 1.0f32, 0.0f32,
@@ -330,7 +335,19 @@ pub fn build_ashen_highlands_props(
         0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
     ))
 
-    let spawn = pora_math.Vec3.new(0.0f32, pora_math.terrain_height(biome, 0.0f32, 2.8f32), 2.8f32)
+    let spawn = pora_math.Vec3.new(0.0f32, pora_math.terrain_height_seeded(biome, seed, 0.0f32, 2.8f32), 2.8f32)
+    (spawn, skyline_cnt)
+}
+
+/// Builds the complete `512m × 512m` Ashen Highlands prop, terrain-chunk, landmark & light tables.
+pub fn build_ashen_highlands_props(
+    seed: u64,
+) -> (Vec<LocationPropPlacement>, pora_math.Vec3, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, u32) {
+    let props = Vec.with_capacity<LocationPropPlacement>(CATACOMBS_MAX_PROPS)
+    let campfires = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_EMITTERS)
+    let landmarks = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_LANDMARKS)
+    let covers = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_COVERS)
+    let (spawn, skyline_cnt) = build_ashen_highlands_props_into(seed, mut props, mut campfires, mut landmarks, mut covers)
     (props, spawn, campfires, landmarks, covers, skyline_cnt)
 }
 

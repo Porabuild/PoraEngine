@@ -36,15 +36,15 @@ pub fn arpg_rng_u32(mut s: CoopArpgState, bound: u32) -> u32 {
     if bound <= 1u32 { 0u32 } else { (nxt % bound.to_u64()).to_u32() }
 }
 
-/// Finds a guaranteed walkable `(x, z)` near `(target_x, target_z)` via deterministic spiral probe.
-pub fn find_walkable_near(biome_id: u32, target_x: f32, target_z: f32) -> (f32, f32) {
+/// Finds a guaranteed walkable `(x, z)` near `(target_x, target_z)` via deterministic spiral probe for `world_seed`.
+pub fn find_walkable_near_seeded(biome_id: u32, world_seed: u64, target_x: f32, target_z: f32) -> (f32, f32) {
     let cx = if std.f32.is_finite(target_x) {
         std.f32.clamp(target_x, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
     } else { 0.0f32 }
     let cz = if std.f32.is_finite(target_z) {
         std.f32.clamp(target_z, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
     } else { 0.0f32 }
-    if pora_math.terrain_is_walkable(biome_id, cx, cz) {
+    if pora_math.terrain_is_walkable_seeded(biome_id, world_seed, cx, cz) {
         return (cx, cz)
     }
     let radii: [f32; 4] = [2.5f32, 5.5f32, 9.5f32, 15.0f32]
@@ -55,12 +55,17 @@ pub fn find_walkable_near(biome_id: u32, target_x: f32, target_z: f32) -> (f32, 
             let (sn, cs) = std.f32.sin_cos(ang)
             let px = std.f32.clamp(cx + cs * rad, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
             let pz = std.f32.clamp(cz + sn * rad, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
-            if pora_math.terrain_is_walkable(biome_id, px, pz) {
+            if pora_math.terrain_is_walkable_seeded(biome_id, world_seed, px, pz) {
                 return (px, pz)
             }
         }
     }
     (0.0f32, 0.0f32)
+}
+
+/// Finds a guaranteed walkable `(x, z)` near `(target_x, target_z)` at default seed (`2026`).
+pub fn find_walkable_near(biome_id: u32, target_x: f32, target_z: f32) -> (f32, f32) {
+    find_walkable_near_seeded(biome_id, pora_math.W10_DEFAULT_WORLD_SEED, target_x, target_z)
 }
 
 /// Generates a deterministic `ArpgItem` (`visual_tier == rarity` invariant strictly enforced).
@@ -118,8 +123,8 @@ pub fn spawn_ground_loot(mut s: CoopArpgState, x: f32, z: f32, item: ArpgItem) -
     let grounded = item
     grounded.visual_tier = if grounded.rarity > 3u8 { 3u8 } else { grounded.rarity }
 
-    let (gx, gz) = find_walkable_near(s.active_biome, x, z)
-    let gy = pora_math.terrain_height(s.active_biome, gx, gz)
+    let (gx, gz) = find_walkable_near_seeded(s.active_biome, s.world_seed, x, z)
+    let gy = pora_math.terrain_height_seeded(s.active_biome, s.world_seed, gx, gz)
 
     // 1. Prefer first inactive slot
     for i in 0..32u64 {

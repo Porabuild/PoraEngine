@@ -274,8 +274,8 @@ pub fn CombatVfxSystem.reset_active_vfx(mut vfx: CombatVfxSystem) {
 /// - `AshenHighlands`: emits campfire hearth rising ember fountains + atmospheric storm-twilight ash.
 /// - `SunkenMire`: emits central bioluminescent turquoise-jade spore vortex, glowing monolith mist,
 ///   wetland rainfall curtains, and live combat shatter bursts.
-///   shrine spores, subterranean cavern ceiling rain/water-drip curtains, low flooded slate-teal mist, and
-///   live combat masonry shatter bursts.
+/// - `ObsidianCatacombs`: emits warm amber/violet sanctuary brazier embers, subterranean arcane
+///   spores, low obsidian vault mist, and live combat shatter bursts.
 pub fn CombatVfxSystem.build_gpu_emitters_for_biome(
     mut vfx: CombatVfxSystem,
     biome: BiomeKind,
@@ -283,8 +283,28 @@ pub fn CombatVfxSystem.build_gpu_emitters_for_biome(
 ) -> u32 {
     vfx.emitters.clear()
     let is_mire = biome == .SunkenMire
+    let is_cat = biome == .ObsidianCatacombs
 
-    if !is_mire {
+    if is_cat {
+        // 1. Up to 4 warm sanctuary brazier ember fountains
+        let b_cap = std.num.min(vfx.brazier_positions.len(), 4u64)
+        for i in 0..b_cap {
+            let bp = vfx.brazier_positions[i]
+            push_emitter_bounded(mut vfx.emitters, bp.x, bp.y, bp.z, 0.36f32, 34.0f32, PARTICLE_KIND_EMBER, 2.45f32, 0.42f32)
+        }
+        // 2. Subterranean bioluminescent spore & arcane ember plumes from remaining monolith/brazier anchors
+        let extra_cap = std.num.min(vfx.brazier_positions.len(), 8u64)
+        for i in 4u64..extra_cap {
+            let lp = vfx.brazier_positions[i]
+            push_emitter_bounded(mut vfx.emitters, lp.x, lp.y, lp.z, 0.42f32, 24.0f32, PARTICLE_KIND_SPARK, 1.35f32, 0.56f32)
+        }
+        // 3. Vaulted cavern drifting obsidian ash & low floor mist
+        push_emitter_bounded(mut vfx.emitters,  0.0f32, 4.4f32, -4.0f32, 16.0f32, 38.0f32, PARTICLE_KIND_SMOKE_ASH, 0.85f32, 1.15f32)
+        push_emitter_bounded(mut vfx.emitters,  0.0f32, 1.15f32, 0.0f32, 18.0f32, 30.0f32, PARTICLE_KIND_SMOKE_ASH, 0.45f32, 1.25f32)
+        if weather == .OvercastRain {
+            push_emitter_bounded(mut vfx.emitters, 0.0f32, 10.5f32, -2.0f32, 14.0f32, 92.0f32, PARTICLE_KIND_RAIN, 9.8f32, 0.12f32)
+        }
+    } else if !is_mire {
         // 1. 4 Ornate Brazier rising ember fountains (100% bit-identical to Wave 5/6!)
         let brazier_rate = match weather {
             .BloodEclipse => 46.0f32

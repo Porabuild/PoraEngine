@@ -67,7 +67,8 @@ priv fn run_arpg_soak(player_count: u8, biome_id: u32, seed: u64) {
             if t == 4u32 { cmd_op = pora_net.RPG_CMD_ALLOC_STAT; cmd_arg = p & 3u8 }
             else if t == 8u32 { cmd_op = pora_net.RPG_CMD_UNLOCK_SKILL_NODE; cmd_arg = (p & 2u8) * 4u8 }
             else if t == 60u32 && p == 0u8 { cmd_op = pora_net.RPG_CMD_QUICK_SWAP_WEAPON; cmd_arg = pora_rpg.WEAPON_ARCANE_STAFF }
-            else if t == 150u32 && p == 0u8 { cmd_op = pora_net.RPG_CMD_SWITCH_LOCATION; cmd_arg = if biome_id == pora_math.BIOME_ASHEN_HIGHLANDS { 1u8 } else { 0u8 } }
+            else if t == 150u32 && p == 0u8 { cmd_op = pora_net.RPG_CMD_SWITCH_LOCATION; cmd_arg = ((biome_id + 1u32) % pora_math.W10_BIOME_COUNT).to_u8() }
+            else if t == 210u32 && p == 0u8 { cmd_op = pora_net.RPG_CMD_REROLL_SEED; cmd_arg = 255u8 }
 
             let inp = pora_net.NetInputFrame.from_arpg(t, cs, sn, ang, 7.5f32, btn, cmd_op, cmd_arg)
             let pkt = arpg_adv_zero_alloc(mut peers[p.to_u64()], inp)
@@ -147,17 +148,17 @@ priv fn run_arpg_soak(player_count: u8, biome_id: u32, seed: u64) {
 
 test "Wave 9 seeded spawn, terrain walkability grounding, all 4 weapons & 4 active skills" {
     let z = pora_net.NetInputFrame.zero(0u32)
-    // Verify BOTH biomes seed grounded heroes, packs + exactly 1 World Boss + 2 nearby Rare/Epic loot relics
-    for bm in 0..2u32 {
+    // Verify ALL 3 biomes seed grounded heroes, packs + exactly 1 World Boss + 2 nearby Rare/Epic loot relics
+    for bm in 0..3u32 {
         let s = pora_rpg.CoopArpgState.initial_seeded(4096u64, bm, 4u8)
         let boss_count: u32 = 0u32
         let active_enemies: u32 = 0u32
         for ei in 0..48u64 {
             if s.enemies[ei].active {
                 active_enemies += 1u32
-                let ey = pora_math.terrain_height(bm, s.enemies[ei].x, s.enemies[ei].z)
+                let ey = pora_math.terrain_height_seeded(bm, 4096u64, s.enemies[ei].x, s.enemies[ei].z)
                 assert std.f32.abs(s.enemies[ei].y - ey) < 1.0e-4f32
-                assert pora_math.terrain_is_walkable(bm, s.enemies[ei].x, s.enemies[ei].z)
+                assert pora_math.terrain_is_walkable_seeded(bm, 4096u64, s.enemies[ei].x, s.enemies[ei].z)
                 if s.enemies[ei].is_boss { boss_count += 1u32 }
             }
         }
@@ -175,9 +176,9 @@ test "Wave 9 seeded spawn, terrain walkability grounding, all 4 weapons & 4 acti
         }
         assert loot_count == 2u32 && saw_rare && saw_epic
         for hi in 0..4u64 {
-            let hy = pora_math.terrain_height(bm, s.heroes[hi].x, s.heroes[hi].z)
+            let hy = pora_math.terrain_height_seeded(bm, 4096u64, s.heroes[hi].x, s.heroes[hi].z)
             assert std.f32.abs(s.heroes[hi].y - hy) < 1.0e-4f32
-            assert pora_math.terrain_is_walkable(bm, s.heroes[hi].x, s.heroes[hi].z)
+            assert pora_math.terrain_is_walkable_seeded(bm, 4096u64, s.heroes[hi].x, s.heroes[hi].z)
         }
     }
 
@@ -334,4 +335,109 @@ test "Wave 9 leveling 1..30, 12-node skill tree, loot swap conservation, flask, 
 test "Wave 9 2P and 4P ArpgRollbackPeer 300-tick 120ms/25ms/15pct-loss/reorder zero-desync soak" {
     run_arpg_soak(2u8, pora_math.BIOME_ASHEN_HIGHLANDS, 202609u64)
     run_arpg_soak(4u8, pora_math.BIOME_SUNKEN_MIRE, 202604u64)
+    run_arpg_soak(4u8, pora_math.BIOME_OBSIDIAN_CATACOMBS, 900120u64)
+}
+
+test "Wave 10 3-phase Boss AI, hostile waves, add summon, RPG_CMD_REROLL_SEED & Catacombs sightline" {
+    let z = pora_net.NetInputFrame.zero(0u32)
+
+    // 1. Default seed 2026 preserves Highlands/Mire boss positions & grounds all 3 biomes
+    let h_def = pora_rpg.CoopArpgState.initial_seeded(pora_math.W10_DEFAULT_WORLD_SEED, pora_math.BIOME_ASHEN_HIGHLANDS, 2u8)
+    assert std.f32.abs(h_def.enemies[47].x - 8.8f32) < 0.5f32
+    assert std.f32.abs(h_def.enemies[47].z + 9.8f32) < 0.5f32
+    let m_def = pora_rpg.CoopArpgState.initial_seeded(pora_math.W10_DEFAULT_WORLD_SEED, pora_math.BIOME_SUNKEN_MIRE, 2u8)
+    assert std.f32.abs(m_def.enemies[47].x + 9.2f32) < 0.5f32
+    assert std.f32.abs(m_def.enemies[47].z + 10.4f32) < 0.5f32
+
+    // 2. Obsidian Catacombs seeds Boss clearly visible in sanctum chamber sightline & grounded on seed
+    let s = pora_rpg.CoopArpgState.initial_seeded(9001u64, pora_math.BIOME_OBSIDIAN_CATACOMBS, 4u8)
+    let boss = s.enemies[47]
+    assert boss.is_boss && boss.active
+    assert boss.z < -5.0f32 && boss.z > -10.0f32 && std.f32.abs(boss.x) <= 7.0f32
+    let exp_by = pora_math.terrain_height_seeded(pora_math.BIOME_OBSIDIAN_CATACOMBS, 9001u64, boss.x, boss.z)
+    assert std.f32.abs(boss.y - exp_by) < 1.0e-4f32
+    assert pora_math.terrain_is_walkable_seeded(pora_math.BIOME_OBSIDIAN_CATACOMBS, 9001u64, boss.x, boss.z)
+    let snap1 = s.extract_hud_snapshot(0u8)
+    assert snap1.boss_phase == 1u32 && (snap1.boss_flags & 1u32) == 1u32 && snap1.world_seed_lo == 9001u32
+
+    // 3. 3-Phase Boss transitions: place boss 10m from hero 0, clear nearby packs for clean isolation
+    for ei in 0..47u64 { s.enemies[ei] = pora_rpg.EnemyArpgState.empty() }
+    s.heroes[0].x = 0.0f32; s.heroes[0].z = 2.0f32; s.heroes[0].y = pora_math.terrain_height_seeded(s.active_biome, s.world_seed, 0.0f32, 2.0f32)
+    s.heroes[1].downed = true; s.heroes[2].downed = true; s.heroes[3].downed = true
+    s.enemies[47].x = 0.0f32; s.enemies[47].z = -8.0f32; s.enemies[47].y = pora_math.terrain_height_seeded(s.active_biome, s.world_seed, 0.0f32, -8.0f32)
+
+    // Phase 1 (>=50% HP): single slam
+    s.enemies[47].attack_cd = 0.0f32
+    arpg_step_zero_alloc(mut s, [z, z, z, z])
+    let p1_slams: u32 = 0u32
+    for i in 0..32u64 { if s.hazards[i].active && s.hazards[i].kind == pora_rpg.HAZARD_BOSS_SLAM { p1_slams += 1u32 } }
+    assert p1_slams == 1u32
+    assert (s.extract_hud_snapshot(0u8).boss_flags & 8u32) == 8u32
+
+    // Phase 2 (20%..50% HP, Enraged): alternating hostile Frost Nova & Burn Wave hurting hero, NOT boss
+    for i in 0..32u64 { s.hazards[i] = pora_rpg.SpellHazardState.empty() }
+    s.enemies[47].hp = s.enemies[47].max_hp * 0.35f32
+    s.enemies[47].attack_cd = 0.0f32
+    s.enemies[47].x = 0.0f32; s.enemies[47].z = -8.0f32
+    let snap2 = s.extract_hud_snapshot(0u8)
+    assert snap2.boss_phase == 2u32 && (snap2.boss_flags & 2u32) == 2u32
+    arpg_step_zero_alloc(mut s, [z, z, z, z])
+    let saw_frost = false
+    for i in 0..32u64 {
+        if s.hazards[i].active && s.hazards[i].kind == pora_rpg.HAZARD_FROST_NOVA && (s.hazards[i].flags & pora_rpg.HAZARD_FLAG_HOSTILE) != 0u8 {
+            saw_frost = true
+        }
+    }
+    assert saw_frost
+    let boss_hp_p2 = s.enemies[47].hp
+    // Next Phase 2 cast alternates to hostile Burn Wave (HAZARD_METEOR_BURN)
+    s.enemies[47].attack_cd = 0.0f32
+    s.enemies[47].x = 0.0f32; s.enemies[47].z = -8.0f32
+    arpg_step_zero_alloc(mut s, [z, z, z, z])
+    assert s.enemies[47].hp == boss_hp_p2 // hostile nova never hurt boss itself!
+    let saw_burn_wave = false
+    for i in 0..32u64 {
+        if s.hazards[i].active && s.hazards[i].kind == pora_rpg.HAZARD_METEOR_BURN && (s.hazards[i].flags & pora_rpg.HAZARD_FLAG_HOSTILE) != 0u8 {
+            saw_burn_wave = true
+        }
+    }
+    assert saw_burn_wave
+    let hero_hp_before_burn = s.heroes[0].hp
+    arpg_step_zero_alloc(mut s, [z, z, z, z])
+    assert s.heroes[0].hp < hero_hp_before_burn // hostile burn wave damages standing hero!
+
+    // Phase 3 (<20% HP, Cataclysm): dual staggered HAZARD_BOSS_SLAM + ENEMY_ASH_STALKER add summon
+    for i in 0..32u64 { s.hazards[i] = pora_rpg.SpellHazardState.empty() }
+    s.enemies[47].hp = s.enemies[47].max_hp * 0.12f32
+    s.enemies[47].attack_cd = 0.0f32
+    s.enemies[47].x = 0.0f32; s.enemies[47].z = -8.0f32
+    let snap3 = s.extract_hud_snapshot(0u8)
+    assert snap3.boss_phase == 3u32 && (snap3.boss_flags & 4u32) == 4u32
+    arpg_step_zero_alloc(mut s, [z, z, z, z])
+    let p3_slams: u32 = 0u32
+    for i in 0..32u64 { if s.hazards[i].active && s.hazards[i].kind == pora_rpg.HAZARD_BOSS_SLAM { p3_slams += 1u32 } }
+    assert p3_slams == 2u32
+    let adds_active: u32 = 0u32
+    for ei in 0..47u64 { if s.enemies[ei].active && s.enemies[ei].archetype == pora_rpg.ENEMY_ASH_STALKER { adds_active += 1u32 } }
+    assert adds_active == 1u32
+
+    // 4. RPG_CMD_REROLL_SEED (arg=255 keeps biome; arg=0 switches to Highlands)
+    let seed_before = s.world_seed
+    let reroll_keep = pora_net.NetInputFrame.from_arpg(s.tick, 0.0f32, 0.0f32, 0.0f32, 5.0f32, 0u16, pora_net.RPG_CMD_REROLL_SEED, 255u8)
+    arpg_step_zero_alloc(mut s, [reroll_keep, z, z, z])
+    assert s.active_biome == pora_math.BIOME_OBSIDIAN_CATACOMBS
+    assert s.world_seed != seed_before
+    let snap_r = s.extract_hud_snapshot(0u8)
+    assert snap_r.world_seed_lo == (s.world_seed & 0xFFFF_FFFFu64).to_u32()
+    for hi in 0..4u64 {
+        let hy = pora_math.terrain_height_seeded(s.active_biome, s.world_seed, s.heroes[hi].x, s.heroes[hi].z)
+        assert std.f32.abs(s.heroes[hi].y - hy) < 1.0e-4f32
+    }
+
+    let seed_mid = s.world_seed
+    let reroll_high = pora_net.NetInputFrame.from_arpg(s.tick, 0.0f32, 0.0f32, 0.0f32, 5.0f32, 0u16, pora_net.RPG_CMD_REROLL_SEED, 0u8)
+    arpg_step_zero_alloc(mut s, [reroll_high, z, z, z])
+    assert s.active_biome == pora_math.BIOME_ASHEN_HIGHLANDS && s.world_seed != seed_mid
+    let h0_y = pora_math.terrain_height_seeded(s.active_biome, s.world_seed, s.heroes[0].x, s.heroes[0].z)
+    assert std.f32.abs(s.heroes[0].y - h0_y) < 1.0e-4f32
 }
