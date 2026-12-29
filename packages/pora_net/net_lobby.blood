@@ -1,0 +1,555 @@
+/// Pora Engine — Play-With-Friends Room Lobby, Peer Handshake, Clock-Sync & Desync Audit (`pora_net`).
+/// 100% Pure Blood, zero heap allocations on wire encode/decode/ping/pong/desync-audit paths.
+namespace pora_net
+
+pub const LOBBY_PROTOCOL_VERSION: u16 = 4u16
+pub const WIRE_MSG_HELLO: u8 = 2u8
+pub const WIRE_MSG_HELLO_ACK: u8 = 3u8
+pub const WIRE_MSG_PING: u8 = 4u8
+pub const WIRE_MSG_PONG: u8 = 5u8
+pub const WIRE_MSG_CHECKSUM_AUDIT: u8 = 6u8
+pub const WIRE_MSG_LEAVE: u8 = 7u8
+
+/// Unambiguous 32-char Crockford-style room-code alphabet (omits O/0, I/1).
+priv fn room_alphabet_byte(idx: u64) -> u8 {
+    let alpha: [u8] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    alpha[idx & 31u64]
+}
+
+priv fn is_room_alphabet_byte(b: u8) -> bool {
+    let alpha: [u8] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for i in 0..alpha.len() {
+        if alpha[i] == b { return true }
+    }
+    false
+}
+
+priv fn to_upper_ascii(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+/// Zero-alloc fixed 9-byte `XXXX-XXXX` friend lobby code.
+@derive(Copy, Eq, Show)
+pub struct RoomCode {
+    pub bytes: [u8; 9]
+}
+
+pub fn RoomCode.generate(seed: u64) -> RoomCode {
+    let rng = pora_math.Rng.new(seed)
+    let buf: [u8; 9] = [80u8, 82u8, 65u8, 66u8, 45u8, 50u8, 51u8, 52u8, 53u8] // "PRAB-2345"
+    for i in 0..8u64 {
+        let pos = if i >= 4u64 { i + 1u64 } else { i }
+        buf[pos] = room_alphabet_byte(rng.next_u64() % 32u64)
+    }
+    buf[4] = 45u8 // '-'
+    RoomCode { bytes: buf }
+}
+
+pub fn RoomCode.is_valid(code: RoomCode) -> bool {
+    if code.bytes[4] != 45u8 { return false }
+    for i in 0..9u64 {
+        if i == 4u64 { continue }
+        if !is_room_alphabet_byte(code.bytes[i]) { return false }
+    }
+    true
+}
+
+/// Parses an ASCII `XXXX-XXXX` string (case-insensitive) into a validated `RoomCode`.
+pub fn RoomCode.parse(s: str) -> Option<RoomCode> {
+    let raw: [u8] = s
+    if raw.len() != 9u64 || raw[4] != 45u8 { return .None }
+    let buf: [u8; 9] = [0u8, 0u8, 0u8, 0u8, 45u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0..9u64 {
+        if i == 4u64 { continue }
+        let up = to_upper_ascii(raw[i])
+        if !is_room_alphabet_byte(up) { return .None }
+        buf[i] = up
+    }
+    .Some(RoomCode { bytes: buf })
+}
+
+/// Derives a deterministic 64-bit simulation seed from a room code via FNV-1a.
+pub fn RoomCode.seed(code: RoomCode) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0..9u64 {
+        h = fnv1a_mix_u64(h, code.bytes[i].to_u64())
+    }
+    if h == 0u64 { 2026u64 } else { h }
+}
+
+pub fn RoomCode.to_str(code: RoomCode) -> str {
+    let out = std.bytes.Bytes.with_capacity(9u64)
+    for i in 0..9u64 {
+        out.push_byte(code.bytes[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "PRAB-2345" }
+}
+
+pub fn RoomCode.copy_bytes(code: RoomCode, mut out: [u8]) -> u32 {
+    if out.len() < 9u64 { return 0u32 }
+    for i in 0..9u64 { out[i] = code.bytes[i] }
+    9u32
+}
+
+// -----------------------------------------------------------------------------
+// Zero-Alloc Binary Wire Packets: Handshake, Clock-Sync Ping/Pong, Desync Audit
+// -----------------------------------------------------------------------------
+priv fn put_u16_le(mut out: [u8], off: u64, v: u16) {
+    out[off + 0u64] = (v & 0xFFu16).to_u8()
+    out[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn get_u16_le(data: [u8], off: u64) -> u16 {
+    data[off + 0u64].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn put_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off + 0u64] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn get_u32_le(data: [u8], off: u64) -> u32 {
+    data[off + 0u64].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn put_u64_le(mut out: [u8], off: u64, v: u64) {
+    put_u32_le(mut out, off, (v & 0xFFFF_FFFFu64).to_u32())
+    put_u32_le(mut out, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn get_u64_le(data: [u8], off: u64) -> u64 {
+    get_u32_le(data, off).to_u64() | (get_u32_le(data, off + 4u64).to_u64() << 32u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct HelloPacket {
+    pub protocol_version: u16
+    pub player_slot: u8
+    pub transport_id: u8
+    pub room_seed: u64
+    pub client_nonce: u32
+}
+
+pub fn encode_hello(pkt: HelloPacket, mut out: [u8]) -> u32 {
+    if out.len() < 17u64 { return 0u32 }
+    out[0] = WIRE_MSG_HELLO
+    put_u16_le(mut out, 1u64, pkt.protocol_version)
+    out[3] = pkt.player_slot
+    out[4] = pkt.transport_id
+    put_u64_le(mut out, 5u64, pkt.room_seed)
+    put_u32_le(mut out, 13u64, pkt.client_nonce)
+    17u32
+}
+
+pub fn decode_hello(data: [u8]) -> Option<HelloPacket> {
+    if data.len() < 17u64 || data[0] != WIRE_MSG_HELLO { return .None }
+    .Some(HelloPacket {
+        protocol_version: get_u16_le(data, 1u64),
+        player_slot: data[3],
+        transport_id: data[4],
+        room_seed: get_u64_le(data, 5u64),
+        client_nonce: get_u32_le(data, 13u64),
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct HelloAckPacket {
+    pub accepted: bool
+    pub assigned_slot: u8
+    pub host_tick: u32
+    pub room_seed: u64
+}
+
+pub fn encode_hello_ack(pkt: HelloAckPacket, mut out: [u8]) -> u32 {
+    if out.len() < 15u64 { return 0u32 }
+    out[0] = WIRE_MSG_HELLO_ACK
+    out[1] = if pkt.accepted { 1u8 } else { 0u8 }
+    out[2] = pkt.assigned_slot
+    put_u32_le(mut out, 3u64, pkt.host_tick)
+    put_u64_le(mut out, 7u64, pkt.room_seed)
+    15u32
+}
+
+pub fn decode_hello_ack(data: [u8]) -> Option<HelloAckPacket> {
+    if data.len() < 15u64 || data[0] != WIRE_MSG_HELLO_ACK { return .None }
+    .Some(HelloAckPacket {
+        accepted: data[1] != 0u8,
+        assigned_slot: data[2],
+        host_tick: get_u32_le(data, 3u64),
+        room_seed: get_u64_le(data, 7u64),
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct PingPacket {
+    pub seq: u32
+    pub send_time_ms: u32
+    pub local_tick: u32
+}
+
+pub fn encode_ping(pkt: PingPacket, mut out: [u8]) -> u32 {
+    if out.len() < 13u64 { return 0u32 }
+    out[0] = WIRE_MSG_PING
+    put_u32_le(mut out, 1u64, pkt.seq)
+    put_u32_le(mut out, 5u64, pkt.send_time_ms)
+    put_u32_le(mut out, 9u64, pkt.local_tick)
+    13u32
+}
+
+pub fn decode_ping(data: [u8]) -> Option<PingPacket> {
+    if data.len() < 13u64 || data[0] != WIRE_MSG_PING { return .None }
+    .Some(PingPacket {
+        seq: get_u32_le(data, 1u64),
+        send_time_ms: get_u32_le(data, 5u64),
+        local_tick: get_u32_le(data, 9u64),
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct PongPacket {
+    pub seq: u32
+    pub echo_send_time_ms: u32
+    pub remote_recv_time_ms: u32
+    pub remote_tick: u32
+}
+
+pub fn encode_pong(pkt: PongPacket, mut out: [u8]) -> u32 {
+    if out.len() < 17u64 { return 0u32 }
+    out[0] = WIRE_MSG_PONG
+    put_u32_le(mut out, 1u64, pkt.seq)
+    put_u32_le(mut out, 5u64, pkt.echo_send_time_ms)
+    put_u32_le(mut out, 9u64, pkt.remote_recv_time_ms)
+    put_u32_le(mut out, 13u64, pkt.remote_tick)
+    17u32
+}
+
+pub fn decode_pong(data: [u8]) -> Option<PongPacket> {
+    if data.len() < 17u64 || data[0] != WIRE_MSG_PONG { return .None }
+    .Some(PongPacket {
+        seq: get_u32_le(data, 1u64),
+        echo_send_time_ms: get_u32_le(data, 5u64),
+        remote_recv_time_ms: get_u32_le(data, 9u64),
+        remote_tick: get_u32_le(data, 13u64),
+    })
+}
+
+/// Compact 29-byte desync diagnostic snapshot exchanged periodically between peers.
+@derive(Copy, Eq, Show)
+pub struct ChecksumAuditPacket {
+    pub tick: u32
+    pub checksum: u64
+    pub p0_x_q: u16
+    pub p0_z_q: u16
+    pub p1_x_q: u16
+    pub p1_z_q: u16
+    pub score: u32
+    pub kills: u32
+}
+
+pub fn ChecksumAuditPacket.from_state(s: CoopState) -> ChecksumAuditPacket {
+    ChecksumAuditPacket {
+        tick: s.tick,
+        checksum: s.checksum(),
+        p0_x_q: quantize_coord16(s.p0_x).to_u16(),
+        p0_z_q: quantize_coord16(s.p0_z).to_u16(),
+        p1_x_q: quantize_coord16(s.p1_x).to_u16(),
+        p1_z_q: quantize_coord16(s.p1_z).to_u16(),
+        score: s.coop_score,
+        kills: s.coop_kills,
+    }
+}
+
+pub fn encode_checksum_audit(pkt: ChecksumAuditPacket, mut out: [u8]) -> u32 {
+    if out.len() < 29u64 { return 0u32 }
+    out[0] = WIRE_MSG_CHECKSUM_AUDIT
+    put_u32_le(mut out, 1u64, pkt.tick)
+    put_u64_le(mut out, 5u64, pkt.checksum)
+    put_u16_le(mut out, 13u64, pkt.p0_x_q)
+    put_u16_le(mut out, 15u64, pkt.p0_z_q)
+    put_u16_le(mut out, 17u64, pkt.p1_x_q)
+    put_u16_le(mut out, 19u64, pkt.p1_z_q)
+    put_u32_le(mut out, 21u64, pkt.score)
+    put_u32_le(mut out, 25u64, pkt.kills)
+    29u32
+}
+
+pub fn decode_checksum_audit(data: [u8]) -> Option<ChecksumAuditPacket> {
+    if data.len() < 29u64 || data[0] != WIRE_MSG_CHECKSUM_AUDIT { return .None }
+    .Some(ChecksumAuditPacket {
+        tick: get_u32_le(data, 1u64),
+        checksum: get_u64_le(data, 5u64),
+        p0_x_q: get_u16_le(data, 13u64),
+        p0_z_q: get_u16_le(data, 15u64),
+        p1_x_q: get_u16_le(data, 17u64),
+        p1_z_q: get_u16_le(data, 19u64),
+        score: get_u32_le(data, 21u64),
+        kills: get_u32_le(data, 25u64),
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct LeavePacket {
+    pub player_slot: u8
+    pub reason: u8
+}
+
+pub fn encode_leave(pkt: LeavePacket, mut out: [u8]) -> u32 {
+    if out.len() < 3u64 { return 0u32 }
+    out[0] = WIRE_MSG_LEAVE
+    out[1] = pkt.player_slot
+    out[2] = pkt.reason
+    3u32
+}
+
+pub fn decode_leave(data: [u8]) -> Option<LeavePacket> {
+    if data.len() < 3u64 || data[0] != WIRE_MSG_LEAVE { return .None }
+    .Some(LeavePacket { player_slot: data[1], reason: data[2] })
+}
+
+// -----------------------------------------------------------------------------
+// Peer Lobby Handshake, Clock-Sync Pacing & Desync Diagnostic State Machine
+// -----------------------------------------------------------------------------
+@derive(Copy, Eq, Show)
+pub enum LobbyPhase {
+    Idle
+    Hosting
+    Joining
+    Handshaking
+    Connected
+    Disconnected
+}
+
+@derive(Copy, Eq, Show)
+pub struct DesyncDiagnostic {
+    pub tick: u32
+    pub local_checksum: u64
+    pub remote_checksum: u64
+    pub p0_delta_m: f32
+    pub p1_delta_m: f32
+    pub local_score: u32
+    pub remote_score: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum DesyncStatus {
+    Match { tick: u32, checksum: u64 }
+    Pending { tick: u32 }
+    Mismatch { diag: DesyncDiagnostic }
+}
+
+pub struct LobbySession {
+    pub room: RoomCode
+    pub room_seed: u64
+    pub local_slot: u8
+    pub connected_peers: u32
+    pub phase: LobbyPhase
+    pub transport: TransportKind
+    pub pacer: AdaptiveJitterPacer
+    pub ping_seq: u32
+    pub pings_sent: u32
+    pub pongs_received: u32
+    pub last_rtt_ms: f32
+    pub estimated_tick_offset: f32
+    pub verified_audits: u32
+    pub desync_count: u32
+    pub last_verified_tick: u32
+    pub last_verified_checksum: u64
+}
+
+pub fn LobbySession.new_host(room: RoomCode, transport: TransportKind) -> LobbySession {
+    LobbySession {
+        room,
+        room_seed: room.seed(),
+        local_slot: 0u8,
+        connected_peers: 1u32,
+        phase: .Hosting,
+        transport,
+        pacer: AdaptiveJitterPacer.new(),
+        ping_seq: 0u32,
+        pings_sent: 0u32,
+        pongs_received: 0u32,
+        last_rtt_ms: 0.0f32,
+        estimated_tick_offset: 0.0f32,
+        verified_audits: 0u32,
+        desync_count: 0u32,
+        last_verified_tick: 0u32,
+        last_verified_checksum: 0u64,
+    }
+}
+
+pub fn LobbySession.new_joiner(room: RoomCode, slot: u8, transport: TransportKind) -> LobbySession {
+    LobbySession {
+        room,
+        room_seed: room.seed(),
+        local_slot: slot,
+        connected_peers: 1u32,
+        phase: .Joining,
+        transport,
+        pacer: AdaptiveJitterPacer.new(),
+        ping_seq: 0u32,
+        pings_sent: 0u32,
+        pongs_received: 0u32,
+        last_rtt_ms: 0.0f32,
+        estimated_tick_offset: 0.0f32,
+        verified_audits: 0u32,
+        desync_count: 0u32,
+        last_verified_tick: 0u32,
+        last_verified_checksum: 0u64,
+    }
+}
+
+pub fn transport_to_u8(t: TransportKind) -> u8 {
+    match t {
+        .LocalLoopback => 0u8
+        .WebRtcDataChannel => 1u8
+        .WebTransportQuic => 2u8
+        .WebSocketRelay => 3u8
+    }
+}
+
+pub fn transport_from_u8(v: u8) -> TransportKind {
+    if v == 1u8 { .WebRtcDataChannel }
+    else if v == 2u8 { .WebTransportQuic }
+    else if v == 3u8 { .WebSocketRelay }
+    else { .LocalLoopback }
+}
+
+/// Joiner builds a `HelloPacket` to initiate handshake with host.
+pub fn LobbySession.make_hello(mut sess: LobbySession, nonce: u32) -> HelloPacket {
+    sess.phase = .Handshaking
+    HelloPacket {
+        protocol_version: LOBBY_PROTOCOL_VERSION,
+        player_slot: sess.local_slot,
+        transport_id: transport_to_u8(sess.transport),
+        room_seed: sess.room_seed,
+        client_nonce: nonce,
+    }
+}
+
+/// Host validates incoming `HelloPacket`, assigns slot `1`, transitions to `Connected`, returns `HelloAckPacket`.
+pub fn LobbySession.on_hello(mut sess: LobbySession, hello: HelloPacket, host_tick: u32) -> HelloAckPacket {
+    let ok = hello.protocol_version == LOBBY_PROTOCOL_VERSION && hello.room_seed == sess.room_seed
+    if ok {
+        sess.connected_peers = 2u32
+        sess.phase = .Connected
+    }
+    HelloAckPacket {
+        accepted: ok,
+        assigned_slot: if ok { 1u8 } else { 255u8 },
+        host_tick,
+        room_seed: sess.room_seed,
+    }
+}
+
+/// Joiner processes `HelloAckPacket` and enters `Connected` on approval.
+pub fn LobbySession.on_hello_ack(mut sess: LobbySession, ack: HelloAckPacket) -> bool {
+    if ack.accepted && ack.room_seed == sess.room_seed && ack.assigned_slot < MAX_COOP_PLAYERS.to_u8() {
+        sess.local_slot = ack.assigned_slot
+        sess.connected_peers = 2u32
+        sess.phase = .Connected
+        true
+    } else {
+        sess.phase = .Disconnected
+        false
+    }
+}
+
+/// Emits the next monotonic clock-sync `PingPacket`.
+pub fn LobbySession.make_ping(mut sess: LobbySession, now_ms: u32, local_tick: u32) -> PingPacket {
+    sess.ping_seq += 1u32
+    sess.pings_sent += 1u32
+    PingPacket { seq: sess.ping_seq, send_time_ms: now_ms, local_tick }
+}
+
+/// Responds to a peer's `PingPacket` with a `PongPacket`.
+pub fn LobbySession.on_ping(_sess: LobbySession, ping: PingPacket, now_ms: u32, local_tick: u32) -> PongPacket {
+    PongPacket {
+        seq: ping.seq,
+        echo_send_time_ms: ping.send_time_ms,
+        remote_recv_time_ms: now_ms,
+        remote_tick: local_tick,
+    }
+}
+
+/// Processes a `PongPacket`, updating RTT, RFC-3550 jitter, clock dilation pacer, and tick offset estimate.
+pub fn LobbySession.on_pong(mut sess: LobbySession, pong: PongPacket, now_ms: u32, local_tick: u32) -> f32 {
+    sess.pongs_received += 1u32
+    let rtt_ms = if now_ms >= pong.echo_send_time_ms {
+        (now_ms - pong.echo_send_time_ms).to_f32()
+    } else {
+        sess.pacer.ewma_rtt_ms
+    }
+    let transit_delta = rtt_ms - sess.last_rtt_ms
+    sess.last_rtt_ms = rtt_ms
+    let half_rtt_ticks = (rtt_ms * 0.5f32) / 16.66667f32
+    let remote_est_now = pong.remote_tick.to_f32() + half_rtt_ticks
+    let tick_lead = remote_est_now - local_tick.to_f32()
+    sess.estimated_tick_offset = std.f32.lerp(sess.estimated_tick_offset, tick_lead, 0.25f32)
+    // Feed desired playout queue depth from estimated clock lead
+    let queue_ms = sess.pacer.target_buffer_ms + sess.estimated_tick_offset * 16.66667f32
+    sess.pacer.on_packet(rtt_ms, transit_delta, queue_ms)
+    sess.pacer.clock_rate_scale
+}
+
+pub fn LobbySession.estimated_loss_pct(sess: LobbySession) -> f32 {
+    if sess.pings_sent <= 2u32 { return 0.0f32 }
+    // Allow 1 in-flight ping before counting as lost, then convert RT survival to one-way loss: 1 - sqrt(p_rt)
+    let completed = sess.pings_sent - 1u32
+    if sess.pongs_received >= completed { return 0.0f32 }
+    let rt_survival = std.f32.clamp(sess.pongs_received.to_f32() / completed.to_f32(), 0.0f32, 1.0f32)
+    let one_way_loss = 1.0f32 - std.f32.sqrt(rt_survival)
+    std.f32.clamp(one_way_loss * 100.0f32, 0.0f32, 100.0f32)
+}
+
+/// Verifies a remote peer's `ChecksumAuditPacket` against our confirmed rollback history.
+/// Returns `Match`, `Pending` (if tick not yet confirmed locally), or `Mismatch` with exact entity delta!
+pub fn LobbySession.verify_remote_checksum(
+    mut sess: LobbySession,
+    peer: RollbackPeer,
+    remote: ChecksumAuditPacket,
+) -> DesyncStatus {
+    if remote.tick > peer.confirmed_tick {
+        return .Pending { tick: remote.tick }
+    }
+    match peer.state_at_tick(remote.tick) {
+        .None => .Pending { tick: remote.tick }
+        .Some(local_s) => {
+            let local_cs = local_s.checksum()
+            if local_cs == remote.checksum {
+                sess.verified_audits += 1u32
+                sess.last_verified_tick = remote.tick
+                sess.last_verified_checksum = local_cs
+                .Match { tick: remote.tick, checksum: local_cs }
+            } else {
+                sess.desync_count += 1u32
+                let rp0x = dequantize_coord16(remote.p0_x_q.to_u32())
+                let rp0z = dequantize_coord16(remote.p0_z_q.to_u32())
+                let rp1x = dequantize_coord16(remote.p1_x_q.to_u32())
+                let rp1z = dequantize_coord16(remote.p1_z_q.to_u32())
+                let d0 = std.f32.sqrt((local_s.p0_x - rp0x) * (local_s.p0_x - rp0x) + (local_s.p0_z - rp0z) * (local_s.p0_z - rp0z))
+                let d1 = std.f32.sqrt((local_s.p1_x - rp1x) * (local_s.p1_x - rp1x) + (local_s.p1_z - rp1z) * (local_s.p1_z - rp1z))
+                .Mismatch {
+                    diag: DesyncDiagnostic {
+                        tick: remote.tick,
+                        local_checksum: local_cs,
+                        remote_checksum: remote.checksum,
+                        p0_delta_m: d0,
+                        p1_delta_m: d1,
+                        local_score: local_s.coop_score,
+                        remote_score: remote.score,
+                    },
+                }
+            }
+        }
+    }
+}
+
+pub fn LobbySession.on_leave(mut sess: LobbySession, _pkt: LeavePacket) {
+    if sess.connected_peers > 1u32 { sess.connected_peers -= 1u32 }
+    sess.phase = .Disconnected
+}

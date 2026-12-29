@@ -1,5 +1,6 @@
 /// Freestanding WebAssembly (`wasm32-unknown-unknown --emit cdylib --export-memory`) host bridge
-/// for Pora Engine's Browser WebGPU runtime. Zero JS imports, zero `std.Unsafe`, flat POD transfers.
+/// for Pora Engine's Browser WebGPU v4 runtime & Zero-Desync Co-Op Multiplayer.
+/// Zero JS imports, zero `std.Unsafe`, flat POD transfers, compact WASM32 footprint.
 namespace pora_web
 
 priv fn mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
@@ -14,6 +15,9 @@ priv fn write_simd4(mut out: [f32], base: u64, v: simd<f32, 4>) {
     out[base + 3u64] = a[3]
 }
 
+// =============================================================================
+// 1. Single-Player ArenaGame Bridge (100% backwards-compatible with Wave 3)
+// =============================================================================
 @export("pora_web_create")
 pub fn pora_web_create(seed: u32, initial_enemies: u32) -> u64 {
     let res = try pora_game_survivors.ArenaGame.new(seed.to_u64(), initial_enemies)
@@ -49,6 +53,57 @@ pub fn pora_web_step(
     }
 }
 
+priv fn copy_uniforms_from_game(g: pora_game_survivors.ArenaGame, mut out: [f32]) -> u32 {
+    if out.len() < 80u64 { return 0u32 }
+    write_simd4(mut out, 0u64, g.uniforms.vp_col0)
+    write_simd4(mut out, 4u64, g.uniforms.vp_col1)
+    write_simd4(mut out, 8u64, g.uniforms.vp_col2)
+    write_simd4(mut out, 12u64, g.uniforms.vp_col3)
+    write_simd4(mut out, 16u64, g.uniforms.sun_vp_col0)
+    write_simd4(mut out, 20u64, g.uniforms.sun_vp_col1)
+    write_simd4(mut out, 24u64, g.uniforms.sun_vp_col2)
+    write_simd4(mut out, 28u64, g.uniforms.sun_vp_col3)
+    write_simd4(mut out, 32u64, g.uniforms.camera_pos_time)
+    write_simd4(mut out, 36u64, g.uniforms.sun_dir_intensity)
+    write_simd4(mut out, 40u64, g.uniforms.sun_color_ambient)
+    write_simd4(mut out, 44u64, g.uniforms.sky_zenith_fog)
+    write_simd4(mut out, 48u64, g.uniforms.sky_horizon_exp)
+    write_simd4(mut out, 52u64, g.uniforms.ground_color_mode)
+    write_simd4(mut out, 56u64, g.uniforms.viewport_counts)
+    write_simd4(mut out, 60u64, g.uniforms.player_pos_aura)
+    write_simd4(mut out, 64u64, g.uniforms.post_params)
+    write_simd4(mut out, 68u64, g.uniforms.gi_vsm_params)
+    write_simd4(mut out, 72u64, g.uniforms.svt_params)
+    write_simd4(mut out, 76u64, g.uniforms.reserved0)
+    80u32
+}
+
+priv fn copy_instances_from_game(g: pora_game_survivors.ArenaGame, mut out: [f32]) -> u32 {
+    let cap_insts = out.len() / 16u64
+    let n = if g.instances.len() < cap_insts { g.instances.len() } else { cap_insts }
+    for i in 0..n {
+        let inst = g.instances[i]
+        let b = i * 16u64
+        write_simd4(mut out, b, inst.pos_yaw)
+        write_simd4(mut out, b + 4u64, inst.scale_mesh)
+        write_simd4(mut out, b + 8u64, inst.albedo_rough)
+        write_simd4(mut out, b + 12u64, inst.metal_emit_flash)
+    }
+    n.to_u32()
+}
+
+priv fn copy_lights_from_game(g: pora_game_survivors.ArenaGame, mut out: [f32]) -> u32 {
+    let cap_lights = out.len() / 8u64
+    let n = if g.lights.len() < cap_lights { g.lights.len() } else { cap_lights }
+    for i in 0..n {
+        let l = g.lights[i]
+        let b = i * 8u64
+        write_simd4(mut out, b, l.pos_radius)
+        write_simd4(mut out, b + 4u64, l.color_intensity)
+    }
+    n.to_u32()
+}
+
 @export("pora_web_copy_uniforms")
 pub fn pora_web_copy_uniforms(handle: u64, mut out: [f32]) -> u32 {
     if handle == 0u64 || out.len() < 80u64 { return 0u32 }
@@ -56,28 +111,9 @@ pub fn pora_web_copy_uniforms(handle: u64, mut out: [f32]) -> u32 {
     match move taken {
         .None => 0u32
         .Some(g) => {
-            write_simd4(mut out, 0u64, g.uniforms.vp_col0)
-            write_simd4(mut out, 4u64, g.uniforms.vp_col1)
-            write_simd4(mut out, 8u64, g.uniforms.vp_col2)
-            write_simd4(mut out, 12u64, g.uniforms.vp_col3)
-            write_simd4(mut out, 16u64, g.uniforms.sun_vp_col0)
-            write_simd4(mut out, 20u64, g.uniforms.sun_vp_col1)
-            write_simd4(mut out, 24u64, g.uniforms.sun_vp_col2)
-            write_simd4(mut out, 28u64, g.uniforms.sun_vp_col3)
-            write_simd4(mut out, 32u64, g.uniforms.camera_pos_time)
-            write_simd4(mut out, 36u64, g.uniforms.sun_dir_intensity)
-            write_simd4(mut out, 40u64, g.uniforms.sun_color_ambient)
-            write_simd4(mut out, 44u64, g.uniforms.sky_zenith_fog)
-            write_simd4(mut out, 48u64, g.uniforms.sky_horizon_exp)
-            write_simd4(mut out, 52u64, g.uniforms.ground_color_mode)
-            write_simd4(mut out, 56u64, g.uniforms.viewport_counts)
-            write_simd4(mut out, 60u64, g.uniforms.player_pos_aura)
-            write_simd4(mut out, 64u64, g.uniforms.post_params)
-            write_simd4(mut out, 68u64, g.uniforms.gi_vsm_params)
-            write_simd4(mut out, 72u64, g.uniforms.svt_params)
-            write_simd4(mut out, 76u64, g.uniforms.reserved0)
+            let n = copy_uniforms_from_game(g, mut out)
             std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
-            80u32
+            n
         }
     }
 }
@@ -89,18 +125,9 @@ pub fn pora_web_copy_instances(handle: u64, mut out: [f32]) -> u32 {
     match move taken {
         .None => 0u32
         .Some(g) => {
-            let cap_insts = out.len() / 16u64
-            let n = if g.instances.len() < cap_insts { g.instances.len() } else { cap_insts }
-            for i in 0..n {
-                let inst = g.instances[i]
-                let b = i * 16u64
-                write_simd4(mut out, b, inst.pos_yaw)
-                write_simd4(mut out, b + 4u64, inst.scale_mesh)
-                write_simd4(mut out, b + 8u64, inst.albedo_rough)
-                write_simd4(mut out, b + 12u64, inst.metal_emit_flash)
-            }
+            let n = copy_instances_from_game(g, mut out)
             std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
-            n.to_u32()
+            n
         }
     }
 }
@@ -112,16 +139,9 @@ pub fn pora_web_copy_lights(handle: u64, mut out: [f32]) -> u32 {
     match move taken {
         .None => 0u32
         .Some(g) => {
-            let cap_lights = out.len() / 8u64
-            let n = if g.lights.len() < cap_lights { g.lights.len() } else { cap_lights }
-            for i in 0..n {
-                let l = g.lights[i]
-                let b = i * 8u64
-                write_simd4(mut out, b, l.pos_radius)
-                write_simd4(mut out, b + 4u64, l.color_intensity)
-            }
+            let n = copy_lights_from_game(g, mut out)
             std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
-            n.to_u32()
+            n
         }
     }
 }
@@ -174,4 +194,801 @@ pub fn pora_web_copy_audio_events(handle: u64, mut out: [f32]) -> u32 {
 pub fn pora_web_destroy(handle: u64) -> u32 {
     if handle == 0u64 { return 0u32 }
     if std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle) is .Some(_) { 1u32 } else { 0u32 }
+}
+
+// =============================================================================
+// 2. Unified `GpuMeshPool` Flat Buffer FFI (32B VertexGpu + MeshletClusterGpu)
+// =============================================================================
+priv fn push_vtx(mut vs: Vec<pora_rhi.VertexGpu>, px: f32, py: f32, pz: f32, u: f32, nx: f32, ny: f32, nz: f32, v: f32) -> u32 {
+    let idx = vs.len().to_u32()
+    vs.push(pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([px, py, pz, u]),
+        norm_v: std.simd.f32x4.from_array([nx, ny, nz, v]),
+    })
+    idx
+}
+
+priv fn push_quad(
+    mut vs: Vec<pora_rhi.VertexGpu>,
+    mut idxs: Vec<u32>,
+    p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3],
+    n: [f32; 3],
+) {
+    let b = push_vtx(mut vs, p0[0], p0[1], p0[2], 0.0f32, n[0], n[1], n[2], 0.0f32)
+    let _ = push_vtx(mut vs, p1[0], p1[1], p1[2], 1.0f32, n[0], n[1], n[2], 0.0f32)
+    let _ = push_vtx(mut vs, p2[0], p2[1], p2[2], 1.0f32, n[0], n[1], n[2], 1.0f32)
+    let _ = push_vtx(mut vs, p3[0], p3[1], p3[2], 0.0f32, n[0], n[1], n[2], 1.0f32)
+    idxs.push(b); idxs.push(b + 1u32); idxs.push(b + 2u32)
+    idxs.push(b); idxs.push(b + 2u32); idxs.push(b + 3u32)
+}
+
+priv fn register_with_cluster(mut pool: pora_rhi.GpuMeshPool, vs: Vec<pora_rhi.VertexGpu>, idxs: Vec<u32>, radius: f32, mat_flags: u32) {
+    let cl = [pora_rhi.MeshletClusterGpu {
+        bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, radius]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e6f32]),
+        index_lod_err: std.simd.f32x4.from_array([0.0f32, idxs.len().to_f32(), 0.0f32, 0.001f32]),
+    }]
+    let _ = pool.register_mesh(vs.view_of(), idxs.view_of(), cl, mat_flags)
+}
+
+priv fn add_box_mesh(mut pool: pora_rhi.GpuMeshPool, mat_flags: u32) {
+    let vs = Vec.with_capacity<pora_rhi.VertexGpu>(24u64)
+    let idxs = Vec.with_capacity<u32>(36u64)
+    let h = 0.5f32
+    push_quad(mut vs, mut idxs, [-h,-h, h], [ h,-h, h], [ h, h, h], [-h, h, h], [ 0.0f32, 0.0f32, 1.0f32])
+    push_quad(mut vs, mut idxs, [ h,-h,-h], [-h,-h,-h], [-h, h,-h], [ h, h,-h], [ 0.0f32, 0.0f32,-1.0f32])
+    push_quad(mut vs, mut idxs, [ h,-h, h], [ h,-h,-h], [ h, h,-h], [ h, h, h], [ 1.0f32, 0.0f32, 0.0f32])
+    push_quad(mut vs, mut idxs, [-h,-h,-h], [-h,-h, h], [-h, h, h], [-h, h,-h], [-1.0f32, 0.0f32, 0.0f32])
+    push_quad(mut vs, mut idxs, [-h, h, h], [ h, h, h], [ h, h,-h], [-h, h,-h], [ 0.0f32, 1.0f32, 0.0f32])
+    push_quad(mut vs, mut idxs, [-h,-h,-h], [ h,-h,-h], [ h,-h, h], [-h,-h, h], [ 0.0f32,-1.0f32, 0.0f32])
+    register_with_cluster(mut pool, vs, idxs, 0.866f32, mat_flags)
+}
+
+priv fn add_column_mesh(mut pool: pora_rhi.GpuMeshPool) {
+    let segs: u32 = 24u32
+    let vs = Vec.with_capacity<pora_rhi.VertexGpu>(80u64)
+    let idxs = Vec.with_capacity<u32>(256u64)
+    for i in 0..(segs + 1u32) {
+        let u = i.to_f32() / segs.to_f32()
+        let a = std.f32.TAU * u
+        let (sa, ca) = std.f32.sin_cos(a)
+        let flute = 1.0f32 - 0.055f32 * (0.5f32 + 0.5f32 * std.f32.cos(a * 12.0f32))
+        let r = 0.44f32 * flute
+        let _ = push_vtx(mut vs, ca * r, -0.5f32, sa * r, u, ca, 0.0f32, sa, 0.0f32)
+        let _ = push_vtx(mut vs, ca * r * 0.94f32, 0.5f32, sa * r * 0.94f32, u, ca, 0.0f32, sa, 1.0f32)
+    }
+    for i in 0..segs {
+        let k = i * 2u32
+        idxs.push(k); idxs.push(k + 1u32); idxs.push(k + 2u32)
+        idxs.push(k + 1u32); idxs.push(k + 3u32); idxs.push(k + 2u32)
+    }
+    let top_c = push_vtx(mut vs, 0.0f32, 0.5f32, 0.0f32, 0.5f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32)
+    for i in 0..(segs + 1u32) {
+        let a = std.f32.TAU * (i.to_f32() / segs.to_f32())
+        let (sa, ca) = std.f32.sin_cos(a)
+        let _ = push_vtx(mut vs, ca * 0.48f32, 0.5f32, sa * 0.48f32, 0.5f32 + ca * 0.5f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32 + sa * 0.5f32)
+    }
+    for i in 0..segs {
+        idxs.push(top_c); idxs.push(top_c + 1u32 + i + 1u32); idxs.push(top_c + 1u32 + i)
+    }
+    register_with_cluster(mut pool, vs, idxs, 0.72f32, 1u32)
+}
+
+priv fn add_sphere_mesh(mut pool: pora_rhi.GpuMeshPool, rings: u32, sectors: u32, capsule: bool) {
+    let vs = Vec.with_capacity<pora_rhi.VertexGpu>(((rings + 1u32) * (sectors + 1u32)).to_u64())
+    let idxs = Vec.with_capacity<u32>((rings * sectors * 6u32).to_u64())
+    for r in 0..(rings + 1u32) {
+        let v = r.to_f32() / rings.to_f32()
+        let phi = v * std.f32.PI
+        let (sp, cp) = std.f32.sin_cos(phi)
+        for s in 0..(sectors + 1u32) {
+            let u = s.to_f32() / sectors.to_f32()
+            let theta = u * std.f32.TAU
+            let (st, ct) = std.f32.sin_cos(theta)
+            let nx = sp * ct
+            let ny = cp
+            let nz = sp * st
+            let y = if capsule { ny * 0.30f32 + (if ny >= 0.0f32 { 0.20f32 } else { -0.20f32 }) } else { ny * 0.5f32 }
+            let _ = push_vtx(mut vs, nx * 0.5f32, y, nz * 0.5f32, u, nx, ny, nz, v)
+        }
+    }
+    let stride = sectors + 1u32
+    for r in 0..rings {
+        for s in 0..sectors {
+            let a = r * stride + s
+            let b = a + stride
+            idxs.push(a); idxs.push(a + 1u32); idxs.push(b)
+            idxs.push(b); idxs.push(a + 1u32); idxs.push(b + 1u32)
+        }
+    }
+    register_with_cluster(mut pool, vs, idxs, 0.55f32, if capsule { 3u32 } else { 2u32 })
+}
+
+priv fn add_crystal_mesh(mut pool: pora_rhi.GpuMeshPool) {
+    let sides: u32 = 8u32
+    let vs = Vec.with_capacity<pora_rhi.VertexGpu>(48u64)
+    let idxs = Vec.with_capacity<u32>(48u64)
+    for i in 0..sides {
+        let a0 = std.f32.TAU * (i.to_f32() / sides.to_f32())
+        let a1 = std.f32.TAU * ((i + 1u32).to_f32() / sides.to_f32())
+        let mid = 0.5f32 * (a0 + a1)
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let (sm, cm) = std.f32.sin_cos(mid)
+        let nx = cm * 0.85f32
+        let nz = sm * 0.85f32
+        let b = push_vtx(mut vs, 0.0f32, 0.5f32, 0.0f32, 0.5f32, nx, 0.52f32, nz, 1.0f32)
+        let _ = push_vtx(mut vs, c1 * 0.5f32, 0.0f32, s1 * 0.5f32, 1.0f32, nx, 0.52f32, nz, 0.5f32)
+        let _ = push_vtx(mut vs, c0 * 0.5f32, 0.0f32, s0 * 0.5f32, 0.0f32, nx, 0.52f32, nz, 0.5f32)
+        idxs.push(b); idxs.push(b + 1u32); idxs.push(b + 2u32)
+
+        let b2 = push_vtx(mut vs, 0.0f32, -0.5f32, 0.0f32, 0.5f32, nx, -0.52f32, nz, 0.0f32)
+        let _ = push_vtx(mut vs, c0 * 0.5f32, 0.0f32, s0 * 0.5f32, 0.0f32, nx, -0.52f32, nz, 0.5f32)
+        let _ = push_vtx(mut vs, c1 * 0.5f32, 0.0f32, s1 * 0.5f32, 1.0f32, nx, -0.52f32, nz, 0.5f32)
+        idxs.push(b2); idxs.push(b2 + 1u32); idxs.push(b2 + 2u32)
+    }
+    register_with_cluster(mut pool, vs, idxs, 0.55f32, 4u32)
+}
+
+priv fn build_default_mesh_pool() -> pora_rhi.GpuMeshPool {
+    let pool = pora_rhi.GpuMeshPool.new(1024u64, 4096u64, 16u64)
+    add_box_mesh(mut pool, 0u32)               // 0: Box
+    add_column_mesh(mut pool)                  // 1: Fluted Column
+    add_sphere_mesh(mut pool, 14u32, 20u32, false) // 2: Sphere
+    add_sphere_mesh(mut pool, 16u32, 20u32, true)  // 3: Capsule
+    add_crystal_mesh(mut pool)                 // 4: Crystal
+    add_box_mesh(mut pool, 5u32)               // 5: Ground
+    pool
+}
+
+@export("pora_web_mesh_pool_create")
+pub fn pora_web_mesh_pool_create() -> u64 {
+    std.hot.box_new<pora_rhi.GpuMeshPool>(build_default_mesh_pool())
+}
+
+@export("pora_web_mesh_pool_counts")
+pub fn pora_web_mesh_pool_counts(pool_h: u64, mut out: [u32]) -> u32 {
+    if pool_h == 0u64 || out.len() < 4u64 { return 0u32 }
+    match std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) {
+        .None => 0u32
+        .Some(p) => {
+            out[0] = p.total_vertices()
+            out[1] = p.total_indices()
+            out[2] = p.total_clusters()
+            out[3] = p.mesh_count()
+            std.hot.box_put<pora_rhi.GpuMeshPool>(pool_h, move p)
+            4u32
+        }
+    }
+}
+
+@export("pora_web_copy_mesh_pool_vertices")
+pub fn pora_web_copy_mesh_pool_vertices(pool_h: u64, mut out: [f32]) -> u32 {
+    if pool_h == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) {
+        .None => 0u32
+        .Some(p) => {
+            let n = p.copy_vertices_f32(mut out)
+            std.hot.box_put<pora_rhi.GpuMeshPool>(pool_h, move p)
+            n
+        }
+    }
+}
+
+@export("pora_web_copy_mesh_pool_indices")
+pub fn pora_web_copy_mesh_pool_indices(pool_h: u64, mut out: [u32]) -> u32 {
+    if pool_h == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) {
+        .None => 0u32
+        .Some(p) => {
+            let n = p.copy_indices_u32(mut out)
+            std.hot.box_put<pora_rhi.GpuMeshPool>(pool_h, move p)
+            n
+        }
+    }
+}
+
+@export("pora_web_copy_mesh_pool_descriptors")
+pub fn pora_web_copy_mesh_pool_descriptors(pool_h: u64, mut out: [u32]) -> u32 {
+    if pool_h == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) {
+        .None => 0u32
+        .Some(p) => {
+            let n = p.copy_descriptors_u32(mut out)
+            std.hot.box_put<pora_rhi.GpuMeshPool>(pool_h, move p)
+            n
+        }
+    }
+}
+
+@export("pora_web_copy_mesh_pool_clusters")
+pub fn pora_web_copy_mesh_pool_clusters(pool_h: u64, mut out: [f32]) -> u32 {
+    if pool_h == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) {
+        .None => 0u32
+        .Some(p) => {
+            let n = p.copy_clusters_f32(mut out)
+            std.hot.box_put<pora_rhi.GpuMeshPool>(pool_h, move p)
+            n
+        }
+    }
+}
+
+@export("pora_web_mesh_pool_destroy")
+pub fn pora_web_mesh_pool_destroy(pool_h: u64) -> u32 {
+    if pool_h == 0u64 { return 0u32 }
+    if std.hot.try_box_take<pora_rhi.GpuMeshPool>(pool_h) is .Some(_) { 1u32 } else { 0u32 }
+}
+
+// =============================================================================
+// 3. 2-Player Zero-Desync Co-Op Rollback, Lobby, Delta & Metrics WASM Bridge
+// =============================================================================
+pub struct WebCoopHost {
+    pub game: pora_game_survivors.ArenaGame
+    pub peer: pora_net.RollbackPeer
+    pub lobby: pora_net.LobbySession
+    pub bit_writer: pora_net.BitWriter
+    pub delta_baseline: Vec<pora_net.NetEntityPose>
+    pub delta_curr: Vec<pora_net.NetEntityPose>
+    pub delta_decoded: Vec<pora_net.NetEntityPose>
+    pub prev_kills: u32
+    pub prev_bolt_active: u8
+}
+
+@export("pora_web_room_code")
+pub fn pora_web_room_code(seed: u32, mut out: [u8]) -> u32 {
+    pora_net.RoomCode.generate(seed.to_u64()).copy_bytes(mut out)
+}
+
+@export("pora_web_coop_create")
+pub fn pora_web_coop_create(seed: u32, local_player: u32) -> u64 {
+    let slot = if local_player > 0u32 { 1u8 } else { 0u8 }
+    let s64 = if seed == 0u32 { 2026u64 } else { seed.to_u64() }
+    let res = try pora_game_survivors.ArenaGame.new(s64, 0u32)
+    match move res {
+        .Err(_) => 0u64
+        .Ok(game) => {
+            let room = pora_net.RoomCode.generate(s64)
+            let peer = pora_net.RollbackPeer.new_seeded(slot, s64)
+            let lobby = if slot == 0u8 {
+                pora_net.LobbySession.new_host(room, .WebRtcDataChannel)
+            } else {
+                pora_net.LobbySession.new_joiner(room, slot, .WebRtcDataChannel)
+            }
+            let base = Vec.with_capacity<pora_net.NetEntityPose>(24u64)
+            let curr = Vec.with_capacity<pora_net.NetEntityPose>(24u64)
+            let dec = Vec.with_capacity<pora_net.NetEntityPose>(24u64)
+            peer.state.to_entity_poses(mut base)
+            let host = WebCoopHost {
+                game,
+                peer,
+                lobby,
+                bit_writer: pora_net.BitWriter.with_capacity(512u64),
+                delta_baseline: base,
+                delta_curr: curr,
+                delta_decoded: dec,
+                prev_kills: 0u32,
+                prev_bolt_active: 0u8,
+            }
+            std.hot.box_new<WebCoopHost>(move host)
+        }
+    }
+}
+
+@export("pora_web_coop_destroy")
+pub fn pora_web_coop_destroy(handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    if std.hot.try_box_take<WebCoopHost>(handle) is .Some(_) { 1u32 } else { 0u32 }
+}
+
+@export("pora_web_coop_can_predict")
+pub fn pora_web_coop_can_predict(handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let ok = if h.peer.can_predict() { 1u32 } else { 0u32 }
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            ok
+        }
+    }
+}
+
+@export("pora_web_coop_step")
+pub fn pora_web_coop_step(handle: u64, move_x: f32, move_z: f32, buttons: u32, mut out_pkt: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let inp = pora_net.NetInputFrame.from_analog(h.peer.current_tick, move_x, move_z, (buttons & 0xFFu32).to_u8(), 0.0f32)
+            let pkt = h.peer.advance_local_tick(inp)
+            let n = pora_net.encode_redundant_packet(pkt, h.peer.confirmed_tick, mut out_pkt)
+
+            // Emit spatial audio cues for newly killed drones, fired bolts, or local dash
+            h.game.audio_events.clear()
+            if h.peer.state.coop_kills > h.prev_kills {
+                let lx = if h.peer.local_player == 0u8 { h.peer.state.p0_x } else { h.peer.state.p1_x }
+                let lz = if h.peer.local_player == 0u8 { h.peer.state.p0_z } else { h.peer.state.p1_z }
+                h.game.audio_events.push(pora_game_survivors.AudioEvent { kind: 3u32, x: lx, z: lz, pitch: 1.05f32 })
+            }
+            h.prev_kills = h.peer.state.coop_kills
+            let mask: u8 = 0u8
+            for bi in 0..8u64 {
+                if h.peer.state.bolts[bi].active {
+                    let bit = (1u64 << bi).to_u8()
+                    mask = mask | bit
+                    if (h.prev_bolt_active & bit) == 0u8 && h.game.audio_events.len() < 8u64 {
+                        h.game.audio_events.push(pora_game_survivors.AudioEvent {
+                            kind: 1u32, x: h.peer.state.bolts[bi].x, z: h.peer.state.bolts[bi].z,
+                            pitch: if h.peer.state.bolts[bi].owner == 0u8 { 1.0f32 } else { 1.18f32 },
+                        })
+                    }
+                }
+            }
+            h.prev_bolt_active = mask
+            if (buttons & 1u32) != 0u32 && h.game.audio_events.len() < 8u64 {
+                let lx = if h.peer.local_player == 0u8 { h.peer.state.p0_x } else { h.peer.state.p1_x }
+                let lz = if h.peer.local_player == 0u8 { h.peer.state.p0_z } else { h.peer.state.p1_z }
+                h.game.audio_events.push(pora_game_survivors.AudioEvent { kind: 5u32, x: lx, z: lz, pitch: 1.0f32 })
+            }
+
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
+}
+
+@export("pora_web_coop_pack_latest")
+pub fn pora_web_coop_pack_latest(handle: u64, mut out_pkt: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let pkt = h.peer.pack_latest_packet()
+            let n = pora_net.encode_redundant_packet(pkt, h.peer.confirmed_tick, mut out_pkt)
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
+}
+
+@export("pora_web_coop_make_ping")
+pub fn pora_web_coop_make_ping(handle: u64, now_ms: u32, mut out_pkt: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let ping = h.lobby.make_ping(now_ms, h.peer.current_tick)
+            let n = pora_net.encode_ping(ping, mut out_pkt)
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
+}
+
+@export("pora_web_coop_make_audit")
+pub fn pora_web_coop_make_audit(handle: u64, mut out_pkt: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let audit = pora_net.ChecksumAuditPacket.from_state(h.peer.confirmed_state())
+            let n = pora_net.encode_checksum_audit(audit, mut out_pkt)
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
+}
+
+/// Decodes and applies an incoming binary wire packet (`INPUT_BUNDLE`, `HELLO`, `PING`, `PONG`, `AUDIT`, `LEAVE`).
+/// Returns `(reply_bytes << 8) | status_code`.
+@export("pora_web_coop_recv")
+pub fn pora_web_coop_recv(handle: u64, pkt_bytes: [u8], now_ms: u32, mut out_reply: [u8]) -> u32 {
+    if handle == 0u64 || pkt_bytes.len() == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let msg_type = pkt_bytes[0]
+            let res: u32 = 0u32
+            if msg_type == pora_net.WIRE_MSG_INPUT_BUNDLE {
+                if pora_net.decode_redundant_packet(pkt_bytes) is .Some((pkt, ack)) {
+                    let prev_rb = h.peer.rollbacks_executed
+                    h.peer.receive_remote_packet_with_ack(pkt, ack)
+                    res = if h.peer.rollbacks_executed > prev_rb { 101u32 } else { 1u32 }
+                }
+            } else if msg_type == pora_net.WIRE_MSG_HELLO {
+                if pora_net.decode_hello(pkt_bytes) is .Some(hello) {
+                    let ack = h.lobby.on_hello(hello, h.peer.current_tick)
+                    let rlen = pora_net.encode_hello_ack(ack, mut out_reply)
+                    res = (rlen << 8u32) | 2u32
+                }
+            } else if msg_type == pora_net.WIRE_MSG_HELLO_ACK {
+                if pora_net.decode_hello_ack(pkt_bytes) is .Some(ack) {
+                    let _ = h.lobby.on_hello_ack(ack)
+                    res = 3u32
+                }
+            } else if msg_type == pora_net.WIRE_MSG_PING {
+                if pora_net.decode_ping(pkt_bytes) is .Some(ping) {
+                    let pong = h.lobby.on_ping(ping, now_ms, h.peer.current_tick)
+                    let rlen = pora_net.encode_pong(pong, mut out_reply)
+                    res = (rlen << 8u32) | 4u32
+                }
+            } else if msg_type == pora_net.WIRE_MSG_PONG {
+                if pora_net.decode_pong(pkt_bytes) is .Some(pong) {
+                    let _ = h.lobby.on_pong(pong, now_ms, h.peer.current_tick)
+                    res = 5u32
+                }
+            } else if msg_type == pora_net.WIRE_MSG_CHECKSUM_AUDIT {
+                if pora_net.decode_checksum_audit(pkt_bytes) is .Some(audit) {
+                    res = match h.lobby.verify_remote_checksum(h.peer, audit) {
+                        .Match { .. } => 6u32
+                        .Pending { .. } => 16u32
+                        .Mismatch { .. } => 26u32
+                    }
+                }
+            } else if msg_type == pora_net.WIRE_MSG_LEAVE {
+                if pora_net.decode_leave(pkt_bytes) is .Some(lv) {
+                    h.lobby.on_leave(lv)
+                    res = 7u32
+                }
+            }
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            res
+        }
+    }
+}
+
+/// Extracts the full 2-player co-op 3D arena frame (static courtyard + P1 Azure + P2 Solar-Gold +
+/// plasma bolts + arena swarm + deterministic midpoint camera) into `host.game` POD buffers.
+@export("pora_web_coop_extract_frame")
+pub fn pora_web_coop_extract_frame(
+    handle: u64,
+    width: u32,
+    height: u32,
+    diag_mode: u32,
+    use_confirmed: u32,
+) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let s = if use_confirmed != 0u32 { h.peer.confirmed_state() } else { h.peer.state.duplicate() }
+            let t_s = s.tick.to_f32() / 60.0f32
+            h.game.instances.clear()
+            h.game.lights.clear()
+
+            // 1. Courtyard static architecture & flickering ember braziers
+            for i in 0..h.game.static_props.len() {
+                let p = h.game.static_props[i]
+                let bob_y = if p.mat.emissive > 2.0f32 {
+                    std.f32.sin(t_s * 3.5f32 + i.to_f32()) * 0.08f32
+                } else { 0.0f32 }
+                let rot = if p.mat.emissive > 2.0f32 { p.yaw + t_s * 0.9f32 } else { p.yaw }
+                h.game.instances.push(pora_rhi.DrawInstance {
+                    pos_yaw: std.simd.f32x4.from_array([p.cx, p.cy + bob_y, p.cz, rot]),
+                    scale_mesh: std.simd.f32x4.from_array([p.sx, p.sy, p.sz, p.mesh_id]),
+                    albedo_rough: std.simd.f32x4.from_array([p.mat.r, p.mat.g, p.mat.b, p.mat.roughness]),
+                    metal_emit_flash: std.simd.f32x4.from_array([p.mat.metallic, p.mat.emissive, 0.0f32, 1.0f32]),
+                })
+                if p.light_intensity > 0.0f32 && h.game.lights.len() < 1024u64 {
+                    let flick = 0.92f32 + 0.08f32 * std.f32.sin(t_s * 9.0f32 + i.to_f32() * 1.7f32)
+                    h.game.lights.push(pora_rhi.PointLightGpu {
+                        pos_radius: std.simd.f32x4.from_array([p.cx, p.cy + 1.15f32, p.cz, p.light_radius]),
+                        color_intensity: std.simd.f32x4.from_array([p.light_r, p.light_g, p.light_b, p.light_intensity * flick]),
+                    })
+                }
+            }
+
+            // 2. Player 1 (Azure Vanguard) & Player 2 (Solar-Gold Vanguard) with smooth rollback offsets
+            let off0_x = if use_confirmed != 0u32 { 0.0f32 } else if h.peer.local_player == 0u8 { h.peer.local_smooth_err_x } else { h.peer.smooth_err_x }
+            let off0_z = if use_confirmed != 0u32 { 0.0f32 } else if h.peer.local_player == 0u8 { h.peer.local_smooth_err_z } else { h.peer.smooth_err_z }
+            let off1_x = if use_confirmed != 0u32 { 0.0f32 } else if h.peer.local_player == 1u8 { h.peer.local_smooth_err_x } else { h.peer.smooth_err_x }
+            let off1_z = if use_confirmed != 0u32 { 0.0f32 } else if h.peer.local_player == 1u8 { h.peer.local_smooth_err_z } else { h.peer.smooth_err_z }
+
+            let rx0 = s.p0_x + off0_x
+            let rz0 = s.p0_z + off0_z
+            let rx1 = s.p1_x + off1_x
+            let rz1 = s.p1_z + off1_z
+
+            // P1 body + crystalline visor crest + cyan light
+            h.game.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([rx0, 0.95f32, rz0, s.p0_yaw]),
+                scale_mesh: std.simd.f32x4.from_array([0.84f32, 1.88f32, 0.84f32, 3.0f32]),
+                albedo_rough: std.simd.f32x4.from_array([0.16f32, 0.56f32, 0.98f32, 0.28f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.75f32, 0.45f32, s.p0_flash, 10.0f32]),
+            })
+            h.game.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([rx0, 2.02f32, rz0, s.p0_yaw + t_s * 1.8f32]),
+                scale_mesh: std.simd.f32x4.from_array([0.36f32, 0.44f32, 0.36f32, 4.0f32]),
+                albedo_rough: std.simd.f32x4.from_array([0.24f32, 0.88f32, 1.0f32, 0.18f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.20f32, 2.4f32, 0.0f32, 11.0f32]),
+            })
+            h.game.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([rx0, 1.65f32, rz0, 12.0f32]),
+                color_intensity: std.simd.f32x4.from_array([0.24f32, 0.78f32, 1.0f32, 12.5f32]),
+            })
+
+            // P2 body + golden crest + solar-gold light
+            h.game.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([rx1, 0.95f32, rz1, s.p1_yaw]),
+                scale_mesh: std.simd.f32x4.from_array([0.84f32, 1.88f32, 0.84f32, 3.0f32]),
+                albedo_rough: std.simd.f32x4.from_array([0.96f32, 0.66f32, 0.14f32, 0.26f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.78f32, 0.48f32, s.p1_flash, 12.0f32]),
+            })
+            h.game.instances.push(pora_rhi.DrawInstance {
+                pos_yaw: std.simd.f32x4.from_array([rx1, 2.02f32, rz1, s.p1_yaw - t_s * 1.8f32]),
+                scale_mesh: std.simd.f32x4.from_array([0.36f32, 0.44f32, 0.36f32, 4.0f32]),
+                albedo_rough: std.simd.f32x4.from_array([1.0f32, 0.82f32, 0.24f32, 0.18f32]),
+                metal_emit_flash: std.simd.f32x4.from_array([0.25f32, 2.5f32, 0.0f32, 13.0f32]),
+            })
+            h.game.lights.push(pora_rhi.PointLightGpu {
+                pos_radius: std.simd.f32x4.from_array([rx1, 1.65f32, rz1, 12.0f32]),
+                color_intensity: std.simd.f32x4.from_array([1.0f32, 0.68f32, 0.20f32, 12.5f32]),
+            })
+
+            // 3. Co-op swarm drones & magma elites
+            for di in 0..16u64 {
+                let d = s.drones[di]
+                if !d.alive { continue }
+                let elite = d.kind == 1u8
+                let sc = if elite { 1.15f32 } else { 0.78f32 }
+                let ht = if elite { 1.68f32 } else { 1.18f32 }
+                let bob = std.f32.abs(std.f32.sin(t_s * 6.0f32 + di.to_f32() * 0.7f32)) * 0.14f32
+                h.game.instances.push(pora_rhi.DrawInstance {
+                    pos_yaw: std.simd.f32x4.from_array([d.x, ht * 0.5f32 + bob, d.z, d.yaw]),
+                    scale_mesh: std.simd.f32x4.from_array([sc, ht, sc, if elite { 4.0f32 } else { 3.0f32 }]),
+                    albedo_rough: std.simd.f32x4.from_array([if elite { 0.98f32 } else { 0.84f32 }, if elite { 0.32f32 } else { 0.14f32 }, if elite { 0.08f32 } else { 0.22f32 }, 0.42f32]),
+                    metal_emit_flash: std.simd.f32x4.from_array([0.35f32, if elite { 0.95f32 } else { 0.22f32 }, d.flash, (30u64 + di).to_f32()]),
+                })
+                if elite && h.game.lights.len() < 1024u64 {
+                    h.game.lights.push(pora_rhi.PointLightGpu {
+                        pos_radius: std.simd.f32x4.from_array([d.x, 1.1f32, d.z, 5.2f32]),
+                        color_intensity: std.simd.f32x4.from_array([1.0f32, 0.34f32, 0.10f32, 2.4f32]),
+                    })
+                }
+            }
+
+            // 4. Co-op plasma bolts (cyan for P1, amber-magenta for P2)
+            for bi in 0..8u64 {
+                let b = s.bolts[bi]
+                if !b.active { continue }
+                let is_p1 = b.owner == 1u8
+                let br = if is_p1 { 1.0f32 } else { 0.25f32 }
+                let bg = if is_p1 { 0.62f32 } else { 0.88f32 }
+                let bb = if is_p1 { 0.24f32 } else { 1.0f32 }
+                h.game.instances.push(pora_rhi.DrawInstance {
+                    pos_yaw: std.simd.f32x4.from_array([b.x, 0.98f32, b.z, t_s * 9.0f32]),
+                    scale_mesh: std.simd.f32x4.from_array([0.38f32, 0.38f32, 0.38f32, 2.0f32]),
+                    albedo_rough: std.simd.f32x4.from_array([br, bg, bb, 0.18f32]),
+                    metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 3.6f32, 0.0f32, (60u64 + bi).to_f32()]),
+                })
+                if h.game.lights.len() < 1024u64 {
+                    h.game.lights.push(pora_rhi.PointLightGpu {
+                        pos_radius: std.simd.f32x4.from_array([b.x, 1.0f32, b.z, 7.2f32]),
+                        color_intensity: std.simd.f32x4.from_array([br, bg, bb, 7.0f32]),
+                    })
+                }
+            }
+
+            // 5. Colonnade uplights
+            for ci in 0..12u32 {
+                if h.game.lights.len() >= 1024u64 { break }
+                let ang = (ci.to_f32() / 12.0f32) * std.f32.TAU
+                let (sa, ca) = std.f32.sin_cos(ang)
+                h.game.lights.push(pora_rhi.PointLightGpu {
+                    pos_radius: std.simd.f32x4.from_array([ca * 14.4f32, 0.65f32, sa * 14.4f32, 7.5f32]),
+                    color_intensity: std.simd.f32x4.from_array([0.96f32, 0.62f32, 0.28f32, 3.2f32]),
+                })
+            }
+
+            // 6. Shared deterministic co-op camera framing BOTH P1 & P2 cleanly
+            let w = if width == 0u32 { 1920u32 } else { width }
+            let ht_px = if height == 0u32 { 1080u32 } else { height }
+            let aspect = w.to_f32() / ht_px.to_f32()
+            let mid_x = (rx0 + rx1) * 0.5f32
+            let mid_z = (rz0 + rz1) * 0.5f32
+            let sep = std.f32.sqrt((rx1 - rx0) * (rx1 - rx0) + (rz1 - rz0) * (rz1 - rz0))
+            let zoom_y = std.f32.clamp(sep * 0.32f32, 0.0f32, 5.0f32)
+            let zoom_z = std.f32.clamp(sep * 0.42f32, 0.0f32, 6.0f32)
+            let eye = pora_math.Vec3.new(mid_x * 0.55f32, 13.5f32 + zoom_y, mid_z * 0.55f32 + 15.8f32 + zoom_z)
+            let target = pora_math.Vec3.new(mid_x * 0.55f32, 0.9f32, mid_z * 0.55f32)
+            let view = pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)
+            let proj = pora_math.Mat4.perspective_rh_zo(0.86f32, aspect, 0.2f32, 160.0f32)
+            let vp = proj.mul(view)
+
+            let sun_dir = pora_math.Vec3.new(0.55f32, 0.72f32, 0.42f32).normalize_or_zero()
+            let sun_view = pora_math.Mat4.look_at_rh(sun_dir.scale(38.0f32), pora_math.VEC3_ZERO, pora_math.VEC3_UP)
+            let sun_proj = pora_math.Mat4.ortho_rh_zo(-26.0f32, 26.0f32, -26.0f32, 26.0f32, 1.0f32, 90.0f32)
+            let sun_vp = sun_proj.mul(sun_view)
+
+            h.game.uniforms = pora_rhi.FrameUniforms {
+                vp_col0: vp.c0.to_simd4(),
+                vp_col1: vp.c1.to_simd4(),
+                vp_col2: vp.c2.to_simd4(),
+                vp_col3: vp.c3.to_simd4(),
+                sun_vp_col0: sun_vp.c0.to_simd4(),
+                sun_vp_col1: sun_vp.c1.to_simd4(),
+                sun_vp_col2: sun_vp.c2.to_simd4(),
+                sun_vp_col3: sun_vp.c3.to_simd4(),
+                camera_pos_time: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, t_s]),
+                sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.25f32]),
+                sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.84f32, 0.64f32, 0.22f32]),
+                sky_zenith_fog: std.simd.f32x4.from_array([0.025f32, 0.045f32, 0.11f32, 0.009f32]),
+                sky_horizon_exp: std.simd.f32x4.from_array([0.14f32, 0.11f32, 0.20f32, 1.05f32]),
+                ground_color_mode: std.simd.f32x4.from_array([0.04f32, 0.045f32, 0.06f32, mode_from_u32(diag_mode).to_f32()]),
+                viewport_counts: std.simd.f32x4.from_array([w.to_f32(), ht_px.to_f32(), h.game.lights.len().to_f32(), h.game.instances.len().to_f32()]),
+                player_pos_aura: std.simd.f32x4.from_array([rx0, 0.95f32, rz0, 3.2f32]),
+                post_params: std.simd.f32x4.from_array([1.05f32, 1.15f32, 0.32f32, 0.14f32]),
+                gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.85f32]),
+                svt_params: std.simd.f32x4.from_array([1.0f32, 256.0f32, s.tick.to_f32(), 0.0f32]),
+                reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32 / 60.0f32, 6.0f32]),
+            }
+
+            let n = h.game.instances.len().to_u32()
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
+}
+
+@export("pora_web_coop_copy_uniforms")
+pub fn pora_web_coop_copy_uniforms(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let n = copy_uniforms_from_game(h.game, mut out)
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
+}
+
+@export("pora_web_coop_copy_instances")
+pub fn pora_web_coop_copy_instances(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let n = copy_instances_from_game(h.game, mut out)
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
+}
+
+@export("pora_web_coop_copy_lights")
+pub fn pora_web_coop_copy_lights(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let n = copy_lights_from_game(h.game, mut out)
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
+}
+
+@export("pora_web_coop_copy_audio_events")
+pub fn pora_web_coop_copy_audio_events(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let lx = if h.peer.local_player == 0u8 { h.peer.state.p0_x } else { h.peer.state.p1_x }
+            let lz = if h.peer.local_player == 0u8 { h.peer.state.p0_z } else { h.peer.state.p1_z }
+            let cap_ev = out.len() / 4u64
+            let n = if h.game.audio_events.len() < cap_ev { h.game.audio_events.len() } else { cap_ev }
+            for i in 0..n {
+                let ev = h.game.audio_events[i]
+                let b = i * 4u64
+                out[b] = ev.kind.to_f32()
+                out[b + 1u64] = ev.x - lx
+                out[b + 2u64] = ev.z - lz
+                out[b + 3u64] = ev.pitch
+            }
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n.to_u32()
+        }
+    }
+}
+
+@export("pora_web_coop_metrics")
+pub fn pora_web_coop_metrics(
+    handle: u64,
+    rtt_override: f32,
+    jitter_override: f32,
+    loss_override: f32,
+    connected_peers: u32,
+    transport_id: u32,
+    mut out: [f32],
+) -> u32 {
+    if handle == 0u64 || out.len() < 16u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let rtt = if rtt_override >= 0.0f32 { rtt_override } else { h.lobby.pacer.ewma_rtt_ms }
+            let jit = if jitter_override >= 0.0f32 { jitter_override } else { h.lobby.pacer.jitter_ms }
+            let loss = if loss_override >= 0.0f32 { loss_override } else { h.lobby.estimated_loss_pct() }
+            let m = h.peer.metrics(pora_net.transport_from_u8(transport_id.to_u8()), connected_peers, rtt, jit, loss)
+            out[0] = m.local_tick.to_f32()
+            out[1] = m.confirmed_tick.to_f32()
+            out[2] = m.rollback_count.to_f32()
+            out[3] = m.max_rollback_depth.to_f32()
+            out[4] = m.rtt_ms
+            out[5] = m.jitter_ms
+            out[6] = m.loss_pct
+            out[7] = std.f32.sqrt(h.peer.smooth_err_x * h.peer.smooth_err_x + h.peer.smooth_err_z * h.peer.smooth_err_z)
+            out[8] = h.lobby.pacer.clock_rate_scale
+            out[9] = h.peer.state.coop_score.to_f32()
+            out[10] = h.peer.state.coop_kills.to_f32()
+            out[11] = h.peer.state.p0_hp
+            out[12] = h.peer.state.p1_hp
+            out[13] = h.lobby.verified_audits.to_f32()
+            out[14] = h.lobby.desync_count.to_f32()
+            out[15] = h.game.lights.len().to_f32()
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            16u32
+        }
+    }
+}
+
+/// Writes exact 64-bit FNV-1a `WorldChecksum` as `[tick, checksum_lo, checksum_hi, desync_count]` (`u32`).
+@export("pora_web_coop_checksum")
+pub fn pora_web_coop_checksum(handle: u64, use_confirmed: u32, mut out: [u32]) -> u32 {
+    if handle == 0u64 || out.len() < 4u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let s = if use_confirmed != 0u32 { h.peer.confirmed_state() } else { h.peer.state.duplicate() }
+            let cs = s.checksum()
+            out[0] = s.tick
+            out[1] = (cs & 0xFFFF_FFFFu64).to_u32()
+            out[2] = ((cs >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+            out[3] = h.lobby.desync_count
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            4u32
+        }
+    }
+}
+
+@export("pora_web_coop_encode_delta")
+pub fn pora_web_coop_encode_delta(handle: u64, mut out: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let s = h.peer.confirmed_state()
+            s.to_entity_poses(mut h.delta_curr)
+            let cs = pora_net.compute_poses_checksum(s.tick, h.delta_curr.view_of())
+            pora_net.encode_delta_snapshot(
+                s.tick,
+                if s.tick > 0u32 { s.tick - 1u32 } else { 0u32 },
+                cs,
+                h.delta_baseline.view_of(),
+                h.delta_curr.view_of(),
+                mut h.bit_writer,
+            )
+            let n = std.num.min(h.bit_writer.bytes.len(), out.len())
+            for i in 0..n { out[i] = h.bit_writer.bytes[i] }
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n.to_u32()
+        }
+    }
+}
+
+@export("pora_web_coop_decode_delta")
+pub fn pora_web_coop_decode_delta(handle: u64, data: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<WebCoopHost>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let (_, _, _) = pora_net.decode_delta_snapshot(data, h.delta_baseline.view_of(), mut h.delta_decoded)
+            let n = h.delta_decoded.len().to_u32()
+            std.hot.box_put<WebCoopHost>(handle, move h)
+            n
+        }
+    }
 }
