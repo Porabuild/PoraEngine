@@ -10,6 +10,7 @@ Package {
         Dep { name: "pora_assets" }
         Dep { name: "pora_geometry" }
         Dep { name: "pora_physics" }
+        Dep { name: "pora_net" }
         Dep { name: "pora_game_survivors" }
         Dep { name: "pora_metal", allow_ffi: true }
         Dep { name: "pora_vulkan", allow_ffi: true }

@@ -267,3 +267,77 @@ test "foliage_wind_zero_alloc_gusts_trample_blast_and_ribbon_mesh" {
         assert(std.f32.is_finite(pu[0]) && std.f32.is_finite(pu[1]) && std.f32.is_finite(pu[2]))
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn detonate_and_step_coupled_zero_alloc(
+    mut dw: pora_physics.DestructionWorld,
+    mut banners: [pora_physics.XpbdClothBanner],
+    mut foliage: pora_physics.FoliageField,
+    mut ragdolls: pora_physics.RagdollPool,
+    origin: pora_math.Vec3,
+) -> pora_physics.ShockwaveEvent {
+    let ev = dw.detonate_coupled_shockwave(
+        origin,
+        6.5f32,
+        24.0f32,
+        160.0f32,
+        4.8f32,
+        mut banners,
+        mut foliage,
+        mut ragdolls,
+    )
+    dw.step(1.0f32 / 60.0f32)
+    ragdolls.step(1.0f32 / 60.0f32)
+    foliage.step(1.0f32 / 60.0f32)
+    for i in 0..banners.len() {
+        banners[i].step(1.0f32 / 60.0f32, 0.5f32)
+    }
+    ev
+}
+
+test "coupled_combat_shockwave_cover_mask_ragdoll_knockback_cloth_and_foliage_zero_alloc" {
+    let dw = pora_physics.DestructionWorld.new(-9.81f32, 0.0f32, 20.0f32, 8u64, 64u64)
+    let p0 = dw.add_prop(.CoverWall, pora_math.Vec3.new(2.0f32, 0.65f32, 0.0f32), pora_math.Vec3.new(1.0f32, 0.65f32, 0.35f32), 100.0f32, 11u64)
+    let p1 = dw.add_prop(.CoverWall, pora_math.Vec3.new(-8.0f32, 0.65f32, 0.0f32), pora_math.Vec3.new(1.0f32, 0.65f32, 0.35f32), 100.0f32, 22u64)
+    assert(dw.prop_health_ratio(p0) > 0.99f32 && dw.prop_health_ratio(p1) > 0.99f32)
+
+    let banners = Vec.with_capacity<pora_physics.XpbdClothBanner>(2u64)
+    banners.push(pora_physics.XpbdClothBanner.new(pora_math.Vec3.new(3.0f32, 3.6f32, 0.0f32), 0.0f32, 0.7f32, 1.6f32, 3u32, 5u32, 0.0f32))
+    let foliage = pora_physics.FoliageField.new(24u64, pora_physics.WindParams.courtyard_ash())
+    foliage.spawn_courtyard_tufts(404u64, 16u32, 0.0f32, 1.5f32, 7.0f32)
+
+    let ragdolls = pora_physics.RagdollPool.new(-9.81f32, 0.0f32, 20.0f32, 16u64)
+    let kb0 = pora_physics.compute_radial_knockback(
+        pora_math.Vec3.new(1.0f32, 0.5f32, 0.0f32),
+        pora_math.Vec3.new(2.5f32, 0.9f32, 0.3f32),
+        6.0f32, 18.0f32, 1.5f32, 4.0f32,
+    )
+    assert(kb0.hit && kb0.vel_delta.x > 2.0f32 && kb0.vel_delta.y > 1.5f32 && kb0.tumble_ang_vel.len() > 1.0f32)
+    let _ = ragdolls.spawn_knockback(101u32, pora_math.Vec3.new(2.5f32, 0.9f32, 0.3f32), 0.42f32, 1.5f32, kb0)
+
+    let ev = detonate_and_step_coupled_zero_alloc(
+        mut dw,
+        mut banners.slice_mut(0u64, 1u64),
+        mut foliage,
+        mut ragdolls,
+        pora_math.Vec3.new(1.4f32, 0.7f32, 0.0f32),
+    )
+    assert(ev.props_fractured == 1u32 && ev.chunks_spawned == 12u32 && ev.ragdolls_launched == 1u32)
+    assert(ev.bass_intensity >= 0.75f32)
+    assert(dw.prop_health_ratio(p0) == 0.0f32 && dw.prop_health_ratio(p1) > 0.99f32)
+
+    // Cover bitmask triggers prop 1 deterministically (bit 1 = 2u32)
+    let mask_chunks = dw.trigger_cover_mask(2u32, 16.0f32)
+    assert(mask_chunks == 12u32 && dw.intact_prop_count() == 0u32)
+
+    // Step ragdoll to settle cleanly above floor_y
+    for _ in 0..240u64 {
+        ragdolls.step(1.0f32 / 60.0f32)
+    }
+    assert(ragdolls.active_count() == 1u32 && ragdolls.sleeping_count() == 1u32)
+    assert(ragdolls.bodies[0].pos.y >= 0.38f32 && ragdolls.bodies[0].pos.is_finite())
+
+    // Reset restores intact cover props cleanly with 0 heap allocations
+    dw.reset_all()
+    assert(dw.intact_prop_count() == 2u32 && dw.active_chunk_count() == 0u32)
+}

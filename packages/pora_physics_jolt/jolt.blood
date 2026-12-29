@@ -118,6 +118,37 @@ pub extern service NativeJolt {
         impulse: f32,
         upward_bias: f32,
     ) -> u32 = "pora_jolt_apply_radial_explosion"
+    fn apply_knockback_tumble(
+        handle: u64,
+        body_id: u32,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        radius: f32,
+        impulse: f32,
+        upward_bias: f32,
+        torque_scale: f32,
+    ) -> u32 = "pora_jolt_apply_knockback_tumble"
+    fn detonate_cover(
+        handle: u64,
+        cover_body_id: u32,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        hx: f32,
+        hy: f32,
+        hz: f32,
+        blast_ox: f32,
+        blast_oy: f32,
+        blast_oz: f32,
+        blast_radius: f32,
+        blast_impulse: f32,
+        upward_bias: f32,
+        seed: u64,
+        mut out_chunk_ids: [u32],
+        knockback_ids: [u32],
+        mut out_knocked: u32,
+    ) -> u32 = "pora_jolt_detonate_cover"
     fn set_velocity(handle: u64, body_id: u32, vx: f32, vy: f32, vz: f32) = "pora_jolt_set_velocity"
     fn apply_impulse(handle: u64, body_id: u32, ix: f32, iy: f32, iz: f32) = "pora_jolt_apply_impulse"
     fn get_pos(handle: u64, body_id: u32, mut out: JoltVec3) = "pora_jolt_get_pos"
@@ -259,6 +290,62 @@ pub fn JoltWorld.apply_radial_explosion(
         impulse,
         upward_bias,
     )
+}
+
+/// Applies radial knockback + ragdoll tumble torque to a single dynamic Jolt body.
+pub fn JoltWorld.apply_knockback_tumble(
+    mut w: JoltWorld,
+    body: pora_physics.BodyHandle,
+    origin: pora_math.Vec3,
+    radius_m: f32,
+    impulse: f32,
+    upward_bias: f32,
+    torque_scale: f32,
+) -> bool needs { NativeJolt } {
+    NativeJolt.apply_knockback_tumble(
+        w.raw,
+        body.index,
+        origin.x, origin.y, origin.z,
+        radius_m,
+        impulse,
+        upward_bias,
+        torque_scale,
+    ) != 0u32
+}
+
+/// Atomically fractures a static cover wall/pillar into dynamic masonry debris chunks AND applies
+/// radial ragdoll knockback/tumble impulses to nearby dynamic enemy bodies.
+/// Returns `(chunks_spawned, enemies_knocked)`.
+pub fn JoltWorld.detonate_cover(
+    mut w: JoltWorld,
+    cover_opt: Option<pora_physics.BodyHandle>,
+    center: pora_math.Vec3,
+    half_extents: pora_math.Vec3,
+    blast_origin: pora_math.Vec3,
+    blast_radius: f32,
+    blast_impulse: f32,
+    upward_bias: f32,
+    seed: u64,
+    mut out_chunk_ids: [u32],
+    knockback_ids: [u32],
+) -> (u32, u32) needs { NativeJolt } {
+    let cover_id = match cover_opt {
+        .Some(h) => h.index
+        .None => 0xFFFF_FFFFu32
+    }
+    let knocked: u32 = 0u32
+    let spawned = NativeJolt.detonate_cover(
+        w.raw,
+        cover_id,
+        center.x, center.y, center.z,
+        half_extents.x, half_extents.y, half_extents.z,
+        blast_origin.x, blast_origin.y, blast_origin.z,
+        blast_radius, blast_impulse, upward_bias, seed,
+        mut out_chunk_ids,
+        knockback_ids,
+        mut knocked,
+    )
+    (spawned, knocked)
 }
 
 pub fn JoltWorld.set_velocity(mut w: JoltWorld, h: pora_physics.BodyHandle, vel: pora_math.Vec3) needs { NativeJolt } {

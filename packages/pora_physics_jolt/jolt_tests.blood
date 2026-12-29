@@ -209,3 +209,64 @@ test "jolt_destructible_masonry_fracture_blast_bounce_and_sleep" {
         assert(awake_after >= 4u32)
     }
 }
+
+test "jolt_detonate_cover_fractures_wall_and_tumbles_nearby_ragdoll_enemies" {
+    provide { NativeJolt } {
+        let jw = JoltWorld.new(-9.81f32, 0.0f32, 512u32)?
+        defer JoltWorld.destroy(move jw)
+
+        let cover = jw.add_body(
+            .Static,
+            .Box { hx: 1.0f32, hy: 0.65f32, hz: 0.35f32 },
+            pora_math.Vec3.new(2.5f32, 0.65f32, 0.0f32),
+            0.0f32,
+            0.25f32,
+            false,
+        )
+        let enemy_near = jw.add_body(
+            .Dynamic,
+            .Capsule { radius: 0.35f32, half_height: 0.55f32 },
+            pora_math.Vec3.new(3.8f32, 0.95f32, 0.4f32),
+            1.8f32,
+            0.25f32,
+            false,
+        )
+        let enemy_far = jw.add_body(
+            .Dynamic,
+            .Capsule { radius: 0.35f32, half_height: 0.55f32 },
+            pora_math.Vec3.new(-15.0f32, 0.95f32, 0.0f32),
+            1.8f32,
+            0.25f32,
+            false,
+        )
+
+        let chunk_ids = Vec.filled<u32>(16u64, 0u32)
+        let targets = [enemy_near.index, enemy_far.index]
+        let (spawned, knocked) = jw.detonate_cover(
+            .Some(cover),
+            pora_math.Vec3.new(2.5f32, 0.65f32, 0.0f32),
+            pora_math.Vec3.new(1.0f32, 0.65f32, 0.35f32),
+            pora_math.Vec3.new(2.0f32, 0.6f32, 0.0f32),
+            7.0f32,
+            24.0f32,
+            8.0f32,
+            505u64,
+            mut chunk_ids.slice_mut(0u64, 16u64),
+            targets,
+        )
+        assert(spawned == 12u32)
+        assert(knocked == 1u32) // near enemy blasted, far enemy untouched
+
+        let v_near = jw.body_vel(enemy_near)
+        let v_far = jw.body_vel(enemy_far)
+        assert(v_near.x > 3.0f32 && v_near.y > 1.0f32)
+        assert(std.f32.abs(v_far.x) < 0.01f32)
+
+        for _ in 0..30u64 {
+            assert(jw.step(1.0f32 / 60.0f32) == 0i32)
+        }
+        let rot_near = jw.body_rot(enemy_near)
+        // Angular tumble rotated enemy capsule away from identity quaternion
+        assert(std.f32.abs(rot_near.w) < 0.995f32)
+    }
+}

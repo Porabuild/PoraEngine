@@ -148,3 +148,161 @@ test "fuzz: foliage wind springs stay finite and arc-length bounded under random
         assert idxs[i] < nv
     }
 }
+
+@tag("vm_fuzz")
+test "fuzz: SceneMutationHistory weather transitions, extreme floats, and undo/reset stay finite and clamped" (seed: u64, mut tape: std.Tape) {
+    let hist = pora_scene.SceneMutationHistory.new()
+    assert hist.depth() == 0u64
+
+    for step_i in 0..48u64 {
+        let op = tape.pick(8u64)
+        if op == 0u64 {
+            let prev_d = hist.depth()
+            let ok = hist.undo()
+            if prev_d == 0u64 {
+                assert !ok && hist.depth() == 0u64
+            } else {
+                assert ok && hist.depth() == prev_d - 1u64
+            }
+        } else if op == 1u64 {
+            hist.reset()
+            assert hist.current.weather == .StormDusk
+        } else {
+            let wp = match tape.pick(4u64) {
+                0u64 => pora_scene.WeatherPreset.StormDusk
+                1u64 => pora_scene.WeatherPreset.BloodEclipse
+                2u64 => pora_scene.WeatherPreset.OvercastRain
+                _ => pora_scene.WeatherPreset.AshDawn
+            }
+            let next = pora_scene.SceneMutationConfig.from_weather(wp)
+            // Drive extreme out-of-range values to prove strict clamping invariants
+            next.sun_azimuth_deg = (tape.pick(800u64).to_i64() - 400).to_f32()
+            next.sun_elevation_deg = (tape.pick(200u64).to_i64() - 50).to_f32()
+            next.fog_density = (tape.pick(50u64).to_i64() - 10).to_f32() * 0.01f32
+            next.exposure_ev = (tape.pick(60u64).to_i64() - 10).to_f32() * 0.1f32
+            next.bloom_intensity = (tape.pick(40u64).to_i64() - 10).to_f32() * 0.1f32
+            next.ssr_strength = (tape.pick(40u64).to_i64() - 10).to_f32() * 0.1f32
+            next.wetness = (tape.pick(40u64).to_i64() - 10).to_f32() * 0.1f32
+            next.godray_strength = (tape.pick(50u64).to_i64() - 10).to_f32() * 0.1f32
+            next.sharpen_strength = (tape.pick(30u64).to_i64() - 5).to_f32() * 0.1f32
+            next.cam_yaw_offset_deg = (tape.pick(600u64).to_i64() - 300).to_f32()
+            next.cam_pitch_offset_deg = (tape.pick(200u64).to_i64() - 100).to_f32()
+            next.cam_zoom_scale = (tape.pick(50u64).to_i64() - 5).to_f32() * 0.1f32
+            next.blast_cover_mask = ((seed ^ step_i) & 255u64).to_u32()
+
+            let snap = hist.current.clone_cfg()
+            hist.push_and_apply(next)
+            // Verify exact undo restoration on every 7th push
+            if (step_i % 7u64) == 3u64 {
+                let applied = hist.current.clone_cfg()
+                assert hist.undo()
+                assert hist.current == snap
+                hist.push_and_apply(applied)
+            }
+        }
+
+        assert hist.depth() <= pora_scene.MAX_MUTATION_UNDO_DEPTH
+        let c = hist.current
+        assert c.sun_azimuth_deg >= -180.0f32 && c.sun_azimuth_deg <= 180.0f32
+        assert c.sun_elevation_deg >= 5.0f32 && c.sun_elevation_deg <= 85.0f32
+        assert c.fog_density >= 0.0f32 && c.fog_density <= 0.08f32
+        assert c.exposure_ev >= 0.25f32 && c.exposure_ev <= 3.0f32
+        assert c.bloom_intensity >= 0.0f32 && c.bloom_intensity <= 1.5f32
+        assert c.ssr_strength >= 0.0f32 && c.ssr_strength <= 1.0f32
+        assert c.wetness >= 0.0f32 && c.wetness <= 1.0f32
+        assert c.godray_strength >= 0.0f32 && c.godray_strength <= 2.0f32
+        assert c.sharpen_strength >= 0.0f32 && c.sharpen_strength <= 0.995f32
+        assert c.cam_yaw_offset_deg >= -180.0f32 && c.cam_yaw_offset_deg <= 180.0f32
+        assert c.cam_pitch_offset_deg >= -45.0f32 && c.cam_pitch_offset_deg <= 45.0f32
+        assert c.cam_zoom_scale >= 0.45f32 && c.cam_zoom_scale <= 2.5f32
+
+        let sd = c.sun_direction()
+        let slen = sd.len()
+        assert sd.is_finite() && slen > 0.99f32 && slen < 1.01f32
+        let packed = c.packed_godray_sharpen()
+        assert std.f32.is_finite(packed) && packed >= 0.0f32
+    }
+}
+
+@tag("vm_fuzz")
+test "fuzz: combat coupled shockwave, ragdoll knockback tumble, cloth gusts, and foliage bend stay finite and bounded" (seed: u64, mut tape: std.Tape) {
+    let floor_y = 0.0f32
+    let arena_half = 18.0f32
+    let dw = pora_physics.DestructionWorld.new(-9.81f32, floor_y, arena_half, 8u64, 48u64)
+    let id0 = dw.add_prop(.CoverWall, pora_math.Vec3.new(2.0f32, 0.7f32, 0.0f32), pora_math.Vec3.new(1.0f32, 0.7f32, 0.35f32), 60.0f32, seed ^ 1u64)
+    let id1 = dw.add_prop(.StonePillar, pora_math.Vec3.new(-3.0f32, 1.5f32, 2.0f32), pora_math.Vec3.new(0.55f32, 1.5f32, 0.55f32), 85.0f32, seed ^ 2u64)
+
+    let ragdolls = pora_physics.RagdollPool.new(-14.0f32, floor_y, arena_half, 16u64)
+    let banners = Vec.with_capacity<pora_physics.XpbdClothBanner>(2u64)
+    banners.push(pora_physics.XpbdClothBanner.new(pora_math.Vec3.new(0.0f32, 4.0f32, -2.0f32), 0.3f32, 0.8f32, 1.8f32, 3u32, 4u32, 0.0f32))
+    let pinned0 = banners[0].particles[0].pos
+
+    let foliage = pora_physics.FoliageField.new(16u64, pora_physics.WindParams.courtyard_ash())
+    foliage.spawn_courtyard_tufts(seed, 12u32, 0.0f32, 1.5f32, 10.0f32)
+
+    let time_s = 0.0f32
+    for step_i in 0..35u64 {
+        if step_i == 0u64 || tape.pick(6u64) == 0u64 {
+            let ex = (tape.pick(17u64).to_i64() - 8).to_f32()
+            let ez = (tape.pick(17u64).to_i64() - 8).to_f32()
+            let origin = pora_math.Vec3.new(ex, 0.6f32, ez)
+            let kb = pora_physics.compute_radial_knockback(
+                origin,
+                pora_math.Vec3.new(ex + 0.8f32, 0.9f32, ez - 0.6f32),
+                6.0f32,
+                16.0f32,
+                1.2f32,
+                4.2f32,
+            )
+            let _ = ragdolls.spawn_knockback(
+                step_i.to_u32(),
+                pora_math.Vec3.new(ex + 0.8f32, 0.9f32, ez - 0.6f32),
+                0.42f32,
+                1.2f32,
+                kb,
+            )
+            let rad = 4.0f32 + tape.pick(9u64).to_f32()
+            let imp = 8.0f32 + tape.pick(24u64).to_f32()
+            let dmg = 30.0f32 + tape.pick(90u64).to_f32()
+            let ev = dw.detonate_coupled_shockwave(
+                origin,
+                rad,
+                imp,
+                dmg,
+                4.0f32,
+                mut banners.slice_mut(0u64, 1u64),
+                mut foliage,
+                mut ragdolls,
+            )
+            assert std.f32.is_finite(ev.bass_intensity) && ev.bass_intensity >= 0.0f32 && ev.bass_intensity <= 1.0f32
+        }
+        if tape.pick(9u64) == 0u64 {
+            let _ = dw.trigger_cover_mask(tape.pick(4u64).to_u32(), 18.0f32)
+        }
+
+        let dt = (8u64 + tape.pick(18u64)).to_f32() * 0.001f32
+        time_s = time_s + dt
+        dw.step(dt)
+        ragdolls.step(dt)
+        banners[0].step(dt, time_s)
+        foliage.step(dt)
+
+        assert dw.prop_health_ratio(id0) >= 0.0f32 && dw.prop_health_ratio(id0) <= 1.0f32
+        assert dw.prop_health_ratio(id1) >= 0.0f32 && dw.prop_health_ratio(id1) <= 1.0f32
+        assert banners[0].particles[0].pos.sub(pinned0).len() < 1.0e-5f32
+        assert banners[0].max_stretch_ratio() < 0.15f32
+        assert foliage.max_bend_ratio() <= 0.83f32
+
+        for ri in 0..ragdolls.bodies.len() {
+            let rb = ragdolls.bodies[ri]
+            if !rb.active { continue }
+            assert rb.pos.is_finite() && rb.vel.is_finite() && rb.ang_vel.is_finite()
+            assert std.f32.is_finite(rb.rot.x) && std.f32.is_finite(rb.rot.y)
+            assert std.f32.is_finite(rb.rot.z) && std.f32.is_finite(rb.rot.w)
+            assert rb.pos.y >= floor_y - 0.05f32
+            assert std.f32.abs(rb.pos.x) <= arena_half + 0.05f32
+            assert std.f32.abs(rb.pos.z) <= arena_half + 0.05f32
+            assert rb.vel.len() <= 45.0f32
+        }
+    }
+}

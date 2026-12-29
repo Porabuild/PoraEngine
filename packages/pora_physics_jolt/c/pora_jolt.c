@@ -533,6 +533,110 @@ uint32_t pora_jolt_apply_radial_explosion(
     return affected;
 }
 
+uint32_t pora_jolt_apply_knockback_tumble(
+    uint64_t handle,
+    uint32_t body_id,
+    float ox,
+    float oy,
+    float oz,
+    float radius,
+    float impulse,
+    float upward_bias,
+    float torque_scale
+) {
+    if (handle == 0 || body_id == 0xFFFFFFFFu || !isfinite(radius) || radius <= 0.05f) return 0u;
+    PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
+    JPH_BodyID bid = (JPH_BodyID)body_id;
+    if (!JPH_BodyInterface_IsAdded(w->body_if, bid)) return 0u;
+    if (JPH_BodyInterface_GetMotionType(w->body_if, bid) != JPH_MotionType_Dynamic) return 0u;
+
+    JPH_RVec3 p = { 0.0f, 0.0f, 0.0f };
+    JPH_BodyInterface_GetCenterOfMassPosition(w->body_if, bid, &p);
+    float dx = p.x - ox;
+    float dy = p.y - oy;
+    float dz = p.z - oz;
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (!isfinite(dist) || dist >= radius) return 0u;
+
+    float safe_imp = pora_clampf(impulse, 0.0f, 120.0f);
+    float safe_up = pora_clampf(upward_bias, 0.0f, 40.0f);
+    float safe_tq = pora_clampf(torque_scale, 0.0f, 2.0f);
+    float atten = 1.0f - (dist / radius);
+    float falloff = atten * atten;
+
+    float dir_x = 0.0f, dir_y = 0.35f, dir_z = -0.936f;
+    if (dist > 1.0e-3f) {
+        dir_x = dx / dist;
+        dir_y = dy / dist;
+        dir_z = dz / dist;
+    }
+
+    JPH_BodyInterface_ActivateBody(w->body_if, bid);
+    JPH_Vec3 lin = {
+        dir_x * safe_imp * falloff,
+        dir_y * safe_imp * falloff + safe_up * falloff,
+        dir_z * safe_imp * falloff,
+    };
+    JPH_BodyInterface_AddImpulse(w->body_if, bid, &lin);
+
+    JPH_Vec3 ang = {
+        dir_z * safe_imp * safe_tq * falloff,
+        0.0f,
+        -dir_x * safe_imp * safe_tq * falloff,
+    };
+    JPH_BodyInterface_AddAngularImpulse(w->body_if, bid, &ang);
+    return 1u;
+}
+
+uint32_t pora_jolt_detonate_cover(
+    uint64_t handle,
+    uint32_t cover_body_id,
+    float cx,
+    float cy,
+    float cz,
+    float hx,
+    float hy,
+    float hz,
+    float blast_ox,
+    float blast_oy,
+    float blast_oz,
+    float blast_radius,
+    float blast_impulse,
+    float upward_bias,
+    uint64_t seed,
+    uint32_t *out_chunk_ids,
+    size_t out_cap,
+    const uint32_t *knockback_ids,
+    size_t knockback_count,
+    uint32_t *out_knocked_count
+) {
+    if (out_knocked_count) *out_knocked_count = 0u;
+    if (handle == 0) return 0u;
+
+    uint32_t nx = hx >= hy ? 3u : 2u;
+    uint32_t ny = hy > hx ? 3u : 2u;
+    uint32_t nz = 2u;
+    uint32_t spawned = pora_jolt_fracture_box(
+        handle, cover_body_id,
+        cx, cy, cz, hx, hy, hz,
+        nx, ny, nz,
+        blast_ox, blast_oy, blast_oz,
+        blast_impulse, upward_bias, seed,
+        out_chunk_ids, out_cap);
+
+    uint32_t knocked = 0u;
+    if (knockback_ids && knockback_count > 0u) {
+        for (size_t i = 0u; i < knockback_count; i++) {
+            knocked += pora_jolt_apply_knockback_tumble(
+                handle, knockback_ids[i],
+                blast_ox, blast_oy, blast_oz,
+                blast_radius, blast_impulse, upward_bias, 0.22f);
+        }
+    }
+    if (out_knocked_count) *out_knocked_count = knocked;
+    return spawned;
+}
+
 void pora_jolt_set_velocity(uint64_t handle, uint32_t body_id, float vx, float vy, float vz) {
     if (handle == 0) return;
     PoraJoltWorld *w = (PoraJoltWorld *)(uintptr_t)handle;
