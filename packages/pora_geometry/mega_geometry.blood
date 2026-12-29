@@ -5,20 +5,6 @@
 /// Vulkan 1.4, DirectX 12, and Browser WebGPU.
 namespace pora_geometry
 
-/// GPU-aligned Meshlet Cluster descriptor (64 bytes, zero padding) shared across C/Metal/WGSL/HLSL.
-/// - `bound_sphere`: (center_x, center_y, center_z, radius_m)
-/// - `cone_axis_cutoff`: (axis_x, axis_y, axis_z, backface_cone_cutoff)
-/// - `lod_parent_sphere`: (parent_cx, parent_cy, parent_cz, parent_error_m)
-/// - `meta`: (first_index, index_count, lod_level, self_error_m)
-@repr(C, nopad)
-@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
-pub struct MeshletClusterGpu {
-    pub bound_sphere: simd<f32, 4>
-    pub cone_axis_cutoff: simd<f32, 4>
-    pub lod_parent_sphere: simd<f32, 4>
-    pub index_lod_err: simd<f32, 4>
-}
-
 /// Compact GPU indirect draw command (16 bytes, zero padding) emitted by GPU/CPU cluster culling.
 @repr(C, nopad)
 @derive(Copy, Eq, Show, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
@@ -57,21 +43,22 @@ pub struct ClusterDag {
     pub leaf_count: u32
     pub total_triangles: u32
     pub clusters: Vec<DagCluster>
-    pub gpu_clusters: Vec<MeshletClusterGpu>
+    pub gpu_clusters: Vec<pora_rhi.MeshletClusterGpu>
     pub indices: Vec<u32>
 }
 
 /// Emits C/Metal/WGSL/HLSL ABI declarations for Mega Geometry GPU structs.
+/// `MeshletClusterGpu` lives in `pora_abi_gen.h` (single source of truth, zero C redefinitions).
 pub fn emit_geometry_c_abi() -> str {
-    abi.c_header("PORA_MEGA_GEOMETRY_ABI_H", [
-        abi.C.c_decl(Option<MeshletClusterGpu>.None),
+    let body = abi.c_header("PORA_MEGA_GEOMETRY_INNER_H", [
         abi.C.c_decl(Option<IndirectClusterCmd>.None),
         abi.C.c_decl(Option<LightReservoirGpu>.None),
     ])
+    "#ifndef PORA_MEGA_GEOMETRY_ABI_H\n#define PORA_MEGA_GEOMETRY_ABI_H\n#include \"pora_abi_gen.h\"\n$body\n_Static_assert(sizeof(MeshletClusterGpu) == 64, \"MeshletClusterGpu: size from pora_abi_gen.h\");\n#endif\n"
 }
 
-priv fn pack_meshlet_gpu(c: DagCluster) -> MeshletClusterGpu {
-    MeshletClusterGpu {
+priv fn pack_meshlet_gpu(c: DagCluster) -> pora_rhi.MeshletClusterGpu {
+    pora_rhi.MeshletClusterGpu {
         bound_sphere: std.simd.f32x4.from_array([c.center.x, c.center.y, c.center.z, c.radius]),
         cone_axis_cutoff: std.simd.f32x4.from_array([c.cone_axis.x, c.cone_axis.y, c.cone_axis.z, c.cone_cutoff]),
         lod_parent_sphere: std.simd.f32x4.from_array([c.parent_center.x, c.parent_center.y, c.parent_center.z, c.parent_error_m]),
@@ -244,7 +231,7 @@ pub fn build_cluster_dag(mesh: pora_assets.MeshSource, max_verts: u32, max_tris:
         cur_lod = next_lod
     }
 
-    let gpu_clusters = Vec.with_capacity<MeshletClusterGpu>(clusters.len())
+    let gpu_clusters = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(clusters.len())
     for i in 0..clusters.len() {
         gpu_clusters.push(pack_meshlet_gpu(clusters[i]))
     }

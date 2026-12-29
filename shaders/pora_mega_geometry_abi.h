@@ -1,34 +1,11 @@
 #ifndef PORA_MEGA_GEOMETRY_ABI_H
 #define PORA_MEGA_GEOMETRY_ABI_H
+#include "pora_abi_gen.h"
+#ifndef PORA_MEGA_GEOMETRY_INNER_H
+#define PORA_MEGA_GEOMETRY_INNER_H
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-
-#ifndef blood_f32x4_defined
-#define blood_f32x4_defined
-#if defined(__clang__)
-typedef float blood_f32x4 __attribute__((ext_vector_type(4)));
-#elif defined(__GNUC__)
-typedef float blood_f32x4 __attribute__((vector_size(16)));
-#elif defined(_MSC_VER) && defined(_M_ARM64)
-#include <arm_neon.h>
-typedef __n128 blood_f32x4;
-#else
-#error "blood_f32x4 requires Clang, GCC, or MSVC ARM64 vector ABI support"
-#endif
-#endif
-typedef struct MeshletClusterGpu {
-    blood_f32x4 bound_sphere;
-    blood_f32x4 cone_axis_cutoff;
-    blood_f32x4 lod_parent_sphere;
-    blood_f32x4 index_lod_err;
-} MeshletClusterGpu;
-_Static_assert(sizeof(MeshletClusterGpu) == 64, "MeshletClusterGpu: size");
-_Static_assert(_Alignof(MeshletClusterGpu) == 16, "MeshletClusterGpu: align");
-_Static_assert(offsetof(MeshletClusterGpu, bound_sphere) == 0, "MeshletClusterGpu.bound_sphere: offset");
-_Static_assert(offsetof(MeshletClusterGpu, cone_axis_cutoff) == 16, "MeshletClusterGpu.cone_axis_cutoff: offset");
-_Static_assert(offsetof(MeshletClusterGpu, lod_parent_sphere) == 32, "MeshletClusterGpu.lod_parent_sphere: offset");
-_Static_assert(offsetof(MeshletClusterGpu, index_lod_err) == 48, "MeshletClusterGpu.index_lod_err: offset");
 
 typedef struct IndirectClusterCmd {
     uint32_t cluster_id;
@@ -64,4 +41,7 @@ _Static_assert(offsetof(LightReservoirGpu, hit_x) == 20, "LightReservoirGpu.hit_
 _Static_assert(offsetof(LightReservoirGpu, hit_y) == 24, "LightReservoirGpu.hit_y: offset");
 _Static_assert(offsetof(LightReservoirGpu, hit_z) == 28, "LightReservoirGpu.hit_z: offset");
 
+#endif
+
+_Static_assert(sizeof(MeshletClusterGpu) == 64, "MeshletClusterGpu: size from pora_abi_gen.h");
 #endif

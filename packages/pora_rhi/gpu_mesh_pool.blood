@@ -1,0 +1,151 @@
+/// Pure-Blood Unified GPU Mesh & Cluster Pool (`GpuMeshPool`).
+/// Shared Phase 4.0 contract decoupling asset cooking (`pora_assets` / WS-B) from
+/// GPU upload & indirect meshlet dispatch (`pora_metal`, `pora_vulkan`, `pora_dx12` / WS-A,
+/// and `pora_web` / WS-C). Zero FFI deps, zero GC, flat POD slices.
+namespace pora_rhi
+
+pub struct GpuMeshPool {
+    pub vertices: Vec<VertexGpu>
+    pub indices: Vec<u32>
+    pub clusters: Vec<MeshletClusterGpu>
+    pub meshes: Vec<MeshDescriptorGpu>
+    pub version: u64
+}
+
+pub fn GpuMeshPool.new(vert_cap: u64, idx_cap: u64, cluster_cap: u64) -> GpuMeshPool {
+    GpuMeshPool {
+        vertices: Vec.with_capacity<VertexGpu>(vert_cap),
+        indices: Vec.with_capacity<u32>(idx_cap),
+        clusters: Vec.with_capacity<MeshletClusterGpu>(cluster_cap),
+        meshes: Vec.with_capacity<MeshDescriptorGpu>(MAX_MESH_ASSETS.to_u64()),
+        version: 1u64,
+    }
+}
+
+pub fn GpuMeshPool.clear(mut pool: GpuMeshPool) {
+    pool.vertices.clear()
+    pool.indices.clear()
+    pool.clusters.clear()
+    pool.meshes.clear()
+    pool.version += 1u64
+}
+
+/// Registers a cooked mesh (`verts`, local 0-based `idxs`, and optional meshlet `clusters`)
+/// into the unified pool, automatically rebasing vertex and index offsets.
+/// Returns the assigned `mesh_asset_id` (`0..MAX_MESH_ASSETS-1`).
+pub fn GpuMeshPool.register_mesh(
+    mut pool: GpuMeshPool,
+    verts: [VertexGpu],
+    idxs: [u32],
+    mesh_clusters: [MeshletClusterGpu],
+    material_flags: u32,
+) -> u32 {
+    let mesh_id = pool.meshes.len().to_u32()
+    let first_vertex = pool.vertices.len().to_u32()
+    let first_index = pool.indices.len().to_u32()
+    let first_cluster = pool.clusters.len().to_u32()
+
+    for i in 0..verts.len() {
+        pool.vertices.push(verts[i])
+    }
+    // Rebase local vertex indices into global pool vertex space so single-buffer draws work everywhere
+    for i in 0..idxs.len() {
+        pool.indices.push(first_vertex + idxs[i])
+    }
+    // Rebase each cluster's `first_index` into global pool index space
+    for i in 0..mesh_clusters.len() {
+        let c = mesh_clusters[i]
+        let meta = std.simd.f32x4.to_array(c.index_lod_err)
+        let global_first = first_index.to_f32() + meta[0]
+        pool.clusters.push(MeshletClusterGpu {
+            bound_sphere: c.bound_sphere,
+            cone_axis_cutoff: c.cone_axis_cutoff,
+            lod_parent_sphere: c.lod_parent_sphere,
+            index_lod_err: std.simd.f32x4.from_array([global_first, meta[1], meta[2], meta[3]]),
+        })
+    }
+
+    pool.meshes.push(MeshDescriptorGpu {
+        first_vertex,
+        vertex_count: verts.len().to_u32(),
+        first_index,
+        index_count: idxs.len().to_u32(),
+        first_cluster,
+        cluster_count: mesh_clusters.len().to_u32(),
+        material_flags,
+        pad0: 0u32,
+    })
+    pool.version += 1u64
+    mesh_id
+}
+
+pub fn GpuMeshPool.mesh_count(pool: GpuMeshPool) -> u32 { pool.meshes.len().to_u32() }
+pub fn GpuMeshPool.total_vertices(pool: GpuMeshPool) -> u32 { pool.vertices.len().to_u32() }
+pub fn GpuMeshPool.total_indices(pool: GpuMeshPool) -> u32 { pool.indices.len().to_u32() }
+pub fn GpuMeshPool.total_clusters(pool: GpuMeshPool) -> u32 { pool.clusters.len().to_u32() }
+
+pub fn GpuMeshPool.gpu_bytes(pool: GpuMeshPool) -> u64 {
+    pool.vertices.len() * 32u64
+        + pool.indices.len() * 4u64
+        + pool.clusters.len() * 64u64
+        + pool.meshes.len() * 32u64
+}
+
+/// Zero-alloc flat f32 export of `vertices` (8 floats per `VertexGpu`) for WASM -> WebGPU upload.
+pub fn GpuMeshPool.copy_vertices_f32(pool: GpuMeshPool, mut out: [f32]) -> u32 {
+    let cap_v = out.len() / 8u64
+    let n = std.num.min(pool.vertices.len(), cap_v)
+    for i in 0..n {
+        let pu = std.simd.f32x4.to_array(pool.vertices[i].pos_u)
+        let nv = std.simd.f32x4.to_array(pool.vertices[i].norm_v)
+        let b = i * 8u64
+        out[b + 0u64] = pu[0]; out[b + 1u64] = pu[1]; out[b + 2u64] = pu[2]; out[b + 3u64] = pu[3]
+        out[b + 4u64] = nv[0]; out[b + 5u64] = nv[1]; out[b + 6u64] = nv[2]; out[b + 7u64] = nv[3]
+    }
+    n.to_u32()
+}
+
+/// Zero-alloc flat u32 export of `indices` for WASM -> WebGPU upload.
+pub fn GpuMeshPool.copy_indices_u32(pool: GpuMeshPool, mut out: [u32]) -> u32 {
+    let n = std.num.min(pool.indices.len(), out.len())
+    for i in 0..n { out[i] = pool.indices[i] }
+    n.to_u32()
+}
+
+/// Zero-alloc flat u32 export of `meshes` (8 u32s per `MeshDescriptorGpu`) for WASM -> WebGPU upload.
+pub fn GpuMeshPool.copy_descriptors_u32(pool: GpuMeshPool, mut out: [u32]) -> u32 {
+    let cap_m = out.len() / 8u64
+    let n = std.num.min(pool.meshes.len(), cap_m)
+    for i in 0..n {
+        let m = pool.meshes[i]
+        let b = i * 8u64
+        out[b + 0u64] = m.first_vertex
+        out[b + 1u64] = m.vertex_count
+        out[b + 2u64] = m.first_index
+        out[b + 3u64] = m.index_count
+        out[b + 4u64] = m.first_cluster
+        out[b + 5u64] = m.cluster_count
+        out[b + 6u64] = m.material_flags
+        out[b + 7u64] = m.pad0
+    }
+    n.to_u32()
+}
+
+/// Zero-alloc flat f32 export of `clusters` (16 floats per `MeshletClusterGpu`) for WASM -> WebGPU upload.
+pub fn GpuMeshPool.copy_clusters_f32(pool: GpuMeshPool, mut out: [f32]) -> u32 {
+    let cap_c = out.len() / 16u64
+    let n = std.num.min(pool.clusters.len(), cap_c)
+    for i in 0..n {
+        let c = pool.clusters[i]
+        let a0 = std.simd.f32x4.to_array(c.bound_sphere)
+        let a1 = std.simd.f32x4.to_array(c.cone_axis_cutoff)
+        let a2 = std.simd.f32x4.to_array(c.lod_parent_sphere)
+        let a3 = std.simd.f32x4.to_array(c.index_lod_err)
+        let b = i * 16u64
+        out[b +  0u64] = a0[0]; out[b +  1u64] = a0[1]; out[b +  2u64] = a0[2]; out[b +  3u64] = a0[3]
+        out[b +  4u64] = a1[0]; out[b +  5u64] = a1[1]; out[b +  6u64] = a1[2]; out[b +  7u64] = a1[3]
+        out[b +  8u64] = a2[0]; out[b +  9u64] = a2[1]; out[b + 10u64] = a2[2]; out[b + 11u64] = a2[3]
+        out[b + 12u64] = a3[0]; out[b + 13u64] = a3[1]; out[b + 14u64] = a3[2]; out[b + 15u64] = a3[3]
+    }
+    n.to_u32()
+}

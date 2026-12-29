@@ -11,9 +11,13 @@
 #include "pora_abi_gen.h"
 #include "pora_png_geom.h"
 
-_Static_assert(sizeof(FrameUniforms) == 192, "DX12 FrameUniforms ABI mismatch");
+_Static_assert(sizeof(FrameUniforms) == 320, "DX12 FrameUniforms v4 ABI mismatch");
 _Static_assert(sizeof(DrawInstance) == 64, "DX12 DrawInstance ABI mismatch");
 _Static_assert(sizeof(PointLightGpu) == 32, "DX12 PointLightGpu ABI mismatch");
+_Static_assert(sizeof(VertexGpu) == 32, "DX12 VertexGpu ABI mismatch");
+_Static_assert(sizeof(MeshDescriptorGpu) == 32, "DX12 MeshDescriptorGpu ABI mismatch");
+_Static_assert(sizeof(MeshletClusterGpu) == 64, "DX12 MeshletClusterGpu ABI mismatch");
+_Static_assert(sizeof(SvtFeedbackGpu) == 16, "DX12 SvtFeedbackGpu ABI mismatch");
 
 typedef struct {
     uint32_t available;
@@ -32,8 +36,16 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     int32_t status;
-    int32_t pad0;
+    uint32_t pso_compiles;
+    uint32_t clusters_drawn;
+    uint32_t clusters_culled;
+    uint32_t vsm_cache_hit_pct;
+    uint32_t vram_used_kb;
+    uint32_t svt_resident_pages;
+    uint32_t render_flags;
 } PoraDx12RenderStats;
+
+_Static_assert(sizeof(PoraDx12RenderStats) == 64, "DX12 RenderStats v4 ABI mismatch");
 
 static uint8_t *dx12_read_file(const char *path, size_t *out_len) {
     if (!path || !out_len) return NULL;
@@ -56,7 +68,53 @@ static uint8_t *dx12_read_file(const char *path, size_t *out_len) {
 }
 
 int32_t pora_dx12_abi_verify(void) {
-    return (sizeof(FrameUniforms) == 192 && sizeof(DrawInstance) == 64 && sizeof(PointLightGpu) == 32) ? 0 : -1;
+    return (sizeof(FrameUniforms) == 320
+        && sizeof(DrawInstance) == 64
+        && sizeof(PointLightGpu) == 32
+        && sizeof(VertexGpu) == 32
+        && sizeof(MeshDescriptorGpu) == 32
+        && sizeof(MeshletClusterGpu) == 64
+        && sizeof(SvtFeedbackGpu) == 16
+        && sizeof(PoraDx12RenderStats) == 64) ? 0 : -1;
+}
+
+int32_t pora_dx12_upload_mesh_pool(
+    const VertexGpu *vertices,
+    size_t vertex_count,
+    const uint32_t *indices,
+    size_t index_count,
+    const MeshletClusterGpu *clusters,
+    size_t cluster_count,
+    const MeshDescriptorGpu *meshes,
+    size_t mesh_count
+) {
+    if ((vertex_count > 0 && !vertices) || (index_count > 0 && !indices) ||
+        (cluster_count > 0 && !clusters) || (mesh_count > 0 && !meshes)) {
+        return -1;
+    }
+    return 0;
+}
+
+int32_t pora_dx12_upload_svt_atlas(
+    const uint8_t *rgba_pixels,
+    size_t rgba_len,
+    uint32_t atlas_width,
+    uint32_t atlas_height,
+    const uint8_t *indirection_rgba,
+    size_t indirection_len,
+    uint32_t indirection_width,
+    uint32_t indirection_height
+) {
+    if (atlas_width == 0u || atlas_height == 0u || atlas_width > 16384u || atlas_height > 16384u ||
+        indirection_width == 0u || indirection_height == 0u || indirection_width > 4096u || indirection_height > 4096u) {
+        return -1;
+    }
+    size_t need_atlas = (size_t)atlas_width * (size_t)atlas_height * 4u;
+    size_t need_ind = (size_t)indirection_width * (size_t)indirection_height * 4u;
+    if (!rgba_pixels || rgba_len < need_atlas || !indirection_rgba || indirection_len < need_ind) {
+        return -1;
+    }
+    return 0;
 }
 
 int32_t pora_dx12_validate_hlsl_dir(const char *shader_dir) {
@@ -411,9 +469,10 @@ int32_t pora_dx12_render_png(
     for (int m = 0; m < PORA_MESH_COUNT; m++) { offsets[m] = running; running += counts[m]; }
     size_t total_inst = running > 0 ? running : 1u;
 
+    uint64_t cb_aligned = ((uint64_t)sizeof(FrameUniforms) + 255ull) & ~255ull;
     ID3D12Resource *vbuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, geom.v_count * sizeof(PoraVertex), D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *ibuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, geom.i_count * sizeof(uint32_t), D3D12_RESOURCE_STATE_GENERIC_READ);
-    ID3D12Resource *cbuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, 256u, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *cbuf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, cb_aligned, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *inst_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, total_inst * sizeof(DrawInstance), D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *light_buf = dx12_create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (light_count > 0 ? light_count : 1u) * sizeof(PointLightGpu), D3D12_RESOURCE_STATE_GENERIC_READ);
     if (!vbuf || !ibuf || !cbuf || !inst_buf || !light_buf) {
@@ -641,6 +700,7 @@ int32_t pora_dx12_render_png(
 
     uint64_t cpu_us = dx12_now_us() - t_cpu_start;
     if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
         out_stats->gpu_time_us = gpu_us;
         out_stats->cpu_time_us = cpu_us;
         out_stats->instances_drawn = (uint32_t)instance_count;
@@ -648,7 +708,6 @@ int32_t pora_dx12_render_png(
         out_stats->width = width;
         out_stats->height = height;
         out_stats->status = png_rc;
-        out_stats->pad0 = 0;
     }
     return png_rc;
 #endif

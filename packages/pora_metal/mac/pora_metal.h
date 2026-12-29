@@ -11,6 +11,10 @@ typedef struct {
     pora_f32x4 vp_col1;
     pora_f32x4 vp_col2;
     pora_f32x4 vp_col3;
+    pora_f32x4 sun_vp_col0;
+    pora_f32x4 sun_vp_col1;
+    pora_f32x4 sun_vp_col2;
+    pora_f32x4 sun_vp_col3;
     pora_f32x4 camera_pos_time;
     pora_f32x4 sun_dir_intensity;
     pora_f32x4 sun_color_ambient;
@@ -19,6 +23,10 @@ typedef struct {
     pora_f32x4 ground_color_mode;
     pora_f32x4 viewport_counts;
     pora_f32x4 player_pos_aura;
+    pora_f32x4 post_params;
+    pora_f32x4 gi_vsm_params;
+    pora_f32x4 svt_params;
+    pora_f32x4 reserved0;
 } PoraFrameUniforms;
 
 typedef struct {
@@ -34,6 +42,36 @@ typedef struct {
 } PoraPointLightGpu;
 
 typedef struct {
+    pora_f32x4 pos_u;
+    pora_f32x4 norm_v;
+} PoraVertexGpu;
+
+typedef struct {
+    uint32_t first_vertex;
+    uint32_t vertex_count;
+    uint32_t first_index;
+    uint32_t index_count;
+    uint32_t first_cluster;
+    uint32_t cluster_count;
+    uint32_t material_flags;
+    uint32_t pad0;
+} PoraMeshDescriptorGpu;
+
+typedef struct {
+    pora_f32x4 bound_sphere;
+    pora_f32x4 cone_axis_cutoff;
+    pora_f32x4 lod_parent_sphere;
+    pora_f32x4 index_lod_err;
+} PoraMeshletClusterGpu;
+
+typedef struct {
+    uint32_t asset_id;
+    uint32_t mip_level;
+    uint32_t tile_x;
+    uint32_t tile_y;
+} PoraSvtFeedbackGpu;
+
+typedef struct {
     uint64_t gpu_time_us;
     uint64_t cpu_time_us;
     uint32_t instances_drawn;
@@ -41,12 +79,45 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     int32_t status;
-    int32_t pad0;
+    uint32_t pso_compiles;
+    uint32_t clusters_drawn;
+    uint32_t clusters_culled;
+    uint32_t vsm_cache_hit_pct;
+    uint32_t vram_used_kb;
+    uint32_t svt_resident_pages;
+    uint32_t render_flags;
 } PoraRenderStats;
 
-_Static_assert(sizeof(PoraFrameUniforms) == 192, "FrameUniforms size must match Blood 192B ABI");
+_Static_assert(sizeof(PoraFrameUniforms) == 320, "FrameUniforms size must match Blood 320B v4 ABI");
 _Static_assert(sizeof(PoraDrawInstance) == 64, "DrawInstance size must match Blood 64B ABI");
 _Static_assert(sizeof(PoraPointLightGpu) == 32, "PointLightGpu size must match Blood 32B ABI");
+_Static_assert(sizeof(PoraVertexGpu) == 32, "VertexGpu size must match Blood 32B ABI");
+_Static_assert(sizeof(PoraMeshDescriptorGpu) == 32, "MeshDescriptorGpu size must match Blood 32B ABI");
+_Static_assert(sizeof(PoraMeshletClusterGpu) == 64, "MeshletClusterGpu size must match Blood 64B ABI");
+_Static_assert(sizeof(PoraSvtFeedbackGpu) == 16, "SvtFeedbackGpu size must match Blood 16B ABI");
+_Static_assert(sizeof(PoraRenderStats) == 64, "RenderStats size must match Blood 64B v4 ABI");
+
+int32_t pora_metal_upload_mesh_pool(
+    const PoraVertexGpu *vertices,
+    size_t vertex_count,
+    const uint32_t *indices,
+    size_t index_count,
+    const PoraMeshletClusterGpu *clusters,
+    size_t cluster_count,
+    const PoraMeshDescriptorGpu *meshes,
+    size_t mesh_count
+);
+
+int32_t pora_metal_upload_svt_atlas(
+    const uint8_t *rgba_pixels,
+    size_t rgba_len,
+    uint32_t atlas_width,
+    uint32_t atlas_height,
+    const uint8_t *indirection_rgba,
+    size_t indirection_len,
+    uint32_t indirection_width,
+    uint32_t indirection_height
+);
 
 int32_t pora_metal_render_png(
     const PoraFrameUniforms *uniforms,

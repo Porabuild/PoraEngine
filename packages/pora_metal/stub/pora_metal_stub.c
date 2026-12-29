@@ -1,6 +1,36 @@
 #include "pora_metal.h"
 #include <string.h>
 
+int32_t pora_metal_upload_mesh_pool(
+    const PoraVertexGpu *vertices,
+    size_t vertex_count,
+    const uint32_t *indices,
+    size_t index_count,
+    const PoraMeshletClusterGpu *clusters,
+    size_t cluster_count,
+    const PoraMeshDescriptorGpu *meshes,
+    size_t mesh_count
+) {
+    (void)vertices; (void)vertex_count; (void)indices; (void)index_count;
+    (void)clusters; (void)cluster_count; (void)meshes; (void)mesh_count;
+    return -99;
+}
+
+int32_t pora_metal_upload_svt_atlas(
+    const uint8_t *rgba_pixels,
+    size_t rgba_len,
+    uint32_t atlas_width,
+    uint32_t atlas_height,
+    const uint8_t *indirection_rgba,
+    size_t indirection_len,
+    uint32_t indirection_width,
+    uint32_t indirection_height
+) {
+    (void)rgba_pixels; (void)rgba_len; (void)atlas_width; (void)atlas_height;
+    (void)indirection_rgba; (void)indirection_len; (void)indirection_width; (void)indirection_height;
+    return -99;
+}
+
 int32_t pora_metal_render_png(
     const PoraFrameUniforms *uniforms,
     const PoraDrawInstance *instances,

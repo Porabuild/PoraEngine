@@ -1,25 +1,90 @@
 namespace pora_rhi.tests
 
 test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL headers" {
-    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 192u64
+    assert std.mem.size_of<pora_rhi.FrameUniforms>() == 320u64
     assert std.mem.size_of<pora_rhi.DrawInstance>() == 64u64
     assert std.mem.size_of<pora_rhi.PointLightGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.VertexGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.MeshDescriptorGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.MeshletClusterGpu>() == 64u64
+    assert std.mem.size_of<pora_rhi.SvtFeedbackGpu>() == 16u64
+
+    assert pora_rhi.DeviceCaps.metal_apple_silicon().max_point_lights == 1024u32
+    assert pora_rhi.DeviceCaps.browser_webgpu().max_point_lights == 1024u32
+    assert pora_rhi.DiagnosticMode.SvtHeatmap.to_f32() == 9.0f32
+    assert pora_rhi.DiagnosticMode.from_name("vsm") == .ShadowMask
+    assert pora_rhi.DiagnosticMode.from_name("gi") == .GiRadiance
+    assert pora_rhi.DiagnosticMode.from_name("ao") == .AmbientOcclusion
+    assert pora_rhi.DiagnosticMode.from_name("svt") == .SvtHeatmap
+    assert pora_rhi.DiagnosticMode.from_u32(6u32) == .ShadowMask
+    assert pora_rhi.DiagnosticMode.from_u32(9u32) == .SvtHeatmap
 
     let c_hdr = pora_rhi.emit_c_abi_header()
     assert c_hdr.contains("FrameUniforms")
     assert c_hdr.contains("DrawInstance")
     assert c_hdr.contains("PointLightGpu")
+    assert c_hdr.contains("VertexGpu")
+    assert c_hdr.contains("MeshDescriptorGpu")
+    assert c_hdr.contains("MeshletClusterGpu")
+    assert c_hdr.contains("SvtFeedbackGpu")
 
     let m_hdr = pora_rhi.emit_metal_abi_header()
     assert m_hdr.contains("FrameUniforms")
-    assert m_hdr.contains("DrawInstance")
+    assert m_hdr.contains("VertexGpu")
+    assert m_hdr.contains("MeshDescriptorGpu")
 
     let w_hdr = pora_rhi.emit_wgsl_abi_header()
     assert w_hdr.contains("FrameUniforms")
     assert w_hdr.contains("PointLightGpu")
+    assert w_hdr.contains("SvtFeedbackGpu")
 
     let h_hdr = pora_rhi.emit_hlsl_abi_header()
     assert h_hdr.contains("FrameUniforms")
+    assert h_hdr.contains("MeshletClusterGpu")
+}
+
+test "GpuMeshPool registers multi-mesh assets, rebases indices/clusters, and exports flat buffers" {
+    let pool = pora_rhi.GpuMeshPool.new(32u64, 64u64, 8u64)
+    let v0 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    }
+    let v1 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    }
+    let v2 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.5f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+    }
+    let cl0 = pora_rhi.MeshletClusterGpu {
+        bound_sphere: std.simd.f32x4.from_array([0.33f32, 0.0f32, 0.33f32, 0.75f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.1f32]),
+        lod_parent_sphere: std.simd.f32x4.from_array([0.33f32, 0.0f32, 0.33f32, 1.0e9f32]),
+        index_lod_err: std.simd.f32x4.from_array([0.0f32, 3.0f32, 0.0f32, 0.0f32]),
+    }
+    let m0 = pool.register_mesh([v0, v1, v2], [0u32, 1u32, 2u32], [cl0], 1u32)
+    let m1 = pool.register_mesh([v0, v1, v2], [0u32, 2u32, 1u32], [cl0], 2u32)
+    assert m0 == 0u32 && m1 == 1u32
+    assert pool.mesh_count() == 2u32
+    assert pool.total_vertices() == 6u32
+    assert pool.total_indices() == 6u32
+    assert pool.total_clusters() == 2u32
+    // Second mesh indices are rebased by first_vertex = 3
+    assert pool.indices[3] == 3u32 && pool.indices[4] == 5u32 && pool.indices[5] == 4u32
+    // Second mesh cluster first_index is rebased by first_index = 3
+    let c1_meta = std.simd.f32x4.to_array(pool.clusters[1].index_lod_err)
+    assert c1_meta[0] == 3.0f32
+
+    let v_flat = Vec.filled<f32>(48u64, 0.0f32)
+    let i_flat = Vec.filled<u32>(6u64, 0u32)
+    let d_flat = Vec.filled<u32>(16u64, 0u32)
+    let c_flat = Vec.filled<f32>(32u64, 0.0f32)
+    assert pool.copy_vertices_f32(mut v_flat.slice_mut(0u64, 48u64)) == 6u32
+    assert pool.copy_indices_u32(mut i_flat.slice_mut(0u64, 6u64)) == 6u32
+    assert pool.copy_descriptors_u32(mut d_flat.slice_mut(0u64, 16u64)) == 2u32
+    assert pool.copy_clusters_f32(mut c_flat.slice_mut(0u64, 32u64)) == 2u32
+    assert d_flat[8] == 3u32 && d_flat[10] == 3u32 && c_flat[28] == 3.0f32
 }
 
 test "render graph culls dead passes, infers barriers, and aliases transient VRAM" {
@@ -58,7 +123,7 @@ test "render graph culls dead passes, infers barriers, and aliases transient VRA
 test "Tier 0 Gpu.Sim executes linear handle pass lifecycle cleanly" {
     provide { gpu.Gpu.Sim } {
         let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {
-            size: 192u64,
+            size: 320u64,
             usage: gpu.BufferUsage.empty().with(gpu.BUF_UNIFORM).with(gpu.BUF_COPY_DST),
             memory: .HostVisible,
         })?

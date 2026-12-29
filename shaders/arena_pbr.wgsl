@@ -6,6 +6,10 @@ struct FrameUniforms {
     vp_col1: vec4<f32>,
     vp_col2: vec4<f32>,
     vp_col3: vec4<f32>,
+    sun_vp_col0: vec4<f32>,
+    sun_vp_col1: vec4<f32>,
+    sun_vp_col2: vec4<f32>,
+    sun_vp_col3: vec4<f32>,
     camera_pos_time: vec4<f32>,
     sun_dir_intensity: vec4<f32>,
     sun_color_ambient: vec4<f32>,
@@ -14,6 +18,10 @@ struct FrameUniforms {
     ground_color_mode: vec4<f32>,
     viewport_counts: vec4<f32>,
     player_pos_aura: vec4<f32>,
+    post_params: vec4<f32>,
+    gi_vsm_params: vec4<f32>,
+    svt_params: vec4<f32>,
+    reserved0: vec4<f32>,
 };
 
 struct DrawInstance {
@@ -179,7 +187,7 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
         let d = clamp(length(u.camera_pos_time.xyz - in.world_pos) / 48.0, 0.0, 1.0);
         return vec4<f32>(vec3<f32>(1.0 - d), 1.0);
     }
-    if (mode > 4.5) {
+    if (mode > 4.5 && mode < 5.5) {
         let cid = u32(max(0.0, floor(in.mesh_cluster.y + 0.5))) * 977u + u32(max(0.0, floor(in.mesh_cluster.x + 0.5))) * 131u;
         let cx = i32(floor(in.world_pos.x * 0.5));
         let cz = i32(floor(in.world_pos.z * 0.5));
@@ -190,6 +198,23 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
         let shade = 0.45 + 0.55 * max(dot(N, normalize(u.sun_dir_intensity.xyz)), 0.0);
         return vec4<f32>(c * shade, 1.0);
     }
+    if (mode > 5.5 && mode < 6.5) {
+        let ndl = max(dot(N, normalize(u.sun_dir_intensity.xyz)), 0.0);
+        return vec4<f32>(vec3<f32>(ndl), 1.0);
+    }
+    if (mode > 6.5 && mode < 7.5) {
+        let hemi_gi = N.y * 0.5 + 0.5;
+        let gi_col = mix(u.ground_color_mode.rgb, u.sky_horizon_exp.rgb, hemi_gi);
+        return vec4<f32>(linear_to_srgb(clamp(gi_col, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+    }
+    if (mode > 7.5 && mode < 8.5) {
+        let ao_v = clamp(0.45 + 0.55 * (N.y * 0.5 + 0.5), 0.0, 1.0);
+        return vec4<f32>(vec3<f32>(ao_v), 1.0);
+    }
+    if (mode > 8.5) {
+        let mb = clamp(u.svt_params.x, 0.0, 1.0);
+        return vec4<f32>(1.0 - mb, mb, 0.25, 1.0);
+    }
 
     let sunL = normalize(u.sun_dir_intensity.xyz);
     let direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w);
@@ -198,7 +223,7 @@ fn arena_fs(in: VSOut) -> @location(0) vec4<f32> {
     var ambient = sky_col * albedo * (1.0 - metallic * 0.65) * u.sun_color_ambient.w * 1.6;
     ambient += mix(u.sky_horizon_exp.rgb, vec3<f32>(0.35, 0.55, 0.85), 0.4) * (pow(1.0 - max(dot(N, V), 0.0), 3.5) * (0.16 + metallic * 0.45)) * 0.5;
 
-    let light_count = min(u32(u.viewport_counts.z), 256u);
+    let light_count = min(u32(u.viewport_counts.z), 1024u);
     var pt_total = vec3<f32>(0.0);
     var heat = 0.0;
     for (var li: u32 = 0u; li < light_count; li = li + 1u) {

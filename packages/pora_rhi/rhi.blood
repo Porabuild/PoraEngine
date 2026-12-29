@@ -1,7 +1,14 @@
-/// Pora Engine GPU ABI, capability tiers, and Render Hardware Interface (RHI) contract.
+/// Pora Engine v4 GPU ABI, capability tiers, and Render Hardware Interface (RHI) contract.
 /// Every GPU POD struct derives C11, Metal, WGSL, and HLSL headers directly from Blood
 /// via `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` — zero CPU/GPU drift across all 4 platforms.
+/// See `docs/WAVE4_ABI_CONTRACT.md` for the frozen cross-backend slot & entry-point specification.
 namespace pora_rhi
+
+pub const MAX_POINT_LIGHTS: u32 = 1024u32
+pub const MAX_MESH_ASSETS: u32 = 64u32
+pub const MAX_DRAW_INSTANCES: u32 = 4096u32
+pub const FRAME_UNIFORMS_BYTES: u32 = 320u32
+pub const FRAME_UNIFORMS_FLOATS: u32 = 80u32
 
 @derive(Copy, Eq, Show)
 pub enum RenderTier {
@@ -25,6 +32,10 @@ pub enum DiagnosticMode {
     Depth
     LightHeatmap
     ClusterHeatmap
+    ShadowMask
+    GiRadiance
+    AmbientOcclusion
+    SvtHeatmap
 }
 
 pub fn DiagnosticMode.to_f32(m: DiagnosticMode) -> f32 {
@@ -35,7 +46,37 @@ pub fn DiagnosticMode.to_f32(m: DiagnosticMode) -> f32 {
         .Depth => 3.0f32
         .LightHeatmap => 4.0f32
         .ClusterHeatmap => 5.0f32
+        .ShadowMask => 6.0f32
+        .GiRadiance => 7.0f32
+        .AmbientOcclusion => 8.0f32
+        .SvtHeatmap => 9.0f32
     }
+}
+
+pub fn DiagnosticMode.from_u32(m: u32) -> DiagnosticMode {
+    if m == 1u32 { .Albedo }
+    else if m == 2u32 { .WorldNormals }
+    else if m == 3u32 { .Depth }
+    else if m == 4u32 { .LightHeatmap }
+    else if m == 5u32 { .ClusterHeatmap }
+    else if m == 6u32 { .ShadowMask }
+    else if m == 7u32 { .GiRadiance }
+    else if m == 8u32 { .AmbientOcclusion }
+    else if m == 9u32 { .SvtHeatmap }
+    else { .Beauty }
+}
+
+pub fn DiagnosticMode.from_name(s: str) -> DiagnosticMode {
+    if s == "albedo" { .Albedo }
+    else if s == "normals" { .WorldNormals }
+    else if s == "depth" { .Depth }
+    else if s == "lights" { .LightHeatmap }
+    else if s == "clusters" { .ClusterHeatmap }
+    else if s == "vsm" || s == "shadow" || s == "shadows" { .ShadowMask }
+    else if s == "gi" || s == "radiance" { .GiRadiance }
+    else if s == "ao" || s == "gtao" { .AmbientOcclusion }
+    else if s == "svt" { .SvtHeatmap }
+    else { .Beauty }
 }
 
 @derive(Copy, Eq, Show)
@@ -65,7 +106,7 @@ pub fn DeviceCaps.metal_apple_silicon() -> DeviceCaps {
         metal_tensor_ml: true,
         subgroups: true,
         shader_f16: true,
-        max_point_lights: 256u32,
+        max_point_lights: MAX_POINT_LIGHTS,
     }
 }
 
@@ -81,11 +122,25 @@ pub fn DeviceCaps.browser_webgpu() -> DeviceCaps {
         metal_tensor_ml: false,
         subgroups: true,
         shader_f16: true,
-        max_point_lights: 256u32,
+        max_point_lights: MAX_POINT_LIGHTS,
     }
 }
 
-/// Per-frame global uniforms (192 bytes, 16-byte aligned, zero implicit padding).
+/// Per-frame global uniforms (320 bytes = 20 x float4, 16-byte aligned, zero implicit padding).
+/// - `vp_col0..3`: camera view-projection matrix (column-major, RH, [0, 1] depth)
+/// - `sun_vp_col0..3`: directional VSM / shadow orthographic view-projection matrix
+/// - `camera_pos_time`: (cam_x, cam_y, cam_z, elapsed_s)
+/// - `sun_dir_intensity`: (sun_x, sun_y, sun_z, sun_intensity)
+/// - `sun_color_ambient`: (sun_r, sun_g, sun_b, ambient_strength)
+/// - `sky_zenith_fog`: (zenith_r, zenith_g, zenith_b, fog_density)
+/// - `sky_horizon_exp`: (horizon_r, horizon_g, horizon_b, exposure)
+/// - `ground_color_mode`: (ground_r, ground_g, ground_b, diagnostic_mode_f32)
+/// - `viewport_counts`: (width_px, height_px, active_light_count, active_instance_count)
+/// - `player_pos_aura`: (hero_x, hero_y, hero_z, aura_radius_m)
+/// - `post_params`: (exposure_ev, bloom_threshold, bloom_intensity, fog_height_falloff)
+/// - `gi_vsm_params`: (vsm_atlas_dim, vsm_depth_bias, rc_probe_scale, ao_strength)
+/// - `svt_params`: (svt_mip_blend, svt_tile_dim, frame_index_f, render_flags_f)
+/// - `reserved0`: (cam_jitter_x, cam_jitter_y, dt_s, mesh_pool_count_f)
 @repr(C, nopad)
 @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
 pub struct FrameUniforms {
@@ -93,6 +148,10 @@ pub struct FrameUniforms {
     pub vp_col1: simd<f32, 4>
     pub vp_col2: simd<f32, 4>
     pub vp_col3: simd<f32, 4>
+    pub sun_vp_col0: simd<f32, 4>
+    pub sun_vp_col1: simd<f32, 4>
+    pub sun_vp_col2: simd<f32, 4>
+    pub sun_vp_col3: simd<f32, 4>
     pub camera_pos_time: simd<f32, 4>
     pub sun_dir_intensity: simd<f32, 4>
     pub sun_color_ambient: simd<f32, 4>
@@ -101,13 +160,29 @@ pub struct FrameUniforms {
     pub ground_color_mode: simd<f32, 4>
     pub viewport_counts: simd<f32, 4>
     pub player_pos_aura: simd<f32, 4>
+    pub post_params: simd<f32, 4>
+    pub gi_vsm_params: simd<f32, 4>
+    pub svt_params: simd<f32, 4>
+    pub reserved0: simd<f32, 4>
+}
+
+pub fn FrameUniforms.zeroed() -> FrameUniforms {
+    let z = std.simd.f32x4.splat(0.0f32)
+    FrameUniforms {
+        vp_col0: z, vp_col1: z, vp_col2: z, vp_col3: z,
+        sun_vp_col0: z, sun_vp_col1: z, sun_vp_col2: z, sun_vp_col3: z,
+        camera_pos_time: z, sun_dir_intensity: z, sun_color_ambient: z,
+        sky_zenith_fog: z, sky_horizon_exp: z, ground_color_mode: z,
+        viewport_counts: z, player_pos_aura: z,
+        post_params: z, gi_vsm_params: z, svt_params: z, reserved0: z,
+    }
 }
 
 /// Per-instance 3D mesh draw packet (64 bytes, 16-byte aligned, zero implicit padding).
 /// - `pos_yaw`: (world_x, world_y, world_z, yaw_radians)
-/// - `scale_mesh`: (scale_x, scale_y, scale_z, mesh_kind_id)
+/// - `scale_mesh`: (scale_x, scale_y, scale_z, mesh_asset_id [0..63])
 /// - `albedo_rough`: (linear_r, linear_g, linear_b, roughness)
-/// - `metal_emit_flash`: (metallic, emissive_strength, hit_flash, cluster_tag)
+/// - `metal_emit_flash`: (metallic, emissive_strength, hit_flash, mat_class_and_cluster_tag)
 @repr(C, nopad)
 @derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
 pub struct DrawInstance {
@@ -117,7 +192,7 @@ pub struct DrawInstance {
     pub metal_emit_flash: simd<f32, 4>
 }
 
-/// Dynamic point light packet (32 bytes, 16-byte aligned, zero implicit padding).
+/// Dynamic point light packet (32 bytes, 16-byte aligned, zero implicit padding; up to 1,024 active lights).
 /// - `pos_radius`: (world_x, world_y, world_z, radius_m)
 /// - `color_intensity`: (linear_r, linear_g, linear_b, intensity)
 @repr(C, nopad)
@@ -127,12 +202,64 @@ pub struct PointLightGpu {
     pub color_intensity: simd<f32, 4>
 }
 
-/// Emits C11 header declaring all Pora Engine GPU ABI structs with `_Static_assert` checks.
+/// Unified GPU mesh vertex (32 bytes, 16-byte aligned, zero implicit padding).
+/// - `pos_u`: (local_x, local_y, local_z, uv_u)
+/// - `norm_v`: (norm_x, norm_y, norm_z, uv_v)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct VertexGpu {
+    pub pos_u: simd<f32, 4>
+    pub norm_v: simd<f32, 4>
+}
+
+/// Unified GPU mesh asset slice inside `GpuMeshPool` (32 bytes, 4-byte aligned, zero implicit padding).
+@repr(C, nopad)
+@derive(Copy, Eq, Show, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct MeshDescriptorGpu {
+    pub first_vertex: u32
+    pub vertex_count: u32
+    pub first_index: u32
+    pub index_count: u32
+    pub first_cluster: u32
+    pub cluster_count: u32
+    pub material_flags: u32
+    pub pad0: u32
+}
+
+/// GPU-aligned Meshlet Cluster descriptor (64 bytes, 16-byte aligned, zero implicit padding).
+/// - `bound_sphere`: (center_x, center_y, center_z, radius_m)
+/// - `cone_axis_cutoff`: (axis_x, axis_y, axis_z, backface_cone_cutoff)
+/// - `lod_parent_sphere`: (parent_cx, parent_cy, parent_cz, parent_error_m)
+/// - `index_lod_err`: (first_index, index_count, lod_level, self_error_m)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct MeshletClusterGpu {
+    pub bound_sphere: simd<f32, 4>
+    pub cone_axis_cutoff: simd<f32, 4>
+    pub lod_parent_sphere: simd<f32, 4>
+    pub index_lod_err: simd<f32, 4>
+}
+
+/// GPU Sparse Virtual Texture sampler-feedback request packet (16 bytes, zero implicit padding).
+@repr(C, nopad)
+@derive(Copy, Eq, Show, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct SvtFeedbackGpu {
+    pub asset_id: u32
+    pub mip_level: u32
+    pub tile_x: u32
+    pub tile_y: u32
+}
+
+/// Emits C11 header declaring all Pora Engine v4 GPU ABI structs with `_Static_assert` checks.
 pub fn emit_c_abi_header() -> str {
     abi.c_header("PORA_GPU_ABI_H", [
         abi.C.c_decl(Option<FrameUniforms>.None),
         abi.C.c_decl(Option<DrawInstance>.None),
         abi.C.c_decl(Option<PointLightGpu>.None),
+        abi.C.c_decl(Option<VertexGpu>.None),
+        abi.C.c_decl(Option<MeshDescriptorGpu>.None),
+        abi.C.c_decl(Option<MeshletClusterGpu>.None),
+        abi.C.c_decl(Option<SvtFeedbackGpu>.None),
     ])
 }
 
@@ -142,6 +269,10 @@ pub fn emit_metal_abi_header() -> str {
         abi.Metal.metal_decl(Option<FrameUniforms>.None),
         abi.Metal.metal_decl(Option<DrawInstance>.None),
         abi.Metal.metal_decl(Option<PointLightGpu>.None),
+        abi.Metal.metal_decl(Option<VertexGpu>.None),
+        abi.Metal.metal_decl(Option<MeshDescriptorGpu>.None),
+        abi.Metal.metal_decl(Option<MeshletClusterGpu>.None),
+        abi.Metal.metal_decl(Option<SvtFeedbackGpu>.None),
     ])
 }
 
@@ -151,6 +282,10 @@ pub fn emit_wgsl_abi_header() -> str {
         abi.Wgsl.wgsl_decl(Option<FrameUniforms>.None),
         abi.Wgsl.wgsl_decl(Option<DrawInstance>.None),
         abi.Wgsl.wgsl_decl(Option<PointLightGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<VertexGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<MeshDescriptorGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<MeshletClusterGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<SvtFeedbackGpu>.None),
     ])
 }
 
@@ -160,5 +295,9 @@ pub fn emit_hlsl_abi_header() -> str {
         abi.Hlsl.hlsl_decl(Option<FrameUniforms>.None),
         abi.Hlsl.hlsl_decl(Option<DrawInstance>.None),
         abi.Hlsl.hlsl_decl(Option<PointLightGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<VertexGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<MeshDescriptorGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<MeshletClusterGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<SvtFeedbackGpu>.None),
     ])
 }

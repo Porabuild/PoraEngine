@@ -74,9 +74,9 @@ const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;
 if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
 const game = ex.pora_web_create(2026, 260);
-const uPtr = ex.blood_alloc(48 * 4, 16) >>> 0;
-const iPtr = ex.blood_alloc(1536 * 16 * 4, 16) >>> 0;
-const lPtr = ex.blood_alloc(256 * 8 * 4, 16) >>> 0;
+const uPtr = ex.blood_alloc(80 * 4, 16) >>> 0;
+const iPtr = ex.blood_alloc(4096 * 16 * 4, 16) >>> 0;
+const lPtr = ex.blood_alloc(1024 * 8 * 4, 16) >>> 0;
 const sPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
 const aPtr = ex.blood_alloc(64 * 4 * 4, 16) >>> 0;
 const t0 = performance.now();
@@ -86,12 +86,12 @@ for (let i = 0; i < 300; i++) {
   totalAudioCues += ex.pora_web_copy_audio_events(game, aPtr, 64 * 4) >>> 0;
 }
 const ms = performance.now() - t0;
-const uLen = ex.pora_web_copy_uniforms(game, uPtr, 48) >>> 0;
-const iLen = ex.pora_web_copy_instances(game, iPtr, 1536 * 16) >>> 0;
-const lLen = ex.pora_web_copy_lights(game, lPtr, 256 * 8) >>> 0;
+const uLen = ex.pora_web_copy_uniforms(game, uPtr, 80) >>> 0;
+const iLen = ex.pora_web_copy_instances(game, iPtr, 4096 * 16) >>> 0;
+const lLen = ex.pora_web_copy_lights(game, lPtr, 1024 * 8) >>> 0;
 ex.pora_web_hud_stats(game, sPtr, 8);
 const stats = new Uint32Array(ex.memory.buffer, sPtr, 8);
-if (uLen !== 48 || iLen < 200 || lLen < 5 || stats[1] === 0 || totalAudioCues === 0) process.exit(1);
+if (uLen !== 80 || iLen < 200 || lLen < 5 || stats[1] === 0 || totalAudioCues === 0) process.exit(1);
 console.log(JSON.stringify({ wasm_bytes: bytes.byteLength, ticks_300_ms: Number(ms.toFixed(2)), us_per_tick: Number(((ms * 1000) / 300).toFixed(1)), instances: iLen, lights: lLen, score: stats[0], kills: stats[1], audio_cues: totalAudioCues }));
 ex.pora_web_destroy(game);
 '

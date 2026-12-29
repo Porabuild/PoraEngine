@@ -12,6 +12,10 @@ struct FrameUniforms {
     float4 vp_col1;
     float4 vp_col2;
     float4 vp_col3;
+    float4 sun_vp_col0;
+    float4 sun_vp_col1;
+    float4 sun_vp_col2;
+    float4 sun_vp_col3;
     float4 camera_pos_time;
     float4 sun_dir_intensity;
     float4 sun_color_ambient;
@@ -20,6 +24,10 @@ struct FrameUniforms {
     float4 ground_color_mode;
     float4 viewport_counts;
     float4 player_pos_aura;
+    float4 post_params;
+    float4 gi_vsm_params;
+    float4 svt_params;
+    float4 reserved0;
 };
 
 struct PointLightGpu {

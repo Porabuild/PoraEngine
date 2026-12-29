@@ -1,5 +1,5 @@
-/// Linux & Cross-Platform Vulkan 1.4 Native GPU Backend (`pora_vulkan`).
-/// Consumes Blood's auto-generated `pora_abi_gen.h` (192B/64B/32B) and Khronos Slang SPIR-V 1.6
+/// Linux & Cross-Platform Vulkan 1.4 Native GPU Backend (`pora_vulkan`, v4 ABI).
+/// Consumes Blood's auto-generated `pora_abi_gen.h` (320B/64B/32B) and Khronos Slang SPIR-V 1.6
 /// (`out/shaders/arena_pbr.spv`) via Vulkan 1.3/1.4 Dynamic Rendering (4x MSAA + D32F), with
 /// automatic headless Mesa Lavapipe / SwiftShader support for Linux CI visual parity gates.
 namespace pora_vulkan
@@ -17,6 +17,7 @@ pub struct VulkanProbeInfo {
     pub has_present_timing_vrr: u32
 }
 
+/// Extended v4 GPU render telemetry (64 bytes, C-aligned, matches `PoraVulkanRenderStats`).
 @repr(C)
 @derive(Copy, Eq, Show)
 pub struct VulkanRenderStats {
@@ -27,7 +28,32 @@ pub struct VulkanRenderStats {
     pub width: u32
     pub height: u32
     pub status: i32
-    pub pad0: i32
+    pub pso_compiles: u32
+    pub clusters_drawn: u32
+    pub clusters_culled: u32
+    pub vsm_cache_hit_pct: u32
+    pub vram_used_kb: u32
+    pub svt_resident_pages: u32
+    pub render_flags: u32
+}
+
+pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
+    VulkanRenderStats {
+        gpu_time_us: 0u64,
+        cpu_time_us: 0u64,
+        instances_drawn: 0u32,
+        lights_active: 0u32,
+        width,
+        height,
+        status: 0i32,
+        pso_compiles: 0u32,
+        clusters_drawn: 0u32,
+        clusters_culled: 0u32,
+        vsm_cache_hit_pct: 0u32,
+        vram_used_kb: 0u32,
+        svt_resident_pages: 0u32,
+        render_flags: 0u32,
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -42,6 +68,20 @@ pub extern service NativeVulkan {
     fn abi_verify() -> i32 = "pora_vulkan_abi_verify"
     fn validate_spv(spv_path: std.ffi.CStr) -> i32 = "pora_vulkan_validate_spv"
     fn selftest_geom_png(tmp_png_path: std.ffi.CStr) -> i32 = "pora_vulkan_selftest_geom_png"
+    fn upload_mesh_pool(
+        vertices: [pora_rhi.VertexGpu],
+        indices: [u32],
+        clusters: [pora_rhi.MeshletClusterGpu],
+        meshes: [pora_rhi.MeshDescriptorGpu],
+    ) -> i32 = "pora_vulkan_upload_mesh_pool"
+    fn upload_svt_atlas(
+        rgba_pixels: [u8],
+        atlas_width: u32,
+        atlas_height: u32,
+        indirection_rgba: [u8],
+        indirection_width: u32,
+        indirection_height: u32,
+    ) -> i32 = "pora_vulkan_upload_svt_atlas"
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
         instances: [pora_rhi.DrawInstance],
@@ -88,6 +128,37 @@ pub fn selftest_geometry_and_png(tmp_png_path: str) -> bool needs { NativeVulkan
     }
 }
 
+pub fn upload_mesh_pool(pool: pora_rhi.GpuMeshPool) needs { NativeVulkan } fails { VulkanError } {
+    let rc = NativeVulkan.upload_mesh_pool(
+        pool.vertices.view_of(),
+        pool.indices.view_of(),
+        pool.clusters.view_of(),
+        pool.meshes.view_of(),
+    )
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_svt_atlas(
+    rgba_pixels: [u8],
+    atlas_width: u32,
+    atlas_height: u32,
+    indirection_rgba: [u8],
+    indirection_width: u32,
+    indirection_height: u32,
+) needs { NativeVulkan } fails { VulkanError } {
+    let rc = NativeVulkan.upload_svt_atlas(
+        rgba_pixels,
+        atlas_width,
+        atlas_height,
+        indirection_rgba,
+        indirection_width,
+        indirection_height,
+    )
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
 pub fn render_frame_png(
     uniforms: pora_rhi.FrameUniforms,
     instances: [pora_rhi.DrawInstance],
@@ -100,16 +171,7 @@ pub fn render_frame_png(
     provide { std.mem.Arena } {
         let cspv = try { std.ffi.CStr.from_str(spv_path)? } catch { std.Malformed { .. } => fail .InvalidPath }
         let cout = try { std.ffi.CStr.from_str(out_path)? } catch { std.Malformed { .. } => fail .InvalidPath }
-        let stats = VulkanRenderStats {
-            gpu_time_us: 0u64,
-            cpu_time_us: 0u64,
-            instances_drawn: 0u32,
-            lights_active: 0u32,
-            width,
-            height,
-            status: 0i32,
-            pad0: 0i32,
-        }
+        let stats = VulkanRenderStats.zeroed(width, height)
         let rc = NativeVulkan.render_png(uniforms, instances, lights, width, height, cspv, cout, mut stats)
         if rc == -99i32 { fail .Unavailable }
         if rc != 0i32 { fail .RenderFailed { code: rc } }

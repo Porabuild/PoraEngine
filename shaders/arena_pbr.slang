@@ -12,6 +12,10 @@ struct FrameUniforms {
     float4 vp_col1;
     float4 vp_col2;
     float4 vp_col3;
+    float4 sun_vp_col0;
+    float4 sun_vp_col1;
+    float4 sun_vp_col2;
+    float4 sun_vp_col3;
     float4 camera_pos_time;
     float4 sun_dir_intensity;
     float4 sun_color_ambient;
@@ -20,6 +24,10 @@ struct FrameUniforms {
     float4 ground_color_mode;
     float4 viewport_counts;
     float4 player_pos_aura;
+    float4 post_params;
+    float4 gi_vsm_params;
+    float4 svt_params;
+    float4 reserved0;
 };
 
 struct DrawInstance {
@@ -192,7 +200,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float d = saturate(length(u.camera_pos_time.xyz - inp.world_pos) / 48.0);
         return float4(1.0 - d, 1.0 - d, 1.0 - d, 1.0);
     }
-    if (mode > 4.5) {
+    if (mode > 4.5 && mode < 5.5) {
         uint cid = (uint)max(0.0, floor(inp.mesh_cluster.y + 0.5)) * 977u + (uint)max(0.0, floor(inp.mesh_cluster.x + 0.5)) * 131u;
         int cx = (int)floor(inp.world_pos.x * 0.5);
         int cz = (int)floor(inp.world_pos.z * 0.5);
@@ -203,6 +211,23 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float shade = 0.45 + 0.55 * max(dot(N, normalize(u.sun_dir_intensity.xyz)), 0.0);
         return float4(c * shade, 1.0);
     }
+    if (mode > 5.5 && mode < 6.5) {
+        float ndl = max(dot(N, normalize(u.sun_dir_intensity.xyz)), 0.0);
+        return float4(ndl, ndl, ndl, 1.0);
+    }
+    if (mode > 6.5 && mode < 7.5) {
+        float hemi_gi = N.y * 0.5 + 0.5;
+        float3 gi_col = lerp(u.ground_color_mode.rgb, u.sky_horizon_exp.rgb, hemi_gi);
+        return float4(linear_to_srgb(saturate(gi_col)), 1.0);
+    }
+    if (mode > 7.5 && mode < 8.5) {
+        float ao_v = saturate(0.45 + 0.55 * (N.y * 0.5 + 0.5));
+        return float4(ao_v, ao_v, ao_v, 1.0);
+    }
+    if (mode > 8.5) {
+        float mb = saturate(u.svt_params.x);
+        return float4(1.0 - mb, mb, 0.25, 1.0);
+    }
 
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float3 direct = eval_ggx(N, V, sunL, albedo, roughness, metallic) * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w);
@@ -211,7 +236,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
     float3 ambient = sky_col * albedo * (1.0 - metallic * 0.65) * u.sun_color_ambient.w * 1.6;
     ambient += lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * (pow(1.0 - max(dot(N, V), 0.0), 3.5) * (0.16 + metallic * 0.45)) * 0.5;
 
-    uint light_count = min((uint)u.viewport_counts.z, 256u);
+    uint light_count = min((uint)u.viewport_counts.z, 1024u);
     float3 pt_total = float3(0.0, 0.0, 0.0);
     float heat = 0.0;
     for (uint li = 0u; li < light_count; li++) {

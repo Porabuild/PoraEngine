@@ -1,7 +1,9 @@
-/// Native macOS Metal 3D PBR + AgX Renderer Bridge for Pora Engine.
-/// Uses Blood-derived GPU POD structs (`FrameUniforms`, `DrawInstance`, `PointLightGpu`) with zero drift.
+/// Native macOS Metal 3D PBR + AgX Renderer Bridge for Pora Engine (v4 ABI).
+/// Uses Blood-derived GPU POD structs (`FrameUniforms` 320B, `DrawInstance` 64B, `PointLightGpu` 32B,
+/// `VertexGpu` 32B, `MeshDescriptorGpu` 32B, `MeshletClusterGpu` 64B) with zero drift.
 namespace pora_metal
 
+/// Extended v4 GPU render telemetry (64 bytes, C-aligned, matches `PoraRenderStats`).
 @repr(C)
 @derive(Copy, Eq, Show)
 pub struct RenderStats {
@@ -12,7 +14,32 @@ pub struct RenderStats {
     pub width: u32
     pub height: u32
     pub status: i32
-    pub pad0: i32
+    pub pso_compiles: u32
+    pub clusters_drawn: u32
+    pub clusters_culled: u32
+    pub vsm_cache_hit_pct: u32
+    pub vram_used_kb: u32
+    pub svt_resident_pages: u32
+    pub render_flags: u32
+}
+
+pub fn RenderStats.zeroed(width: u32, height: u32) -> RenderStats {
+    RenderStats {
+        gpu_time_us: 0u64,
+        cpu_time_us: 0u64,
+        instances_drawn: 0u32,
+        lights_active: 0u32,
+        width,
+        height,
+        status: 0i32,
+        pso_compiles: 0u32,
+        clusters_drawn: 0u32,
+        clusters_culled: 0u32,
+        vsm_cache_hit_pct: 0u32,
+        vram_used_kb: 0u32,
+        svt_resident_pages: 0u32,
+        render_flags: 0u32,
+    }
 }
 
 @repr(C)
@@ -29,6 +56,22 @@ pub struct WindowInput {
 }
 
 pub extern service NativeMetal {
+    fn upload_mesh_pool(
+        vertices: [pora_rhi.VertexGpu],
+        indices: [u32],
+        clusters: [pora_rhi.MeshletClusterGpu],
+        meshes: [pora_rhi.MeshDescriptorGpu],
+    ) -> i32 = "pora_metal_upload_mesh_pool"
+
+    fn upload_svt_atlas(
+        rgba_pixels: [u8],
+        atlas_width: u32,
+        atlas_height: u32,
+        indirection_rgba: [u8],
+        indirection_width: u32,
+        indirection_height: u32,
+    ) -> i32 = "pora_metal_upload_svt_atlas"
+
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
         instances: [pora_rhi.DrawInstance],
@@ -60,6 +103,37 @@ pub enum MetalError {
     RenderFailed { code: i32 }
 }
 
+pub fn upload_mesh_pool(pool: pora_rhi.GpuMeshPool) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_mesh_pool(
+        pool.vertices.view_of(),
+        pool.indices.view_of(),
+        pool.clusters.view_of(),
+        pool.meshes.view_of(),
+    )
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_svt_atlas(
+    rgba_pixels: [u8],
+    atlas_width: u32,
+    atlas_height: u32,
+    indirection_rgba: [u8],
+    indirection_width: u32,
+    indirection_height: u32,
+) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_svt_atlas(
+        rgba_pixels,
+        atlas_width,
+        atlas_height,
+        indirection_rgba,
+        indirection_width,
+        indirection_height,
+    )
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
 /// Renders one 3D frame on Apple Silicon Metal (4x MSAA, Depth32Float, GGX PBR, dynamic lights, AgX)
 /// and writes a lossless PNG to `out_path`, returning exact GPU + CPU microsecond timings.
 pub fn render_frame_png(
@@ -72,16 +146,7 @@ pub fn render_frame_png(
 ) -> RenderStats needs { NativeMetal } fails { MetalError } {
     provide { std.mem.Arena } {
         let cpath = try { std.ffi.CStr.from_str(out_path)? } catch { std.Malformed { .. } => fail .InvalidPath }
-        let stats = RenderStats {
-            gpu_time_us: 0u64,
-            cpu_time_us: 0u64,
-            instances_drawn: 0u32,
-            lights_active: 0u32,
-            width,
-            height,
-            status: 0i32,
-            pad0: 0i32,
-        }
+        let stats = RenderStats.zeroed(width, height)
         let rc = NativeMetal.render_png(uniforms, instances, lights, width, height, cpath, mut stats)
         if rc == -99i32 { fail .Unavailable }
         if rc != 0i32 { fail .RenderFailed { code: rc } }
@@ -132,16 +197,7 @@ pub fn MetalWindow.present(
     instances: [pora_rhi.DrawInstance],
     lights: [pora_rhi.PointLightGpu],
 ) -> RenderStats needs { NativeMetal } fails { MetalError } {
-    let stats = RenderStats {
-        gpu_time_us: 0u64,
-        cpu_time_us: 0u64,
-        instances_drawn: 0u32,
-        lights_active: 0u32,
-        width: 0u32,
-        height: 0u32,
-        status: 0i32,
-        pad0: 0i32,
-    }
+    let stats = RenderStats.zeroed(0u32, 0u32)
     let rc = NativeMetal.win_present(w.handle, uniforms, instances, lights, mut stats)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }

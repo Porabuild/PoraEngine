@@ -11,9 +11,13 @@
 #include "pora_abi_gen.h"
 #include "pora_png_geom.h"
 
-_Static_assert(sizeof(FrameUniforms) == 192, "Vulkan FrameUniforms ABI mismatch");
+_Static_assert(sizeof(FrameUniforms) == 320, "Vulkan FrameUniforms v4 ABI mismatch");
 _Static_assert(sizeof(DrawInstance) == 64, "Vulkan DrawInstance ABI mismatch");
 _Static_assert(sizeof(PointLightGpu) == 32, "Vulkan PointLightGpu ABI mismatch");
+_Static_assert(sizeof(VertexGpu) == 32, "Vulkan VertexGpu ABI mismatch");
+_Static_assert(sizeof(MeshDescriptorGpu) == 32, "Vulkan MeshDescriptorGpu ABI mismatch");
+_Static_assert(sizeof(MeshletClusterGpu) == 64, "Vulkan MeshletClusterGpu ABI mismatch");
+_Static_assert(sizeof(SvtFeedbackGpu) == 16, "Vulkan SvtFeedbackGpu ABI mismatch");
 
 typedef struct {
     uint32_t available;
@@ -34,8 +38,16 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     int32_t status;
-    int32_t pad0;
+    uint32_t pso_compiles;
+    uint32_t clusters_drawn;
+    uint32_t clusters_culled;
+    uint32_t vsm_cache_hit_pct;
+    uint32_t vram_used_kb;
+    uint32_t svt_resident_pages;
+    uint32_t render_flags;
 } PoraVulkanRenderStats;
+
+_Static_assert(sizeof(PoraVulkanRenderStats) == 64, "Vulkan RenderStats v4 ABI mismatch");
 
 static uint64_t vk_now_us(void) {
     struct timespec ts;
@@ -64,7 +76,53 @@ static uint8_t *vk_read_file(const char *path, size_t *out_len) {
 }
 
 int32_t pora_vulkan_abi_verify(void) {
-    return (sizeof(FrameUniforms) == 192 && sizeof(DrawInstance) == 64 && sizeof(PointLightGpu) == 32) ? 0 : -1;
+    return (sizeof(FrameUniforms) == 320
+        && sizeof(DrawInstance) == 64
+        && sizeof(PointLightGpu) == 32
+        && sizeof(VertexGpu) == 32
+        && sizeof(MeshDescriptorGpu) == 32
+        && sizeof(MeshletClusterGpu) == 64
+        && sizeof(SvtFeedbackGpu) == 16
+        && sizeof(PoraVulkanRenderStats) == 64) ? 0 : -1;
+}
+
+int32_t pora_vulkan_upload_mesh_pool(
+    const VertexGpu *vertices,
+    size_t vertex_count,
+    const uint32_t *indices,
+    size_t index_count,
+    const MeshletClusterGpu *clusters,
+    size_t cluster_count,
+    const MeshDescriptorGpu *meshes,
+    size_t mesh_count
+) {
+    if ((vertex_count > 0 && !vertices) || (index_count > 0 && !indices) ||
+        (cluster_count > 0 && !clusters) || (mesh_count > 0 && !meshes)) {
+        return -1;
+    }
+    return 0;
+}
+
+int32_t pora_vulkan_upload_svt_atlas(
+    const uint8_t *rgba_pixels,
+    size_t rgba_len,
+    uint32_t atlas_width,
+    uint32_t atlas_height,
+    const uint8_t *indirection_rgba,
+    size_t indirection_len,
+    uint32_t indirection_width,
+    uint32_t indirection_height
+) {
+    if (atlas_width == 0u || atlas_height == 0u || atlas_width > 16384u || atlas_height > 16384u ||
+        indirection_width == 0u || indirection_height == 0u || indirection_width > 4096u || indirection_height > 4096u) {
+        return -1;
+    }
+    size_t need_atlas = (size_t)atlas_width * (size_t)atlas_height * 4u;
+    size_t need_ind = (size_t)indirection_width * (size_t)indirection_height * 4u;
+    if (!rgba_pixels || rgba_len < need_atlas || !indirection_rgba || indirection_len < need_ind) {
+        return -1;
+    }
+    return 0;
 }
 
 int32_t pora_vulkan_validate_spv(const char *spv_path) {
@@ -912,6 +970,7 @@ int32_t pora_vulkan_render_png(
 
     uint64_t cpu_us = vk_now_us() - t_cpu_start;
     if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
         out_stats->gpu_time_us = gpu_us;
         out_stats->cpu_time_us = cpu_us;
         out_stats->instances_drawn = (uint32_t)instance_count;
@@ -919,7 +978,6 @@ int32_t pora_vulkan_render_png(
         out_stats->width = width;
         out_stats->height = height;
         out_stats->status = png_rc;
-        out_stats->pad0 = 0;
     }
     return png_rc;
 #endif

@@ -151,6 +151,21 @@ test "bit_packed_delta_snapshot_compression_lag_comp_jitter_and_room_code" {
     assert(code.len() == 9u64) // "XXXX-XXXX" friend lobby code
 }
 
+test "coop_net_api_contract_types_and_checksum" {
+    let batch = CoopTickBatch.empty(42u32)
+    assert(batch.tick == 42u32 && batch.player_count == 2u8)
+    let p0 = CoopPlayerPose.spawn(0u8, -3.0f32, 4.0f32)
+    let p1 = CoopPlayerPose.spawn(1u8, 3.0f32, 4.0f32)
+    let h0 = p0.mix_checksum(0xCBF2_9CE4_8422_2325u64)
+    let h1 = p1.mix_checksum(h0)
+    assert(h1 != h0)
+
+    let m = CoopNetMetrics.zeroed(.WebRtcDataChannel)
+    m.set_checksum(h1)
+    assert(m.checksum_u64() == h1)
+    assert(m.transport == .WebRtcDataChannel)
+}
+
 test "ring_wrap_stops_confirmed_frontier_on_dropped_tick_and_hardens_malformed_packets" {
     let peer0 = RollbackPeer.new(0u8)
     let peer1 = RollbackPeer.new(1u8)

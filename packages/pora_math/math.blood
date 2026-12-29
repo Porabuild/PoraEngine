@@ -191,6 +191,19 @@ pub fn Mat4.perspective_rh_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f
     }
 }
 
+/// Right-handed orthographic projection with [0, 1] depth range (VSM / directional shadow clipmaps).
+pub fn Mat4.ortho_rh_zo(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32) -> Mat4 {
+    let inv_rl = 1.0f32 / (right - left)
+    let inv_tb = 1.0f32 / (top - bottom)
+    let inv_fn = 1.0f32 / (z_far - z_near)
+    Mat4 {
+        c0: Vec4.new(2.0f32 * inv_rl, 0.0f32, 0.0f32, 0.0f32),
+        c1: Vec4.new(0.0f32, 2.0f32 * inv_tb, 0.0f32, 0.0f32),
+        c2: Vec4.new(0.0f32, 0.0f32, -inv_fn, 0.0f32),
+        c3: Vec4.new(-(right + left) * inv_rl, -(top + bottom) * inv_tb, -z_near * inv_fn, 1.0f32),
+    }
+}
+
 pub fn Mat4.to_simd4_cols(m: Mat4) -> [simd<f32, 4>; 4] {
     [m.c0.to_simd4(), m.c1.to_simd4(), m.c2.to_simd4(), m.c3.to_simd4()]
 }

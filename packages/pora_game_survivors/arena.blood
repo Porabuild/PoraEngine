@@ -341,7 +341,6 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_
         ))
     }
 
-    let zero4 = std.simd.f32x4.splat(0.0f32)
     let g = ArenaGame {
         seed,
         rng: pora_math.Rng.new(seed),
@@ -368,14 +367,9 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame fails { pora_
         enemies: Enemy.SoA.with_capacity(1024u64),
         bolts: Bolt.SoA.with_capacity(128u64),
         gems: Gem.SoA.with_capacity(256u64),
-        uniforms: pora_rhi.FrameUniforms {
-            vp_col0: zero4, vp_col1: zero4, vp_col2: zero4, vp_col3: zero4,
-            camera_pos_time: zero4, sun_dir_intensity: zero4, sun_color_ambient: zero4,
-            sky_zenith_fog: zero4, sky_horizon_exp: zero4, ground_color_mode: zero4,
-            viewport_counts: zero4, player_pos_aura: zero4,
-        },
+        uniforms: pora_rhi.FrameUniforms.zeroed(),
         instances: Vec.with_capacity<pora_rhi.DrawInstance>(1536u64),
-        lights: Vec.with_capacity<pora_rhi.PointLightGpu>(256u64),
+        lights: Vec.with_capacity<pora_rhi.PointLightGpu>(pora_rhi.MAX_POINT_LIGHTS.to_u64()),
         audio_events: Vec.with_capacity<AudioEvent>(64u64),
         banners,
         monument_dag,
@@ -874,12 +868,30 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
     }
 
     let sun_dir = pora_math.Vec3.new(0.55f32, 0.72f32, 0.42f32).normalize_or_zero()
+    let sun_eye = sun_dir.scale(38.0f32)
+    let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-26.0f32, 26.0f32, -26.0f32, 26.0f32, 1.0f32, 90.0f32)
+    let sun_vp = sun_proj.mul(sun_view)
+
+    let svt_fade_sum = 0.0f32
+    let svt_res_cnt: u32 = 0u32
+    for ti in 0..g.svt_pager.tiles.len() {
+        if g.svt_pager.tiles[ti].resident {
+            svt_fade_sum = svt_fade_sum + g.svt_pager.tiles[ti].fade_alpha
+            svt_res_cnt += 1u32
+        }
+    }
+    let svt_mip_blend = if svt_res_cnt > 0u32 { svt_fade_sum / svt_res_cnt.to_f32() } else { 0.0f32 }
 
     g.uniforms = pora_rhi.FrameUniforms {
         vp_col0: vp.c0.to_simd4(),
         vp_col1: vp.c1.to_simd4(),
         vp_col2: vp.c2.to_simd4(),
         vp_col3: vp.c3.to_simd4(),
+        sun_vp_col0: sun_vp.c0.to_simd4(),
+        sun_vp_col1: sun_vp.c1.to_simd4(),
+        sun_vp_col2: sun_vp.c2.to_simd4(),
+        sun_vp_col3: sun_vp.c3.to_simd4(),
         camera_pos_time: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, g.elapsed_s]),
         sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.25f32]),
         sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.84f32, 0.64f32, 0.22f32]),
@@ -888,5 +900,9 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         ground_color_mode: std.simd.f32x4.from_array([0.04f32, 0.045f32, 0.06f32, diag.to_f32()]),
         viewport_counts: std.simd.f32x4.from_array([w.to_f32(), h.to_f32(), g.lights.len().to_f32(), g.instances.len().to_f32()]),
         player_pos_aura: std.simd.f32x4.from_array([g.hero_x, 0.95f32, g.hero_z, 3.2f32]),
+        post_params: std.simd.f32x4.from_array([1.05f32, 1.15f32, 0.32f32, 0.14f32]),
+        gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.85f32]),
+        svt_params: std.simd.f32x4.from_array([svt_mip_blend, 256.0f32, g.tick.to_f32(), 0.0f32]),
+        reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32 / 60.0f32, 6.0f32]),
     }
 }

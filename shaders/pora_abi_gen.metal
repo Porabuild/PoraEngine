@@ -6,6 +6,10 @@ struct FrameUniforms {
     float4 vp_col1;
     float4 vp_col2;
     float4 vp_col3;
+    float4 sun_vp_col0;
+    float4 sun_vp_col1;
+    float4 sun_vp_col2;
+    float4 sun_vp_col3;
     float4 camera_pos_time;
     float4 sun_dir_intensity;
     float4 sun_color_ambient;
@@ -14,21 +18,33 @@ struct FrameUniforms {
     float4 ground_color_mode;
     float4 viewport_counts;
     float4 player_pos_aura;
+    float4 post_params;
+    float4 gi_vsm_params;
+    float4 svt_params;
+    float4 reserved0;
 };
-static_assert(sizeof(FrameUniforms) == 192, "FrameUniforms: size");
+static_assert(sizeof(FrameUniforms) == 320, "FrameUniforms: size");
 static_assert(alignof(FrameUniforms) == 16, "FrameUniforms: align");
 static_assert(__builtin_offsetof(FrameUniforms, vp_col0) == 0, "FrameUniforms.vp_col0: offset");
 static_assert(__builtin_offsetof(FrameUniforms, vp_col1) == 16, "FrameUniforms.vp_col1: offset");
 static_assert(__builtin_offsetof(FrameUniforms, vp_col2) == 32, "FrameUniforms.vp_col2: offset");
 static_assert(__builtin_offsetof(FrameUniforms, vp_col3) == 48, "FrameUniforms.vp_col3: offset");
-static_assert(__builtin_offsetof(FrameUniforms, camera_pos_time) == 64, "FrameUniforms.camera_pos_time: offset");
-static_assert(__builtin_offsetof(FrameUniforms, sun_dir_intensity) == 80, "FrameUniforms.sun_dir_intensity: offset");
-static_assert(__builtin_offsetof(FrameUniforms, sun_color_ambient) == 96, "FrameUniforms.sun_color_ambient: offset");
-static_assert(__builtin_offsetof(FrameUniforms, sky_zenith_fog) == 112, "FrameUniforms.sky_zenith_fog: offset");
-static_assert(__builtin_offsetof(FrameUniforms, sky_horizon_exp) == 128, "FrameUniforms.sky_horizon_exp: offset");
-static_assert(__builtin_offsetof(FrameUniforms, ground_color_mode) == 144, "FrameUniforms.ground_color_mode: offset");
-static_assert(__builtin_offsetof(FrameUniforms, viewport_counts) == 160, "FrameUniforms.viewport_counts: offset");
-static_assert(__builtin_offsetof(FrameUniforms, player_pos_aura) == 176, "FrameUniforms.player_pos_aura: offset");
+static_assert(__builtin_offsetof(FrameUniforms, sun_vp_col0) == 64, "FrameUniforms.sun_vp_col0: offset");
+static_assert(__builtin_offsetof(FrameUniforms, sun_vp_col1) == 80, "FrameUniforms.sun_vp_col1: offset");
+static_assert(__builtin_offsetof(FrameUniforms, sun_vp_col2) == 96, "FrameUniforms.sun_vp_col2: offset");
+static_assert(__builtin_offsetof(FrameUniforms, sun_vp_col3) == 112, "FrameUniforms.sun_vp_col3: offset");
+static_assert(__builtin_offsetof(FrameUniforms, camera_pos_time) == 128, "FrameUniforms.camera_pos_time: offset");
+static_assert(__builtin_offsetof(FrameUniforms, sun_dir_intensity) == 144, "FrameUniforms.sun_dir_intensity: offset");
+static_assert(__builtin_offsetof(FrameUniforms, sun_color_ambient) == 160, "FrameUniforms.sun_color_ambient: offset");
+static_assert(__builtin_offsetof(FrameUniforms, sky_zenith_fog) == 176, "FrameUniforms.sky_zenith_fog: offset");
+static_assert(__builtin_offsetof(FrameUniforms, sky_horizon_exp) == 192, "FrameUniforms.sky_horizon_exp: offset");
+static_assert(__builtin_offsetof(FrameUniforms, ground_color_mode) == 208, "FrameUniforms.ground_color_mode: offset");
+static_assert(__builtin_offsetof(FrameUniforms, viewport_counts) == 224, "FrameUniforms.viewport_counts: offset");
+static_assert(__builtin_offsetof(FrameUniforms, player_pos_aura) == 240, "FrameUniforms.player_pos_aura: offset");
+static_assert(__builtin_offsetof(FrameUniforms, post_params) == 256, "FrameUniforms.post_params: offset");
+static_assert(__builtin_offsetof(FrameUniforms, gi_vsm_params) == 272, "FrameUniforms.gi_vsm_params: offset");
+static_assert(__builtin_offsetof(FrameUniforms, svt_params) == 288, "FrameUniforms.svt_params: offset");
+static_assert(__builtin_offsetof(FrameUniforms, reserved0) == 304, "FrameUniforms.reserved0: offset");
 
 struct DrawInstance {
     float4 pos_yaw;
@@ -51,4 +67,60 @@ static_assert(sizeof(PointLightGpu) == 32, "PointLightGpu: size");
 static_assert(alignof(PointLightGpu) == 16, "PointLightGpu: align");
 static_assert(__builtin_offsetof(PointLightGpu, pos_radius) == 0, "PointLightGpu.pos_radius: offset");
 static_assert(__builtin_offsetof(PointLightGpu, color_intensity) == 16, "PointLightGpu.color_intensity: offset");
+
+struct VertexGpu {
+    float4 pos_u;
+    float4 norm_v;
+};
+static_assert(sizeof(VertexGpu) == 32, "VertexGpu: size");
+static_assert(alignof(VertexGpu) == 16, "VertexGpu: align");
+static_assert(__builtin_offsetof(VertexGpu, pos_u) == 0, "VertexGpu.pos_u: offset");
+static_assert(__builtin_offsetof(VertexGpu, norm_v) == 16, "VertexGpu.norm_v: offset");
+
+struct MeshDescriptorGpu {
+    uint first_vertex;
+    uint vertex_count;
+    uint first_index;
+    uint index_count;
+    uint first_cluster;
+    uint cluster_count;
+    uint material_flags;
+    uint pad0;
+};
+static_assert(sizeof(MeshDescriptorGpu) == 32, "MeshDescriptorGpu: size");
+static_assert(alignof(MeshDescriptorGpu) == 4, "MeshDescriptorGpu: align");
+static_assert(__builtin_offsetof(MeshDescriptorGpu, first_vertex) == 0, "MeshDescriptorGpu.first_vertex: offset");
+static_assert(__builtin_offsetof(MeshDescriptorGpu, vertex_count) == 4, "MeshDescriptorGpu.vertex_count: offset");
+static_assert(__builtin_offsetof(MeshDescriptorGpu, first_index) == 8, "MeshDescriptorGpu.first_index: offset");
+static_assert(__builtin_offsetof(MeshDescriptorGpu, index_count) == 12, "MeshDescriptorGpu.index_count: offset");
+static_assert(__builtin_offsetof(MeshDescriptorGpu, first_cluster) == 16, "MeshDescriptorGpu.first_cluster: offset");
+static_assert(__builtin_offsetof(MeshDescriptorGpu, cluster_count) == 20, "MeshDescriptorGpu.cluster_count: offset");
+static_assert(__builtin_offsetof(MeshDescriptorGpu, material_flags) == 24, "MeshDescriptorGpu.material_flags: offset");
+static_assert(__builtin_offsetof(MeshDescriptorGpu, pad0) == 28, "MeshDescriptorGpu.pad0: offset");
+
+struct MeshletClusterGpu {
+    float4 bound_sphere;
+    float4 cone_axis_cutoff;
+    float4 lod_parent_sphere;
+    float4 index_lod_err;
+};
+static_assert(sizeof(MeshletClusterGpu) == 64, "MeshletClusterGpu: size");
+static_assert(alignof(MeshletClusterGpu) == 16, "MeshletClusterGpu: align");
+static_assert(__builtin_offsetof(MeshletClusterGpu, bound_sphere) == 0, "MeshletClusterGpu.bound_sphere: offset");
+static_assert(__builtin_offsetof(MeshletClusterGpu, cone_axis_cutoff) == 16, "MeshletClusterGpu.cone_axis_cutoff: offset");
+static_assert(__builtin_offsetof(MeshletClusterGpu, lod_parent_sphere) == 32, "MeshletClusterGpu.lod_parent_sphere: offset");
+static_assert(__builtin_offsetof(MeshletClusterGpu, index_lod_err) == 48, "MeshletClusterGpu.index_lod_err: offset");
+
+struct SvtFeedbackGpu {
+    uint asset_id;
+    uint mip_level;
+    uint tile_x;
+    uint tile_y;
+};
+static_assert(sizeof(SvtFeedbackGpu) == 16, "SvtFeedbackGpu: size");
+static_assert(alignof(SvtFeedbackGpu) == 4, "SvtFeedbackGpu: align");
+static_assert(__builtin_offsetof(SvtFeedbackGpu, asset_id) == 0, "SvtFeedbackGpu.asset_id: offset");
+static_assert(__builtin_offsetof(SvtFeedbackGpu, mip_level) == 4, "SvtFeedbackGpu.mip_level: offset");
+static_assert(__builtin_offsetof(SvtFeedbackGpu, tile_x) == 8, "SvtFeedbackGpu.tile_x: offset");
+static_assert(__builtin_offsetof(SvtFeedbackGpu, tile_y) == 12, "SvtFeedbackGpu.tile_y: offset");
 

@@ -1,0 +1,125 @@
+/// Pora Engine — Phase 4.0 Co-op Multiplayer & Transport Interface Contract (`pora_net`).
+/// Frozen shared Pure-Blood types decoupling live multiplayer networking (WS-C) from
+/// game simulation integration (Phase 4.5) and MCP / telemetry diagnostics (WS-D).
+namespace pora_net
+
+pub const MAX_COOP_PLAYERS: u32 = 4u32
+pub const COOP_REDUNDANT_WINDOW: u32 = 8u32
+
+@derive(Copy, Eq, Show)
+pub enum TransportKind {
+    LocalLoopback
+    WebRtcDataChannel
+    WebTransportQuic
+    WebSocketRelay
+}
+
+/// Single player input tagged with slot index and connection status.
+@derive(Copy, Eq, Show)
+pub struct CoopPlayerInput {
+    pub player_id: u8
+    pub connected: bool
+    pub frame: NetInputFrame
+}
+
+/// Fixed-size 4-player deterministic tick input batch (zero heap allocations).
+@derive(Copy, Eq, Show)
+pub struct CoopTickBatch {
+    pub tick: u32
+    pub player_count: u8
+    pub inputs: [NetInputFrame; 4]
+}
+
+pub fn CoopTickBatch.empty(tick: u32) -> CoopTickBatch {
+    let z = NetInputFrame { tick, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
+    CoopTickBatch {
+        tick,
+        player_count: 2u8,
+        inputs: [z, z, z, z],
+    }
+}
+
+/// Deterministic per-player co-op pose snapshot for rollback ring storage & delta sync.
+@derive(Copy, Eq, Show)
+pub struct CoopPlayerPose {
+    pub player_id: u8
+    pub alive: bool
+    pub x: f32
+    pub z: f32
+    pub vx: f32
+    pub vz: f32
+    pub yaw: f32
+    pub hp: f32
+    pub dash_cd: f32
+    pub flash: f32
+}
+
+pub fn CoopPlayerPose.spawn(player_id: u8, x: f32, z: f32) -> CoopPlayerPose {
+    CoopPlayerPose {
+        player_id,
+        alive: true,
+        x,
+        z,
+        vx: 0.0f32,
+        vz: 0.0f32,
+        yaw: 0.0f32,
+        hp: 100.0f32,
+        dash_cd: 0.0f32,
+        flash: 0.0f32,
+    }
+}
+
+/// Bit-exact FNV-1a mix of one player's full co-op simulation pose (position + velocity + HP + cooldowns).
+pub fn CoopPlayerPose.mix_checksum(p: CoopPlayerPose, hash: u64) -> u64 {
+    let h = fnv1a_mix_u64(hash, p.player_id.to_u64())
+    h = fnv1a_mix_u64(h, if p.alive { 1u64 } else { 0u64 })
+    h = fnv1a_mix_u64(h, p.x.to_bits().to_u64())
+    h = fnv1a_mix_u64(h, p.z.to_bits().to_u64())
+    h = fnv1a_mix_u64(h, p.vx.to_bits().to_u64())
+    h = fnv1a_mix_u64(h, p.vz.to_bits().to_u64())
+    h = fnv1a_mix_u64(h, p.yaw.to_bits().to_u64())
+    h = fnv1a_mix_u64(h, p.hp.to_bits().to_u64())
+    h = fnv1a_mix_u64(h, p.dash_cd.to_bits().to_u64())
+    h
+}
+
+/// Live multiplayer transport & rollback telemetry exposed to Web HUD & `pora mcp`.
+@derive(Copy, Eq, Show)
+pub struct CoopNetMetrics {
+    pub transport: TransportKind
+    pub connected_peers: u32
+    pub local_tick: u32
+    pub confirmed_tick: u32
+    pub rollback_count: u64
+    pub max_rollback_depth: u32
+    pub rtt_ms: f32
+    pub jitter_ms: f32
+    pub loss_pct: f32
+    pub checksum_lo: u32
+    pub checksum_hi: u32
+}
+
+pub fn CoopNetMetrics.zeroed(transport: TransportKind) -> CoopNetMetrics {
+    CoopNetMetrics {
+        transport,
+        connected_peers: 1u32,
+        local_tick: 0u32,
+        confirmed_tick: 0u32,
+        rollback_count: 0u64,
+        max_rollback_depth: 0u32,
+        rtt_ms: 0.0f32,
+        jitter_ms: 0.0f32,
+        loss_pct: 0.0f32,
+        checksum_lo: 0u32,
+        checksum_hi: 0u32,
+    }
+}
+
+pub fn CoopNetMetrics.checksum_u64(m: CoopNetMetrics) -> u64 {
+    m.checksum_lo.to_u64() | (m.checksum_hi.to_u64() << 32u64)
+}
+
+pub fn CoopNetMetrics.set_checksum(mut m: CoopNetMetrics, cs: u64) {
+    m.checksum_lo = (cs & 0xFFFF_FFFFu64).to_u32()
+    m.checksum_hi = ((cs >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+}

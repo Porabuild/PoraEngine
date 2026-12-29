@@ -3,12 +3,7 @@
 namespace pora_web
 
 priv fn mode_from_u32(m: u32) -> pora_rhi.DiagnosticMode {
-    if m == 1u32 { .Albedo }
-    else if m == 2u32 { .WorldNormals }
-    else if m == 3u32 { .Depth }
-    else if m == 4u32 { .LightHeatmap }
-    else if m == 5u32 { .ClusterHeatmap }
-    else { .Beauty }
+    pora_rhi.DiagnosticMode.from_u32(m)
 }
 
 priv fn write_simd4(mut out: [f32], base: u64, v: simd<f32, 4>) {
@@ -56,7 +51,7 @@ pub fn pora_web_step(
 
 @export("pora_web_copy_uniforms")
 pub fn pora_web_copy_uniforms(handle: u64, mut out: [f32]) -> u32 {
-    if handle == 0u64 || out.len() < 48u64 { return 0u32 }
+    if handle == 0u64 || out.len() < 80u64 { return 0u32 }
     let taken = std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle)
     match move taken {
         .None => 0u32
@@ -65,16 +60,24 @@ pub fn pora_web_copy_uniforms(handle: u64, mut out: [f32]) -> u32 {
             write_simd4(mut out, 4u64, g.uniforms.vp_col1)
             write_simd4(mut out, 8u64, g.uniforms.vp_col2)
             write_simd4(mut out, 12u64, g.uniforms.vp_col3)
-            write_simd4(mut out, 16u64, g.uniforms.camera_pos_time)
-            write_simd4(mut out, 20u64, g.uniforms.sun_dir_intensity)
-            write_simd4(mut out, 24u64, g.uniforms.sun_color_ambient)
-            write_simd4(mut out, 28u64, g.uniforms.sky_zenith_fog)
-            write_simd4(mut out, 32u64, g.uniforms.sky_horizon_exp)
-            write_simd4(mut out, 36u64, g.uniforms.ground_color_mode)
-            write_simd4(mut out, 40u64, g.uniforms.viewport_counts)
-            write_simd4(mut out, 44u64, g.uniforms.player_pos_aura)
+            write_simd4(mut out, 16u64, g.uniforms.sun_vp_col0)
+            write_simd4(mut out, 20u64, g.uniforms.sun_vp_col1)
+            write_simd4(mut out, 24u64, g.uniforms.sun_vp_col2)
+            write_simd4(mut out, 28u64, g.uniforms.sun_vp_col3)
+            write_simd4(mut out, 32u64, g.uniforms.camera_pos_time)
+            write_simd4(mut out, 36u64, g.uniforms.sun_dir_intensity)
+            write_simd4(mut out, 40u64, g.uniforms.sun_color_ambient)
+            write_simd4(mut out, 44u64, g.uniforms.sky_zenith_fog)
+            write_simd4(mut out, 48u64, g.uniforms.sky_horizon_exp)
+            write_simd4(mut out, 52u64, g.uniforms.ground_color_mode)
+            write_simd4(mut out, 56u64, g.uniforms.viewport_counts)
+            write_simd4(mut out, 60u64, g.uniforms.player_pos_aura)
+            write_simd4(mut out, 64u64, g.uniforms.post_params)
+            write_simd4(mut out, 68u64, g.uniforms.gi_vsm_params)
+            write_simd4(mut out, 72u64, g.uniforms.svt_params)
+            write_simd4(mut out, 76u64, g.uniforms.reserved0)
             std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
-            48u32
+            80u32
         }
     }
 }

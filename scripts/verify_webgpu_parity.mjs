@@ -69,7 +69,7 @@ function startServer() {
 async function main() {
   const ticks = Number(process.env.PORA_PARITY_TICKS ?? 90);
   const mode = Number(process.env.PORA_PARITY_MODE ?? 0);
-  const modeName = ["beauty", "albedo", "normals", "depth", "lights", "clusters"][mode] ?? "beauty";
+  const modeName = ["beauty", "albedo", "normals", "depth", "lights", "clusters", "vsm", "gi", "ao", "svt"][mode] ?? "beauty";
   const width = 1920;
   const height = 1080;
   const outMetal = path.join(ROOT, "out", `arena_1080p_metal_${modeName}.png`);

@@ -1,9 +1,15 @@
 namespace pora_dx12
 
 test "dx12_c_abi_geom_png_and_probe" {
+    assert(std.mem.size_of<Dx12RenderStats>() == 64u64)
     provide { NativeDx12 } {
         assert(verify_c_abi())
         assert(selftest_geometry_and_png(""))
+        let pool = pora_rhi.GpuMeshPool.new(4u64, 4u64, 2u64)
+        upload_mesh_pool(pool)?
+        let px = Vec.filled<u8>(64u64, 255u8)
+        let ind = Vec.filled<u8>(16u64, 0u8)
+        upload_svt_atlas(px.view_of(), 4u32, 4u32, ind.view_of(), 2u32, 2u32)?
         let info = probe_dx12()
         let name = gpu_device_name()
         assert(!name.is_empty())

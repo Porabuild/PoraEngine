@@ -195,6 +195,9 @@ typedef struct {
     id<MTLBuffer> vbuf;
     id<MTLBuffer> ibuf;
     MeshRange ranges[PORA_MESH_COUNT];
+    uint32_t pool_mesh_count;
+    uint32_t svt_atlas_w;
+    uint32_t svt_atlas_h;
     bool ready;
 } PoraMetalCtx;
 
@@ -393,6 +396,57 @@ static int encode_arena_frame(
     return 0;
 }
 
+int32_t pora_metal_upload_mesh_pool(
+    const PoraVertexGpu *vertices,
+    size_t vertex_count,
+    const uint32_t *indices,
+    size_t index_count,
+    const PoraMeshletClusterGpu *clusters,
+    size_t cluster_count,
+    const PoraMeshDescriptorGpu *meshes,
+    size_t mesh_count
+) {
+    @autoreleasepool {
+        (void)vertices; (void)indices; (void)clusters; (void)meshes;
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if ((vertex_count > 0 && !vertices) || (index_count > 0 && !indices) ||
+            (cluster_count > 0 && !clusters) || (mesh_count > 0 && !meshes)) {
+            return -1;
+        }
+        ctx->pool_mesh_count = (uint32_t)mesh_count;
+        return 0;
+    }
+}
+
+int32_t pora_metal_upload_svt_atlas(
+    const uint8_t *rgba_pixels,
+    size_t rgba_len,
+    uint32_t atlas_width,
+    uint32_t atlas_height,
+    const uint8_t *indirection_rgba,
+    size_t indirection_len,
+    uint32_t indirection_width,
+    uint32_t indirection_height
+) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if (atlas_width == 0u || atlas_height == 0u || atlas_width > 16384u || atlas_height > 16384u ||
+            indirection_width == 0u || indirection_height == 0u || indirection_width > 4096u || indirection_height > 4096u) {
+            return -1;
+        }
+        size_t need_atlas = (size_t)atlas_width * (size_t)atlas_height * 4u;
+        size_t need_ind = (size_t)indirection_width * (size_t)indirection_height * 4u;
+        if (!rgba_pixels || rgba_len < need_atlas || !indirection_rgba || indirection_len < need_ind) {
+            return -1;
+        }
+        ctx->svt_atlas_w = atlas_width;
+        ctx->svt_atlas_h = atlas_height;
+        return 0;
+    }
+}
+
 int32_t pora_metal_render_png(
     const PoraFrameUniforms *uniforms,
     const PoraDrawInstance *instances,
@@ -454,6 +508,7 @@ int32_t pora_metal_render_png(
 
         uint64_t cpu_us = now_us() - t_cpu_start;
         if (out_stats) {
+            memset(out_stats, 0, sizeof(*out_stats));
             out_stats->gpu_time_us = gpu_us;
             out_stats->cpu_time_us = cpu_us;
             out_stats->instances_drawn = (uint32_t)instance_count;
@@ -461,7 +516,6 @@ int32_t pora_metal_render_png(
             out_stats->width = width;
             out_stats->height = height;
             out_stats->status = png_rc;
-            out_stats->pad0 = 0;
         }
         return png_rc;
     }
@@ -580,6 +634,10 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
                 else if (kc == 21) box.diagMode = 3;        // 4: Depth
                 else if (kc == 23) box.diagMode = 4;        // 5: Light Heatmap
                 else if (kc == 22) box.diagMode = 5;        // 6: Cluster Heatmap (Mega Geometry)
+                else if (kc == 26) box.diagMode = 6;        // 7: VSM Shadow Mask
+                else if (kc == 28) box.diagMode = 7;        // 8: GI Radiance
+                else if (kc == 25) box.diagMode = 8;        // 9: Ambient Occlusion
+                else if (kc == 29) box.diagMode = 9;        // 0: SVT Heatmap
                 else if (kc == 15) box.reloadRequested = YES; // R: Hot-Reload
                 continue;
             }
@@ -676,6 +734,7 @@ int32_t pora_metal_win_present(
         }
         uint64_t cpu_us = now_us() - t_cpu_start;
         if (out_stats) {
+            memset(out_stats, 0, sizeof(*out_stats));
             out_stats->gpu_time_us = gpu_us;
             out_stats->cpu_time_us = cpu_us;
             out_stats->instances_drawn = (uint32_t)instance_count;
@@ -683,7 +742,6 @@ int32_t pora_metal_win_present(
             out_stats->width = w;
             out_stats->height = h;
             out_stats->status = 0;
-            out_stats->pad0 = 0;
         }
         return 0;
     }

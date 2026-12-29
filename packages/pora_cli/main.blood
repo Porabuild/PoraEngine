@@ -2,12 +2,7 @@
 namespace pora_cli
 
 priv fn parse_diag_mode(s: str) -> pora_rhi.DiagnosticMode {
-    if s == "albedo" { .Albedo }
-    else if s == "normals" { .WorldNormals }
-    else if s == "depth" { .Depth }
-    else if s == "lights" { .LightHeatmap }
-    else if s == "clusters" { .ClusterHeatmap }
-    else { .Beauty }
+    pora_rhi.DiagnosticMode.from_name(s)
 }
 
 pub fn json_escape(s: str) -> str {

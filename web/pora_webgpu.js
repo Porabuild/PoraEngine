@@ -2,8 +2,10 @@
 // Runs the exact same compiled Blood game (`pora_web.wasm`) as native macOS Metal.
 
 const MESH_COUNT = 6;
-const MAX_INSTANCES = 1536;
-const MAX_LIGHTS = 256;
+const MAX_INSTANCES = 4096;
+const MAX_LIGHTS = 1024;
+const UNIFORM_FLOATS = 80;
+const UNIFORM_BYTES = 320;
 
 function buildGeometry() {
   const verts = [];
@@ -175,7 +177,7 @@ async function boot() {
   }
 
   // Allocate persistent WASM scratch transfer buffers once (zero per-frame allocs!)
-  const uPtr = ex.blood_alloc(48 * 4, 16) >>> 0;
+  const uPtr = ex.blood_alloc(UNIFORM_FLOATS * 4, 16) >>> 0;
   const iPtr = ex.blood_alloc(MAX_INSTANCES * 16 * 4, 16) >>> 0;
   const lPtr = ex.blood_alloc(MAX_LIGHTS * 8 * 4, 16) >>> 0;
   const sPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
@@ -226,7 +228,7 @@ async function boot() {
   const idxBuf = device.createBuffer({ size: geom.indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(idxBuf, 0, geom.indices);
 
-  const uniformBuf = device.createBuffer({ size: 192, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const uniformBuf = device.createBuffer({ size: UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const instBuf = device.createBuffer({ size: MAX_INSTANCES * 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const lightBuf = device.createBuffer({ size: MAX_LIGHTS * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 
@@ -306,7 +308,8 @@ async function boot() {
     ensureWebAudio();
     if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     keys.add(e.code);
-    if (e.key >= "1" && e.key <= "6") setDiag(Number(e.key) - 1);
+    if (e.key >= "1" && e.key <= "9") setDiag(Number(e.key) - 1);
+    else if (e.key === "0") setDiag(9);
   });
   window.addEventListener("pointerdown", () => {
     ensureWebAudio();
@@ -317,13 +320,13 @@ async function boot() {
   const sortedScratch = new Float32Array(MAX_INSTANCES * 16);
 
   const renderCurrentState = () => {
-    ex.pora_web_copy_uniforms(game, uPtr, 48);
+    ex.pora_web_copy_uniforms(game, uPtr, UNIFORM_FLOATS);
     const copiedInst = ex.pora_web_copy_instances(game, iPtr, MAX_INSTANCES * 16) >>> 0;
     const copiedLights = ex.pora_web_copy_lights(game, lPtr, MAX_LIGHTS * 8) >>> 0;
     ex.pora_web_hud_stats(game, sPtr, 8);
 
     const memBuf = ex.memory.buffer;
-    const uView = new Float32Array(memBuf, uPtr, 48);
+    const uView = new Float32Array(memBuf, uPtr, UNIFORM_FLOATS);
     const iView = new Float32Array(memBuf, iPtr, copiedInst * 16);
     const lView = new Float32Array(memBuf, lPtr, Math.max(1, copiedLights) * 8);
     const sView = new Uint32Array(memBuf, sPtr, 8);
