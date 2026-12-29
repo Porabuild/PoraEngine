@@ -3,7 +3,7 @@
 ///   2. **Visual Error Smoothing** (exponential offset decay -> zero snap/teleport artifacts)
 ///   3. **Server-Authoritative Lag Compensation** (hitbox rewind clamped at 200 ms anti-cheat cap)
 ///   4. **RFC-3550 Adaptive Jitter Buffer & Clock Time-Dilation Pacer** (`±2%` smooth rate nudge)
-///   5. **8-Tick Redundant Wire-Efficient Input Bundling (`<= 52B`)** with ack-guided burst recovery
+///   5. **8-Tick Redundant Wire-Efficient Input Bundling (`<= 76B`)** with ack-guided burst recovery
 namespace pora_net
 
 pub const WIRE_MSG_INPUT_BUNDLE: u8 = 1u8
@@ -749,7 +749,7 @@ pub fn RollbackPeer.can_predict(peer: RollbackPeer) -> bool {
 /// Packs an 8-tick redundant local input packet.
 /// Normally sends `[latest, latest-1, ..., latest-7]`; if the remote peer's `ack_tick` fell
 /// more than 7 ticks behind (burst packet drop!), sends 4 newest + 4 oldest unacked ticks
-/// so even prolonged packet bursts recover 100% cleanly within 52 bytes!
+/// so even prolonged packet bursts recover 100% cleanly within 76 bytes (`REDUNDANT_WIRE_MAX_BYTES = 76u32`)!
 pub fn RollbackPeer.pack_latest_packet(peer: RollbackPeer) -> RedundantInputPacket {
     let pkt = RedundantInputPacket.empty(peer.local_player)
     if peer.current_tick == 0u32 { return pkt }

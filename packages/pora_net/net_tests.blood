@@ -520,3 +520,50 @@ test "shared_coop_script_soak_v1_determinism_and_aliases" {
     assert(p0.state.checksum() == p1.state.checksum())
     assert(p0.state.coop_kills > 0u32 && p0.state.coop_score > 0u32)
 }
+
+test "rpg_cmd_op_never_hold_predicted_across_unconfirmed_rollback_ticks_and_4p_lobby" {
+    // 1. Verify one-shot RPG commands (rpg_cmd_op / rpg_cmd_arg) are NEVER hold-predicted
+    //    across unconfirmed rollback ticks while continuous buttons/axes predict normally.
+    let p0 = RollbackPeer.new(0u8)
+    let cmd_frame = NetInputFrame.from_arpg(
+        0u32, 0.5f32, -0.5f32, 1.0f32, 7.5f32,
+        BTN_LMB_ATTACK,
+        RPG_CMD_EQUIP_INV_SLOT, 3u8,
+    )
+    let _ = p0.advance_local_tick(NetInputFrame.zero(0u32))
+    p0.receive_remote_packet(make_single_pkt(1u8, cmd_frame))
+    assert(p0.p1_inputs[ring_slot(0u32)].rpg_cmd_op == RPG_CMD_EQUIP_INV_SLOT)
+    assert(p0.p1_inputs[ring_slot(0u32)].rpg_cmd_arg == 3u8)
+
+    // Advance 4 ticks WITHOUT confirming remote player 1 -> predicted frames MUST strip rpg_cmd!
+    for t in 1..5u32 {
+        let _ = p0.advance_local_tick(NetInputFrame.zero(t))
+        let pred = p0.p1_inputs[ring_slot(t)]
+        assert(pred.rpg_cmd_op == RPG_CMD_NONE)
+        assert(pred.rpg_cmd_arg == 0u8)
+        assert((pred.buttons & BTN_LMB_ATTACK) != 0u16)
+    }
+
+    // 2. Verify 4-player lobby slot assignment (1, 2, 3) & rejection of 5th peer
+    let rc = RoomCode.generate(9999u64)
+    let host = LobbySession.new_host(rc, .WebSocketRelay)
+    for expected_slot in 1..4u8 {
+        let j = LobbySession.new_joiner(rc, 0u8, .WebSocketRelay)
+        let ack = host.on_hello(j.make_hello(expected_slot.to_u32()), 0u32)
+        assert(ack.accepted && ack.assigned_slot == expected_slot)
+        assert(j.on_hello_ack(ack) && j.local_slot == expected_slot)
+    }
+    assert(host.connected_peers == 4u32)
+    let j5 = LobbySession.new_joiner(rc, 0u8, .WebSocketRelay)
+    let ack5 = host.on_hello(j5.make_hello(5u32), 0u32)
+    assert(!ack5.accepted && ack5.assigned_slot == 255u8)
+
+    // 3. Verify state-agnostic ChecksumAuditPacket.from_raw + verify_raw_checksum over ±256m coords
+    let audit = ChecksumAuditPacket.from_raw(42u32, 0x1234_5678_9ABC_DEF0u64, 180.5f32, -212.25f32, -95.0f32, 140.0f32, 12u32, 1u32)
+    assert(host.verify_raw_checksum(41u32, 0x1234_5678_9ABC_DEF0u64, 180.5f32, -212.25f32, -95.0f32, 140.0f32, 12u32, audit) is .Pending { tick: 42u32 })
+    assert(host.verify_raw_checksum(42u32, 0x1234_5678_9ABC_DEF0u64, 180.5f32, -212.25f32, -95.0f32, 140.0f32, 12u32, audit) is .Match { tick: 42u32, .. })
+    match host.verify_raw_checksum(42u32, 0xFFFFu64, 182.5f32, -212.25f32, -95.0f32, 140.0f32, 12u32, audit) {
+        .Mismatch { diag } => assert(diag.p0_delta_m > 1.9f32 && diag.p0_delta_m < 2.1f32)
+        _ => assert(false)
+    }
+}

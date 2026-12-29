@@ -1,0 +1,337 @@
+/// Wave 9 Comprehensive Action-RPG & 4-Player GGPO Rollback Tests (`packages/pora_rpg/rpg_tests.blood`).
+/// ZERO `@derive(Show)` and ZERO `std.json`.
+namespace pora_rpg.tests
+
+priv struct ArpgInFlight {
+    deliver_at: u32
+    ack_tick: u32
+    pkt: pora_net.RedundantInputPacket
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arpg_step_zero_alloc(mut s: pora_rpg.CoopArpgState, inputs: [pora_net.NetInputFrame; 4]) {
+    s.step_tick(inputs)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arpg_adv_zero_alloc(
+    mut peer: pora_rpg.ArpgRollbackPeer,
+    inp: pora_net.NetInputFrame,
+) -> pora_net.RedundantInputPacket {
+    peer.advance_local_tick(inp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arpg_recv_zero_alloc(
+    mut peer: pora_rpg.ArpgRollbackPeer,
+    pkt: pora_net.RedundantInputPacket,
+    ack: u32,
+) {
+    peer.receive_remote_packet_with_ack(pkt, ack)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arpg_respawn_zero_alloc(mut s: pora_rpg.CoopArpgState) {
+    pora_rpg.instant_camp_respawn(mut s)
+}
+
+priv fn run_arpg_soak(player_count: u8, biome_id: u32, seed: u64) {
+    let peers = Vec.with_capacity<pora_rpg.ArpgRollbackPeer>(player_count.to_u64())
+    for p in 0..player_count {
+        peers.push(pora_rpg.ArpgRollbackPeer.new_seeded(p, player_count, seed, biome_id))
+    }
+
+    let wire_buf = Vec.filled<u8>(96u64, 0u8)
+    let queues = Vec.with_capacity<Vec<ArpgInFlight>>((player_count * player_count).to_u64())
+    for _ in 0..(player_count * player_count).to_u64() {
+        queues.push(Vec.with_capacity<ArpgInFlight>(128u64))
+    }
+    let rng = pora_math.Rng.new(seed ^ 0x51A7_9001u64)
+    let ticks: u32 = 300u32
+
+    for t in 0..ticks {
+        for p in 0..player_count {
+            let pf = p.to_f32()
+            let ang = t.to_f32() * (0.07f32 + pf * 0.017f32) + pf * 1.1f32
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let btn: u16 = pora_net.BTN_LMB_ATTACK
+            if (t % 45u32) == (5u32 + p.to_u32() * 7u32) { btn = btn | pora_net.BTN_SKILL_1 }
+            if (t % 80u32) == (12u32 + p.to_u32() * 9u32) { btn = btn | pora_net.BTN_SKILL_2 }
+            if (t % 110u32) == (18u32 + p.to_u32() * 5u32) { btn = btn | pora_net.BTN_SKILL_3 }
+            if (t % 140u32) == (24u32 + p.to_u32() * 6u32) { btn = btn | pora_net.BTN_SKILL_4 }
+            if (t % 95u32) == 30u32 { btn = btn | pora_net.BTN_RMB_HEAVY }
+            if t == 15u32 && p == 0u8 { btn = btn | pora_net.BTN_INTERACT }
+
+            let cmd_op: u8 = pora_net.RPG_CMD_NONE
+            let cmd_arg: u8 = 0u8
+            if t == 4u32 { cmd_op = pora_net.RPG_CMD_ALLOC_STAT; cmd_arg = p & 3u8 }
+            else if t == 8u32 { cmd_op = pora_net.RPG_CMD_UNLOCK_SKILL_NODE; cmd_arg = (p & 2u8) * 4u8 }
+            else if t == 60u32 && p == 0u8 { cmd_op = pora_net.RPG_CMD_QUICK_SWAP_WEAPON; cmd_arg = pora_rpg.WEAPON_ARCANE_STAFF }
+            else if t == 150u32 && p == 0u8 { cmd_op = pora_net.RPG_CMD_SWITCH_LOCATION; cmd_arg = if biome_id == pora_math.BIOME_ASHEN_HIGHLANDS { 1u8 } else { 0u8 } }
+
+            let inp = pora_net.NetInputFrame.from_arpg(t, cs, sn, ang, 7.5f32, btn, cmd_op, cmd_arg)
+            let pkt = arpg_adv_zero_alloc(mut peers[p.to_u64()], inp)
+
+            // Verify 8-tick wire bundle fits strictly within 76B
+            let wlen = pora_net.encode_redundant_packet(pkt, peers[p.to_u64()].confirmed_tick, mut wire_buf.slice_mut(0u64, 96u64))
+            assert wlen >= 20u32 && wlen <= pora_net.REDUNDANT_WIRE_MAX_BYTES
+
+            // Enqueue with 15% packet loss + 3..6 tick jittered delay (~120ms RTT, 25ms jitter, >=15% OOO reorder!)
+            for dst in 0..player_count {
+                if dst == p { continue }
+                if rng.next_f32() > 0.15f32 {
+                    let delay = 3u32 + (rng.next_u64() % 4u64).to_u32()
+                    let qix = (p * player_count + dst).to_u64()
+                    queues[qix].push(ArpgInFlight {
+                        deliver_at: t + delay,
+                        ack_tick: peers[p.to_u64()].confirmed_tick,
+                        pkt: pkt.duplicate(),
+                    })
+                }
+            }
+        }
+
+        // Deliver arrived packets (zero heap allocs inside rollback!)
+        for src in 0..player_count {
+            for dst in 0..player_count {
+                if src == dst { continue }
+                let qix = (src * player_count + dst).to_u64()
+                let qi: u64 = 0u64
+                while qi < queues[qix].len() {
+                    if queues[qix][qi].deliver_at <= t {
+                        let msg = queues[qix][qi]
+                        arpg_recv_zero_alloc(mut peers[dst.to_u64()], msg.pkt, msg.ack_tick)
+                        let _ = try queues[qix].swap_remove(qi)
+                    } else {
+                        qi += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain remaining in-flight packets & final redundant tail sweep (2 passes for ack-guided recovery)
+    for src in 0..player_count {
+        for dst in 0..player_count {
+            if src == dst { continue }
+            let qix = (src * player_count + dst).to_u64()
+            for k in 0..queues[qix].len() {
+                arpg_recv_zero_alloc(mut peers[dst.to_u64()], queues[qix][k].pkt, queues[qix][k].ack_tick)
+            }
+        }
+    }
+    for _ in 0..2u32 {
+        for src in 0..player_count {
+            let tail = peers[src.to_u64()].pack_latest_packet()
+            let ack = peers[src.to_u64()].confirmed_tick
+            for dst in 0..player_count {
+                if src == dst { continue }
+                arpg_recv_zero_alloc(mut peers[dst.to_u64()], tail, ack)
+            }
+        }
+    }
+
+    // ZERO DESYNC PROOF across ALL peers!
+    let ref_cs = peers[0].state.checksum_u64()
+    for p in 0..player_count {
+        let pu = p.to_u64()
+        assert peers[pu].rollbacks_executed >= 10u64
+        assert peers[pu].confirmed_tick == ticks
+        assert peers[pu].state.checksum_u64() == ref_cs
+        assert peers[pu].state == peers[0].state
+    }
+    // ChecksumAuditPacket.from_raw export round-trips cleanly
+    let audit = peers[0].checksum_audit_packet()
+    assert audit.tick == ticks && audit.checksum == ref_cs
+}
+
+test "Wave 9 seeded spawn, terrain walkability grounding, all 4 weapons & 4 active skills" {
+    let z = pora_net.NetInputFrame.zero(0u32)
+    // Verify BOTH biomes seed grounded heroes, packs + exactly 1 World Boss + 2 nearby Rare/Epic loot relics
+    for bm in 0..2u32 {
+        let s = pora_rpg.CoopArpgState.initial_seeded(4096u64, bm, 4u8)
+        let boss_count: u32 = 0u32
+        let active_enemies: u32 = 0u32
+        for ei in 0..48u64 {
+            if s.enemies[ei].active {
+                active_enemies += 1u32
+                let ey = pora_math.terrain_height(bm, s.enemies[ei].x, s.enemies[ei].z)
+                assert std.f32.abs(s.enemies[ei].y - ey) < 1.0e-4f32
+                assert pora_math.terrain_is_walkable(bm, s.enemies[ei].x, s.enemies[ei].z)
+                if s.enemies[ei].is_boss { boss_count += 1u32 }
+            }
+        }
+        assert active_enemies >= 24u32 && boss_count == 1u32
+        let loot_count: u32 = 0u32
+        let saw_rare = false
+        let saw_epic = false
+        for li in 0..32u64 {
+            if s.loot[li].active {
+                loot_count += 1u32
+                assert s.loot[li].item.visual_tier == s.loot[li].item.rarity
+                if s.loot[li].item.rarity == 1u8 { saw_rare = true }
+                if s.loot[li].item.rarity == 2u8 { saw_epic = true }
+            }
+        }
+        assert loot_count == 2u32 && saw_rare && saw_epic
+        for hi in 0..4u64 {
+            let hy = pora_math.terrain_height(bm, s.heroes[hi].x, s.heroes[hi].z)
+            assert std.f32.abs(s.heroes[hi].y - hy) < 1.0e-4f32
+            assert pora_math.terrain_is_walkable(bm, s.heroes[hi].x, s.heroes[hi].z)
+        }
+    }
+
+    // Exercise 3-hit LMB combo, RMB heavy & all 4 weapons
+    let s = pora_rpg.CoopArpgState.initial_seeded(777u64, pora_math.BIOME_ASHEN_HIGHLANDS, 1u8)
+    // Place an enemy right in front of hero 0
+    s.enemies[0] = pora_rpg.EnemyArpgState {
+        active: true, archetype: pora_rpg.ENEMY_DREAD_RAVAGER, is_boss: false, pack_id: 0u8,
+        x: s.heroes[0].x, y: s.heroes[0].y, z: s.heroes[0].z + 2.2f32,
+        vx: 0.0f32, vz: 0.0f32, yaw: 0.0f32, hp: 500.0f32, max_hp: 500.0f32,
+        flash: 0.0f32, chill_timer: 0.0f32, burn_timer: 0.0f32,
+        action_tag: 0u8, action_timer: 0.0f32, attack_cd: 10.0f32,
+    }
+    let hp_init = s.enemies[0].hp
+    // Combo 1 -> 2 -> 3
+    let lmb = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 4.0f32, pora_net.BTN_LMB_ATTACK, 0u8, 0u8)
+    arpg_step_zero_alloc(mut s, [lmb, z, z, z])
+    assert s.heroes[0].action_tag == pora_rpg.ACTION_TAG_COMBO_1
+    for _ in 0..25u32 { arpg_step_zero_alloc(mut s, [z, z, z, z]) }
+    arpg_step_zero_alloc(mut s, [lmb, z, z, z])
+    assert s.heroes[0].action_tag == pora_rpg.ACTION_TAG_COMBO_2
+    for _ in 0..25u32 { arpg_step_zero_alloc(mut s, [z, z, z, z]) }
+    arpg_step_zero_alloc(mut s, [lmb, z, z, z])
+    assert s.heroes[0].action_tag == pora_rpg.ACTION_TAG_COMBO_3
+    assert s.enemies[0].hp < hp_init
+
+    // Swap to Arcane Staff -> LMB spawns HAZARD_ARCANE_BOLT, RMB spawns HAZARD_VOID_LANCE
+    for _ in 0..30u32 { arpg_step_zero_alloc(mut s, [z, z, z, z]) }
+    let sw_staff = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 8.0f32, pora_net.BTN_LMB_ATTACK, pora_net.RPG_CMD_QUICK_SWAP_WEAPON, pora_rpg.WEAPON_ARCANE_STAFF)
+    arpg_step_zero_alloc(mut s, [sw_staff, z, z, z])
+    assert s.heroes[0].weapon_kind() == pora_rpg.WEAPON_ARCANE_STAFF
+    let rmb = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 8.0f32, pora_net.BTN_RMB_HEAVY, 0u8, 0u8)
+    arpg_step_zero_alloc(mut s, [rmb, z, z, z])
+    assert s.heroes[0].action_tag == pora_rpg.ACTION_TAG_HEAVY_RMB
+
+    // Skill 1 (Shadow Dash), Skill 2 (Frost Nova chills 3.5s), Skill 3 (Meteor 0.75s -> Burn 4.0s), Skill 4 (Warcry shield 6.0s)
+    s.enemies[0].x = s.heroes[0].x + 1.5f32
+    s.enemies[0].z = s.heroes[0].z + 1.5f32
+    let sk2 = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 5.0f32, pora_net.BTN_SKILL_2, 0u8, 0u8)
+    arpg_step_zero_alloc(mut s, [sk2, z, z, z])
+    assert s.heroes[0].action_tag == pora_rpg.ACTION_TAG_SKILL_FROST_NOVA
+    arpg_step_zero_alloc(mut s, [z, z, z, z])
+    assert s.enemies[0].chill_timer > 3.2f32
+
+    let sk4 = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 5.0f32, pora_net.BTN_SKILL_4, 0u8, 0u8)
+    arpg_step_zero_alloc(mut s, [sk4, z, z, z])
+    assert s.heroes[0].shield > 0.0f32 && s.heroes[0].shield_timer > 5.8f32
+
+    s.heroes[0].mana = s.heroes[0].max_mana
+    let sk3 = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, pora_net.BTN_SKILL_3, 0u8, 0u8)
+    arpg_step_zero_alloc(mut s, [sk3, z, z, z])
+    let saw_telegraph = false
+    for hi in 0..32u64 { if s.hazards[hi].active && s.hazards[hi].kind == pora_rpg.HAZARD_METEOR_TELEGRAPH { saw_telegraph = true } }
+    assert saw_telegraph
+    // Advance 48 ticks (0.80s) -> telegraph erupts into burning ground!
+    for _ in 0..48u32 { arpg_step_zero_alloc(mut s, [z, z, z, z]) }
+    let saw_burn = false
+    for hi in 0..32u64 { if s.hazards[hi].active && s.hazards[hi].kind == pora_rpg.HAZARD_METEOR_BURN { saw_burn = true } }
+    assert saw_burn
+
+    let sk1 = pora_net.NetInputFrame.from_arpg(0u32, 1.0f32, 0.0f32, 1.57f32, 6.0f32, pora_net.BTN_SKILL_1, 0u8, 0u8)
+    let x_pre_dash = s.heroes[0].x
+    arpg_step_zero_alloc(mut s, [sk1, z, z, z])
+    assert s.heroes[0].x > x_pre_dash + 2.0f32
+    assert s.heroes[0].action_tag == pora_rpg.ACTION_TAG_SKILL_DASH
+}
+
+test "Wave 9 leveling 1..30, 12-node skill tree, loot swap conservation, flask, boss kill & respawn < 0.1ms" {
+    let s = pora_rpg.CoopArpgState.initial_seeded(9001u64, pora_math.BIOME_SUNKEN_MIRE, 2u8)
+
+    // 1. Skill tree prerequisites enforced strictly
+    assert !pora_rpg.can_unlock_skill_node(s.heroes[0], 1u8) // tier 1 requires node 0
+    assert pora_rpg.unlock_skill_node(mut s, 0u64, 0u8)
+    assert pora_rpg.has_skill_node(s.heroes[0].skill_nodes_mask, 0u8)
+    assert !pora_rpg.unlock_skill_node(mut s, 0u64, 0u8) // already unlocked
+
+    // 2. Stat allocation increases VIT -> max_hp
+    let hp_before = s.heroes[0].max_hp
+    assert pora_rpg.alloc_stat_point(mut s, 0u64, 3u8) // VIT
+    assert s.heroes[0].max_hp > hp_before
+    assert !pora_rpg.alloc_stat_point(mut s, 0u64, 99u8) // OOB rejected
+
+    // 3. Level up & cap at MAX_HERO_LEVEL (30) + flask max 4 with Vanguard/Arcanist perk
+    pora_rpg.grant_hero_xp(mut s, 0u64, 500000u32)
+    assert s.heroes[0].level == pora_rpg.MAX_HERO_LEVEL.to_u16()
+    assert pora_rpg.unlock_skill_node(mut s, 0u64, 1u8)
+    assert pora_rpg.unlock_skill_node(mut s, 0u64, 2u8) // +1 max flask -> 4
+    assert pora_rpg.hero_max_flask_charges(s.heroes[0]) == 4u8
+    assert s.heroes[0].flask_charges == 4u8
+
+    // 4. Loot pickup, equip swap item conservation (zero dupe/loss!), unequip & salvage
+    s.heroes[0].x = s.loot[0].x
+    s.heroes[0].z = s.loot[0].z
+    let items_before = pora_rpg.hero_total_item_count(s, 0u64)
+    assert pora_rpg.pickup_nearest_loot(mut s, 0u64)
+    assert pora_rpg.hero_total_item_count(s, 0u64) == items_before + 1u32
+    assert pora_rpg.equip_inv_slot(mut s, 0u64, 0u8)
+    assert pora_rpg.hero_total_item_count(s, 0u64) == items_before + 1u32
+    // Swap another crafted weapon into inv[0] and equip -> old weapon conserved in inv[0]!
+    let w2 = pora_rpg.roll_loot_item(mut s, 5u8, 3u8, 0u8)
+    s.heroes[0].inv[0] = w2
+    let eq_id_before = s.heroes[0].equip[0].id
+    let count_pre_swap = pora_rpg.hero_total_item_count(s, 0u64)
+    assert pora_rpg.equip_inv_slot(mut s, 0u64, 0u8)
+    assert pora_rpg.hero_total_item_count(s, 0u64) == count_pre_swap
+    assert s.heroes[0].equip[0].id == w2.id
+    assert s.heroes[0].inv[0].id == eq_id_before
+    assert pora_rpg.unequip_gear_slot(mut s, 0u64, 0u8)
+    assert pora_rpg.salvage_inv_slot(mut s, 0u64, 0u8)
+
+    // 5. Loot table full (32 slots) evicts oldest Common, preserving Epic/Legendary
+    for i in 0..32u64 {
+        let it = pora_rpg.ArpgItem {
+            id: 500u16 + i.to_u16(), power: 20u16, slot: 1u8, weapon_kind: 0u8,
+            rarity: if i == 5u64 { 0u8 } else { 3u8 },
+            item_level: 1u8, affix_a: 0u8, affix_b: 0u8, val_a: 1u8, val_b: 0u8,
+            visual_tier: if i == 5u64 { 0u8 } else { 3u8 }, flags: 0u8, pad0: 0u16,
+        }
+        s.loot[i] = pora_rpg.GroundLoot { active: true, x: i.to_f32(), y: 0.0f32, z: 0.0f32, age_s: i.to_f32(), item: it }
+    }
+    let rare_new = pora_rpg.roll_loot_item(mut s, 4u8, 1u8, 2u8)
+    assert pora_rpg.spawn_ground_loot(mut s, 1.0f32, 1.0f32, rare_new)
+    assert s.loot[5].item.id == rare_new.id // Oldest Common evicted!
+
+    // 6. Boss kill grants guaranteed Epic/Legendary loot + boss_kills == 1
+    let boss_ix: u64 = 47u64
+    assert s.enemies[boss_ix].is_boss
+    let kills_pre = s.boss_kills
+    assert pora_rpg.damage_enemy(mut s, boss_ix, 0u64, 99999.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert s.boss_kills == kills_pre + 1u32
+
+    // 7. Co-op downed revive (2.0s BTN_INTERACT within 3.0m)
+    s.heroes[0].x = 0.0f32; s.heroes[0].z = 0.0f32
+    s.heroes[1].x = 1.8f32; s.heroes[1].z = 0.0f32
+    s.heroes[1].shield = 0.0f32
+    pora_rpg.damage_hero(mut s, 1u64, 9999.0f32)
+    assert s.heroes[1].downed
+    let interact = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, pora_net.BTN_INTERACT, 0u8, 0u8)
+    let z = pora_net.NetInputFrame.zero(0u32)
+    for _ in 0..125u32 { arpg_step_zero_alloc(mut s, [interact, z, z, z]) }
+    assert !s.heroes[1].downed && s.heroes[1].hp >= s.heroes[1].max_hp * 0.45f32
+
+    // 8. Instant camp respawn latency strictly < 0.1 ms (100 us) & zero heap allocs
+    pora_rpg.damage_hero(mut s, 0u64, 9999.0f32)
+    pora_rpg.damage_hero(mut s, 1u64, 9999.0f32)
+    let t0 = std.perf.now_ns()
+    arpg_respawn_zero_alloc(mut s)
+    let elapsed_ns = std.perf.now_ns() - t0
+    assert elapsed_ns < 100_000u64
+    assert !s.heroes[0].downed && !s.heroes[1].downed
+    assert s.heroes[0].hp == s.heroes[0].max_hp && s.heroes[0].level == pora_rpg.MAX_HERO_LEVEL.to_u16()
+}
+
+test "Wave 9 2P and 4P ArpgRollbackPeer 300-tick 120ms/25ms/15pct-loss/reorder zero-desync soak" {
+    run_arpg_soak(2u8, pora_math.BIOME_ASHEN_HIGHLANDS, 202609u64)
+    run_arpg_soak(4u8, pora_math.BIOME_SUNKEN_MIRE, 202604u64)
+}

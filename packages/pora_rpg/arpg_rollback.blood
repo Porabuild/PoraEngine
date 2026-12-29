@@ -1,0 +1,345 @@
+/// Wave 9 4-Player GGPO Deterministic Action-RPG Rollback (`packages/pora_rpg/arpg_rollback.blood`).
+/// 100% Pure Blood (`caps: []`), zero heap allocations per tick, ZERO `@derive(Show)`, ZERO `std.json`.
+/// Features:
+///   - 1..4 player deterministic `CoopArpgState` 64-tick rollback ring
+///   - Reuses Wave 9 `76 B` 8-tick `pora_net.RedundantInputPacket` wire codec
+///   - Ack-guided burst loss recovery taking `min` ack across all active remote peers
+///   - Strictly clears `rpg_cmd_op = RPG_CMD_NONE` & `rpg_cmd_arg = 0` on predicted remote ticks
+///   - Per-hero exponential visual error smoothing (`smooth_err_x[4]`, `smooth_err_z[4]`)
+///   - Exact 64-bit FNV-1a checksum & `pora_net.ChecksumAuditPacket.from_raw(...)` export
+namespace pora_rpg
+
+pub const ARPG_RING_SIZE: u64 = 64u64
+
+@inline priv fn arpg_ring_slot(tick: u32) -> u64 { (tick & 63u32).to_u64() }
+
+@inline priv fn arpg_input_idx(player_id: u8, tick: u32) -> u64 {
+    (player_id.to_u64() << 6u64) | (tick & 63u32).to_u64()
+}
+
+priv fn predict_arpg_remote_frame(tick: u32, prev: pora_net.NetInputFrame) -> pora_net.NetInputFrame {
+    pora_net.NetInputFrame {
+        tick,
+        move_x_q: prev.move_x_q,
+        move_z_q: prev.move_z_q,
+        aim_yaw_q: prev.aim_yaw_q,
+        aim_dist_q: prev.aim_dist_q,
+        buttons: prev.buttons,
+        rpg_cmd_op: pora_net.RPG_CMD_NONE,
+        rpg_cmd_arg: 0u8,
+    }
+}
+
+/// Zero-alloc 1–4 player GGPO rollback peer for `CoopArpgState`.
+pub struct ArpgRollbackPeer {
+    pub local_player: u8
+    pub player_count: u8
+    pub current_tick: u32
+    pub confirmed_tick: u32
+    pub remote_ack_ticks: [u32; 4]
+    pub state: CoopArpgState
+    pub smooth_err_x: [f32; 4]
+    pub smooth_err_z: [f32; 4]
+    pub rollbacks_executed: u64
+    pub max_rollback_depth: u32
+    pub state_ring: Vec<CoopArpgState>
+    pub inputs_ring: Vec<pora_net.NetInputFrame>
+    pub confirmed_ring: Vec<u32>
+}
+
+pub fn ArpgRollbackPeer.new_seeded(
+    local_player_in: u8,
+    player_count_in: u8,
+    seed: u64,
+    biome_id: u32,
+) -> ArpgRollbackPeer {
+    let pc = if player_count_in < 1u8 { 1u8 } else if player_count_in > 4u8 { 4u8 } else { player_count_in }
+    let lp = if local_player_in < pc { local_player_in } else { 0u8 }
+    let init = CoopArpgState.initial_seeded(seed, biome_id, pc)
+    let ring = Vec.with_capacity<CoopArpgState>(ARPG_RING_SIZE)
+    for _ in 0..ARPG_RING_SIZE {
+        ring.push(init.duplicate())
+    }
+    let zero_in = pora_net.NetInputFrame.zero(0u32)
+    ArpgRollbackPeer {
+        local_player: lp,
+        player_count: pc,
+        current_tick: 0u32,
+        confirmed_tick: 0u32,
+        remote_ack_ticks: [0u32, 0u32, 0u32, 0u32],
+        state: init,
+        smooth_err_x: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        smooth_err_z: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        rollbacks_executed: 0u64,
+        max_rollback_depth: 0u32,
+        state_ring: ring,
+        inputs_ring: Vec.filled<pora_net.NetInputFrame>(256u64, zero_in),
+        confirmed_ring: Vec.filled<u32>(256u64, std.u32.MAX),
+    }
+}
+
+priv fn advance_arpg_confirmed_frontier(mut peer: ArpgRollbackPeer) {
+    while peer.confirmed_tick < peer.current_tick {
+        let ct = peer.confirmed_tick
+        let all_ok = true
+        for p in 0..peer.player_count {
+            if peer.confirmed_ring[arpg_input_idx(p, ct)] != ct {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok {
+            peer.confirmed_tick += 1u32
+        } else {
+            break
+        }
+    }
+}
+
+pub fn ArpgRollbackPeer.prediction_depth(peer: ArpgRollbackPeer) -> u32 {
+    if peer.current_tick >= peer.confirmed_tick { peer.current_tick - peer.confirmed_tick } else { 0u32 }
+}
+
+pub fn ArpgRollbackPeer.can_predict(peer: ArpgRollbackPeer) -> bool {
+    peer.prediction_depth() < pora_net.MAX_PREDICTION_TICKS
+}
+
+/// Returns the minimum acknowledged tick across all active remote peers (drives ack-guided burst recovery).
+pub fn ArpgRollbackPeer.min_remote_ack_tick(peer: ArpgRollbackPeer) -> u32 {
+    let min_ack = std.u32.MAX
+    for p in 0..peer.player_count {
+        if p == peer.local_player { continue }
+        let a = peer.remote_ack_ticks[p.to_u64()]
+        if a < min_ack { min_ack = a }
+    }
+    if min_ack == std.u32.MAX { peer.current_tick } else { min_ack }
+}
+
+/// Packs an 8-tick redundant `<= 76 B` packet for `peer.local_player` with ack-guided recovery.
+pub fn ArpgRollbackPeer.pack_latest_packet(peer: ArpgRollbackPeer) -> pora_net.RedundantInputPacket {
+    let pkt = pora_net.RedundantInputPacket.empty(peer.local_player)
+    if peer.current_tick == 0u32 { return pkt }
+    let latest = peer.current_tick - 1u32
+    let oldest_valid = if peer.current_tick > pora_net.MAX_PREDICTION_TICKS {
+        peer.current_tick - pora_net.MAX_PREDICTION_TICKS
+    } else { 0u32 }
+    let min_ack = peer.min_remote_ack_tick()
+
+    let cnt: u64 = 0u64
+    let need_recovery = min_ack + pora_net.COOP_REDUNDANT_WINDOW <= latest && min_ack >= oldest_valid
+    let recent_n: u32 = if need_recovery { 4u32 } else { pora_net.COOP_REDUNDANT_WINDOW }
+
+    let back: u32 = 0u32
+    while back < recent_n && back <= latest && cnt < pora_net.COOP_REDUNDANT_WINDOW.to_u64() {
+        let rt = latest - back
+        pkt.frames[cnt] = peer.inputs_ring[arpg_input_idx(peer.local_player, rt)]
+        cnt += 1u64
+        back += 1u32
+    }
+
+    if need_recovery {
+        let k: u32 = 0u32
+        while k < 4u32 && cnt < pora_net.COOP_REDUNDANT_WINDOW.to_u64() {
+            let rt = min_ack + k
+            if rt + recent_n <= latest {
+                pkt.frames[cnt] = peer.inputs_ring[arpg_input_idx(peer.local_player, rt)]
+                cnt += 1u64
+            }
+            k += 1u32
+        }
+    }
+
+    pkt.count = cnt.to_u8()
+    pkt
+}
+
+/// Fills predicted inputs for unconfirmed remote peers at tick `rt`, ALWAYS clearing `rpg_cmd_op/arg`.
+priv fn fill_unconfirmed_arpg_remotes(mut peer: ArpgRollbackPeer, rt: u32) {
+    for p in 0..peer.player_count {
+        if p == peer.local_player { continue }
+        let ix = arpg_input_idx(p, rt)
+        if peer.confirmed_ring[ix] != rt {
+            peer.inputs_ring[ix] = if rt > 0u32 {
+                predict_arpg_remote_frame(rt, peer.inputs_ring[arpg_input_idx(p, rt - 1u32)])
+            } else {
+                pora_net.NetInputFrame.zero(rt)
+            }
+        }
+    }
+}
+
+priv fn gather_tick_inputs(peer: ArpgRollbackPeer, rt: u32) -> [pora_net.NetInputFrame; 4] {
+    let z = pora_net.NetInputFrame.zero(rt)
+    let out: [pora_net.NetInputFrame; 4] = [z, z, z, z]
+    for p in 0..peer.player_count {
+        out[p.to_u64()] = peer.inputs_ring[arpg_input_idx(p, rt)]
+    }
+    out
+}
+
+/// Advances local simulation by 1 tick (0 heap allocations), returning an 8-tick redundant packet.
+pub fn ArpgRollbackPeer.advance_local_tick(
+    mut peer: ArpgRollbackPeer,
+    local_in: pora_net.NetInputFrame,
+) -> pora_net.RedundantInputPacket {
+    let t = peer.current_tick
+    let slot = arpg_ring_slot(t)
+    peer.state_ring[slot] = peer.state.duplicate()
+
+    let lix = arpg_input_idx(peer.local_player, t)
+    peer.inputs_ring[lix] = local_in
+    peer.confirmed_ring[lix] = t
+    fill_unconfirmed_arpg_remotes(mut peer, t)
+
+    let batch = gather_tick_inputs(peer, t)
+    peer.state.step_tick(batch)
+    peer.current_tick = t + 1u32
+    advance_arpg_confirmed_frontier(mut peer)
+
+    // Smooth visual rollback offsets (~80 ms half-life)
+    for hi in 0..4u64 {
+        peer.smooth_err_x[hi] = peer.smooth_err_x[hi] * 0.82f32
+        peer.smooth_err_z[hi] = peer.smooth_err_z[hi] * 0.82f32
+    }
+
+    peer.pack_latest_packet()
+}
+
+/// Receives a remote peer's redundant packet; silently rolls back & re-simulates on any misprediction.
+pub fn ArpgRollbackPeer.receive_remote_packet(
+    mut peer: ArpgRollbackPeer,
+    pkt: pora_net.RedundantInputPacket,
+) {
+    let sender = pkt.sender_player
+    if sender == peer.local_player || sender >= peer.player_count { return }
+    let count = std.num.min(pkt.count.to_u64(), pora_net.COOP_REDUNDANT_WINDOW.to_u64())
+
+    let earliest_dirty = std.u32.MAX
+    let min_keep = if peer.current_tick > pora_net.MAX_PREDICTION_TICKS {
+        peer.current_tick - pora_net.MAX_PREDICTION_TICKS
+    } else { 0u32 }
+    let max_keep = peer.current_tick + 12u32
+
+    for i in 0..count {
+        let f = pkt.frames[i]
+        if f.tick < min_keep || f.tick >= max_keep { continue }
+        let ix = arpg_input_idx(sender, f.tick)
+        let was_conf = peer.confirmed_ring[ix] == f.tick
+        let prev_in = peer.inputs_ring[ix]
+        if !was_conf || prev_in != f {
+            peer.inputs_ring[ix] = f
+            peer.confirmed_ring[ix] = f.tick
+            if f.tick < peer.current_tick && prev_in != f && f.tick < earliest_dirty {
+                earliest_dirty = f.tick
+            }
+        }
+    }
+
+    if earliest_dirty < peer.current_tick {
+        let pre_x: [f32; 4] = [peer.state.heroes[0].x, peer.state.heroes[1].x, peer.state.heroes[2].x, peer.state.heroes[3].x]
+        let pre_z: [f32; 4] = [peer.state.heroes[0].z, peer.state.heroes[1].z, peer.state.heroes[2].z, peer.state.heroes[3].z]
+
+        let depth = peer.current_tick - earliest_dirty
+        if depth > peer.max_rollback_depth { peer.max_rollback_depth = depth }
+        peer.rollbacks_executed += 1u64
+
+        let sim = peer.state_ring[arpg_ring_slot(earliest_dirty)].duplicate()
+        let rt = earliest_dirty
+        while rt < peer.current_tick {
+            fill_unconfirmed_arpg_remotes(mut peer, rt)
+            peer.state_ring[arpg_ring_slot(rt)] = sim.duplicate()
+            let batch = gather_tick_inputs(peer, rt)
+            sim.step_tick(batch)
+            rt += 1u32
+        }
+        peer.state = move sim
+
+        for hi in 0..4u64 {
+            let ex = peer.smooth_err_x[hi] + (pre_x[hi] - peer.state.heroes[hi].x)
+            let ez = peer.smooth_err_z[hi] + (pre_z[hi] - peer.state.heroes[hi].z)
+            peer.smooth_err_x[hi] = std.f32.clamp(ex, -2.5f32, 2.5f32)
+            peer.smooth_err_z[hi] = std.f32.clamp(ez, -2.5f32, 2.5f32)
+        }
+    }
+
+    advance_arpg_confirmed_frontier(mut peer)
+}
+
+/// Applies an incoming redundant packet AND tracks that peer's ack tick for multi-peer burst recovery.
+pub fn ArpgRollbackPeer.receive_remote_packet_with_ack(
+    mut peer: ArpgRollbackPeer,
+    pkt: pora_net.RedundantInputPacket,
+    remote_ack_tick: u32,
+) {
+    let sender = pkt.sender_player
+    if sender != peer.local_player && sender < peer.player_count {
+        let s_ix = sender.to_u64()
+        if remote_ack_tick > peer.remote_ack_ticks[s_ix] && remote_ack_tick <= peer.current_tick {
+            peer.remote_ack_ticks[s_ix] = remote_ack_tick
+        }
+    }
+    peer.receive_remote_packet(pkt)
+}
+
+pub fn ArpgRollbackPeer.state_at_tick(peer: ArpgRollbackPeer, tick: u32) -> Option<CoopArpgState> {
+    if tick == peer.current_tick { return .Some(peer.state.duplicate()) }
+    if tick > peer.current_tick { return .None }
+    if peer.current_tick - tick >= 64u32 { return .None }
+    let sl = arpg_ring_slot(tick)
+    if peer.state_ring[sl].tick == tick {
+        .Some(peer.state_ring[sl].duplicate())
+    } else {
+        .None
+    }
+}
+
+pub fn ArpgRollbackPeer.confirmed_state(peer: ArpgRollbackPeer) -> CoopArpgState {
+    if peer.confirmed_tick == peer.current_tick {
+        return peer.state.duplicate()
+    }
+    if peer.current_tick >= peer.confirmed_tick && (peer.current_tick - peer.confirmed_tick) < 64u32 {
+        let sl = arpg_ring_slot(peer.confirmed_tick)
+        if peer.state_ring[sl].tick == peer.confirmed_tick {
+            return peer.state_ring[sl].duplicate()
+        }
+    }
+    peer.state.duplicate()
+}
+
+pub fn ArpgRollbackPeer.checksum_audit_packet(peer: ArpgRollbackPeer) -> pora_net.ChecksumAuditPacket {
+    let cs_state = peer.confirmed_state()
+    pora_net.ChecksumAuditPacket.from_raw(
+        cs_state.tick,
+        cs_state.checksum_u64(),
+        cs_state.heroes[0].x,
+        cs_state.heroes[0].z,
+        cs_state.heroes[1].x,
+        cs_state.heroes[1].z,
+        cs_state.total_kills,
+        cs_state.boss_kills,
+    )
+}
+
+pub fn ArpgRollbackPeer.metrics(
+    peer: ArpgRollbackPeer,
+    transport: pora_net.TransportKind,
+    rtt_ms: f32,
+    jitter_ms: f32,
+    loss_pct: f32,
+) -> pora_net.CoopNetMetrics {
+    let m = pora_net.CoopNetMetrics {
+        transport,
+        connected_peers: peer.player_count.to_u32(),
+        local_tick: peer.current_tick,
+        confirmed_tick: peer.confirmed_tick,
+        rollback_count: peer.rollbacks_executed,
+        max_rollback_depth: peer.max_rollback_depth,
+        rtt_ms,
+        jitter_ms,
+        loss_pct,
+        checksum_lo: 0u32,
+        checksum_hi: 0u32,
+    }
+    m.set_checksum(peer.confirmed_state().checksum_u64())
+    m
+}

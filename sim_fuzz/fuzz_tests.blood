@@ -1094,3 +1094,188 @@ test "fuzz: Wave 8 NaniteWorldStreamer 64-bit origin rebasing, zero-alloc contin
         }
     }
 }
+
+// =============================================================================
+// Wave 9 VM Fuzzing: Terrain Field, CoopArpgState Combat/Skills/Loot & 4P GGPO
+// =============================================================================
+
+@tag("vm_fuzz")
+test "fuzz: Wave 9 open-world terrain_field C1 heights, unit normals, splat normalization & walkability" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    for _ in 0u32..18u32 {
+        let bm = tape.pick(2u64).to_u32()
+        let x = (tape.pick(513u64).to_i64() - 256).to_f32() + tape.pick(100u64).to_f32() * 0.01f32
+        let z = (tape.pick(513u64).to_i64() - 256).to_f32() + tape.pick(100u64).to_f32() * 0.01f32
+
+        let h = pora_math.terrain_height(bm, x, z)
+        let n = pora_math.terrain_normal(bm, x, z)
+        let sp = pora_math.terrain_splat_weights(bm, x, z)
+        let wl = pora_math.terrain_water_level(bm)
+        let w = pora_math.terrain_is_walkable(bm, x, z)
+
+        assert std.f32.is_finite(h) && h > -10.0f32 && h < 120.0f32
+        assert n.is_finite() && n.y > 0.0f32
+        let nlen = std.f32.sqrt(n.x * n.x + n.y * n.y + n.z * n.z)
+        assert nlen > 0.99f32 && nlen < 1.01f32
+
+        assert std.f32.is_finite(sp.x) && std.f32.is_finite(sp.y) && std.f32.is_finite(sp.z) && std.f32.is_finite(sp.w)
+        assert sp.x >= 0.0f32 && sp.y >= 0.0f32 && sp.z >= 0.0f32 && sp.w >= 0.0f32
+        let ssum = sp.x + sp.y + sp.z
+        assert ssum > 0.999f32 && ssum < 1.001f32
+        assert std.f32.abs(sp.w - std.f32.max(0.0f32, wl - h)) < 1.0e-4f32
+
+        // Local C1 continuity: tiny 1 cm step cannot spike discontinuously
+        let h2 = pora_math.terrain_height(bm, x + 0.01f32, z)
+        assert std.f32.abs(h2 - h) < 0.25f32
+
+        // Walkability contract matches normal + water depth bounds exactly
+        let expect_walk = std.f32.abs(x) <= pora_math.PLAYABLE_BASIN_HALF_M
+            && std.f32.abs(z) <= pora_math.PLAYABLE_BASIN_HALF_M
+            && n.y >= 0.52f32 && sp.w <= 0.85f32
+        assert w == expect_walk
+    }
+    // Camp & causeway origins remain safely walkable & finite
+    assert pora_math.terrain_is_walkable(pora_math.BIOME_ASHEN_HIGHLANDS, 0.0f32, 0.0f32)
+    assert pora_math.terrain_is_walkable(pora_math.BIOME_SUNKEN_MIRE, 0.0f32, 0.0f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fuzz_arpg_step_zero_alloc(mut s: pora_rpg.CoopArpgState, inputs: [pora_net.NetInputFrame; 4]) {
+    s.step_tick(inputs)
+}
+
+@tag("vm_fuzz")
+test "fuzz: Wave 9 CoopArpgState combat, 4 skills, 12-node skill tree, leveling & zero-alloc determinism" (seed: u64, mut tape: std.Tape) {
+    let bm = tape.pick(2u64).to_u32()
+    let pc = 1u8 + tape.pick(4u64).to_u8()
+    let a = pora_rpg.CoopArpgState.initial_seeded(seed, bm, pc)
+    let b = pora_rpg.CoopArpgState.initial_seeded(seed, bm, pc)
+    assert a.checksum_u64() == b.checksum_u64()
+
+    for t in 0u32..32u32 {
+        let z = pora_net.NetInputFrame.zero(t)
+        let batch: [pora_net.NetInputFrame; 4] = [z, z, z, z]
+        for p in 0..pc {
+            let mx = (tape.pick(21u64).to_i64() - 10).to_f32() * 0.1f32
+            let mz = (tape.pick(21u64).to_i64() - 10).to_f32() * 0.1f32
+            let yaw = (tape.pick(32u64).to_f32() - 16.0f32) * 0.19f32
+            let dist = 1.0f32 + tape.pick(16u64).to_f32()
+            let btn = tape.pick(256u64).to_u16()
+            let op_roll = tape.pick(16u64).to_u8()
+            let op = if op_roll < 8u8 { op_roll } else { pora_net.RPG_CMD_NONE }
+            let arg = tape.pick(20u64).to_u8() // deliberately includes OOB args
+            batch[p.to_u64()] = pora_net.NetInputFrame.from_arpg(t, mx, mz, yaw, dist, btn, op, arg)
+        }
+        fuzz_arpg_step_zero_alloc(mut a, batch)
+        fuzz_arpg_step_zero_alloc(mut b, batch)
+        assert a.checksum_u64() == b.checksum_u64()
+        for hi in 0..pc.to_u64() {
+            let h = a.heroes[hi]
+            assert std.f32.is_finite(h.x) && std.f32.is_finite(h.y) && std.f32.is_finite(h.z)
+            assert std.f32.is_finite(h.hp) && h.hp >= 0.0f32 && h.hp <= h.max_hp + 0.01f32
+            assert std.f32.is_finite(h.mana) && h.mana >= 0.0f32 && h.mana <= h.max_mana + 0.01f32
+            assert h.level >= 1u16 && h.level <= pora_rpg.MAX_HERO_LEVEL.to_u16()
+            assert h.flask_charges <= pora_rpg.hero_max_flask_charges(h)
+        }
+    }
+    // Checksum snapshot matches identical replay
+    assert a == b
+}
+
+@tag("vm_fuzz")
+test "fuzz: Wave 9 CoopArpgState deterministic loot drops, 16-slot inv, 6-slot gear swap & salvage conservation" (seed: u64, mut tape: std.Tape) {
+    let s = pora_rpg.CoopArpgState.initial_seeded(seed, tape.pick(2u64).to_u32(), 2u8)
+    let tracked_count = pora_rpg.hero_total_item_count(s, 0u64)
+
+    for _ in 0u32..40u32 {
+        let act = tape.pick(5u64)
+        if act == 0u64 {
+            // Roll & spawn ground loot (verify visual_tier == rarity)
+            let ilvl = 1u8 + tape.pick(30u64).to_u8()
+            let min_r = tape.pick(4u64).to_u8()
+            let fslot = if tape.pick(2u64) == 0u64 { tape.pick(6u64).to_u8() } else { 255u8 }
+            let it = pora_rpg.roll_loot_item(mut s, ilvl, min_r, fslot)
+            assert it.visual_tier == it.rarity && it.rarity <= 3u8 && it.slot < 6u8 && it.id != 0u16
+            let lx = (tape.pick(21u64).to_i64() - 10).to_f32()
+            let lz = (tape.pick(21u64).to_i64() - 10).to_f32()
+            let _ = pora_rpg.spawn_ground_loot(mut s, lx, lz, it)
+        } else if act == 1u64 {
+            // Try picking up nearest loot -> increments owned count by strictly 1
+            if pora_rpg.pickup_nearest_loot(mut s, 0u64) {
+                tracked_count += 1u32
+            }
+        } else if act == 2u64 {
+            // Equip swap preserves exact total item count (zero dupe/loss!)
+            let inv_sl = tape.pick(18u64).to_u8()
+            let _ = pora_rpg.equip_inv_slot(mut s, 0u64, inv_sl)
+        } else if act == 3u64 {
+            // Unequip preserves exact total item count
+            let gear_sl = tape.pick(8u64).to_u8()
+            let _ = pora_rpg.unequip_gear_slot(mut s, 0u64, gear_sl)
+        } else {
+            // Salvage removes strictly 1 item when slot non-empty
+            let inv_sl = tape.pick(18u64).to_u8()
+            if pora_rpg.salvage_inv_slot(mut s, 0u64, inv_sl) {
+                tracked_count -= 1u32
+            }
+        }
+        assert pora_rpg.hero_total_item_count(s, 0u64) == tracked_count
+    }
+}
+
+@tag("vm_fuzz")
+test "fuzz: Wave 9 4-player ArpgRollbackPeer harsh network zero-desync + 76B/WS adversarial codec" (seed: u64, mut tape: std.Tape) {
+    let bm = tape.pick(2u64).to_u32()
+    let p0 = pora_rpg.ArpgRollbackPeer.new_seeded(0u8, 4u8, seed, bm)
+    let p1 = pora_rpg.ArpgRollbackPeer.new_seeded(1u8, 4u8, seed, bm)
+    let p2 = pora_rpg.ArpgRollbackPeer.new_seeded(2u8, 4u8, seed, bm)
+    let p3 = pora_rpg.ArpgRollbackPeer.new_seeded(3u8, 4u8, seed, bm)
+    let wire_buf = Vec.filled<u8>(96u64, 0u8)
+    let ws_buf = Vec.filled<u8>(128u64, 0u8)
+    let dec_buf = Vec.filled<u8>(128u64, 0u8)
+
+    for t in 0u32..12u32 {
+        let cmd_op: u8 = if t == 3u32 { pora_net.RPG_CMD_ALLOC_STAT } else { pora_net.RPG_CMD_NONE }
+        let f0 = pora_net.NetInputFrame.from_arpg(t, (tape.pick(11u64).to_i64() - 5).to_f32() * 0.2f32, 0.4f32, 0.5f32, 6.0f32, tape.pick(64u64).to_u16(), cmd_op, tape.pick(4u64).to_u8())
+        let f1 = pora_net.NetInputFrame.from_arpg(t, -0.5f32, (tape.pick(11u64).to_i64() - 5).to_f32() * 0.2f32, -0.8f32, 8.0f32, tape.pick(64u64).to_u16(), pora_net.RPG_CMD_NONE, 0u8)
+        let f2 = pora_net.NetInputFrame.from_arpg(t, 0.3f32, -0.6f32, 1.1f32, 5.0f32, tape.pick(64u64).to_u16(), pora_net.RPG_CMD_NONE, 0u8)
+        let f3 = pora_net.NetInputFrame.from_arpg(t, -0.4f32, -0.3f32, -1.5f32, 10.0f32, tape.pick(64u64).to_u16(), pora_net.RPG_CMD_NONE, 0u8)
+
+        let k0 = p0.advance_local_tick(f0)
+        let k1 = p1.advance_local_tick(f1)
+        let k2 = p2.advance_local_tick(f2)
+        let k3 = p3.advance_local_tick(f3)
+
+        // Verify 76B redundant wire + RFC-6455 binary frame encode/decode round-trip
+        let wlen = pora_net.encode_redundant_packet(k0, p0.confirmed_tick, mut wire_buf.slice_mut(0u64, 96u64))
+        assert wlen <= pora_net.REDUNDANT_WIRE_MAX_BYTES
+        let flen = pora_net.ws_encode_client_binary(wire_buf.view_of()[0u64..wlen.to_u64()], 0xA55A_1234u32, mut ws_buf.slice_mut(0u64, 128u64))
+        assert pora_net.ws_decode_frame(ws_buf.view_of()[0u64..flen.to_u64()], mut dec_buf.slice_mut(0u64, 128u64)) is .Frame { .. }
+        assert pora_net.decode_redundant_packet(dec_buf.view_of()[0u64..wlen.to_u64()]) is .Some(_)
+
+        // Adversarial delivery drop simulation across 4 peers (triggers rollbacks & ack-guided recovery)
+        if tape.pick(3u64) != 0u64 { p1.receive_remote_packet_with_ack(k0, p0.confirmed_tick); p2.receive_remote_packet_with_ack(k0, p0.confirmed_tick); p3.receive_remote_packet_with_ack(k0, p0.confirmed_tick) }
+        if tape.pick(3u64) != 0u64 { p0.receive_remote_packet_with_ack(k1, p1.confirmed_tick); p2.receive_remote_packet_with_ack(k1, p1.confirmed_tick); p3.receive_remote_packet_with_ack(k1, p1.confirmed_tick) }
+        if tape.pick(3u64) != 0u64 { p0.receive_remote_packet_with_ack(k2, p2.confirmed_tick); p1.receive_remote_packet_with_ack(k2, p2.confirmed_tick); p3.receive_remote_packet_with_ack(k2, p2.confirmed_tick) }
+        if tape.pick(3u64) != 0u64 { p0.receive_remote_packet_with_ack(k3, p3.confirmed_tick); p1.receive_remote_packet_with_ack(k3, p3.confirmed_tick); p2.receive_remote_packet_with_ack(k3, p3.confirmed_tick) }
+
+        // Adversarial random bytes must NEVER panic codec decoders
+        let junk = Vec.filled<u8>(16u64, 0u8)
+        for ji in 0..16u64 { junk[ji] = tape.pick(256u64).to_u8() }
+        let _ = pora_net.decode_redundant_packet(junk.view_of())
+        let _ = pora_net.ws_decode_frame(junk.view_of(), mut dec_buf.slice_mut(0u64, 128u64))
+    }
+
+    // Final ack-guided redundant sweep -> ALL 4 peers converge bit-identically!
+    for _ in 0..4u32 {
+        let t0 = p0.pack_latest_packet(); let t1 = p1.pack_latest_packet(); let t2 = p2.pack_latest_packet(); let t3 = p3.pack_latest_packet()
+        p1.receive_remote_packet_with_ack(t0, p0.confirmed_tick); p2.receive_remote_packet_with_ack(t0, p0.confirmed_tick); p3.receive_remote_packet_with_ack(t0, p0.confirmed_tick)
+        p0.receive_remote_packet_with_ack(t1, p1.confirmed_tick); p2.receive_remote_packet_with_ack(t1, p1.confirmed_tick); p3.receive_remote_packet_with_ack(t1, p1.confirmed_tick)
+        p0.receive_remote_packet_with_ack(t2, p2.confirmed_tick); p1.receive_remote_packet_with_ack(t2, p2.confirmed_tick); p3.receive_remote_packet_with_ack(t2, p2.confirmed_tick)
+        p0.receive_remote_packet_with_ack(t3, p3.confirmed_tick); p1.receive_remote_packet_with_ack(t3, p3.confirmed_tick); p2.receive_remote_packet_with_ack(t3, p3.confirmed_tick)
+    }
+
+    assert p0.confirmed_tick == 12u32 && p1.confirmed_tick == 12u32 && p2.confirmed_tick == 12u32 && p3.confirmed_tick == 12u32
+    let cs = p0.state.checksum_u64()
+    assert p1.state.checksum_u64() == cs && p2.state.checksum_u64() == cs && p3.state.checksum_u64() == cs
+}
