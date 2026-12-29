@@ -286,5 +286,5 @@ pub fn apply_level_to_arena_game_mt(
 }
 
 pub fn effective_mt_threads(backend_reported: u32, runtime_threads: u32) -> u32 {
-    if backend_reported > 0u32 { backend_reported } else { runtime_threads }
+    if runtime_threads > 0u32 { runtime_threads } else { backend_reported }
 }
