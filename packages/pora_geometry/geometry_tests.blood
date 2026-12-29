@@ -76,11 +76,20 @@ test "mega_geometry_glb_to_meshlet_dag_continuous_lod_cull_and_cluster_rt" {
     assert(emit_geometry_c_abi().contains("MeshletClusterGpu"))
 
     // Every leaf cluster strictly satisfies hardware meshlet limits (<=64 verts, <=124 tris)
+    // AND GPU-packed `MeshletClusterGpu` matches parent radius bit-for-bit (zero-crack GPU DAG cut!)
     for i in 0..dag.leaf_count.to_u64() {
         let c = dag.clusters[i]
         assert(c.unique_verts <= 64u32)
         assert(c.index_count / 3u32 <= 124u32)
         assert(c.parent_error_m > c.self_error_m)
+        let gc = dag.gpu_clusters[i]
+        let meta = std.simd.f32x4.to_array(gc.index_lod_err)
+        assert(decode_packed_lod(meta[2]) == c.lod_level)
+        let dec_pr = decode_packed_parent_radius(meta[2], c.radius)
+        if c.parent_id != std.u32.MAX {
+            let p_bs = std.simd.f32x4.to_array(dag.gpu_clusters[c.parent_id.to_u64()].bound_sphere)
+            assert(std.f32.abs(dec_pr - p_bs[3]) < 1.0e-6f32)
+        }
     }
 
     let proj = pora_math.Mat4.perspective_rh_zo(1.047197f32, 16.0f32 / 9.0f32, 0.2f32, 400.0f32)

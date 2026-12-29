@@ -120,6 +120,16 @@ test "render graph culls dead passes, infers barriers, and aliases transient VRA
     assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
 }
 
+test "Wave 4 7-pass GPU-driven render graph keeps all passes live, infers barriers, and aliases transient VRAM" {
+    let g = pora_rhi.build_wave4_render_graph(1920u32, 1080u32)
+    let compiled = g.compile()
+    assert compiled.culled_passes == 0u32
+    assert compiled.ordered_passes.len() == 7u64
+    assert compiled.barriers.len() >= 15u64
+    // Transient resources (hiz, restir, gi_ao_raw, gi_ao_merged, bloom_chain) alias cleanly across passes!
+    assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
+}
+
 test "Tier 0 Gpu.Sim executes linear handle pass lifecycle cleanly" {
     provide { gpu.Gpu.Sim } {
         let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {

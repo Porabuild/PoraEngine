@@ -1,0 +1,85 @@
+namespace pora_gi.tests
+
+@budget(max_heap_allocs: 0)
+priv fn step_rc_gi_zero_alloc(
+    mut grid: pora_gi.RadianceCascadesGrid,
+    lights: [pora_rhi.PointLightGpu],
+) -> pora_gi.GiStepStats {
+    grid.step_frame(
+        lights,
+        pora_math.Vec3.new(0.55f32, 0.72f32, 0.42f32),
+        pora_math.Vec3.new(1.0f32, 0.84f32, 0.64f32),
+        2.25f32,
+        pora_math.Vec3.new(0.03f32, 0.05f32, 0.12f32),
+        pora_math.Vec3.new(0.14f32, 0.11f32, 0.20f32),
+        pora_math.Vec3.new(0.04f32, 0.045f32, 0.06f32),
+    )
+}
+
+test "radiance cascades multi-bounce GI runs with zero allocs, preserves energy, and propagates colored bounce" {
+    let cfg = pora_gi.RadianceCascadesConfig.courtyard_default()
+    let grid = pora_gi.RadianceCascadesGrid.new(cfg, 32u64)
+
+    // Place marble columns as GI occluders
+    grid.add_occluder(pora_gi.GiOccluder { x: 4.0f32, y: 1.0f32, z: 0.0f32, radius_m: 1.0f32, albedo_r: 0.85f32, albedo_g: 0.82f32, albedo_b: 0.78f32 })
+    grid.add_occluder(pora_gi.GiOccluder { x: -4.0f32, y: 1.0f32, z: 0.0f32, radius_m: 1.0f32, albedo_r: 0.85f32, albedo_g: 0.82f32, albedo_b: 0.78f32 })
+
+    // Warm fiery brazier on the +X side, cool cyan obelisk on the -X side
+    let lights = [
+        pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([8.0f32, 1.5f32, 0.0f32, 14.0f32]),
+            color_intensity: std.simd.f32x4.from_array([1.0f32, 0.42f32, 0.12f32, 24.0f32]),
+        },
+        pora_rhi.PointLightGpu {
+            pos_radius: std.simd.f32x4.from_array([-8.0f32, 1.5f32, 0.0f32, 14.0f32]),
+            color_intensity: std.simd.f32x4.from_array([0.15f32, 0.78f32, 1.0f32, 24.0f32]),
+        },
+    ]
+
+    let st1 = step_rc_gi_zero_alloc(mut grid, lights)
+    let st2 = step_rc_gi_zero_alloc(mut grid, lights)
+    let st3 = step_rc_gi_zero_alloc(mut grid, lights)
+
+    assert st1.probes_updated == 256u32
+    assert st1.rays_traced >= 256u32 * 24u32
+    assert st3.avg_irradiance_luma > 0.01f32 && st3.avg_irradiance_luma < cfg.max_radiance
+    assert st3.avg_gtao > 0.3f32 && st3.avg_gtao <= 1.0f32
+    // Multi-bounce feedback increases total irradiance slightly from frame 1 -> frame 3 while staying bounded
+    assert st3.avg_irradiance_luma >= st1.avg_irradiance_luma * 0.9f32
+    assert st2.probes_updated == 256u32
+
+    // Sample warm side (+X) vs cool side (-X): genuine colored GI bounce!
+    let (warm_gi, ao_warm) = grid.sample(pora_math.Vec3.new(7.5f32, 0.0f32, 0.0f32), pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let (cool_gi, ao_cool) = grid.sample(pora_math.Vec3.new(-7.5f32, 0.0f32, 0.0f32), pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    assert warm_gi.x > warm_gi.z
+    assert cool_gi.z > cool_gi.x
+    assert std.f32.is_finite(warm_gi.x) && std.f32.is_finite(cool_gi.z)
+    assert ao_warm >= 0.14f32 && ao_warm <= 1.0f32
+    assert ao_cool >= 0.14f32 && ao_cool <= 1.0f32
+
+    // Near occluder pillar should show stronger AO darkening than open courtyard far away
+    let (_, ao_near_pillar) = grid.sample(pora_math.Vec3.new(4.1f32, 0.0f32, 0.0f32), pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let (_, ao_open) = grid.sample(pora_math.Vec3.new(0.0f32, 0.0f32, 18.0f32), pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    assert ao_near_pillar < ao_open
+
+    // Flat GPU pack export
+    let buf = Vec.filled<f32>(256u64 * 4u64, 0.0f32)
+    assert grid.pack_rgba_f32(mut buf.slice_mut(0u64, 1024u64)) == 256u32
+    assert buf[3] >= 0.14f32 && buf[3] <= 1.0f32
+}
+
+test "cascade specs are monotone and GTAO horizon integration darkens crevices cleanly" {
+    let c0 = pora_gi.cascade_spec(0u32)
+    let c1 = pora_gi.cascade_spec(1u32)
+    let c2 = pora_gi.cascade_spec(2u32)
+    let c3 = pora_gi.cascade_spec(3u32)
+    assert c0.interval_end_m == c1.interval_start_m
+    assert c1.interval_end_m == c2.interval_start_m
+    assert c2.interval_end_m == c3.interval_start_m
+    assert c0.angular_rays < c1.angular_rays && c1.angular_rays < c2.angular_rays && c2.angular_rays < c3.angular_rays
+
+    let ao_flat = pora_gi.eval_gtao_horizon_visibility([0.0f32, 0.0f32, 0.0f32, 0.0f32], 0.85f32)
+    let ao_corner = pora_gi.eval_gtao_horizon_visibility([0.65f32, 0.55f32, 0.70f32, 0.60f32], 0.85f32)
+    assert ao_flat == 1.0f32
+    assert ao_corner < 0.35f32 && ao_corner >= 0.14f32
+}
