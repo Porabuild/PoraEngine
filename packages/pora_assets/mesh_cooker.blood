@@ -62,23 +62,163 @@ pub fn register_raw_mesh_in_pool_skinned(
     (id, (raw_idxs.len() / 3u64).to_u32(), nanite.max_lod)
 }
 
+/// Registers raw GPU vertices, LOD 0 indices, per-triangle material slots (`tri_mats`, where
+/// `0xFFFF_FFFF` falls back to `dom_mat`), and optional 1:1 `SkinWeightGpu` weights into ONE
+/// unified `mesh_id` in `GpuMeshPool`, cooking a per-material crack-free QEM `NaniteClusterGpu`
+/// sub-DAG concatenation so multi-primitive `.glb` meshes and organic assets preserve every slot.
+pub fn register_multi_mat_mesh_in_pool_skinned(
+    mut pool: pora_rhi.GpuMeshPool,
+    verts: [pora_rhi.VertexGpu],
+    raw_idxs: [u32],
+    tri_mats: [u32],
+    skin_w: [pora_rhi.SkinWeightGpu],
+    dom_mat: u32,
+) -> (u32, u32, u8) {
+    let nv = verts.len()
+    let n_tris = raw_idxs.len() / 3u64
+    let is_skinned = skin_w.len() >= nv && nv > 0u64
+    let has_tri_mats = tri_mats.len() == n_tris && n_tris > 0u64
+    let distinct_mats = Vec.with_capacity<u32>(4u64)
+    let mat_flags: u32 = 0u32
+    if has_tri_mats {
+        for ti in 0u64..n_tris {
+            let raw_m = tri_mats[ti]
+            let m = if raw_m == 0xFFFF_FFFFu32 { dom_mat & 31u32 } else { raw_m & 31u32 }
+            let found = for di in 0u64..distinct_mats.len() {
+                if distinct_mats[di] == m { break true }
+            } else { false }
+            if !found {
+                distinct_mats.push(m)
+                mat_flags = mat_flags | (1u32 << m)
+            }
+        }
+    }
+    if distinct_mats.len() == 0u64 {
+        distinct_mats.push(dom_mat & 31u32)
+        mat_flags = 1u32 << (dom_mat & 31u32)
+    }
+    if distinct_mats.len() == 1u64 {
+        return register_raw_mesh_in_pool_skinned(mut pool, verts, raw_idxs, skin_w, mat_flags, distinct_mats[0])
+    }
+
+    let next_mesh_id = pool.mesh_count()
+    let ordered_raw_idxs = Vec.with_capacity<u32>(raw_idxs.len())
+    let leaf_meshlets = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(16u64)
+    let cat_verts = Vec.with_capacity<pora_rhi.VertexGpu>(nv * 2u64)
+    let cat_sw = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if is_skinned { nv * 2u64 } else { 0u64 })
+    let cat_tris = Vec.with_capacity<u32>(n_tris * 2u64)
+    let cat_clusters = Vec.with_capacity<pora_rhi.NaniteClusterGpu>(32u64)
+    let remap = Vec.filled<u32>(nv, 0xFFFF_FFFFu32)
+    let used_v = Vec.with_capacity<u32>(nv)
+    let v_base: u32 = 0u32
+    let t_base: u32 = 0u32
+    let g_base: u32 = 0u32
+    let max_sub_lod: u8 = 0u8
+
+    for di in 0u64..distinct_mats.len() {
+        let m_slot = distinct_mats[di]
+        used_v.clear()
+        let sub_verts = Vec.with_capacity<pora_rhi.VertexGpu>(64u64)
+        let sub_sw = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if is_skinned { 64u64 } else { 0u64 })
+        let sub_idxs = Vec.with_capacity<u32>(192u64)
+        let sub_idx_start = ordered_raw_idxs.len().to_u32()
+
+        for ti in 0u64..n_tris {
+            let raw_m = tri_mats[ti]
+            let m = if raw_m == 0xFFFF_FFFFu32 { dom_mat & 31u32 } else { raw_m & 31u32 }
+            if m != m_slot { continue }
+            for k in 0u64..3u64 {
+                let gv = raw_idxs[ti * 3u64 + k]
+                ordered_raw_idxs.push(gv)
+                let gvu = gv.to_u64()
+                let lv = remap[gvu]
+                if lv == 0xFFFF_FFFFu32 {
+                    lv = sub_verts.len().to_u32()
+                    remap[gvu] = lv
+                    used_v.push(gv)
+                    sub_verts.push(verts[gvu])
+                    if is_skinned { sub_sw.push(skin_w[gvu]) }
+                }
+                sub_idxs.push(lv)
+            }
+        }
+        for ui in 0u64..used_v.len() { remap[used_v[ui].to_u64()] = 0xFFFF_FFFFu32 }
+        if sub_idxs.len() < 3u64 { continue }
+
+        let nanite = build_nanite_dag_skinned(
+            sub_verts.view_of(), sub_sw.view_of(), sub_idxs.view_of(),
+            next_mesh_id, m_slot, is_skinned,
+        )
+        if nanite.clusters.len() == 0u64 { continue }
+        if nanite.max_lod > max_sub_lod { max_sub_lod = nanite.max_lod }
+
+        let sub_idx_len = sub_idxs.len().to_u32()
+        let sub_cursor: u32 = 0u32
+        for li in 0u64..nanite.leaf_count.to_u64() {
+            let nc = nanite.clusters[li]
+            let t_cnt = nc.counts_lod_page & 0xFFu32
+            let want_idx = t_cnt * 3u32
+            let rem = if sub_cursor < sub_idx_len { sub_idx_len - sub_cursor } else { 0u32 }
+            let take_idx = if li + 1u64 == nanite.leaf_count.to_u64() { rem } else { std.num.min(want_idx, rem) }
+            if take_idx >= 3u32 {
+                let cs = std.simd.f32x4.to_array(nc.cull_sphere)
+                leaf_meshlets.push(pora_rhi.MeshletClusterGpu {
+                    bound_sphere: nc.cull_sphere,
+                    cone_axis_cutoff: nc.cone_axis_cutoff,
+                    lod_parent_sphere: std.simd.f32x4.from_array([cs[0], cs[1], cs[2], NANITE_ROOT_PARENT_ERR]),
+                    index_lod_err: std.simd.f32x4.from_array([(sub_idx_start + sub_cursor).to_f32(), take_idx.to_f32(), 0.0f32, 0.0f32]),
+                })
+                sub_cursor += take_idx
+            }
+        }
+
+        for i in 0u64..nanite.vertices.len() {
+            cat_verts.push(nanite.vertices[i])
+            if is_skinned { cat_sw.push(nanite.skin_weights[i]) }
+        }
+        for i in 0u64..nanite.packed_tris.len() {
+            cat_tris.push(nanite.packed_tris[i])
+        }
+        for i in 0u64..nanite.clusters.len() {
+            let c = nanite.clusters[i]
+            cat_clusters.push(pora_rhi.NaniteClusterGpu {
+                cull_sphere: c.cull_sphere,
+                cone_axis_cutoff: c.cone_axis_cutoff,
+                lod_sphere_err: c.lod_sphere_err,
+                parent_sphere_err: c.parent_sphere_err,
+                first_vertex: v_base + c.first_vertex,
+                first_tri: t_base + c.first_tri,
+                counts_lod_page: c.counts_lod_page,
+                radii_f16_packed: c.radii_f16_packed,
+                group_id: g_base + c.group_id,
+                material_slot_tag: m_slot,
+                mesh_id: next_mesh_id,
+                cluster_flags: c.cluster_flags,
+            })
+        }
+        v_base += nanite.vertices.len().to_u32()
+        t_base += nanite.packed_tris.len().to_u32()
+        g_base += nanite.group_count
+    }
+
+    let id = pool.register_mesh(verts, ordered_raw_idxs.view_of(), leaf_meshlets.view_of(), mat_flags)
+    if is_skinned { pool.set_mesh_skin_weights(id, skin_w) }
+    pool.set_mesh_nanite_dag_skinned(id, cat_verts.view_of(), cat_sw.view_of(), cat_tris.view_of(), cat_clusters.view_of())
+    (id, (ordered_raw_idxs.len() / 3u64).to_u32(), max_sub_lod)
+}
+
 /// Registers a parsed or procedurally cooked `GlbScene` + optional 1:1 `SkinWeightGpu` buffer
-/// into `GpuMeshPool`, cooking a real multi-level boundary-locked QEM `NaniteClusterGpu` DAG
-/// + 4-byte packed triangles (`nanite_packed_tris`) via `set_mesh_nanite_dag_skinned`.
+/// into `GpuMeshPool`, preserving per-primitive material slots via multi-material sub-DAG
+/// concatenation and cooking a real boundary-locked QEM `NaniteClusterGpu` DAG.
 pub fn register_glb_scene_in_pool_skinned(
     mut pool: pora_rhi.GpuMeshPool,
     scene: GlbScene,
     skin_w: [pora_rhi.SkinWeightGpu],
 ) -> (u32, u32, u8) {
-    let (verts, raw_idxs) = scene.to_gpu_vertices()
-    let mat_flags: u32 = 0u32
-    let dom_mat: u32 = 0u32
-    for pi in 0..scene.primitives.len() {
-        let tag = scene.primitives[pi].material_slot_tag & 31u32
-        if pi == 0u64 { dom_mat = tag }
-        mat_flags = mat_flags | (1u32 << tag)
-    }
-    register_raw_mesh_in_pool_skinned(mut pool, verts.view_of(), raw_idxs.view_of(), skin_w, mat_flags, dom_mat)
+    let (verts, raw_idxs, tri_mats, embedded_sw) = scene.to_gpu_buffers()
+    let dom_mat: u32 = if scene.primitives.len() > 0u64 { scene.primitives[0].material_slot_tag & 31u32 } else { 0u32 }
+    let sw = if skin_w.len() >= verts.len() && verts.len() > 0u64 { skin_w } else { embedded_sw.view_of() }
+    register_multi_mat_mesh_in_pool_skinned(mut pool, verts.view_of(), raw_idxs.view_of(), tri_mats.view_of(), sw, dom_mat)
 }
 
 /// Registers a static parsed or procedurally cooked `GlbScene` into `GpuMeshPool` with full

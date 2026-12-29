@@ -34,6 +34,46 @@ pub struct MeshSource {
     pub material: PbrMaterialAsset
 }
 
+pub const GLB_ALPHA_OPAQUE: u32 = 0u32
+pub const GLB_ALPHA_MASK: u32 = 1u32
+pub const GLB_ALPHA_BLEND: u32 = 2u32
+
+@derive(Copy, Eq)
+pub struct GlbSampler {
+    pub mag_filter: u32
+    pub min_filter: u32
+    pub wrap_s: u32
+    pub wrap_t: u32
+}
+
+pub struct GlbImage {
+    pub name: str
+    pub mime_type: str
+    pub uri: str
+    pub buffer_view: Option<u32>
+    pub bytes: Vec<u8>
+}
+
+pub struct GlbTexture {
+    pub name: str
+    pub source: Option<u32>
+    pub sampler: Option<u32>
+}
+
+@derive(Copy, Eq)
+pub struct GlbTextureRef {
+    pub index: u32
+    pub tex_coord: u32
+    pub scale: f32
+}
+
+pub struct GlbSkin {
+    pub name: str
+    pub joints: Vec<u32>
+    pub skeleton: Option<u32>
+    pub inverse_bind_matrices: Vec<pora_math.Mat4>
+}
+
 pub struct GlbMaterial {
     pub name: str
     pub base_color: pora_math.Vec4
@@ -41,6 +81,14 @@ pub struct GlbMaterial {
     pub metallic: f32
     pub emissive: pora_math.Vec3
     pub slot_tag: u32
+    pub base_color_texture: Option<GlbTextureRef>
+    pub metallic_roughness_texture: Option<GlbTextureRef>
+    pub normal_texture: Option<GlbTextureRef>
+    pub occlusion_texture: Option<GlbTextureRef>
+    pub emissive_texture: Option<GlbTextureRef>
+    pub double_sided: bool
+    pub alpha_mode: u32
+    pub alpha_cutoff: f32
 }
 
 pub struct GlbPrimitive {
@@ -49,10 +97,15 @@ pub struct GlbPrimitive {
     pub primitive_index: u32
     pub material_index: u32
     pub material_slot_tag: u32
+    pub skin_index: Option<u32>
     pub positions: Vec<pora_math.Vec3>
     pub normals: Vec<pora_math.Vec3>
+    pub tangents: Vec<pora_math.Vec4>
     pub uvs: Vec<pora_math.Vec2>
+    pub uv1s: Vec<pora_math.Vec2>
     pub vertex_ao: Vec<f32>
+    pub joints0: Vec<[u32; 4]>
+    pub weights0: Vec<pora_math.Vec4>
     pub indices: Vec<u32>
     pub bounds: pora_math.Aabb
 }
@@ -71,6 +124,10 @@ pub struct GlbScene {
     pub name: str
     pub primitives: Vec<GlbPrimitive>
     pub materials: Vec<GlbMaterial>
+    pub textures: Vec<GlbTexture>
+    pub images: Vec<GlbImage>
+    pub samplers: Vec<GlbSampler>
+    pub skins: Vec<GlbSkin>
     pub bounds: pora_math.Aabb
     pub node_count: u32
     pub mesh_count: u32
@@ -84,6 +141,14 @@ pub fn GlbMaterial.default_material(slot_tag: u32) -> GlbMaterial {
         metallic: 0.0f32,
         emissive: pora_math.VEC3_ZERO,
         slot_tag,
+        base_color_texture: .None,
+        metallic_roughness_texture: .None,
+        normal_texture: .None,
+        occlusion_texture: .None,
+        emissive_texture: .None,
+        double_sided: false,
+        alpha_mode: GLB_ALPHA_OPAQUE,
+        alpha_cutoff: 0.5f32,
     }
 }
 
@@ -416,6 +481,225 @@ priv fn transform_normal(m: pora_math.Mat4, n: pora_math.Vec3, flip_sign: f32) -
     if v.dot(v) < 1.0e-5f32 { pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) } else { v }
 }
 
+priv fn parse_tex_ref(v: view std.json.Value, key: str, scale_key: str) -> Option<GlbTextureRef> {
+    match v.get_view(key) {
+        .Some(tv) => match json_u64(tv, "index") {
+            .Some(idx) => {
+                let tc = (json_u64(tv, "texCoord") ?? 0u64).to_u32()
+                let sc = if scale_key.len() > 0u64 { json_f32(tv, scale_key, 1.0f32) } else { 1.0f32 }
+                .Some(GlbTextureRef { index: idx.to_u32(), tex_coord: tc, scale: sc })
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn b64_val(ch: u8) -> i32 {
+    if ch >= 65u8 && ch <= 90u8 { (ch - 65u8).to_i32() }
+    else if ch >= 97u8 && ch <= 122u8 { (ch - 97u8 + 26u8).to_i32() }
+    else if ch >= 48u8 && ch <= 57u8 { (ch - 48u8 + 52u8).to_i32() }
+    else if ch == 43u8 { 62i32 }
+    else if ch == 47u8 { 63i32 }
+    else { -1i32 }
+}
+
+priv fn decode_data_uri_base64(uri: str) -> (str, Vec<u8>) fails { AssetError } {
+    let raw: [u8] = uri
+    if raw.len() < 5u64 || raw[0] != 100u8 || raw[1] != 97u8 || raw[2] != 116u8 || raw[3] != 97u8 || raw[4] != 58u8 {
+        return ("", Vec.with_capacity<u8>(0u64))
+    }
+    let comma_pos: u64 = raw.len()
+    let semi_pos: u64 = raw.len()
+    for i in 5u64..raw.len() {
+        if raw[i] == 59u8 && semi_pos == raw.len() { semi_pos = i }
+        if raw[i] == 44u8 { comma_pos = i; break }
+    }
+    if comma_pos >= raw.len() { return ("", Vec.with_capacity<u8>(0u64)) }
+    let mime_end = if semi_pos < comma_pos { semi_pos } else { comma_pos }
+    let mime_bytes = std.bytes.Bytes.with_capacity(mime_end)
+    for i in 5u64..mime_end { mime_bytes.push_byte(raw[i]) }
+    let mime = try { mime_bytes.to_str()? } catch {
+        std.Malformed { .. } => fail AssetError { message: "glTF data URI MIME type is not valid UTF-8" }
+    }
+
+    let out = Vec.with_capacity<u8>(((raw.len() - comma_pos) * 3u64) / 4u64 + 4u64)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in (comma_pos + 1u64)..raw.len() {
+        let ch = raw[i]
+        if ch == 61u8 { break }
+        let v = b64_val(ch)
+        if v < 0i32 { continue }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    (mime, out)
+}
+
+priv fn parse_samplers(root: std.json.Value) -> Vec<GlbSampler> {
+    let out = Vec.with_capacity<GlbSampler>(4u64)
+    if root.get_view("samplers") is .Some(arr) {
+        let count = json_array_len(arr)
+        for i in 0..count {
+            if arr.at_view(i) is .Some(s) {
+                out.push(GlbSampler {
+                    mag_filter: (json_u64(s, "magFilter") ?? 0u64).to_u32(),
+                    min_filter: (json_u64(s, "minFilter") ?? 0u64).to_u32(),
+                    wrap_s: (json_u64(s, "wrapS") ?? 10497u64).to_u32(),
+                    wrap_t: (json_u64(s, "wrapT") ?? 10497u64).to_u32(),
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_images(root: std.json.Value, bin: [u8]) -> Vec<GlbImage> fails { AssetError } {
+    let out = Vec.with_capacity<GlbImage>(8u64)
+    if root.get_view("images") is .Some(arr) {
+        let count = json_array_len(arr)
+        let bvs_opt = root.get_view("bufferViews")
+        for i in 0..count {
+            if arr.at_view(i) is .Some(im) {
+                let iname = match im.get_view("name") {
+                    .Some(nv) => (nv.as_str() ?? "img_$i").clone()
+                    .None => "img_$i"
+                }
+                let mime = match im.get_view("mimeType") {
+                    .Some(mv) => (mv.as_str() ?? "").clone()
+                    .None => ""
+                }
+                let uri = match im.get_view("uri") {
+                    .Some(uv) => (uv.as_str() ?? "").clone()
+                    .None => ""
+                }
+                let bv_out: Option<u32> = .None
+                let bytes = Vec.with_capacity<u8>(0u64)
+                if json_u64(im, "bufferView") is .Some(bv_idx) {
+                    let bvs = match bvs_opt {
+                        .Some(b) => b
+                        .None => fail AssetError { message: "glTF image references bufferView without bufferViews" }
+                    }
+                    let bv = match bvs.at_view(bv_idx) {
+                        .Some(b) => b
+                        .None => fail AssetError { message: "glTF image bufferView index out of bounds" }
+                    }
+                    let bv_off = json_u64(bv, "byteOffset") ?? 0u64
+                    let bv_len = match json_u64(bv, "byteLength") {
+                        .Some(l) => l
+                        .None => fail AssetError { message: "glTF image bufferView missing byteLength" }
+                    }
+                    if bv_off > bin.len() || bv_len > bin.len() - bv_off {
+                        fail AssetError { message: "glTF image bufferView exceeds BIN chunk length" }
+                    }
+                    bv_out = .Some(bv_idx.to_u32())
+                    bytes = Vec.with_capacity<u8>(bv_len)
+                    for k in 0u64..bv_len { bytes.push(bin[bv_off + k]) }
+                } else if uri.len() > 5u64 {
+                    let (dmime, dbytes) = decode_data_uri_base64(uri)?
+                    if mime.len() == 0u64 && dmime.len() > 0u64 { mime = dmime }
+                    bytes = move dbytes
+                }
+                out.push(GlbImage { name: iname, mime_type: mime, uri, buffer_view: bv_out, bytes })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_textures(root: std.json.Value) -> Vec<GlbTexture> {
+    let out = Vec.with_capacity<GlbTexture>(8u64)
+    if root.get_view("textures") is .Some(arr) {
+        let count = json_array_len(arr)
+        for i in 0..count {
+            if arr.at_view(i) is .Some(tv) {
+                let tname = match tv.get_view("name") {
+                    .Some(nv) => (nv.as_str() ?? "tex_$i").clone()
+                    .None => "tex_$i"
+                }
+                let src: Option<u32> = match json_u64(tv, "source") {
+                    .Some(s) => .Some(s.to_u32())
+                    .None => match tv.get_view("extensions") {
+                        .Some(ex) => match ex.get_view("KHR_texture_basisu") {
+                            .Some(kb) => match json_u64(kb, "source") {
+                                .Some(bs) => .Some(bs.to_u32())
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                }
+                let samp: Option<u32> = match json_u64(tv, "sampler") {
+                    .Some(s) => .Some(s.to_u32())
+                    .None => .None
+                }
+                out.push(GlbTexture { name: tname, source: src, sampler: samp })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_skins(root: std.json.Value, bin: [u8]) -> Vec<GlbSkin> fails { AssetError } {
+    let out = Vec.with_capacity<GlbSkin>(2u64)
+    if root.get_view("skins") is .Some(arr) {
+        let count = json_array_len(arr)
+        for i in 0..count {
+            if arr.at_view(i) is .Some(sv) {
+                let sname = match sv.get_view("name") {
+                    .Some(nv) => (nv.as_str() ?? "skin_$i").clone()
+                    .None => "skin_$i"
+                }
+                let joints = Vec.with_capacity<u32>(16u64)
+                if sv.get_view("joints") is .Some(ja) {
+                    let nj = json_array_len(ja)
+                    for ji in 0..nj {
+                        if ja.at_view(ji) is .Some(jv) {
+                            if jv.as_u64() is .Some(jid) { joints.push(jid.to_u32()) }
+                        }
+                    }
+                }
+                let skel: Option<u32> = match json_u64(sv, "skeleton") {
+                    .Some(s) => .Some(s.to_u32())
+                    .None => .None
+                }
+                let ibms = Vec.with_capacity<pora_math.Mat4>(joints.len())
+                if json_u64(sv, "inverseBindMatrices") is .Some(ibm_acc) {
+                    let info = accessor_slice_info(root, ibm_acc, bin.len())?
+                    if info.comp_type != 5126u64 || info.num_components != 16u64 {
+                        fail AssetError { message: "glTF inverseBindMatrices must be MAT4 FLOAT" }
+                    }
+                    for mi in 0..info.count {
+                        let base = info.offset + mi * info.stride
+                        let m00 = read_f32_le(bin, base + 0u64)?; let m10 = read_f32_le(bin, base + 4u64)?
+                        let m20 = read_f32_le(bin, base + 8u64)?; let m30 = read_f32_le(bin, base + 12u64)?
+                        let m01 = read_f32_le(bin, base + 16u64)?; let m11 = read_f32_le(bin, base + 20u64)?
+                        let m21 = read_f32_le(bin, base + 24u64)?; let m31 = read_f32_le(bin, base + 28u64)?
+                        let m02 = read_f32_le(bin, base + 32u64)?; let m12 = read_f32_le(bin, base + 36u64)?
+                        let m22 = read_f32_le(bin, base + 40u64)?; let m32 = read_f32_le(bin, base + 44u64)?
+                        let m03 = read_f32_le(bin, base + 48u64)?; let m13 = read_f32_le(bin, base + 52u64)?
+                        let m23 = read_f32_le(bin, base + 56u64)?; let m33 = read_f32_le(bin, base + 60u64)?
+                        ibms.push(pora_math.Mat4 {
+                            c0: pora_math.Vec4.new(m00, m10, m20, m30),
+                            c1: pora_math.Vec4.new(m01, m11, m21, m31),
+                            c2: pora_math.Vec4.new(m02, m12, m22, m32),
+                            c3: pora_math.Vec4.new(m03, m13, m23, m33),
+                        })
+                    }
+                }
+                out.push(GlbSkin { name: sname, joints, skeleton: skel, inverse_bind_matrices: ibms })
+            }
+        }
+    }
+    out
+}
+
 priv fn parse_materials(root: std.json.Value) -> Vec<GlbMaterial> {
     let mats = Vec.with_capacity<GlbMaterial>(4u64)
     if root.get_view("materials") is .Some(arr) {
@@ -429,6 +713,8 @@ priv fn parse_materials(root: std.json.Value) -> Vec<GlbMaterial> {
                 let base_color = pora_math.Vec4.new(0.8f32, 0.8f32, 0.82f32, 1.0f32)
                 let roughness = 0.45f32
                 let metallic = 0.0f32
+                let base_color_tex: Option<GlbTextureRef> = .None
+                let mr_tex: Option<GlbTextureRef> = .None
                 if m.get_view("pbrMetallicRoughness") is .Some(pbr) {
                     roughness = json_f32(pbr, "roughnessFactor", 0.45f32)
                     metallic = json_f32(pbr, "metallicFactor", 0.0f32)
@@ -440,7 +726,24 @@ priv fn parse_materials(root: std.json.Value) -> Vec<GlbMaterial> {
                             json_arr_f32(bcf, 3u64, 1.0f32),
                         )
                     }
+                    base_color_tex = parse_tex_ref(pbr, "baseColorTexture", "")
+                    mr_tex = parse_tex_ref(pbr, "metallicRoughnessTexture", "")
                 }
+                let normal_tex = parse_tex_ref(m, "normalTexture", "scale")
+                let occ_tex = parse_tex_ref(m, "occlusionTexture", "strength")
+                let emissive_tex = parse_tex_ref(m, "emissiveTexture", "")
+                let double_sided = match m.get_view("doubleSided") {
+                    .Some(dv) => dv.as_bool() ?? false
+                    .None => false
+                }
+                let alpha_mode = match m.get_view("alphaMode") {
+                    .Some(av) => {
+                        let s = av.as_str() ?? "OPAQUE"
+                        if s == "MASK" { GLB_ALPHA_MASK } else if s == "BLEND" { GLB_ALPHA_BLEND } else { GLB_ALPHA_OPAQUE }
+                    }
+                    .None => GLB_ALPHA_OPAQUE
+                }
+                let alpha_cutoff = std.f32.clamp(json_f32(m, "alphaCutoff", 0.5f32), 0.0f32, 1.0f32)
                 let emissive = pora_math.VEC3_ZERO
                 if m.get_view("emissiveFactor") is .Some(ef) {
                     emissive = pora_math.Vec3.new(
@@ -464,6 +767,14 @@ priv fn parse_materials(root: std.json.Value) -> Vec<GlbMaterial> {
                     metallic: std.f32.clamp(metallic, 0.0f32, 1.0f32),
                     emissive,
                     slot_tag,
+                    base_color_texture: base_color_tex,
+                    metallic_roughness_texture: mr_tex,
+                    normal_texture: normal_tex,
+                    occlusion_texture: occ_tex,
+                    emissive_texture: emissive_tex,
+                    double_sided,
+                    alpha_mode,
+                    alpha_cutoff,
                 })
             }
         }
@@ -533,6 +844,7 @@ priv fn parse_primitive(
     mesh_name: str,
     mesh_index: u32,
     primitive_index: u32,
+    skin_index: Option<u32>,
     world_xform: pora_math.Mat4,
     materials: [GlbMaterial],
 ) -> GlbPrimitive fails { AssetError } {
@@ -664,6 +976,45 @@ priv fn parse_primitive(
         for _ in 0..v_count { uvs.push(pora_math.Vec2.new(0.0f32, 0.0f32)) }
     }
 
+    // 4b. TANGENT (optional VEC4 f32) — rotated by upper 3x3 of world_xform, handedness flipped on mirror
+    let tangents = Vec.with_capacity<pora_math.Vec4>(0u64)
+    if json_u64(attrs, "TANGENT") is .Some(tan_acc) {
+        let t_info = accessor_slice_info(root, tan_acc, bin.len())?
+        if t_info.comp_type != 5126u64 || t_info.num_components != 4u64 || t_info.count != v_count {
+            fail AssetError { message: "glTF TANGENT count/type mismatch" }
+        }
+        let h_sign = if flip_winding { -1.0f32 } else { 1.0f32 }
+        tangents.reserve(v_count)
+        for i in 0..v_count {
+            let base = t_info.offset + i * t_info.stride
+            let tx = read_f32_le(bin, base)?
+            let ty = read_f32_le(bin, base + 4u64)?
+            let tz = read_f32_le(bin, base + 8u64)?
+            let tw = read_f32_le(bin, base + 12u64)?
+            let tr = world_xform.mul_vec4(pora_math.Vec4.new(tx, ty, tz, 0.0f32))
+            let tv = pora_math.Vec3.new(tr.x, tr.y, tr.z).normalize_or_zero()
+            let t_safe = if tv.len_sq() < 1.0e-5f32 { pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) } else { tv }
+            tangents.push(pora_math.Vec4.new(t_safe.x, t_safe.y, t_safe.z, tw * h_sign))
+        }
+    }
+
+    // 4c. TEXCOORD_1 (optional VEC2 f32 / U8N / U16N)
+    let uv1s = Vec.with_capacity<pora_math.Vec2>(0u64)
+    if json_u64(attrs, "TEXCOORD_1") is .Some(uv1_acc) {
+        let u1_info = accessor_slice_info(root, uv1_acc, bin.len())?
+        if u1_info.num_components != 2u64 || u1_info.count != v_count {
+            fail AssetError { message: "glTF TEXCOORD_1 count/type mismatch" }
+        }
+        let cb1 = accessor_component_bytes(u1_info.comp_type)
+        uv1s.reserve(v_count)
+        for i in 0..v_count {
+            let base = u1_info.offset + i * u1_info.stride
+            let u1 = read_norm_component(bin, base, u1_info.comp_type)?
+            let v1 = read_norm_component(bin, base + cb1, u1_info.comp_type)?
+            uv1s.push(pora_math.Vec2.new(u1, v1))
+        }
+    }
+
     // 5. COLOR_0 (optional VEC3/VEC4 f32 / U8N / U16N) -> extracted into vertex AO [0..1]
     let vertex_ao = Vec.with_capacity<f32>(v_count)
     if json_u64(attrs, "COLOR_0") is .Some(c_acc) {
@@ -684,6 +1035,46 @@ priv fn parse_primitive(
         for _ in 0..v_count { vertex_ao.push(1.0f32) }
     }
 
+    // 6. JOINTS_0 (optional VEC4 U8=5121 / U16=5123)
+    let joints0 = Vec.with_capacity<[u32; 4]>(0u64)
+    if json_u64(attrs, "JOINTS_0") is .Some(j_acc) {
+        let j_info = accessor_slice_info(root, j_acc, bin.len())?
+        if j_info.num_components != 4u64 || j_info.count != v_count || (j_info.comp_type != 5121u64 && j_info.comp_type != 5123u64) {
+            fail AssetError { message: "glTF JOINTS_0 count/type mismatch" }
+        }
+        let jcb = accessor_component_bytes(j_info.comp_type)
+        joints0.reserve(v_count)
+        for i in 0..v_count {
+            let base = j_info.offset + i * j_info.stride
+            let j0 = if j_info.comp_type == 5121u64 { bin[base].to_u32() } else { read_u16_le(bin, base)?.to_u32() }
+            let j1 = if j_info.comp_type == 5121u64 { bin[base + jcb].to_u32() } else { read_u16_le(bin, base + jcb)?.to_u32() }
+            let j2 = if j_info.comp_type == 5121u64 { bin[base + jcb * 2u64].to_u32() } else { read_u16_le(bin, base + jcb * 2u64)?.to_u32() }
+            let j3 = if j_info.comp_type == 5121u64 { bin[base + jcb * 3u64].to_u32() } else { read_u16_le(bin, base + jcb * 3u64)?.to_u32() }
+            joints0.push([j0, j1, j2, j3])
+        }
+    }
+
+    // 7. WEIGHTS_0 (optional VEC4 f32 / U8N / U16N)
+    let weights0 = Vec.with_capacity<pora_math.Vec4>(0u64)
+    if json_u64(attrs, "WEIGHTS_0") is .Some(w_acc) {
+        let w_info = accessor_slice_info(root, w_acc, bin.len())?
+        if w_info.num_components != 4u64 || w_info.count != v_count {
+            fail AssetError { message: "glTF WEIGHTS_0 count/type mismatch" }
+        }
+        let wcb = accessor_component_bytes(w_info.comp_type)
+        weights0.reserve(v_count)
+        for i in 0..v_count {
+            let base = w_info.offset + i * w_info.stride
+            let w0 = std.f32.max(0.0f32, read_norm_component(bin, base, w_info.comp_type)?)
+            let w1 = std.f32.max(0.0f32, read_norm_component(bin, base + wcb, w_info.comp_type)?)
+            let w2 = std.f32.max(0.0f32, read_norm_component(bin, base + wcb * 2u64, w_info.comp_type)?)
+            let w3 = std.f32.max(0.0f32, read_norm_component(bin, base + wcb * 3u64, w_info.comp_type)?)
+            let ws = w0 + w1 + w2 + w3
+            let inv_w = if ws > 1.0e-6f32 { 1.0f32 / ws } else { 0.0f32 }
+            weights0.push(pora_math.Vec4.new(w0 * inv_w, w1 * inv_w, w2 * inv_w, w3 * inv_w))
+        }
+    }
+
     let mat_idx = (json_u64(prim_v, "material") ?? 0u64).to_u32()
     let mat_slot = if mat_idx.to_u64() < materials.len() {
         materials[mat_idx.to_u64()].slot_tag
@@ -697,10 +1088,15 @@ priv fn parse_primitive(
         primitive_index,
         material_index: mat_idx,
         material_slot_tag: mat_slot,
+        skin_index,
         positions,
         normals,
+        tangents,
         uvs,
+        uv1s,
         vertex_ao,
+        joints0,
+        weights0,
         indices,
         bounds: pora_math.Aabb { min: bmin, max: bmax },
     }
@@ -769,6 +1165,10 @@ pub fn parse_glb_scene(data: [u8]) -> GlbScene fails { AssetError } {
         fail AssetError { message: "glTF meshes array is empty" }
     }
     let materials = parse_materials(root)
+    let samplers = parse_samplers(root)
+    let images = parse_images(root, bin)?
+    let textures = parse_textures(root)
+    let skins = parse_skins(root, bin)?
     let primitives = Vec.with_capacity<GlbPrimitive>(mesh_count * 2u64)
 
     let scene_name = "glb_scene"
@@ -885,11 +1285,15 @@ pub fn parse_glb_scene(data: [u8]) -> GlbScene fails { AssetError } {
                         .Some(p) => p
                         .None => fail AssetError { message: "glTF mesh missing primitives" }
                     }
+                    let node_skin: Option<u32> = match json_u64(nv, "skin") {
+                        .Some(si) => .Some(si.to_u32())
+                        .None => .None
+                    }
                     let n_prims = json_array_len(prims_v)
                     for pi in 0..n_prims {
                         if prims_v.at_view(pi) is .Some(pv) {
                             primitives.push(parse_primitive(
-                                root, bin, pv, mname, m_idx.to_u32(), pi.to_u32(), world_m, materials.view_of(),
+                                root, bin, pv, mname, m_idx.to_u32(), pi.to_u32(), node_skin, world_m, materials.view_of(),
                             )?)
                         }
                     }
@@ -934,7 +1338,7 @@ pub fn parse_glb_scene(data: [u8]) -> GlbScene fails { AssetError } {
                 for pi in 0..n_prims {
                     if prims_v.at_view(pi) is .Some(pv) {
                         primitives.push(parse_primitive(
-                            root, bin, pv, mname, mi.to_u32(), pi.to_u32(), ident, materials.view_of(),
+                            root, bin, pv, mname, mi.to_u32(), pi.to_u32(), .None, ident, materials.view_of(),
                         )?)
                     }
                 }
@@ -958,6 +1362,10 @@ pub fn parse_glb_scene(data: [u8]) -> GlbScene fails { AssetError } {
         name: scene_name,
         primitives,
         materials,
+        textures,
+        images,
+        samplers,
+        skins,
         bounds: pora_math.Aabb { min: bmin, max: bmax },
         node_count,
         mesh_count: mesh_count.to_u32(),
@@ -1041,6 +1449,64 @@ pub fn GlbScene.to_gpu_vertices(s: GlbScene) -> (Vec<pora_rhi.VertexGpu>, Vec<u3
         }
     }
     (verts, idxs)
+}
+
+/// Packs all primitives of a `GlbScene` into GPU-ready `VertexGpu`, unified triangle `indices`,
+/// per-triangle `material_slot_tag` list, and optional 1:1 `SkinWeightGpu` buffer.
+pub fn GlbScene.to_gpu_buffers(
+    s: GlbScene,
+) -> (Vec<pora_rhi.VertexGpu>, Vec<u32>, Vec<u32>, Vec<pora_rhi.SkinWeightGpu>) {
+    let total_v: u64 = 0u64
+    let total_i: u64 = 0u64
+    let any_skin = false
+    for i in 0..s.primitives.len() {
+        let pr = s.primitives[i]
+        total_v += pr.positions.len()
+        total_i += pr.indices.len()
+        if pr.joints0.len() == pr.positions.len() && pr.weights0.len() == pr.positions.len() && pr.positions.len() > 0u64 {
+            any_skin = true
+        }
+    }
+    let verts = Vec.with_capacity<pora_rhi.VertexGpu>(total_v)
+    let idxs = Vec.with_capacity<u32>(total_i)
+    let tri_mats = Vec.with_capacity<u32>(total_i / 3u64)
+    let skin_w = Vec.with_capacity<pora_rhi.SkinWeightGpu>(if any_skin { total_v } else { 0u64 })
+
+    for pi in 0..s.primitives.len() {
+        let pr = s.primitives[pi]
+        let base_v = verts.len().to_u32()
+        let pr_skin = pr.joints0.len() == pr.positions.len() && pr.weights0.len() == pr.positions.len()
+        for vi in 0..pr.positions.len() {
+            let p = pr.positions[vi]
+            let n = if vi < pr.normals.len() { pr.normals[vi] } else { pora_math.VEC3_UP }
+            let uv = if vi < pr.uvs.len() { pr.uvs[vi] } else { pora_math.Vec2.new(0.0f32, 0.0f32) }
+            verts.push(pora_rhi.VertexGpu {
+                pos_u: std.simd.f32x4.from_array([p.x, p.y, p.z, uv.x]),
+                norm_v: std.simd.f32x4.from_array([n.x, n.y, n.z, uv.y]),
+            })
+            if any_skin {
+                if pr_skin {
+                    let j = pr.joints0[vi]
+                    let w = pr.weights0[vi]
+                    skin_w.push(pora_rhi.SkinWeightGpu {
+                        j0: j[0], j1: j[1], j2: j[2], j3: j[3],
+                        weights: std.simd.f32x4.from_array([w.x, w.y, w.z, w.w]),
+                    })
+                } else {
+                    skin_w.push(pora_rhi.SkinWeightGpu.unskinned())
+                }
+            }
+        }
+        let slot = pr.material_slot_tag & 31u32
+        let t_cnt = pr.indices.len() / 3u64
+        for ii in 0..pr.indices.len() {
+            idxs.push(base_v + pr.indices[ii])
+        }
+        for _ in 0..t_cnt {
+            tri_mats.push(slot)
+        }
+    }
+    (verts, idxs, tri_mats, skin_w)
 }
 
 /// Returns total vertex and triangle counts across all primitives in a `GlbScene`.
@@ -1308,10 +1774,15 @@ pub fn encode_glb(mesh: MeshSource) -> Vec<u8> {
         primitive_index: 0u32,
         material_index: 0u32,
         material_slot_tag: 0u32,
+        skin_index: .None,
         positions,
         normals,
+        tangents: Vec.with_capacity<pora_math.Vec4>(0u64),
         uvs,
+        uv1s: Vec.with_capacity<pora_math.Vec2>(0u64),
         vertex_ao: ao,
+        joints0: Vec.with_capacity<[u32; 4]>(0u64),
+        weights0: Vec.with_capacity<pora_math.Vec4>(0u64),
         indices,
         bounds: mesh.bounds,
     })
@@ -1323,11 +1794,23 @@ pub fn encode_glb(mesh: MeshSource) -> Vec<u8> {
         metallic: mesh.material.metallic,
         emissive: pora_math.VEC3_ZERO,
         slot_tag: 0u32,
+        base_color_texture: .None,
+        metallic_roughness_texture: .None,
+        normal_texture: .None,
+        occlusion_texture: .None,
+        emissive_texture: .None,
+        double_sided: false,
+        alpha_mode: GLB_ALPHA_OPAQUE,
+        alpha_cutoff: 0.5f32,
     })
     let sc = GlbScene {
         name: mesh.name.clone(),
         primitives: prims,
         materials: mats,
+        textures: Vec.with_capacity<GlbTexture>(0u64),
+        images: Vec.with_capacity<GlbImage>(0u64),
+        samplers: Vec.with_capacity<GlbSampler>(0u64),
+        skins: Vec.with_capacity<GlbSkin>(0u64),
         bounds: mesh.bounds,
         node_count: 0u32,
         mesh_count: 1u32,

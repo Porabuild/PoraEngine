@@ -1,0 +1,233 @@
+/// Wave 10 Runtime 11-Entry `.ppak` Asset Bundle Hydrator (`packages/pora_io/asset_pack.blood`).
+/// ZERO `@derive(Show)`, ZERO `std.json`, ZERO symlinks, ZERO C FFI.
+/// Strictly validates every header, directory checksum, LZ4/FNV-1a payload, index bound, Nanite
+/// cluster slice, and NB-SVT weight table (`MAT_SHADE_*` bits in `layer0_bias.w` preserved verbatim).
+namespace pora_io
+
+pub struct HydratedAssetPack {
+    pub pool: pora_rhi.GpuMeshPool
+    pub nb_blocks: Vec<pora_rhi.NbSvtBlockGpu>
+    pub nb_weights: Vec<pora_rhi.NbSvtWeightsGpu>
+    pub nb_width: u32
+    pub nb_height: u32
+    pub blocks_w: u32
+    pub blocks_h: u32
+}
+
+priv fn read_simd4_f32_le(src: [u8], off: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(read_u32_le(src, off + 0u64)),
+        std.f32.from_bits(read_u32_le(src, off + 4u64)),
+        std.f32.from_bits(read_u32_le(src, off + 8u64)),
+        std.f32.from_bits(read_u32_le(src, off + 12u64)),
+    ])
+}
+
+priv fn read_entry_vec(
+    reader: PpakReader,
+    pack_bytes: [u8],
+    name: str,
+) -> Result<Vec<u8>, str> {
+    let entry_opt = match try reader.lookup_name(pack_bytes, name) {
+        .Ok(o) => o
+        .Err(e) => return .Err("ppak lookup failed for $name: $e")
+    }
+    let entry = match entry_opt {
+        .Some(en) => en
+        .None => return .Err("ppak missing required entry: $name")
+    }
+    let raw_len = entry.raw_bytes.to_u64()
+    if raw_len > 268_435_456u64 {
+        return .Err("ppak entry exceeds 256 MiB safety cap: $name")
+    }
+    let buf = Vec.filled<u8>(raw_len, 0u8)
+    let got = match try reader.read_asset_into(pack_bytes, entry.asset_hash, mut buf.slice_mut(0u64, raw_len)) {
+        .Ok(n) => n
+        .Err(e) => return .Err("ppak decode/verify failed for $name: $e")
+    }
+    if got != raw_len {
+        return .Err("ppak decoded length mismatch for $name")
+    }
+    .Ok(move buf)
+}
+
+/// Hydrates the exact 11-entry Wave 9/10 `.ppak` bundle into a verified `GpuMeshPool` + NB-SVT atlas.
+pub fn hydrate_asset_pack(ppak_bytes: [u8]) -> Result<HydratedAssetPack, str> {
+    let reader = match try PpakReader.open(ppak_bytes) {
+        .Ok(r) => r
+        .Err(e) => return .Err("invalid ppak container: $e")
+    }
+
+    let mesh_hdr = match read_entry_vec(reader, ppak_bytes, "w9_mesh_header") {
+        .Ok(b) => move b, .Err(e) => return .Err(e)
+    }
+    if mesh_hdr.len() != 24u64 { return .Err("w9_mesh_header must be exactly 24 bytes") }
+    let n_verts = read_u32_le(mesh_hdr.view_of(), 0u64).to_u64()
+    let n_indices = read_u32_le(mesh_hdr.view_of(), 4u64).to_u64()
+    let n_clusters = read_u32_le(mesh_hdr.view_of(), 8u64).to_u64()
+    let n_meshes = read_u32_le(mesh_hdr.view_of(), 12u64).to_u64()
+    let n_nanite_cl = read_u32_le(mesh_hdr.view_of(), 16u64).to_u64()
+    let n_nanite_tris = read_u32_le(mesh_hdr.view_of(), 20u64).to_u64()
+
+    let verts_b = match read_entry_vec(reader, ppak_bytes, "w9_vertices") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let idxs_b = match read_entry_vec(reader, ppak_bytes, "w9_indices") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let desc_b = match read_entry_vec(reader, ppak_bytes, "w9_descriptors") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let cl_b = match read_entry_vec(reader, ppak_bytes, "w9_clusters") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let sw_b = match read_entry_vec(reader, ppak_bytes, "w9_skin_weights") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let nc_b = match read_entry_vec(reader, ppak_bytes, "w9_nanite_clusters") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let nt_b = match read_entry_vec(reader, ppak_bytes, "w9_nanite_tris") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let nb_hdr = match read_entry_vec(reader, ppak_bytes, "w9_nb_svt_header") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let nb_blk_b = match read_entry_vec(reader, ppak_bytes, "w9_nb_svt_blocks") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let nb_wt_b = match read_entry_vec(reader, ppak_bytes, "w9_nb_svt_weights") { .Ok(b) => move b, .Err(e) => return .Err(e) }
+
+    if verts_b.len() != n_verts * 32u64 { return .Err("w9_vertices byte length mismatch") }
+    if idxs_b.len() != n_indices * 4u64 { return .Err("w9_indices byte length mismatch") }
+    if desc_b.len() != n_meshes * 32u64 { return .Err("w9_descriptors byte length mismatch") }
+    if cl_b.len() != n_clusters * 64u64 { return .Err("w9_clusters byte length mismatch") }
+    if sw_b.len() != n_verts * 32u64 { return .Err("w9_skin_weights byte length mismatch") }
+    if nc_b.len() != n_nanite_cl * 96u64 { return .Err("w9_nanite_clusters byte length mismatch") }
+    if nt_b.len() != n_nanite_tris * 4u64 { return .Err("w9_nanite_tris byte length mismatch") }
+    if nb_hdr.len() != 16u64 { return .Err("w9_nb_svt_header must be exactly 16 bytes") }
+    if nb_wt_b.len() != 1040u64 { return .Err("w9_nb_svt_weights must be exactly 1040 bytes") }
+
+    let nb_width = read_u32_le(nb_hdr.view_of(), 0u64)
+    let nb_height = read_u32_le(nb_hdr.view_of(), 4u64)
+    let blocks_w = read_u32_le(nb_hdr.view_of(), 8u64)
+    let blocks_h = read_u32_le(nb_hdr.view_of(), 12u64)
+    if blocks_w == 0u32 || blocks_h == 0u32 || blocks_w > 4096u32 || blocks_h > 4096u32 {
+        return .Err("w9_nb_svt_header block dimensions out of range")
+    }
+    let n_nb_blocks = blocks_w.to_u64() * blocks_h.to_u64()
+    if nb_blk_b.len() != n_nb_blocks * 16u64 { return .Err("w9_nb_svt_blocks byte length mismatch") }
+    let wt_bw = read_u32_le(nb_wt_b.view_of(), 1024u64)
+    let wt_bh = read_u32_le(nb_wt_b.view_of(), 1028u64)
+    let wt_mats = read_u32_le(nb_wt_b.view_of(), 1032u64)
+    if wt_bw != blocks_w || wt_bh != blocks_h || wt_mats != 16u32 {
+        return .Err("w9_nb_svt_weights trailing header mismatch")
+    }
+
+    let pool = pora_rhi.GpuMeshPool.new(n_verts, n_indices, n_clusters)
+    let vb = verts_b.view_of()
+    for i in 0u64..n_verts {
+        let b = i * 32u64
+        pool.vertices.push(pora_rhi.VertexGpu {
+            pos_u: read_simd4_f32_le(vb, b),
+            norm_v: read_simd4_f32_le(vb, b + 16u64),
+        })
+    }
+    let ib = idxs_b.view_of()
+    for i in 0u64..n_indices {
+        let idx = read_u32_le(ib, i * 4u64)
+        if idx.to_u64() >= n_verts { return .Err("w9_indices vertex index out of bounds") }
+        pool.indices.push(idx)
+    }
+    let db = desc_b.view_of()
+    for i in 0u64..n_meshes {
+        let b = i * 32u64
+        let fv = read_u32_le(db, b + 0u64)
+        let vc = read_u32_le(db, b + 4u64)
+        let fi = read_u32_le(db, b + 8u64)
+        let ic = read_u32_le(db, b + 12u64)
+        let fc = read_u32_le(db, b + 16u64)
+        let cc = read_u32_le(db, b + 20u64)
+        let mf = read_u32_le(db, b + 24u64)
+        let pad0 = read_u32_le(db, b + 28u64)
+        if fv.to_u64() + vc.to_u64() > n_verts || fi.to_u64() + ic.to_u64() > n_indices || fc.to_u64() + cc.to_u64() > n_clusters {
+            return .Err("w9_descriptors offset/count out of bounds")
+        }
+        let n_fc = pora_rhi.unpack_nanite_first_cluster(pad0).to_u64()
+        let n_cc = pora_rhi.unpack_nanite_cluster_count(pad0).to_u64()
+        if n_cc > 0u64 && n_fc + n_cc > n_nanite_cl {
+            return .Err("w9_descriptors nanite range out of bounds")
+        }
+        pool.meshes.push(pora_rhi.MeshDescriptorGpu {
+            first_vertex: fv, vertex_count: vc, first_index: fi, index_count: ic,
+            first_cluster: fc, cluster_count: cc, material_flags: mf, pad0,
+        })
+    }
+    let cb = cl_b.view_of()
+    for i in 0u64..n_clusters {
+        let b = i * 64u64
+        pool.clusters.push(pora_rhi.MeshletClusterGpu {
+            bound_sphere: read_simd4_f32_le(cb, b + 0u64),
+            cone_axis_cutoff: read_simd4_f32_le(cb, b + 16u64),
+            lod_parent_sphere: read_simd4_f32_le(cb, b + 32u64),
+            index_lod_err: read_simd4_f32_le(cb, b + 48u64),
+        })
+    }
+    let swv = sw_b.view_of()
+    for i in 0u64..n_verts {
+        let b = i * 32u64
+        pool.skin_weights.push(pora_rhi.SkinWeightGpu {
+            j0: read_u32_le(swv, b + 0u64),
+            j1: read_u32_le(swv, b + 4u64),
+            j2: read_u32_le(swv, b + 8u64),
+            j3: read_u32_le(swv, b + 12u64),
+            weights: read_simd4_f32_le(swv, b + 16u64),
+        })
+    }
+    let ncv = nc_b.view_of()
+    for i in 0u64..n_nanite_cl {
+        let b = i * 96u64
+        let fv = read_u32_le(ncv, b + 64u64)
+        let ft = read_u32_le(ncv, b + 68u64)
+        let clp = read_u32_le(ncv, b + 72u64)
+        let tc = (clp & 0xFFu32).to_u64()
+        let vc = ((clp >> 8u32) & 0xFFu32).to_u64()
+        let mid = read_u32_le(ncv, b + 88u64)
+        if fv.to_u64() + vc > n_verts || ft.to_u64() + tc > n_nanite_tris || mid.to_u64() >= n_meshes {
+            return .Err("w9_nanite_clusters offset/count/mesh_id out of bounds")
+        }
+        pool.nanite_clusters.push(pora_rhi.NaniteClusterGpu {
+            cull_sphere: read_simd4_f32_le(ncv, b + 0u64),
+            cone_axis_cutoff: read_simd4_f32_le(ncv, b + 16u64),
+            lod_sphere_err: read_simd4_f32_le(ncv, b + 32u64),
+            parent_sphere_err: read_simd4_f32_le(ncv, b + 48u64),
+            first_vertex: fv,
+            first_tri: ft,
+            counts_lod_page: clp,
+            radii_f16_packed: read_u32_le(ncv, b + 76u64),
+            group_id: read_u32_le(ncv, b + 80u64),
+            material_slot_tag: read_u32_le(ncv, b + 84u64),
+            mesh_id: mid,
+            cluster_flags: read_u32_le(ncv, b + 92u64),
+        })
+    }
+    let ntv = nt_b.view_of()
+    for i in 0u64..n_nanite_tris {
+        pool.nanite_packed_tris.push(read_u32_le(ntv, i * 4u64))
+    }
+
+    let nb_blocks = Vec.with_capacity<pora_rhi.NbSvtBlockGpu>(n_nb_blocks)
+    let bb = nb_blk_b.view_of()
+    for i in 0u64..n_nb_blocks {
+        let b = i * 16u64
+        nb_blocks.push(pora_rhi.NbSvtBlockGpu {
+            albedo_ep0_ep1: read_u32_le(bb, b + 0u64),
+            weights_2bpp: read_u32_le(bb, b + 4u64),
+            normal_ep_i8x4: read_u32_le(bb, b + 8u64),
+            pbr_mlp_meta: read_u32_le(bb, b + 12u64),
+        })
+    }
+    let nb_weights = Vec.with_capacity<pora_rhi.NbSvtWeightsGpu>(16u64)
+    let wb = nb_wt_b.view_of()
+    for i in 0u64..16u64 {
+        let b = i * 64u64
+        nb_weights.push(pora_rhi.NbSvtWeightsGpu {
+            layer0_scale: read_simd4_f32_le(wb, b + 0u64),
+            layer0_bias: read_simd4_f32_le(wb, b + 16u64),
+            moss_tint_rough: read_simd4_f32_le(wb, b + 32u64),
+            wear_tint_rough: read_simd4_f32_le(wb, b + 48u64),
+        })
+    }
+
+    .Ok(HydratedAssetPack {
+        pool,
+        nb_blocks,
+        nb_weights,
+        nb_width,
+        nb_height,
+        blocks_w,
+        blocks_h,
+    })
+}
