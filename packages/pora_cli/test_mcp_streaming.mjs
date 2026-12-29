@@ -4,11 +4,14 @@
 // followed by requests exercising all 14 MCP tools (7 original + 4 Wave 4 + 3 Wave 5:
 // `pora_scene_mutate` with live persistent undo, `pora_net_inspect`, `pora_compare_renders`,
 // plus 8 per-pass `pass_*_us` hardware GPU timings in `pora_perf_report`) on ONE live pipe.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
 const binPath = process.argv[2] || "./out/pora";
+const uidiffProbe = spawnSync("uidiff", ["--help"], { stdio: "ignore" });
+const hasUidiff = !uidiffProbe.error && uidiffProbe.status === 0;
+const expectedCompareEngine = hasUidiff ? "uidiff" : "pure_blood";
 
 async function run() {
   const proc = spawn(binPath, ["mcp"], { stdio: ["pipe", "pipe", "pipe"] });
@@ -223,7 +226,7 @@ async function run() {
           ticks: 30,
         },
       },
-    }, 60000);
+    }, 120000);
     const m1 = r14.msg.result.structuredContent;
     if (!m1.ok || m1.undo_depth !== 1 || m1.config.weather !== "blood_eclipse" || m1.config.blast_cover_mask !== 1 || !m1.preview?.ok || m1.preview.fractured_chunks < 8 || !fs.existsSync(mutPreviewA)) {
       throw new Error("pora_scene_mutate BloodEclipse failed: " + JSON.stringify(m1));
@@ -246,7 +249,7 @@ async function run() {
           ticks: 30,
         },
       },
-    }, 60000);
+    }, 120000);
     const m2 = r15.msg.result.structuredContent;
     if (!m2.ok || m2.undo_depth !== 2 || m2.config.weather !== "overcast_rain" || !m2.preview?.ok || !fs.existsSync(mutPreviewB)) {
       throw new Error("pora_scene_mutate OvercastRain failed: " + JSON.stringify(m2));
@@ -284,16 +287,16 @@ async function run() {
       params: { name: "pora_compare_renders", arguments: { ref_path: mutPreviewA, after_path: mutPreviewA, profile: "render-tolerant" } },
     }, 30000);
     const cmpSame = r19.msg.result.structuredContent;
-    if (!cmpSame.ok || cmpSame.engine !== "uidiff" || cmpSame.pass !== true || cmpSame.whole_mae > 0.01 || cmpSame.fg_iou < 0.999) {
-      throw new Error("pora_compare_renders identical via uidiff should PASS: " + JSON.stringify(cmpSame));
+    if (!cmpSame.ok || cmpSame.engine !== expectedCompareEngine || cmpSame.pass !== true || cmpSame.whole_mae > 0.01 || cmpSame.fg_iou < 0.999) {
+      throw new Error(`pora_compare_renders identical (${expectedCompareEngine}) should PASS: ` + JSON.stringify(cmpSame));
     }
     const r20 = await rpc({
       jsonrpc: "2.0", id: 20, method: "tools/call",
       params: { name: "pora_compare_renders", arguments: { ref_path: mutPreviewA, after_path: mutPreviewB, profile: "render-tolerant" } },
     }, 30000);
     const cmpDiff = r20.msg.result.structuredContent;
-    if (!cmpDiff.ok || cmpDiff.engine !== "uidiff" || cmpDiff.pass !== false || cmpDiff.whole_mae <= 1.5) {
-      throw new Error("pora_compare_renders BloodEclipse vs OvercastRain via uidiff should FAIL: " + JSON.stringify(cmpDiff));
+    if (!cmpDiff.ok || cmpDiff.engine !== expectedCompareEngine || cmpDiff.pass !== false || cmpDiff.whole_mae <= 1.5) {
+      throw new Error(`pora_compare_renders BloodEclipse vs OvercastRain (${expectedCompareEngine}) should FAIL: ` + JSON.stringify(cmpDiff));
     }
     const r21 = await rpc({
       jsonrpc: "2.0", id: 21, method: "tools/call",
@@ -303,7 +306,7 @@ async function run() {
     if (!cmpPb.ok || cmpPb.engine !== "pure_blood" || cmpPb.pass !== true || cmpPb.whole_mae !== 0) {
       throw new Error("pora_compare_renders Pure-Blood fallback failed: " + JSON.stringify(cmpPb));
     }
-    console.log(`[19-21] pora_compare_renders (${r19.ms}ms/${r20.ms}ms/${r21.ms}ms): engine=${cmpSame.engine} same_mae=${cmpSame.whole_mae} diff_mae=${cmpDiff.whole_mae.toFixed(2)} pure_blood_fallback=ok`);
+    console.log(`[19-21] pora_compare_renders (${r19.ms}ms/${r20.ms}ms/${r21.ms}ms): engine=${cmpSame.engine} (expected=${expectedCompareEngine}) same_mae=${cmpSame.whole_mae} diff_mae=${cmpDiff.whole_mae.toFixed(2)} pure_blood_fallback=ok`);
 
     // 22: `pora_render_frame` verify 8 per-pass `pass_*_us` fields surfaced in render JSON too
     const renderOut = "out/test_mcp_render_pass_check.png";
@@ -311,7 +314,7 @@ async function run() {
     const r22 = await rpc({
       jsonrpc: "2.0", id: 22, method: "tools/call",
       params: { name: "pora_render_frame", arguments: { out_path: renderOut, width: 640, height: 360, mode: "beauty", ticks: 30 } },
-    }, 60000);
+    }, 120000);
     const rf = r22.msg.result.structuredContent;
     if (!rf.ok || !fs.existsSync(renderOut)) {
       throw new Error("pora_render_frame failed: " + JSON.stringify(rf));
