@@ -2055,14 +2055,12 @@ int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
         uint32_t n_steps = steps > 0u ? (steps > 60u ? 60u : steps) : 6u;
 
         id<MTLBuffer> test_cloth = [ctx->device newBufferWithLength:PORA_GPU_CLOTH_VERTS * sizeof(PoraClothParticleGpu) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> test_u = [ctx->device newBufferWithLength:sizeof(PoraFrameUniforms) options:MTLResourceStorageModeShared];
         id<MTLBuffer> test_cu = [ctx->device newBufferWithLength:sizeof(PoraMegaCullUniforms) options:MTLResourceStorageModeShared];
-        if (!test_cloth || !test_u || !test_cu) return -3;
+        if (!test_cloth || !test_cu) return -3;
 
         PoraClothParticleGpu init_state[PORA_GPU_CLOTH_VERTS];
         init_cloth_particles(init_state, PORA_GPU_CLOTH_VERTS);
         memcpy(test_cloth.contents, init_state, sizeof(init_state));
-        memset(test_u.contents, 0, sizeof(PoraFrameUniforms));
 
         PoraMegaCullUniforms cu = {0};
         cu.hiz_dims_cloth[2] = (float)PORA_GPU_CLOTH_VERTS;
@@ -2071,10 +2069,12 @@ int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
 
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         for (uint32_t s = 0; s < n_steps; s++) {
-            ((PoraFrameUniforms *)test_u.contents)->camera_pos_time[3] = (float)(s + 1u) / 60.0f;
+            PoraFrameUniforms u_step;
+            memset(&u_step, 0, sizeof(u_step));
+            u_step.camera_pos_time[3] = (float)(s + 1u) / 60.0f;
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:ctx->xpbd_cloth_pso];
-            [ce setBuffer:test_u offset:0 atIndex:0];
+            [ce setBytes:&u_step length:sizeof(u_step) atIndex:0];
             [ce setBuffer:test_cu offset:0 atIndex:1];
             [ce setBuffer:test_cloth offset:0 atIndex:9];
             [ce dispatchThreadgroups:MTLSizeMake((PORA_GPU_CLOTH_VERTS + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
