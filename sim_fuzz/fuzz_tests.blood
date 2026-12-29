@@ -306,3 +306,207 @@ test "fuzz: combat coupled shockwave, ragdoll knockback tumble, cloth gusts, and
         }
     }
 }
+
+@tag("vm_fuzz")
+test "fuzz: DualQuat unit-norm, hemisphere NLERP consistency, inverse, and twist volume preservation" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    for _ in 0..32u64 {
+        let p0 = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
+        let y0 = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
+        let r0 = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
+        let p1 = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
+        let y1 = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
+        let r1 = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
+
+        let t0 = pora_math.Vec3.new(
+            (tape.pick(201u64).to_i64() - 100).to_f32() * 0.05f32,
+            (tape.pick(201u64).to_i64() - 100).to_f32() * 0.05f32,
+            (tape.pick(201u64).to_i64() - 100).to_f32() * 0.05f32,
+        )
+        let t1 = pora_math.Vec3.new(
+            (tape.pick(201u64).to_i64() - 100).to_f32() * 0.05f32,
+            (tape.pick(201u64).to_i64() - 100).to_f32() * 0.05f32,
+            (tape.pick(201u64).to_i64() - 100).to_f32() * 0.05f32,
+        )
+
+        let dq_a = pora_anim.DualQuat.from_rot_trans(pora_anim.quat_from_euler_xyz(p0, y0, r0), t0)
+        let dq_b = pora_anim.DualQuat.from_rot_trans(pora_anim.quat_from_euler_xyz(p1, y1, r1), t1)
+        let dq_b_flip = pora_anim.DualQuat {
+            real: pora_anim.quat_neg(dq_b.real),
+            dual: pora_anim.quat_neg(dq_b.dual),
+        }
+
+        // Unit norm & real/dual orthogonality invariant
+        assert std.f32.abs(pora_anim.quat_norm_sq(dq_a.real) - 1.0f32) < 1.0e-4f32
+        assert std.f32.abs(pora_anim.quat_dot(dq_a.real, dq_a.dual)) < 1.0e-4f32
+
+        let alpha = tape.pick(101u64).to_f32() * 0.01f32
+        let m1 = pora_anim.DualQuat.nlerp(dq_a, dq_b, alpha)
+        let m2 = pora_anim.DualQuat.nlerp(dq_a, dq_b_flip, alpha)
+        assert std.f32.abs(pora_anim.quat_norm_sq(m1.real) - 1.0f32) < 1.0e-4f32
+        assert std.f32.abs(pora_anim.quat_dot(m1.real, m1.dual)) < 1.0e-4f32
+
+        let probe = pora_math.Vec3.new(0.35f32, -0.75f32, 0.50f32)
+        let pm1 = m1.transform_point(probe)
+        let pm2 = m2.transform_point(probe)
+        assert pm1.is_finite() && pm2.is_finite()
+        assert pm1.dist(pm2) < 1.5e-3f32
+
+        // DualQuat -> BoneMatGpu transform & rigid inverse parity
+        let p_bm = pora_anim.bone_mat_transform_point(m1.to_bone_mat(), probe)
+        assert pm1.dist(p_bm) < 1.5e-3f32
+        let p_back = m1.inverse().transform_point(pm1)
+        assert p_back.dist(probe) < 2.0e-3f32
+
+        // Volume-preserving axial twist under DualQuat.blend4 (never collapses radius!)
+        let twist = (tape.pick(314u64).to_f32()) * 0.01f32
+        let dq_tw = pora_anim.DualQuat.from_rot_trans(pora_math.Quat.from_yaw(twist), pora_math.VEC3_ZERO)
+        let w = (10u64 + tape.pick(81u64)).to_f32() * 0.01f32
+        let blended = pora_anim.DualQuat.blend4(
+            pora_anim.DualQuat.identity(), dq_tw, pora_anim.DualQuat.identity(), pora_anim.DualQuat.identity(),
+            1.0f32 - w, w, 0.0f32, 0.0f32,
+        )
+        let r_pt = blended.transform_point(pora_math.Vec3.new(0.25f32, 0.0f32, 0.0f32))
+        let r_len = std.f32.sqrt(r_pt.x * r_pt.x + r_pt.z * r_pt.z)
+        assert std.f32.abs(r_len - 0.25f32) < 2.0e-3f32
+    }
+}
+
+@tag("vm_fuzz")
+test "fuzz: 2-bone analytical IK preserves bone lengths, reach bounds, pole half-space & courtyard height" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    for _ in 0..40u64 {
+        let l1 = 0.20f32 + tape.pick(60u64).to_f32() * 0.01f32
+        let l2 = 0.20f32 + tape.pick(60u64).to_f32() * 0.01f32
+        let hip = pora_math.Vec3.new(
+            (tape.pick(21u64).to_i64() - 10).to_f32() * 0.1f32,
+            0.50f32 + tape.pick(20u64).to_f32() * 0.05f32,
+            (tape.pick(21u64).to_i64() - 10).to_f32() * 0.1f32,
+        )
+        let tgt = pora_math.Vec3.new(
+            (tape.pick(81u64).to_i64() - 40).to_f32() * 0.1f32,
+            (tape.pick(81u64).to_i64() - 40).to_f32() * 0.1f32,
+            (tape.pick(81u64).to_i64() - 40).to_f32() * 0.1f32,
+        )
+        let pole = pora_math.Vec3.new(
+            (tape.pick(41u64).to_i64() - 20).to_f32() * 0.1f32,
+            (tape.pick(41u64).to_i64() - 20).to_f32() * 0.1f32,
+            (tape.pick(41u64).to_i64() - 20).to_f32() * 0.1f32,
+        )
+        let margin = tape.pick(12u64).to_f32() * 0.01f32
+        let res = pora_anim.solve_two_bone_ik(hip, tgt, pole, l1, l2, margin)
+
+        assert res.knee_pos.is_finite() && res.end_pos.is_finite()
+        assert res.upper_dir.is_finite() && res.lower_dir.is_finite()
+        assert std.f32.is_finite(res.knee_bend_rad) && res.knee_bend_rad >= -1.0e-4f32 && res.knee_bend_rad <= std.f32.PI + 1.0e-4f32
+        // Exact bone length preservation regardless of reach clamping or pole degeneracy!
+        assert std.f32.abs(res.knee_pos.dist(hip) - l1) < 2.0e-3f32
+        assert std.f32.abs(res.end_pos.dist(res.knee_pos) - l2) < 2.0e-3f32
+        assert res.end_pos.dist(hip) <= (l1 + l2) * 0.999f32
+
+        // Pole half-space alignment when pole isn't collinear with hip->end
+        let end_dir = res.end_pos.sub(hip).normalize_or_zero()
+        let pole_rel = pole.sub(hip)
+        let pole_perp = pole_rel.sub(end_dir.scale(pole_rel.dot(end_dir)))
+        if pole_perp.len() > 1.0e-3f32 {
+            assert res.knee_pos.sub(hip).dot(pole_perp) >= -1.0e-3f32
+        }
+
+        // Courtyard height query stays strictly finite & within [-0.35, 0.85]
+        let qx = (tape.pick(600u64).to_i64() - 300).to_f32() * 0.1f32
+        let qz = (tape.pick(600u64).to_i64() - 300).to_f32() * 0.1f32
+        let gh = pora_anim.courtyard_ground_height(qx, qz)
+        assert std.f32.is_finite(gh) && gh >= pora_anim.OUTER_GROUND_Y_M - 1.0e-4f32 && gh <= pora_anim.DAIS_STEP3_Y_M + 1.0e-4f32
+    }
+}
+
+@tag("vm_fuzz")
+test "fuzz: animation crossfade state machine, foot-locking IK, bone palettes & cooked skin weights across all 3 archetypes" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let arch = match tape.pick(3u64) {
+        0u64 => pora_anim.ArchetypeKind.VanguardHero
+        1u64 => pora_anim.ArchetypeKind.BlightSwarm
+        _ => pora_anim.ArchetypeKind.MagmaBrute
+    }
+    let mesh_id = match arch {
+        .VanguardHero => pora_assets.MESH_ID_VANGUARD_HERO
+        .BlightSwarm => pora_assets.MESH_ID_BLIGHT_SWARM
+        .MagmaBrute => pora_assets.MESH_ID_MAGMA_BRUTE
+    }
+    let skel = pora_anim.Skeleton.for_archetype(arch)
+    assert skel.joint_count == pora_assets.cooked_mesh_joint_count(mesh_id)
+
+    let sm = pora_anim.AnimStateMachine.new(.Idle)
+    let pose = pora_anim.SkeletonPose.new(skel)
+    let scratch = pora_anim.SkeletonPose.new(skel)
+    let packer = pora_anim.AnimPalettePacker.new(64u32)
+    let out_bones = Vec.filled<pora_rhi.BoneMatGpu>(64u64, pora_rhi.BoneMatGpu.identity())
+
+    for step_i in 0..24u64 {
+        if tape.pick(4u64) == 0u64 {
+            let next_clip = match tape.pick(5u64) {
+                0u64 => pora_anim.AnimClipKind.Idle
+                1u64 => pora_anim.AnimClipKind.Walk
+                2u64 => pora_anim.AnimClipKind.Dash
+                3u64 => pora_anim.AnimClipKind.Attack
+                _ => pora_anim.AnimClipKind.HitReact
+            }
+            let xfade = 0.03f32 + tape.pick(20u64).to_f32() * 0.01f32
+            sm.transition_to(next_clip, xfade)
+        }
+        if tape.pick(5u64) == 0u64 {
+            sm.trigger_recoil(tape.pick(10u64).to_f32() * 0.1f32)
+        }
+        let dt = (8u64 + tape.pick(25u64)).to_f32() * 0.001f32
+        let spd = tape.pick(70u64).to_f32() * 0.1f32
+        sm.advance(dt, spd, 6.0f32)
+
+        let wx = (tape.pick(400u64).to_i64() - 200).to_f32() * 0.1f32
+        let wz = (tape.pick(400u64).to_i64() - 200).to_f32() * 0.1f32
+        let wy = pora_anim.courtyard_ground_height(wx, wz)
+        let yaw = (tape.pick(628u64).to_i64() - 314).to_f32() * 0.01f32
+        let mode = if (step_i & 1u64) == 0u64 { pora_anim.SkinMode.DualQuat } else { pora_anim.SkinMode.LinearBlendMatrix }
+
+        pora_anim.evaluate_actor_pose(
+            skel,
+            sm,
+            pora_math.Vec3.new(wx, wy, wz),
+            yaw,
+            true,
+            mode,
+            mut pose,
+            mut scratch,
+        )
+
+        packer.reset()
+        let off = packer.pack_pose(skel, pose, true, mut out_bones.slice_mut(0u64, 64u64))
+        assert off == .Some(0u32)
+        assert packer.bone_count() == skel.joint_count
+
+        for j in 0..skel.joint_count.to_u64() {
+            let r0 = std.simd.f32x4.to_array(out_bones[j].row0)
+            let r1 = std.simd.f32x4.to_array(out_bones[j].row1)
+            let r2 = std.simd.f32x4.to_array(out_bones[j].row2)
+            for k in 0u64..4u64 {
+                assert std.f32.is_finite(r0[k]) && std.f32.abs(r0[k]) < 25.0f32
+                assert std.f32.is_finite(r1[k]) && std.f32.abs(r1[k]) < 25.0f32
+                assert std.f32.is_finite(r2[k]) && std.f32.abs(r2[k]) < 25.0f32
+            }
+            let det = pora_anim.bone_mat_det3x3(out_bones[j])
+            assert std.f32.is_finite(det) && det > 0.5f32 && det < 1.5f32
+        }
+    }
+
+    // Cross-package check: verify cooked skin weights for this archetype index strictly `< skel.joint_count`!
+    let (_, _, skin_w) = pora_assets.cook_asset_with_scale_and_skin(mesh_id)
+    assert skin_w.len() > 0u64
+    let sample_step = std.num.max(1u64, skin_w.len() / 32u64)
+    let vi: u64 = 0u64
+    while vi < skin_w.len() {
+        let sw = skin_w[vi]
+        let w = std.simd.f32x4.to_array(sw.weights)
+        assert sw.j0 < skel.joint_count && sw.j1 < skel.joint_count && sw.j2 < skel.joint_count && sw.j3 < skel.joint_count
+        assert std.f32.abs((w[0] + w[1] + w[2] + w[3]) - 1.0f32) < 1.0e-4f32
+        vi += sample_step
+    }
+}
