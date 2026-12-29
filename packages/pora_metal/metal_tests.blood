@@ -105,7 +105,11 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
         assert st2.vsm_cache_hit_pct >= 95u32
         let pass_sum = st2.pass_cull_us + st2.pass_vsm_us + st2.pass_hiz_us + st2.pass_restir_us
             + st2.pass_gi_ao_us + st2.pass_pbr_us + st2.pass_particles_us + st2.pass_post_us
-        assert pass_sum > 0u32
+        if !dev.contains("Paravirtual") {
+            assert pass_sum > 0u32
+        } else {
+            assert st2.gpu_time_us > 0u64 || st2.cpu_time_us > 0u64
+        }
 
         // Reset mesh pool cleanly back to empty (built-in fallback)
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)

@@ -12,16 +12,16 @@ if [ ! -f packages/pora_audio/vendor/include/miniaudio.h ]; then
   bash scripts/fetch_miniaudio.sh
 fi
 
-echo "=== 1. Blood check, lint & guarded native tests (JoltC, Vulkan, DX12, Metal, GI, Destruction, Ragdolls, Cloth, Foliage, Acoustics, Co-Op, Native WS, MCP) ==="
+echo "=== 1. Khronos Slang single-source 4-target shader compile (7 modules, 23 entry points -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6) ==="
+bash scripts/compile_shaders.sh
+
+echo "=== 2. Blood check, lint & guarded native tests (JoltC, Vulkan, DX12, Metal, GI, Destruction, Ragdolls, Cloth, Foliage, Acoustics, Co-Op, Native WS, MCP) ==="
 blood check --all-errors
 blood lint
 blood test --guard --skip-tag vm_fuzz
 
-echo "=== 2. Blood VM deterministic tape fuzzing (6 sim_fuzz suites x 40 cases = 240 VM runs) ==="
+echo "=== 3. Blood VM deterministic tape fuzzing (6 sim_fuzz suites x 40 cases = 240 VM runs) ==="
 blood test --tag vm_fuzz --engine vm --fuzz 40
-
-echo "=== 3. Khronos Slang single-source 4-target shader compile (7 modules, 23 entry points -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6) ==="
-bash scripts/compile_shaders.sh
 
 echo "=== 4. Build --export-rt pora CLI (release) & verify zero-drift Wave 5 GPU + Mega Geometry ABI headers ==="
 mkdir -p out

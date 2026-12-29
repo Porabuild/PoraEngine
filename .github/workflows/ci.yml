@@ -40,6 +40,16 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
+      - name: Compile Wave 5 Slang shaders (7 modules, 23 entry points -> SPIR-V 1.6, MSL, WGSL, HLSL SM 6.6)
+        shell: bash
+        run: |
+          mkdir -p out
+          bash scripts/compile_shaders.sh
+          for mod in mega_geometry vsm_shadow hiz_downsample arena_pbr radiance_cascades_gi post_agx_bloom gpu_particles; do
+            test -s "out/shaders/${mod}.spv"
+            test -s "out/shaders/${mod}.slang.metal"
+            test -s "out/shaders/${mod}.slang.wgsl"
+          done
       - name: Blood check, lint, and guarded tests (incl. JoltC, Vulkan, DX12, Metal, GI, Destruction, Ragdolls, Cloth, Foliage, Acoustics, Co-Op, Native WS, MCP)
         shell: bash
         run: |
@@ -51,16 +61,9 @@ jobs:
         shell: bash
         run: |
           blood test --tag vm_fuzz --engine vm --fuzz 40
-      - name: Wave 5 Slang 4-target compile (7 modules, 23 entry points), --export-rt build, 14-tool MCP streaming, WASM32 (<=256 KB) & 8-pass 1080p render
+      - name: Wave 5 --export-rt build, 14-tool MCP streaming, WASM32 (<=256 KB) & 8-pass 1080p render
         shell: bash
         run: |
-          mkdir -p out
-          bash scripts/compile_shaders.sh
-          for mod in mega_geometry vsm_shadow hiz_downsample arena_pbr radiance_cascades_gi post_agx_bloom gpu_particles; do
-            test -s "out/shaders/${mod}.spv"
-            test -s "out/shaders/${mod}.slang.metal"
-            test -s "out/shaders/${mod}.slang.wgsl"
-          done
           blood build pora_cli.main --export-rt --release -o out/pora
           ./out/pora emit-abi shaders
           cmp -s shaders/pora_abi_gen.h packages/pora_vulkan/linux/pora_abi_gen.h
