@@ -1,0 +1,285 @@
+/// Wave 9 Action-RPG Deterministic Loot, Inventory, Gear Swap & Salvage (`packages/pora_rpg/rpg_loot.blood`).
+/// 100% Pure Blood (`caps: []`), zero heap allocations, ZERO `@derive(Show)`, ZERO `std.json`,
+/// ZERO human-readable display strings (display names live strictly in JS/HTML & native `pora_cli`).
+namespace pora_rpg
+
+/// Numeric affix kind codes (`0..7`, zero display strings).
+pub const AFFIX_STR: u8 = 0u8
+pub const AFFIX_DEX: u8 = 1u8
+pub const AFFIX_INT: u8 = 2u8
+pub const AFFIX_VIT: u8 = 3u8
+pub const AFFIX_POWER: u8 = 4u8
+pub const AFFIX_MAX_HP: u8 = 5u8
+pub const AFFIX_CRIT_PCT: u8 = 6u8
+pub const AFFIX_MOVE_SPD_PCT: u8 = 7u8
+
+pub const LOOT_PICKUP_RADIUS_M: f32 = 2.6f32
+
+@overflow(wrap)
+pub fn arpg_xorshift64(state: u64) -> u64 {
+    let x = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+pub fn arpg_rng_unit(mut s: CoopArpgState) -> f32 {
+    let nxt = arpg_xorshift64(s.rng_state)
+    s.rng_state = nxt
+    ((nxt >> 40u64) & 0x00FF_FFFFu64).to_f32() / 16777216.0f32
+}
+
+pub fn arpg_rng_u32(mut s: CoopArpgState, bound: u32) -> u32 {
+    let nxt = arpg_xorshift64(s.rng_state)
+    s.rng_state = nxt
+    if bound <= 1u32 { 0u32 } else { (nxt % bound.to_u64()).to_u32() }
+}
+
+/// Finds a guaranteed walkable `(x, z)` near `(target_x, target_z)` via deterministic spiral probe.
+pub fn find_walkable_near(biome_id: u32, target_x: f32, target_z: f32) -> (f32, f32) {
+    let cx = if std.f32.is_finite(target_x) {
+        std.f32.clamp(target_x, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
+    } else { 0.0f32 }
+    let cz = if std.f32.is_finite(target_z) {
+        std.f32.clamp(target_z, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
+    } else { 0.0f32 }
+    if pora_math.terrain_is_walkable(biome_id, cx, cz) {
+        return (cx, cz)
+    }
+    let radii: [f32; 4] = [2.5f32, 5.5f32, 9.5f32, 15.0f32]
+    for ri in 0..4u64 {
+        let rad = radii[ri]
+        for ai in 0..8u32 {
+            let ang = ai.to_f32() * (std.f32.TAU / 8.0f32)
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let px = std.f32.clamp(cx + cs * rad, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
+            let pz = std.f32.clamp(cz + sn * rad, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
+            if pora_math.terrain_is_walkable(biome_id, px, pz) {
+                return (px, pz)
+            }
+        }
+    }
+    (0.0f32, 0.0f32)
+}
+
+/// Generates a deterministic `ArpgItem` (`visual_tier == rarity` invariant strictly enforced).
+pub fn roll_loot_item(
+    mut s: CoopArpgState,
+    item_level_in: u8,
+    min_rarity_in: u8,
+    forced_slot: u8,
+) -> ArpgItem {
+    let ilvl: u8 = if item_level_in < 1u8 { 1u8 } else if item_level_in > 30u8 { 30u8 } else { item_level_in }
+    let min_rar: u8 = if min_rarity_in > 3u8 { 3u8 } else { min_rarity_in }
+
+    let rar_roll = arpg_rng_u32(mut s, 100u32)
+    let rarity: u8 = if rar_roll >= 95u32 { 3u8 }
+        else if rar_roll >= 82u32 { 2u8 }
+        else if rar_roll >= 55u32 { 1u8 }
+        else { 0u8 }
+    if rarity < min_rar { rarity = min_rar }
+
+    let slot: u8 = if forced_slot < 6u8 { forced_slot } else { arpg_rng_u32(mut s, 6u32).to_u8() }
+    let wk: u8 = if slot == 0u8 { arpg_rng_u32(mut s, 4u32).to_u8() } else { 0u8 }
+
+    let aff_a: u8 = arpg_rng_u32(mut s, 8u32).to_u8()
+    let aff_b: u8 = (aff_a + 1u8 + arpg_rng_u32(mut s, 7u32).to_u8()) & 7u8
+    let base_val = (1u32 + (ilvl.to_u32() / 3u32) + rarity.to_u32() * 2u32 + arpg_rng_u32(mut s, 3u32))
+    let val_a: u8 = std.num.min(base_val, 250u32).to_u8()
+    let val_b: u8 = if rarity == 0u8 { 0u8 } else { std.num.min(1u32 + (base_val * 3u32) / 4u32, 250u32).to_u8() }
+
+    let power_u32 = 14u32 + ilvl.to_u32() * 3u32 + rarity.to_u32() * 11u32 + arpg_rng_u32(mut s, 9u32)
+    let id = s.next_item_id
+    let nxt_id = if id >= 65534u16 { 16u16 } else { id + 1u16 }
+    s.next_item_id = nxt_id
+
+    ArpgItem {
+        id: if id == 0u16 { 16u16 } else { id },
+        power: std.num.min(power_u32, 65000u32).to_u16(),
+        slot,
+        weapon_kind: wk,
+        rarity,
+        item_level: ilvl,
+        affix_a: aff_a,
+        affix_b: aff_b,
+        val_a,
+        val_b,
+        visual_tier: rarity,
+        flags: 0u8,
+        pad0: 0u16,
+    }
+}
+
+/// Drops `item` onto the terrain at `(x, z)`. When `loot[32]` is full, evicts the oldest Common
+/// first (or the oldest item whose rarity `<= item.rarity` so Legendaries are preserved).
+pub fn spawn_ground_loot(mut s: CoopArpgState, x: f32, z: f32, item: ArpgItem) -> bool {
+    if item.is_empty() { return false }
+    let grounded = item
+    grounded.visual_tier = if grounded.rarity > 3u8 { 3u8 } else { grounded.rarity }
+
+    let (gx, gz) = find_walkable_near(s.active_biome, x, z)
+    let gy = pora_math.terrain_height(s.active_biome, gx, gz)
+
+    // 1. Prefer first inactive slot
+    for i in 0..32u64 {
+        if !s.loot[i].active {
+            s.loot[i] = GroundLoot { active: true, x: gx, y: gy, z: gz, age_s: 0.0f32, item: grounded }
+            return true
+        }
+    }
+
+    // 2. Full: evict oldest Common first
+    let victim: u64 = 99u64
+    let oldest_age = -1.0f32
+    for i in 0..32u64 {
+        if s.loot[i].item.rarity == 0u8 && s.loot[i].age_s > oldest_age {
+            oldest_age = s.loot[i].age_s
+            victim = i
+        }
+    }
+
+    // 3. No Common found: evict oldest item with rarity <= incoming rarity
+    if victim >= 32u64 {
+        let worst_rar: u8 = grounded.rarity + 1u8
+        let worst_age = -1.0f32
+        for i in 0..32u64 {
+            let r = s.loot[i].item.rarity
+            if r <= grounded.rarity {
+                if r < worst_rar || (r == worst_rar && s.loot[i].age_s > worst_age) {
+                    worst_rar = r
+                    worst_age = s.loot[i].age_s
+                    victim = i
+                }
+            }
+        }
+    }
+
+    if victim < 32u64 {
+        s.loot[victim] = GroundLoot { active: true, x: gx, y: gy, z: gz, age_s: 0.0f32, item: grounded }
+        true
+    } else {
+        false
+    }
+}
+
+/// Seeds 2 immediate nearby ground loot relics (Rare & Epic) grounded on `terrain_height`
+/// so colored rarity loot beams are immediately inspectable, pickable & equippable at camp.
+pub fn seed_initial_ground_loot(mut s: CoopArpgState) {
+    let rare_armor = roll_loot_item(mut s, 2u8, 1u8, 2u8) // Guaranteed Rare+ Chest Armor
+    rare_armor.rarity = 1u8
+    rare_armor.visual_tier = 1u8
+    rare_armor.power = 28u16
+    let _ = spawn_ground_loot(mut s, 3.2f32, 1.8f32, rare_armor)
+
+    let epic_weapon = roll_loot_item(mut s, 3u8, 2u8, 0u8) // Guaranteed Epic+ Weapon
+    epic_weapon.rarity = 2u8
+    epic_weapon.visual_tier = 2u8
+    epic_weapon.power = 42u16
+    let _ = spawn_ground_loot(mut s, -3.4f32, 1.6f32, epic_weapon)
+}
+
+/// Finds first empty inventory slot (`0..15`), returning `99` if full.
+pub fn hero_first_empty_inv(s: CoopArpgState, hi: u64) -> u64 {
+    for i in 0..16u64 {
+        if s.heroes[hi].inv[i].is_empty() { return i }
+    }
+    99u64
+}
+
+/// Picks up the nearest active ground loot relic within `LOOT_PICKUP_RADIUS_M` into first empty `inv[0..15]`.
+pub fn pickup_nearest_loot(mut s: CoopArpgState, hi: u64) -> bool {
+    if hi >= 4u64 || !s.heroes[hi].active || s.heroes[hi].downed { return false }
+    let inv_slot = hero_first_empty_inv(s, hi)
+    if inv_slot >= 16u64 { return false }
+
+    let hx = s.heroes[hi].x
+    let hz = s.heroes[hi].z
+    let max_d2 = LOOT_PICKUP_RADIUS_M * LOOT_PICKUP_RADIUS_M
+    let best_i: u64 = 99u64
+    let best_d2 = max_d2 + 0.001f32
+
+    for i in 0..32u64 {
+        if !s.loot[i].active { continue }
+        let dx = s.loot[i].x - hx
+        let dz = s.loot[i].z - hz
+        let d2 = dx * dx + dz * dz
+        if d2 <= max_d2 && d2 < best_d2 {
+            best_d2 = d2
+            best_i = i
+        }
+    }
+
+    if best_i >= 32u64 { return false }
+    s.heroes[hi].inv[inv_slot] = s.loot[best_i].item
+    s.loot[best_i] = GroundLoot.empty()
+    true
+}
+
+/// Swaps `inv[inv_slot]` <-> `equip[item.slot]` with strict item conservation (zero dupe/loss!).
+pub fn equip_inv_slot(mut s: CoopArpgState, hi: u64, inv_slot: u8) -> bool {
+    if hi >= 4u64 || inv_slot >= 16u8 { return false }
+    let is_u = inv_slot.to_u64()
+    let it = s.heroes[hi].inv[is_u]
+    if it.is_empty() || it.slot >= 6u8 { return false }
+    let gs_u = it.slot.to_u64()
+    let prev = s.heroes[hi].equip[gs_u]
+    s.heroes[hi].equip[gs_u] = it
+    s.heroes[hi].inv[is_u] = prev
+    recalc_hero_stats(mut s, hi)
+    true
+}
+
+/// Unequips `equip[gear_slot]` into the first empty `inv[0..15]`. Fails safely if inventory is full.
+pub fn unequip_gear_slot(mut s: CoopArpgState, hi: u64, gear_slot: u8) -> bool {
+    if hi >= 4u64 || gear_slot >= 6u8 { return false }
+    let gs_u = gear_slot.to_u64()
+    let it = s.heroes[hi].equip[gs_u]
+    if it.is_empty() { return false }
+    let dst = hero_first_empty_inv(s, hi)
+    if dst >= 16u64 { return false }
+    s.heroes[hi].inv[dst] = it
+    s.heroes[hi].equip[gs_u] = ArpgItem.empty()
+    recalc_hero_stats(mut s, hi)
+    true
+}
+
+/// Salvages `inv[inv_slot]`, granting deterministic XP, Mana restoration, and Vitality Flask charge progress.
+pub fn salvage_inv_slot(mut s: CoopArpgState, hi: u64, inv_slot: u8) -> bool {
+    if hi >= 4u64 || inv_slot >= 16u8 { return false }
+    let is_u = inv_slot.to_u64()
+    let it = s.heroes[hi].inv[is_u]
+    if it.is_empty() { return false }
+
+    let rar = if it.rarity > 3u8 { 3u8 } else { it.rarity }
+    let xp_gain = 15u32 + rar.to_u32() * 25u32 + it.item_level.to_u32() * 4u32
+    let mana_gain = 15.0f32 + rar.to_f32() * 12.0f32
+    let flask_pts: u8 = if rar >= 2u8 { 2u8 } else { 1u8 }
+
+    s.heroes[hi].inv[is_u] = ArpgItem.empty()
+    s.heroes[hi].mana = std.f32.min(s.heroes[hi].max_mana, s.heroes[hi].mana + mana_gain)
+    let max_f = hero_max_flask_charges(s.heroes[hi])
+    let acc = s.heroes[hi].flask_kills_acc + flask_pts
+    while acc >= 5u8 {
+        acc = acc - 5u8
+        if s.heroes[hi].flask_charges < max_f {
+            s.heroes[hi].flask_charges += 1u8
+        }
+    }
+    s.heroes[hi].flask_kills_acc = acc
+    grant_hero_xp(mut s, hi, xp_gain)
+    true
+}
+
+/// Counts total non-empty items currently owned by hero `hi` across `equip[0..6]` and `inv[0..16]`.
+pub fn hero_total_item_count(s: CoopArpgState, hi: u64) -> u32 {
+    if hi >= 4u64 { return 0u32 }
+    let n: u32 = 0u32
+    for i in 0..6u64 {
+        if !s.heroes[hi].equip[i].is_empty() { n += 1u32 }
+    }
+    for i in 0..16u64 {
+        if !s.heroes[hi].inv[i].is_empty() { n += 1u32 }
+    }
+    n
+}

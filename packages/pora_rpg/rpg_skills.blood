@@ -1,0 +1,619 @@
+/// Wave 9 Action-RPG Combat Skills, 12-Node Skill Tree, XP/Leveling & Derived Stats (`packages/pora_rpg/rpg_skills.blood`).
+/// 100% Pure Blood (`caps: []`), zero heap allocations, ZERO `@derive(Show)`, ZERO `std.json`,
+/// ZERO human-readable display strings.
+namespace pora_rpg
+
+// Motion Matching Action Tags (mirrors `pora_rhi.ACTION_TAG_*` 1:1 without coupling `pora_rpg -> pora_rhi`)
+pub const ACTION_TAG_LOCOMOTION: u8 = 0u8
+pub const ACTION_TAG_DODGE: u8 = 1u8
+pub const ACTION_TAG_COMBO_1: u8 = 2u8
+pub const ACTION_TAG_COMBO_2: u8 = 3u8
+pub const ACTION_TAG_COMBO_3: u8 = 4u8
+pub const ACTION_TAG_HEAVY_RMB: u8 = 5u8
+pub const ACTION_TAG_SKILL_DASH: u8 = 6u8
+pub const ACTION_TAG_SKILL_FROST_NOVA: u8 = 7u8
+pub const ACTION_TAG_SKILL_METEOR: u8 = 8u8
+pub const ACTION_TAG_SKILL_WARCRY: u8 = 9u8
+pub const ACTION_TAG_HIT_FLINCH: u8 = 10u8
+pub const ACTION_TAG_REVIVE: u8 = 11u8
+pub const ACTION_TAG_DEATH: u8 = 12u8
+
+// Spell Hazard Flag Bits
+pub const HAZARD_FLAG_HOSTILE: u8 = 1u8
+pub const HAZARD_FLAG_BURST_DONE: u8 = 2u8
+
+// 12-Node Branching Skill Tree Layout (3 branches × 4 tiers, bit index `0..11`):
+//   Vanguard (0..3):  0=+25 HP/+10% DR | 1=+18% Melee Dmg | 2=+1 Flask/+15% Shield | 3=+35% Warcry Shield & Dmg
+//   Shadow   (4..7):  4=+10% Move Spd  | 5=+10% Crit/+20% CritDmg | 6=-30% Dash CD/+50% Echo | 7=+3.5 Mana/hit + Burn
+//   Arcanist (8..11): 8=+28 Mana/+25% Regen | 9=+18% Spell Pwr | 10=+1 Flask/+30% Nova R | 11=+45% Meteor Burn/-25% CD
+pub const NODE_VAN_VITALITY: u8 = 0u8
+pub const NODE_VAN_BRUTALITY: u8 = 1u8
+pub const NODE_VAN_FLASK: u8 = 2u8
+pub const NODE_VAN_AEGIS_CAP: u8 = 3u8
+pub const NODE_SHD_SWIFT: u8 = 4u8
+pub const NODE_SHD_LETHALITY: u8 = 5u8
+pub const NODE_SHD_ECHO: u8 = 6u8
+pub const NODE_SHD_SIPHON_CAP: u8 = 7u8
+pub const NODE_ARC_RESERVE: u8 = 8u8
+pub const NODE_ARC_SURGE: u8 = 9u8
+pub const NODE_ARC_GLACIAL: u8 = 10u8
+pub const NODE_ARC_METEOR_CAP: u8 = 11u8
+
+@inline pub fn has_skill_node(mask: u16, node: u8) -> bool {
+    if node >= 12u8 { false } else { (mask & (1u16 << node.to_u16())) != 0u16 }
+}
+
+pub fn can_unlock_skill_node(h: HeroArpgState, node: u8) -> bool {
+    if node >= 12u8 || h.skill_points == 0u16 { return false }
+    if has_skill_node(h.skill_nodes_mask, node) { return false }
+    let tier = node & 3u8
+    if tier > 0u8 && !has_skill_node(h.skill_nodes_mask, node - 1u8) { return false }
+    true
+}
+
+pub fn hero_max_flask_charges(h: HeroArpgState) -> u8 {
+    if has_skill_node(h.skill_nodes_mask, NODE_VAN_FLASK) || has_skill_node(h.skill_nodes_mask, NODE_ARC_GLACIAL) {
+        4u8
+    } else {
+        3u8
+    }
+}
+
+/// Aggregates total item affix bonuses across `equip[0..6]`:
+/// returns `(str, dex, int, vit, power, max_hp, crit_pct, move_spd_pct)`.
+pub fn hero_gear_bonuses(h: HeroArpgState) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    let b_str = 0.0f32
+    let b_dex = 0.0f32
+    let b_int = 0.0f32
+    let b_vit = 0.0f32
+    let b_pow = 0.0f32
+    let b_hp = 0.0f32
+    let b_crit = 0.0f32
+    let b_spd = 0.0f32
+
+    for si in 0..6u64 {
+        let it = h.equip[si]
+        if it.is_empty() { continue }
+        b_pow = b_pow + it.power.to_f32()
+        for k in 0..2u32 {
+            let af = if k == 0u32 { it.affix_a } else { it.affix_b }
+            let va = if k == 0u32 { it.val_a.to_f32() } else { it.val_b.to_f32() }
+            if va <= 0.0f32 { continue }
+            if af == AFFIX_STR { b_str = b_str + va }
+            else if af == AFFIX_DEX { b_dex = b_dex + va }
+            else if af == AFFIX_INT { b_int = b_int + va }
+            else if af == AFFIX_VIT { b_vit = b_vit + va }
+            else if af == AFFIX_POWER { b_pow = b_pow + va * 1.5f32 }
+            else if af == AFFIX_MAX_HP { b_hp = b_hp + va * 5.0f32 }
+            else if af == AFFIX_CRIT_PCT { b_crit = b_crit + va * 0.01f32 }
+            else if af == AFFIX_MOVE_SPD_PCT { b_spd = b_spd + va * 0.01f32 }
+        }
+    }
+    (b_str, b_dex, b_int, b_vit, b_pow, b_hp, b_crit, b_spd)
+}
+
+pub fn hero_melee_power(h: HeroArpgState) -> f32 {
+    let (bs, bd, _, _, bp, _, _, _) = hero_gear_bonuses(h)
+    let raw = 14.0f32 + bp * 0.85f32 + (h.stat_str.to_f32() + bs) * 1.45f32 + (h.stat_dex.to_f32() + bd) * 0.55f32
+    let mult = 1.0f32
+    if has_skill_node(h.skill_nodes_mask, NODE_VAN_BRUTALITY) { mult = mult * 1.18f32 }
+    if h.shield_timer > 0.0f32 && has_skill_node(h.skill_nodes_mask, NODE_VAN_AEGIS_CAP) { mult = mult * 1.25f32 }
+    raw * mult
+}
+
+pub fn hero_spell_power(h: HeroArpgState) -> f32 {
+    let (_, _, bi, _, bp, _, _, _) = hero_gear_bonuses(h)
+    let raw = 16.0f32 + bp * 0.80f32 + (h.stat_int.to_f32() + bi) * 1.85f32
+    let mult = if has_skill_node(h.skill_nodes_mask, NODE_ARC_SURGE) { 1.18f32 } else { 1.0f32 }
+    if h.shield_timer > 0.0f32 && has_skill_node(h.skill_nodes_mask, NODE_VAN_AEGIS_CAP) { mult = mult * 1.25f32 }
+    raw * mult
+}
+
+pub fn hero_crit_chance(h: HeroArpgState) -> f32 {
+    let (_, bd, _, _, _, _, bc, _) = hero_gear_bonuses(h)
+    let base = 0.08f32 + (h.stat_dex.to_f32() + bd) * 0.004f32 + bc
+    if h.weapon_kind() == WEAPON_TWIN_DAGGERS { base = base + 0.14f32 }
+    if has_skill_node(h.skill_nodes_mask, NODE_SHD_LETHALITY) { base = base + 0.10f32 }
+    std.f32.clamp(base, 0.05f32, 0.75f32)
+}
+
+pub fn hero_crit_mult(h: HeroArpgState) -> f32 {
+    if has_skill_node(h.skill_nodes_mask, NODE_SHD_LETHALITY) { 1.85f32 } else { 1.65f32 }
+}
+
+pub fn hero_move_speed(h: HeroArpgState) -> f32 {
+    let (_, bd, _, _, _, _, _, bspd) = hero_gear_bonuses(h)
+    let mult = 1.0f32 + std.f32.min(0.45f32, bspd + (bd + h.stat_dex.to_f32() - 10.0f32) * 0.004f32)
+    if has_skill_node(h.skill_nodes_mask, NODE_SHD_SWIFT) { mult = mult * 1.10f32 }
+    if h.weapon_kind() == WEAPON_TWIN_DAGGERS { mult = mult * 1.08f32 }
+    std.f32.clamp(6.8f32 * mult, 5.0f32, 11.2f32)
+}
+
+pub fn hero_damage_reduction(h: HeroArpgState) -> f32 {
+    let (_, _, _, bv, _, _, _, _) = hero_gear_bonuses(h)
+    let dr = (h.stat_vit.to_f32() + bv - 10.0f32) * 0.006f32 + h.armor_visual_tier().to_f32() * 0.05f32
+    if has_skill_node(h.skill_nodes_mask, NODE_VAN_VITALITY) { dr = dr + 0.10f32 }
+    std.f32.clamp(dr, 0.0f32, 0.55f32)
+}
+
+pub fn recalc_hero_stats(mut s: CoopArpgState, hi: u64) {
+    if hi >= 4u64 { return }
+    let (_, _, bi, bv, _, bhp, _, _) = hero_gear_bonuses(s.heroes[hi])
+    let lvl_bonus = (s.heroes[hi].level.to_f32() - 1.0f32)
+    let new_max_hp = 70.0f32 + (s.heroes[hi].stat_vit.to_f32() + bv) * 8.0f32 + lvl_bonus * 12.0f32 + bhp
+    if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_VAN_VITALITY) {
+        new_max_hp = new_max_hp + 25.0f32
+    }
+    let new_max_mana = 60.0f32 + (s.heroes[hi].stat_int.to_f32() + bi) * 4.0f32 + lvl_bonus * 5.0f32
+    if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_ARC_RESERVE) {
+        new_max_mana = new_max_mana + 28.0f32
+    }
+    let old_max_hp = s.heroes[hi].max_hp
+    s.heroes[hi].max_hp = std.f32.max(80.0f32, new_max_hp)
+    s.heroes[hi].max_mana = std.f32.max(50.0f32, new_max_mana)
+    if s.heroes[hi].alive && !s.heroes[hi].downed && s.heroes[hi].max_hp > old_max_hp {
+        s.heroes[hi].hp = s.heroes[hi].hp + (s.heroes[hi].max_hp - old_max_hp)
+    }
+    s.heroes[hi].hp = std.f32.clamp(s.heroes[hi].hp, 0.0f32, s.heroes[hi].max_hp)
+    s.heroes[hi].mana = std.f32.clamp(s.heroes[hi].mana, 0.0f32, s.heroes[hi].max_mana)
+}
+
+pub fn alloc_stat_point(mut s: CoopArpgState, hi: u64, stat_kind: u8) -> bool {
+    if hi >= 4u64 || stat_kind >= 4u8 || s.heroes[hi].stat_points == 0u16 { return false }
+    s.heroes[hi].stat_points -= 1u16
+    if stat_kind == 0u8 { s.heroes[hi].stat_str += 1u16 }
+    else if stat_kind == 1u8 { s.heroes[hi].stat_dex += 1u16 }
+    else if stat_kind == 2u8 { s.heroes[hi].stat_int += 1u16 }
+    else { s.heroes[hi].stat_vit += 1u16 }
+    recalc_hero_stats(mut s, hi)
+    true
+}
+
+pub fn unlock_skill_node(mut s: CoopArpgState, hi: u64, node: u8) -> bool {
+    if hi >= 4u64 || !can_unlock_skill_node(s.heroes[hi], node) { return false }
+    s.heroes[hi].skill_points -= 1u16
+    s.heroes[hi].skill_nodes_mask = s.heroes[hi].skill_nodes_mask | (1u16 << node.to_u16())
+    recalc_hero_stats(mut s, hi)
+    if node == NODE_VAN_FLASK || node == NODE_ARC_GLACIAL {
+        let mf = hero_max_flask_charges(s.heroes[hi])
+        if s.heroes[hi].flask_charges < mf { s.heroes[hi].flask_charges = mf }
+    }
+    true
+}
+
+pub fn xp_needed_for_level(level: u16) -> u32 {
+    let lm = if level > 1u16 { level.to_u32() - 1u32 } else { 0u32 }
+    100u32 + lm * 65u32 + lm * lm * 8u32
+}
+
+pub fn grant_hero_xp(mut s: CoopArpgState, hi: u64, xp_amount: u32) {
+    if hi >= 4u64 || !s.heroes[hi].active || xp_amount == 0u32 { return }
+    if s.heroes[hi].level >= MAX_HERO_LEVEL.to_u16() {
+        s.heroes[hi].xp = s.heroes[hi].xp_next
+        return
+    }
+    s.heroes[hi].xp = s.heroes[hi].xp + xp_amount
+    while s.heroes[hi].level < MAX_HERO_LEVEL.to_u16() && s.heroes[hi].xp >= s.heroes[hi].xp_next {
+        s.heroes[hi].xp = s.heroes[hi].xp - s.heroes[hi].xp_next
+        s.heroes[hi].level += 1u16
+        s.heroes[hi].stat_points += 3u16
+        s.heroes[hi].skill_points += 1u16
+        s.heroes[hi].xp_next = xp_needed_for_level(s.heroes[hi].level)
+        recalc_hero_stats(mut s, hi)
+        s.heroes[hi].hp = s.heroes[hi].max_hp
+        s.heroes[hi].mana = s.heroes[hi].max_mana
+        s.heroes[hi].downed = false
+        s.heroes[hi].alive = true
+    }
+    if s.heroes[hi].level >= MAX_HERO_LEVEL.to_u16() {
+        s.heroes[hi].xp = s.heroes[hi].xp_next
+    }
+}
+
+pub fn spawn_hazard(mut s: CoopArpgState, hz: SpellHazardState) {
+    for i in 0..32u64 {
+        if !s.hazards[i].active {
+            s.hazards[i] = hz
+            return
+        }
+    }
+    // Overwrite oldest non-boss hazard
+    let victim: u64 = 0u64
+    let lowest_frac = 2.0f32
+    for i in 0..32u64 {
+        if s.hazards[i].kind == HAZARD_BOSS_SLAM { continue }
+        let denom = std.f32.max(s.hazards[i].max_life, 0.05f32)
+        let frac = s.hazards[i].life / denom
+        if frac < lowest_frac {
+            lowest_frac = frac
+            victim = i
+        }
+    }
+    s.hazards[victim] = hz
+}
+
+pub fn use_vitality_flask(mut s: CoopArpgState, hi: u64) -> bool {
+    if hi >= 4u64 || !s.heroes[hi].active || s.heroes[hi].downed { return false }
+    if s.heroes[hi].flask_charges == 0u8 || s.heroes[hi].cd_flask > 0.0f32 { return false }
+    if s.heroes[hi].hp >= s.heroes[hi].max_hp - 0.5f32 { return false }
+    let pct = if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_VAN_FLASK) { 0.52f32 } else { 0.45f32 }
+    s.heroes[hi].hp = std.f32.min(s.heroes[hi].max_hp, s.heroes[hi].hp + s.heroes[hi].max_hp * pct)
+    s.heroes[hi].flask_charges -= 1u8
+    s.heroes[hi].cd_flask = 0.65f32
+    true
+}
+
+/// Computes deterministic melee/spell crit roll using `s.rng_state`.
+pub fn roll_damage_with_crit(mut s: CoopArpgState, hi: u64, base_dmg: f32) -> f32 {
+    let crit_c = hero_crit_chance(s.heroes[hi])
+    if arpg_rng_unit(mut s) < crit_c {
+        base_dmg * hero_crit_mult(s.heroes[hi])
+    } else {
+        base_dmg
+    }
+}
+
+/// Deals damage to enemy `ei` (returns `true` if killed) and applies optional chill/burn/knockback.
+pub fn damage_enemy(
+    mut s: CoopArpgState,
+    ei: u64,
+    attacker_hi: u64,
+    raw_dmg: f32,
+    chill_s: f32,
+    burn_s: f32,
+    kb_dx: f32,
+    kb_dz: f32,
+    kb_speed: f32,
+) -> bool {
+    if ei >= 48u64 || !s.enemies[ei].active || raw_dmg <= 0.0f32 { return false }
+    s.enemies[ei].hp = s.enemies[ei].hp - raw_dmg
+    s.enemies[ei].flash = 1.0f32
+    if chill_s > s.enemies[ei].chill_timer { s.enemies[ei].chill_timer = chill_s }
+    if burn_s > s.enemies[ei].burn_timer { s.enemies[ei].burn_timer = burn_s }
+    if !s.enemies[ei].is_boss && kb_speed > 0.0f32 {
+        let len2 = kb_dx * kb_dx + kb_dz * kb_dz
+        if len2 > 1.0e-5f32 {
+            let inv = 1.0f32 / std.f32.sqrt(len2)
+            s.enemies[ei].vx = s.enemies[ei].vx + kb_dx * inv * kb_speed
+            s.enemies[ei].vz = s.enemies[ei].vz + kb_dz * inv * kb_speed
+        }
+    }
+    if attacker_hi < 4u64 && has_skill_node(s.heroes[attacker_hi].skill_nodes_mask, NODE_SHD_SIPHON_CAP) {
+        s.heroes[attacker_hi].mana = std.f32.min(s.heroes[attacker_hi].max_mana, s.heroes[attacker_hi].mana + 3.5f32)
+        if s.enemies[ei].burn_timer < 1.5f32 { s.enemies[ei].burn_timer = 1.5f32 }
+    }
+    if s.enemies[ei].hp <= 0.0f32 {
+        let is_boss = s.enemies[ei].is_boss
+        let arch = s.enemies[ei].archetype
+        let ex = s.enemies[ei].x
+        let ez = s.enemies[ei].z
+        let killer_lvl = if attacker_hi < 4u64 { s.heroes[attacker_hi].level.to_u8() } else { 1u8 }
+        s.enemies[ei] = EnemyArpgState.empty()
+        s.total_kills += 1u32
+        if is_boss { s.boss_kills += 1u32 }
+
+        let xp_val = if is_boss { 250u32 }
+            else if arch == ENEMY_DREAD_RAVAGER { 50u32 }
+            else if arch == ENEMY_MIRE_WRAITH { 42u32 }
+            else { 28u32 }
+
+        if attacker_hi < 4u64 {
+            s.heroes[attacker_hi].kills += 1u32
+            let max_f = hero_max_flask_charges(s.heroes[attacker_hi])
+            let acc = s.heroes[attacker_hi].flask_kills_acc + 1u8
+            if acc >= 5u8 {
+                acc = acc - 5u8
+                if s.heroes[attacker_hi].flask_charges < max_f {
+                    s.heroes[attacker_hi].flask_charges += 1u8
+                }
+            }
+            s.heroes[attacker_hi].flask_kills_acc = acc
+            grant_hero_xp(mut s, attacker_hi, xp_val)
+        }
+        // Party XP share for active living nearby co-op allies
+        for ai in 0..4u64 {
+            if ai == attacker_hi || !s.heroes[ai].active || s.heroes[ai].downed { continue }
+            grant_hero_xp(mut s, ai, (xp_val * 3u32) / 4u32)
+        }
+
+        // Deterministic ground loot drop
+        if is_boss {
+            let boss_item = roll_loot_item(mut s, std.num.max(killer_lvl + 1u8, 3u8), 2u8, 255u8) // Guaranteed Epic/Legendary!
+            let _ = spawn_ground_loot(mut s, ex, ez, boss_item)
+            let bonus_item = roll_loot_item(mut s, killer_lvl, 1u8, 255u8)
+            let _ = spawn_ground_loot(mut s, ex + 1.8f32, ez - 1.2f32, bonus_item)
+        } else {
+            let drop_roll = arpg_rng_u32(mut s, 100u32)
+            let threshold = if arch == ENEMY_DREAD_RAVAGER { 55u32 } else { 42u32 }
+            if drop_roll < threshold {
+                let min_r: u8 = if arch == ENEMY_DREAD_RAVAGER && drop_roll < 18u32 { 1u8 } else { 0u8 }
+                let drop = roll_loot_item(mut s, killer_lvl, min_r, 255u8)
+                let _ = spawn_ground_loot(mut s, ex, ez, drop)
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Applies melee cone cleave damage in front of hero `hi` along `(dir_x, dir_z)`.
+pub fn melee_cone_hit(
+    mut s: CoopArpgState,
+    hi: u64,
+    dir_x: f32,
+    dir_z: f32,
+    range_m: f32,
+    cos_half_angle: f32,
+    dmg_mult: f32,
+    kb_speed: f32,
+) -> u32 {
+    let hx = s.heroes[hi].x
+    let hz = s.heroes[hi].z
+    let r2 = range_m * range_m
+    let base_dmg = hero_melee_power(s.heroes[hi]) * dmg_mult
+    let hits: u32 = 0u32
+
+    for ei in 0..48u64 {
+        if !s.enemies[ei].active { continue }
+        let dx = s.enemies[ei].x - hx
+        let dz = s.enemies[ei].z - hz
+        let d2 = dx * dx + dz * dz
+        let body_pad = if s.enemies[ei].is_boss { 1.6f32 } else { 0.65f32 }
+        let eff_r = range_m + body_pad
+        if d2 > eff_r * eff_r { continue }
+        if d2 > 0.04f32 {
+            let inv = 1.0f32 / std.f32.sqrt(d2)
+            let dot = (dx * inv) * dir_x + (dz * inv) * dir_z
+            if dot < cos_half_angle && d2 > (1.35f32 * 1.35f32) { continue }
+        }
+        let d = roll_damage_with_crit(mut s, hi, base_dmg)
+        let _ = damage_enemy(mut s, ei, hi, d, 0.0f32, 0.0f32, dx, dz, kb_speed)
+        hits += 1u32
+    }
+    let _ = r2
+    hits
+}
+
+/// Applies radial AoE damage around `(cx, cz)` for finishers / novas / slams.
+pub fn radial_enemy_hit(
+    mut s: CoopArpgState,
+    hi: u64,
+    cx: f32,
+    cz: f32,
+    radius_m: f32,
+    base_dmg: f32,
+    chill_s: f32,
+    burn_s: f32,
+    kb_speed: f32,
+) -> u32 {
+    let hits: u32 = 0u32
+    for ei in 0..48u64 {
+        if !s.enemies[ei].active { continue }
+        let dx = s.enemies[ei].x - cx
+        let dz = s.enemies[ei].z - cz
+        let body_pad = if s.enemies[ei].is_boss { 1.5f32 } else { 0.55f32 }
+        let eff = radius_m + body_pad
+        if dx * dx + dz * dz > eff * eff { continue }
+        let d = roll_damage_with_crit(mut s, hi, base_dmg)
+        let _ = damage_enemy(mut s, ei, hi, d, chill_s, burn_s, dx, dz, kb_speed)
+        hits += 1u32
+    }
+    hits
+}
+
+/// Executes weapon-specific LMB primary attack & 3-hit combo (`ACTION_TAG_COMBO_1..3`).
+pub fn perform_lmb_attack(mut s: CoopArpgState, hi: u64, aim_yaw: f32) {
+    let step = if s.heroes[hi].combo_timer > 0.0f32 { (s.heroes[hi].combo_step + 1u8) % 3u8 } else { 0u8 }
+    s.heroes[hi].combo_step = step
+    s.heroes[hi].combo_timer = 0.85f32
+    s.heroes[hi].yaw = aim_yaw
+    let (dx, dz) = std.f32.sin_cos(aim_yaw)
+    let wk = s.heroes[hi].weapon_kind()
+
+    s.heroes[hi].action_tag = if step == 0u8 { ACTION_TAG_COMBO_1 }
+        else if step == 1u8 { ACTION_TAG_COMBO_2 }
+        else { ACTION_TAG_COMBO_3 }
+
+    if wk == WEAPON_GREATSWORD {
+        // Broad 140° heavy cleave (cos 70° = 0.342), 3rd hit finisher shockwave!
+        let mult = if step == 2u8 { 1.55f32 } else { 1.05f32 }
+        s.heroes[hi].cd_lmb = if step == 2u8 { 0.46f32 } else { 0.36f32 }
+        s.heroes[hi].action_timer = 0.34f32
+        let _ = melee_cone_hit(mut s, hi, dx, dz, 3.8f32, 0.34f32, mult, if step == 2u8 { 9.0f32 } else { 4.0f32 })
+        if step == 2u8 {
+            let shock_x = s.heroes[hi].x + dx * 2.2f32
+            let shock_z = s.heroes[hi].z + dz * 2.2f32
+            let _ = radial_enemy_hit(mut s, hi, shock_x, shock_z, 3.4f32, hero_melee_power(s.heroes[hi]) * 0.65f32, 0.0f32, 0.0f32, 10.0f32)
+            spawn_hazard(mut s, SpellHazardState {
+                active: true, kind: HAZARD_WARCRY_WAVE, owner: hi.to_u8(), flags: HAZARD_FLAG_BURST_DONE,
+                x: shock_x, y: pora_math.terrain_height(s.active_biome, shock_x, shock_z), z: shock_z,
+                vx: 0.0f32, vz: 0.0f32, radius: 3.4f32, life: 0.25f32, max_life: 0.25f32, damage: 0.0f32,
+            })
+        }
+    } else if wk == WEAPON_TWIN_DAGGERS {
+        // Rapid twin strikes + built-in crit bonus
+        let mult = if step == 2u8 { 1.15f32 } else { 0.72f32 }
+        s.heroes[hi].cd_lmb = 0.19f32
+        s.heroes[hi].action_timer = 0.18f32
+        let _ = melee_cone_hit(mut s, hi, dx, dz, 2.75f32, 0.45f32, mult, 2.0f32)
+        let _ = melee_cone_hit(mut s, hi, dx, dz, 2.75f32, 0.45f32, mult * 0.70f32, 1.5f32)
+    } else if wk == WEAPON_WAR_HAMMER {
+        // Crushing blow + heavy stagger knockback
+        let mult = if step == 2u8 { 1.75f32 } else { 1.25f32 }
+        s.heroes[hi].cd_lmb = 0.48f32
+        s.heroes[hi].action_timer = 0.42f32
+        let _ = melee_cone_hit(mut s, hi, dx, dz, 3.4f32, 0.25f32, mult, 11.5f32)
+    } else {
+        // Arcane Staff: homing `HAZARD_ARCANE_BOLT` toward aim_yaw / aim_dist
+        let dmg = hero_spell_power(s.heroes[hi]) * (if step == 2u8 { 1.38f32 } else { 0.92f32 })
+        s.heroes[hi].cd_lmb = 0.28f32
+        s.heroes[hi].action_timer = 0.24f32
+        let bx = s.heroes[hi].x + dx * 0.9f32
+        let bz = s.heroes[hi].z + dz * 0.9f32
+        spawn_hazard(mut s, SpellHazardState {
+            active: true, kind: HAZARD_ARCANE_BOLT, owner: hi.to_u8(), flags: 0u8,
+            x: bx, y: pora_math.terrain_height(s.active_biome, bx, bz) + 1.15f32, z: bz,
+            vx: dx * 22.0f32, vz: dz * 22.0f32,
+            radius: 0.75f32, life: 1.45f32, max_life: 1.45f32, damage: dmg,
+        })
+    }
+}
+
+/// Executes weapon-tailored RMB heavy mana spender (`ACTION_TAG_HEAVY_RMB`).
+pub fn perform_rmb_heavy(mut s: CoopArpgState, hi: u64, aim_yaw: f32) -> bool {
+    let mana_cost = 18.0f32
+    if s.heroes[hi].cd_rmb > 0.0f32 || s.heroes[hi].mana < mana_cost { return false }
+    s.heroes[hi].mana = s.heroes[hi].mana - mana_cost
+    s.heroes[hi].cd_rmb = 1.65f32
+    s.heroes[hi].yaw = aim_yaw
+    s.heroes[hi].action_tag = ACTION_TAG_HEAVY_RMB
+    s.heroes[hi].action_timer = 0.48f32
+    let (dx, dz) = std.f32.sin_cos(aim_yaw)
+    let wk = s.heroes[hi].weapon_kind()
+
+    if wk == WEAPON_GREATSWORD {
+        // Spinning Rend 360° AoE cleave
+        let _ = radial_enemy_hit(mut s, hi, s.heroes[hi].x, s.heroes[hi].z, 4.4f32, hero_melee_power(s.heroes[hi]) * 1.95f32, 0.0f32, 0.0f32, 9.5f32)
+    } else if wk == WEAPON_TWIN_DAGGERS {
+        // Shadow Flurry rapid 3-strike burst
+        for _ in 0..3u32 {
+            let _ = melee_cone_hit(mut s, hi, dx, dz, 3.6f32, 0.25f32, 0.85f32, 4.0f32)
+        }
+    } else if wk == WEAPON_ARCANE_STAFF {
+        // Piercing `HAZARD_VOID_LANCE`
+        let bx = s.heroes[hi].x + dx * 1.0f32
+        let bz = s.heroes[hi].z + dz * 1.0f32
+        spawn_hazard(mut s, SpellHazardState {
+            active: true, kind: HAZARD_VOID_LANCE, owner: hi.to_u8(), flags: 0u8,
+            x: bx, y: pora_math.terrain_height(s.active_biome, bx, bz) + 1.15f32, z: bz,
+            vx: dx * 28.0f32, vz: dz * 28.0f32,
+            radius: 1.35f32, life: 1.10f32, max_life: 1.10f32,
+            damage: hero_spell_power(s.heroes[hi]) * 2.25f32,
+        })
+    } else {
+        // War Hammer Seismic Slam
+        let sx = s.heroes[hi].x + dx * 2.1f32
+        let sz = s.heroes[hi].z + dz * 2.1f32
+        let _ = radial_enemy_hit(mut s, hi, sx, sz, 4.8f32, hero_melee_power(s.heroes[hi]) * 2.15f32, 1.5f32, 0.0f32, 14.0f32)
+        spawn_hazard(mut s, SpellHazardState {
+            active: true, kind: HAZARD_WARCRY_WAVE, owner: hi.to_u8(), flags: HAZARD_FLAG_BURST_DONE,
+            x: sx, y: pora_math.terrain_height(s.active_biome, sx, sz), z: sz,
+            vx: 0.0f32, vz: 0.0f32, radius: 4.8f32, life: 0.35f32, max_life: 0.35f32, damage: 0.0f32,
+        })
+    }
+    true
+}
+
+/// Skill 1: Shadow Dash — invulnerable dash leaving `HAZARD_SHADOW_ECHO` wake.
+pub fn cast_skill_1_dash(mut s: CoopArpgState, hi: u64, dir_x: f32, dir_z: f32) -> bool {
+    if s.heroes[hi].cd_skill[0] > 0.0f32 { return false }
+    let cd = if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_SHD_ECHO) { 1.4f32 } else { 2.0f32 }
+    s.heroes[hi].cd_skill[0] = cd
+    s.heroes[hi].action_tag = ACTION_TAG_SKILL_DASH
+    s.heroes[hi].action_timer = 0.28f32
+
+    let ox = s.heroes[hi].x
+    let oz = s.heroes[hi].z
+    let echo_dmg = hero_melee_power(s.heroes[hi]) * (if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_SHD_ECHO) { 1.35f32 } else { 0.90f32 })
+    spawn_hazard(mut s, SpellHazardState {
+        active: true, kind: HAZARD_SHADOW_ECHO, owner: hi.to_u8(), flags: 0u8,
+        x: ox, y: pora_math.terrain_height(s.active_biome, ox, oz), z: oz,
+        vx: 0.0f32, vz: 0.0f32, radius: 2.3f32, life: 0.85f32, max_life: 0.85f32, damage: echo_dmg,
+    })
+
+    // Step along dash path checking walkability so hero never clips off cliffs or deep water
+    let step_len = 0.75f32
+    let nx = ox
+    let nz = oz
+    for _ in 0..8u32 {
+        let tx = std.f32.clamp(nx + dir_x * step_len, -pora_math.PLAYABLE_BASIN_HALF_M, pora_math.PLAYABLE_BASIN_HALF_M)
+        let tz = std.f32.clamp(nz + dir_z * step_len, -pora_math.PLAYABLE_BASIN_HALF_M, pora_math.PLAYABLE_BASIN_HALF_M)
+        if pora_math.terrain_is_walkable(s.active_biome, tx, tz) {
+            nx = tx
+            nz = tz
+        } else {
+            break
+        }
+    }
+    s.heroes[hi].x = nx
+    s.heroes[hi].z = nz
+    s.heroes[hi].y = pora_math.terrain_height(s.active_biome, nx, nz)
+    s.heroes[hi].yaw = std.f32.atan2(dir_x, dir_z)
+    true
+}
+
+/// Skill 2: Frost Nova — radial `HAZARD_FROST_NOVA`, applies `chill_timer = 3.5s` (45% enemy slow).
+pub fn cast_skill_2_frost_nova(mut s: CoopArpgState, hi: u64) -> bool {
+    let mana_cost = 18.0f32
+    if s.heroes[hi].cd_skill[1] > 0.0f32 || s.heroes[hi].mana < mana_cost { return false }
+    s.heroes[hi].mana = s.heroes[hi].mana - mana_cost
+    s.heroes[hi].cd_skill[1] = 4.5f32
+    s.heroes[hi].action_tag = ACTION_TAG_SKILL_FROST_NOVA
+    s.heroes[hi].action_timer = 0.40f32
+
+    let rad = if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_ARC_GLACIAL) { 8.45f32 } else { 6.5f32 }
+    let dmg = hero_spell_power(s.heroes[hi]) * 1.45f32
+    let hx = s.heroes[hi].x
+    let hz = s.heroes[hi].z
+    spawn_hazard(mut s, SpellHazardState {
+        active: true, kind: HAZARD_FROST_NOVA, owner: hi.to_u8(), flags: 0u8,
+        x: hx, y: pora_math.terrain_height(s.active_biome, hx, hz), z: hz,
+        vx: 0.0f32, vz: 0.0f32, radius: rad, life: 0.55f32, max_life: 0.55f32, damage: dmg,
+    })
+    true
+}
+
+/// Skill 3: Meteor Call — spawns `HAZARD_METEOR_TELEGRAPH` at aim point (erupts after `0.75s` -> burn `4.0s`).
+pub fn cast_skill_3_meteor(mut s: CoopArpgState, hi: u64, aim_yaw: f32, aim_dist: f32) -> bool {
+    let mana_cost = 26.0f32
+    if s.heroes[hi].cd_skill[2] > 0.0f32 || s.heroes[hi].mana < mana_cost { return false }
+    s.heroes[hi].mana = s.heroes[hi].mana - mana_cost
+    let cd = if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_ARC_METEOR_CAP) { 5.25f32 } else { 7.0f32 }
+    s.heroes[hi].cd_skill[2] = cd
+    s.heroes[hi].action_tag = ACTION_TAG_SKILL_METEOR
+    s.heroes[hi].action_timer = 0.42f32
+    s.heroes[hi].yaw = aim_yaw
+
+    let d = std.f32.clamp(aim_dist, 1.5f32, 16.0f32)
+    let (dx, dz) = std.f32.sin_cos(aim_yaw)
+    let tx = std.f32.clamp(s.heroes[hi].x + dx * d, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
+    let tz = std.f32.clamp(s.heroes[hi].z + dz * d, -pora_math.PLAYABLE_BASIN_HALF_M + 2.0f32, pora_math.PLAYABLE_BASIN_HALF_M - 2.0f32)
+    let dmg = hero_spell_power(s.heroes[hi]) * 2.85f32
+    spawn_hazard(mut s, SpellHazardState {
+        active: true, kind: HAZARD_METEOR_TELEGRAPH, owner: hi.to_u8(), flags: 0u8,
+        x: tx, y: pora_math.terrain_height(s.active_biome, tx, tz), z: tz,
+        vx: 0.0f32, vz: 0.0f32, radius: 4.8f32, life: 0.75f32, max_life: 0.75f32, damage: dmg,
+    })
+    true
+}
+
+/// Skill 4: Warcry Aegis — party-wide shield (`6.0s`) + radial `HAZARD_WARCRY_WAVE` knockback.
+pub fn cast_skill_4_warcry(mut s: CoopArpgState, hi: u64) -> bool {
+    let mana_cost = 22.0f32
+    if s.heroes[hi].cd_skill[3] > 0.0f32 || s.heroes[hi].mana < mana_cost { return false }
+    s.heroes[hi].mana = s.heroes[hi].mana - mana_cost
+    s.heroes[hi].cd_skill[3] = 9.0f32
+    s.heroes[hi].action_tag = ACTION_TAG_SKILL_WARCRY
+    s.heroes[hi].action_timer = 0.45f32
+
+    let mult = 1.0f32
+    if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_VAN_FLASK) { mult = mult * 1.15f32 }
+    if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_VAN_AEGIS_CAP) { mult = mult * 1.35f32 }
+
+    for pi in 0..4u64 {
+        if !s.heroes[pi].active || s.heroes[pi].downed { continue }
+        let sh = s.heroes[pi].max_hp * 0.35f32 * mult
+        if sh > s.heroes[pi].shield { s.heroes[pi].shield = sh }
+        s.heroes[pi].shield_timer = 6.0f32
+    }
+
+    let hx = s.heroes[hi].x
+    let hz = s.heroes[hi].z
+    spawn_hazard(mut s, SpellHazardState {
+        active: true, kind: HAZARD_WARCRY_WAVE, owner: hi.to_u8(), flags: 0u8,
+        x: hx, y: pora_math.terrain_height(s.active_biome, hx, hz), z: hz,
+        vx: 0.0f32, vz: 0.0f32, radius: 7.5f32, life: 0.45f32, max_life: 0.45f32,
+        damage: hero_melee_power(s.heroes[hi]) * 0.85f32,
+    })
+    true
+}
