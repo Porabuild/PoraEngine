@@ -838,3 +838,259 @@ test "fuzz: EdayCourtyard <-> SunkenCrypt live biome swap determinism & instant 
         assert mf == 0u32 && sc == 0u32 && bl == 0u32
     }
 }
+
+// =============================================================================
+// Wave 8 VM Fuzzing: Boundary-Locked QEM Nanite DAG, 8:1 NB-SVT & Nanite World
+// =============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn fuzz_zero_alloc_nanite_world_tick(
+    mut s: pora_world.NaniteWorldStreamer,
+    cam_pos: pora_world.WorldPos64,
+    cam_vel: pora_math.Vec3,
+    cam_fwd_xz: pora_math.Vec2,
+    dt_s: f32,
+) -> pora_world.NaniteWorldTickStats {
+    s.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
+}
+
+@tag("vm_fuzz")
+test "fuzz: Wave 8 boundary-locked QEM Nanite DAG monotone cuts have 0 cracks, 0 overlaps & 1x coverage" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    // Build a parameterized split-quad heightfield mesh (128..200 tris -> multiple clusters + QEM levels!)
+    let gx = 8u32 + tape.pick(3u64).to_u32() // 8..10 quads
+    let gz = 8u32 + tape.pick(3u64).to_u32() // 8..10 quads
+    let amp = 0.08f32 + tape.pick(10u64).to_f32() * 0.03f32
+    let freq = 0.6f32 + tape.pick(6u64).to_f32() * 0.25f32
+    let split_quads = tape.pick(2u64) == 0u64
+
+    let verts = Vec.new<pora_rhi.VertexGpu>()
+    let idxs = Vec.new<u32>()
+    let inv_x = 1.0f32 / gx.to_f32()
+    let inv_z = 1.0f32 / gz.to_f32()
+
+    if split_quads {
+        // Deliberately split every quad's vertices to fuzz 0.1 mm geometric welding!
+        for iz in 0u32..gz {
+            for ix in 0u32..gx {
+                let base_v = verts.len().to_u32()
+                for c in 0u32..4u32 {
+                    let cx = ix + (c & 1u32)
+                    let cz = iz + ((c >> 1u32) & 1u32)
+                    let px = (cx.to_f32() * inv_x - 0.5f32) * 8.0f32
+                    let pz = (cz.to_f32() * inv_z - 0.5f32) * 8.0f32
+                    let py = std.f32.sin(px * freq) * std.f32.cos(pz * freq) * amp
+                    verts.push(pora_rhi.VertexGpu {
+                        pos_u: std.simd.f32x4.from_array([px, py, pz, cx.to_f32() * inv_x]),
+                        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, cz.to_f32() * inv_z]),
+                    })
+                }
+                idxs.push(base_v); idxs.push(base_v + 2u32); idxs.push(base_v + 1u32)
+                idxs.push(base_v + 1u32); idxs.push(base_v + 2u32); idxs.push(base_v + 3u32)
+            }
+        }
+    } else {
+        for iz in 0u32..(gz + 1u32) {
+            for ix in 0u32..(gx + 1u32) {
+                let px = (ix.to_f32() * inv_x - 0.5f32) * 8.0f32
+                let pz = (iz.to_f32() * inv_z - 0.5f32) * 8.0f32
+                let py = std.f32.sin(px * freq) * std.f32.cos(pz * freq) * amp
+                verts.push(pora_rhi.VertexGpu {
+                    pos_u: std.simd.f32x4.from_array([px, py, pz, ix.to_f32() * inv_x]),
+                    norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, iz.to_f32() * inv_z]),
+                })
+            }
+        }
+        let stride = gx + 1u32
+        for iz in 0u32..gz {
+            for ix in 0u32..gx {
+                let a = iz * stride + ix
+                let b = a + 1u32
+                let c = a + stride
+                let d = c + 1u32
+                idxs.push(a); idxs.push(c); idxs.push(b)
+                idxs.push(b); idxs.push(c); idxs.push(d)
+            }
+        }
+    }
+
+    let empty_sw: [pora_rhi.SkinWeightGpu] = []
+    let dag = pora_geometry.build_nanite_dag_from_gpu("fuzz_patch", verts.view_of(), empty_sw, idxs.view_of(), 0u32, 0u32, false)
+    assert dag.clusters.len() >= 2u64
+    assert dag.max_lod >= 1u8
+
+    // Fuzz 6 arbitrary cameras & screen-space error thresholds tau_px in [0.25 .. 32.0]
+    let taus: [f32; 8] = [0.25f32, 0.5f32, 1.0f32, 2.0f32, 4.0f32, 8.0f32, 16.0f32, 32.0f32]
+    for _ in 0u32..6u32 {
+        let cx = (tape.pick(81u64).to_i64() - 40).to_f32() * 0.5f32
+        let cy = 0.5f32 + tape.pick(40u64).to_f32() * 0.6f32
+        let cz = (tape.pick(121u64).to_i64() - 60).to_f32() * 0.8f32
+        let tau = taus[tape.pick(8u64)]
+        let proof = pora_geometry.verify_nanite_dag_cut(dag, pora_math.Vec3.new(cx, cy, cz), 900.0f32, tau)
+        assert proof.hw_limits_ok
+        assert proof.bit_exact_group_spheres
+        assert proof.exact_1x_coverage
+        assert proof.boundary_cracks == 0u32
+        assert proof.overlapping_tris == 0u32
+        assert proof.coverage_violations == 0u32
+        assert proof.selected_clusters > 0u32
+        assert proof.tris_drawn > 0u32
+    }
+}
+
+@tag("vm_fuzz")
+test "fuzz: Wave 8 Open MIT 8:1 NB-SVT block encode/decode & 4096B .ppak Nanite page invariants" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let weights = pora_assets.default_eday_nb_svt_weights()
+
+    for _ in 0u32..4u32 {
+        let mat_id = tape.pick(pora_assets.SVT_MATERIAL_COUNT.to_u64()).to_u32()
+        let mw = weights[mat_id.to_u64()]
+        let base_r = 0.10f32 + tape.pick(70u64).to_f32() * 0.01f32
+        let base_g = 0.10f32 + tape.pick(70u64).to_f32() * 0.01f32
+        let base_b = 0.10f32 + tape.pick(70u64).to_f32() * 0.01f32
+        let base_ro = 0.15f32 + tape.pick(70u64).to_f32() * 0.01f32
+        let base_nx = (tape.pick(121u64).to_i64() - 60).to_f32() * 0.01f32
+        let base_ny = (tape.pick(121u64).to_i64() - 60).to_f32() * 0.01f32
+        let base_c = 0.35f32 + tape.pick(60u64).to_f32() * 0.01f32
+        let base_w = 0.10f32 + tape.pick(70u64).to_f32() * 0.01f32
+        let grad_a = (tape.pick(25u64).to_i64() - 12).to_f32() * 0.01f32
+        let grad_n = (tape.pick(25u64).to_i64() - 12).to_f32() * 0.01f32
+
+        let texels: [pora_assets.NbSvtTexel; 16] = [pora_assets.NbSvtTexel {
+            r: 0.5f32, g: 0.5f32, b: 0.5f32, rough: 0.5f32, nx: 0.0f32, ny: 0.0f32, cavity: 0.8f32, wear: 0.5f32,
+        }; 16]
+        for i in 0u64..16u64 {
+            let t = (i & 3u64).to_f32() * 0.25f32 + (i >> 2u64).to_f32() * 0.08f32
+            let j = (tape.pick(5u64).to_i64() - 2).to_f32() * 0.01f32
+            texels[i] = pora_assets.NbSvtTexel {
+                r: std.f32.clamp(base_r + grad_a * t + j, 0.02f32, 0.98f32),
+                g: std.f32.clamp(base_g + grad_a * 0.8f32 * t + j, 0.02f32, 0.98f32),
+                b: std.f32.clamp(base_b + grad_a * 0.6f32 * t + j, 0.02f32, 0.98f32),
+                rough: std.f32.clamp(base_ro - grad_a * 0.5f32 * t + j, 0.04f32, 0.99f32),
+                nx: std.f32.clamp(base_nx + grad_n * t, -0.85f32, 0.85f32),
+                ny: std.f32.clamp(base_ny - grad_n * 0.7f32 * t, -0.85f32, 0.85f32),
+                cavity: std.f32.clamp(base_c + grad_a * 0.4f32 * t, 0.15f32, 1.0f32),
+                wear: std.f32.clamp(base_w + grad_a * 0.4f32 * t, 0.0f32, 1.0f32),
+            }
+        }
+
+        let blk = pora_assets.encode_nb_svt_4x4_block(texels, mat_id, mw)
+        let alb_err: f32 = 0.0f32
+        let ro_err: f32 = 0.0f32
+        let n_err: f32 = 0.0f32
+        for ly in 0u32..4u32 {
+            for lx in 0u32..4u32 {
+                let src = texels[(ly * 4u32 + lx).to_u64()]
+                let dec = pora_assets.decode_nb_svt_block_cpu(blk, mw, lx, ly)
+                assert std.f32.is_finite(dec.r) && std.f32.is_finite(dec.g) && std.f32.is_finite(dec.b)
+                assert std.f32.is_finite(dec.rough) && std.f32.is_finite(dec.nx) && std.f32.is_finite(dec.ny) && std.f32.is_finite(dec.nz)
+                assert std.f32.is_finite(dec.cavity) && std.f32.is_finite(dec.wear)
+                assert dec.r >= 0.0f32 && dec.r <= 1.0f32
+                assert dec.g >= 0.0f32 && dec.g <= 1.0f32
+                assert dec.b >= 0.0f32 && dec.b <= 1.0f32
+                assert dec.rough >= 0.04f32 && dec.rough <= 0.99f32
+                assert dec.cavity >= 0.0f32 && dec.cavity <= 1.0f32
+                assert dec.wear >= 0.0f32 && dec.wear <= 1.0f32
+                let nlen = std.f32.sqrt(dec.nx * dec.nx + dec.ny * dec.ny + dec.nz * dec.nz)
+                assert nlen > 0.99f32 && nlen < 1.01f32 && dec.nz > 0.0f32
+
+                alb_err += (std.f32.abs(dec.r - src.r) + std.f32.abs(dec.g - src.g) + std.f32.abs(dec.b - src.b)) / 3.0f32
+                ro_err += std.f32.abs(dec.rough - src.rough)
+                n_err += (std.f32.abs(dec.nx - src.nx) + std.f32.abs(dec.ny - src.ny)) * 0.5f32
+            }
+        }
+        assert (alb_err / 16.0f32) <= 0.14f32
+        assert (ro_err / 16.0f32) <= 0.18f32
+        assert (n_err / 16.0f32) <= 0.22f32
+    }
+
+    // Also fuzz 4096B `.ppak` Nanite Cluster Page encode/decode bit-exact round-trip
+    let n_cl = 1u64 + tape.pick(pora_io.NANITE_MAX_CLUSTERS_PER_PAGE.to_u64())
+    let src_cl = Vec.with_capacity<pora_rhi.NaniteClusterGpu>(n_cl)
+    for i in 0u64..n_cl {
+        let px = (tape.pick(200u64).to_i64() - 100).to_f32()
+        let pz = (tape.pick(200u64).to_i64() - 100).to_f32()
+        src_cl.push(pora_rhi.NaniteClusterGpu {
+            cull_sphere: std.simd.f32x4.from_array([px, 1.0f32, pz, 8.0f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, -0.5f32]),
+            lod_sphere_err: std.simd.f32x4.from_array([px, 1.0f32, pz, 0.0f32]),
+            parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.5f32]),
+            first_vertex: i.to_u32() * 64u32,
+            first_tri: i.to_u32() * 124u32,
+            counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(96u32, 52u32, 0u32, 1u32),
+            radii_f16_packed: pora_rhi.pack_f16_ceil_u16(8.0f32) | (pora_rhi.pack_f16_ceil_u16(24.0f32) << 16u32),
+            group_id: i.to_u32(),
+            material_slot_tag: i.to_u32() % 6u32,
+            mesh_id: i.to_u32() % 17u32,
+            cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF,
+        })
+    }
+    let page_buf = Vec.filled<u8>(pora_io.NANITE_PAGE_BYTES, 0u8)
+    let out_cl = Vec.filled<pora_rhi.NaniteClusterGpu>(pora_io.NANITE_MAX_CLUSTERS_PER_PAGE.to_u64(), pora_io.zero_nanite_cluster_gpu())
+    let sid = tape.pick(4096u64).to_u32()
+    let lod = tape.pick(4u64).to_u8()
+    let _ = pora_io.encode_nanite_cluster_page_into(3u32, sid, lod, 0u8, src_cl.view_of(), mut page_buf.slice_mut(0u64, pora_io.NANITE_PAGE_BYTES))?
+    let hdr = pora_io.decode_nanite_cluster_page_into(page_buf.view_of(), mut out_cl.slice_mut(0u64, out_cl.len()))?
+    assert hdr.sector_id == sid && hdr.lod_level == lod && hdr.cluster_count.to_u64() == n_cl
+    for i in 0u64..n_cl {
+        assert pora_io.nanite_cluster_bit_eq(out_cl[i], src_cl[i])
+    }
+}
+
+@tag("vm_fuzz")
+test "fuzz: Wave 8 NaniteWorldStreamer 64-bit origin rebasing, zero-alloc continuous traversal & determinism" (seed: u64, mut tape: std.Tape) {
+    let s1 = pora_world.NaniteWorldStreamer.new(seed)
+    let s2 = pora_world.NaniteWorldStreamer.new(seed)
+
+    let tau_px = 0.5f32 + tape.pick(16u64).to_f32() * 0.5f32 // 0.5 .. 8.0 px
+    s1.set_projection(tau_px, pora_world.NANITE_DEFAULT_PROJ_SCALE)
+    s2.set_projection(tau_px, pora_world.NANITE_DEFAULT_PROJ_SCALE)
+
+    let start_x = (tape.pick(12001u64).to_i64() - 6000).to_f64()
+    let start_z = (tape.pick(12001u64).to_i64() - 6000).to_f64()
+    let cam = pora_world.WorldPos64.from_f64(start_x, 3.0f64, start_z)
+
+    let yaw = tape.pick(64u64).to_f32() * (std.f32.TAU / 64.0f32)
+    let fx = std.f32.cos(yaw)
+    let fz = std.f32.sin(yaw)
+    let fwd = pora_math.Vec2.new(fx, fz)
+    let speed = 24.0f32 + tape.pick(120u64).to_f32()
+    let vel = pora_math.Vec3.new(fx * speed, 0.0f32, fz * speed)
+
+    for _ in 0u32..14u32 {
+        let step_m = 18.0f32 + tape.pick(40u64).to_f32()
+        cam = cam.offset_m(fx * step_m, 0.0f32, fz * step_m)
+        let a = fuzz_zero_alloc_nanite_world_tick(mut s1, cam, vel, fwd, 1.0f32 / 60.0f32)
+        let b = fuzz_zero_alloc_nanite_world_tick(mut s2, cam, vel, fwd, 1.0f32 / 60.0f32)
+
+        // Bit-exact deterministic replay
+        assert a.draw_checksum == b.draw_checksum
+        assert a.active_draw_instances == b.active_draw_instances
+        assert a.pages_loaded == b.pages_loaded
+        assert a.pages_evicted == b.pages_evicted
+        assert a.rebased_this_tick == b.rebased_this_tick
+
+        // Strict streaming & draw invariants
+        assert a.pages_loaded <= pora_world.NANITE_MAX_STREAM_PAGES_PER_TICK
+        assert a.pages_evicted <= pora_world.NANITE_MAX_STREAM_PAGES_PER_TICK
+        assert a.resident_pages.to_u64() <= pora_world.NANITE_MAX_RESIDENT_PAGES
+        assert a.active_draw_instances.to_u64() <= pora_world.NANITE_MAX_VISIBLE_CLUSTERS
+
+        // 64-bit camera-relative floating origin stays tightly centered around camera (< 192 m)!
+        let cam_rel = s1.origin.to_render_pos(cam)
+        assert cam_rel.is_finite()
+        assert std.f32.abs(cam_rel.x) < 192.0f32
+        assert std.f32.abs(cam_rel.z) < 192.0f32
+
+        // Validate every emitted visible Nanite cluster is finite & hardware-valid
+        let check_n = std.num.min(s1.visible_cluster_count.to_u64(), 32u64)
+        for ci in 0u64..check_n {
+            let dc = s1.visible_clusters[ci]
+            assert std.f32.is_finite(dc.rel_x) && std.f32.is_finite(dc.rel_y) && std.f32.is_finite(dc.rel_z)
+            assert std.f32.is_finite(dc.projected_error_px) && dc.projected_error_px >= 0.0f32
+            assert dc.lod_level <= pora_world.NANITE_LOD_MACRO_ROOT
+            assert dc.tri_count > 0u16 && dc.tri_count <= 128u16
+        }
+    }
+}

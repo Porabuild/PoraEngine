@@ -1,0 +1,756 @@
+/// Pora Engine Wave 8 — Open MIT 8:1 Neural-Block Sparse Virtual Texture (`NB-SVT`) Encoder &
+/// Bit-Exact CPU Reference Decoder (`packages/pora_assets/nb_svt.blood`, Pure Blood `caps: []`).
+///
+/// 100% clean-room open MIT algorithm (zero proprietary SDKs, zero f16/tensor hardware requirements):
+///   - Compresses 8-channel PBR material stacks (`Albedo RGB + Roughness + Normal XY + Cavity/Soot +
+///     Edge-Wear/Moss`) from `8 B/texel` (Wave 7 dual `RGBA8` atlases: `2,048 KiB` for `512x512`)
+///     down to **`1 B/texel`** (`16 B` per `4x4` texel `NbSvtBlockGpu`: `256 KiB` blocks + `1 KiB`
+///     shared 16-material `NbSvtWeightsGpu` table = **`257 KiB`** total = **7.97:1 / ~8:1 VRAM reduction!**)
+///   - Matches `shaders/pora_common.slang`'s `decode_nb_svt_block` 1:1 bit-for-bit!
+///   - Uses joint 8-channel PCA latent projection + decoder-aware inverse-blend least-squares endpoint
+///     solving + exact decoder-in-the-loop 2-bpp coordinate refinement for high PSNR & low MAE across
+///     all 6 E-Day / Sunken Crypt PBR materials!
+namespace pora_assets
+
+pub const NB_SVT_BLOCK_DIM: u32 = 4u32
+pub const NB_SVT_BLOCK_BYTES: u64 = 16u64
+pub const NB_SVT_WEIGHTS_BYTES: u64 = 64u64
+pub const NB_SVT_MAX_MATERIALS: u32 = 16u32
+
+/// Uncompressed 8-channel PBR texel (`[0, 1]` for albedo/rough/cavity/wear, `[-1, 1]` for normal XY).
+@derive(Copy, Eq, Show)
+pub struct NbSvtTexel {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub rough: f32
+    pub nx: f32
+    pub ny: f32
+    pub cavity: f32
+    pub wear: f32
+}
+
+/// Decoded 8-channel PBR texel returned by `decode_nb_svt_block_cpu` (mirrors `shaders/pora_common.slang` 1:1).
+@derive(Copy, Eq, Show)
+pub struct NbSvtDecoded {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub rough: f32
+    pub nx: f32
+    pub ny: f32
+    pub nz: f32
+    pub cavity: f32
+    pub wear: f32
+}
+
+/// Accuracy telemetry measured across an encoded `NbSvtAtlas` vs uncompressed 8-channel ground truth.
+@derive(Copy, Eq, Show)
+pub struct NbSvtAccuracyReport {
+    pub texels_evaluated: u64
+    pub albedo_psnr_db: f32
+    pub albedo_mae: f32
+    pub rough_mae: f32
+    pub normal_mae: f32
+    pub cavity_mae: f32
+    pub wear_mae: f32
+    pub uncompressed_bytes: u64
+    pub compressed_bytes: u64
+    pub compression_ratio: f32
+    pub any_non_finite: bool
+}
+
+/// Complete GPU-ready 8:1 Neural-Block SVT Atlas (`16 B` per `4x4` block + 16× `64 B` material MLP weights).
+pub struct NbSvtAtlas {
+    pub width: u32
+    pub height: u32
+    pub blocks_w: u32
+    pub blocks_h: u32
+    pub blocks: Vec<pora_rhi.NbSvtBlockGpu>
+    pub weights: Vec<pora_rhi.NbSvtWeightsGpu>
+}
+
+pub fn NbSvtAtlas.vram_bytes(a: NbSvtAtlas) -> u64 {
+    a.blocks.len() * NB_SVT_BLOCK_BYTES + a.weights.len() * NB_SVT_WEIGHTS_BYTES
+}
+
+pub fn NbSvtAtlas.uncompressed_dual_rgba8_bytes(a: NbSvtAtlas) -> u64 {
+    a.width.to_u64() * a.height.to_u64() * 8u64
+}
+
+/// Zero-alloc flat `u32` copy of `NbSvtBlockGpu` (`4 x u32` = `16 B` per block) for GPU/WASM upload.
+pub fn NbSvtAtlas.copy_blocks_raw_u32(a: NbSvtAtlas, mut out: [u32]) -> u64 {
+    let n = std.num.min(a.blocks.len(), out.len() / 4u64)
+    for i in 0u64..n {
+        let blk = a.blocks[i]
+        let b = i * 4u64
+        out[b] = blk.albedo_ep0_ep1
+        out[b + 1u64] = blk.weights_2bpp
+        out[b + 2u64] = blk.normal_ep_i8x4
+        out[b + 3u64] = blk.pbr_mlp_meta
+    }
+    n
+}
+
+/// Zero-alloc flat `f32` copy of `NbSvtWeightsGpu` (`16 x f32` = `64 B` per material) for GPU UBO upload.
+pub fn NbSvtAtlas.copy_weights_f32(a: NbSvtAtlas, mut out: [f32]) -> u64 {
+    let n = std.num.min(a.weights.len(), out.len() / 16u64)
+    for i in 0u64..n {
+        let mw = a.weights[i]
+        let s = std.simd.f32x4.to_array(mw.layer0_scale)
+        let bi = std.simd.f32x4.to_array(mw.layer0_bias)
+        let mo = std.simd.f32x4.to_array(mw.moss_tint_rough)
+        let we = std.simd.f32x4.to_array(mw.wear_tint_rough)
+        let b = i * 16u64
+        for k in 0u64..4u64 {
+            out[b + k] = s[k]
+            out[b + 4u64 + k] = bi[k]
+            out[b + 8u64 + k] = mo[k]
+            out[b + 12u64 + k] = we[k]
+        }
+    }
+    n
+}
+
+/// Deterministic 16-slot per-material NB-SVT micro-MLP weight table calibrated for all 6 E-Day /
+/// Sunken Crypt PBR stacks (`0..5`) + 10 neutral fallback slots (`6..15`).
+pub fn default_eday_nb_svt_weights() -> Vec<pora_rhi.NbSvtWeightsGpu> {
+    let out = Vec.with_capacity<pora_rhi.NbSvtWeightsGpu>(NB_SVT_MAX_MATERIALS.to_u64())
+    // 0: Wet Basalt Cobblestone (cool damp moss in seams, specular puddle edge sheen)
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.05f32, 0.04f32, 0.05f32, 0.04f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.08f32, 0.14f32, 0.07f32, 0.88f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.22f32, 0.24f32, 0.28f32, 0.24f32]),
+    })
+    // 1: Weathered Cathedral Limestone (damp moss/soot crevices, pale worn ashlar chamfers)
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.06f32, 0.05f32, 0.06f32, 0.05f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.11f32, 0.16f32, 0.10f32, 0.92f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.42f32, 0.40f32, 0.36f32, 0.62f32]),
+    })
+    // 2: Tarnished Bronze & Forged Iron (verdigris patina in cavities, burnished bronze highlights)
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.06f32, 0.04f32, 0.05f32, 0.05f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.16f32, 0.34f32, 0.28f32, 0.78f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.68f32, 0.50f32, 0.25f32, 0.26f32]),
+    })
+    // 3: Gunmetal Ceramite Armor (dark recessed panel seams, bright scratched steel edges)
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.04f32, 0.03f32, 0.04f32, 0.04f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.05f32, 0.06f32, 0.08f32, 0.74f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.34f32, 0.38f32, 0.44f32, 0.18f32]),
+    })
+    // 4: Molten Volcanic Magma (charred obsidian soot crust, glowing orange fissures)
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.06f32, 0.04f32, 0.04f32, 0.04f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.06f32, 0.05f32, 0.05f32, 0.80f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.96f32, 0.44f32, 0.10f32, 0.18f32]),
+    })
+    // 5: Crimson War-Banner Cloth (sooty woven creases, warm gold-trim edge highlight)
+    out.push(pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.from_array([0.05f32, 0.04f32, 0.05f32, 0.04f32]),
+        layer0_bias: std.simd.f32x4.splat(0.0f32),
+        moss_tint_rough: std.simd.f32x4.from_array([0.18f32, 0.05f32, 0.06f32, 0.90f32]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.66f32, 0.48f32, 0.22f32, 0.42f32]),
+    })
+    for _ in 6u32..NB_SVT_MAX_MATERIALS {
+        out.push(pora_rhi.NbSvtWeightsGpu.neutral())
+    }
+    out
+}
+
+// =============================================================================
+// Bit-Exact CPU Mirror of `shaders/pora_common.slang::decode_nb_svt_block`
+// =============================================================================
+
+@inline
+priv fn unpack_rgb565_cpu(c: u32) -> (f32, f32, f32) {
+    (
+        ((c >> 11u32) & 0x1Fu32).to_f32() / 31.0f32,
+        ((c >> 5u32) & 0x3Fu32).to_f32() / 63.0f32,
+        (c & 0x1Fu32).to_f32() / 31.0f32,
+    )
+}
+
+@inline
+priv fn unpack_snorm8_cpu(b: u32) -> f32 {
+    let u = b & 0xFFu32
+    let s = if u >= 128u32 { u.to_i32() - 256i32 } else { u.to_i32() }
+    std.f32.clamp(s.to_f32() / 127.0f32, -1.0f32, 1.0f32)
+}
+
+@inline
+priv fn sat(x: f32) -> f32 { std.f32.clamp(x, 0.0f32, 1.0f32) }
+
+/// Bit-exact Pure-Blood CPU reference decoder mirroring `shaders/pora_common.slang::decode_nb_svt_block`.
+pub fn decode_nb_svt_block_cpu(
+    blk: pora_rhi.NbSvtBlockGpu,
+    mw: pora_rhi.NbSvtWeightsGpu,
+    lx: u32,
+    ly: u32,
+) -> NbSvtDecoded {
+    let tidx = ((ly & 3u32) << 2u32) | (lx & 3u32)
+    let w = ((blk.weights_2bpp >> (tidx * 2u32)) & 3u32).to_f32() * (1.0f32 / 3.0f32)
+    let (ep0_r, ep0_g, ep0_b) = unpack_rgb565_cpu(blk.albedo_ep0_ep1 & 0xFFFFu32)
+    let (ep1_r, ep1_g, ep1_b) = unpack_rgb565_cpu((blk.albedo_ep0_ep1 >> 16u32) & 0xFFFFu32)
+
+    let meta = blk.pbr_mlp_meta
+    let r_lo = 0.04f32 + (meta & 0xFu32).to_f32() * (0.95f32 / 15.0f32)
+    let r_hi = 0.04f32 + ((meta >> 4u32) & 0xFu32).to_f32() * (0.95f32 / 15.0f32)
+    let c_lo = ((meta >> 8u32) & 0xFu32).to_f32() * (1.0f32 / 15.0f32)
+    let c_hi = ((meta >> 12u32) & 0xFu32).to_f32() * (1.0f32 / 15.0f32)
+    let w_lo = ((meta >> 16u32) & 0xFu32).to_f32() * (1.0f32 / 15.0f32)
+    let w_hi = ((meta >> 20u32) & 0xFu32).to_f32() * (1.0f32 / 15.0f32)
+    let freq = 0.5f32 + ((meta >> 28u32) & 0xFu32).to_f32() * 0.25f32
+
+    let phase = ((lx & 3u32).to_f32() * 0.785398f32 + (ly & 3u32).to_f32() * 1.178097f32) * freq + w * 3.14159265f32
+    let h0 = std.f32.sin(phase) * (0.5f32 - std.f32.abs(w - 0.5f32))
+    let sc = std.simd.f32x4.to_array(mw.layer0_scale)
+    let bi = std.simd.f32x4.to_array(mw.layer0_bias)
+    let nl0 = std.f32.clamp(sc[0] * h0 + bi[0], -0.18f32, 0.18f32)
+    let nl1 = std.f32.clamp(sc[1] * h0 + bi[1], -0.18f32, 0.18f32)
+    let nl2 = std.f32.clamp(sc[2] * h0 + bi[2], -0.18f32, 0.18f32)
+    let nl3 = std.f32.clamp(sc[3] * h0 + bi[3], -0.18f32, 0.18f32)
+
+    let rough = std.f32.clamp(std.f32.lerp(r_lo, r_hi, w) + nl1, 0.04f32, 0.99f32)
+    let cavity = sat(std.f32.lerp(c_lo, c_hi, w) + nl2)
+    let wear = sat(std.f32.lerp(w_lo, w_hi, w) + nl3)
+
+    let alb_r = sat(std.f32.lerp(ep0_r, ep1_r, w) * (1.0f32 + nl0))
+    let alb_g = sat(std.f32.lerp(ep0_g, ep1_g, w) * (1.0f32 + nl0))
+    let alb_b = sat(std.f32.lerp(ep0_b, ep1_b, w) * (1.0f32 + nl0))
+
+    let mo = std.simd.f32x4.to_array(mw.moss_tint_rough)
+    let we = std.simd.f32x4.to_array(mw.wear_tint_rough)
+    let moss_k = sat((0.35f32 - cavity) * 1.6f32) * 0.35f32
+    alb_r = std.f32.lerp(alb_r, mo[0], moss_k)
+    alb_g = std.f32.lerp(alb_g, mo[1], moss_k)
+    alb_b = std.f32.lerp(alb_b, mo[2], moss_k)
+    rough = std.f32.lerp(rough, mo[3], moss_k)
+
+    let wear_k = wear * 0.28f32
+    alb_r = std.f32.lerp(alb_r, we[0], wear_k)
+    alb_g = std.f32.lerp(alb_g, we[1], wear_k)
+    alb_b = std.f32.lerp(alb_b, we[2], wear_k)
+    rough = std.f32.lerp(rough, we[3], wear_k)
+
+    let n0x = unpack_snorm8_cpu(blk.normal_ep_i8x4)
+    let n0y = unpack_snorm8_cpu(blk.normal_ep_i8x4 >> 8u32)
+    let n1x = unpack_snorm8_cpu(blk.normal_ep_i8x4 >> 16u32)
+    let n1y = unpack_snorm8_cpu(blk.normal_ep_i8x4 >> 24u32)
+    let nx_raw = std.f32.lerp(n0x, n1x, w)
+    let ny_raw = std.f32.lerp(n0y, n1y, w)
+    let nz_raw = std.f32.sqrt(std.f32.max(1.0f32 - (nx_raw * nx_raw + ny_raw * ny_raw), 0.04f32))
+    let inv_n = 1.0f32 / std.f32.sqrt(nx_raw * nx_raw + ny_raw * ny_raw + nz_raw * nz_raw)
+
+    NbSvtDecoded {
+        r: alb_r, g: alb_g, b: alb_b,
+        rough,
+        nx: nx_raw * inv_n, ny: ny_raw * inv_n, nz: nz_raw * inv_n,
+        cavity, wear,
+    }
+}
+
+// =============================================================================
+// Decoder-Aware 8-Channel PCA + Least-Squares + Coordinate Refinement Encoder
+// =============================================================================
+
+/// Exact box-constrained 2-endpoint least-squares fit solving:
+/// `min_{e0, e1 in [lo, hi]} sum_i (lerp(e0, e1, w_i) - y_i)^2`.
+/// Prevents endpoint clamping from skewing interior texels when weights don't span full `[0, 1]`.
+priv fn fit_endpoints_ls(w: [f32], y: [f32], lo: f32, hi: f32) -> (f32, f32) {
+    let a00 = 0.0f32; let a01 = 0.0f32; let a11 = 0.0f32
+    let b0 = 0.0f32; let b1 = 0.0f32
+    let y_sum = 0.0f32
+    for i in 0u64..16u64 {
+        let wi = w[i]; let om = 1.0f32 - wi; let yi = y[i]
+        a00 += om * om; a01 += om * wi; a11 += wi * wi
+        b0 += om * yi; b1 += wi * yi
+        y_sum += yi
+    }
+    let det = a00 * a11 - a01 * a01
+    if det <= 1.0e-5f32 {
+        let avg = std.f32.clamp(y_sum * (1.0f32 / 16.0f32), lo, hi)
+        return (avg, avg)
+    }
+    let inv = 1.0f32 / det
+    let e0 = (a11 * b0 - a01 * b1) * inv
+    let e1 = (a00 * b1 - a01 * b0) * inv
+    if e0 >= lo && e0 <= hi && e1 >= lo && e1 <= hi {
+        return (e0, e1)
+    }
+    // Check the 4 box-constrained faces and pick minimum quadratic objective
+    let best0 = std.f32.clamp(e0, lo, hi)
+    let best1 = std.f32.clamp(e1, lo, hi)
+    let best_obj = 0.5f32 * (a00 * best0 * best0 + 2.0f32 * a01 * best0 * best1 + a11 * best1 * best1) - b0 * best0 - b1 * best1
+    let cands0: [f32; 4] = [
+        lo,
+        hi,
+        if a00 > 1.0e-6f32 { std.f32.clamp((b0 - a01 * lo) / a00, lo, hi) } else { best0 },
+        if a00 > 1.0e-6f32 { std.f32.clamp((b0 - a01 * hi) / a00, lo, hi) } else { best0 },
+    ]
+    let cands1: [f32; 4] = [
+        if a11 > 1.0e-6f32 { std.f32.clamp((b1 - a01 * lo) / a11, lo, hi) } else { best1 },
+        if a11 > 1.0e-6f32 { std.f32.clamp((b1 - a01 * hi) / a11, lo, hi) } else { best1 },
+        lo,
+        hi,
+    ]
+    for k in 0u64..4u64 {
+        let x0 = cands0[k]; let x1 = cands1[k]
+        let obj = 0.5f32 * (a00 * x0 * x0 + 2.0f32 * a01 * x0 * x1 + a11 * x1 * x1) - b0 * x0 - b1 * x1
+        if obj < best_obj {
+            best_obj = obj; best0 = x0; best1 = x1
+        }
+    }
+    (best0, best1)
+}
+
+@inline
+priv fn q4_u32(v01: f32) -> u32 {
+    std.f32.round(sat(v01) * 15.0f32).to_u32() & 0xFu32
+}
+
+@inline
+priv fn q4_rough(r: f32) -> u32 {
+    let t = std.f32.clamp((r - 0.04f32) / 0.95f32, 0.0f32, 1.0f32)
+    std.f32.round(t * 15.0f32).to_u32() & 0xFu32
+}
+
+/// Evaluates weighted 8-channel reconstruction squared error for one texel.
+priv fn texel_error_sq(src: NbSvtTexel, dec: NbSvtDecoded) -> f32 {
+    let dr = dec.r - src.r; let dg = dec.g - src.g; let db = dec.b - src.b
+    let dro = dec.rough - src.rough
+    let dnx = dec.nx - src.nx; let dny = dec.ny - src.ny
+    let dc = dec.cavity - src.cavity; let dw = dec.wear - src.wear
+    3.8f32 * (dr * dr + dg * dg + db * db) + 1.6f32 * dro * dro
+        + 1.85f32 * (dnx * dnx + dny * dny) + 2.30f32 * dc * dc + 1.30f32 * dw * dw
+}
+
+/// Fits all quantized endpoints of one `NbSvtBlockGpu` given 16 target texels, 2-bpp weights,
+/// `mat_id`, `micro_freq`, and material MLP weights `mw` (inverting `mw`'s moss/wear blend!).
+priv fn fit_block_from_weights(
+    texels: [NbSvtTexel],
+    q_weights: [u32],
+    mat_id: u32,
+    micro_freq: u32,
+    mw: pora_rhi.NbSvtWeightsGpu,
+) -> pora_rhi.NbSvtBlockGpu {
+    let w_arr: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let y_c: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let y_w: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let y_nx: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let y_ny: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let nl0_a: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let nl1_a: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let nl2_a: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let nl3_a: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    let sc = std.simd.f32x4.to_array(mw.layer0_scale)
+    let bi = std.simd.f32x4.to_array(mw.layer0_bias)
+    let mo = std.simd.f32x4.to_array(mw.moss_tint_rough)
+    let we = std.simd.f32x4.to_array(mw.wear_tint_rough)
+    let freq = 0.5f32 + (micro_freq & 0xFu32).to_f32() * 0.25f32
+    let w_bits: u32 = 0u32
+
+    for i in 0u64..16u64 {
+        let qi = q_weights[i] & 3u32
+        w_bits = w_bits | (qi << (i.to_u32() * 2u32))
+        let wi = qi.to_f32() * (1.0f32 / 3.0f32)
+        w_arr[i] = wi
+        let lx = (i & 3u64).to_f32(); let ly = (i >> 2u64).to_f32()
+        let phase = (lx * 0.785398f32 + ly * 1.178097f32) * freq + wi * 3.14159265f32
+        let h0 = std.f32.sin(phase) * (0.5f32 - std.f32.abs(wi - 0.5f32))
+        let n0 = std.f32.clamp(sc[0] * h0 + bi[0], -0.18f32, 0.18f32)
+        let n1 = std.f32.clamp(sc[1] * h0 + bi[1], -0.18f32, 0.18f32)
+        let n2 = std.f32.clamp(sc[2] * h0 + bi[2], -0.18f32, 0.18f32)
+        let n3 = std.f32.clamp(sc[3] * h0 + bi[3], -0.18f32, 0.18f32)
+        nl0_a[i] = n0; nl1_a[i] = n1; nl2_a[i] = n2; nl3_a[i] = n3
+
+        let tx = texels[i]
+        y_c[i] = sat(tx.cavity - n2)
+        y_w[i] = sat(tx.wear - n3)
+        y_nx[i] = std.f32.clamp(tx.nx, -0.96f32, 0.96f32)
+        y_ny[i] = std.f32.clamp(tx.ny, -0.96f32, 0.96f32)
+    }
+
+    let (c0_f, c1_f) = fit_endpoints_ls(w_arr, y_c, 0.0f32, 1.0f32)
+    let (w0_f, w1_f) = fit_endpoints_ls(w_arr, y_w, 0.0f32, 1.0f32)
+    let (nx0, nx1) = fit_endpoints_ls(w_arr, y_nx, -0.96f32, 0.96f32)
+    let (ny0, ny1) = fit_endpoints_ls(w_arr, y_ny, -0.96f32, 0.96f32)
+    let c0_q = q4_u32(c0_f); let c1_q = q4_u32(c1_f)
+    let w0_q = q4_u32(w0_f); let w1_q = q4_u32(w1_f)
+    let c0_dec = c0_q.to_f32() * (1.0f32 / 15.0f32); let c1_dec = c1_q.to_f32() * (1.0f32 / 15.0f32)
+    let w0_dec = w0_q.to_f32() * (1.0f32 / 15.0f32); let w1_dec = w1_q.to_f32() * (1.0f32 / 15.0f32)
+
+    // Invert decoder's exact moss/wear blend + micro-MLP gain so RGB565 & roughness endpoints match post-decode!
+    let y_r: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let y_g: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let y_b: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let y_ro: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    for i in 0u64..16u64 {
+        let wi = w_arr[i]
+        let dec_c = sat(std.f32.lerp(c0_dec, c1_dec, wi) + nl2_a[i])
+        let dec_w = sat(std.f32.lerp(w0_dec, w1_dec, wi) + nl3_a[i])
+        let km = sat((0.35f32 - dec_c) * 1.6f32) * 0.35f32
+        let kw = dec_w * 0.28f32
+        let keep_blend = std.f32.max(0.25f32, (1.0f32 - km) * (1.0f32 - kw))
+        let keep_alb = std.f32.max(0.25f32, keep_blend * (1.0f32 + nl0_a[i]))
+        let tx = texels[i]
+        y_r[i] = sat((tx.r - we[0] * kw - mo[0] * km * (1.0f32 - kw)) / keep_alb)
+        y_g[i] = sat((tx.g - we[1] * kw - mo[1] * km * (1.0f32 - kw)) / keep_alb)
+        y_b[i] = sat((tx.b - we[2] * kw - mo[2] * km * (1.0f32 - kw)) / keep_alb)
+        let ro_unblended = (tx.rough - we[3] * kw - mo[3] * km * (1.0f32 - kw)) / keep_blend
+        y_ro[i] = std.f32.clamp(ro_unblended - nl1_a[i], 0.04f32, 0.99f32)
+    }
+
+    let (r0, r1) = fit_endpoints_ls(w_arr, y_r, 0.0f32, 1.0f32)
+    let (g0, g1) = fit_endpoints_ls(w_arr, y_g, 0.0f32, 1.0f32)
+    let (b0, b1) = fit_endpoints_ls(w_arr, y_b, 0.0f32, 1.0f32)
+    let (ro0, ro1) = fit_endpoints_ls(w_arr, y_ro, 0.04f32, 0.99f32)
+
+    let ep0 = pora_rhi.pack_rgb565(r0, g0, b0)
+    let ep1 = pora_rhi.pack_rgb565(r1, g1, b1)
+    pora_rhi.NbSvtBlockGpu {
+        albedo_ep0_ep1: ep0 | (ep1 << 16u32),
+        weights_2bpp: w_bits,
+        normal_ep_i8x4: pora_rhi.pack_normal_ep_i8x4(nx0, ny0, nx1, ny1),
+        pbr_mlp_meta: pora_rhi.pack_nb_svt_meta(
+            q4_rough(ro0), q4_rough(ro1), c0_q, c1_q, w0_q, w1_q, mat_id & 0xFu32, micro_freq & 0xFu32,
+        ),
+    }
+}
+
+priv fn refine_block_from_init(
+    texels: [NbSvtTexel],
+    q_init: [u32],
+    mat_id: u32,
+    mw: pora_rhi.NbSvtWeightsGpu,
+) -> (pora_rhi.NbSvtBlockGpu, f32) {
+    let q_w: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 { q_w[i] = q_init[i] & 3u32 }
+
+    // Select optimal 4-bit micro-MLP spatial frequency (`0, 5, 10, 15`)
+    let best_freq = 0u32
+    let best_err_tot = 1.0e30f32
+    let freqs: [u32; 4] = [0u32, 5u32, 10u32, 15u32]
+    let blk = fit_block_from_weights(texels, q_w, mat_id, 0u32, mw)
+    for fi in 0u64..4u64 {
+        let fcand = freqs[fi]
+        let cand_blk = fit_block_from_weights(texels, q_w, mat_id, fcand, mw)
+        let ferr = 0.0f32
+        for i in 0u64..16u64 {
+            let dec = decode_nb_svt_block_cpu(cand_blk, mw, (i & 3u64).to_u32(), (i >> 2u64).to_u32())
+            ferr += texel_error_sq(texels[i], dec)
+        }
+        if ferr < best_err_tot {
+            best_err_tot = ferr
+            best_freq = fcand
+            blk = cand_blk
+        }
+    }
+
+    // 3-pass exact decoder-in-the-loop coordinate refinement
+    for _ in 0u32..3u32 {
+        let changed = false
+        for i in 0u64..16u64 {
+            let lx = (i & 3u64).to_u32(); let ly = (i >> 2u64).to_u32()
+            let shift = i.to_u32() * 2u32
+            let mask_clear = ~(3u32 << shift)
+            let best_q = q_w[i]
+            let best_err = 1.0e30f32
+            for cand in 0u32..4u32 {
+                let test_blk = pora_rhi.NbSvtBlockGpu {
+                    albedo_ep0_ep1: blk.albedo_ep0_ep1,
+                    weights_2bpp: (blk.weights_2bpp & mask_clear) | (cand << shift),
+                    normal_ep_i8x4: blk.normal_ep_i8x4,
+                    pbr_mlp_meta: blk.pbr_mlp_meta,
+                }
+                let dec = decode_nb_svt_block_cpu(test_blk, mw, lx, ly)
+                let err = texel_error_sq(texels[i], dec)
+                if err < best_err { best_err = err; best_q = cand }
+            }
+            if best_q != q_w[i] { q_w[i] = best_q; changed = true }
+        }
+        blk = fit_block_from_weights(texels, q_w, mat_id, best_freq, mw)
+        if !changed { break }
+    }
+
+    let final_err = 0.0f32
+    for i in 0u64..16u64 {
+        let dec = decode_nb_svt_block_cpu(blk, mw, (i & 3u64).to_u32(), (i >> 2u64).to_u32())
+        final_err += texel_error_sq(texels[i], dec)
+    }
+    (blk, final_err)
+}
+
+/// Encodes one 4x4 block of 16 8-channel PBR texels into a 16-byte `NbSvtBlockGpu` (`1 B/texel` = 8:1!).
+pub fn encode_nb_svt_4x4_block(
+    texels: [NbSvtTexel],
+    mat_id: u32,
+    mw: pora_rhi.NbSvtWeightsGpu,
+) -> pora_rhi.NbSvtBlockGpu {
+    // 1. Joint 8-channel PCA (4 power-method iterations) to find optimal 1D latent axis
+    let mean: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let fvec: [f32; 128] = [0.0f32; 128]
+    for i in 0u64..16u64 {
+        let tx = texels[i]
+        let b = i * 8u64
+        fvec[b] = tx.r * 2.5f32; fvec[b + 1u64] = tx.g * 2.5f32; fvec[b + 2u64] = tx.b * 2.5f32
+        fvec[b + 3u64] = tx.rough * 1.5f32
+        fvec[b + 4u64] = tx.nx * 1.45f32; fvec[b + 5u64] = tx.ny * 1.45f32
+        fvec[b + 6u64] = tx.cavity * 1.85f32; fvec[b + 7u64] = tx.wear * 1.25f32
+        for c in 0u64..8u64 { mean[c] = mean[c] + fvec[b + c] }
+    }
+    for c in 0u64..8u64 { mean[c] = mean[c] * (1.0f32 / 16.0f32) }
+    for i in 0u64..16u64 {
+        let b = i * 8u64
+        for c in 0u64..8u64 { fvec[b + c] = fvec[b + c] - mean[c] }
+    }
+
+    let axis: [f32; 8] = [0.42f32, 0.52f32, 0.30f32, -0.22f32, 0.38f32, 0.38f32, 0.25f32, 0.15f32]
+    for _ in 0u32..4u32 {
+        let next_a: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..16u64 {
+            let b = i * 8u64
+            let dot = 0.0f32
+            for c in 0u64..8u64 { dot += fvec[b + c] * axis[c] }
+            for c in 0u64..8u64 { next_a[c] = next_a[c] + dot * fvec[b + c] }
+        }
+        let n2 = 0.0f32
+        for c in 0u64..8u64 { n2 += next_a[c] * next_a[c] }
+        if n2 > 1.0e-10f32 {
+            let inv = 1.0f32 / std.f32.sqrt(n2)
+            for c in 0u64..8u64 { axis[c] = next_a[c] * inv }
+        }
+    }
+
+    let projs: [f32; 16] = [0.0f32; 16]
+    let p_min = 1.0e30f32; let p_max = -1.0e30f32
+    for i in 0u64..16u64 {
+        let b = i * 8u64
+        let d = 0.0f32
+        for c in 0u64..8u64 { d += fvec[b + c] * axis[c] }
+        projs[i] = d
+        if d < p_min { p_min = d }
+        if d > p_max { p_max = d }
+    }
+
+    let q_pca: [u32; 16] = [0u32; 16]
+    let span = p_max - p_min
+    if span > 1.0e-5f32 {
+        let inv_s = 3.0f32 / span
+        for i in 0u64..16u64 {
+            q_pca[i] = std.f32.round(std.f32.clamp((projs[i] - p_min) * inv_s, 0.0f32, 3.0f32)).to_u32() & 3u32
+        }
+    }
+    let (best_blk, best_err) = refine_block_from_init(texels, q_pca, mat_id, mw)
+
+    // 2. Second candidate: orthogonal residual PCA axis (captures cases where antisymmetric normal
+    //    gradient dominates over symmetric albedo/cavity groove or vice-versa)
+    let ax2: [f32; 8] = [-0.20f32, 0.15f32, -0.10f32, 0.30f32, 0.65f32, -0.55f32, 0.25f32, -0.15f32]
+    let dot12 = 0.0f32
+    for c in 0u64..8u64 { dot12 += ax2[c] * axis[c] }
+    for c in 0u64..8u64 { ax2[c] = ax2[c] - dot12 * axis[c] }
+    let p2_min = 1.0e30f32; let p2_max = -1.0e30f32
+    for i in 0u64..16u64 {
+        let b = i * 8u64
+        let d = 0.0f32
+        for c in 0u64..8u64 { d += fvec[b + c] * ax2[c] }
+        projs[i] = d
+        if d < p2_min { p2_min = d }
+        if d > p2_max { p2_max = d }
+    }
+    let span2 = p2_max - p2_min
+    if span2 > 1.0e-5f32 {
+        let q_alt: [u32; 16] = [0u32; 16]
+        let inv_s2 = 3.0f32 / span2
+        for i in 0u64..16u64 {
+            q_alt[i] = std.f32.round(std.f32.clamp((projs[i] - p2_min) * inv_s2, 0.0f32, 3.0f32)).to_u32() & 3u32
+        }
+        let (alt_blk, alt_err) = refine_block_from_init(texels, q_alt, mat_id, mw)
+        if alt_err < best_err {
+            return alt_blk
+        }
+    }
+    best_blk
+}
+
+/// Samples all 8 PBR channels directly from the deterministic E-Day material synthesizer.
+pub fn sample_eday_pbr_texel(mat_id: u32, mip_level: u8, u: f32, v: f32) -> NbSvtTexel {
+    let (r8, g8, b8, ro8) = sample_procedural_svt_rgba(mat_id, mip_level, u, v)
+    let (nx8, ny8, c8, w8) = sample_procedural_svt_normal_cavity(mat_id, mip_level, u, v)
+    NbSvtTexel {
+        r: r8.to_f32() * (1.0f32 / 255.0f32),
+        g: g8.to_f32() * (1.0f32 / 255.0f32),
+        b: b8.to_f32() * (1.0f32 / 255.0f32),
+        rough: std.f32.clamp(ro8.to_f32() * (1.0f32 / 255.0f32), 0.04f32, 0.99f32),
+        nx: nx8.to_f32() * (2.0f32 / 255.0f32) - 1.0f32,
+        ny: ny8.to_f32() * (2.0f32 / 255.0f32) - 1.0f32,
+        cavity: c8.to_f32() * (1.0f32 / 255.0f32),
+        wear: w8.to_f32() * (1.0f32 / 255.0f32),
+    }
+}
+
+/// Encodes an entire paired `SvtGpuAtlas` (`physical_rgba` + `normal_cavity_rgba`, e.g. `512x512`
+/// `2,048 KiB` -> `257 KiB` = 8:1!) into a GPU-ready `NbSvtAtlas`.
+pub fn encode_nb_svt_from_svt_atlas(atlas: SvtGpuAtlas) -> NbSvtAtlas {
+    let w = atlas.cfg.atlas_width
+    let h = atlas.cfg.atlas_height
+    let bw = std.num.max(1u32, w / NB_SVT_BLOCK_DIM)
+    let bh = std.num.max(1u32, h / NB_SVT_BLOCK_DIM)
+    let weights = default_eday_nb_svt_weights()
+    let blocks = Vec.with_capacity<pora_rhi.NbSvtBlockGpu>((bw * bh).to_u64())
+    let g_cols = atlas.cfg.grid_cols()
+    let tile_px = std.num.max(4u32, atlas.cfg.tile_px)
+    let t_arr: [NbSvtTexel; 16] = [NbSvtTexel {
+        r: 0.0f32, g: 0.0f32, b: 0.0f32, rough: 0.5f32, nx: 0.0f32, ny: 0.0f32, cavity: 1.0f32, wear: 0.5f32,
+    }; 16]
+
+    for by in 0u32..bh {
+        let py0 = by * NB_SVT_BLOCK_DIM
+        let slot_y = py0 / tile_px
+        for bx in 0u32..bw {
+            let px0 = bx * NB_SVT_BLOCK_DIM
+            let slot_x = px0 / tile_px
+            let s_idx = (slot_y * g_cols + slot_x).to_u64()
+            let mat_id = if s_idx < atlas.slots.len() && atlas.slots[s_idx].occupied {
+                atlas.slots[s_idx].asset_id % SVT_MATERIAL_COUNT
+            } else {
+                0u32
+            }
+            for ly in 0u32..4u32 {
+                for lx in 0u32..4u32 {
+                    let p = (((py0 + ly) * w) + (px0 + lx)).to_u64() * 4u64
+                    let ti = (ly * 4u32 + lx).to_u64()
+                    if p + 3u64 < atlas.physical_rgba.len() && p + 3u64 < atlas.normal_cavity_rgba.len() {
+                        t_arr[ti] = NbSvtTexel {
+                            r: atlas.physical_rgba[p].to_f32() * (1.0f32 / 255.0f32),
+                            g: atlas.physical_rgba[p + 1u64].to_f32() * (1.0f32 / 255.0f32),
+                            b: atlas.physical_rgba[p + 2u64].to_f32() * (1.0f32 / 255.0f32),
+                            rough: std.f32.clamp(atlas.physical_rgba[p + 3u64].to_f32() * (1.0f32 / 255.0f32), 0.04f32, 0.99f32),
+                            nx: atlas.normal_cavity_rgba[p].to_f32() * (2.0f32 / 255.0f32) - 1.0f32,
+                            ny: atlas.normal_cavity_rgba[p + 1u64].to_f32() * (2.0f32 / 255.0f32) - 1.0f32,
+                            cavity: atlas.normal_cavity_rgba[p + 2u64].to_f32() * (1.0f32 / 255.0f32),
+                            wear: atlas.normal_cavity_rgba[p + 3u64].to_f32() * (1.0f32 / 255.0f32),
+                        }
+                    }
+                }
+            }
+            blocks.push(encode_nb_svt_4x4_block(t_arr, mat_id, weights[mat_id.to_u64()]))
+        }
+    }
+
+    NbSvtAtlas { width: w, height: h, blocks_w: bw, blocks_h: bh, blocks, weights }
+}
+
+/// Encodes all 6 E-Day / Sunken Crypt PBR material stacks into a tiled `width x height` 8:1 NB-SVT atlas
+/// (e.g. `512x512` => `16,384` blocks × `16 B` = `256 KiB` + `1 KiB` weights = `257 KiB` vs `2,048 KiB`!).
+pub fn encode_eday_nb_svt_atlas(width: u32, height: u32) -> NbSvtAtlas {
+    let bw = std.num.max(1u32, width / NB_SVT_BLOCK_DIM)
+    let bh = std.num.max(1u32, height / NB_SVT_BLOCK_DIM)
+    let weights = default_eday_nb_svt_weights()
+    let blocks = Vec.with_capacity<pora_rhi.NbSvtBlockGpu>((bw * bh).to_u64())
+    let inv_w = 1.0f32 / width.to_f32()
+    let inv_h = 1.0f32 / height.to_f32()
+    let t_arr: [NbSvtTexel; 16] = [NbSvtTexel {
+        r: 0.0f32, g: 0.0f32, b: 0.0f32, rough: 0.5f32, nx: 0.0f32, ny: 0.0f32, cavity: 1.0f32, wear: 0.5f32,
+    }; 16]
+
+    for by in 0u32..bh {
+        for bx in 0u32..bw {
+            // Tile all 6 E-Day materials evenly across the atlas grid (3 cols x 2 rows)
+            let tile_col = (bx * 3u32) / bw
+            let tile_row = (by * 2u32) / bh
+            let mat_id = (tile_row * 3u32 + tile_col) % SVT_MATERIAL_COUNT
+            for ly in 0u32..4u32 {
+                let v = ((by * 4u32 + ly).to_f32() + 0.5f32) * inv_h * 2.0f32
+                for lx in 0u32..4u32 {
+                    let u = ((bx * 4u32 + lx).to_f32() + 0.5f32) * inv_w * 3.0f32
+                    t_arr[(ly * 4u32 + lx).to_u64()] = sample_eday_pbr_texel(mat_id, 0u8, u, v)
+                }
+            }
+            blocks.push(encode_nb_svt_4x4_block(t_arr, mat_id, weights[mat_id.to_u64()]))
+        }
+    }
+    NbSvtAtlas { width, height, blocks_w: bw, blocks_h: bh, blocks, weights }
+}
+
+/// Evaluates PSNR (dB), per-channel MAE, compression ratio, and zero-NaN health across a material stack.
+pub fn evaluate_nb_svt_material_accuracy(mat_id: u32, dim_px: u32) -> NbSvtAccuracyReport {
+    let dim = std.num.max(4u32, (dim_px / 4u32) * 4u32)
+    let bw = dim / 4u32
+    let weights = default_eday_nb_svt_weights()
+    let mw = weights[(mat_id % SVT_MATERIAL_COUNT).to_u64()]
+    let inv = 1.0f32 / dim.to_f32()
+
+    let alb_mse_sum = 0.0f64
+    let alb_mae_sum = 0.0f64
+    let ro_mae_sum = 0.0f64
+    let n_mae_sum = 0.0f64
+    let c_mae_sum = 0.0f64
+    let w_mae_sum = 0.0f64
+    let any_nan = false
+    let t_arr: [NbSvtTexel; 16] = [NbSvtTexel {
+        r: 0.0f32, g: 0.0f32, b: 0.0f32, rough: 0.5f32, nx: 0.0f32, ny: 0.0f32, cavity: 1.0f32, wear: 0.5f32,
+    }; 16]
+
+    for by in 0u32..bw {
+        for bx in 0u32..bw {
+            for ly in 0u32..4u32 {
+                let v = ((by * 4u32 + ly).to_f32() + 0.5f32) * inv
+                for lx in 0u32..4u32 {
+                    let u = ((bx * 4u32 + lx).to_f32() + 0.5f32) * inv
+                    t_arr[(ly * 4u32 + lx).to_u64()] = sample_eday_pbr_texel(mat_id, 0u8, u, v)
+                }
+            }
+            let blk = encode_nb_svt_4x4_block(t_arr, mat_id, mw)
+            for ly in 0u32..4u32 {
+                for lx in 0u32..4u32 {
+                    let src = t_arr[(ly * 4u32 + lx).to_u64()]
+                    let dec = decode_nb_svt_block_cpu(blk, mw, lx, ly)
+                    if !std.f32.is_finite(dec.r) || !std.f32.is_finite(dec.g) || !std.f32.is_finite(dec.b)
+                        || !std.f32.is_finite(dec.rough) || !std.f32.is_finite(dec.nx)
+                        || !std.f32.is_finite(dec.ny) || !std.f32.is_finite(dec.nz)
+                        || !std.f32.is_finite(dec.cavity) || !std.f32.is_finite(dec.wear)
+                    {
+                        any_nan = true
+                    }
+                    let dr = (dec.r - src.r).to_f64(); let dg = (dec.g - src.g).to_f64(); let db = (dec.b - src.b).to_f64()
+                    alb_mse_sum += (dr * dr + dg * dg + db * db) / 3.0f64
+                    alb_mae_sum += (std.f64.abs(dr) + std.f64.abs(dg) + std.f64.abs(db)) / 3.0f64
+                    ro_mae_sum += std.f64.abs((dec.rough - src.rough).to_f64())
+                    n_mae_sum += (std.f64.abs((dec.nx - src.nx).to_f64()) + std.f64.abs((dec.ny - src.ny).to_f64())) * 0.5f64
+                    c_mae_sum += std.f64.abs((dec.cavity - src.cavity).to_f64())
+                    w_mae_sum += std.f64.abs((dec.wear - src.wear).to_f64())
+                }
+            }
+        }
+    }
+
+    let n_tex = dim.to_u64() * dim.to_u64()
+    let nf = n_tex.to_f64()
+    let mse = alb_mse_sum / nf
+    let psnr = if mse <= 1.0e-10f64 { 100.0f32 } else { (-10.0f64 * std.f64.log10(mse)).to_f32() }
+    let uncomp = n_tex * 8u64
+    let comp = (bw * bw).to_u64() * NB_SVT_BLOCK_BYTES + NB_SVT_WEIGHTS_BYTES
+
+    NbSvtAccuracyReport {
+        texels_evaluated: n_tex,
+        albedo_psnr_db: psnr,
+        albedo_mae: (alb_mae_sum / nf).to_f32(),
+        rough_mae: (ro_mae_sum / nf).to_f32(),
+        normal_mae: (n_mae_sum / nf).to_f32(),
+        cavity_mae: (c_mae_sum / nf).to_f32(),
+        wear_mae: (w_mae_sum / nf).to_f32(),
+        uncompressed_bytes: uncomp,
+        compressed_bytes: comp,
+        compression_ratio: uncomp.to_f32() / comp.to_f32(),
+        any_non_finite: any_nan,
+    }
+}

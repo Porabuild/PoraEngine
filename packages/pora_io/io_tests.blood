@@ -323,3 +323,89 @@ test "respawn_snapshot_ring_proves_sub_100us_zero_alloc_instant_respawn_and_biom
     ring.storage[ring.slot_stride + 24u64] = ring.storage[ring.slot_stride + 24u64] ^ 0xFFu8
     assert !zero_alloc_respawn_only(mut ring, mut live)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_encode_decode_nanite_page(
+    clusters: [pora_rhi.NaniteClusterGpu],
+    mut page_buf: [u8],
+    mut decoded: [pora_rhi.NaniteClusterGpu],
+) -> pora_io.NanitePageHeader fails { pora_io.PpakError } {
+    let _ = pora_io.encode_nanite_cluster_page_into(7u32, 1024u32, 1u8, 1u8, clusters, mut page_buf)?
+    pora_io.decode_nanite_cluster_page_into(page_buf, mut decoded)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_read_nanite_page_from_ppak(
+    reader: pora_io.PpakReader,
+    pack_bytes: [u8],
+    sector_id: u32,
+    lod_level: u8,
+    mut scratch_4k: [u8],
+    mut out_clusters: [pora_rhi.NaniteClusterGpu],
+) -> pora_io.NanitePageHeader fails { pora_io.PpakError } {
+    pora_io.read_nanite_page_from_ppak_into(reader, pack_bytes, sector_id, lod_level, mut scratch_4k, mut out_clusters)?
+}
+
+test "ppak_nanite_4096b_cluster_page_roundtrip_zero_alloc_and_corruption_guard" {
+    let clusters = Vec.with_capacity<pora_rhi.NaniteClusterGpu>(42u64)
+    for i in 0u32..42u32 {
+        let fi = i.to_f32()
+        clusters.push(pora_rhi.NaniteClusterGpu {
+            cull_sphere: std.simd.f32x4.from_array([fi * 1.5f32 - 30.0f32, 2.25f32, -fi * 0.75f32, 4.5f32]),
+            cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, -0.35f32]),
+            lod_sphere_err: std.simd.f32x4.from_array([fi * 1.5f32 - 30.0f32, 2.25f32, -fi * 0.75f32, 0.125f32]),
+            parent_sphere_err: std.simd.f32x4.from_array([0.0f32, 2.5f32, 0.0f32, 0.75f32]),
+            first_vertex: i * 64u32,
+            first_tri: i * 124u32,
+            counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(120u32, 62u32, 1u32, 7u32),
+            radii_f16_packed: pora_rhi.pack_f16_ceil_u16(4.5f32) | (pora_rhi.pack_f16_ceil_u16(12.0f32) << 16u32),
+            group_id: i / 2u32,
+            material_slot_tag: i % 6u32,
+            mesh_id: i % 17u32,
+            cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF,
+        })
+    }
+
+    // 1. Zero-alloc 4096B page encode + decode round-trip at max 42-cluster capacity
+    let page_buf = Vec.filled<u8>(pora_io.NANITE_PAGE_BYTES, 0u8)
+    let out_clusters = Vec.filled<pora_rhi.NaniteClusterGpu>(42u64, pora_io.zero_nanite_cluster_gpu())
+    let hdr = zero_alloc_encode_decode_nanite_page(
+        clusters.view_of(),
+        mut page_buf.slice_mut(0u64, pora_io.NANITE_PAGE_BYTES),
+        mut out_clusters.slice_mut(0u64, 42u64),
+    )?
+    assert hdr.page_id == 7u32 && hdr.sector_id == 1024u32
+    assert hdr.cluster_count == 42u16 && hdr.lod_level == 1u8 && hdr.biome_id == 1u8
+    for i in 0u64..42u64 {
+        assert pora_io.nanite_cluster_bit_eq(out_clusters[i], clusters[i])
+    }
+
+    // 2. Pack multiple 4096B Nanite cluster pages into a real `.ppak` archive & zero-alloc decode
+    let page_lod0 = pora_io.encode_nanite_cluster_page(10u32, 512u32, 0u8, 0u8, clusters.view_of()[0u64..28u64])?
+    let page_lod1 = pora_io.encode_nanite_cluster_page(11u32, 512u32, 1u8, 0u8, clusters.view_of()[0u64..12u64])?
+    assert page_lod0.len() == 4096u64 && page_lod1.len() == 4096u64
+    let pages_concat = Vec.with_capacity<u8>(8192u64)
+    for b in 0u64..4096u64 { pages_concat.push(page_lod0[b]) }
+    for b in 0u64..4096u64 { pages_concat.push(page_lod1[b]) }
+    let ids = [pora_io.nanite_page_asset_id(512u32, 0u8), pora_io.nanite_page_asset_id(512u32, 1u8)]
+    let ppak = pora_io.pack_nanite_pages_to_ppak(ids, pages_concat.view_of(), true)?
+    assert (ppak.len() & 4095u64) == 0u64
+
+    let reader = pora_io.PpakReader.open(ppak.view_of())?
+    let scratch = Vec.filled<u8>(4096u64, 0u8)
+    let h0 = zero_alloc_read_nanite_page_from_ppak(
+        reader,
+        ppak.view_of(),
+        512u32,
+        0u8,
+        mut scratch.slice_mut(0u64, 4096u64),
+        mut out_clusters.slice_mut(0u64, 42u64),
+    )?
+    assert h0.sector_id == 512u32 && h0.lod_level == 0u8 && h0.cluster_count == 28u16
+    for i in 0u64..28u64 { assert pora_io.nanite_cluster_bit_eq(out_clusters[i], clusters[i]) }
+
+    // 3. Corrupting any byte inside the 4096B Nanite page is caught by FNV-1a checksum
+    let bad_page = page_buf.clone()
+    bad_page[512u64] = bad_page[512u64] ^ 0x80u8
+    assert (try pora_io.decode_nanite_cluster_page_into(bad_page.view_of(), mut out_clusters.slice_mut(0u64, 42u64))) is .Err(.PayloadChecksumMismatch)
+}

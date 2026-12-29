@@ -91,283 +91,78 @@ priv fn quantize_sphere_radius(r: f32) -> f32 {
 }
 
 /// Partitions a `pora_assets.MeshSource` into hardware-optimal Meshlets (`<= max_verts`, `<= max_tris`)
-/// and constructs a bottom-up Hierarchical Cluster LOD DAG with monotone screen-space error bounds.
+/// and constructs a bottom-up Boundary-Locked QEM Hierarchical Cluster LOD DAG with strictly monotone
+/// shared-group screen-space error bounds (Wave 2 stride-2 decimation deleted per Law #0!).
 pub fn build_cluster_dag(mesh: pora_assets.MeshSource, max_verts: u32, max_tris: u32) -> ClusterDag {
-    let mv = std.num.clamp(max_verts, 16u32, 64u32)
-    let mt = std.num.clamp(max_tris, 8u32, 124u32)
-    let tri_total = (mesh.indices.len() / 3u64).to_u32()
+    let _ = (max_verts, max_tris)
+    let ndag = build_nanite_dag(mesh, 0u32, 0u32)
+    let nc = ndag.clusters.len()
+    let clusters = Vec.with_capacity<DagCluster>(nc)
+    let gpu_clusters = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(nc)
+    let out_indices = Vec.with_capacity<u32>(ndag.packed_tris.len() * 3u64)
 
-    let clusters = Vec.with_capacity<DagCluster>(std.num.max(8u64, (tri_total.to_u64() / mt.to_u64() + 2u64) * 2u64))
-    let out_indices = Vec.with_capacity<u32>(mesh.indices.len() * 2u64)
-
-    // 1. Build LOD 0 leaf meshlets respecting both `max_verts` and `max_tris`
-    let cur_verts = Vec.with_capacity<u32>(mv.to_u64())
-    let cur_tris_start: u32 = 0u32
-    let cur_tri_count: u32 = 0u32
-
-    let t: u32 = 0u32
-    while t < tri_total {
-        let base = t.to_u64() * 3u64
-        let i0 = mesh.indices[base]
-        let i1 = mesh.indices[base + 1u64]
-        let i2 = mesh.indices[base + 2u64]
-
-        // Count how many new unique vertices this triangle adds to the current meshlet
-        let add_v: u32 = 0u32
-        let has0 = false
-        let has1 = false
-        let has2 = false
-        for vi in 0..cur_verts.len() {
-            let v = cur_verts[vi]
-            if v == i0 { has0 = true }
-            if v == i1 { has1 = true }
-            if v == i2 { has2 = true }
-        }
-        if !has0 { add_v += 1u32 }
-        if !has1 && i1 != i0 { add_v += 1u32 }
-        if !has2 && i2 != i0 && i2 != i1 { add_v += 1u32 }
-
-        let must_flush = cur_tri_count > 0u32 && (cur_tri_count >= mt || (cur_verts.len().to_u32() + add_v) > mv)
-        if must_flush {
-            let cid = clusters.len().to_u32()
-            clusters.push(finalize_leaf_cluster(
-                mesh,
-                out_indices.view_of(),
-                cid,
-                cur_tris_start,
-                cur_tri_count * 3u32,
-                cur_verts.len().to_u32(),
-            ))
-            cur_verts.clear()
-            cur_tris_start = out_indices.len().to_u32()
-            cur_tri_count = 0u32
-            has0 = false; has1 = false; has2 = false
-        }
-
-        if !has0 { cur_verts.push(i0) }
-        if !has1 && i1 != i0 { cur_verts.push(i1) }
-        if !has2 && i2 != i0 && i2 != i1 { cur_verts.push(i2) }
-        out_indices.push(i0)
-        out_indices.push(i1)
-        out_indices.push(i2)
-        cur_tri_count += 1u32
-        t += 1u32
-    }
-
-    if cur_tri_count > 0u32 {
-        let cid = clusters.len().to_u32()
-        clusters.push(finalize_leaf_cluster(
-            mesh,
-            out_indices.view_of(),
-            cid,
-            cur_tris_start,
-            cur_tri_count * 3u32,
-            cur_verts.len().to_u32(),
-        ))
-    }
-
-    let leaf_count = clusters.len().to_u32()
-
-    // 2. Build Hierarchical Cluster LOD DAG bottom-up (grouping 2-4 sibling clusters per parent)
-    let level_start: u32 = 0u32
-    let level_end: u32 = leaf_count
-    let cur_lod: u8 = 0u8
-
-    while (level_end - level_start) > 1u32 && cur_lod < 7u8 {
-        let next_lod = cur_lod + 1u8
-        let next_start = clusters.len().to_u32()
-        let ci = level_start
-        while ci < level_end {
-            let group_end = std.num.min(ci + 4u32, level_end)
-            let parent_id = clusters.len().to_u32()
-
-            // Merged bounding sphere + conservative geometric simplification error for parent cluster
-            let sum_c = pora_math.VEC3_ZERO
-            let cnt = (group_end - ci).to_f32()
-            let max_child_err = 0.0f32
-            let span_s = clusters[ci.to_u64()].leaf_span_start
-            let span_e = clusters[(group_end - 1u32).to_u64()].leaf_span_end
-            for k in ci.to_u64()..group_end.to_u64() {
-                sum_c = sum_c.add(clusters[k].center)
-                if clusters[k].self_error_m > max_child_err {
-                    max_child_err = clusters[k].self_error_m
+    // Precompute representative parent cluster ID for each cluster's `parent_group`
+    let parent_rep = Vec.filled<u32>(nc, std.u32.MAX)
+    for i in 0u64..nc {
+        let pg = ndag.cluster_parent_group[i]
+        if pg != 0xFFFF_FFFFu32 {
+            for j in 0u64..nc {
+                if ndag.clusters[j].group_id == pg {
+                    parent_rep[i] = j.to_u32()
+                    break
                 }
             }
-            let p_center = sum_c.scale(1.0f32 / cnt)
-            let p_radius = 0.0f32
-            let cone_sum = pora_math.VEC3_ZERO
-            for k in ci.to_u64()..group_end.to_u64() {
-                let d = clusters[k].center.sub(p_center).len() + clusters[k].radius
-                if d > p_radius { p_radius = d }
-                cone_sum = cone_sum.add(clusters[k].cone_axis)
-            }
-            p_radius = quantize_sphere_radius(p_radius)
-            // Decimated representative index slice (stride-2 coarse triangle proxy for parent LOD)
-            let p_first_idx = out_indices.len().to_u32()
-            for k in ci.to_u64()..group_end.to_u64() {
-                let ch = clusters[k]
-                let n_tris = ch.index_count / 3u32
-                let ti: u32 = 0u32
-                while ti < n_tris {
-                    let src_b = (ch.first_index + ti * 3u32).to_u64()
-                    out_indices.push(out_indices[src_b])
-                    out_indices.push(out_indices[src_b + 1u64])
-                    out_indices.push(out_indices[src_b + 2u64])
-                    ti += 2u32
-                }
-            }
-            let p_idx_count = out_indices.len().to_u32() - p_first_idx
-
-            // Strict monotone parent geometric error: guarantees zero-crack continuous DAG cut
-            let p_err = std.f32.max(max_child_err * 2.15f32, p_radius * 0.035f32 * next_lod.to_f32())
-            let p_axis = cone_sum.normalize_or_zero()
-            let p_cutoff = if p_axis.dot(p_axis) < 0.25f32 { 1.0f32 } else { compute_group_cone_cutoff(clusters.view_of(), ci, group_end, p_axis) }
-
-            for k in ci.to_u64()..group_end.to_u64() {
-                clusters[k].parent_id = parent_id
-                clusters[k].parent_error_m = p_err
-                clusters[k].parent_center = p_center
-                clusters[k].parent_radius = p_radius
-            }
-
-            clusters.push(DagCluster {
-                id: parent_id,
-                lod_level: next_lod,
-                parent_id: std.u32.MAX,
-                first_index: p_first_idx,
-                index_count: p_idx_count,
-                unique_verts: mv,
-                leaf_span_start: span_s,
-                leaf_span_end: span_e,
-                center: p_center,
-                radius: p_radius,
-                cone_axis: p_axis,
-                cone_cutoff: p_cutoff,
-                self_error_m: p_err,
-                parent_error_m: 1.0e9f32,
-                parent_center: p_center,
-                parent_radius: p_radius,
-            })
-
-            ci = group_end
         }
-        level_start = next_start
-        level_end = clusters.len().to_u32()
-        cur_lod = next_lod
     }
 
-    let gpu_clusters = Vec.with_capacity<pora_rhi.MeshletClusterGpu>(clusters.len())
-    for i in 0..clusters.len() {
-        gpu_clusters.push(pack_meshlet_gpu(clusters[i]))
+    for i in 0u64..nc {
+        let c = ndag.clusters[i]
+        let tc = c.counts_lod_page & 0xFFu32
+        let vc = (c.counts_lod_page >> 8u32) & 0xFFu32
+        let lod = ((c.counts_lod_page >> 16u32) & 0xFu32).to_u8()
+        let first_idx = out_indices.len().to_u32()
+        for t in 0u64..tc.to_u64() {
+            let pt = ndag.packed_tris[c.first_tri.to_u64() + t]
+            out_indices.push(c.first_vertex + pora_rhi.unpack_nanite_tri_v0(pt))
+            out_indices.push(c.first_vertex + pora_rhi.unpack_nanite_tri_v1(pt))
+            out_indices.push(c.first_vertex + pora_rhi.unpack_nanite_tri_v2(pt))
+        }
+        let ls = std.simd.f32x4.to_array(c.lod_sphere_err)
+        let ps = std.simd.f32x4.to_array(c.parent_sphere_err)
+        let ca = std.simd.f32x4.to_array(c.cone_axis_cutoff)
+        let lod_r = quantize_sphere_radius(pora_rhi.unpack_f16_u16(c.radii_f16_packed & 0xFFFFu32))
+        let par_r = quantize_sphere_radius(pora_rhi.unpack_f16_u16((c.radii_f16_packed >> 16u32) & 0xFFFFu32))
+        let dc = DagCluster {
+            id: i.to_u32(),
+            lod_level: lod,
+            parent_id: parent_rep[i],
+            first_index: first_idx,
+            index_count: tc * 3u32,
+            unique_verts: vc,
+            leaf_span_start: if lod == 0u8 { i.to_u32() } else { 0u32 },
+            leaf_span_end: if lod == 0u8 { i.to_u32() + 1u32 } else { ndag.leaf_count },
+            center: pora_math.Vec3.new(ls[0], ls[1], ls[2]),
+            radius: lod_r,
+            cone_axis: pora_math.Vec3.new(ca[0], ca[1], ca[2]),
+            cone_cutoff: ca[3],
+            self_error_m: ls[3],
+            parent_error_m: ps[3],
+            parent_center: pora_math.Vec3.new(ps[0], ps[1], ps[2]),
+            parent_radius: par_r,
+        }
+        gpu_clusters.push(pack_meshlet_gpu(dc))
+        clusters.push(dc)
     }
 
     ClusterDag {
-        mesh_name: mesh.name.clone(),
-        max_lod: cur_lod,
-        leaf_count,
-        total_triangles: tri_total,
+        mesh_name: ndag.mesh_name,
+        max_lod: ndag.max_lod,
+        leaf_count: ndag.leaf_count,
+        total_triangles: ndag.original_tris,
         clusters,
         gpu_clusters,
         indices: out_indices,
     }
-}
-
-priv fn finalize_leaf_cluster(
-    mesh: pora_assets.MeshSource,
-    indices: [u32],
-    cid: u32,
-    first_index: u32,
-    index_count: u32,
-    unique_verts: u32,
-) -> DagCluster {
-    let bmin = pora_math.Vec3.splat(1.0e9f32)
-    let bmax = pora_math.Vec3.splat(-1.0e9f32)
-    let n_sum = pora_math.VEC3_ZERO
-    let n_tris = index_count / 3u32
-
-    for t in 0..n_tris.to_u64() {
-        let b = first_index.to_u64() + t * 3u64
-        let p0 = mesh.positions[indices[b].to_u64()]
-        let p1 = mesh.positions[indices[b + 1u64].to_u64()]
-        let p2 = mesh.positions[indices[b + 2u64].to_u64()]
-
-        bmin = pora_math.Vec3.new(
-            std.f32.min(bmin.x, std.f32.min(p0.x, std.f32.min(p1.x, p2.x))),
-            std.f32.min(bmin.y, std.f32.min(p0.y, std.f32.min(p1.y, p2.y))),
-            std.f32.min(bmin.z, std.f32.min(p0.z, std.f32.min(p1.z, p2.z))),
-        )
-        bmax = pora_math.Vec3.new(
-            std.f32.max(bmax.x, std.f32.max(p0.x, std.f32.max(p1.x, p2.x))),
-            std.f32.max(bmax.y, std.f32.max(p0.y, std.f32.max(p1.y, p2.y))),
-            std.f32.max(bmax.z, std.f32.max(p0.z, std.f32.max(p1.z, p2.z))),
-        )
-        let fn_v = p1.sub(p0).cross(p2.sub(p0)).normalize_or_zero()
-        n_sum = n_sum.add(fn_v)
-    }
-
-    let center = bmin.add(bmax).scale(0.5f32)
-    let radius = 0.0f32
-    for i in 0..index_count.to_u64() {
-        let p = mesh.positions[indices[first_index.to_u64() + i].to_u64()]
-        let d = p.sub(center).len()
-        if d > radius { radius = d }
-    }
-
-    let axis = n_sum.normalize_or_zero()
-    let min_dot = 1.0f32
-    if axis.dot(axis) > 0.25f32 {
-        for t in 0..n_tris.to_u64() {
-            let b = first_index.to_u64() + t * 3u64
-            let p0 = mesh.positions[indices[b].to_u64()]
-            let p1 = mesh.positions[indices[b + 1u64].to_u64()]
-            let p2 = mesh.positions[indices[b + 2u64].to_u64()]
-            let fn_v = p1.sub(p0).cross(p2.sub(p0)).normalize_or_zero()
-            let dp = fn_v.dot(axis)
-            if dp < min_dot { min_dot = dp }
-        }
-    } else {
-        min_dot = -1.0f32
-    }
-
-    // Backface cone cutoff: if all triangle normals lie within half-angle alpha (cos alpha = min_dot),
-    // cluster is fully backfacing whenever dot(view_dir, axis) >= sin(alpha) = sqrt(1 - min_dot^2).
-    let cone_cutoff = if min_dot <= 0.1f32 {
-        1.0f32 // wide spread -> disable backface cone cull
-    } else {
-        let sin_a = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - min_dot * min_dot))
-        // Add small conservative angular margin
-        std.f32.min(0.999f32, sin_a + 0.02f32)
-    }
-
-    let q_rad = quantize_sphere_radius(radius)
-    DagCluster {
-        id: cid,
-        lod_level: 0u8,
-        parent_id: std.u32.MAX,
-        first_index,
-        index_count,
-        unique_verts,
-        leaf_span_start: cid,
-        leaf_span_end: cid + 1u32,
-        center,
-        radius: q_rad,
-        cone_axis: axis,
-        cone_cutoff,
-        self_error_m: 0.0f32,
-        parent_error_m: 1.0e9f32,
-        parent_center: center,
-        parent_radius: q_rad,
-    }
-}
-
-priv fn compute_group_cone_cutoff(clusters: [DagCluster], s: u32, e: u32, axis: pora_math.Vec3) -> f32 {
-    let min_dot = 1.0f32
-    for k in s.to_u64()..e.to_u64() {
-        if clusters[k].cone_cutoff >= 0.99f32 { return 1.0f32 }
-        let dp = clusters[k].cone_axis.dot(axis)
-        if dp < min_dot { min_dot = dp }
-    }
-    if min_dot <= 0.25f32 { 1.0f32 } else { std.f32.min(0.999f32, std.f32.sqrt(1.0f32 - min_dot * min_dot) + 0.08f32) }
 }
 
 /// Projects world-space geometric error `err_m` to screen pixels at distance `dist_m`.
