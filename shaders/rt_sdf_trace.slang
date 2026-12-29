@@ -12,30 +12,73 @@
 [[vk::binding(4, 0)]] StructuredBuffer<PointLightGpu> lights : register(t4, space0);
 [[vk::binding(5, 0)]] [[vk::image_format("rgba16f")]] WTexture2D<float4> rt_out : register(u5, space0);
 
-// Edge-preserving geometric normal reconstruction from 5-tap depth buffer
+// Edge-preserving geometric normal reconstruction from depth buffer with planar-checked +-2/+-1 central differences
 float3 rt_reconstruct_normal(
     int2 full_px, int2 full_dim, float center_d, float3 center_p,
     float4 ivp0, float4 ivp1, float4 ivp2, float4 ivp3
 ) {
-    int2 pl = int2(max(full_px.x - 1, 0), full_px.y);
-    int2 pr = int2(min(full_px.x + 1, full_dim.x - 1), full_px.y);
-    int2 pu = int2(full_px.x, max(full_px.y - 1, 0));
-    int2 pd = int2(full_px.x, min(full_px.y + 1, full_dim.y - 1));
-
-    float dl = scene_depth.Load(int3(pl, 0));
-    float dr = scene_depth.Load(int3(pr, 0));
-    float du = scene_depth.Load(int3(pu, 0));
-    float dd = scene_depth.Load(int3(pd, 0));
-
     float2 inv_dim = float2(1.0 / (float)full_dim.x, 1.0 / (float)full_dim.y);
-    // Border-safe + deterministic flat-plane tie-breaker prevents y=0/x=0 self-diff collapse & 1-ULP flips
-    bool pick_l = (full_px.x > 0) && ((full_px.x >= full_dim.x - 1) || (abs(dl - center_d) * 1.001 + 1e-6 < abs(dr - center_d)));
-    bool pick_u = (full_px.y > 0) && ((full_px.y >= full_dim.y - 1) || (abs(du - center_d) * 1.001 + 1e-6 < abs(dd - center_d)));
-    float3 pos_x = reconstruct_world_pos((float2(pick_l ? pl : pr) + 0.5) * inv_dim, pick_l ? dl : dr, ivp0, ivp1, ivp2, ivp3);
-    float3 pos_y = reconstruct_world_pos((float2(pick_u ? pu : pd) + 0.5) * inv_dim, pick_u ? du : dd, ivp0, ivp1, ivp2, ivp3);
 
-    float3 dx = pick_l ? (center_p - pos_x) : (pos_x - center_p);
-    float3 dy = pick_u ? (center_p - pos_y) : (pos_y - center_p);
+    int2 pl1 = int2(max(full_px.x - 1, 0), full_px.y);
+    int2 pr1 = int2(min(full_px.x + 1, full_dim.x - 1), full_px.y);
+    int2 pu1 = int2(full_px.x, max(full_px.y - 1, 0));
+    int2 pd1 = int2(full_px.x, min(full_px.y + 1, full_dim.y - 1));
+
+    float dl1 = scene_depth.Load(int3(pl1, 0));
+    float dr1 = scene_depth.Load(int3(pr1, 0));
+    float du1 = scene_depth.Load(int3(pu1, 0));
+    float dd1 = scene_depth.Load(int3(pd1, 0));
+
+    // Wider +-2 px symmetric taps cut D32F finite-difference normal noise by 4x on smooth distant surfaces
+    int2 pl2 = int2(max(full_px.x - 2, 0), full_px.y);
+    int2 pr2 = int2(min(full_px.x + 2, full_dim.x - 1), full_px.y);
+    int2 pu2 = int2(full_px.x, max(full_px.y - 2, 0));
+    int2 pd2 = int2(full_px.x, min(full_px.y + 2, full_dim.y - 1));
+
+    float dl2 = scene_depth.Load(int3(pl2, 0));
+    float dr2 = scene_depth.Load(int3(pr2, 0));
+    float du2 = scene_depth.Load(int3(pu2, 0));
+    float dd2 = scene_depth.Load(int3(pd2, 0));
+
+    float plane_tol = max(abs(1.0 - center_d) * 0.04, 2e-5);
+    float3 dx;
+    if (full_px.x >= 2 && full_px.x <= full_dim.x - 3
+        && abs((dl2 + dr2) * 0.5 - center_d) < plane_tol
+        && abs(dl2 - center_d) < plane_tol * 4.0 && abs(dr2 - center_d) < plane_tol * 4.0) {
+        float3 p_l = reconstruct_world_pos((float2(pl2) + 0.5) * inv_dim, dl2, ivp0, ivp1, ivp2, ivp3);
+        float3 p_r = reconstruct_world_pos((float2(pr2) + 0.5) * inv_dim, dr2, ivp0, ivp1, ivp2, ivp3);
+        dx = p_r - p_l;
+    } else if (full_px.x >= 1 && full_px.x <= full_dim.x - 2
+        && abs((dl1 + dr1) * 0.5 - center_d) < plane_tol
+        && abs(dl1 - center_d) < plane_tol * 3.0 && abs(dr1 - center_d) < plane_tol * 3.0) {
+        float3 p_l = reconstruct_world_pos((float2(pl1) + 0.5) * inv_dim, dl1, ivp0, ivp1, ivp2, ivp3);
+        float3 p_r = reconstruct_world_pos((float2(pr1) + 0.5) * inv_dim, dr1, ivp0, ivp1, ivp2, ivp3);
+        dx = p_r - p_l;
+    } else {
+        // Border-safe + deterministic flat-plane tie-breaker prevents y=0/x=0 self-diff collapse & 1-ULP flips
+        bool pick_l = (full_px.x > 0) && ((full_px.x >= full_dim.x - 1) || (abs(dl1 - center_d) * 1.001 + 1e-6 < abs(dr1 - center_d)));
+        float3 pos_x = reconstruct_world_pos((float2(pick_l ? pl1 : pr1) + 0.5) * inv_dim, pick_l ? dl1 : dr1, ivp0, ivp1, ivp2, ivp3);
+        dx = pick_l ? (center_p - pos_x) : (pos_x - center_p);
+    }
+
+    float3 dy;
+    if (full_px.y >= 2 && full_px.y <= full_dim.y - 3
+        && abs((du2 + dd2) * 0.5 - center_d) < plane_tol
+        && abs(du2 - center_d) < plane_tol * 4.0 && abs(dd2 - center_d) < plane_tol * 4.0) {
+        float3 p_u = reconstruct_world_pos((float2(pu2) + 0.5) * inv_dim, du2, ivp0, ivp1, ivp2, ivp3);
+        float3 p_d = reconstruct_world_pos((float2(pd2) + 0.5) * inv_dim, dd2, ivp0, ivp1, ivp2, ivp3);
+        dy = p_d - p_u;
+    } else if (full_px.y >= 1 && full_px.y <= full_dim.y - 2
+        && abs((du1 + dd1) * 0.5 - center_d) < plane_tol
+        && abs(du1 - center_d) < plane_tol * 3.0 && abs(dd1 - center_d) < plane_tol * 3.0) {
+        float3 p_u = reconstruct_world_pos((float2(pu1) + 0.5) * inv_dim, du1, ivp0, ivp1, ivp2, ivp3);
+        float3 p_d = reconstruct_world_pos((float2(pd1) + 0.5) * inv_dim, dd1, ivp0, ivp1, ivp2, ivp3);
+        dy = p_d - p_u;
+    } else {
+        bool pick_u = (full_px.y > 0) && ((full_px.y >= full_dim.y - 1) || (abs(du1 - center_d) * 1.001 + 1e-6 < abs(dd1 - center_d)));
+        float3 pos_y = reconstruct_world_pos((float2(pick_u ? pu1 : pd1) + 0.5) * inv_dim, pick_u ? du1 : dd1, ivp0, ivp1, ivp2, ivp3);
+        dy = pick_u ? (center_p - pos_y) : (pos_y - center_p);
+    }
 
     float3 n = cross(dy, dx);
     float len_n = length(n);
@@ -123,12 +166,14 @@ float3 eval_ray_light_glints(float3 origin, float3 dir, float max_t, uint light_
         PointLightGpu l = lights[li];
         float3 toL = l.pos_radius.xyz - origin;
         float proj = dot(toL, dir);
-        if (proj <= 0.15 || proj >= max_t) continue;
+        if (proj <= 0.15) continue;
+        float vis_fade = 1.0 - smoothstep(max_t - 0.65, max_t + 0.35, proj);
+        if (vis_fade <= 0.001) continue;
         float3 perp = toL - dir * proj;
         float perp2 = dot(perp, perp);
         float r = max(l.pos_radius.w * 0.28, 0.35);
         float glow = exp(-perp2 / max(r * r * 0.45, 0.08)) / (1.0 + proj * 0.12);
-        glint += l.color_intensity.rgb * (l.color_intensity.w * glow * 0.10);
+        glint += l.color_intensity.rgb * (l.color_intensity.w * glow * 0.10 * vis_fade);
     }
     return min(glint, float3(4.5, 4.5, 4.5));
 }
@@ -165,19 +210,20 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
     uint occ_cnt = min(unpack_sdf_occluder_count(u.reserved0.w), MAX_SDF_OCCLUDERS);
     uint light_count = min((uint)u.viewport_counts.z, 1024u);
 
-    // 1. Ray-Traced Soft Sun Shadow Visibility (guard bevel depth-normal noise; Pass 3 applies exact vertex NdotL)
+    // 1. Ray-Traced Soft Sun Shadow Visibility (smooth bevel guard; Pass 3 applies exact vertex NdotL)
     float rt_shadow = 1.0;
-    if (dot(N, sunL) <= -0.25) {
+    float sun_facing = smoothstep(-0.30, -0.05, dot(N, sunL));
+    if (sun_facing <= 0.001) {
         rt_shadow = 0.0;
     } else if (occ_cnt > 0u) {
-        rt_shadow = trace_sdf_sun_shadow(P + N * 0.07 + sunL * 0.07, sunL, occ_cnt);
+        rt_shadow = trace_sdf_sun_shadow(P + N * 0.07 + sunL * 0.07, sunL, occ_cnt) * sun_facing;
     }
 
-    // 2. Ray-Traced Glossy Reflection (SDF Sphere Trace + Floor Plane + Prev-HDR Tint + Point-Light Glints)
+    // 2. Ray-Traced Glossy Reflection (Cone-Traced SDF + Floor Plane + Prev-HDR Tint + Point-Light Glints)
     float3 refl_origin = P + N * 0.08;
     float t = 0.18;
     const float t_max = 28.0;
-    bool hit = false;
+    float hit_cov = 0.0;
     int hit_idx = -1;
     float hit_t = t_max;
     float3 hit_p = refl_origin + R * t_max;
@@ -187,12 +233,17 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
             float3 sp = refl_origin + R * t;
             int hidx = -1;
             float d = eval_scene_sdf(sp, occ_cnt, hidx);
-            if (d < 0.035 && hidx >= 0) {
-                hit = true;
-                hit_idx = hidx;
-                hit_t = t;
-                hit_p = sp;
-                break;
+            if (hidx >= 0) {
+                // Smooth glossy cone coverage eliminates binary grazing hit/miss cliffs from 1-ULP depth-normal noise
+                float cone_r = max(0.24, t * 0.075);
+                float cov = 1.0 - smoothstep(0.0, cone_r, d);
+                if (cov > hit_cov) {
+                    hit_cov = cov;
+                    hit_idx = hidx;
+                    hit_t = t;
+                    hit_p = sp;
+                }
+                if (hit_cov >= 0.995) break;
             }
             t += clamp(d, 0.22, 4.5);
             if (t >= t_max) break;
@@ -206,11 +257,14 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
         if (tf > 0.12 && tf < hit_t && tf < t_max) {
             float3 fp = refl_origin + R * tf;
             if (abs(fp.x) < 36.0 && abs(fp.z) < 36.0) {
-                hit = true;
-                hit_floor = true;
-                hit_idx = -1;
-                hit_t = tf;
-                hit_p = fp;
+                float fcov = smoothstep(-0.015, -0.06, R.y);
+                if (fcov > hit_cov) {
+                    hit_cov = fcov;
+                    hit_floor = true;
+                    hit_idx = -1;
+                    hit_t = tf;
+                    hit_p = fp;
+                }
             }
         }
     }
@@ -218,7 +272,7 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
     float3 sky_col = eval_rt_sky(R, sunL);
     float3 rt_refl = sky_col;
 
-    if (hit) {
+    if (hit_cov > 0.001) {
         float3 hit_n = float3(0.0, 1.0, 0.0);
         float3 hit_albedo = float3(0.14, 0.15, 0.18);
         float3 hit_emit = float3(0.0, 0.0, 0.0);
@@ -289,9 +343,11 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
         }
 
         float fog_t = saturate(1.0 - exp(-hit_t * 0.028));
-        rt_refl = lerp(hit_rad, sky_col, fog_t);
+        float3 surf_col = lerp(hit_rad, sky_col, fog_t);
+        rt_refl = lerp(sky_col, surf_col, hit_cov);
     }
 
-    rt_refl += eval_ray_light_glints(refl_origin, R, hit_t, light_count);
+    float glint_t = lerp(t_max, hit_t, hit_cov);
+    rt_refl += eval_ray_light_glints(refl_origin, R, glint_t, light_count);
     rt_out.Store(tid.xy, float4(min(max(rt_refl, float3(0.0, 0.0, 0.0)), float3(10.0, 10.0, 10.0)), saturate(rt_shadow)));
 }
