@@ -1,7 +1,7 @@
-/// Pora Engine v5 GPU ABI, capability tiers, and Render Hardware Interface (RHI) contract.
+/// Pora Engine v6 GPU ABI, capability tiers, and Render Hardware Interface (RHI) contract.
 /// Every GPU POD struct derives C11, Metal, WGSL, and HLSL headers directly from Blood
 /// via `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` — zero CPU/GPU drift across all 4 platforms.
-/// See `docs/WAVE5_ABI_CONTRACT.md` for the frozen cross-backend slot & entry-point specification.
+/// See `docs/WAVE6_ABI_CONTRACT.md` for the frozen cross-backend slot & entry-point specification.
 namespace pora_rhi
 
 pub const MAX_POINT_LIGHTS: u32 = 1024u32
@@ -9,10 +9,17 @@ pub const MAX_MESH_ASSETS: u32 = 64u32
 pub const MAX_DRAW_INSTANCES: u32 = 4096u32
 pub const MAX_GPU_PARTICLES: u32 = 4096u32
 pub const MAX_PARTICLE_EMITTERS: u32 = 16u32
+pub const MAX_BONES_PER_SKELETON: u32 = 64u32
+pub const MAX_SKIN_BONES: u32 = 4096u32
+pub const MAX_SDF_OCCLUDERS: u32 = 128u32
 pub const FRAME_UNIFORMS_BYTES: u32 = 320u32
 pub const FRAME_UNIFORMS_FLOATS: u32 = 80u32
 
-// Frozen cross-backend `render_flags` telemetry bitmask (bits 0..5 Wave 4, bits 6..9 Wave 5).
+// Frozen Wave 6 Mega Geometry grazing-angle culling safety epsilons (shared with `shaders/pora_common.slang`).
+pub const PORA_CONE_CULL_EPS: f32 = 0.06f32
+pub const PORA_HIZ_CULL_EPS: f32 = 0.0025f32
+
+// Frozen cross-backend `render_flags` telemetry bitmask (bits 0..5 Wave 4, bits 6..9 Wave 5, bits 10..12 Wave 6).
 pub const PORA_FLAG_MEGA_GEOM: u32 = 1u32
 pub const PORA_FLAG_VSM: u32 = 2u32
 pub const PORA_FLAG_RESTIR: u32 = 4u32
@@ -23,8 +30,32 @@ pub const PORA_FLAG_SVT_NORMAL: u32 = 64u32
 pub const PORA_FLAG_GPU_PARTICLES: u32 = 128u32
 pub const PORA_FLAG_SSR: u32 = 256u32
 pub const PORA_FLAG_CLUSTER_INDIRECT: u32 = 512u32
+pub const PORA_FLAG_GPU_SKINNING: u32 = 1024u32
+pub const PORA_FLAG_RT_SHADOWS_REFL: u32 = 2048u32
+pub const PORA_FLAG_HW_RT_ACTIVE: u32 = 4096u32
 pub const PORA_FLAG_WAVE4_ALL: u32 = 63u32
 pub const PORA_FLAG_WAVE5_ALL: u32 = 1023u32
+pub const PORA_FLAG_WAVE6_SW_ALL: u32 = 4095u32
+pub const PORA_FLAG_WAVE6_HW_ALL: u32 = 8191u32
+
+// Frozen `RenderStats.rt_mode` telemetry values.
+pub const RT_MODE_OFF: u32 = 0u32
+pub const RT_MODE_SW_SDF: u32 = 1u32
+pub const RT_MODE_HW_METAL: u32 = 2u32
+pub const RT_MODE_HW_VULKAN: u32 = 3u32
+pub const RT_MODE_HW_DXR: u32 = 4u32
+
+// Frozen `FrameUniforms.reserved0.z` RT policy request values (`floor(reserved0.z)`).
+pub const RT_POLICY_AUTO: u32 = 0u32
+pub const RT_POLICY_FORCE_SW_SDF: u32 = 1u32
+pub const RT_POLICY_FORCE_HW_RT: u32 = 2u32
+pub const RT_POLICY_OFF: u32 = 3u32
+
+// Frozen `SdfOccluderGpu.half_extents_kind.w` primitive kinds (`floor(w)`).
+pub const SDF_KIND_BOX: u32 = 0u32
+pub const SDF_KIND_CYLINDER_Y: u32 = 1u32
+pub const SDF_KIND_SPHERE: u32 = 2u32
+pub const SDF_KIND_CAPSULE_Y: u32 = 3u32
 
 /// Packs volumetric god-ray strength (`[0.0, 4.0]`) and RCAS sharpen strength (`[0.0, 0.995]`)
 /// into `FrameUniforms.reserved0.y` (`0.0` remains backwards-compatible with Wave 4).
@@ -33,6 +64,70 @@ pub fn pack_godray_sharpen(godray_strength: f32, sharpen_strength: f32) -> f32 {
     let s = if sharpen_strength < 0.0f32 { 0.0f32 } else if sharpen_strength > 0.995f32 { 0.995f32 } else { sharpen_strength }
     let g_q = (g * 256.0f32 + 0.5f32).to_u32()
     g_q.to_f32() + s
+}
+
+/// Packs frame delta time `dt_s` (`[0.0, 0.5]`) and Wave 6 `rt_policy` (`RT_POLICY_*`: `0..3`)
+/// into `FrameUniforms.reserved0.z` with 100% Wave 5 backwards compatibility:
+/// legacy callers passing raw `dt_s` (e.g. `1/60`) unpack as `(RT_POLICY_AUTO, dt_s)`.
+pub fn pack_dt_rt_policy(dt_s: f32, rt_policy: u32) -> f32 {
+    let dt = if dt_s < 0.0f32 { 0.0f32 } else if dt_s > 0.5f32 { 0.5f32 } else { dt_s }
+    let pol = if rt_policy > RT_POLICY_OFF { RT_POLICY_AUTO } else { rt_policy }
+    pol.to_f32() + dt
+}
+
+/// Unpacks `RT_POLICY_*` (`0..3`) from `FrameUniforms.reserved0.z`.
+pub fn unpack_rt_policy(packed: f32) -> u32 {
+    if packed < 0.0f32 { return RT_POLICY_AUTO }
+    let pol = std.f32.floor(packed).to_u32()
+    if pol > RT_POLICY_OFF { RT_POLICY_AUTO } else { pol }
+}
+
+/// Unpacks frame delta time `dt_s` (`[0.0, 0.5]`) from `FrameUniforms.reserved0.z`.
+pub fn unpack_dt_s(packed: f32) -> f32 {
+    if packed <= 0.0f32 { return 0.0f32 }
+    packed - std.f32.floor(packed)
+}
+
+/// Packs `(mesh_pool_count [0..255], sdf_occluder_count [0..255], rt_refl_strength [0.0..1.0])`
+/// into `FrameUniforms.reserved0.w` using exact 24-bit IEEE-754 integer precision:
+/// legacy callers passing raw `mesh_count.to_f32()` unpack cleanly as `(mesh_count, 0, default)`.
+pub fn pack_pool_rt_params(mesh_count: u32, sdf_count: u32, rt_refl_strength: f32) -> f32 {
+    let m = mesh_count & 0xFFu32
+    let s = sdf_count & 0xFFu32
+    let r = if rt_refl_strength < 0.0f32 { 0.0f32 } else if rt_refl_strength > 1.0f32 { 1.0f32 } else { rt_refl_strength }
+    let rq = (r * 255.0f32 + 0.5f32).to_u32() & 0xFFu32
+    (m | (s << 8u32) | (rq << 16u32)).to_f32()
+}
+
+/// Packs `(tag12 [0..4095], bone_offset [0..4094])` into `DrawInstance.metal_emit_flash.w`
+/// using exact 24-bit IEEE-754 integer precision:
+/// - bits `0..11` (`0x000FFF`): existing `mat_class_and_cluster_tag` (`0..4095`, 100% Wave 5 compatible)
+/// - bits `12..23` (`0xFFF000`): `bone_offset + 1` (`0` = static/unskinned, `1..4095` = `bone_palettes[slot - 1 + joint]`)
+pub fn pack_instance_skin_tag(tag12: u32, bone_offset: u32) -> f32 {
+    let base_tag = tag12 & 0xFFFu32
+    let slot = if bone_offset >= 4094u32 { 4095u32 } else { bone_offset + 1u32 }
+    ((slot << 12u32) | base_tag).to_f32()
+}
+
+/// Extracts the low 12-bit `mat_class_and_cluster_tag` from `DrawInstance.metal_emit_flash.w`.
+pub fn unpack_instance_tag12(packed: f32) -> u32 {
+    if packed < 0.0f32 { return 0u32 }
+    std.f32.floor(packed + 0.5f32).to_u32() & 0xFFFu32
+}
+
+/// Extracts the optional bone palette base offset (`0..4094`) from `DrawInstance.metal_emit_flash.w`.
+/// Returns `.None` for all static / unskinned instances (`packed < 4096`).
+pub fn unpack_instance_bone_offset(packed: f32) -> Option<u32> {
+    if packed < 4096.0f32 { return .None }
+    let slot = (std.f32.floor(packed + 0.5f32).to_u32() >> 12u32) & 0xFFFu32
+    if slot == 0u32 { .None } else { .Some(slot - 1u32) }
+}
+
+/// Packs `(sdf_kind [0..3], material_hint [0.0..0.99])` into `SdfOccluderGpu.half_extents_kind.w`.
+pub fn pack_sdf_kind_hint(kind: u32, mat_hint: f32) -> f32 {
+    let k = kind & 3u32
+    let h = if mat_hint < 0.0f32 { 0.0f32 } else if mat_hint > 0.99f32 { 0.99f32 } else { mat_hint }
+    k.to_f32() + h
 }
 
 @derive(Copy, Eq, Show)
@@ -61,6 +156,7 @@ pub enum DiagnosticMode {
     GiRadiance
     AmbientOcclusion
     SvtHeatmap
+    RtReflections
 }
 
 pub fn DiagnosticMode.to_f32(m: DiagnosticMode) -> f32 {
@@ -75,6 +171,7 @@ pub fn DiagnosticMode.to_f32(m: DiagnosticMode) -> f32 {
         .GiRadiance => 7.0f32
         .AmbientOcclusion => 8.0f32
         .SvtHeatmap => 9.0f32
+        .RtReflections => 10.0f32
     }
 }
 
@@ -88,6 +185,7 @@ pub fn DiagnosticMode.from_u32(m: u32) -> DiagnosticMode {
     else if m == 7u32 { .GiRadiance }
     else if m == 8u32 { .AmbientOcclusion }
     else if m == 9u32 { .SvtHeatmap }
+    else if m == 10u32 { .RtReflections }
     else { .Beauty }
 }
 
@@ -101,6 +199,7 @@ pub fn DiagnosticMode.from_name(s: str) -> DiagnosticMode {
     else if s == "gi" || s == "radiance" { .GiRadiance }
     else if s == "ao" || s == "gtao" { .AmbientOcclusion }
     else if s == "svt" { .SvtHeatmap }
+    else if s == "rt" || s == "raytrace" || s == "rt_reflections" || s == "reflections" { .RtReflections }
     else { .Beauty }
 }
 
@@ -165,7 +264,7 @@ pub fn DeviceCaps.browser_webgpu() -> DeviceCaps {
 /// - `post_params`: (exposure_ev, bloom_threshold, bloom_intensity, fog_height_falloff)
 /// - `gi_vsm_params`: (vsm_atlas_dim, vsm_depth_bias, rc_probe_scale, ao_strength)
 /// - `svt_params`: (svt_mip_blend, svt_tile_dim, frame_index_f, render_flags_f)
-/// - `reserved0`: (ssr_strength, godray_sharpen_packed, dt_s, mesh_pool_count_f)
+/// - `reserved0`: (ssr_strength, godray_sharpen_packed, rt_policy_plus_dt_s, packed_pool_sdf_rt_params)
 @repr(C, nopad)
 @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
 pub struct FrameUniforms {
@@ -297,7 +396,133 @@ pub struct ParticleEmitterGpu {
     pub rate_kind_vel: simd<f32, 4>
 }
 
-/// Emits C11 header declaring all Pora Engine v5 GPU ABI structs with `_Static_assert` checks.
+/// Per-vertex GPU skinning weights side-buffer entry (32 bytes, 16-byte aligned, zero implicit padding).
+/// Aligned 1:1 with `GpuMeshPool.vertices` (keeping static `VertexGpu` at 32B with zero bloat!).
+/// Indexed in `vsm_depth_vs`, `depth_prepass_vs`, and `arena_vs` by global `SV_VertexID`.
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct SkinWeightGpu {
+    pub j0: u32
+    pub j1: u32
+    pub j2: u32
+    pub j3: u32
+    pub weights: simd<f32, 4>
+}
+
+pub fn SkinWeightGpu.unskinned() -> SkinWeightGpu {
+    SkinWeightGpu {
+        j0: 0u32,
+        j1: 0u32,
+        j2: 0u32,
+        j3: 0u32,
+        weights: std.simd.f32x4.splat(0.0f32),
+    }
+}
+
+/// Affine 3x4 row-major skeletal bone skinning matrix (48 bytes = 3 x float4, 16-byte aligned, Copy <= 64B).
+/// Transforms local-space vertex `p` via `float3(dot(row0, float4(p,1)), dot(row1, float4(p,1)), dot(row2, float4(p,1)))`.
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct BoneMatGpu {
+    pub row0: simd<f32, 4>
+    pub row1: simd<f32, 4>
+    pub row2: simd<f32, 4>
+}
+
+pub fn BoneMatGpu.identity() -> BoneMatGpu {
+    BoneMatGpu {
+        row0: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        row1: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+        row2: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32]),
+    }
+}
+
+/// Volume-preserving Dual-Quaternion skeletal bone transform (32 bytes = 2 x float4, 16-byte aligned).
+/// - `real`: unit rotation quaternion `(qx, qy, qz, qw)`
+/// - `dual`: dual translation part `0.5 * (tx, ty, tz, 0) * real`
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct DualQuatGpu {
+    pub real: simd<f32, 4>
+    pub dual: simd<f32, 4>
+}
+
+pub fn DualQuatGpu.identity() -> DualQuatGpu {
+    DualQuatGpu {
+        real: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        dual: std.simd.f32x4.splat(0.0f32),
+    }
+}
+
+/// Constructs a unit `DualQuatGpu` from rotation quaternion `(qx, qy, qz, qw)` and translation `(tx, ty, tz)`.
+pub fn DualQuatGpu.from_rot_trans(
+    qx: f32, qy: f32, qz: f32, qw: f32,
+    tx: f32, ty: f32, tz: f32,
+) -> DualQuatGpu {
+    let n2 = qx * qx + qy * qy + qz * qz + qw * qw
+    let inv = if n2 > 1.0e-12f32 { 1.0f32 / std.f32.sqrt(n2) } else { 1.0f32 }
+    let rx = if n2 > 1.0e-12f32 { qx * inv } else { 0.0f32 }
+    let ry = if n2 > 1.0e-12f32 { qy * inv } else { 0.0f32 }
+    let rz = if n2 > 1.0e-12f32 { qz * inv } else { 0.0f32 }
+    let rw = if n2 > 1.0e-12f32 { qw * inv } else { 1.0f32 }
+    let dx = 0.5f32 * (tx * rw + ty * rz - tz * ry)
+    let dy = 0.5f32 * (-tx * rz + ty * rw + tz * rx)
+    let dz = 0.5f32 * (tx * ry - ty * rx + tz * rw)
+    let dw = -0.5f32 * (tx * rx + ty * ry + tz * rz)
+    DualQuatGpu {
+        real: std.simd.f32x4.from_array([rx, ry, rz, rw]),
+        dual: std.simd.f32x4.from_array([dx, dy, dz, dw]),
+    }
+}
+
+/// Converts a (possibly blended) `DualQuatGpu` into an exact rigid 3x4 affine `BoneMatGpu`.
+pub fn DualQuatGpu.to_bone_mat(dq: DualQuatGpu) -> BoneMatGpu {
+    let r = std.simd.f32x4.to_array(dq.real)
+    let d = std.simd.f32x4.to_array(dq.dual)
+    let n2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]
+    if n2 < 1.0e-12f32 { return BoneMatGpu.identity() }
+    let inv = 1.0f32 / std.f32.sqrt(n2)
+    let rx = r[0] * inv
+    let ry = r[1] * inv
+    let rz = r[2] * inv
+    let rw = r[3] * inv
+    let dx0 = d[0] * inv
+    let dy0 = d[1] * inv
+    let dz0 = d[2] * inv
+    let dw0 = d[3] * inv
+    // Orthogonalize dual part against normalized real part (required after linear dual-quat blending)
+    let rd = rx * dx0 + ry * dy0 + rz * dz0 + rw * dw0
+    let dx = dx0 - rx * rd
+    let dy = dy0 - ry * rd
+    let dz = dz0 - rz * rd
+    let dw = dw0 - rw * rd
+
+    let tx = 2.0f32 * (rw * dx - dw * rx + ry * dz - rz * dy)
+    let ty = 2.0f32 * (rw * dy - dw * ry + rz * dx - rx * dz)
+    let tz = 2.0f32 * (rw * dz - dw * rz + rx * dy - ry * dx)
+
+    let xx = rx * rx; let yy = ry * ry; let zz = rz * rz
+    let xy = rx * ry; let xz = rx * rz; let yz = ry * rz
+    let wx = rw * rx; let wy = rw * ry; let wz = rw * rz
+    BoneMatGpu {
+        row0: std.simd.f32x4.from_array([1.0f32 - 2.0f32 * (yy + zz), 2.0f32 * (xy - wz), 2.0f32 * (xz + wy), tx]),
+        row1: std.simd.f32x4.from_array([2.0f32 * (xy + wz), 1.0f32 - 2.0f32 * (xx + zz), 2.0f32 * (yz - wx), ty]),
+        row2: std.simd.f32x4.from_array([2.0f32 * (xz - wy), 2.0f32 * (yz + wx), 1.0f32 - 2.0f32 * (xx + yy), tz]),
+    }
+}
+
+/// Deterministic world-space SDF occluder primitive for cross-backend software RT shadows & reflections
+/// fallback on Lavapipe / WARP / WebGPU / Paravirtual Metal (32 bytes = 2 x float4, 16-byte aligned).
+/// - `center_radius`: (world_cx, world_cy, world_cz, bound_radius_m)
+/// - `half_extents_kind`: (hx, hy, hz, `pack_sdf_kind_hint(kind, mat_hint)`)
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct SdfOccluderGpu {
+    pub center_radius: simd<f32, 4>
+    pub half_extents_kind: simd<f32, 4>
+}
+
+/// Emits C11 header declaring all Pora Engine v6 GPU ABI structs with `_Static_assert` checks.
 pub fn emit_c_abi_header() -> str {
     abi.c_header("PORA_GPU_ABI_H", [
         abi.C.c_decl(Option<FrameUniforms>.None),
@@ -309,6 +534,10 @@ pub fn emit_c_abi_header() -> str {
         abi.C.c_decl(Option<SvtFeedbackGpu>.None),
         abi.C.c_decl(Option<ParticleGpu>.None),
         abi.C.c_decl(Option<ParticleEmitterGpu>.None),
+        abi.C.c_decl(Option<SkinWeightGpu>.None),
+        abi.C.c_decl(Option<BoneMatGpu>.None),
+        abi.C.c_decl(Option<DualQuatGpu>.None),
+        abi.C.c_decl(Option<SdfOccluderGpu>.None),
     ])
 }
 
@@ -324,6 +553,10 @@ pub fn emit_metal_abi_header() -> str {
         abi.Metal.metal_decl(Option<SvtFeedbackGpu>.None),
         abi.Metal.metal_decl(Option<ParticleGpu>.None),
         abi.Metal.metal_decl(Option<ParticleEmitterGpu>.None),
+        abi.Metal.metal_decl(Option<SkinWeightGpu>.None),
+        abi.Metal.metal_decl(Option<BoneMatGpu>.None),
+        abi.Metal.metal_decl(Option<DualQuatGpu>.None),
+        abi.Metal.metal_decl(Option<SdfOccluderGpu>.None),
     ])
 }
 
@@ -339,6 +572,10 @@ pub fn emit_wgsl_abi_header() -> str {
         abi.Wgsl.wgsl_decl(Option<SvtFeedbackGpu>.None),
         abi.Wgsl.wgsl_decl(Option<ParticleGpu>.None),
         abi.Wgsl.wgsl_decl(Option<ParticleEmitterGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<SkinWeightGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<BoneMatGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<DualQuatGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<SdfOccluderGpu>.None),
     ])
 }
 
@@ -354,5 +591,9 @@ pub fn emit_hlsl_abi_header() -> str {
         abi.Hlsl.hlsl_decl(Option<SvtFeedbackGpu>.None),
         abi.Hlsl.hlsl_decl(Option<ParticleGpu>.None),
         abi.Hlsl.hlsl_decl(Option<ParticleEmitterGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<SkinWeightGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<BoneMatGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<DualQuatGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<SdfOccluderGpu>.None),
     ])
 }

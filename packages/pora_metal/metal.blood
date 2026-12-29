@@ -3,7 +3,7 @@
 /// `VertexGpu` 32B, `MeshDescriptorGpu` 32B, `MeshletClusterGpu` 64B) with zero drift.
 namespace pora_metal
 
-/// Extended v5 GPU render telemetry (96 bytes, C-aligned, matches `PoraRenderStats`).
+/// Extended v6 GPU render telemetry (112 bytes, C-aligned, matches `PoraRenderStats`).
 @repr(C)
 @derive(Eq, Show)
 pub struct RenderStats {
@@ -29,6 +29,10 @@ pub struct RenderStats {
     pub pass_pbr_us: u32
     pub pass_particles_us: u32
     pub pass_post_us: u32
+    pub pass_rt_us: u32
+    pub rt_mode: u32
+    pub rt_blas_count: u32
+    pub rt_tlas_instances: u32
 }
 
 pub fn RenderStats.zeroed(width: u32, height: u32) -> RenderStats {
@@ -55,6 +59,10 @@ pub fn RenderStats.zeroed(width: u32, height: u32) -> RenderStats {
         pass_pbr_us: 0u32,
         pass_particles_us: 0u32,
         pass_post_us: 0u32,
+        pass_rt_us: 0u32,
+        rt_mode: 0u32,
+        rt_blas_count: 0u32,
+        rt_tlas_instances: 0u32,
     }
 }
 
@@ -97,6 +105,18 @@ pub extern service NativeMetal {
     fn upload_particle_emitters(
         emitters: [pora_rhi.ParticleEmitterGpu],
     ) -> i32 = "pora_metal_upload_particle_emitters"
+
+    fn upload_skin_weights(
+        weights: [pora_rhi.SkinWeightGpu],
+    ) -> i32 = "pora_metal_upload_skin_weights"
+
+    fn upload_bone_palettes(
+        bones: [pora_rhi.BoneMatGpu],
+    ) -> i32 = "pora_metal_upload_bone_palettes"
+
+    fn upload_sdf_occluders(
+        occluders: [pora_rhi.SdfOccluderGpu],
+    ) -> i32 = "pora_metal_upload_sdf_occluders"
 
     fn verify_gpu_cloth(steps: u32) -> i32 = "pora_metal_verify_gpu_cloth"
 
@@ -176,6 +196,30 @@ pub fn upload_particle_emitters(
     emitters: [pora_rhi.ParticleEmitterGpu],
 ) needs { NativeMetal } fails { MetalError } {
     let rc = NativeMetal.upload_particle_emitters(emitters)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_skin_weights(
+    weights: [pora_rhi.SkinWeightGpu],
+) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_skin_weights(weights)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_bone_palettes(
+    bones: [pora_rhi.BoneMatGpu],
+) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_bone_palettes(bones)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_sdf_occluders(
+    occluders: [pora_rhi.SdfOccluderGpu],
+) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_sdf_occluders(occluders)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }

@@ -1,6 +1,6 @@
 /// Live macOS Interactive Metal Window (`pora play [w] [h] [max_frames] [mode] [--room XXXX-XXXX] [--lobby ws://127.0.0.1:8787]`).
 /// Drives AppKit + CAMetalLayer (4x MSAA, BGRA8Unorm, ProMotion VRR) using `pora_ecs.FixedClock`,
-/// `pora_rhi.LowLatencyVrrPacer`, all 10 `DiagnosticMode` passes (`0..9`), live state-preserving
+/// `pora_rhi.LowLatencyVrrPacer`, all 11 `DiagnosticMode` passes (`0..10`), live state-preserving
 /// hot-reload on pressing `R`, and native cross-play `pora_net` session hooks.
 namespace pora_cli
 

@@ -8,16 +8,31 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert std.mem.size_of<pora_rhi.MeshDescriptorGpu>() == 32u64
     assert std.mem.size_of<pora_rhi.MeshletClusterGpu>() == 64u64
     assert std.mem.size_of<pora_rhi.SvtFeedbackGpu>() == 16u64
+    assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64
+    assert std.mem.size_of<pora_rhi.ParticleEmitterGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.SkinWeightGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.BoneMatGpu>() == 48u64
+    assert std.mem.size_of<pora_rhi.DualQuatGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.SdfOccluderGpu>() == 32u64
+
+    assert pora_rhi.PORA_FLAG_GPU_SKINNING == 1024u32
+    assert pora_rhi.PORA_FLAG_RT_SHADOWS_REFL == 2048u32
+    assert pora_rhi.PORA_FLAG_HW_RT_ACTIVE == 4096u32
+    assert pora_rhi.PORA_FLAG_WAVE6_SW_ALL == 4095u32
+    assert pora_rhi.PORA_FLAG_WAVE6_HW_ALL == 8191u32
 
     assert pora_rhi.DeviceCaps.metal_apple_silicon().max_point_lights == 1024u32
     assert pora_rhi.DeviceCaps.browser_webgpu().max_point_lights == 1024u32
     assert pora_rhi.DiagnosticMode.SvtHeatmap.to_f32() == 9.0f32
+    assert pora_rhi.DiagnosticMode.RtReflections.to_f32() == 10.0f32
     assert pora_rhi.DiagnosticMode.from_name("vsm") == .ShadowMask
     assert pora_rhi.DiagnosticMode.from_name("gi") == .GiRadiance
     assert pora_rhi.DiagnosticMode.from_name("ao") == .AmbientOcclusion
     assert pora_rhi.DiagnosticMode.from_name("svt") == .SvtHeatmap
+    assert pora_rhi.DiagnosticMode.from_name("rt") == .RtReflections
     assert pora_rhi.DiagnosticMode.from_u32(6u32) == .ShadowMask
     assert pora_rhi.DiagnosticMode.from_u32(9u32) == .SvtHeatmap
+    assert pora_rhi.DiagnosticMode.from_u32(10u32) == .RtReflections
 
     let c_hdr = pora_rhi.emit_c_abi_header()
     assert c_hdr.contains("FrameUniforms")
@@ -27,20 +42,89 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert c_hdr.contains("MeshDescriptorGpu")
     assert c_hdr.contains("MeshletClusterGpu")
     assert c_hdr.contains("SvtFeedbackGpu")
+    assert c_hdr.contains("SkinWeightGpu")
+    assert c_hdr.contains("BoneMatGpu")
+    assert c_hdr.contains("DualQuatGpu")
+    assert c_hdr.contains("SdfOccluderGpu")
 
     let m_hdr = pora_rhi.emit_metal_abi_header()
     assert m_hdr.contains("FrameUniforms")
     assert m_hdr.contains("VertexGpu")
     assert m_hdr.contains("MeshDescriptorGpu")
+    assert m_hdr.contains("SkinWeightGpu")
+    assert m_hdr.contains("BoneMatGpu")
+    assert m_hdr.contains("SdfOccluderGpu")
 
     let w_hdr = pora_rhi.emit_wgsl_abi_header()
     assert w_hdr.contains("FrameUniforms")
     assert w_hdr.contains("PointLightGpu")
     assert w_hdr.contains("SvtFeedbackGpu")
+    assert w_hdr.contains("SkinWeightGpu")
+    assert w_hdr.contains("BoneMatGpu")
+    assert w_hdr.contains("SdfOccluderGpu")
 
     let h_hdr = pora_rhi.emit_hlsl_abi_header()
     assert h_hdr.contains("FrameUniforms")
     assert h_hdr.contains("MeshletClusterGpu")
+    assert h_hdr.contains("SkinWeightGpu")
+    assert h_hdr.contains("BoneMatGpu")
+    assert h_hdr.contains("SdfOccluderGpu")
+}
+
+test "Wave 6 GPU skinning, DualQuat conversion, RT policy packing, and GpuMeshPool skin alignment" {
+    // 1. RT policy + dt_s packing into reserved0.z preserves Wave 5 backwards compatibility
+    assert pora_rhi.unpack_rt_policy(1.0f32 / 60.0f32) == pora_rhi.RT_POLICY_AUTO
+    let dt_legacy = pora_rhi.unpack_dt_s(1.0f32 / 60.0f32)
+    assert std.f32.abs(dt_legacy - (1.0f32 / 60.0f32)) < 1.0e-5f32
+
+    let sw_packed = pora_rhi.pack_dt_rt_policy(1.0f32 / 60.0f32, pora_rhi.RT_POLICY_FORCE_SW_SDF)
+    assert pora_rhi.unpack_rt_policy(sw_packed) == pora_rhi.RT_POLICY_FORCE_SW_SDF
+    assert std.f32.abs(pora_rhi.unpack_dt_s(sw_packed) - (1.0f32 / 60.0f32)) < 1.0e-5f32
+
+    // 2. DrawInstance.metal_emit_flash.w 24-bit packing (static vs skinned bone_offset)
+    assert pora_rhi.unpack_instance_bone_offset(1603.0f32) is .None
+    assert pora_rhi.unpack_instance_tag12(1603.0f32) == 1603u32
+    let hero_packed = pora_rhi.pack_instance_skin_tag(1603u32, 0u32)
+    assert pora_rhi.unpack_instance_tag12(hero_packed) == 1603u32
+    assert pora_rhi.unpack_instance_bone_offset(hero_packed) == .Some(0u32)
+    let enemy_packed = pora_rhi.pack_instance_skin_tag(2928u32, 320u32)
+    assert pora_rhi.unpack_instance_tag12(enemy_packed) == 2928u32
+    assert pora_rhi.unpack_instance_bone_offset(enemy_packed) == .Some(320u32)
+
+    // 3. DualQuatGpu -> BoneMatGpu exact 90-deg Y rotation + translation round-trip
+    let s = 0.70710678f32
+    let dq = pora_rhi.DualQuatGpu.from_rot_trans(0.0f32, s, 0.0f32, s, 2.5f32, -1.0f32, 4.0f32)
+    let bm = dq.to_bone_mat()
+    let r0 = std.simd.f32x4.to_array(bm.row0)
+    let r1 = std.simd.f32x4.to_array(bm.row1)
+    let r2 = std.simd.f32x4.to_array(bm.row2)
+    assert std.f32.abs(r0[0]) < 1.0e-4f32 && std.f32.abs(r0[2] - 1.0f32) < 1.0e-4f32 && std.f32.abs(r0[3] - 2.5f32) < 1.0e-4f32
+    assert std.f32.abs(r1[1] - 1.0f32) < 1.0e-4f32 && std.f32.abs(r1[3] + 1.0f32) < 1.0e-4f32
+    assert std.f32.abs(r2[0] + 1.0f32) < 1.0e-4f32 && std.f32.abs(r2[3] - 4.0f32) < 1.0e-4f32
+
+    // 4. GpuMeshPool keeps skin_weights aligned 1:1 with vertices after mixing static + skinned meshes
+    let pool = pora_rhi.GpuMeshPool.new(16u64, 16u64, 4u64)
+    let v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.5f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.5f32]),
+    }
+    let cl = pora_rhi.MeshletClusterGpu {
+        bound_sphere: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0e9f32]),
+        index_lod_err: std.simd.f32x4.from_array([0.0f32, 3.0f32, 0.0f32, 0.0f32]),
+    }
+    let _ = pool.register_mesh([v, v, v], [0u32, 1u32, 2u32], [cl], 0u32)
+    assert pool.total_skin_weights() == 0u32
+    let sw = pora_rhi.SkinWeightGpu {
+        j0: 2u32, j1: 5u32, j2: 0u32, j3: 0u32,
+        weights: std.simd.f32x4.from_array([0.75f32, 0.25f32, 0.0f32, 0.0f32]),
+    }
+    let _ = pool.register_skinned_mesh([v, v, v], [sw, sw, sw], [0u32, 1u32, 2u32], [cl], 1u32)
+    assert pool.total_vertices() == 6u32 && pool.total_skin_weights() == 6u32
+    let raw = Vec.filled<u32>(48u64, 0u32)
+    assert pool.copy_skin_weights_raw_u32(mut raw.slice_mut(0u64, 48u64)) == 6u32
+    assert raw[0] == 0u32 && raw[24] == 2u32 && raw[25] == 5u32
 }
 
 test "GpuMeshPool registers multi-mesh assets, rebases indices/clusters, and exports flat buffers" {

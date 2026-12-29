@@ -92,6 +92,31 @@ struct ParticleEmitterGpu {
     float4 rate_kind_vel; // (spawn_rate_hz, kind_f32, init_speed_mps, spread_rad)
 };
 
+// Wave 6 GPU Skinning & Software/Hardware RT PODs (exact 1:1 with Blood `@repr(C, nopad)`)
+struct SkinWeightGpu {
+    uint j0;
+    uint j1;
+    uint j2;
+    uint j3;
+    float4 weights;
+};
+
+struct BoneMatGpu {
+    float4 row0;
+    float4 row1;
+    float4 row2;
+};
+
+struct DualQuatGpu {
+    float4 real;
+    float4 dual;
+};
+
+struct SdfOccluderGpu {
+    float4 center_radius;     // (world_cx, world_cy, world_cz, bound_radius_m)
+    float4 half_extents_kind; // (hx, hy, hz, kind + mat_hint)
+};
+
 static const uint PORA_FLAG_MEGA_GEOM        = 1u;
 static const uint PORA_FLAG_VSM              = 2u;
 static const uint PORA_FLAG_RESTIR           = 4u;
@@ -102,11 +127,38 @@ static const uint PORA_FLAG_SVT_NORMAL       = 64u;
 static const uint PORA_FLAG_GPU_PARTICLES    = 128u;
 static const uint PORA_FLAG_SSR              = 256u;
 static const uint PORA_FLAG_CLUSTER_INDIRECT = 512u;
+static const uint PORA_FLAG_GPU_SKINNING     = 1024u;
+static const uint PORA_FLAG_RT_SHADOWS_REFL  = 2048u;
+static const uint PORA_FLAG_HW_RT_ACTIVE     = 4096u;
+static const uint PORA_FLAG_WAVE5_ALL        = 1023u;
+static const uint PORA_FLAG_WAVE6_SW_ALL     = 4095u;
+static const uint PORA_FLAG_WAVE6_HW_ALL     = 8191u;
+
+static const uint RT_MODE_OFF                = 0u;
+static const uint RT_MODE_SW_SDF             = 1u;
+static const uint RT_MODE_HW_METAL           = 2u;
+static const uint RT_MODE_HW_VULKAN          = 3u;
+static const uint RT_MODE_HW_DXR             = 4u;
+
+static const uint RT_POLICY_AUTO             = 0u;
+static const uint RT_POLICY_FORCE_SW_SDF     = 1u;
+static const uint RT_POLICY_FORCE_HW_RT      = 2u;
+static const uint RT_POLICY_OFF              = 3u;
+
+static const uint SDF_KIND_BOX               = 0u;
+static const uint SDF_KIND_CYLINDER_Y        = 1u;
+static const uint SDF_KIND_SPHERE            = 2u;
+static const uint SDF_KIND_CAPSULE_Y         = 3u;
 
 static const uint MAX_GPU_PARTICLES          = 4096u;
 static const uint MAX_PARTICLE_EMITTERS      = 16u;
+static const uint MAX_BONES_PER_SKELETON     = 64u;
+static const uint MAX_SKIN_BONES             = 4096u;
+static const uint MAX_SDF_OCCLUDERS          = 128u;
 static const uint RESTIR_TILE_COLS           = 120u;
 static const uint RESTIR_TILE_ROWS           = 68u;
+static const float PORA_CONE_CULL_EPS        = 0.06;
+static const float PORA_HIZ_CULL_EPS         = 0.0025;
 
 float unpack_godray_strength(float packed) {
     return floor(max(packed, 0.0)) / 256.0;
@@ -114,6 +166,129 @@ float unpack_godray_strength(float packed) {
 
 float unpack_sharpen_strength(float packed) {
     return frac(max(packed, 0.0));
+}
+
+uint unpack_rt_policy(float packed) {
+    uint pol = (uint)floor(max(packed, 0.0));
+    return (pol <= RT_POLICY_OFF) ? pol : RT_POLICY_AUTO;
+}
+
+float unpack_dt_s(float packed) {
+    return frac(max(packed, 0.0));
+}
+
+uint unpack_mesh_pool_count(float packed) {
+    return ((uint)max(0.0, floor(packed + 0.5))) & 0xFFu;
+}
+
+uint unpack_sdf_occluder_count(float packed) {
+    return (((uint)max(0.0, floor(packed + 0.5))) >> 8u) & 0xFFu;
+}
+
+float unpack_rt_refl_strength(float packed) {
+    uint rq = (((uint)max(0.0, floor(packed + 0.5))) >> 16u) & 0xFFu;
+    return (rq > 0u) ? ((float)rq / 255.0) : 0.72;
+}
+
+uint unpack_instance_tag12(float packed) {
+    return ((uint)max(0.0, floor(packed + 0.5))) & 0xFFFu;
+}
+
+bool unpack_instance_skin_base(float packed, out uint bone_base) {
+    uint p = (uint)max(0.0, floor(packed + 0.5));
+    uint slot = (p >> 12u) & 0xFFFu;
+    if (slot == 0u) {
+        bone_base = 0u;
+        return false;
+    }
+    bone_base = slot - 1u;
+    return true;
+}
+
+BoneMatGpu dual_quat_to_bone_mat(DualQuatGpu dq) {
+    float n2 = dot(dq.real, dq.real);
+    BoneMatGpu bm;
+    if (n2 < 1e-12) {
+        bm.row0 = float4(1.0, 0.0, 0.0, 0.0);
+        bm.row1 = float4(0.0, 1.0, 0.0, 0.0);
+        bm.row2 = float4(0.0, 0.0, 1.0, 0.0);
+        return bm;
+    }
+    float inv = rsqrt(n2);
+    float4 r = dq.real * inv;
+    float4 d = dq.dual * inv;
+    d -= r * dot(r, d);
+
+    float tx = 2.0 * (r.w * d.x - d.w * r.x + r.y * d.z - r.z * d.y);
+    float ty = 2.0 * (r.w * d.y - d.w * r.y + r.z * d.x - r.x * d.z);
+    float tz = 2.0 * (r.w * d.z - d.w * r.z + r.x * d.y - r.y * d.x);
+
+    float xx = r.x * r.x, yy = r.y * r.y, zz = r.z * r.z;
+    float xy = r.x * r.y, xz = r.x * r.z, yz = r.y * r.z;
+    float wx = r.w * r.x, wy = r.w * r.y, wz = r.w * r.z;
+
+    bm.row0 = float4(1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),       2.0 * (xz + wy),       tx);
+    bm.row1 = float4(2.0 * (xy + wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),       ty);
+    bm.row2 = float4(2.0 * (xz - wy),       2.0 * (yz + wx),       1.0 - 2.0 * (xx + yy), tz);
+    return bm;
+}
+
+// Canonical 4-bone linear-blend skinning helper shared 1:1 by vsm_depth_vs, depth_prepass_vs, and arena_vs!
+void apply_skin_4bones(
+    float3 local_pos,
+    float3 local_norm,
+    float4 w,
+    BoneMatGpu b0,
+    BoneMatGpu b1,
+    BoneMatGpu b2,
+    BoneMatGpu b3,
+    out float3 out_pos,
+    out float3 out_norm
+) {
+    float wsum = w.x + w.y + w.z + w.w;
+    if (wsum <= 1e-4) {
+        out_pos = local_pos;
+        out_norm = local_norm;
+        return;
+    }
+    float4 wn = w / wsum;
+    float4 r0 = b0.row0 * wn.x + b1.row0 * wn.y + b2.row0 * wn.z + b3.row0 * wn.w;
+    float4 r1 = b0.row1 * wn.x + b1.row1 * wn.y + b2.row1 * wn.z + b3.row1 * wn.w;
+    float4 r2 = b0.row2 * wn.x + b1.row2 * wn.y + b2.row2 * wn.z + b3.row2 * wn.w;
+    float4 p4 = float4(local_pos, 1.0);
+    out_pos = float3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+    float3 sn = float3(dot(r0.xyz, local_norm), dot(r1.xyz, local_norm), dot(r2.xyz, local_norm));
+    float sn_len = length(sn);
+    out_norm = (sn_len > 1e-5) ? (sn / sn_len) : local_norm;
+}
+
+uint unpack_sdf_kind(float packed) {
+    return ((uint)floor(max(packed, 0.0))) & 3u;
+}
+
+float unpack_sdf_hint(float packed) {
+    return frac(max(packed, 0.0));
+}
+
+// Deterministic signed distance to a world-space SdfOccluderGpu (box, Y-cylinder, sphere, Y-capsule).
+float eval_sdf_occluder(float3 p, SdfOccluderGpu occ) {
+    float3 d = p - occ.center_radius.xyz;
+    float3 h = max(occ.half_extents_kind.xyz, float3(0.01, 0.01, 0.01));
+    uint kind = unpack_sdf_kind(occ.half_extents_kind.w);
+    if (kind == SDF_KIND_CYLINDER_Y) {
+        float2 q = abs(float2(length(d.xz), d.y)) - float2(h.x, h.y);
+        return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0, 0.0)));
+    }
+    if (kind == SDF_KIND_SPHERE) {
+        return length(d) - h.x;
+    }
+    if (kind == SDF_KIND_CAPSULE_Y) {
+        float seg = max(h.y - h.x, 0.0);
+        float3 dc = float3(d.x, d.y - clamp(d.y, -seg, seg), d.z);
+        return length(dc) - h.x;
+    }
+    float3 qb = abs(d) - h;
+    return length(max(qb, float3(0.0, 0.0, 0.0))) + min(max(qb.x, max(qb.y, qb.z)), 0.0);
 }
 
 uint pcg_hash(uint v) {

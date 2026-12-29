@@ -222,7 +222,8 @@ float4 sky_fs(SkyOut inp) : SV_Target {
     if (mode > 5.5 && mode < 6.5) return float4(0.15, 0.18, 0.22, 1.0);
     if (mode > 6.5 && mode < 7.5) return float4(linear_to_srgb(saturate(u.sky_horizon_exp.rgb * 0.45)), 1.0);
     if (mode > 7.5 && mode < 8.5) return float4(1.0, 1.0, 1.0, 1.0);
-    if (mode > 8.5) return float4(0.05, 0.08, 0.14, 1.0);
+    if (mode > 8.5 && mode < 9.5) return float4(0.05, 0.08, 0.14, 1.0);
+    if (mode > 9.5) return float4(0.02, 0.04, 0.09, 1.0);
 
     float t = saturate(inp.uv.y * 1.15);
     float3 sky = lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.52));
@@ -486,17 +487,15 @@ float4 arena_fs(VSOut inp) : SV_Target {
 
     // Mode 5: Authentic VisBuffer / Meshlet Cluster Heatmap from (InstanceID, MeshletID, ClusterID, LOD)
     if (mode > 4.5 && mode < 5.5) {
-        uint cid = (uint)max(0.0, floor(cluster_tag_f + 0.5));
+        uint cid = unpack_instance_tag12(cluster_tag_f);
         uint mid = (uint)max(0.0, floor(mesh_id_f + 0.5));
-        uint lod = (cid >> 16u) & 7u;
-        uint cluster_idx = (cid & 0xFFFFu) * 31u + inp.meshlet_id;
-        uint h = pcg_hash((cluster_idx * 1664525u) ^ (inp.inst_id * 1013904223u) ^ (mid * 2246822519u) ^ (lod * 374761393u));
+        uint cluster_idx = cid * 31u + inp.meshlet_id;
+        uint h = pcg_hash((cluster_idx * 1664525u) ^ (inp.inst_id * 1013904223u) ^ (mid * 2246822519u));
         float3 c = float3(
             0.25 + 0.72 * ((float)(h & 255u) / 255.0),
             0.25 + 0.72 * ((float)((h >> 8u) & 255u) / 255.0),
             0.25 + 0.72 * ((float)((h >> 16u) & 255u) / 255.0)
         );
-        if (lod > 0u) c = lerp(c, float3(1.0, 0.85, 0.35), min((float)lod * 0.18, 0.5));
         float shade = 0.42 + 0.58 * max(dot(N, normalize(u.sun_dir_intensity.xyz)), 0.0);
         return float4(c * shade, 1.0);
     }
@@ -535,7 +534,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
     if (mode > 7.5 && mode < 8.5) {
         return float4(gtao, gtao, gtao, 1.0);
     }
-    if (mode > 8.5) {
+    if (mode > 8.5 && mode < 9.5) {
         float mip_t = saturate(svt_mip_diag * 0.25);
         float3 mip_col = lerp(
             float3(0.12, 0.45, 0.95),
@@ -546,6 +545,14 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float2 pgrid = frac(inp.world_pos.xz * 0.25);
         float line_m = 1.0 - smoothstep(0.0, 0.025, min(min(pgrid.x, 1.0 - pgrid.x), min(pgrid.y, 1.0 - pgrid.y)));
         return float4(lerp(svt_vis, float3(1.0, 1.0, 1.0), line_m * 0.22), 1.0);
+    }
+    if (mode > 9.5) {
+        // Mode 10 (DiagnosticMode.RtReflections): RT specular reflection radiance + RT shadow preview
+        // (WS-6A binds `t10 rt_shadow_refl_tex`; clean analytical IBL + shadow preview until Pass 4B is wired)
+        float3 rt_preview = eval_procedural_specular_ibl(N, V, albedo, roughness, metallic, sunL) * (0.45 + 0.55 * shadow_vis);
+        float gloss = saturate(max(puddle_ssr, (1.0 - roughness) * (0.4 + 0.6 * metallic)));
+        float3 vis = lerp(float3(0.03, 0.05, 0.09) * shadow_vis, rt_preview * 1.45, 0.35 + 0.65 * gloss);
+        return float4(agx_tonemap_srgb(vis * 1.35), 1.0);
     }
 
     // 4. Direct Sun PBR + Radiance Cascades GI + Procedural Specular IBL

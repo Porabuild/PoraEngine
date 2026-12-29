@@ -39,6 +39,9 @@ _Static_assert(sizeof(SvtFeedbackGpu) == 16, "Vulkan SvtFeedbackGpu ABI mismatch
 #define PORA_VK_FLAG_GPU_PARTICLES    128u
 #define PORA_VK_FLAG_SSR              256u
 #define PORA_VK_FLAG_CLUSTER_INDIRECT 512u
+#define PORA_VK_FLAG_GPU_SKINNING     1024u
+#define PORA_VK_FLAG_RT_SHADOWS_REFL  2048u
+#define PORA_VK_FLAG_HW_RT_ACTIVE     4096u
 #define PORA_VK_VSM_DIM               2048u
 #define PORA_VK_VSM_PAGES             256u
 #define PORA_VK_RESTIR_COLS           120u
@@ -48,6 +51,8 @@ _Static_assert(sizeof(SvtFeedbackGpu) == 16, "Vulkan SvtFeedbackGpu ABI mismatch
 #define PORA_VK_MAX_LIGHTS            1024u
 #define PORA_VK_MAX_PARTICLES         4096u
 #define PORA_VK_MAX_EMITTERS          16u
+#define PORA_VK_MAX_SKIN_BONES        4096u
+#define PORA_VK_MAX_SDF_OCCLUDERS     128u
 #define PORA_VK_GPU_CLOTH_VERTS       64u
 #define PORA_VK_MAX_WORLD_CLUSTERS    4096u
 
@@ -85,11 +90,19 @@ typedef struct {
     uint32_t pass_pbr_us;
     uint32_t pass_particles_us;
     uint32_t pass_post_us;
+    uint32_t pass_rt_us;
+    uint32_t rt_mode;
+    uint32_t rt_blas_count;
+    uint32_t rt_tlas_instances;
 } PoraVulkanRenderStats;
 
-_Static_assert(sizeof(PoraVulkanRenderStats) == 96, "Vulkan RenderStats v5 ABI mismatch");
+_Static_assert(sizeof(PoraVulkanRenderStats) == 112, "Vulkan RenderStats v6 ABI mismatch");
 _Static_assert(sizeof(ParticleGpu) == 48, "Vulkan ParticleGpu v5 ABI mismatch");
 _Static_assert(sizeof(ParticleEmitterGpu) == 32, "Vulkan ParticleEmitterGpu v5 ABI mismatch");
+_Static_assert(sizeof(SkinWeightGpu) == 32, "Vulkan SkinWeightGpu v6 ABI mismatch");
+_Static_assert(sizeof(BoneMatGpu) == 48, "Vulkan BoneMatGpu v6 ABI mismatch");
+_Static_assert(sizeof(DualQuatGpu) == 32, "Vulkan DualQuatGpu v6 ABI mismatch");
+_Static_assert(sizeof(SdfOccluderGpu) == 32, "Vulkan SdfOccluderGpu v6 ABI mismatch");
 
 typedef struct {
     float cam_pos_proj_scale[4];
@@ -154,6 +167,12 @@ static PoraVkHostMeshPool g_vk_pool = {0};
 static PoraVkHostSvt g_vk_svt = {0};
 static ParticleEmitterGpu g_vk_emitters[PORA_VK_MAX_EMITTERS] = {0};
 static uint32_t g_vk_emitter_count = 0u;
+static SkinWeightGpu *g_vk_skin_weights = NULL;
+static size_t g_vk_skin_weight_count = 0u;
+static BoneMatGpu g_vk_bone_palettes[PORA_VK_MAX_SKIN_BONES] = {0};
+static uint32_t g_vk_bone_palette_count = 0u;
+static SdfOccluderGpu g_vk_sdf_occluders[PORA_VK_MAX_SDF_OCCLUDERS] = {0};
+static uint32_t g_vk_sdf_occluder_count = 0u;
 
 static uint64_t vk_now_us(void) {
     struct timespec ts;
@@ -191,7 +210,11 @@ int32_t pora_vulkan_abi_verify(void) {
         && sizeof(SvtFeedbackGpu) == 16
         && sizeof(ParticleGpu) == 48
         && sizeof(ParticleEmitterGpu) == 32
-        && sizeof(PoraVulkanRenderStats) == 96) ? 0 : -1;
+        && sizeof(SkinWeightGpu) == 32
+        && sizeof(BoneMatGpu) == 48
+        && sizeof(DualQuatGpu) == 32
+        && sizeof(SdfOccluderGpu) == 32
+        && sizeof(PoraVulkanRenderStats) == 112) ? 0 : -1;
 }
 
 int32_t pora_vulkan_upload_mesh_pool(
@@ -317,6 +340,46 @@ int32_t pora_vulkan_upload_particle_emitters(
         memcpy(g_vk_emitters, emitters, emitter_count * sizeof(ParticleEmitterGpu));
     }
     g_vk_emitter_count = (uint32_t)emitter_count;
+    return 0;
+}
+
+int32_t pora_vulkan_upload_skin_weights(
+    const SkinWeightGpu *weights,
+    size_t weight_count
+) {
+    if (weight_count > 0u && !weights) return -1;
+    free(g_vk_skin_weights);
+    g_vk_skin_weights = NULL;
+    g_vk_skin_weight_count = 0u;
+    if (weight_count == 0u) return 0;
+    g_vk_skin_weights = (SkinWeightGpu *)malloc(weight_count * sizeof(SkinWeightGpu));
+    if (!g_vk_skin_weights) return -2;
+    memcpy(g_vk_skin_weights, weights, weight_count * sizeof(SkinWeightGpu));
+    g_vk_skin_weight_count = weight_count;
+    return 0;
+}
+
+int32_t pora_vulkan_upload_bone_palettes(
+    const BoneMatGpu *bones,
+    size_t bone_count
+) {
+    if (bone_count > PORA_VK_MAX_SKIN_BONES || (bone_count > 0u && !bones)) return -1;
+    if (bone_count > 0u) {
+        memcpy(g_vk_bone_palettes, bones, bone_count * sizeof(BoneMatGpu));
+    }
+    g_vk_bone_palette_count = (uint32_t)bone_count;
+    return 0;
+}
+
+int32_t pora_vulkan_upload_sdf_occluders(
+    const SdfOccluderGpu *occluders,
+    size_t occluder_count
+) {
+    if (occluder_count > PORA_VK_MAX_SDF_OCCLUDERS || (occluder_count > 0u && !occluders)) return -1;
+    if (occluder_count > 0u) {
+        memcpy(g_vk_sdf_occluders, occluders, occluder_count * sizeof(SdfOccluderGpu));
+    }
+    g_vk_sdf_occluder_count = (uint32_t)occluder_count;
     return 0;
 }
 
@@ -1364,8 +1427,10 @@ int32_t pora_vulkan_render_png(
     // Upload host data (checked!)
     PoraVkClothParticleGpu init_cloth[PORA_VK_GPU_CLOTH_VERTS];
     vk_init_cloth_particles(init_cloth, PORA_VK_GPU_CLOTH_VERTS);
+    float dt_vk_raw = u_gpu.reserved0[2] - floorf(fmaxf(u_gpu.reserved0[2], 0.0f));
+    float dt_vk = (dt_vk_raw > 0.0005f) ? dt_vk_raw : (1.0f / 60.0f);
     PoraVkParticleSimUniforms psu = {
-        .wind_dt = { 0.85f, 0.12f, 0.35f, (u_gpu.reserved0[2] > 0.0005f) ? u_gpu.reserved0[2] : (1.0f / 60.0f) },
+        .wind_dt = { 0.85f, 0.12f, 0.35f, dt_vk },
         .counts_seed = { (float)g_vk_emitter_count, (float)active_particles, 0.0f, 0.0f },
     };
     if (vk_upload_buffer(dev, &vbuf, verts_ptr, v_count * sizeof(VertexGpu)) != 0
@@ -1414,7 +1479,7 @@ int32_t pora_vulkan_render_png(
         PoraVkMegaCullUniforms cu = {
             .cam_pos_proj_scale = { u_gpu.camera_pos_time[0], u_gpu.camera_pos_time[1], u_gpu.camera_pos_time[2], (float)height * 0.85f },
             .error_thresh_counts = { 1.0f, (float)cull_c_count, (float)(cull_c_count > 0 ? cull_c_count : 1u), 0.0f },
-            .hiz_dims_cloth = { (float)PORA_VK_RESTIR_COLS, (float)PORA_VK_RESTIR_ROWS, (float)PORA_VK_GPU_CLOTH_VERTS, (u_gpu.reserved0[2] > 0.0005f) ? u_gpu.reserved0[2] : (1.0f / 60.0f) },
+            .hiz_dims_cloth = { (float)PORA_VK_RESTIR_COLS, (float)PORA_VK_RESTIR_ROWS, (float)PORA_VK_GPU_CLOTH_VERTS, dt_vk },
             .world_offset_inst = { 0.0f, 0.0f, 0.0f, 0.0f },
         };
         PoraVkMegaCullUniforms ru_a = {

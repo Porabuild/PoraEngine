@@ -37,6 +37,8 @@ test "all_ten_diagnostic_modes_parse_by_name_and_numeric_id" {
     assert(pora_cli.parse_diag_mode_any("ao") == .AmbientOcclusion)
     assert(pora_cli.parse_diag_mode_any("9") == .SvtHeatmap)
     assert(pora_cli.parse_diag_mode_any("svt") == .SvtHeatmap)
+    assert(pora_cli.parse_diag_mode_any("10") == .RtReflections)
+    assert(pora_cli.parse_diag_mode_any("rt") == .RtReflections)
 }
 
 test "pure_blood_png_roundtrip_and_2x2_contact_sheet_stitch" {

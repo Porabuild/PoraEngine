@@ -23,6 +23,10 @@ const PORA_FLAG_SVT_ATLAS = 32;
 const PORA_FLAG_SVT_NORMAL = 64;
 const PORA_FLAG_GPU_PARTICLES = 128;
 const PORA_FLAG_SSR = 256;
+const PORA_FLAG_CLUSTER_INDIRECT = 512;
+const PORA_FLAG_GPU_SKINNING = 1024;
+const PORA_FLAG_RT_SHADOWS_REFL = 2048;
+const PORA_FLAG_HW_RT_ACTIVE = 4096;
 const MAX_GPU_PARTICLES = 4096;
 const MAX_PARTICLE_EMITTERS = 16;
 const RESTIR_COLS = 120;
@@ -985,7 +989,8 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             if (emitterView && clampedEmitters > 0) {
               device.queue.writeBuffer(partEmitterBuf, 0, emitterView, 0, clampedEmitters * 8);
             }
-            const dtPart = uCopy[78] > 0.0005 ? uCopy[78] : FIXED_DT;
+            const dtRaw = uCopy[78] - Math.floor(Math.max(uCopy[78], 0));
+            const dtPart = dtRaw > 0.0005 ? dtRaw : FIXED_DT;
             const simU = new Float32Array([
               0.85, 0.12, 0.35, dtPart,
               clampedEmitters, activeParticles, 0.0, frameSeq & 0xFFFF,
@@ -1328,7 +1333,14 @@ async function boot() {
   const seed = Number(params.get("seed") ?? 2026);
   const initialEnemies = Number(params.get("enemies") ?? 260);
   const captureTicks = Number(params.get("ticks") ?? 90);
-  const initialDiagMode = Number(params.get("mode") ?? 0);
+  const modeParam = params.get("mode") ?? "0";
+  const MODE_NAMES = {
+    beauty: 0, albedo: 1, normals: 2, depth: 3, lights: 4,
+    clusters: 5, vsm: 6, shadow: 6, shadows: 6, gi: 7, ao: 8, svt: 9, rt: 10,
+  };
+  const initialDiagMode = Number.isNaN(Number(modeParam))
+    ? (MODE_NAMES[modeParam.toLowerCase()] ?? 0)
+    : Number(modeParam);
   const forcedW = Number(params.get("w") ?? 0);
   const forcedH = Number(params.get("h") ?? 0);
 
@@ -1420,6 +1432,7 @@ async function boot() {
     keys.add(e.code);
     if (e.key >= "1" && e.key <= "9") setDiag(Number(e.key) - 1);
     else if (e.key === "0") setDiag(9);
+    else if (e.key === "-") setDiag(10);
   });
   window.addEventListener("pointerdown", () => audio.unlock());
   window.addEventListener("keyup", (e) => keys.delete(e.code));

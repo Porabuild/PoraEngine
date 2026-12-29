@@ -6,6 +6,7 @@ namespace pora_rhi
 
 pub struct GpuMeshPool {
     pub vertices: Vec<VertexGpu>
+    pub skin_weights: Vec<SkinWeightGpu>
     pub indices: Vec<u32>
     pub clusters: Vec<MeshletClusterGpu>
     pub meshes: Vec<MeshDescriptorGpu>
@@ -15,6 +16,7 @@ pub struct GpuMeshPool {
 pub fn GpuMeshPool.new(vert_cap: u64, idx_cap: u64, cluster_cap: u64) -> GpuMeshPool {
     GpuMeshPool {
         vertices: Vec.with_capacity<VertexGpu>(vert_cap),
+        skin_weights: Vec.with_capacity<SkinWeightGpu>(0u64),
         indices: Vec.with_capacity<u32>(idx_cap),
         clusters: Vec.with_capacity<MeshletClusterGpu>(cluster_cap),
         meshes: Vec.with_capacity<MeshDescriptorGpu>(MAX_MESH_ASSETS.to_u64()),
@@ -24,6 +26,7 @@ pub fn GpuMeshPool.new(vert_cap: u64, idx_cap: u64, cluster_cap: u64) -> GpuMesh
 
 pub fn GpuMeshPool.clear(mut pool: GpuMeshPool) {
     pool.vertices.clear()
+    pool.skin_weights.clear()
     pool.indices.clear()
     pool.clusters.clear()
     pool.meshes.clear()
@@ -47,6 +50,12 @@ pub fn GpuMeshPool.register_mesh(
 
     for i in 0..verts.len() {
         pool.vertices.push(verts[i])
+    }
+    if pool.skin_weights.len() > 0u64 {
+        let zero_sw = SkinWeightGpu.unskinned()
+        for _ in 0..verts.len() {
+            pool.skin_weights.push(zero_sw)
+        }
     }
     // Rebase local vertex indices into global pool vertex space so single-buffer draws work everywhere
     for i in 0..idxs.len() {
@@ -79,16 +88,75 @@ pub fn GpuMeshPool.register_mesh(
     mesh_id
 }
 
+/// Registers a skinned mesh into `GpuMeshPool`, keeping `pool.skin_weights` aligned 1:1 with `pool.vertices`.
+pub fn GpuMeshPool.register_skinned_mesh(
+    mut pool: GpuMeshPool,
+    verts: [VertexGpu],
+    weights: [SkinWeightGpu],
+    idxs: [u32],
+    mesh_clusters: [MeshletClusterGpu],
+    material_flags: u32,
+) -> u32 {
+    let mesh_id = pool.register_mesh(verts, idxs, mesh_clusters, material_flags)
+    pool.set_mesh_skin_weights(mesh_id, weights)
+    mesh_id
+}
+
+/// Assigns per-vertex `SkinWeightGpu` data to an already registered `mesh_id`, automatically
+/// backfilling `SkinWeightGpu.unskinned()` for all static meshes so `skin_weights.len() == vertices.len()`.
+pub fn GpuMeshPool.set_mesh_skin_weights(
+    mut pool: GpuMeshPool,
+    mesh_id: u32,
+    weights: [SkinWeightGpu],
+) {
+    if mesh_id.to_u64() >= pool.meshes.len() { return }
+    let zero_sw = SkinWeightGpu.unskinned()
+    while pool.skin_weights.len() < pool.vertices.len() {
+        pool.skin_weights.push(zero_sw)
+    }
+    let desc = pool.meshes[mesh_id.to_u64()]
+    let fv = desc.first_vertex.to_u64()
+    let vc = desc.vertex_count.to_u64()
+    let n = std.num.min(vc, weights.len())
+    for i in 0..n {
+        pool.skin_weights[fv + i] = weights[i]
+    }
+    pool.version += 1u64
+}
+
 pub fn GpuMeshPool.mesh_count(pool: GpuMeshPool) -> u32 { pool.meshes.len().to_u32() }
 pub fn GpuMeshPool.total_vertices(pool: GpuMeshPool) -> u32 { pool.vertices.len().to_u32() }
+pub fn GpuMeshPool.total_skin_weights(pool: GpuMeshPool) -> u32 { pool.skin_weights.len().to_u32() }
 pub fn GpuMeshPool.total_indices(pool: GpuMeshPool) -> u32 { pool.indices.len().to_u32() }
 pub fn GpuMeshPool.total_clusters(pool: GpuMeshPool) -> u32 { pool.clusters.len().to_u32() }
 
 pub fn GpuMeshPool.gpu_bytes(pool: GpuMeshPool) -> u64 {
     pool.vertices.len() * 32u64
+        + pool.skin_weights.len() * 32u64
         + pool.indices.len() * 4u64
         + pool.clusters.len() * 64u64
         + pool.meshes.len() * 32u64
+}
+
+/// Zero-alloc raw 32-bit word export of `skin_weights` (8 `u32` = 32B per `SkinWeightGpu`:
+/// `[j0, j1, j2, j3, w0_bits, w1_bits, w2_bits, w3_bits]`) for direct WASM -> WebGPU upload.
+pub fn GpuMeshPool.copy_skin_weights_raw_u32(pool: GpuMeshPool, mut out: [u32]) -> u32 {
+    let cap_w = out.len() / 8u64
+    let n = std.num.min(pool.skin_weights.len(), cap_w)
+    for i in 0..n {
+        let sw = pool.skin_weights[i]
+        let wa = std.simd.f32x4.to_array(sw.weights)
+        let b = i * 8u64
+        out[b + 0u64] = sw.j0
+        out[b + 1u64] = sw.j1
+        out[b + 2u64] = sw.j2
+        out[b + 3u64] = sw.j3
+        out[b + 4u64] = wa[0].to_bits()
+        out[b + 5u64] = wa[1].to_bits()
+        out[b + 6u64] = wa[2].to_bits()
+        out[b + 7u64] = wa[3].to_bits()
+    }
+    n.to_u32()
 }
 
 /// Zero-alloc flat f32 export of `vertices` (8 floats per `VertexGpu`) for WASM -> WebGPU upload.

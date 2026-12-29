@@ -83,6 +83,30 @@ typedef struct {
 } PoraParticleEmitterGpu;
 
 typedef struct {
+    uint32_t j0;
+    uint32_t j1;
+    uint32_t j2;
+    uint32_t j3;
+    pora_f32x4 weights;
+} PoraSkinWeightGpu;
+
+typedef struct {
+    pora_f32x4 row0;
+    pora_f32x4 row1;
+    pora_f32x4 row2;
+} PoraBoneMatGpu;
+
+typedef struct {
+    pora_f32x4 real;
+    pora_f32x4 dual;
+} PoraDualQuatGpu;
+
+typedef struct {
+    pora_f32x4 center_radius;
+    pora_f32x4 half_extents_kind;
+} PoraSdfOccluderGpu;
+
+typedef struct {
     uint64_t gpu_time_us;
     uint64_t cpu_time_us;
     uint32_t instances_drawn;
@@ -105,9 +129,13 @@ typedef struct {
     uint32_t pass_pbr_us;
     uint32_t pass_particles_us;
     uint32_t pass_post_us;
+    uint32_t pass_rt_us;
+    uint32_t rt_mode;
+    uint32_t rt_blas_count;
+    uint32_t rt_tlas_instances;
 } PoraRenderStats;
 
-_Static_assert(sizeof(PoraFrameUniforms) == 320, "FrameUniforms size must match Blood 320B v5 ABI");
+_Static_assert(sizeof(PoraFrameUniforms) == 320, "FrameUniforms size must match Blood 320B v6 ABI");
 _Static_assert(sizeof(PoraDrawInstance) == 64, "DrawInstance size must match Blood 64B ABI");
 _Static_assert(sizeof(PoraPointLightGpu) == 32, "PointLightGpu size must match Blood 32B ABI");
 _Static_assert(sizeof(PoraVertexGpu) == 32, "VertexGpu size must match Blood 32B ABI");
@@ -116,7 +144,11 @@ _Static_assert(sizeof(PoraMeshletClusterGpu) == 64, "MeshletClusterGpu size must
 _Static_assert(sizeof(PoraSvtFeedbackGpu) == 16, "SvtFeedbackGpu size must match Blood 16B ABI");
 _Static_assert(sizeof(PoraParticleGpu) == 48, "ParticleGpu size must match Blood 48B v5 ABI");
 _Static_assert(sizeof(PoraParticleEmitterGpu) == 32, "ParticleEmitterGpu size must match Blood 32B v5 ABI");
-_Static_assert(sizeof(PoraRenderStats) == 96, "RenderStats size must match Blood 96B v5 ABI");
+_Static_assert(sizeof(PoraSkinWeightGpu) == 32, "SkinWeightGpu size must match Blood 32B v6 ABI");
+_Static_assert(sizeof(PoraBoneMatGpu) == 48, "BoneMatGpu size must match Blood 48B v6 ABI");
+_Static_assert(sizeof(PoraDualQuatGpu) == 32, "DualQuatGpu size must match Blood 32B v6 ABI");
+_Static_assert(sizeof(PoraSdfOccluderGpu) == 32, "SdfOccluderGpu size must match Blood 32B v6 ABI");
+_Static_assert(sizeof(PoraRenderStats) == 112, "RenderStats size must match Blood 112B v6 ABI");
 
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,
@@ -150,6 +182,21 @@ int32_t pora_metal_upload_svt_normal_atlas(
 int32_t pora_metal_upload_particle_emitters(
     const PoraParticleEmitterGpu *emitters,
     size_t emitter_count
+);
+
+int32_t pora_metal_upload_skin_weights(
+    const PoraSkinWeightGpu *weights,
+    size_t weight_count
+);
+
+int32_t pora_metal_upload_bone_palettes(
+    const PoraBoneMatGpu *bones,
+    size_t bone_count
+);
+
+int32_t pora_metal_upload_sdf_occluders(
+    const PoraSdfOccluderGpu *occluders,
+    size_t occluder_count
 );
 
 int32_t pora_metal_verify_gpu_cloth(uint32_t steps);

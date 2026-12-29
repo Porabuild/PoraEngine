@@ -85,3 +85,31 @@ struct ParticleEmitterGpu {
     float4 rate_kind_vel; // offset 16
 };
 
+// abi: size=32 align=16
+struct SkinWeightGpu {
+    uint j0; // offset 0
+    uint j1; // offset 4
+    uint j2; // offset 8
+    uint j3; // offset 12
+    float4 weights; // offset 16
+};
+
+// abi: size=48 align=16
+struct BoneMatGpu {
+    float4 row0; // offset 0
+    float4 row1; // offset 16
+    float4 row2; // offset 32
+};
+
+// abi: size=32 align=16
+struct DualQuatGpu {
+    float4 real; // offset 0
+    float4 dual; // offset 16
+};
+
+// abi: size=32 align=16
+struct SdfOccluderGpu {
+    float4 center_radius; // offset 0
+    float4 half_extents_kind; // offset 16
+};
+

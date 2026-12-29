@@ -13,7 +13,7 @@ pub struct Dx12ProbeInfo {
     pub pad0: u32
 }
 
-/// Extended v5 GPU render telemetry (96 bytes, C-aligned, matches `PoraDx12RenderStats`).
+/// Extended v6 GPU render telemetry (112 bytes, C-aligned, matches `PoraDx12RenderStats`).
 @repr(C)
 @derive(Eq, Show)
 pub struct Dx12RenderStats {
@@ -39,6 +39,10 @@ pub struct Dx12RenderStats {
     pub pass_pbr_us: u32
     pub pass_particles_us: u32
     pub pass_post_us: u32
+    pub pass_rt_us: u32
+    pub rt_mode: u32
+    pub rt_blas_count: u32
+    pub rt_tlas_instances: u32
 }
 
 pub fn Dx12RenderStats.zeroed(width: u32, height: u32) -> Dx12RenderStats {
@@ -65,6 +69,10 @@ pub fn Dx12RenderStats.zeroed(width: u32, height: u32) -> Dx12RenderStats {
         pass_pbr_us: 0u32,
         pass_particles_us: 0u32,
         pass_post_us: 0u32,
+        pass_rt_us: 0u32,
+        rt_mode: 0u32,
+        rt_blas_count: 0u32,
+        rt_tlas_instances: 0u32,
     }
 }
 
@@ -102,6 +110,15 @@ pub extern service NativeDx12 {
     fn upload_particle_emitters(
         emitters: [pora_rhi.ParticleEmitterGpu],
     ) -> i32 = "pora_dx12_upload_particle_emitters"
+    fn upload_skin_weights(
+        weights: [pora_rhi.SkinWeightGpu],
+    ) -> i32 = "pora_dx12_upload_skin_weights"
+    fn upload_bone_palettes(
+        bones: [pora_rhi.BoneMatGpu],
+    ) -> i32 = "pora_dx12_upload_bone_palettes"
+    fn upload_sdf_occluders(
+        occluders: [pora_rhi.SdfOccluderGpu],
+    ) -> i32 = "pora_dx12_upload_sdf_occluders"
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
         instances: [pora_rhi.DrawInstance],
@@ -191,6 +208,30 @@ pub fn upload_particle_emitters(
     emitters: [pora_rhi.ParticleEmitterGpu],
 ) needs { NativeDx12 } fails { Dx12Error } {
     let rc = NativeDx12.upload_particle_emitters(emitters)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_skin_weights(
+    weights: [pora_rhi.SkinWeightGpu],
+) needs { NativeDx12 } fails { Dx12Error } {
+    let rc = NativeDx12.upload_skin_weights(weights)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_bone_palettes(
+    bones: [pora_rhi.BoneMatGpu],
+) needs { NativeDx12 } fails { Dx12Error } {
+    let rc = NativeDx12.upload_bone_palettes(bones)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_sdf_occluders(
+    occluders: [pora_rhi.SdfOccluderGpu],
+) needs { NativeDx12 } fails { Dx12Error } {
+    let rc = NativeDx12.upload_sdf_occluders(occluders)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }

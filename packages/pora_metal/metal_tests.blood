@@ -1,9 +1,13 @@
 namespace pora_metal.tests
 
-test "Metal v5 RenderStats ABI is 96 bytes and Wave 5 GPU PODs match" {
-    assert std.mem.size_of<pora_metal.RenderStats>() == 96u64
+test "Metal v6 RenderStats ABI is 112 bytes and Wave 6 GPU PODs match" {
+    assert std.mem.size_of<pora_metal.RenderStats>() == 112u64
     assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64
     assert std.mem.size_of<pora_rhi.ParticleEmitterGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.SkinWeightGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.BoneMatGpu>() == 48u64
+    assert std.mem.size_of<pora_rhi.DualQuatGpu>() == 32u64
+    assert std.mem.size_of<pora_rhi.SdfOccluderGpu>() == 32u64
 }
 
 @target(os: "macos")
@@ -47,6 +51,13 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
             rate_kind_vel: std.simd.f32x4.from_array([32.0f32, 0.0f32, 2.0f32, 0.4f32]),
         }]
         pora_metal.upload_particle_emitters(em)?
+        pora_metal.upload_skin_weights([pora_rhi.SkinWeightGpu.unskinned()])?
+        pora_metal.upload_bone_palettes([pora_rhi.BoneMatGpu.identity()])?
+        let occ = [pora_rhi.SdfOccluderGpu {
+            center_radius: std.simd.f32x4.from_array([0.0f32, 1.5f32, 0.0f32, 2.0f32]),
+            half_extents_kind: std.simd.f32x4.from_array([0.8f32, 1.5f32, 0.8f32, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_BOX, 0.25f32)]),
+        }]
+        pora_metal.upload_sdf_occluders(occ)?
 
         // 3. Render 2 consecutive frames -> verify zero runtime PSO compiles on frame 2 & valid Wave 4 telemetry!
         let eye = pora_math.Vec3.new(0.0f32, 2.0f32, 5.0f32)

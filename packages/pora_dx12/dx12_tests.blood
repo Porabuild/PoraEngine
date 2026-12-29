@@ -1,7 +1,7 @@
 namespace pora_dx12
 
 test "dx12_c_abi_geom_png_pool_svt_and_probe" {
-    assert(std.mem.size_of<Dx12RenderStats>() == 96u64)
+    assert(std.mem.size_of<Dx12RenderStats>() == 112u64)
     provide { NativeDx12 } {
         assert(verify_c_abi())
         assert(selftest_geometry_and_png(""))
@@ -32,6 +32,13 @@ test "dx12_c_abi_geom_png_pool_svt_and_probe" {
             rate_kind_vel: std.simd.f32x4.from_array([32.0f32, 0.0f32, 2.0f32, 0.4f32]),
         }]
         upload_particle_emitters(em)?
+        upload_skin_weights([pora_rhi.SkinWeightGpu.unskinned()])?
+        upload_bone_palettes([pora_rhi.BoneMatGpu.identity()])?
+        let occ = [pora_rhi.SdfOccluderGpu {
+            center_radius: std.simd.f32x4.from_array([0.0f32, 1.5f32, 0.0f32, 2.0f32]),
+            half_extents_kind: std.simd.f32x4.from_array([0.8f32, 1.5f32, 0.8f32, pora_rhi.pack_sdf_kind_hint(pora_rhi.SDF_KIND_BOX, 0.25f32)]),
+        }]
+        upload_sdf_occluders(occ)?
 
         let info = probe_dx12()
         let name = gpu_device_name()

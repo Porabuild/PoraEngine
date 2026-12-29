@@ -49,6 +49,30 @@ int32_t pora_metal_upload_particle_emitters(
     return -99;
 }
 
+int32_t pora_metal_upload_skin_weights(
+    const PoraSkinWeightGpu *weights,
+    size_t weight_count
+) {
+    (void)weights; (void)weight_count;
+    return -99;
+}
+
+int32_t pora_metal_upload_bone_palettes(
+    const PoraBoneMatGpu *bones,
+    size_t bone_count
+) {
+    (void)bones; (void)bone_count;
+    return -99;
+}
+
+int32_t pora_metal_upload_sdf_occluders(
+    const PoraSdfOccluderGpu *occluders,
+    size_t occluder_count
+) {
+    (void)occluders; (void)occluder_count;
+    return -99;
+}
+
 int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
     (void)steps;
     return -99;

@@ -144,3 +144,47 @@ static_assert(alignof(ParticleEmitterGpu) == 16, "ParticleEmitterGpu: align");
 static_assert(__builtin_offsetof(ParticleEmitterGpu, pos_radius) == 0, "ParticleEmitterGpu.pos_radius: offset");
 static_assert(__builtin_offsetof(ParticleEmitterGpu, rate_kind_vel) == 16, "ParticleEmitterGpu.rate_kind_vel: offset");
 
+struct SkinWeightGpu {
+    uint j0;
+    uint j1;
+    uint j2;
+    uint j3;
+    float4 weights;
+};
+static_assert(sizeof(SkinWeightGpu) == 32, "SkinWeightGpu: size");
+static_assert(alignof(SkinWeightGpu) == 16, "SkinWeightGpu: align");
+static_assert(__builtin_offsetof(SkinWeightGpu, j0) == 0, "SkinWeightGpu.j0: offset");
+static_assert(__builtin_offsetof(SkinWeightGpu, j1) == 4, "SkinWeightGpu.j1: offset");
+static_assert(__builtin_offsetof(SkinWeightGpu, j2) == 8, "SkinWeightGpu.j2: offset");
+static_assert(__builtin_offsetof(SkinWeightGpu, j3) == 12, "SkinWeightGpu.j3: offset");
+static_assert(__builtin_offsetof(SkinWeightGpu, weights) == 16, "SkinWeightGpu.weights: offset");
+
+struct BoneMatGpu {
+    float4 row0;
+    float4 row1;
+    float4 row2;
+};
+static_assert(sizeof(BoneMatGpu) == 48, "BoneMatGpu: size");
+static_assert(alignof(BoneMatGpu) == 16, "BoneMatGpu: align");
+static_assert(__builtin_offsetof(BoneMatGpu, row0) == 0, "BoneMatGpu.row0: offset");
+static_assert(__builtin_offsetof(BoneMatGpu, row1) == 16, "BoneMatGpu.row1: offset");
+static_assert(__builtin_offsetof(BoneMatGpu, row2) == 32, "BoneMatGpu.row2: offset");
+
+struct DualQuatGpu {
+    float4 real;
+    float4 dual;
+};
+static_assert(sizeof(DualQuatGpu) == 32, "DualQuatGpu: size");
+static_assert(alignof(DualQuatGpu) == 16, "DualQuatGpu: align");
+static_assert(__builtin_offsetof(DualQuatGpu, real) == 0, "DualQuatGpu.real: offset");
+static_assert(__builtin_offsetof(DualQuatGpu, dual) == 16, "DualQuatGpu.dual: offset");
+
+struct SdfOccluderGpu {
+    float4 center_radius;
+    float4 half_extents_kind;
+};
+static_assert(sizeof(SdfOccluderGpu) == 32, "SdfOccluderGpu: size");
+static_assert(alignof(SdfOccluderGpu) == 16, "SdfOccluderGpu: align");
+static_assert(__builtin_offsetof(SdfOccluderGpu, center_radius) == 0, "SdfOccluderGpu.center_radius: offset");
+static_assert(__builtin_offsetof(SdfOccluderGpu, half_extents_kind) == 16, "SdfOccluderGpu.half_extents_kind: offset");
+

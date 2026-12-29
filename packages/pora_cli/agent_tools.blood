@@ -2,7 +2,7 @@
 /// `pora_capture_grid`) shared between `pora` CLI subcommands and streaming `pora mcp`.
 namespace pora_cli
 
-/// Unified v5 GPU render telemetry (96B-equivalent fields incl. 8 per-pass hardware GPU timers; non-Copy).
+/// Unified v6 GPU render telemetry (112B-equivalent fields incl. 9 per-pass hardware GPU timers + RT stats; non-Copy).
 pub struct UnifiedRenderTelemetry {
     pub gpu_time_us: u64
     pub cpu_time_us: u64
@@ -25,6 +25,10 @@ pub struct UnifiedRenderTelemetry {
     pub pass_pbr_us: u32
     pub pass_particles_us: u32
     pub pass_post_us: u32
+    pub pass_rt_us: u32
+    pub rt_mode: u32
+    pub rt_blas_count: u32
+    pub rt_tlas_instances: u32
 }
 
 pub fn UnifiedRenderTelemetry.zeroed(width: u32, height: u32) -> UnifiedRenderTelemetry {
@@ -38,6 +42,7 @@ pub fn UnifiedRenderTelemetry.zeroed(width: u32, height: u32) -> UnifiedRenderTe
         pass_cull_us: 0u32, pass_vsm_us: 0u32, pass_hiz_us: 0u32,
         pass_restir_us: 0u32, pass_gi_ao_us: 0u32, pass_pbr_us: 0u32,
         pass_particles_us: 0u32, pass_post_us: 0u32,
+        pass_rt_us: 0u32, rt_mode: 0u32, rt_blas_count: 0u32, rt_tlas_instances: 0u32,
     }
 }
 
@@ -52,6 +57,8 @@ priv fn telemetry_from_metal(st: pora_metal.RenderStats) -> UnifiedRenderTelemet
         pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
         pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
         pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+        pass_rt_us: st.pass_rt_us, rt_mode: st.rt_mode,
+        rt_blas_count: st.rt_blas_count, rt_tlas_instances: st.rt_tlas_instances,
     }
 }
 
@@ -66,6 +73,8 @@ priv fn telemetry_from_vulkan(st: pora_vulkan.VulkanRenderStats) -> UnifiedRende
         pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
         pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
         pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+        pass_rt_us: st.pass_rt_us, rt_mode: st.rt_mode,
+        rt_blas_count: st.rt_blas_count, rt_tlas_instances: st.rt_tlas_instances,
     }
 }
 
@@ -80,6 +89,8 @@ priv fn telemetry_from_dx12(st: pora_dx12.Dx12RenderStats) -> UnifiedRenderTelem
         pass_cull_us: st.pass_cull_us, pass_vsm_us: st.pass_vsm_us, pass_hiz_us: st.pass_hiz_us,
         pass_restir_us: st.pass_restir_us, pass_gi_ao_us: st.pass_gi_ao_us, pass_pbr_us: st.pass_pbr_us,
         pass_particles_us: st.pass_particles_us, pass_post_us: st.pass_post_us,
+        pass_rt_us: st.pass_rt_us, rt_mode: st.rt_mode,
+        rt_blas_count: st.rt_blas_count, rt_tlas_instances: st.rt_tlas_instances,
     }
 }
 
@@ -101,10 +112,11 @@ pub fn diag_mode_canonical_name(m: pora_rhi.DiagnosticMode) -> str {
         .GiRadiance => "gi"
         .AmbientOcclusion => "ao"
         .SvtHeatmap => "svt"
+        .RtReflections => "rt"
     }
 }
 
-/// Parses any of the 10 diagnostic modes (`0..9` or canonical name / alias).
+/// Parses any of the 11 diagnostic modes (`0..10` or canonical name / alias).
 pub fn parse_diag_mode_any(s: str) -> pora_rhi.DiagnosticMode {
     let t = s.trim()
     let parsed_n: Option<u64> = try std.num.parse_u64(t)
@@ -431,6 +443,7 @@ pub fn run_perf_report_json(
             let sum_pbr_us: u64 = 0u64
             let sum_particles_us: u64 = 0u64
             let sum_post_us: u64 = 0u64
+            let sum_rt_us: u64 = 0u64
             let gpu_frames_ok: u64 = 0u64
 
             for fi in 0..frames {
@@ -458,6 +471,7 @@ pub fn run_perf_report_json(
                             sum_pbr_us += res.stats.pass_pbr_us.to_u64()
                             sum_particles_us += res.stats.pass_particles_us.to_u64()
                             sum_post_us += res.stats.pass_post_us.to_u64()
+                            sum_rt_us += res.stats.pass_rt_us.to_u64()
                             gpu_frames_ok += 1u64
                             last_stats = res.stats
                         }
@@ -540,9 +554,10 @@ pub fn run_perf_report_json(
             let pass_pbr_us = (sum_pbr_us / pass_div).to_u32()
             let pass_particles_us = (sum_particles_us / pass_div).to_u32()
             let pass_post_us = (sum_post_us / pass_div).to_u32()
-            let passes_sum_us = pass_cull_us + pass_vsm_us + pass_hiz_us + pass_restir_us + pass_gi_ao_us + pass_pbr_us + pass_particles_us + pass_post_us
+            let pass_rt_us = (sum_rt_us / pass_div).to_u32()
+            let passes_sum_us = pass_cull_us + pass_vsm_us + pass_hiz_us + pass_restir_us + pass_gi_ao_us + pass_pbr_us + pass_particles_us + pass_post_us + pass_rt_us
 
-            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us}}"
+            "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":$svt_residency_ratio,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":$svt_dma_budget_ratio,\"svt_mip_blend\":$svt_mip_blend,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"pass_rt_us\":$pass_rt_us,\"rt_mode\":${last_stats.rt_mode},\"rt_blas_count\":${last_stats.rt_blas_count},\"rt_tlas_instances\":${last_stats.rt_tlas_instances},\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"rt\":$pass_rt_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us}}"
         }
     }
 }

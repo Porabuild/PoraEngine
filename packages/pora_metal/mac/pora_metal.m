@@ -40,6 +40,8 @@
 #define PORA_MAX_INDIRECT_CMDS   4096u
 #define PORA_MAX_PARTICLES       4096u
 #define PORA_MAX_EMITTERS        16u
+#define PORA_MAX_SKIN_BONES      4096u
+#define PORA_MAX_SDF_OCCLUDERS   128u
 #define PORA_GPU_CLOTH_VERTS     128u
 #define PORA_FRAME_RING_SLOTS    2u
 #define PORA_VSM_DIM             2048u
@@ -60,6 +62,9 @@
 #define PORA_FLAG_GPU_PARTICLES    128u
 #define PORA_FLAG_SSR              256u
 #define PORA_FLAG_CLUSTER_INDIRECT 512u
+#define PORA_FLAG_GPU_SKINNING     1024u
+#define PORA_FLAG_RT_SHADOWS_REFL  2048u
+#define PORA_FLAG_HW_RT_ACTIVE     4096u
 
 typedef struct {
     float cam_pos_proj_scale[4];
@@ -519,6 +524,14 @@ typedef struct {
     id<MTLBuffer> cloth_particles_buf;
     PoraParticleEmitterGpu emitters[PORA_MAX_EMITTERS];
     uint32_t emitter_count;
+
+    // Wave 6 GPU Skinning & SDF Occluder Staged Buffers (Phase 6.0 ABI freeze)
+    id<MTLBuffer> skin_weights_buf;
+    uint32_t skin_weight_count;
+    id<MTLBuffer> bone_palettes_buf;
+    uint32_t bone_palette_count;
+    id<MTLBuffer> sdf_occluders_buf;
+    uint32_t sdf_occluder_count;
 
     // Pre-allocated 2-slot FrameRing
     PoraFrameRingSlot ring[PORA_FRAME_RING_SLOTS];
@@ -1321,7 +1334,8 @@ static int encode_wave5_frame(
         cu.hiz_dims_cloth[0] = (float)PORA_RESTIR_COLS;
         cu.hiz_dims_cloth[1] = (float)PORA_RESTIR_ROWS;
         cu.hiz_dims_cloth[2] = (float)PORA_GPU_CLOTH_VERTS;
-        cu.hiz_dims_cloth[3] = (u_gpu.reserved0[2] > 0.0005f) ? u_gpu.reserved0[2] : (1.0f / 60.0f);
+        float dt_raw = u_gpu.reserved0[2] - floorf(fmaxf(u_gpu.reserved0[2], 0.0f));
+        cu.hiz_dims_cloth[3] = (dt_raw > 0.0005f) ? dt_raw : (1.0f / 60.0f);
         memcpy(slot->cull_uniform_buf.contents, &cu, sizeof(cu));
 
         MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
@@ -1681,8 +1695,9 @@ static int encode_wave5_frame(
     float diag_mode = u_gpu.ground_color_mode[3];
     {
         uint32_t active_particles = (ctx->emitter_count > 6u) ? PORA_MAX_PARTICLES : 2048u;
+        float dt_raw_p = u_gpu.reserved0[2] - floorf(fmaxf(u_gpu.reserved0[2], 0.0f));
         PoraParticleSimUniforms psu = {
-            .wind_dt = { 0.85f, 0.12f, 0.35f, (u_gpu.reserved0[2] > 0.0005f) ? u_gpu.reserved0[2] : (1.0f / 60.0f) },
+            .wind_dt = { 0.85f, 0.12f, 0.35f, (dt_raw_p > 0.0005f) ? dt_raw_p : (1.0f / 60.0f) },
             .counts_seed = { (float)ctx->emitter_count, (float)active_particles, 0.0f, (float)(ctx->frame_seq & 0xFFFFu) },
         };
         memcpy(slot->particle_sim_ubuf.contents, &psu, sizeof(psu));
@@ -2047,6 +2062,83 @@ int32_t pora_metal_upload_particle_emitters(
     }
 }
 
+int32_t pora_metal_upload_skin_weights(
+    const PoraSkinWeightGpu *weights,
+    size_t weight_count
+) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if (weight_count > 0u && !weights) return -1;
+        if (weight_count == 0u) {
+            ctx->skin_weights_buf = nil;
+            ctx->skin_weight_count = 0u;
+            return 0;
+        }
+        id<MTLBuffer> buf = [ctx->device newBufferWithBytes:weights
+                                                     length:weight_count * sizeof(PoraSkinWeightGpu)
+                                                    options:MTLResourceStorageModeShared];
+        if (!buf) return -2;
+        ctx->skin_weights_buf = buf;
+        ctx->skin_weight_count = (uint32_t)weight_count;
+        return 0;
+    }
+}
+
+int32_t pora_metal_upload_bone_palettes(
+    const PoraBoneMatGpu *bones,
+    size_t bone_count
+) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if (bone_count > PORA_MAX_SKIN_BONES || (bone_count > 0u && !bones)) return -1;
+        if (bone_count == 0u) {
+            ctx->bone_palette_count = 0u;
+            return 0;
+        }
+        if (!ctx->bone_palettes_buf) {
+            ctx->bone_palettes_buf = [ctx->device newBufferWithLength:PORA_MAX_SKIN_BONES * sizeof(PoraBoneMatGpu)
+                                                             options:MTLResourceStorageModeShared];
+            if (!ctx->bone_palettes_buf) return -2;
+            PoraBoneMatGpu *dst = (PoraBoneMatGpu *)ctx->bone_palettes_buf.contents;
+            for (uint32_t i = 0; i < PORA_MAX_SKIN_BONES; i++) {
+                dst[i] = (PoraBoneMatGpu){
+                    .row0 = {1.0f, 0.0f, 0.0f, 0.0f},
+                    .row1 = {0.0f, 1.0f, 0.0f, 0.0f},
+                    .row2 = {0.0f, 0.0f, 1.0f, 0.0f},
+                };
+            }
+        }
+        memcpy(ctx->bone_palettes_buf.contents, bones, bone_count * sizeof(PoraBoneMatGpu));
+        ctx->bone_palette_count = (uint32_t)bone_count;
+        return 0;
+    }
+}
+
+int32_t pora_metal_upload_sdf_occluders(
+    const PoraSdfOccluderGpu *occluders,
+    size_t occluder_count
+) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if (occluder_count > PORA_MAX_SDF_OCCLUDERS || (occluder_count > 0u && !occluders)) return -1;
+        if (occluder_count == 0u) {
+            ctx->sdf_occluder_count = 0u;
+            return 0;
+        }
+        if (!ctx->sdf_occluders_buf) {
+            ctx->sdf_occluders_buf = [ctx->device newBufferWithLength:PORA_MAX_SDF_OCCLUDERS * sizeof(PoraSdfOccluderGpu)
+                                                             options:MTLResourceStorageModeShared];
+            if (!ctx->sdf_occluders_buf) return -2;
+        }
+        memcpy(ctx->sdf_occluders_buf.contents, occluders, occluder_count * sizeof(PoraSdfOccluderGpu));
+        ctx->sdf_occluder_count = (uint32_t)occluder_count;
+        return 0;
+    }
+}
+
 int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
     @autoreleasepool {
         PoraMetalCtx *ctx = get_ctx();
@@ -2299,6 +2391,7 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
                 else if (kc == 28) box.diagMode = 7;
                 else if (kc == 25) box.diagMode = 8;
                 else if (kc == 29) box.diagMode = 9;
+                else if (kc == 27) box.diagMode = 10;
                 else if (kc == 15) box.reloadRequested = YES;
                 continue;
             }

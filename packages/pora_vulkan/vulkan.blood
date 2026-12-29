@@ -17,7 +17,7 @@ pub struct VulkanProbeInfo {
     pub has_present_timing_vrr: u32
 }
 
-/// Extended v5 GPU render telemetry (96 bytes, C-aligned, matches `PoraVulkanRenderStats`).
+/// Extended v6 GPU render telemetry (112 bytes, C-aligned, matches `PoraVulkanRenderStats`).
 @repr(C)
 @derive(Eq, Show)
 pub struct VulkanRenderStats {
@@ -43,6 +43,10 @@ pub struct VulkanRenderStats {
     pub pass_pbr_us: u32
     pub pass_particles_us: u32
     pub pass_post_us: u32
+    pub pass_rt_us: u32
+    pub rt_mode: u32
+    pub rt_blas_count: u32
+    pub rt_tlas_instances: u32
 }
 
 pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
@@ -69,6 +73,10 @@ pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
         pass_pbr_us: 0u32,
         pass_particles_us: 0u32,
         pass_post_us: 0u32,
+        pass_rt_us: 0u32,
+        rt_mode: 0u32,
+        rt_blas_count: 0u32,
+        rt_tlas_instances: 0u32,
     }
 }
 
@@ -106,6 +114,15 @@ pub extern service NativeVulkan {
     fn upload_particle_emitters(
         emitters: [pora_rhi.ParticleEmitterGpu],
     ) -> i32 = "pora_vulkan_upload_particle_emitters"
+    fn upload_skin_weights(
+        weights: [pora_rhi.SkinWeightGpu],
+    ) -> i32 = "pora_vulkan_upload_skin_weights"
+    fn upload_bone_palettes(
+        bones: [pora_rhi.BoneMatGpu],
+    ) -> i32 = "pora_vulkan_upload_bone_palettes"
+    fn upload_sdf_occluders(
+        occluders: [pora_rhi.SdfOccluderGpu],
+    ) -> i32 = "pora_vulkan_upload_sdf_occluders"
     fn render_png(
         uniforms: pora_rhi.FrameUniforms,
         instances: [pora_rhi.DrawInstance],
@@ -197,6 +214,30 @@ pub fn upload_particle_emitters(
     emitters: [pora_rhi.ParticleEmitterGpu],
 ) needs { NativeVulkan } fails { VulkanError } {
     let rc = NativeVulkan.upload_particle_emitters(emitters)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_skin_weights(
+    weights: [pora_rhi.SkinWeightGpu],
+) needs { NativeVulkan } fails { VulkanError } {
+    let rc = NativeVulkan.upload_skin_weights(weights)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_bone_palettes(
+    bones: [pora_rhi.BoneMatGpu],
+) needs { NativeVulkan } fails { VulkanError } {
+    let rc = NativeVulkan.upload_bone_palettes(bones)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+pub fn upload_sdf_occluders(
+    occluders: [pora_rhi.SdfOccluderGpu],
+) needs { NativeVulkan } fails { VulkanError } {
+    let rc = NativeVulkan.upload_sdf_occluders(occluders)
     if rc == -99i32 { fail .Unavailable }
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }
