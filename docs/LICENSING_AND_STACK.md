@@ -1,50 +1,46 @@
-# Pora Engine — Permissive Open-License Technology Stack Policy
+# Pora Engine — Permissive Open-License Frontier Technology Stack Policy (2026–2030)
 
-> **Goal:** Guarantee that Pora Engine—and every commercial or indie game built on it by humans or AI agents—faces **zero vendor lock-in, zero non-commercial traps, zero copyleft viral obligations, and zero proprietary SDK redistribution landmines**.
+> **Goal:** Ship the absolute **2026–2030 bleeding edge** ("what other engines only write SIGGRAPH papers about") while guaranteeing **100% commercial safety: zero vendor lock-in, zero non-commercial traps, zero copyleft viral obligations, and zero proprietary SDK redistribution landmines**.
 
-Pora Engine itself is dual-licensed under **MIT OR Apache-2.0** (matching Rust/Bevy best practice: MIT simplicity + Apache-2.0 explicit patent grant).
+Pora Engine itself is dual-licensed under **MIT OR Apache-2.0** (MIT simplicity + Apache-2.0 explicit patent grant).
 
 ---
 
 ## 1. Technologies Explicitly **EXCLUDED** From Pora Engine Core
 
-| Excluded Technology | License / Legal Risk | Open Replacement in Pora Engine |
-|---|---|---|
-| **NVIDIA RTX Kit (`RTXNTC`, `RTXNRC`, `RTXDI`, `RTXMG`, `RTXPT`)** | Proprietary NVIDIA SDK license (non-compete, redistribution restrictions, no training competing ML models) + patent-protected NTC hardware tether | **KTX2 + Basis Universal** (Apache-2.0) for textures; **AMD Brixelizer GI** (MIT) + **Radiance Cascades** (MIT) + clean-room Slang **ReSTIR DI/GI** for lighting; **Khronos Vulkan 1.4 / DXR 1.2 / Metal 4** standard ray tracing |
-| **NVIDIA NRD (`ReBLUR`/`ReLAX`)** | Source-available under NVIDIA proprietary SDK terms | **AMD FidelityFX Denoisers** (MIT) + **Intel Open Image Denoise (OIDN)** (Apache-2.0) + clean-room Slang **SVGF** (MIT) |
-| **NVIDIA DLSS / Streamline binaries** | Proprietary redistribution / EULA | **Optional external user-supplied plugin trait (`service Upscaler`)** — Pora Engine ships zero proprietary NVIDIA blobs; core ships **AMD FidelityFX SDK (MIT)**, **Apple MetalFX 4** (OS framework), and open **Slang TAAU** (MIT) |
-| **Original Inria 3D Gaussian Splatting (`graphdeco-inria/gaussian-splatting`)** | **Non-commercial research license** (illegal in commercial games without paid Inria license!) | Clean-room **MIT/Apache-2.0** splat renderer compatible with **`gsplat`** (Nerfstudio, Apache-2.0 with patent grant) `.ply`/`.splat` formats |
-| **OpenSplat / GPL/AGPL libs** | Viral AGPL/GPL copyleft incompatible with commercial closed-source games | Strictly permissive MIT / Apache-2.0 / BSD-3 / Zlib / MIT-0 dependencies only |
-| **Leaked/Pulled Unofficial FSR 4 Drops** | Legal ambiguity around accidentally published repo snapshots | Use ONLY **official AMD GPUOpen FidelityFX SDK** MIT-licensed releases and documented signed runtime APIs |
-| **Blood's `std.crypto`, `pkg/tls`, `pkg/quic`** | Explicitly unaudited pre-alpha in Blood 0.0.25 | Wrap audited native OS/C libraries (Apple Security / OpenSSL 3 / BCrypt / `msquic` MIT / Browser `WebTransport`) |
+| Excluded Technology | License / Legal Risk | 2026–2030 Open Replacement in Pora Engine |
+| --- | --- | --- |
+| **NVIDIA RTX Kit (`RTXNTC`, `RTXNRC`, `RTXDI`, `RTXMG`, `RTXPT`)** | Proprietary NVIDIA SDK license (non-compete, redistribution limits, no competing ML training) | **Open MIT On-GPU Neural-Block SVT (`NB-SVT`) / Intel TSNC (MIT)** for textures; **Clean-Room MIT Slang Online Neural Radiance Cache (NRC)** + **ReSTIR DI/GI** + **Radiance Cascades** + **AMD Brixelizer GI (MIT)** for lighting; **Pure-Blood QEM Nanite DAG + Hybrid SW/HW VisBuffer** for geometry; standard **Vulkan 1.4 / DXR 1.2 / Metal 4** RT |
+| **NVIDIA NRD (`ReBLUR`/`ReLAX`)** | Proprietary NVIDIA SDK terms | **Clean-Room MIT Slang SVGF** + **AMD FidelityFX Denoisers (MIT)** + **Intel OIDN (Apache-2.0)** |
+| **NVIDIA DLSS / Streamline binaries** | Proprietary redistribution / EULA | **Clean-Room MIT Slang TSR** + **AMD FidelityFX FSR 3.1/4 (MIT)** + **Apple MetalFX 4 (OS framework)**; NVIDIA Streamline allowed ONLY as an external end-user-supplied plugin |
+| **Original Inria 3D Gaussian Splatting (`graphdeco-inria`)** | **Non-commercial research license** (illegal in commercial games!) | Clean-room **MIT/Apache-2.0** compute splat renderer compatible with **`gsplat`** (Apache-2.0 with patent grant) `.ply`/`.splat` formats |
+| **GPL / AGPL Libraries (`OpenSplat`, etc.)** | Viral copyleft incompatible with commercial closed-source games | Strictly permissive **MIT / Apache-2.0 / BSD-2 / BSD-3 / Zlib / MIT-0** only |
+| **Unaudited Blood `std.crypto`, `pkg/tls`, `pkg/quic`** | Explicitly unaudited pre-alpha in Blood `0.0.25` | Wrap audited OS/C crypto & QUIC libraries (Apple Security / OpenSSL 3 / BCrypt / **`msquic` MIT** / **`quiche` BSD-2** / Browser **`WebTransport`**) |
 
 ---
 
-## 2. Approved Core Open-License Stack (Every Layer Audited)
+## 2. Approved 2026–2030 Open-License Frontier Stack (Every Subsystem Audited)
 
-| Engine Subsystem | Chosen Open Technology | License | Platforms Covered | Patent / Commercial Safety |
-|---|---|---|---|---|
-| **Core Language & Runtime** | **Blood `v0.0.25`** (`pkg/gpu`, `pkg/abi`, `pkg/ui`, `pkg/materials`, `pkg/audio`) | Permissive / Own | macOS, Linux, Windows, WASM32 | Clean LLVM/WASM native output |
-| **Desktop & Mobile Graphics APIs** | **Apple Metal 4** (macOS/iOS), **Khronos Vulkan 1.4** (Linux/Win/Android), **Microsoft DirectX 12 + DXR 1.2 + Agility SDK** (Windows) | OS Framework / Apache-2.0 / MS Redistributable | Native all platforms | Industry standards; zero vendor lock-in |
-| **Browser Graphics API** | **W3C WebGPU** + **WASM32 SIMD128** | W3C Open Web Standard | Chrome, Safari, Firefox, Edge | Zero install, zero licensing fees |
-| **Single-Source Shader Compiler** | **Khronos Slang** (`shader-slang`) | **Apache-2.0** (with LLVM Exception) | Compiles to SPIR-V, DXIL, MSL, WGSL | Built-in Cooperative Matrix/Vector + Autodiff; Apache-2.0 patent grant |
-| **Global Illumination (GI)** | **AMD GPUOpen FidelityFX Brixelizer GI** + **Radiance Cascades** + Clean-room Slang **ReSTIR DI/GI** + Hardware RT (`DXR 1.2` / `VK_KHR_ray_tracing` / Metal 4 RT) | **MIT** / Open Standards | All native tiers + Browser (Radiance Cascades / SW-BVH) | 100% open MIT GI scaling from WebGPU to RTX 50-series & Apple M5 |
-| **Denoising & Upscaling** | **AMD FidelityFX SDK** (FSR / Denoisers / CACAO / SPD) + **Intel OIDN** + **Apple MetalFX 4** + Open **Slang TAAU & SVGF** | **MIT** / **Apache-2.0** / OS Framework | All platforms + WebGPU/WebNN | Commercial-safe, zero proprietary blobs bundled |
-| **Texture Compression** | **Khronos KTX 2.0 + Basis Universal** -> GPU-native **BC7 / ASTC / ETC2** | **Apache-2.0** | Desktop, Mobile, WebGPU | Standard hardware block decode (`0.0 ms` shader cost, zero NTC patent risk) |
-| **Meshlets & Virtualized Geometry** | **`meshoptimizer`** (`clusterlod` meshlets, vertex cache, quantization, simplification) | **MIT** | Native + WASM | Industry-standard MIT library |
-| **3D Gaussian Splatting** | Clean-room **MIT/Apache-2.0** compute splat renderer (`gsplat` Apache-2.0 ecosystem format) | **MIT / Apache-2.0** | Metal, Vulkan, DX12, WebGPU | Strictly clean-room; avoids Inria non-commercial license |
-| **Materials & Scene Interchange** | **ASWF OpenPBR / MaterialX** + **glTF 2.0 (`cgltf`)** + **OpenUSD** (authoring) | **Apache-2.0 / MIT** | Universal | Open industry standards |
-| **Physics & Collision** | **Jolt Physics** + **`joltc`** C ABI (native + deterministic Emscripten WASM SIMD) | **MIT** | Win, Mac, Linux, WASM | AAA-proven, zero royalties |
-| **Audio & Spatial Acoustics** | **`miniaudio`** + **Valve Steam Audio (`phonon.h`)** + Blood `pkg/audio` + Browser `AudioWorklet` | **MIT-0** + **Apache-2.0** | Win, Mac, Linux, WASM | Full ray-traced acoustics & HRTF, completely permissive |
-| **AI 3D Asset Generation (Optional CLI)** | **Microsoft TRELLIS.2** (open weights) + Procedural **Blood SDF/CSG** | **MIT** | Local GPU / Build-time | Permissive MIT weights; zero runtime dependency |
-| **UI / HUD & Visual QA** | **Blood `pkg/ui` / `BloodHeroUI`** + **`uidiff`** | **MIT** | Win, Mac, Linux, Browser | 100% owned open Blood ecosystem |
-| **Multiplayer Transport** | **Browser `WebTransport` (HTTP/3 QUIC)** + Audited native **MsQuic** (MIT) / **quiche** (BSD-2) | **MIT / BSD-2** | Native + Browser unified server | Audited production crypto/QUIC |
+| Engine Subsystem | Chosen Open Frontier Technology | License | Platforms Covered | Commercial & Patent Clearance |
+| --- | --- | --- | --- | --- |
+| **Core Language & Runtime** | **Blood `v0.0.25`** (`@derive(std.SoA)`, `@derive(abi.*)`, `linear`, VM `std.Tape`) | Permissive / Own | macOS, Linux, Windows, WASM32 | Native LLVM + `<= 256 KB` WASM32 |
+| **Graphics APIs (Hardware + CI)** | **Apple Metal 4** (`MTLTensor`, MetalFX 4), **Khronos Vulkan 1.4** (`VK_KHR_ray_query`, `VK_EXT_mesh_shader`, `VK_AMDX_shader_enqueue`), **DirectX 12** (DXR 1.2 OMM+SER, Work Graphs 1.1), **W3C Core WebGPU** | OS Framework / Apache-2.0 / MS Redist / W3C | macOS, Linux, Windows, Browser | Zero vendor lock-in; Lavapipe + WARP + WebGPU CI |
+| **Single-Source Shader Compiler** | **Khronos Slang (`2026.24.2+`)** | **Apache-2.0** (with LLVM Exception) | SPIR-V 1.6, MSL, WGSL, HLSL/DXIL SM 6.6–6.9 | Apache-2.0 explicit patent grant; CoopVec & Autodiff ready |
+| **Virtualized Micropolygon Geometry (Wave 8)** | **Pure-Blood Boundary-Locked QEM Cluster Group DAG (`nanite_dag.blood`)** + **Single-Source Slang Hybrid SW/HW VisBuffer** (Garland-Heckbert 1997 + Karis SIGGRAPH 2021 published algorithms) | **Own (MIT OR Apache-2.0)** | Metal 4, Vulkan 1.4, DX12, Core WebGPU | 100% clean-room Pure Blood + Slang; zero external C++ build chain |
+| **Neural Texture Compression & SVT (Wave 8)** | **Open MIT On-GPU Neural-Block SVT (`NB-SVT`, 8:1–18:1)** + **Intel TSNC (MIT)** architecture + **Khronos KTX2 / Basis Universal** | **MIT / Apache-2.0** | Metal 4, Vulkan 1.4, DX12, Core WebGPU | Intel TSNC is MIT-licensed; Pora's clean-room Slang decoder avoids all proprietary NVIDIA NTC SDK terms |
+| **Temporal Upscaling & Denoising (Waves 8–9)** | **Clean-Room Slang TSR + SVGF**, **AMD FidelityFX SDK (FSR 3.1/4, Anti-Lag 2, Denoisers)**, **Intel OIDN**, **Apple MetalFX 4** | **MIT / Apache-2.0 / OS Framework** | All native platforms + Browser WebGPU | 100% permissive; zero proprietary blobs bundled |
+| **Global Illumination & Online NRC (Wave 9)** | **Clean-Room Slang Online GPU Neural Radiance Cache (NRC)** + **ReSTIR DI/GI** + **Radiance Cascades** + **AMD Brixelizer GI** | **Own (MIT/Apache-2.0) / MIT** | Metal 4 (`MTLTensor`), Vulkan 1.4 (CoopMat/Vec), DX12 (CoopVec), WebGPU | Clean-room implementations of published SIGGRAPH algorithms (Müller et al., Bitterli et al.) |
+| **Direct-Drive NVMe Streaming & `.ppak` (Waves 7–8)** | **Pure-Blood 4096B `.ppak` + LZ4 (`pora_io`)** + OS-native **`MTLIOCommandQueue` / `F_NOCACHE`** (macOS), **Linux kernel `io_uring` raw UAPI syscalls + `O_DIRECT`** (zero `liburing` dep!), **Win32 `NO_BUFFERING\|OVERLAPPED`** (+ optional user runtime `dstorage.dll`) | **Own (MIT/Apache-2.0) / OS Syscalls** | macOS, Linux, Windows, WASM32 (in-memory/HTTP) | Zero third-party license risk; zero new `apt`/system package deps |
+| **Parallel Job Fiber Core (Waves 7–8)** | **Clean-Room C23 Chase-Lev Work-Stealing Pool (`pora_jobs`)** (`pthread` / Win32 `SRWLOCK`) + Pure-Blood deterministic range kernels | **Own (MIT OR Apache-2.0)** | macOS, Linux, Windows (inline Pure Blood on WASM32) | Zero external dependencies; bit-exact deterministic |
+| **Physics, Voronoi Destruction & Volumetric Fluid (Waves 4–9)** | **Pure-Blood CCD, XPBD Cloth, 3D Voronoi Structural Destruction, GPU Volumetric Fluid** + **Jolt Physics (`joltc` v5.7.0)** | **Own (MIT/Apache-2.0) / MIT** | Win, Mac, Linux, WASM32 | Jolt Physics is pure MIT; zero royalties |
+| **Animation & Motion Matching (Waves 6–9)** | **Pure-Blood Dual-Quaternion GPU Skinning + Full-Body IK + Learned Motion Matching** | **Own (MIT OR Apache-2.0)** | All platforms + WASM32 | Zero C++ animation SDK lock-in |
+| **Audio & Ray-Traced 3D Acoustics (Waves 4–10)** | **`miniaudio`** + **Pure-Blood Multi-Bounce Ray Acoustics** + optional **Valve Steam Audio (`phonon.h`)** + Browser **`AudioWorklet`** | **MIT-0 / Own / Apache-2.0** | Win, Mac, Linux, Browser | Full ray-traced acoustics + SOFA HRTF under permissive licenses |
+| **Materials, Interchange & 3DGS** | **ASWF OpenPBR**, **glTF 2.0 (Pure-Blood `.glb`)**, **Clean-Room `gsplat`-compatible 3DGS**, optional build-time **TRELLIS.2** | **Apache-2.0 / MIT** | Universal | Open standards; zero Inria non-commercial code |
+| **Multiplayer & Server Meshing (Waves 5–10)** | **Pure-Blood GGPO Rollback + Server Meshing (`pora_net`)** + Browser **`WebTransport`** + Audited Native **`msquic` (MIT) / `quiche` (BSD-2)** | **Own / W3C / MIT / BSD-2** | Native + Browser unified HTTP/3 QUIC | Audited production crypto/QUIC; zero unaudited Blood TLS |
+| **UI / HUD & Visual QA** | **Blood `pkg/ui` / `BloodHeroUI`** + **`uidiff`** | **MIT** | All platforms | 100% owned Blood ecosystem |
 
 ---
 
-## 3. Clean External Plugin Boundary for Optional Vendor Accelerators
+## 3. External User-Supplied Plugin Boundary for Proprietary Vendor SDKs
 
-If an end-user game studio chooses to integrate proprietary vendor accelerators (such as **NVIDIA Streamline / DLSS 4.5 / Reflex** or **Intel XeSS**) for their own commercial game release:
-- Pora Engine provides a pure-MIT Blood **`service Upscaler`** and **`service NeuralAccel`** interface.
-- End users drop the vendor SDK plugin into their own game project's `plugins/` folder under their own direct vendor agreement.
-- **Pora Engine's repository and standard distribution never contain proprietary vendor code, SDKs, or restricted binaries.**
+End-user commercial studios wishing to ship proprietary vendor accelerators (e.g., **NVIDIA Streamline / DLSS 4.5 / Reflex**, **Intel XeSS**, or **Microsoft DirectStorage** redistributables) may load them strictly via Pora Engine's pure-MIT **`service Upscaler`**, **`service NeuralAccel`**, or runtime `LoadLibrary` plugin boundaries under their own vendor agreements. **Pora Engine's repository and standard builds NEVER bundle proprietary vendor SDKs or non-commercial code.**

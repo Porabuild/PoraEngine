@@ -1,29 +1,33 @@
-# Master Blueprint: Building the World's Best AI-Agent-First Next-Gen Game Engine in Blood
+# Master Blueprint: Pora Engine — Zero-Legacy, AI-Agent-First 2026–2030 Bleeding-Edge Game Engine in Blood
 
-> **Vision:** Build a cross-platform (**Windows, Linux, macOS, Browser/WebGPU**) game engine written in **Blood (`v0.0.25+`)** where **Claude Code, Codex, and frontier coding agents** can autonomously build **better-working, better-looking, higher-performance games faster than on Unreal 5, Unity, Godot 4, Bevy, or Three.js**—powered by 2026 cutting-edge graphics (GPU-driven Visibility Buffer, Meshlets/Virtualized Geometry, Hardware Ray Tracing, RTX/Metal 4 Neural Rendering, 3DGS, and Slang) and closed-loop deterministic + visual verification.
+> **Vision & Law #0 (`AGENTS.md`):** Build a cross-platform (**macOS Metal 4, Linux Vulkan 1.4, Windows DX12 / DXR 1.2, Browser WebGPU + WASM32 SIMD128**) game engine in **Blood (`v0.0.25+`)** with **ZERO legacy and ZERO backwards compatibility** — where **Claude Code, Codex, Cursor, and Antigravity** autonomously ship games that outperform Unreal 5, Unity, Godot 4, Bevy, and Three.js using 2026–2030 SIGGRAPH-frontier systems (Nanite QEM Cluster Group DAGs + Hybrid SW/HW Visibility Buffer, Open MIT On-GPU Neural Block Texture Compression, Online GPU Neural Radiance Caching, Clean-Room TSR, Direct-Drive NVMe `.ppak` Nanite Page Streaming, Live Multi-Threaded `pora_jobs`, Learned Motion Matching, 3D Voronoi Structural Destruction, Multi-Bounce Ray-Traced Acoustics, WebTransport Server Meshing, and 1,000× Accelerated AI-Agent Simulation).
 
 ---
 
 ## Companion Deep-Dive Specifications
 
-1. **[modern_rendering_and_neural_graphics_bible.md](file:///Users/svecherenko/.gemini/antigravity-acp/brain/16dbbe16-a648-45fc-bb6f-c36e4ab5f1c4/modern_rendering_and_neural_graphics_bible.md)** — Complete 2026 technical reference on GPU-driven Visibility Buffers, Meshlets, Virtualized Geometry DAGs, DXR 1.2 (OMM+SER), RTX Mega Geometry (CLAS), Linear-Swept Spheres, Cooperative Vectors, Metal 4 `MTLTensor`, Slang + Autodiff, Neural Texture Compression (NTC), Neural Materials, Neural Radiance Cache (NRC), DLSS 4.5 / FSR Redstone / MetalFX 4, Relightable 3D/4DGS (3DGRUT/GHPT), Neural Animation/Cloth/Physics/Audio, and NVIDIA RTX Kit licensing boundaries.
-2. **[ai_agent_first_engine_design.md](file:///Users/svecherenko/.gemini/antigravity-acp/brain/16dbbe16-a648-45fc-bb6f-c36e4ab5f1c4/ai_agent_first_engine_design.md)** — How to structurally eliminate all 5 AI-agent 3D game-dev failure modes via Semantic 3D Constraint Scene IR, "AAA by Default" look-dev, Shape-as-Code SDF/CSG + AI 3D Asset Cooking, Surgical Native MCP + **In-Process Blood `uidiff`** Visual/Motion QA, and Blood VM deterministic fuzzing + live hot-reload.
-3. **[blood_engine_core_and_crossplatform_spec.md](file:///Users/svecherenko/.gemini/antigravity-acp/brain/16dbbe16-a648-45fc-bb6f-c36e4ab5f1c4/blood_engine_core_and_crossplatform_spec.md)** — Concrete Blood 0.0.25 implementation spec for Hybrid `@derive(std.SoA)` ECS, extended `pkg/gpu` Linear-Handle RHI & Render Graph, `pkg/abi` + Slang zero-drift shaders, Jolt `joltc` deterministic physics, SIMD/GPU animation + Learned Motion Matching, `miniaudio` + Steam Audio + `AudioWorklet`, WebTransport/QUIC rollback netcode, Browser WASM+WebGPU pipeline, and exact Blood 0.0.25 compiler trap mitigations.
+1. **[`BLEEDING_EDGE_2026_AUDIT.md`](BLEEDING_EDGE_2026_AUDIT.md)** — Ruthless 11-pillar frontier audit, honest current grades, exact legacy-deletion ledger, empirical Slang `2026.24.2` 4-target portability proofs, and concrete zero-collision **Wave 8–10 Blueprint**.
+2. **[`NEURAL_AND_RTX_TECH.md`](NEURAL_AND_RTX_TECH.md)** — 2026–2030 GPU-driven Hybrid SW/HW Visibility Buffer, QEM Nanite DAGs, DX12 Work Graphs 1.1 / `VK_AMDX_shader_enqueue` / Metal 4 `MTLTensor`, DXR 1.2 (OMM+SER), Open MIT Neural Block Texture Compression (`NB-SVT` / Intel TSNC), Online GPU Neural Radiance Cache (NRC), ReSTIR DI/GI/PT, Clean-Room TSR / FSR / MetalFX 4, and Relightable 3DGS.
+3. **[`ZERO_STUTTER_AND_TEXTURE_ARCHITECTURE.md`](ZERO_STUTTER_AND_TEXTURE_ARCHITECTURE.md)** — Zero-stutter law, banning raw `RGBA8` textures and discrete HLODs, Direct-Drive 4096B NVMe `.ppak` Nanite Cluster Page Streaming, `< 0.1 ms` `RespawnSnapshotRing`, and 500+ FPS `LowLatencyVrrPacer`.
+4. **[`AGENT_FIRST_DESIGN.md`](AGENT_FIRST_DESIGN.md)** — Structurally eliminating all 5 AI-agent 3D failure modes via Semantic 3D Constraint Scene IR, `LevelSpec v1`, 17-tool native streaming MCP + in-process `uidiff` visual/motion QA, Nanite diagnostic buffers, Blood VM deterministic fuzzing, and 1,000× headless accelerated simulation.
+5. **[`CORE_AND_CROSSPLATFORM_SPEC.md`](CORE_AND_CROSSPLATFORM_SPEC.md)** — Blood `0.0.25` Pure-Blood-First implementation spec for `@derive(std.SoA)` ECS, linear-handle RHI & Render Graph, `@derive(abi.*)` + Slang zero-drift shaders, live `pora_jobs`, `pora_io` / `pora_io_native`, `pora_world` `WorldPos64`, `joltc`, `miniaudio`/Steam Audio, WebTransport QUIC, and `<= 256 KB` WASM32 + WebGPU.
+6. **[`LICENSING_AND_STACK.md`](LICENSING_AND_STACK.md)** — Strict 100% permissive **MIT OR Apache-2.0** legal clearance for every frontier system (zero proprietary NVIDIA RTX SDK lock-in, zero Inria non-commercial 3DGS, zero GPL/AGPL).
 
 ---
 
-## 1. Why a Blood Engine Can Beat Every Engine on the Market for AI Agents
+## 1. Why Pora Engine Beats Every Engine on the Market for AI Agents
 
-| Dimension | Unreal Engine 5.7 | Unity 6 | Godot 4 | Bevy (Rust) | Three.js / Web | **Our Blood Engine** |
-|---|---|---|---|---|---|---|
-| **Opaque GUI / Binary State** | Severe (`.uasset`, Blueprints) | High (GUID YAML, Inspector refs) | Low (`.tscn` text, ID fragility) | Zero (code + BSN) | Zero (pure TS) | **Zero** (typed Blood + Semantic Scene IR) |
-| **Incremental Check / Iteration Loop** | 30s–5m (C++ link) | 5–20s (domain reload) | ~1–2s (GDScript) | 140–240ms check / slow link | <1s (Vite HMR) | **~30ms `blood check`** + live `dylib` state hot-reload |
-| **AI Coding Friction** | High (C++ macros + Blueprints) | Medium (API + Inspector drift) | Low-Med (3 vs 4 drift, dynamic) | High (lifetimes `'a`, churn) | Very Low (TS) | **Ultra-Low** (zero lifetimes, linear GPU safety, typed effects, ~30 LOC AAA game) |
-| **Peak Graphics & Neural Tech** | **Tier 4 AAA** (Nanite, Lumen, MegaLights, RTX) | Tier 3 (HDRP, DLSS) | Tier 2 (Forward+, no native PT/NTC) | Tier 2 (growing meshlets, no RTX Neural) | Tier 1–2 (WebGPU only) | **Tier 4 Native (DX12/VK1.4 RTX + Metal 4 `MTLTensor`) -> Tier 1 Browser WebGPU** |
-| **CPU Runtime Perf & Zero GC** | Native C++ (heavy overhead) | C# GC pauses (unless DOTS) | GDScript slow; C# GC | Native Rust (fast) | JS GC + single-thread | **Native LLVM (`0.035ms` frame CPU proven), zero GC, `@derive(std.SoA)`, `@budget(0 alloc)`** |
-| **Deterministic Replay & Fuzzing** | Hard / custom | Hard / custom | Manual | Partial | Manual | **Built-in Blood VM `std.Tape` fuzz/shrink/replay + `pkg/verify` proofs** |
-| **Automated Agent Visual QA** | External / slow | External / slow | External | External | Playwright (slow pixel diff) | **In-process Blood `uidiff` (~10ms OKLab + teleport/stutter + G-buffer diagnostics over MCP)** |
-| **Browser Export** | Dropped / Cloud pixel stream | Heavy Unity WebGL/WebGPU | Web export friction (threads/C#) | Good WASM + WebGPU | Native | **First-class `wasm32` SIMD128 + WebGPU + `AudioWorklet` + `WebTransport`** |
+| Dimension | Unreal Engine 5.8/5.9 | Unity 6 | Godot 4 | Bevy (Rust) | Three.js / Web | **Pora Engine (Blood)** |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Legacy / Back-Compat Drag** | 25+ years C++ / UObject / Editor | 20+ years Mono / C# / Scenes | 15+ years Nodes / GDScript | Low (churny Rust macros) | WebGL legacy baggage | **ZERO legacy, ZERO back-compat shims (Law #0)** |
+| **Opaque GUI / Binary State** | Severe (`.uasset`, Blueprints) | High (GUID YAML, Inspector) | Low (`.tscn`, ID fragility) | Zero | Zero | **Zero** (typed Blood + declarative `LevelSpec v1` JSON) |
+| **Incremental Check Loop** | 30s–5m (C++ link) | 5–20s (domain reload) | ~1–2s (GDScript) | 140–240ms check / slow link | <1s (Vite HMR) | **~30ms `blood check`** + live `dylib` state hot-reload |
+| **AI Coding Friction** | High (C++ macros + Blueprints) | Medium (API + Inspector drift) | Low-Med (dynamic typing) | High (lifetimes `'a`, churn) | Very Low (TS) | **Ultra-Low** (zero lifetimes, linear GPU safety, typed effects) |
+| **Peak Graphics & Neural Tech** | Tier 4 AAA (Nanite, Lumen, MegaLights, TSR) | Tier 3 (HDRP, DLSS) | Tier 2 (Forward+) | Tier 2 (growing meshlets) | Tier 1–2 (WebGPU only) | **Tier 4 Native (Nanite Hybrid SW/HW VisBuf + HW RT + Open NB-SVT + Online NRC + TSR) -> Tier 1 Browser WebGPU (`boxes=[]`)** |
+| **CPU Runtime Perf & Zero GC** | Native C++ (heavy runtime) | C# GC pauses | GDScript slow / C# GC | Native Rust | JS GC + single-thread | **Native LLVM + live `pora_jobs` fiber pool, zero GC, `@budget(max_heap_allocs: 0)`** |
+| **Deterministic Replay & Fuzzing** | Hard / custom | Hard / custom | Manual | Partial | Manual | **Built-in Blood VM `std.Tape` fuzz/shrink/replay + 1,000× accelerated headless playtest** |
+| **Automated Agent Visual QA** | External / slow | External / slow | External | External | Playwright pixel diff | **17-tool native MCP + `uidiff` OKLab / motion stutter & teleport / Nanite diagnostics** |
+| **Browser Export** | Dropped / Cloud stream | Heavy WebGPU/WASM | Export friction | Medium WASM + WebGPU | Native | **First-class `<= 256 KB` `wasm32` SIMD128 + Core WebGPU (`boxes=[]` parity vs Metal 4!)** |
 
 ---
 
@@ -31,118 +35,88 @@
 
 ```mermaid
 flowchart TB
-    subgraph AgentLayer["AI Agent Control Plane (Zero-Friction Claude / Codex Interface)"]
-        MCP["engine.mcp (stdio JSON-RPC 2.0, ~11 Surgical Tools)"]
-        QA["engine.qa (In-Process Blood uidiff + G-Buffer Diagnostics + Scripted Playtest)"]
-        IR["engine.scene (Declarative Blood Scene IR + 3D Spatial Constraint Solver)"]
+    subgraph AgentLayer["AI Agent Control Plane (Zero-Friction Claude / Codex / Antigravity Interface)"]
+        MCP["pora_cli (17-Tool Streaming MCP JSON-RPC 2.0 + Live Reload + Zoom Audit)"]
+        QA["uidiff Visual/Motion QA (OKLab Parity, Stutter/Teleport=0, Nanite Diagnostics)"]
+        IR["pora_scene (Declarative LevelSpec v1 + 3D Spatial Constraint Solver + Biomes)"]
     end
 
-    subgraph Authoring["AAA-by-Default Look-Dev & Dual Asset Pipeline"]
-        LOOK["engine.lookdev (Nishita Sky, AgX/ACES 2.0, Auto-Exposure, OpenPBR pkg/materials)"]
-        GEOM["engine.geom (Shape-as-Code SDF/CSG, Parametric Kitbash, WFC, Dual Contouring)"]
-        COOK["engine.cook (glTF/USD/TRELLIS.2/Hunyuan3D -> meshoptimizer DAG + KTX2/NTC + Colliders)"]
+    subgraph FrontierCore["Pure-Blood-First Frontier Core (caps: [], VM-Fuzzable, Zero-Alloc, <=256KB WASM32)"]
+        ECS["pora_ecs (Hybrid @derive(std.SoA) + Generational EntityId + FixedClock)"]
+        NANITE["pora_geometry (Boundary-Locked QEM Cluster Group DAG + Zero-Crack Verifier)"]
+        ASSETS["pora_assets (Pure-Blood .glb, KTX2/BasisU, Open MIT 8:1 Neural-Block SVT)"]
+        WORLD["pora_world + pora_io (WorldPos64 16x16km + 4096B .ppak Nanite Page Pool + <0.1ms Respawn)"]
+        ANIM["pora_anim (DualQuat GPU Skinning + Full-Body IK -> Wave 9 Motion Matching)"]
+        PHYS["pora_physics (CCD, XPBD Cloth, Foliage -> Wave 9 3D Voronoi Structural Destruction)"]
+        RG["pora_rhi (Linear Handles, @derive(abi.*), Render Graph DAG, LowLatencyVrrPacer)"]
     end
 
-    subgraph Core["Pure-Blood Deterministic Simulation Core (caps: [], VM-Fuzzable, Zero-Alloc)"]
-        ECS["engine.ecs (Hybrid @derive(std.SoA) + SparseSet + Generational EntityId)"]
-        SIM["engine.sim (Fixed-Timestep Loop, Rollback Snapshots, Character Controller, Spring Camera)"]
-        ANIM["engine.anim (SIMD Skeletal/IK + GPU Skinning + Learned Motion Matching)"]
-        RG["engine.rg (Render Graph DAG, Barrier Inference, Transient VRAM Aliasing)"]
-        UI["engine.ui (pkg/ui + BloodHeroUI POD Display-List HUD & Inspector)"]
+    subgraph NativeShims["Thin OS / Hardware Shims (STRICTLY Native-Only; Never Imported by pora_web)"]
+        IO["pora_io_native (macOS MTLIO/F_NOCACHE, Linux O_DIRECT+io_uring, Win32 Overlapped/DirectStorage)"]
+        JOBS["pora_jobs (Lock-Free Chase-Lev Work-Stealing Pool, min(cores,4), Bit-Exact Parallelism)"]
+        JOLT["pora_physics_jolt (Jolt Physics joltc MIT) + pora_audio (miniaudio MIT-0 + Steam Audio Apache-2.0)"]
+        NET["pora_net + pora_net_native (GGPO Rollback + WebRTC -> Wave 10 WebTransport QUIC Server Meshing)"]
     end
 
-    subgraph Services["Capability-Gated Hardware & Neural Service Layers (provide { ... })"]
-        RHI["engine.rhi (Extended pkg/gpu Linear Handles + Slang + pkg/abi)"]
-        NEURAL["engine.neural (NTC, Neural Materials, NRC, 3DGS/3DGRUT, Upscaler Service)"]
-        PHYS["engine.physics (Jolt joltc C ABI + Deterministic WASM / Pure Fixed Fallback)"]
-        AUDIO["engine.audio (miniaudio + Steam Audio phonon.h + pkg/audio + AudioWorklet)"]
-        NET["engine.net (WebTransport HTTP/3 QUIC + Native QUIC/UDP Rollback/Snapshot)"]
+    subgraph Backends["Single-Source Khronos Slang 4-Target GPU Backends (boxes=[] Parity)"]
+        M4["macOS Metal 4 (HW RT, Hybrid SW/HW VisBuf, MTLTensor, MetalFX 4, AppKit VRR)"]
+        VK["Linux Vulkan 1.4 (VK_KHR_ray_query, Lavapipe Core {1,50,4427}, dlopen Wayland/X11)"]
+        DX["Windows DX12 (DXR 1.2 OMM+SER, Work Graphs 1.1, WARP CI, Win32 DXGI ALLOW_TEARING)"]
+        WEB["Browser Core WebGPU + <=256KB Blood WASM32 SIMD128 (Hybrid SW/HW VisBuf + TSR + NB-SVT)"]
     end
 
-    subgraph Backends["Tiered Platform Backends"]
-        T4["Tier 4: Win DX12 SM6.9/DXR1.2/WorkGraphs & Linux/Win Vulkan 1.4 RTX + Streamline/FSR4"]
-        T3["Tier 3: macOS / iOS Metal 4 (MTLTensor Shader ML + MetalFX 4 + Binary Archives)"]
-        T1["Tier 1: Browser Blood WASM32 SIMD128 + WebGPU + AudioWorklet + WebNN"]
-        T0["Tier 0: Headless Gpu.Sim + Blood VM Deterministic Tape Fuzzer"]
-    end
-
-    AgentLayer --> Authoring --> Core --> Services --> Backends
+    AgentLayer --> FrontierCore --> NativeShims --> Backends
 ```
 
 ---
 
-## 3. Build-vs-Wrap Strategic Matrix (Max Velocity, Zero Reinvention)
+## 3. Pure-Blood-First vs. Thin-Hardware-Shim Strategic Matrix
 
-To ship a market-beating engine at AI velocity, **write every agent-facing abstraction, deterministic core, and orchestration layer natively in Blood**, and **wrap proven MIT/Apache/OS-native C libraries via thin C23/ObjC-ARC shims** (`pkg/ui` & `Poracode/blood-helpers` pattern):
+Per **Law #0** and the **Pure-Blood-First Performance Law (`AGENTS.md`)**, implement every engine algorithm in Pure Blood (`caps: []`, LLVM LTO + `@derive(std.SoA)` + `std.simd` + VM-fuzzable + compact WASM32), reserving thin C23/ObjC/JS shims strictly for OS/GPU/NVMe/thread APIs and audited heavyweight libraries:
 
-| Subsystem | Build in Pure Blood vs. Wrap via FFI | Exact Technology / Package | License | Why |
-|---|---|---|---|---|
-| **ECS, World, Scene IR, Spatial Solver** | **Build in Blood** | `@derive(std.SoA)` + SparseSet + `pkg/math` | Own (MIT) | Core differentiator; 0-alloc, VM-fuzzable, hot-reloadable, tiny token API for agents |
-| **Render Graph & GPU Resource Lifetime** | **Build in Blood** | Extend Blood's **`pkg/gpu`** (`LeaseTracker`, `FrameRing`, `Gpu.Sim`) | Own (MIT) | Linear handles make GPU leaks/pass errors compile errors; pure Blood DAG |
-| **CPU-GPU ABI & Shader Pipeline** | **Blood `pkg/abi` + Wrap Slang** | **`pkg/abi`** + **Khronos Slang** (`libslang`) | Apache-2.0 | Single-source `.slang` -> SPIR-V 1.6, DXIL SM6.9, Metal 4 MSL, WGSL + CoopVec + Autodiff |
-| **Graphics Backends (RHI)** | **Thin C23/ObjC/JS Shims** | Direct **Vulkan 1.4**, **DX12 SM6.9**, **Metal 4**, **Browser WebGPU** | OS / MIT | Full access to RTX Mega Geometry, Cooperative Vectors, DXR 1.2, `MTLTensor` (which `wgpu` lacks) |
-| **Meshlets & Virtualized Geometry** | **Wrap `meshoptimizer` + Blood DAG** | **`meshoptimizer` / `clusterlod`** (C API) + Slang GPU DAG | MIT | Battle-tested meshlet clustering, vertex cache opt, quantization, CLOD |
-| **Core Neural Rendering (NTC, NRC, ReSTIR, 3DGS)** | **Build Open Core in Slang + Optional IHV Layers** | Open Slang (Vaidyanathan NTC, Müller NRC, ReSTIR DI/GI/PT, 3DGRUT) + optional **Streamline / DLSS 4.5 / FSR 4 / MetalFX 4** | MIT Core + Optional IHV | **Zero NVIDIA license lock-in** in core while unlocking 100% RTX 50-series / M5 / RDNA4 speed |
-| **Physics & Collision** | **Wrap Jolt (`joltc`) + Pure-Blood VM Fallback** | **Jolt Physics (`joltc`)** (native + deterministic Emscripten WASM) | MIT | AAA multi-threaded 3D rigid/soft/ragdoll/character + cross-platform WASM determinism |
-| **Skeletal Animation & IK** | **Build in Blood (SIMD) + Slang GPU Skinning** | Blood SoA SIMD kernel (`ozz`-style) + `pkg/gguf` MLP Learned Motion Matching | Own (MIT) | Trivial to keep deterministic, zero-alloc, and VM-testable in Blood |
-| **Audio & Ray-Traced Acoustics** | **Wrap `miniaudio` + Steam Audio + Blood `pkg/audio`** | **`miniaudio`** (C) + **Steam Audio (`phonon.h`)** + Blood `pkg/audio` | MIT-0 / Apache-2.0 | One C audio graph across Win/Mac/Linux/WASM `AudioWorklet` + HRTF & ray-traced acoustics |
-| **UI / HUD / Dev Inspector** | **Reuse Blood `pkg/ui` + `BloodHeroUI`** | Blood **`pkg/ui`** + `ui.web.Surface` POD planes | Own (MIT) | Already proven `2.25 µs/frame` and 120 Hz across macOS/Linux/Win/Web |
-| **Visual / Motion QA & MCP Server** | **Embed Blood `uidiff` + `pkg/mcp` / `src/mcp.blood`** | User's own **`uidiff`** (in-process Blood dep!) | Own (MIT) | Sub-10ms OKLab diff, teleport/stutter detection, reference-free lint, Set-of-Mark crops |
-| **Multiplayer Transport** | **Wrap Audited Native QUIC + Browser WebTransport** | Native C QUIC/TLS shim (e.g., `msquic`/`quiche`) + Browser `WebTransport` | MIT/Apache | Unified HTTP/3 QUIC datagrams+streams; avoids Blood's unaudited `pkg/tls` |
-| **Asset Formats** | **Wrap `cgltf` + `ktx`/`BasisU` + Blood `engine.cook`** | `cgltf` (MIT), `KTX-Software` (Apache-2.0), optional TRELLIS.2 (MIT) CLI bridge | MIT/Apache | Fast universal glTF 2.0 + KTX2/NTC cooking pipeline |
+| Subsystem | Implementation Strategy | Exact Technology / Package | License | Why |
+| --- | --- | --- | --- | --- |
+| **ECS, Scene IR, Spatial Solver, `LevelSpec v1`** | **100% Pure Blood (`caps: []`)** | `pora_ecs`, `pora_scene` (`@derive(std.SoA)`) | Own (MIT/Apache-2.0) | Zero-copy SoA + LTO, VM-fuzzable, hot-reloadable, tiny token API |
+| **Nanite QEM Cluster Group DAG & Culler** | **100% Pure Blood (`caps: []`) + Single-Source Slang** | `pora_geometry/nanite_dag.blood` + `shaders/nanite_*.slang` | Own (MIT/Apache-2.0) | True boundary-locked QEM DAG (zero cracks, zero C++ build deps, runs on native & WASM) |
+| **glTF 2.0 `.glb`, KTX2, `.ppak`, 8:1 Neural-Block SVT** | **100% Pure Blood (`caps: []`) + Single-Source Slang** | `pora_assets`, `pora_io` (`neural_block_svt.blood`, `ppak.blood`, `lz4.blood`) | Own (MIT/Apache-2.0) | Eliminates `cgltf`/uncompressed `RGBA8` bloat; 8× lower VRAM & DMA |
+| **64-Bit Open-World Nanite Page Streaming & `<0.1ms` Respawn** | **Pure Blood (`pora_world`, `pora_io`) + Thin OS NVMe Shim (`pora_io_native`)** | `WorldPos64`, `NanitePagePool`, `MTLIO`/`io_uring`/Win32 Overlapped | Own (MIT/Apache-2.0) | Zero discrete HLOD rings; zero-seek 4096B NVMe streaming + `< 0.1 ms` respawn |
+| **Multi-Threaded Parallel Core** | **Thin MIT C23 Chase-Lev Pool (`pora_jobs`) + Pure-Blood Range Kernels** | `pora_jobs` (POSIX `pthread` / Win32 `SRWLOCK`, `min(cores, 4)`) | Own (MIT/Apache-2.0) | Drives live `ArenaGame` IK/extraction & world streaming with bit-exact determinism |
+| **CPU-GPU ABI & Shaders** | **Blood `@derive(abi.*)` + Khronos Slang (`2026.24.2`)** | `pora_rhi` + `shaders/*.slang` -> SPIR-V 1.6, MSL, WGSL, HLSL/DXIL SM 6.6 | Apache-2.0 | Single source of truth; strict `smoothstep` & `{1,50,4427}` SPIR-V cap guard |
+| **GPU Backends (RHI)** | **Thin C23 / ObjC-ARC / JS Shims** | Direct Metal 4, Vulkan 1.4, DX12 / DXR 1.2, Core WebGPU | OS / MIT | Full hardware RT, Work Graphs, `MTLTensor`, VRR, and zero-overhead indirect dispatch |
+| **GI, Neural Shading & Upscaling** | **Clean-Room Open Slang + Optional User IHV Layers** | Slang NB-SVT (Intel TSNC MIT class), Online NRC, ReSTIR DI/GI, SVGF, TSR + AMD FidelityFX / MetalFX 4 | MIT / Apache-2.0 / OS | Zero NVIDIA proprietary SDK lock-in; identical core across all 4 platforms |
+| **Physics & Destruction** | **Pure Blood (`pora_physics` CCD/XPBD/Voronoi) + Static `joltc` (MIT)** | `pora_physics` + `pora_physics_jolt` (`joltc` v5.7.0) | MIT | Pure Blood VM-fuzzes & ships in `<= 256 KB` WASM; JoltC powers complex native rigid/ragdoll |
+| **Animation & Acoustics** | **Pure Blood SIMD (`pora_anim`, `pora_audio`) + `miniaudio` + optional Steam Audio** | DualQuat IK -> Wave 9 Motion Matching; `miniaudio` (MIT-0) + Wave 10 Ray Acoustics / Steam Audio (Apache-2.0) | MIT-0 / Apache-2.0 | Zero-copy SoA animation & multi-bounce ray-traced 3D acoustics |
+| **Multiplayer & Server Meshing** | **Pure Blood (`pora_net`) + Audited Native QUIC / Browser `WebTransport`** | GGPO Rollback + Wave 10 WebTransport HTTP/3 (`msquic` MIT / `quiche` BSD-2) | MIT / BSD-2 | Never uses Blood's unaudited `pkg/tls` or `pkg/quic`; scales to open-world Server Meshing |
 
 ---
 
-## 4. High-Velocity AI-Driven Execution Roadmap (Starting Immediately)
+## 4. Shipped Progress (Waves 0–7) & Zero-Legacy Frontier Roadmap (Waves 8–10)
 
-> Grounded in observed AI coding velocity on this machine (`BloodHeroUI` + `uidiff` + 16-member `Poracode/blood-helpers` shipped in weeks, not years). Every wave ends with a full cross-platform verification gate & independent deep review.
-
-### Wave 0 (Days 1–4): Workspace Foundation, Extended RHI & Cross-Platform Triangle + Browser Boot
-- Scaffold Blood multi-package workspace (`toolchain: "0.0.25"`, separate `sim_fuzz/` for VM tape tests, CI checks).
-- Define `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` core GPU PODs + Slang offline shader compiler driver targeting SPIR-V, DXIL, MSL, WGSL.
-- Extend `pkg/gpu` into `engine.rhi` + `engine.rg` (Render Graph DAG + `Gpu.Sim`) with first working triangle & compute pass on **macOS Metal 4**, **Linux Vulkan 1.4**, **Windows DX12**, and **Browser WebGPU (Blood WASM32)**.
-- **Exit gate:** Identical golden screenshot verified by in-process `uidiff` across all 4 targets + `0` allocs per frame (`@budget(max_heap_allocs: 0)`).
-
-### Wave 1 (Week 1–2): Hybrid ECS, Declarative Scene IR, Spatial Solver & Live MCP + `uidiff` Loop
-- Build `engine.ecs` (`@derive(std.SoA)` + SparseSet + `EntityId`), `engine.sim` (fixed-timestep loop + `blood build --emit dylib --state-type World` hot-reload), and `engine.scene` (Semantic Spatial Constraints: `OnTopOf`, `Beside`, `Facing`, `Clearance`, AABB overlap & reachability lint).
-- Build `engine.geom` (Shape-as-Code SDF/CSG + Dual Contouring + `meshoptimizer` meshlets) and `engine.mcp` (`engine_reload`, `engine_scene_lint`, `engine_playtest`, `engine_capture` with G-buffer diagnostic passes, and **in-process `uidiff`** `engine_visual_audit`).
-- **Exit gate:** Claude/Codex builds a playable 3D scene from a single prompt using ONLY MCP tools, auto-fixes planted clipping/lighting/teleport bugs in <5 turns, and exports native + browser builds.
-
-### Wave 2 (Week 2–4): "AAA by Default" GPU-Driven Visibility Buffer, Physics, Audio & UI HUD
-- Visibility Buffer + `meshoptimizer`/`clusterlod` Virtualized Geometry DAG + Hi-Z GPU culling + Bindless Heaps + PSO precaching (`VK_EXT_graphics_pipeline_library`, `MTLBinaryArchive`, DX12 PSO cache).
-- OpenPBR Look-Dev (`pkg/materials` + Nishita sky + AgX/ACES 2.0 + auto-exposure) + ReSTIR DI (MegaLights many-light stochastic direct lighting) + Tier 1–2 SDFGI/SSGI fallback.
-- Integrate **Jolt Physics (`joltc`)** + Battle-tested Character Controller & Collision-Aware Spring Camera + **`miniaudio` + Steam Audio** (+ Browser `AudioWorklet`) + **`BloodHeroUI` HUD pass**.
-- **Exit gate:** 120 FPS (p95 < 8.33 ms, 0 frame drops) on macOS M5 Pro & RTX 5080, 60 FPS in Chrome/Safari WebGPU on a 100-light, 10M-triangle courtyard showcase.
-
-### Wave 3 (Week 4–6): Hardware Ray Tracing, Path Tracing, ReSTIR GI & Neural Rendering Core
-- Hardware RT (`DXR 1.2` OMM+SER, Vulkan `VK_KHR_ray_tracing_pipeline` + `VK_EXT_opacity_micromap` + `VK_EXT_ray_tracing_invocation_reorder` + `VK_NV_cluster_acceleration_structure` Mega Geometry, Metal 4 RT) + WebGPU Software CWBVH8 compute path-tracing mode.
-- **Open Slang Neural Rendering Core:**
-  - **NTC** (Inference-on-Sample via Cooperative Vectors / Metal 4 `MTLTensor`; Inference-on-Load transcode -> BC7/ASTC/WebGPU).
-  - **Neural Radiance Cache (NRC)** online self-training MLP in Slang + ReSTIR GI/PT.
-  - **Pluggable Upscaler/Denoiser `service` layers:** NVIDIA Streamline (DLSS 4.5 SR/RR/MFG), AMD FSR 4, Apple MetalFX 4 (`MTLFXTemporalDenoisedScaler` + Frame Interpolation), and open Slang TAAU + SVGF/ReBLUR.
-- **Exit gate:** Verified 80%+ texture VRAM reduction via NTC, clean 1-spp path-traced GI at 60–120+ FPS on RTX 5080 (Windows/Linux) & Metal 4 (macOS), seamless automatic tier downgrade in Browser WebGPU.
-
-### Wave 4 (Week 6–8): 3D/4D Gaussian Splatting, Neural Animation/Cloth, AI Asset Cooker & Netcode
-- Hybrid Relightable **3DGS / 3DGRUT** renderable + proxy collision mesh (native + WebGPU radix-sort compute splatting).
-- Blood SIMD skeletal/IK animation + GPU compute skinning + **Learned Motion Matching** (`pkg/gguf` weights) + lightweight Neural Cloth deformer.
-- `engine cook` automated glTF / OpenUSD / **TRELLIS.2 / Hunyuan3D** ingestion -> meshlet DAG + NTC/KTX2 + convex colliders + automated QA gate.
-- **WebTransport (HTTP/3 QUIC) + Native QUIC** multiplayer layer + fixed-timestep incremental-snapshot rollback verified by Blood VM fuzzing (`pkg/verify`).
-- **Exit gate:** Complete end-to-end benchmark suite: task Claude & Codex to build 3 complete multi-genre games (3D Action RPG slice, Stylized Physics Puzzle, Multiplayer Arena) on our Blood engine vs Godot 4, Unity, Bevy, and Three.js—measuring wall-clock time, defect rate, visual quality, FPS, and cross-platform + browser export parity!
+- **Waves 0–6 (Shipped):** Hybrid SoA ECS, Semantic Scene IR & Linter, 17 multi-part `.glb` meshes, Dual-Quaternion GPU skinning + 2-bone IK, Apple Silicon Hardware Metal RT (`rt_mode=2`) + cross-backend SW SDF parity (`boxes=[]`), ReSTIR DI (1,024 lights), 2048² Cached VSM PCSS, Radiance Cascades GI + GTAO, Hi-Z SSR, Dual-Kawase Bloom + AgX + RCAS, JoltC (MIT) + XPBD Cloth, GGPO Rollback Cross-Play (`120ms RTT / 15% loss`), `<= 256 KB` WASM32 + Browser WebGPU.
+- **Wave 7 (Shipping):** Spec-clean `smoothstep(edge0 < edge1)` guard, Isolated Vulkan `VK_KHR_ray_query` (`rt_mode=3`) + DX12 DXR 1.2 (`rt_mode=4`), **`CompetitiveEsports <= 2.0 ms` (`647 FPS` on M5 Pro)**, Cross-OS Interactive Windowing (macOS AppKit, Linux `dlopen` Wayland/X11, Windows Win32/DXGI `ALLOW_TEARING`), `LevelSpec v1` + `SunkenCrypt` second biome, 17-tool streaming MCP, Direct-Drive 4096B NVMe `.ppak` (`pora_io`/`pora_io_native`), `< 0.1 ms` `RespawnSnapshotRing`, `16 km × 16 km` `WorldPos64` (`pora_world`), and Chase-Lev `pora_jobs`.
+- **Wave 8 (Immediate Next — Full Blueprint in [`BLEEDING_EDGE_2026_AUDIT.md`](BLEEDING_EDGE_2026_AUDIT.md)):**
+  - **True Nanite QEM Cluster Group DAG + Hybrid SW/HW Visibility Buffer + Deferred Material Shade** (deleting stride-2 decimation, whole-mesh LOD0 fallbacks, CPU world-cluster expansion, and 4× MSAA bloat).
+  - **Unified `.ppak` NVMe Nanite Cluster Page Streaming** (deleting all 4 discrete HLOD rings in `pora_world`).
+  - **Per-Pixel Motion Vectors (`RG16F`) + Clean-Room MIT TSR** + **Open MIT 8:1 On-GPU Neural-Block SVT (`NB-SVT`, deleting raw `RGBA8` atlases)**.
+  - **Live Wired `pora_jobs` Multi-Threaded Frame Loop** driving real `ArenaGame` IK/extraction & streaming.
+  - **Exit Gates:** `<= 5.5 ms` UltraAAA HW RT, `<= 2.0 ms` CompetitiveEsports, `web/pora_web.wasm <= 256 KB` (macOS & Linux), 4-backend `boxes=[]`, `0` cracks / `0` pop-in on `1m -> 500m` `zoom-audit`, `uidiff motion` `stutter=0, teleports=0`.
+- **Wave 9 (Frontier GI, Work Graphs, Motion Matching, Voronoi & Fluid):**
+  - **Online GPU Neural Radiance Cache (NRC)** + **ReSTIR GI** + **Open SVGF** (accelerated on Metal 4 `MTLTensor` / Vulkan Cooperative Matrix & Vector / DX12 SM 6.9 Cooperative Vectors).
+  - **DXR 1.2 OMM & SER**, **Async Compute overlap**, and native **Mesh Shaders / Work Graphs (`D3D12 Work Graphs 1.1` / `VK_AMDX_shader_enqueue`)**.
+  - **Learned Motion Matching + Full-Body Foot-Locking IK** (deleting 5-clip animation FSM) + **3D Voronoi Structural Destruction** (deleting grid box fracture) + **GPU Volumetric Smoke/Fire/Fluid**.
+- **Wave 10 (Ray-Traced Acoustics, WebTransport Server Meshing & 1,000× AI-Agent Sim):**
+  - **Multi-Bounce Ray-Traced 3D Acoustics + Corner Diffraction** (deleting 1st-order LOS-only static reverb; optional Steam Audio Apache-2.0 SOFA HRTF).
+  - **WebTransport (HTTP/3 QUIC) + Open-World Spatial Server Meshing** across `WorldPos64` cells.
+  - **1,000× Headless Accelerated AI-Agent Simulation & RL Harness** powered by `pora_jobs` + Blood VM fuzzing + in-process `uidiff`.
 
 ---
 
-## 5. Proactive Critical Risks, Compiler Traps & Architectural Gaps Audit
+## 5. Proactive Critical Risks, Compiler Traps & Mitigations
 
-> [!CAUTION]
-> Surfacing every major technical risk, Blood 0.0.25 limitation, and architectural trap up front so none derail execution mid-build.
-
-| Risk / Gap | Severity | Root Cause | Concrete Mitigation |
-|---|---|---|---|
-| **1. NVIDIA RTX Kit Proprietary License Trap** | **Critical** | `NVIDIA-RTX/RTXNTC`, `RTXNRC`, `RTXMG`, `RTXDI`, `NRD` are source-available under proprietary NVIDIA clauses (non-compete, redistribution limits, no competing ML training)—NOT MIT. | Keep the engine core 100% MIT-clean (open Slang implementations of published ReSTIR, NTC, NRC, SVGF/ReBLUR algorithms); isolate Streamline/DLSS/RTX Kit/FSR/MetalFX into optional runtime-loaded IHV `layer` plugins. |
-| **2. Blood `wasm32` Single-Threading & 32-bit Memory Cap** | **Critical** | Blood 0.0.25 `wasm32` runs `PoolTasks` inline (`width() == 1`) and is limited to 32-bit linear memory (`<4 GB`, practical browser cap ~1–2 GB). | Offload culling, skinning, particles, 3DGS sort, NTC load-decode, and SW-BVH RT to **WebGPU compute shaders**; stream assets straight into GPU buffers outside WASM heap (`<256 MB` WASM ceiling); run audio on `AudioWorklet`. |
-| **3. Blood Pre-Alpha (`0.0.25`) Compiler Instability & Known Bugs `001–008`** | **High** | No back-compat before 1.0; `view_escapes` regression on indexed store (`001`); `std.Tape` VM tests incompatible with `--guard` (`002`); no Windows MSVC `staticlib`; C env scrubbing (`003/004`); symlink refusal (`005`); `str.clear()` taints pure test cache. | Pin `toolchain: "0.0.25"` in `workspace.blood`; keep `sim_fuzz/` in separate batch; vendor C deps physically (no symlinks); use `cdylib`/exe on Windows; wrap Clang with `-fuse-ld=lld`; track upstream compiler upgrades via `blood rewrite`. |
-| **4. Blood Unaudited Crypto / TLS (`std.crypto`, `pkg/tls`, `pkg/quic`)** | **High** | Blood officially marks all its crypto/TLS packages pre-alpha and unaudited—unsafe for multiplayer auth, TLS, or QUIC servers. | Wrap audited native C/OS crypto & QUIC libs (`msquic`/`quiche`/OpenSSL/Apple Security/BCrypt) via thin C23 shims (exact `Poracode/blood-helpers` architecture). |
-| **5. Cross-Vendor Neural Hardware Fragmentation** | **High** | RTX 5080 has Cooperative Vectors + DXR 1.2 + DLSS 4.5; Apple M5 has Metal 4 `MTLTensor` + MetalFX 4; Linux Intel/AMD varies; Browser WebGPU lacks native RT, Mesh Shaders, and Cooperative Vectors today. | Strict 5-tier capability-driven renderer (`Tier 0..4`) behind Blood `service Gpu` + `service Neural` + `service Upscaler`, single-source **Slang** shaders with compile-time capability specialization, and **NTC Inference-on-Load** fallback for low-tier & browser! |
-| **6. No `dyn` Traits / No Capturing Stored Closures / No Operator Overloads** | **Medium-High** | Attempting to port a Bevy/Rust or Unity OOP design directly to Blood 0.0.25 will collide with compiler refusals (`second_class_closure`, missing `dyn`). | Design strictly Blood-idiomatic from Line 1: `service`/`layer` dispatch, flat tagged enums, `@derive(std.SoA)` columnar tables, plain `fn` systems, and ergonomic method-chained math (`a.add(b)`). |
-| **7. Slang -> WGSL & Metal 4 `MTLTensor` Edge Cases** | **Medium-High** | Slang's SPIR-V and DXIL targets are battle-hardened, while bleeding-edge WGSL compute + Metal 4 `MTLTensor` intrinsics evolve rapidly and can emit driver bugs. | Gate every shader commit in CI with `engine_shader_check` compiling `.slang` across all 4 targets + headless pixel validation (`uidiff`) on real Apple Silicon Metal 4, RTX 5080 DX12/Vulkan, Linux Vulkan, and Chrome/Safari WebGPU. |
-| **8. AI Agent "Over-Complication" of Engine API Surface** | **Medium** | Even the fastest engine fails AI agents if its API requires 400 lines of boilerplate to spawn a lit character or exposes 100 ambiguous MCP tools. | Enforce a strict **Token-Budget Benchmark** on the engine API itself: common game tasks (spawn lit world, character, enemy AI, HUD, sound, verify visually) must stay under ~30–50 LOC of idiomatic Blood, documented in a single machine-generated `SKILL.md` + `blood map --json` signature index! |
+| Risk / Gap | Severity | Concrete Mitigation |
+| --- | --- | --- |
+| **1. Slipping Back Into Legacy Shortcuts** | **Critical** | Enforced by **Law #0 (`AGENTS.md`)** + mandatory pre-wave audit against `BLEEDING_EDGE_2026_AUDIT.md` + CI exit gates requiring live `sw_clusters_drawn > 0`, `nb_svt` compression ratio `>= 7.5×`, and `zoom-audit` monotonic cluster reduction. |
+| **2. NVIDIA Proprietary RTX Kit / Inria 3DGS License Traps** | **Critical** | 100% MIT/Apache-2.0 clean-room core (`NB-SVT`/Intel TSNC MIT, Slang Online NRC, ReSTIR DI/GI, SVGF, TSR, `gsplat`-compatible 3DGS); proprietary vendor upscalers isolated to external user-supplied plugins only. |
+| **3. Core WebGPU & Lavapipe Atomic / Buffer Limits** | **Critical** | Empirically verified in `slangc 2026.24.2`: zero `u64` atomics, zero `SV_PrimitiveID`, deterministic 2-pass `Atomic<uint>` SW micro-triangle rasterizer + vertex-pull HW `R32_UINT` VisBuffer, `<= 8` storage buffers/stage, core `.spv <= {1, 50, 4427}`. |
+| **4. WASM32 `<= 256 KB` Hard Ceiling (macOS & Linux CI)** | **High** | Never import native-FFI (`pora_io_native`, `pora_jobs`) or JSON parsers into `pora_web`; actively delete legacy dead paths every wave (`target <= 246 KB` macOS / `<= 254 KB` Linux CI). |
+| **5. Blood `0.0.25` Compiler Hygiene & Unaudited Crypto** | **High** | Pin `toolchain: "0.0.25"`, keep `sim_fuzz/` gated via `--skip-tag vm_fuzz`, zero symlinks, `@budget(max_heap_allocs: 0)` on frame-tick wrappers, wrap audited OS/C crypto/QUIC only. |
