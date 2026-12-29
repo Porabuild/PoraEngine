@@ -257,7 +257,7 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
         if (tf > 0.12 && tf < hit_t && tf < t_max) {
             float3 fp = refl_origin + R * tf;
             if (abs(fp.x) < 36.0 && abs(fp.z) < 36.0) {
-                float fcov = smoothstep(-0.015, -0.06, R.y);
+                float fcov = (1.0 - smoothstep(-0.06, -0.015, R.y));
                 if (fcov > hit_cov) {
                     hit_cov = fcov;
                     hit_floor = true;

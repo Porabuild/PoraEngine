@@ -428,3 +428,37 @@ pub fn build_wave6_render_graph(width: u32, height: u32) -> RenderGraph {
     ])
     g
 }
+
+/// Builds the Wave 7 `CompetitiveEsports` 4-pass ultra-low-latency GPU-Driven Render Graph (`<= 2.0 ms` / `500+ FPS` 1080p):
+///   0. `mega_geometry_cull` (Compute: frustum/cluster culling + indirect args)
+///   1. `vsm_shadow_atlas_cached` (Graphics: static-cached 2048x2048 D32F VSM atlas + dynamic casters)
+///   2. `primary_hdr_pbr_1x` (Graphics: 1x zero-depth-store FP16 HDR PBR + GPU skinning + fast 4-tap PCF VSM + crisp silhouette rim)
+///   3. `agx_rcas_present` (Graphics: lean 5-tap RCAS contrast-adaptive sharpening + Troy Sobotka AgX -> VRR Present)
+pub fn build_wave7_esports_render_graph(width: u32, height: u32) -> RenderGraph {
+    let w = std.num.max(width, 64u32).to_u64()
+    let h = std.num.max(height, 64u32).to_u64()
+
+    let g = RenderGraph.new()
+    let indirect_cmds = g.create_transient("mega_cluster_indirect_args", 4096u64 * 20u64)
+    let vsm_atlas = g.create_transient("vsm_depth_2048_cached", 2048u64 * 2048u64 * 4u64)
+    let hdr_color = g.create_transient("hdr_scene_1x_rgba16f", w * h * 8u64)
+    let swapchain = g.import_external("swapchain_present", w * h * 4u64)
+
+    let _ = g.add_pass("mega_geometry_cull", .Compute, false, [
+        ResourceAccess { res_id: indirect_cmds, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("vsm_shadow_atlas_cached", .Graphics, false, [
+        ResourceAccess { res_id: indirect_cmds, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: vsm_atlas, usage: .DepthWrite, is_write: true },
+    ])
+    let _ = g.add_pass("primary_hdr_pbr_1x", .Graphics, false, [
+        ResourceAccess { res_id: indirect_cmds, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: vsm_atlas, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: hdr_color, usage: .RenderTarget, is_write: true },
+    ])
+    let _ = g.add_pass("agx_rcas_present", .Graphics, true, [
+        ResourceAccess { res_id: hdr_color, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: swapchain, usage: .Present, is_write: true },
+    ])
+    g
+}

@@ -58,3 +58,31 @@ test "vulkan_c_abi_geom_png_pool_svt_and_probe" {
         }
     }
 }
+
+test "vulkan_wave7_rt_hw_spv_and_window_lifecycle" {
+    assert(VK_WIN_BACKEND_WAYLAND == 2u32)
+    assert(VK_WIN_BACKEND_X11 == 3u32)
+    assert(VK_WIN_BACKEND_HEADLESS == 4u32)
+    assert((VK_WIN_FLAG_ACTIVATE | VK_WIN_FLAG_HEADLESS_OK | VK_WIN_FLAG_VRR_TEARING) == 7u32)
+    provide { NativeVulkan } {
+        assert(!validate_spirv_file("/nonexistent/pora_wave7_missing.spv"))
+        if validate_spirv_file("out/shaders/arena_pbr.spv") {
+            assert(validate_spirv_file("out/shaders/rt_hw_query.spv"))
+            let info = probe_vulkan()
+            if info.available == 1u32 {
+                let win = VulkanWindow.open_with_shaders(
+                    320u32,
+                    240u32,
+                    "Pora VK Wave 7 Headless",
+                    "out/shaders",
+                    VK_WIN_FLAG_HEADLESS_OK | VK_WIN_FLAG_VRR_TEARING,
+                )?
+                let kind = win.backend_kind()
+                assert(kind == VK_WIN_BACKEND_WAYLAND || kind == VK_WIN_BACKEND_X11 || kind == VK_WIN_BACKEND_HEADLESS)
+                let inp = win.poll()
+                assert(inp.width > 0u32 && inp.height > 0u32)
+                win.close()
+            }
+        }
+    }
+}

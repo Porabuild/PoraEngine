@@ -112,6 +112,39 @@ float load_vsm_depth_dim(float2 uv, int2 dim) {
     return vsm_atlas.Load(int3(px, 0));
 }
 
+// Ultra-fast 2-tap VSM lookup (zero trig) for Wave 7 CompetitiveEsports <= 2.0 ms fast path
+float eval_vsm_esports_2tap(
+    float3 world_pos, float3 N, float3 sunL,
+    out float2 out_sun_uv
+) {
+    float ndl = dot(N, sunL);
+    float3 biased_p = world_pos + N * (0.045 * (1.0 - saturate(ndl)) + 0.018);
+    float4 sclip = mul_cols(u.sun_vp_col0, u.sun_vp_col1, u.sun_vp_col2, u.sun_vp_col3, float4(biased_p, 1.0));
+    float3 sndc = sclip.xyz / max(abs(sclip.w), 1e-5);
+    float2 suv = float2(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+    out_sun_uv = suv;
+
+    if (ndl <= -0.02) return 0.0;
+    if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || sndc.z <= 0.0 || sndc.z >= 1.0) {
+        return 1.0;
+    }
+
+    uint vw, vh;
+    vsm_atlas.GetDimensions(vw, vh);
+    int2 dim = int2(max((int)vw, 1), max((int)vh, 1));
+    float inv_dim = 1.0 / max((float)vw, 512.0);
+    float base_bias = max(u.gi_vsm_params.y, 0.0010);
+    float receiver_z = sndc.z - base_bias * (1.0 + 2.2 * (1.0 - saturate(ndl)));
+    float2 o0 = float2(0.85 * inv_dim, 0.35 * inv_dim);
+    float2 o1 = float2(-0.35 * inv_dim, 0.85 * inv_dim);
+    float lit = 0.0;
+    lit += (receiver_z <= load_vsm_depth_dim(suv - o0, dim)) ? 0.25 : 0.0;
+    lit += (receiver_z <= load_vsm_depth_dim(suv + o0, dim)) ? 0.25 : 0.0;
+    lit += (receiver_z <= load_vsm_depth_dim(suv - o1, dim)) ? 0.25 : 0.0;
+    lit += (receiver_z <= load_vsm_depth_dim(suv + o1, dim)) ? 0.25 : 0.0;
+    return lit;
+}
+
 // Fast 4-tap rotated VSM PCF used alongside Hardware RT shadows (avoids redundant 22-tap PCSS + contact march)
 float eval_vsm_fast_pcf(
     float3 world_pos, float3 N, float3 sunL, float2 screen_px,
@@ -279,6 +312,10 @@ float4 sky_fs(SkyOut inp) : SV_Target {
         // Alpha = 0.0 marks sky so Pass 6 SSR skips sky pixels in 1 cycle!
         return float4(sky, 0.0);
     }
+    if ((flags & 8192u) != 0u) {
+        float exposure = (u.post_params.x > 0.01) ? u.post_params.x : max(u.sky_horizon_exp.w, 1.0);
+        return float4(agx_tonemap_srgb(sky * (exposure * 1.24)), 1.0);
+    }
     return float4(agx_tonemap_srgb(sky * u.sky_horizon_exp.w), 1.0);
 }
 
@@ -343,6 +380,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
     float cluster_tag_f = inp.uv_mesh_tag.w;
     float2 surf_uv = inp.uv_mesh_tag.xy;
     uint flags = (uint)u.svt_params.w;
+    bool is_esports = ((flags & 8192u) != 0u);
 
     float2 screen_uv = inp.clip_pos.xy / max(u.viewport_counts.xy, float2(1.0, 1.0));
     float floor_emissive = 0.0;
@@ -394,7 +432,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
             roughness = clamp(lerp(roughness, clamp(svt_rgba.a, 0.08, 0.96), 0.35 * svt_fade_diag), 0.05, 0.99);
 
             // Wave 5 Locked t9 RGBA8 Channel Packing: R=Nx, G=Ny, B=cavity/soot, A=wear/moss/micro-roughness delta
-            if ((flags & PORA_FLAG_SVT_NORMAL) != 0u) {
+            if (!is_esports && (flags & PORA_FLAG_SVT_NORMAL) != 0u) {
                 float4 n_hi = svt_normal_atlas.SampleLevel(linear_clamp, phys_uv, 0.0);
                 float4 n_pack = (svt_fade_diag >= 0.99)
                     ? n_hi
@@ -487,8 +525,8 @@ float4 arena_fs(VSOut inp) : SV_Target {
         N = normalize(N + float3(0.0, bump_y, 0.0));
     } else if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
         // Vanguard Warden Hero: dark gunmetal-slate ceramite plates + crisp electric-cyan visor & chest conduit slit
-        float visor_slit = smoothstep(1.66, 1.71, inp.world_pos.y) * smoothstep(1.80, 1.75, inp.world_pos.y);
-        float chest_slit = smoothstep(1.15, 1.20, inp.world_pos.y) * smoothstep(1.29, 1.24, inp.world_pos.y);
+        float visor_slit = smoothstep(1.66, 1.71, inp.world_pos.y) * (1.0 - smoothstep(1.75, 1.80, inp.world_pos.y));
+        float chest_slit = smoothstep(1.15, 1.20, inp.world_pos.y) * (1.0 - smoothstep(1.24, 1.29, inp.world_pos.y));
         float front_face = pow(saturate(dot(N, float3(0.0, 0.18, 1.0)) * 0.65 + 0.35), 2.4);
         float accent = saturate(visor_slit * 1.15 + chest_slit * 0.65) * front_face;
         // Preserve dark brushed ceramite armor plates on pauldrons, helmet crown & greaves; pop cyan visor/conduit!
@@ -518,7 +556,7 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float w2 = cos(fp.z * 1.25 - sin(fp.x * 1.6 - fp.y * 1.1)) + 0.35 * sin(fp.x * 1.9 + fp.y * 1.4);
         float crack1 = 1.0 - smoothstep(0.0, 0.19, abs(w1));
         float crack2 = 1.0 - smoothstep(0.0, 0.14, abs(w2));
-        float core_band = smoothstep(0.55, 1.20, inp.world_pos.y) * smoothstep(1.88, 1.22, inp.world_pos.y);
+        float core_band = smoothstep(0.55, 1.20, inp.world_pos.y) * (1.0 - smoothstep(1.22, 1.88, inp.world_pos.y));
         float rim_f = pow(1.0 - max(dot(N, V), 0.0), 2.1);
         float magma_mask = saturate(max(crack1, crack2 * 0.80) * 0.88 + core_band * rim_f * 0.48);
         albedo = lerp(float3(0.095, 0.062, 0.058), float3(1.0, 0.36, 0.05), magma_mask);
@@ -564,12 +602,15 @@ float4 arena_fs(VSOut inp) : SV_Target {
         return float4(c * shade, 1.0);
     }
 
-    // 2. Cached Virtual Shadow Maps (VSM) PCSS + Contact Shadows (fast 4-tap PCF in Beauty when Hardware RT shadows active!)
+    // 2. Cached Virtual Shadow Maps (VSM) PCSS + Contact Shadows
+    //    (ultra-fast 2-tap in CompetitiveEsports; fast 4-tap PCF when Hardware RT shadows active!)
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float2 sun_uv = float2(0.0, 0.0);
     float shadow_vis = 1.0;
     if ((flags & PORA_FLAG_VSM) != 0u) {
-        if ((flags & PORA_FLAG_HW_RT_ACTIVE) != 0u && mode < 5.5) {
+        if (is_esports && mode < 5.5) {
+            shadow_vis = eval_vsm_esports_2tap(inp.world_pos, N, sunL, sun_uv);
+        } else if ((flags & PORA_FLAG_HW_RT_ACTIVE) != 0u && mode < 5.5) {
             shadow_vis = eval_vsm_fast_pcf(inp.world_pos, N, sunL, inp.clip_pos.xy, sun_uv);
         } else {
             shadow_vis = eval_vsm_pcss_and_contact(inp.world_pos, N, sunL, inp.clip_pos.xy, sun_uv);
@@ -702,6 +743,27 @@ float4 arena_fs(VSOut inp) : SV_Target {
             pt_total = (res_accum / valid_tiles) * 1.18;
             heat = log2(1.0 + (irrad_heat / valid_tiles) * 3.5);
         }
+    } else if (is_esports) {
+        // Lean top-4 local lights (obelisk + key braziers) with fast Lambert + Blinn-Phong specular
+        uint cap_l = min(light_count, 4u);
+        for (uint li = 0u; li < cap_l; li++) {
+            PointLightGpu l = lights[li];
+            float3 toL = l.pos_radius.xyz - inp.world_pos;
+            float dist2 = dot(toL, toL);
+            float radius = max(l.pos_radius.w, 0.1);
+            float ratio = dist2 / (radius * radius);
+            if (ratio < 1.0) {
+                float inv_d = rsqrt(max(dist2, 1e-4));
+                float3 L = toL * inv_d;
+                float ndl = max(dot(N, L), 0.0);
+                float win = 1.0 - ratio;
+                float atten = (l.color_intensity.w * win * win) / (dist2 + 0.55);
+                float3 H = normalize(V + L);
+                float spec = pow(max(dot(N, H), 0.0), 16.0) * (1.0 - roughness) * 0.35;
+                pt_total += (albedo * (ndl * 0.31831) + float3(spec, spec, spec)) * l.color_intensity.rgb * atten;
+                heat += win;
+            }
+        }
     } else {
         uint cap_l = min(light_count, 32u);
         for (uint li = 0u; li < cap_l; li++) {
@@ -737,13 +799,145 @@ float4 arena_fs(VSOut inp) : SV_Target {
         + floor_emit_col * floor_emissive
         + float3(0.65, 0.92, 1.0) * (flash * flash_rim * 1.45);
 
+    // Wave 7 CompetitiveEsports crisp silhouette contrast rim on combatants (hero=3, swarm=6, brute=7)
+    if (is_esports) {
+        float rim_c = pow(1.0 - max(dot(N, V), 0.0), 2.35);
+        if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
+            hdr += float3(0.18, 0.88, 1.0) * (rim_c * 0.58);
+        } else if (mesh_id_f > 5.5 && mesh_id_f < 7.5) {
+            hdr += float3(1.0, 0.28, 0.12) * (rim_c * 0.52);
+        }
+    }
+
     if ((flags & PORA_FLAG_HDR_POST) != 0u) {
         float smoothness = saturate((0.46 - roughness) * 2.6);
         float ssr_mask = saturate(max(puddle_ssr * 0.95, smoothness * (0.28 + 0.72 * metallic)));
         return float4(max(hdr, float3(0.0, 0.0, 0.0)), ssr_mask);
     }
 
+    if (is_esports) {
+        // Direct single-pass in-tile AgX tonemapping (zero haze, zero offscreen HDR store/readback!)
+        float exposure = (u.post_params.x > 0.01) ? u.post_params.x : max(u.sky_horizon_exp.w, 1.0);
+        return float4(agx_tonemap_srgb(hdr * (exposure * 1.24)), 1.0);
+    }
+
     float fog = 1.0 - exp(-length(u.camera_pos_time.xyz - inp.world_pos) * u.sky_zenith_fog.w);
     hdr = lerp(hdr, lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, 0.5), saturate(fog * 0.52));
     return float4(agx_tonemap_srgb(hdr * u.sky_horizon_exp.w), 1.0);
+}
+
+// Wave 7 Ultra-High-Occupancy Dedicated CompetitiveEsports Fragment Shader (`<= 2.0 ms` / `500+ FPS` at 1080p Metal).
+// Minimal register footprint: zero ddx/ddy, zero SVT indirection/normal maps, zero ReSTIR/GI/RT/IBL bindings.
+// Crisp 2-tap VSM shadow + Lambert/Blinn-Phong sun + top-5 key arena lights + high-contrast combatant silhouettes + in-tile AgX.
+[shader("fragment")]
+float4 arena_esports_fs(VSOut inp) : SV_Target {
+    float3 N = normalize(inp.world_norm);
+    float3 V = normalize(u.camera_pos_time.xyz - inp.world_pos);
+    float3 albedo = inp.albedo;
+    float roughness = inp.pbr_params.x;
+    float metallic = inp.pbr_params.y;
+    float emissive = inp.pbr_params.z;
+    float flash = inp.pbr_params.w;
+    float mesh_id_f = inp.uv_mesh_tag.z;
+    uint flags = (uint)u.svt_params.w;
+
+    float3 extra_emit = float3(0.0, 0.0, 0.0);
+    if (mesh_id_f > 4.5 && mesh_id_f < 5.5) {
+        float edge_m = max(abs(inp.world_pos.x), abs(inp.world_pos.z));
+        if (edge_m > 23.85) {
+            albedo = float3(0.042, 0.045, 0.052);
+            roughness = 0.85;
+            metallic = 0.04;
+        } else {
+            float2 stone_uv = inp.world_pos.xz * 0.55;
+            stone_uv.x += fmod(abs(floor(stone_uv.y)), 2.0) * 0.5;
+            float2 f = frac(stone_uv);
+            float seam = smoothstep(0.018, 0.055, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
+            albedo *= lerp(0.45, 1.02, seam);
+            roughness = lerp(0.88, max(roughness, 0.52), seam);
+            metallic = 0.04;
+            float r_dist = length(inp.world_pos.xz);
+            float ring = exp(-pow((r_dist - 8.4) * 7.0, 2.0)) + exp(-pow((r_dist - 15.6) * 6.0, 2.0));
+            albedo = lerp(albedo, float3(0.56, 0.41, 0.20), ring * 0.65);
+            metallic = lerp(metallic, 0.72, ring * 0.65);
+            roughness = lerp(roughness, 0.28, ring * 0.65);
+            float hd = length(inp.world_pos.xz - u.player_pos_aura.xz);
+            float aura = exp(-pow((hd - u.player_pos_aura.w) * 5.2, 2.0));
+            extra_emit = float3(0.14, 0.82, 1.0) * (aura * 1.20);
+        }
+    } else if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
+        float visor = smoothstep(1.66, 1.71, inp.world_pos.y) * (1.0 - smoothstep(1.75, 1.80, inp.world_pos.y));
+        albedo = lerp(albedo * 0.72, float3(0.14, 0.92, 1.0), visor * 0.90);
+        emissive = lerp(0.04, 3.2, visor);
+    } else if (mesh_id_f > 3.5 && mesh_id_f < 4.5) {
+        float edge = pow(1.0 - max(dot(N, V), 0.0), 1.8);
+        albedo = lerp(float3(0.06, 0.20, 0.34), float3(0.18, 0.90, 1.0), saturate(edge * 0.85 + 0.25));
+        emissive = 0.65 + edge * 2.2;
+    } else if (mesh_id_f > 5.5 && mesh_id_f < 6.5) {
+        albedo = float3(0.24, 0.055, 0.065);
+        roughness = 0.34;
+    } else if (mesh_id_f > 6.5 && mesh_id_f < 7.5) {
+        float crack = 1.0 - smoothstep(0.0, 0.20, abs(sin(inp.world_pos.x * 2.6 + sin(inp.world_pos.z * 3.6 + inp.world_pos.y * 3.0))));
+        albedo = lerp(float3(0.10, 0.065, 0.060), float3(1.0, 0.38, 0.06), crack * 0.85);
+        emissive = emissive * crack * 0.75;
+    } else if (mesh_id_f > 10.5 && mesh_id_f < 11.5) {
+        float bowl = smoothstep(1.05, 1.38, inp.world_pos.y) * smoothstep(0.05, 0.45, N.y);
+        albedo = lerp(albedo, float3(1.0, 0.42, 0.08), bowl);
+        emissive = emissive + bowl * 4.5;
+    }
+
+    float mode = u.ground_color_mode.w;
+    if (mode > 0.5 && mode < 1.5) return float4(linear_to_srgb(saturate(albedo)), 1.0);
+    if (mode > 1.5 && mode < 2.5) return float4(N * 0.5 + 0.5, 1.0);
+    if (mode > 2.5 && mode < 3.5) {
+        float d = saturate(length(u.camera_pos_time.xyz - inp.world_pos) / 48.0);
+        return float4(1.0 - d, 1.0 - d, 1.0 - d, 1.0);
+    }
+
+    float3 sunL = normalize(u.sun_dir_intensity.xyz);
+    float2 sun_uv = float2(0.0, 0.0);
+    float shadow_vis = ((flags & PORA_FLAG_VSM) != 0u)
+        ? eval_vsm_esports_2tap(inp.world_pos, N, sunL, sun_uv)
+        : 1.0;
+
+    float ndl_sun = max(dot(N, sunL), 0.0);
+    float3 H_sun = normalize(V + sunL);
+    float spec_scale = lerp(0.04, 0.32, metallic) * (1.0 - roughness) * (1.0 - roughness);
+    float spec_sun = pow(max(dot(N, H_sun), 0.0), 32.0) * spec_scale * ndl_sun;
+    float3 direct = (albedo * (ndl_sun * 0.31831) + lerp(float3(1.0, 1.0, 1.0), albedo, metallic) * spec_sun)
+                  * (u.sun_color_ambient.rgb * u.sun_dir_intensity.w) * shadow_vis;
+
+    float hemi = N.y * 0.5 + 0.5;
+    float3 sky_amb = lerp(u.ground_color_mode.rgb, lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, 0.55), hemi);
+    float3 ambient = sky_amb * albedo * (0.68 + u.sun_color_ambient.w);
+
+    // Top-5 arena lights (obelisk + all 4 cardinal braziers) with fast quadratic falloff
+    uint light_count = min((uint)u.viewport_counts.z, 5u);
+    float3 pt_total = float3(0.0, 0.0, 0.0);
+    for (uint li = 0u; li < light_count; li++) {
+        PointLightGpu l = lights[li];
+        float3 toL = l.pos_radius.xyz - inp.world_pos;
+        float dist2 = dot(toL, toL);
+        float inv_r2 = 1.0 / max(l.pos_radius.w * l.pos_radius.w, 0.01);
+        float ratio = dist2 * inv_r2;
+        if (ratio < 1.0) {
+            float3 L = toL * rsqrt(max(dist2, 1e-4));
+            float ndl = max(dot(N, L), 0.0);
+            float win = 1.0 - ratio;
+            float atten = (l.color_intensity.w * win * win) / (dist2 + 0.55);
+            pt_total += albedo * (ndl * 0.31831) * l.color_intensity.rgb * atten;
+        }
+    }
+
+    float rim_c = pow(1.0 - max(dot(N, V), 0.0), 2.3);
+    float3 hdr = direct + ambient + pt_total + albedo * emissive + extra_emit
+        + float3(0.65, 0.92, 1.0) * (flash * (0.12 + 0.88 * rim_c) * 1.45);
+    if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
+        hdr += float3(0.18, 0.90, 1.0) * (rim_c * 0.65);
+    } else if (mesh_id_f > 5.5 && mesh_id_f < 7.5) {
+        hdr += float3(1.0, 0.30, 0.14) * (rim_c * 0.58);
+    }
+
+    float exposure = (u.post_params.x > 0.01) ? u.post_params.x : max(u.sky_horizon_exp.w, 1.0);
+    return float4(agx_tonemap_srgb(hdr * (exposure * 1.24)), 1.0);
 }

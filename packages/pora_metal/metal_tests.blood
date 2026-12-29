@@ -163,6 +163,25 @@ test "native Apple Silicon Metal initializes, uploads real GpuMeshPool + SVT atl
             assert st_odd.render_flags == pora_rhi.PORA_FLAG_WAVE6_HW_ALL
         }
 
+        // 7. Verify Wave 7 CompetitiveEsports fast path (`reserved0.z` bit 2 set -> `PORA_FLAG_COMPETITIVE_ESPORTS = 8192`,
+        //    `rt_mode = 0`, 0 PSO compiles on live preset toggle, heavy passes skipped!)
+        let u_esp = u
+        u_esp.reserved0 = std.simd.f32x4.from_array([0.0f32, 0.0f32, 4.0f32 + 0.016f32, pora_rhi.pack_pool_rt_params(1u32, 1u32, 0.72f32)])
+        let st_esp = pora_metal.render_frame_png(u_esp, insts, lights, 128u32, 72u32, "/tmp/pora_metal_wave7_esports.png")?
+        assert st_esp.status == 0i32
+        assert st_esp.pso_compiles == 0u32
+        assert (st_esp.render_flags & 8192u32) != 0u32
+        assert (st_esp.render_flags & pora_rhi.PORA_FLAG_RC_GI_AO) == 0u32
+        assert (st_esp.render_flags & pora_rhi.PORA_FLAG_SSR) == 0u32
+        assert (st_esp.render_flags & pora_rhi.PORA_FLAG_RT_SHADOWS_REFL) == 0u32
+        assert st_esp.rt_mode == pora_rhi.RT_MODE_OFF
+        assert st_esp.rt_blas_count == 0u32
+        assert st_esp.rt_tlas_instances == 0u32
+        assert st_esp.pass_rt_us == 0u32
+        assert st_esp.pass_gi_ao_us == 0u32
+        assert st_esp.pass_restir_us == 0u32
+        assert st_esp.pass_particles_us == 0u32
+
         // Reset mesh pool & Wave 6 state cleanly back to empty (built-in fallback)
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
         pora_metal.upload_mesh_pool(empty_pool)?
@@ -282,6 +301,7 @@ test "Wave 6 Metal GPU skinning visibly deforms a skinned mesh" {
         let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_sw_sdf.png")
         let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_rt_off.png")
         let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave6_odd_rt.png")
+        let _ = try std.sys.Fs.remove("/tmp/pora_metal_wave7_esports.png")
 
         // Reset mesh pool & Wave 6 skinning buffers cleanly
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
