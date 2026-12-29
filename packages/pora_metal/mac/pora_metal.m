@@ -81,13 +81,6 @@ typedef struct {
 } PoraMeshBucketInfo;
 
 typedef struct {
-    uint32_t full_w;
-    uint32_t full_h;
-    uint32_t tile_cols;
-    uint32_t tile_rows;
-} PoraHiZParams;
-
-typedef struct {
     uint32_t max_cmds;
     uint32_t bucket_count;
     uint32_t use_cluster_cmds;
@@ -665,10 +658,11 @@ static PoraMetalCtx *get_ctx(void) {
         archive_existed = false;
     }
 
-    // 2. Load all 5 Slang-compiled Metal shader libraries (+ Metal util library)
+    // 2. Load all 6 Slang-compiled Metal shader libraries (+ Metal util library for depth prepass & indirect builder)
     uint32_t lib_compiles = 0u;
     id<MTLLibrary> lib_mega = load_slang_metal_library(ctx.device, "mega_geometry", &lib_compiles);
     id<MTLLibrary> lib_vsm  = load_slang_metal_library(ctx.device, "vsm_shadow", &lib_compiles);
+    id<MTLLibrary> lib_hiz  = load_slang_metal_library(ctx.device, "hiz_downsample", &lib_compiles);
     id<MTLLibrary> lib_pbr  = load_slang_metal_library(ctx.device, "arena_pbr", &lib_compiles);
     id<MTLLibrary> lib_gi   = load_slang_metal_library(ctx.device, "radiance_cascades_gi", &lib_compiles);
     id<MTLLibrary> lib_post = load_slang_metal_library(ctx.device, "post_agx_bloom", &lib_compiles);
@@ -742,7 +736,7 @@ static PoraMetalCtx *get_ctx(void) {
         ctx.rc_merge_pso          = build_compute_pso(&ctx, lib_gi,   @"rc_cascade_merge_cs", &archive_dirty);
         ctx.bloom_down_pso        = build_compute_pso(&ctx, lib_post, @"bloom_downsample_cs", &archive_dirty);
         ctx.bloom_up_pso          = build_compute_pso(&ctx, lib_post, @"bloom_upsample_cs", &archive_dirty);
-        ctx.hiz_down_pso          = build_compute_pso(&ctx, lib_util, @"hiz_downsample_cs", &archive_dirty);
+        ctx.hiz_down_pso          = build_compute_pso(&ctx, lib_hiz ? lib_hiz : lib_util, @"hiz_downsample_cs", &archive_dirty);
         ctx.build_indirect_pso    = build_compute_pso(&ctx, lib_util, @"build_indirect_args_cs", &archive_dirty);
 
         ctx.full_pipeline_ready = (ctx.vsm_pso && ctx.depth_prepass_pso && ctx.sky_hdr_pso && ctx.mesh_hdr_pso
@@ -915,19 +909,17 @@ static int encode_wave4_frame(
     id<MTLBuffer> active_ibuf = use_uploaded_pool ? ctx->pool_ibuf : ctx->builtin_ibuf;
     id<MTLBuffer> active_cbuf = use_uploaded_pool ? ctx->pool_cbuf : ctx->builtin_cbuf;
 
-    // 1. Copy uniforms into pre-allocated FrameRing buffer & stamp active Wave 4 render_flags
+    // 1. Copy uniforms into pre-allocated FrameRing buffer & stamp exact active Wave 4 render_flags
     PoraFrameUniforms u_gpu = *uniforms;
     uint32_t active_flags = ctx->full_pipeline_ready
         ? (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST)
         : 0u;
     if (ctx->svt_uploaded) active_flags |= PORA_FLAG_SVT_ATLAS;
-    uint32_t caller_flags = (uint32_t)lroundf(u_gpu.svt_params[3]);
-    uint32_t final_flags = caller_flags | active_flags;
-    u_gpu.svt_params[3] = (float)final_flags;
+    u_gpu.svt_params[3] = (float)active_flags;
     u_gpu.viewport_counts[0] = (float)ts->width;
     u_gpu.viewport_counts[1] = (float)ts->height;
     u_gpu.reserved0[3] = (float)mesh_count;
-    if (out_active_flags) *out_active_flags = final_flags;
+    if (out_active_flags) *out_active_flags = active_flags;
     memcpy(slot->uniform_buf.contents, &u_gpu, sizeof(PoraFrameUniforms));
 
     // 2. Zero-alloc stack bucketing of DrawInstances directly into FrameRing instance_buf (up to 64 meshes!)
@@ -1093,8 +1085,8 @@ static int encode_wave4_frame(
         [enc setVertexBuffer:slot->vsm_page_flags_buf offset:0 atIndex:4];
 
         for (uint32_t m = 0; m < mesh_count; m++) {
-            // Skip ground slab (mesh 5) from self-shadow casting to guarantee crisp clean floor shadows
-            if (counts[m] == 0u || (!use_uploaded_pool && m == 5u)) continue;
+            // Skip floor mesh (ID 5 in both built-in & cooked 17-mesh E-Day pool) from self-shadow casting
+            if (counts[m] == 0u || m == 5u) continue;
             [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                              indexType:MTLIndexTypeUInt32
@@ -1135,14 +1127,13 @@ static int encode_wave4_frame(
         }
         [enc endEncoding];
 
-        // Compute Hi-Z (120x68 max depth + center tile depth) and VSM 16x16 page residency feedback
+        // Compute Hi-Z (120x68 max depth + center tile depth via single-source Slang hiz_downsample_cs) and VSM feedback
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        PoraHiZParams hp = { ts->width, ts->height, PORA_RESTIR_COLS, PORA_RESTIR_ROWS };
         [ce setComputePipelineState:ctx->hiz_down_pso];
-        [ce setBytes:&hp length:sizeof(hp) atIndex:0];
-        [ce setTexture:ts->scene_depth_tex atIndex:0];
-        [ce setBuffer:slot->hiz_buf offset:0 atIndex:1];
-        [ce setBuffer:slot->tile_depth_buf offset:0 atIndex:2];
+        [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [ce setTexture:ts->scene_depth_tex atIndex:1];
+        [ce setBuffer:slot->hiz_buf offset:0 atIndex:2];
+        [ce setBuffer:slot->tile_depth_buf offset:0 atIndex:3];
         [ce dispatchThreadgroups:MTLSizeMake((PORA_RESTIR_COLS + 7u) / 8u, (PORA_RESTIR_ROWS + 7u) / 8u, 1)
            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Compiles ALL 5 single-source Khronos Slang Wave 4 GPU Pipeline shaders to ALL 4 GPU targets:
+# Compiles ALL 6 single-source Khronos Slang Wave 4 GPU Pipeline shader modules (17 entry points)
+# to ALL 4 GPU targets:
 #   1. SPIR-V 1.6 (Linux / Windows Vulkan 1.4)
 #   2. Metal Shading Language + .metallib binary archive (macOS / iOS Metal 4)
 #   3. WebGPU WGSL (Browser WebGPU)
@@ -10,6 +11,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 SLANGC="${SLANGC:-$ROOT/.tools/slang/bin/slangc}"
+if [ ! -x "$SLANGC" ] && [ -x "$ROOT/.tools/slang/bin/slangc.exe" ]; then
+  SLANGC="$ROOT/.tools/slang/bin/slangc.exe"
+fi
 if [ ! -x "$SLANGC" ]; then
   SLANGC="$(command -v slangc || true)"
 fi
@@ -25,9 +29,9 @@ HAS_METAL_CLI=0
 if [ "$(uname -s)" = "Darwin" ] && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
   HAS_METAL_CLI=1
 fi
-HAS_DXC=0
-if command -v dxc >/dev/null 2>&1; then
-  HAS_DXC=1
+DXC_BIN="$(command -v dxc || command -v dxc.exe || true)"
+if [ -z "$DXC_BIN" ] && [ -d "/c/Program Files (x86)/Windows Kits/10/bin" ]; then
+  DXC_BIN="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name "dxc.exe" 2>/dev/null | grep x64 | sort | tail -n 1 || true)"
 fi
 
 echo "=== Slang $($SLANGC -version 2>&1) Wave 4 single-source 4-target compile ==="
@@ -58,17 +62,17 @@ compile_slang_module() {
   "$SLANGC" "$src" -I shaders -target wgsl \
     "${entry_args[@]}" -o "$OUT_DIR/${stem}.slang.wgsl"
 
-  # 4. DirectX 12 HLSL SM 6.6 (+ offline DXIL when dxc is installed)
+  # 4. DirectX 12 HLSL SM 6.6 (+ offline DXIL when dxc / Windows SDK is installed)
   for ep in "$@"; do
     "$SLANGC" "$src" -I shaders -target hlsl -profile sm_6_6 -entry "$ep" -o "$OUT_DIR/${ep}.hlsl"
-    if [ "$HAS_DXC" -eq 1 ]; then
+    if [ -n "$DXC_BIN" ]; then
       local profile="cs_6_6"
       case "$ep" in
         *_vs) profile="vs_6_6" ;;
         *_fs) profile="ps_6_6" ;;
         *_cs) profile="cs_6_6" ;;
       esac
-      dxc -T "$profile" -E "$ep" "$OUT_DIR/${ep}.hlsl" -Fo "$OUT_DIR/${ep}.dxil"
+      "$DXC_BIN" -T "$profile" -E "$ep" "$OUT_DIR/${ep}.hlsl" -Fo "$OUT_DIR/${ep}.dxil"
     fi
   done
 }
@@ -80,6 +84,10 @@ compile_slang_module "shaders/mega_geometry.slang" "mega_geometry" \
 # Pass 2: Cached 2048x2048 Virtual Shadow Maps (VSM) Depth & Page Residency Feedback
 compile_slang_module "shaders/vsm_shadow.slang" "vsm_shadow" \
   vsm_depth_vs vsm_depth_fs vsm_feedback_cs
+
+# Pass 2B: Coarse Hi-Z Max-Depth & ReSTIR Center-Depth Downsample
+compile_slang_module "shaders/hiz_downsample.slang" "hiz_downsample" \
+  hiz_downsample_cs
 
 # Pass 3: Primary HDR PBR + VSM PCSS + Contact Shadows + ReSTIR + GI + GTAO + SVT
 compile_slang_module "shaders/arena_pbr.slang" "arena_pbr" \
@@ -94,15 +102,15 @@ compile_slang_module "shaders/post_agx_bloom.slang" "post_agx_bloom" \
   bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs
 
 if [ "$HAS_METAL_CLI" -eq 1 ]; then
-  echo "  -> offline .metallib binary archives built for all 5 Wave 4 modules"
+  echo "  -> offline .metallib binary archives built for all 6 Wave 4 modules"
 else
   echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib; runtime MTLBinaryArchive cache active)"
 fi
-if [ "$HAS_DXC" -eq 1 ]; then
-  echo "  -> offline DXIL SM 6.6 bytecode built for all entry points"
+if [ -n "$DXC_BIN" ]; then
+  echo "  -> offline DXIL SM 6.6 bytecode built for all 17 entry points ($DXC_BIN)"
 else
   echo "  -> HLSL SM 6.6 emitted (install DXC / Windows SDK for offline .dxil)"
 fi
 
 ls -lh "$OUT_DIR"
-echo "=== Slang 4-target compilation PASSED (5 modules, 16 entry points) ==="
+echo "=== Slang 4-target compilation PASSED (6 modules, 17 entry points) ==="
