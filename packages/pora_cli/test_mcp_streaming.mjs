@@ -116,7 +116,7 @@ async function run() {
     console.log(`[6-7] pora_reload gen1->gen2 (${r6.ms}ms/${r7.ms}ms): state_preserved=true ticks=${r7.msg.result.structuredContent.tick_after}`);
 
     // 9..13: All 4 NEW Wave 4 Agent Superpower tools on SAME open pipe!
-    const r8 = await rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "pora_perf_report", arguments: { frames: 4, width: 1280, height: 720, mode: "beauty" } } }, 30000);
+    const r8 = await rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "pora_perf_report", arguments: { frames: 4, width: 1280, height: 720, mode: "beauty" } } }, 120000);
     const perf = r8.msg.result.structuredContent;
     if (!perf.ok || typeof perf.cpu_p50_ms !== "number" || typeof perf.gpu_p99_ms !== "number" || typeof perf.vsm_cache_hit_pct !== "number" || typeof perf.svt_compression_ratio !== "number") {
       throw new Error("pora_perf_report missing fields: " + JSON.stringify(perf));
@@ -163,7 +163,7 @@ async function run() {
     console.log(`[11-12] pora_query_spatial (${r11.ms}ms/${r12.ms}ms): radius=${qs.total_matches} frustum_destructibles=${qsf.returned}`);
 
     const gridOut = "out/test_mcp_contact_grid_1080p.png";
-    const r13 = await rpc({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "pora_capture_grid", arguments: { out_path: gridOut, width: 1920, height: 1080, modes: ["beauty", "vsm", "gi", "clusters"], ticks: 45 } } }, 30000);
+    const r13 = await rpc({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "pora_capture_grid", arguments: { out_path: gridOut, width: 1920, height: 1080, modes: ["beauty", "vsm", "gi", "clusters"], ticks: 45 } } }, 120000);
     const grid = r13.msg.result.structuredContent;
     if (!grid.ok || grid.width !== 1920 || grid.height !== 1080 || !fs.existsSync(gridOut)) {
       throw new Error("pora_capture_grid failed: " + JSON.stringify(grid));

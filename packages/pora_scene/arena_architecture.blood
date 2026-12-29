@@ -108,6 +108,8 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
     let node_is_skyline = Vec.with_capacity<bool>(96u64)
 
     // 1. Wet Basalt Cobblestone Courtyard Deck (48m x 48m, top flush at y = 0.0)
+    //    + Outer 240m x 240m Dark Ruined City Foundation Skirt (y = -0.60m, top at -0.35m)
+    //    eliminating any floating-slab horizon seam while staying strictly non-overlapping.
     let floor = b.add(
         "courtyard_cobblestone_floor",
         .Ground,
@@ -119,6 +121,20 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
     )
     node_mesh_ids.push(pora_assets.MESH_ID_COBBLESTONE_FLOOR)
     node_mats.push(OPENPBR_WET_BASALT_COBBLESTONE)
+    node_is_cover.push(false)
+    node_is_skyline.push(false)
+
+    let _outer_ground = b.add(
+        "outer_ruined_city_ground",
+        .Ground,
+        pora_math.Vec3.new(240.0f32, 0.5f32, 240.0f32),
+        0.0f32,
+        OPENPBR_OBSIDIAN_MONOLITH.to_material_def(),
+        .AtWorld { x: 0.0f32, y: -0.60f32, z: 0.0f32 },
+        .Decoration,
+    )
+    node_mesh_ids.push(pora_assets.MESH_ID_COBBLESTONE_FLOOR)
+    node_mats.push(OPENPBR_OBSIDIAN_MONOLITH)
     node_is_cover.push(false)
     node_is_skyline.push(false)
 
@@ -319,14 +335,14 @@ pub fn build_eday_courtyard_scene(seed: u64) -> (
         let width_m = if is_outer { 6.6f32 + rng.range_f32(0.0f32, 1.4f32) } else { 5.2f32 + rng.range_f32(0.0f32, 1.0f32) }
         let height_m = if is_outer { 25.0f32 + rng.range_f32(0.0f32, 7.5f32) } else { 18.5f32 + rng.range_f32(0.0f32, 5.5f32) }
         let yaw = -ang + rng.range_f32(-0.35f32, 0.35f32)
-        // Planted 1.8m below courtyard elevation so horizon silhouettes rise cleanly from ground mist
+        // Planted 3.2m below courtyard elevation so horizon silhouettes rise solidly out of the city wasteland
         let _sp = b.add(
             "ruined_skyline_spire_$i",
             .Column,
             pora_math.Vec3.new(width_m, height_m, width_m),
             yaw,
             OPENPBR_OBSIDIAN_MONOLITH.to_material_def(),
-            .AtWorld { x: ca * radius, y: height_m * 0.5f32 - 1.8f32, z: sa * radius },
+            .AtWorld { x: ca * radius, y: height_m * 0.5f32 - 3.2f32, z: sa * radius },
             .Decoration,
         )
         node_mesh_ids.push(pora_assets.MESH_ID_SKYLINE_SPIRE)

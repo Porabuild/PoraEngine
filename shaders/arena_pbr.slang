@@ -179,12 +179,14 @@ float4 sky_fs(SkyOut inp) : SV_Target {
     if (mode > 7.5 && mode < 8.5) return float4(1.0, 1.0, 1.0, 1.0);
     if (mode > 8.5) return float4(0.05, 0.08, 0.14, 1.0);
 
-    float t = saturate(inp.uv.y * 1.12);
-    float3 sky = lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.58));
-    // Warm twilight atmospheric sun glow & horizon haze band
-    float d = length(inp.uv - float2(0.76, 0.84));
-    sky += u.sun_color_ambient.rgb * (exp(-d * 6.5) * 0.85 + exp(-d * 24.0) * 2.2);
-    sky += u.sky_horizon_exp.rgb * exp(-abs(inp.uv.y - 0.15) * 6.0) * 0.35;
+    float t = saturate(inp.uv.y * 1.15);
+    float3 sky = lerp(u.sky_horizon_exp.rgb, u.sky_zenith_fog.rgb, pow(t, 0.52));
+    // Brooding E-Day storm cloud bands + distant burning city ember glow near horizon
+    float storm_band = sin(inp.uv.x * 7.5 + inp.uv.y * 4.0) * cos(inp.uv.x * 3.2 - inp.uv.y * 6.5) * 0.5 + 0.5;
+    sky *= lerp(0.82, 1.16, storm_band);
+    float d = length(inp.uv - float2(0.78, 0.86));
+    sky += u.sun_color_ambient.rgb * (exp(-d * 7.5) * 0.42 + exp(-d * 26.0) * 1.15);
+    sky += float3(0.32, 0.11, 0.04) * exp(-abs(inp.uv.y - 0.12) * 8.5) * 0.42;
 
     uint flags = (uint)u.svt_params.w;
     if ((flags & PORA_FLAG_HDR_POST) != 0u) {
@@ -203,7 +205,9 @@ VSOut arena_vs(VertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float3 rpos = float3(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
     float3 wpos = rpos + inst.pos_yaw.xyz;
     float3 inv_s = float3(1.0, 1.0, 1.0) / max(inst.scale_mesh.xyz, float3(1e-4, 1e-4, 1e-4));
-    float3 sn = normalize(v.norm_v.xyz * inv_s);
+    float3 sn_raw = v.norm_v.xyz * inv_s;
+    float sn_len = length(sn_raw);
+    float3 sn = (sn_len > 1e-5) ? (sn_raw / sn_len) : float3(0.0, 1.0, 0.0);
     float3 wnorm = normalize(float3(sn.x * c + sn.z * s, sn.y, -sn.x * s + sn.z * c));
 
     VSOut o;
@@ -225,7 +229,8 @@ VSOut arena_vs(VertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 
 [shader("fragment")]
 float4 arena_fs(VSOut inp) : SV_Target {
-    float3 N = normalize(inp.world_norm);
+    float n_len = length(inp.world_norm);
+    float3 N = (n_len > 1e-5) ? (inp.world_norm / n_len) : float3(0.0, 1.0, 0.0);
     float3 V = normalize(u.camera_pos_time.xyz - inp.world_pos);
     float3 albedo = inp.albedo;
     float roughness = inp.pbr_params.x;
@@ -275,34 +280,104 @@ float4 arena_fs(VSOut inp) : SV_Target {
     }
 
     if (mesh_id_f > 4.5 && mesh_id_f < 5.5) {
-        // Basalt courtyard stonework with micro-roughness variation, weathered grout seams, and inlaid bronze rings
-        float2 tile_uv = inp.world_pos.xz * 0.5;
-        float2 f = frac(tile_uv);
-        float seam = smoothstep(0.02, 0.055, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
-        float2 tid_f = floor(tile_uv);
-        uint th = pcg_hash((uint)((int)tid_f.x * 73856093 ^ (int)tid_f.y * 19349663));
-        float tile_var = 0.86 + 0.24 * ((float)(th & 255u) / 255.0);
-        float checker = abs(fmod(tid_f.x + tid_f.y, 2.0));
-        albedo = albedo * lerp(0.88, 1.08, checker) * tile_var * lerp(0.35, 1.0, seam);
-        roughness = clamp(lerp(0.92, roughness * (0.88 + 0.22 * ((float)((th >> 8u) & 255u) / 255.0)), seam), 0.12, 0.98);
-        // Subtle inlaid bronze arena rings
-        float r_dist = length(inp.world_pos.xz);
-        float ring = exp(-pow((r_dist - 8.5) * 6.5, 2.0)) + exp(-pow((r_dist - 15.5) * 5.5, 2.0));
-        albedo = lerp(albedo, float3(0.58, 0.44, 0.22), ring * 0.72);
-        metallic = lerp(metallic, 0.84, ring * 0.72);
-        roughness = lerp(roughness, 0.24, ring * 0.72);
-        // Hero tactical cyan aura ring
-        float hd = length(inp.world_pos.xz - u.player_pos_aura.xz);
-        float aura = exp(-pow((hd - u.player_pos_aura.w) * 4.2, 2.0));
-        floor_emissive = aura * 1.65;
-        floor_emit_col = float3(0.14, 0.78, 1.0);
+        // Distinguish inner 48m E-Day cobblestone courtyard from outer 240m ruined city wasteland
+        float edge_m = max(abs(inp.world_pos.x), abs(inp.world_pos.z));
+        if (edge_m > 23.85) {
+            // Outer scorched basalt canyon / ruined city expanse blending seamlessly into horizon mist
+            float ash_n = sin(inp.world_pos.x * 0.35 + cos(inp.world_pos.z * 0.28)) * 0.5 + 0.5;
+            albedo = lerp(float3(0.032, 0.035, 0.044), float3(0.062, 0.058, 0.064), ash_n);
+            roughness = lerp(0.76, 0.92, ash_n);
+            metallic = 0.04;
+        } else {
+            // Weathered E-Day Gothic basalt flagstones + staggered masonry seams + rain-slick wet puddles
+            float2 stone_uv = inp.world_pos.xz * 0.55;
+            float row_idx = floor(stone_uv.y);
+            stone_uv.x += fmod(abs(row_idx), 2.0) * 0.5;
+            float2 f = frac(stone_uv);
+            float seam = smoothstep(0.018, 0.052, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
+            float2 tid_f = floor(stone_uv);
+            uint th = pcg_hash((uint)((int)tid_f.x * 73856093 ^ (int)tid_f.y * 19349663));
+            float tile_var = 0.80 + 0.34 * ((float)(th & 255u) / 255.0);
+            float micro = sin(inp.world_pos.x * 3.7 + cos(inp.world_pos.z * 4.1)) * 0.5 + 0.5;
+            albedo = albedo * tile_var * lerp(0.86, 1.12, micro) * lerp(0.32, 1.0, seam);
+
+            // Organic rain-slick wet puddles reflecting braziers, obelisk & sun shafts
+            float p_wave = sin(inp.world_pos.x * 0.27 + sin(inp.world_pos.z * 0.23) * 1.6)
+                         * cos(inp.world_pos.z * 0.29 - cos(inp.world_pos.x * 0.21) * 1.4);
+            float puddle = smoothstep(0.28, 0.62, p_wave * 0.5 + 0.5) * seam;
+            albedo *= lerp(1.0, 0.62, puddle);
+            float dry_r = roughness * (0.85 + 0.28 * ((float)((th >> 8u) & 255u) / 255.0));
+            roughness = clamp(lerp(lerp(0.92, dry_r, seam), 0.08, puddle), 0.06, 0.98);
+            metallic = lerp(metallic, 0.14, puddle);
+
+            // Subtle weathered inlaid bronze arena rings
+            float r_dist = length(inp.world_pos.xz);
+            float ring = exp(-pow((r_dist - 8.4) * 7.0, 2.0)) + exp(-pow((r_dist - 15.6) * 6.0, 2.0));
+            albedo = lerp(albedo, float3(0.56, 0.41, 0.20), ring * 0.68);
+            metallic = lerp(metallic, 0.86, ring * 0.68);
+            roughness = lerp(roughness, 0.26, ring * 0.68);
+            // Crisp Vanguard tactical cyan aura ring
+            float hd = length(inp.world_pos.xz - u.player_pos_aura.xz);
+            float aura = exp(-pow((hd - u.player_pos_aura.w) * 5.2, 2.0));
+            floor_emissive = aura * 1.15;
+            floor_emit_col = float3(0.14, 0.80, 1.0);
+        }
     } else if (mesh_id_f > 0.5 && mesh_id_f < 1.5) {
-        // Subtle marble column veining & base weathering
+        // War-scarred cathedral limestone column veining & soot base grime
         float vein = sin(inp.world_pos.y * 2.8 + sin(inp.world_pos.x * 3.5 + inp.world_pos.z * 3.5) * 1.4) * 0.5 + 0.5;
-        albedo *= lerp(0.90, 1.05, vein);
-        float base_grime = smoothstep(0.0, 1.35, inp.world_pos.y);
-        albedo *= lerp(0.68, 1.0, base_grime);
-        roughness = lerp(0.78, roughness, base_grime);
+        albedo *= lerp(0.84, 1.06, vein);
+        float base_grime = smoothstep(0.0, 1.65, inp.world_pos.y);
+        albedo *= lerp(0.58, 1.0, base_grime);
+        roughness = lerp(0.86, roughness, base_grime);
+    } else if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
+        // Vanguard Warden Hero: gunmetal-cobalt ceramite plates + bright electric-cyan visor/conduit core
+        float visor_h = smoothstep(1.38, 1.62, inp.world_pos.y) * smoothstep(1.88, 1.68, inp.world_pos.y);
+        float front_glow = saturate(dot(N, float3(0.0, 0.25, 1.0)) * 0.5 + 0.5);
+        float accent = visor_h * (0.45 + 0.55 * front_glow);
+        albedo = lerp(albedo, float3(0.18, 0.90, 1.0), accent * 0.72);
+        emissive = emissive + accent * 1.85;
+    } else if (mesh_id_f > 3.5 && mesh_id_f < 4.5) {
+        // Central Runic Obelisk: carved obsidian crystal facets with crisp glowing electric-cyan sigils
+        float edge = pow(1.0 - max(dot(N, V), 0.0), 1.85);
+        float band = 1.0 - smoothstep(0.0, 0.24, abs(sin(inp.world_pos.y * 5.2 + sin(surf_uv.x * 12.566) * 0.45)));
+        float energy = saturate(band * 0.78 + edge * 0.58);
+        albedo = lerp(float3(0.05, 0.17, 0.28), float3(0.16, 0.88, 1.0), energy);
+        roughness = lerp(0.18, 0.07, energy);
+        emissive = 0.35 + energy * 2.55;
+    } else if (mesh_id_f > 5.5 && mesh_id_f < 6.5) {
+        // Blight Swarm: dark crimson-charcoal glossy armored chitin (E-Day grimdark readability)
+        float chitin = smoothstep(0.22, 0.82, abs(sin(inp.world_pos.y * 9.5 + surf_uv.x * 10.0)));
+        albedo = lerp(float3(0.09, 0.035, 0.042), float3(0.30, 0.062, 0.072), chitin);
+        roughness = lerp(0.26, 0.44, chitin);
+        metallic = 0.24;
+        emissive = (1.0 - chitin) * 0.16;
+    } else if (mesh_id_f > 6.5 && mesh_id_f < 7.5) {
+        // Magma Brute: charred volcanic basalt-obsidian carapace split by razor-sharp branching lava cracks!
+        float3 fp = inp.world_pos * 2.65 + float3(0.0, u.camera_pos_time.w * 0.22, 0.0);
+        float w1 = sin(fp.x + sin(fp.z * 1.45 + fp.y * 1.2)) + 0.45 * cos(fp.y * 1.85 - fp.z * 1.3);
+        float w2 = cos(fp.z * 1.25 - sin(fp.x * 1.6 - fp.y * 1.1)) + 0.35 * sin(fp.x * 1.9 + fp.y * 1.4);
+        float crack1 = 1.0 - smoothstep(0.0, 0.19, abs(w1));
+        float crack2 = 1.0 - smoothstep(0.0, 0.14, abs(w2));
+        float core_band = smoothstep(0.55, 1.20, inp.world_pos.y) * smoothstep(1.88, 1.22, inp.world_pos.y);
+        float rim_f = pow(1.0 - max(dot(N, V), 0.0), 2.1);
+        float magma_mask = saturate(max(crack1, crack2 * 0.80) * 0.88 + core_band * rim_f * 0.48);
+        albedo = lerp(float3(0.095, 0.062, 0.058), float3(1.0, 0.36, 0.05), magma_mask);
+        roughness = lerp(0.50, 0.16, magma_mask);
+        metallic = lerp(0.36, 0.05, magma_mask);
+        emissive = emissive * magma_mask * 0.68;
+    } else if (mesh_id_f > 7.5 && mesh_id_f < 10.5) {
+        // Broken Gothic Arches (8), Perimeter Battlements (9), & Skyline Spires (10): soot & rain streaks
+        float streak = sin(inp.world_pos.x * 2.4 + inp.world_pos.z * 2.4) * 0.5 + 0.5;
+        float grime = smoothstep(0.0, 2.2, inp.world_pos.y);
+        albedo *= lerp(0.60, 1.02, grime) * lerp(0.86, 1.08, streak);
+        roughness = clamp(lerp(0.90, roughness, grime), 0.25, 0.98);
+    } else if (mesh_id_f > 10.5 && mesh_id_f < 11.5) {
+        // Ornate Braziers: tarnished bronze cage + incandescent glowing fire-bowl ember coals on top!
+        float bowl = smoothstep(1.05, 1.38, inp.world_pos.y) * smoothstep(0.05, 0.45, N.y);
+        albedo = lerp(albedo, float3(1.0, 0.40, 0.08), bowl);
+        metallic = lerp(metallic, 0.04, bowl);
+        roughness = lerp(roughness, 0.22, bowl);
+        emissive = emissive + bowl * 4.8;
     }
 
     float mode = u.ground_color_mode.w;
@@ -457,20 +532,21 @@ float4 arena_fs(VSOut inp) : SV_Target {
     }
 
     if (mode > 3.5 && mode < 4.5) {
-        float h = saturate(heat / 4.2);
+        float h = saturate(pow(saturate(heat / 2.6), 0.72));
         float3 col = lerp(
             float3(0.04, 0.10, 0.42),
-            lerp(float3(0.08, 0.85, 0.42), float3(1.0, 0.22, 0.06), saturate((h - 0.48) * 2.0)),
+            lerp(float3(0.08, 0.88, 0.44), float3(1.0, 0.24, 0.06), saturate((h - 0.45) * 2.0)),
             saturate(h * 2.0)
         );
         return float4(col, 1.0);
     }
 
-    // 6. Combine linear HDR radiance
+    // 6. Combine linear HDR radiance (kinetic Fresnel impact rim preserves sculpted silhouettes on hit flash!)
+    float flash_rim = 0.10 + 0.90 * pow(1.0 - max(dot(N, V), 0.0), 2.2);
     float3 hdr = direct + ambient + pt_total
         + albedo * emissive
         + floor_emit_col * floor_emissive
-        + float3(1.0, 0.92, 0.80) * (flash * 2.8);
+        + float3(0.65, 0.92, 1.0) * (flash * flash_rim * 1.45);
 
     if ((flags & PORA_FLAG_HDR_POST) != 0u) {
         // Output linear HDR directly into RGBA16F target (Pass 5 handles volumetric fog, Dual-Kawase bloom & AgX!)

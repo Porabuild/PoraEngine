@@ -42,8 +42,17 @@ function startServer() {
     const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
       if (reqUrl.pathname === "/api/shaders") {
+        const v4Files = [
+          "mega_geometry.slang.wgsl",
+          "vsm_shadow.slang.wgsl",
+          "hiz_downsample.slang.wgsl",
+          "arena_pbr.slang.wgsl",
+          "radiance_cascades_gi.slang.wgsl",
+          "post_agx_bloom.slang.wgsl",
+        ];
+        const v4Ready = v4Files.every((f) => fs.existsSync(path.join(ROOT, "out", "shaders", f)));
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({ v4Ready: false, files: [] }));
+        res.end(JSON.stringify({ v4Ready, files: v4Ready ? v4Files : [] }));
         return;
       }
       let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
@@ -132,7 +141,7 @@ async function main() {
     const consoleErrors = [];
     page.on("pageerror", (err) => consoleErrors.push(String(err)));
     page.on("console", (msg) => {
-      if (msg.type() === "error") consoleErrors.push(msg.text());
+      if (msg.type() === "error" || msg.type() === "warning") consoleErrors.push(`[${msg.type()}] ${msg.text()}`);
     });
 
     const url = `http://127.0.0.1:${port}/web/index.html?capture=1&seed=2026&enemies=260&ticks=${ticks}&mode=${mode}&w=${width}&h=${height}`;
@@ -148,6 +157,7 @@ async function main() {
     }
     const meta = await page.evaluate(() => window.__PORA_CAPTURE_READY);
     console.log("WEBGPU:", JSON.stringify(meta));
+    if (consoleErrors.length > 0) console.error("WEBGPU_CONSOLE:", consoleErrors.slice(0, 10).join(" || "));
 
     // Give browser compositor one animation frame to present the submitted WebGPU swapchain texture
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));

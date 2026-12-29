@@ -24,6 +24,8 @@ fi
 
 OUT_DIR="out/shaders"
 mkdir -p "$OUT_DIR"
+# Invalidate stale Metal MTLBinaryArchive whenever shaders are recompiled
+rm -f "$OUT_DIR/pora_metal_pso_cache.bin"
 
 HAS_METAL_CLI=0
 if [ "$(uname -s)" = "Darwin" ] && xcrun -sdk macosx metal --version >/dev/null 2>&1; then

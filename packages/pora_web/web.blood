@@ -196,6 +196,78 @@ pub fn pora_web_destroy(handle: u64) -> u32 {
     if std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle) is .Some(_) { 1u32 } else { 0u32 }
 }
 
+/// Copies live deformed continuous cloth & foliage vertices (`752` `VertexGpu` = `6016` floats)
+/// for in-place GPU vertex buffer updates matching Metal 4 / Vulkan 1.4 / DX12 bit-for-bit.
+@export("pora_web_copy_dynamic_meshes")
+pub fn pora_web_copy_dynamic_meshes(handle: u64, mut out: [f32]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_game_survivors.ArenaGame>(handle) {
+        .None => 0u32
+        .Some(g) => {
+            let n = g.copy_dynamic_mesh_vertices_f32(mut out)
+            std.hot.box_put<pora_game_survivors.ArenaGame>(handle, move g)
+            n
+        }
+    }
+}
+
+/// One-shot E-Day 512x512 GPU KTX2 `SvtGpuAtlas` + 16x16 Indirection Table FFI for WebGPU parity.
+@export("pora_web_svt_create")
+pub fn pora_web_svt_create() -> u64 {
+    std.hot.box_new<pora_assets.SvtGpuAtlas>(pora_game_survivors.build_eday_svt_atlas())
+}
+
+@export("pora_web_svt_info")
+pub fn pora_web_svt_info(svt_h: u64, mut out: [u32]) -> u32 {
+    if svt_h == 0u64 || out.len() < 5u64 { return 0u32 }
+    match std.hot.try_box_take<pora_assets.SvtGpuAtlas>(svt_h) {
+        .None => 0u32
+        .Some(a) => {
+            out[0] = a.cfg.atlas_width
+            out[1] = a.cfg.atlas_height
+            out[2] = a.cfg.tile_px
+            out[3] = a.cfg.indirection_width
+            out[4] = a.cfg.indirection_height
+            std.hot.box_put<pora_assets.SvtGpuAtlas>(svt_h, move a)
+            5u32
+        }
+    }
+}
+
+@export("pora_web_svt_copy_physical")
+pub fn pora_web_svt_copy_physical(svt_h: u64, mut out: [u8]) -> u32 {
+    if svt_h == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_assets.SvtGpuAtlas>(svt_h) {
+        .None => 0u32
+        .Some(a) => {
+            let n = std.num.min(a.physical_rgba.len(), out.len())
+            for i in 0..n { out[i] = a.physical_rgba[i] }
+            std.hot.box_put<pora_assets.SvtGpuAtlas>(svt_h, move a)
+            n.to_u32()
+        }
+    }
+}
+
+@export("pora_web_svt_copy_indirection")
+pub fn pora_web_svt_copy_indirection(svt_h: u64, mut out: [u8]) -> u32 {
+    if svt_h == 0u64 { return 0u32 }
+    match std.hot.try_box_take<pora_assets.SvtGpuAtlas>(svt_h) {
+        .None => 0u32
+        .Some(a) => {
+            let n = std.num.min(a.indirection_rgba.len(), out.len())
+            for i in 0..n { out[i] = a.indirection_rgba[i] }
+            std.hot.box_put<pora_assets.SvtGpuAtlas>(svt_h, move a)
+            n.to_u32()
+        }
+    }
+}
+
+@export("pora_web_svt_destroy")
+pub fn pora_web_svt_destroy(svt_h: u64) -> u32 {
+    if svt_h == 0u64 { return 0u32 }
+    if std.hot.try_box_take<pora_assets.SvtGpuAtlas>(svt_h) is .Some(_) { 1u32 } else { 0u32 }
+}
+
 // =============================================================================
 // 2. Unified `GpuMeshPool` Flat Buffer FFI (32B VertexGpu + MeshletClusterGpu)
 // =============================================================================

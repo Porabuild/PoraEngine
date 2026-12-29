@@ -639,7 +639,7 @@ static PoraMetalCtx *get_ctx(void) {
     ctx.queue = [ctx.device newCommandQueue];
     if (!ctx.queue) return NULL;
 
-    // 1. Open or create persistent MTLBinaryArchive PSO cache
+    // 1. Open or create persistent MTLBinaryArchive PSO cache (auto-invalidate if any shader is newer)
     NSFileManager *fm = [NSFileManager defaultManager];
     if ([fm fileExistsAtPath:@"out/shaders"]) {
         ctx.archive_path = @"out/shaders/pora_metal_pso_cache.bin";
@@ -649,7 +649,26 @@ static PoraMetalCtx *get_ctx(void) {
     MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
     bool archive_existed = [fm fileExistsAtPath:ctx.archive_path];
     if (archive_existed) {
-        bad.url = [NSURL fileURLWithPath:ctx.archive_path];
+        NSDate *cache_mtime = [[fm attributesOfItemAtPath:ctx.archive_path error:nil] fileModificationDate];
+        const char *stems[6] = {
+            "mega_geometry", "vsm_shadow", "hiz_downsample",
+            "arena_pbr", "radiance_cascades_gi", "post_agx_bloom"
+        };
+        bool stale = (cache_mtime == nil);
+        for (int si = 0; si < 6 && !stale; si++) {
+            NSString *mp = [NSString stringWithFormat:@"out/shaders/%s.slang.metal", stems[si]];
+            NSDate *sm = [[fm attributesOfItemAtPath:mp error:nil] fileModificationDate];
+            if (sm && [sm compare:cache_mtime] == NSOrderedDescending) stale = true;
+            NSString *lp = [NSString stringWithFormat:@"out/shaders/%s.metallib", stems[si]];
+            NSDate *lm = [[fm attributesOfItemAtPath:lp error:nil] fileModificationDate];
+            if (lm && [lm compare:cache_mtime] == NSOrderedDescending) stale = true;
+        }
+        if (stale) {
+            [fm removeItemAtPath:ctx.archive_path error:nil];
+            archive_existed = false;
+        } else {
+            bad.url = [NSURL fileURLWithPath:ctx.archive_path];
+        }
     }
     ctx.bin_archive = [ctx.device newBinaryArchiveWithDescriptor:bad error:nil];
     if (!ctx.bin_archive && archive_existed) {

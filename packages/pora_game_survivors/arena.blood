@@ -333,6 +333,63 @@ priv fn register_dynamic_courtyard_meshes(
     (royal_id, crimson_id, foliage_id, cloth_offsets, foliage_base_v)
 }
 
+/// Builds a pre-warmed 512x512 GPU KTX2 E-Day `SvtGpuAtlas` (bit-identical to `ArenaGame.new`
+/// at steady state `avg_mip_blend == 1.0`) for one-shot WASM32 -> WebGPU texture upload.
+pub fn build_eday_svt_atlas() -> pora_assets.SvtGpuAtlas {
+    let atlas = pora_assets.SvtGpuAtlas.new(pora_assets.SvtAtlasConfig.webgpu_512())
+    atlas.seed_courtyard_materials(28u32)
+    atlas
+}
+
+/// Copies the live deformed continuous cloth banner (`MESH_ID_CLOTH_ROYAL=17`,
+/// `MESH_ID_CLOTH_CRIMSON=18`) and wind-swept ash-reed foliage (`MESH_ID_COURTYARD_FOLIAGE=19`)
+/// `VertexGpu` vertices packed as flat `f32` (`8` floats/vert) for WASM32 -> WebGPU vertex update.
+/// Returns total `VertexGpu` count written (`752` vertices = `6016` floats).
+pub fn ArenaGame.copy_dynamic_mesh_vertices_f32(mut g: ArenaGame, mut out: [f32]) -> u32 {
+    let zero_v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.splat(0.0f32),
+        norm_v: std.simd.f32x4.splat(0.0f32),
+    }
+    let f_vcnt = g.foliage.tufts.len() * pora_physics.FOLIAGE_VERTS_PER_TUFT.to_u64()
+    let tmp = Vec.filled<pora_rhi.VertexGpu>(std.num.max(f_vcnt, 80u64), zero_v)
+    let out_v: u64 = 0u64
+    let cap_v = out.len() / 8u64
+
+    for bi in 0..g.banners.len() {
+        let vc = g.banners[bi].mesh_vertex_count(true).to_u64()
+        if out_v + vc > cap_v { break }
+        let _ = g.banners[bi].write_mesh_vertices(
+            mut tmp.slice_mut(0u64, vc),
+            mut g.cloth_norm_scratch.slice_mut(0u64, g.cloth_norm_scratch.len()),
+            true,
+        )
+        for vi in 0..vc {
+            let pu = std.simd.f32x4.to_array(tmp[vi].pos_u)
+            let nv = std.simd.f32x4.to_array(tmp[vi].norm_v)
+            let b = (out_v + vi) * 8u64
+            out[b + 0u64] = pu[0]; out[b + 1u64] = pu[1]; out[b + 2u64] = pu[2]; out[b + 3u64] = pu[3]
+            out[b + 4u64] = nv[0]; out[b + 5u64] = nv[1]; out[b + 6u64] = nv[2]; out[b + 7u64] = nv[3]
+        }
+        out_v += vc
+    }
+
+    if out_v + f_vcnt <= cap_v {
+        let _ = g.foliage.write_ribbon_mesh(
+            mut tmp.slice_mut(0u64, f_vcnt),
+            mut g.foliage_idx_scratch.slice_mut(0u64, g.foliage_idx_scratch.len()),
+        )
+        for vi in 0..f_vcnt {
+            let pu = std.simd.f32x4.to_array(tmp[vi].pos_u)
+            let nv = std.simd.f32x4.to_array(tmp[vi].norm_v)
+            let b = (out_v + vi) * 8u64
+            out[b + 0u64] = pu[0]; out[b + 1u64] = pu[1]; out[b + 2u64] = pu[2]; out[b + 3u64] = pu[3]
+            out[b + 4u64] = nv[0]; out[b + 5u64] = nv[1]; out[b + 6u64] = nv[2]; out[b + 7u64] = nv[3]
+        }
+        out_v += f_vcnt
+    }
+    out_v.to_u32()
+}
+
 /// Builds the complete 20-mesh E-Day Courtyard `GpuMeshPool` (`0..16` cooked `.glb` silhouettes +
 /// `17` royal cloth + `18` crimson banners + `19` ash-reed foliage) for WASM32/WebGPU upload.
 pub fn build_eday_arena_mesh_pool() -> pora_rhi.GpuMeshPool {
@@ -1217,14 +1274,14 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
         sun_vp_col2: sun_vp.c2.to_simd4(),
         sun_vp_col3: sun_vp.c3.to_simd4(),
         camera_pos_time: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, g.elapsed_s]),
-        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.35f32]),
-        sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.78f32, 0.56f32, 0.20f32]),
-        sky_zenith_fog: std.simd.f32x4.from_array([0.024f32, 0.038f32, 0.095f32, 0.011f32]),
-        sky_horizon_exp: std.simd.f32x4.from_array([0.18f32, 0.11f32, 0.15f32, 1.08f32]),
-        ground_color_mode: std.simd.f32x4.from_array([0.035f32, 0.040f32, 0.052f32, diag.to_f32()]),
+        sun_dir_intensity: std.simd.f32x4.from_array([sun_dir.x, sun_dir.y, sun_dir.z, 2.55f32]),
+        sun_color_ambient: std.simd.f32x4.from_array([1.0f32, 0.74f32, 0.50f32, 0.16f32]),
+        sky_zenith_fog: std.simd.f32x4.from_array([0.012f32, 0.020f32, 0.044f32, 0.013f32]),
+        sky_horizon_exp: std.simd.f32x4.from_array([0.16f32, 0.078f32, 0.062f32, 1.06f32]),
+        ground_color_mode: std.simd.f32x4.from_array([0.028f32, 0.032f32, 0.042f32, diag.to_f32()]),
         viewport_counts: std.simd.f32x4.from_array([w.to_f32(), h.to_f32(), g.lights.len().to_f32(), g.instances.len().to_f32()]),
         player_pos_aura: std.simd.f32x4.from_array([g.hero_x, 0.98f32, g.hero_z, 3.6f32]),
-        post_params: std.simd.f32x4.from_array([1.08f32, 1.12f32, 0.34f32, 0.16f32]),
+        post_params: std.simd.f32x4.from_array([1.04f32, 1.18f32, 0.28f32, 0.16f32]),
         gi_vsm_params: std.simd.f32x4.from_array([2048.0f32, 0.0018f32, 1.0f32, 0.90f32]),
         svt_params: std.simd.f32x4.from_array([g.svt_atlas.avg_mip_blend, g.svt_atlas.cfg.tile_px.to_f32(), g.tick.to_f32(), 0.0f32]),
         reserved0: std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32 / 60.0f32, mesh_cnt_f]),

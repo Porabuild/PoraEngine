@@ -17,7 +17,20 @@ test "web bridge exports step, extract POD buffers, and report HUD stats cleanly
     assert pora_web.pora_web_copy_lights(h, mut lbuf.slice_mut(0u64, 1024u64 * 8u64)) >= 5u32
     assert pora_web.pora_web_hud_stats(h, mut stats.slice_mut(0u64, 8u64)) == 8u32
     assert stats[4] == 64u32
+
+    let dyn_v = Vec.filled<f32>(752u64 * 8u64, 0.0f32)
+    assert pora_web.pora_web_copy_dynamic_meshes(h, mut dyn_v.slice_mut(0u64, dyn_v.len())) == 752u32
     assert pora_web.pora_web_destroy(h) == 1u32
+
+    let svt_h = pora_web.pora_web_svt_create()
+    assert svt_h != 0u64
+    let svt_info = Vec.filled<u32>(5u64, 0u32)
+    assert pora_web.pora_web_svt_info(svt_h, mut svt_info.slice_mut(0u64, 5u64)) == 5u32
+    assert svt_info[0] == 512u32 && svt_info[1] == 512u32 && svt_info[2] == 64u32
+    assert svt_info[3] == 16u32 && svt_info[4] == 16u32
+    let ind_buf = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    assert pora_web.pora_web_svt_copy_indirection(svt_h, mut ind_buf.slice_mut(0u64, ind_buf.len())) == 1024u32
+    assert pora_web.pora_web_svt_destroy(svt_h) == 1u32
 }
 
 test "web bridge exports GpuMeshPool buffers and 2-player zero-desync co-op FFI cleanly" {

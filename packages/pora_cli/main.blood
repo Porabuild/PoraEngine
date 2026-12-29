@@ -107,7 +107,7 @@ pub fn run_render_json(
             match render_extracted_frame(g, width, height, out_path, backend) {
                 .Ok(res) => {
                     let st = res.stats
-                    "{\"ok\":true,\"backend\":\"${json_escape(res.backend)}\",\"gpu\":\"${json_escape(res.gpu)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"$canon_mode\",\"mode_id\":$mode_id,\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us},\"pso_compiles\":${st.pso_compiles},\"clusters_drawn\":${st.clusters_drawn},\"clusters_culled\":${st.clusters_culled},\"vsm_cache_hit_pct\":${st.vsm_cache_hit_pct},\"vram_used_kb\":${st.vram_used_kb}}"
+                    "{\"ok\":true,\"backend\":\"${json_escape(res.backend)}\",\"gpu\":\"${json_escape(res.gpu)}\",\"out\":\"${json_escape(out_path)}\",\"mode\":\"$canon_mode\",\"mode_id\":$mode_id,\"width\":${st.width},\"height\":${st.height},\"instances\":${st.instances_drawn},\"lights\":${st.lights_active},\"gpu_time_us\":${st.gpu_time_us},\"cpu_time_us\":${st.cpu_time_us},\"pso_compiles\":${st.pso_compiles},\"clusters_drawn\":${st.clusters_drawn},\"clusters_culled\":${st.clusters_culled},\"vsm_cache_hit_pct\":${st.vsm_cache_hit_pct},\"vram_used_kb\":${st.vram_used_kb},\"render_flags\":${st.render_flags}}"
                 }
                 .Err(err) => "{\"ok\":false,\"backend\":\"${json_escape(backend)}\",\"error\":\"${json_escape(err)}\"}"
             }

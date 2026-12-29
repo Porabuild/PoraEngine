@@ -475,7 +475,14 @@ export function createLobbyServer(options = {}) {
     }
 
     if (pathname === "/api/shaders") {
-      const v4Files = ["arena_pbr.slang.wgsl", "vsm_shadow.slang.wgsl", "post_agx_bloom.slang.wgsl"];
+      const v4Files = [
+        "mega_geometry.slang.wgsl",
+        "vsm_shadow.slang.wgsl",
+        "hiz_downsample.slang.wgsl",
+        "arena_pbr.slang.wgsl",
+        "radiance_cascades_gi.slang.wgsl",
+        "post_agx_bloom.slang.wgsl",
+      ];
       const v4Ready = v4Files.every((f) => fs.existsSync(path.join(ROOT, "out", "shaders", f)));
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       res.end(JSON.stringify({ v4Ready, files: v4Ready ? v4Files : [] }));

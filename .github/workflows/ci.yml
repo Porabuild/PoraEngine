@@ -28,7 +28,7 @@ jobs:
           case "$platform" in
             "Darwin arm64") host=macos-arm64; slang_plat=macos-aarch64 ;;
             "Linux x86_64") host=linux-x86_64; slang_plat=linux-x86_64 ;;
-            "Linux aarch64") host=linux-arm64; slang_plat=linux-aarch64 ;;
+            "Linux aarch64") host=linux-arm64; slang_plat=linux-arm64 ;;
             *) echo "unsupported $platform"; exit 1 ;;
           esac
           mkdir -p "$HOME/.local/blood" .tools/slang
@@ -40,22 +40,27 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Blood check, lint, and guarded tests (incl. JoltC, Vulkan, DX12, glTF/KTX2, Mega Geometry, ReSTIR, VSM, miniaudio)
+      - name: Blood check, lint, and guarded tests (incl. JoltC, Vulkan, DX12, Metal, GI, Destruction, Cloth, Foliage, Acoustics, Co-Op, MCP)
         shell: bash
         run: |
           blood pkg lock
           blood check --all-errors
           blood lint
           blood test --guard --skip-tag vm_fuzz
-      - name: Blood VM deterministic fuzz tests
+      - name: Blood VM deterministic fuzz tests (4 suites x 40 cases)
         shell: bash
         run: |
           blood test --tag vm_fuzz --engine vm --fuzz 40
-      - name: Slang 4-target compile, --export-rt build, hot-reload, WASM32 & native 1080p render
+      - name: Wave 4 Slang 4-target compile (6 modules, 19 entry points), --export-rt build, MCP streaming, WASM32 (<=256 KB) & 7-pass 1080p render
         shell: bash
         run: |
           mkdir -p out
           bash scripts/compile_shaders.sh
+          for mod in mega_geometry vsm_shadow hiz_downsample arena_pbr radiance_cascades_gi post_agx_bloom; do
+            test -s "out/shaders/${mod}.spv"
+            test -s "out/shaders/${mod}.slang.metal"
+            test -s "out/shaders/${mod}.slang.wgsl"
+          done
           blood build pora_cli.main --export-rt --release -o out/pora
           ./out/pora emit-abi shaders
           cmp -s shaders/pora_abi_gen.h packages/pora_vulkan/linux/pora_abi_gen.h
@@ -63,11 +68,20 @@ jobs:
           ./out/pora lint
           ./out/pora playtest 180 200
           ./out/pora reload 20
+          node packages/pora_cli/test_mcp_streaming.mjs ./out/pora
           if [ "$(uname -s)" = "Darwin" ]; then
-            ./out/pora render out/arena_1080p_metal.png 1920 1080 beauty 90 metal
+            RENDER_OUT="$(./out/pora render out/arena_1080p_metal.png 1920 1080 beauty 90 metal)"
+            echo "$RENDER_OUT"
+            echo "$RENDER_OUT" | grep -q '"render_flags":63'
           else
-            blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release -o web/pora_web.wasm
-            ./out/pora render out/arena_1080p_vulkan.png 1920 1080 beauty 90 vulkan
+            blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
+            WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
+            echo "WASM32 size: ${WASM_BYTES} bytes (<= 262144 budget)"
+            test "$WASM_BYTES" -le 262144
+            node --check web/lobby_server.mjs web/net_client.js web/pora_webgpu.js
+            RENDER_OUT="$(./out/pora render out/arena_1080p_vulkan.png 1920 1080 beauty 90 vulkan)"
+            echo "$RENDER_OUT"
+            echo "$RENDER_OUT" | grep -q '"render_flags":63'
           fi
       - name: Upload 1080p native render artifact
         uses: actions/upload-artifact@v4
@@ -94,27 +108,30 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Compile Slang HLSL -> DXIL SM 6.6, run checks & render 1080p on DX12 WARP
+      - name: Compile all 19 Wave 4 Slang HLSL -> DXIL SM 6.6 entry points, run checks & render 7-pass 1080p on DX12 WARP
         shell: bash
         run: |
           mkdir -p out/shaders
           SLANGC=".tools/slang/bin/slangc.exe" bash scripts/compile_shaders.sh
-          DXC=$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name "dxc.exe" | grep x64 | sort | tail -n 1 || true)
-          if [ -n "$DXC" ]; then
-            "$DXC" -T vs_6_6 -E sky_vs   out/shaders/sky_vs.hlsl   -Fo out/shaders/sky_vs.dxil
-            "$DXC" -T ps_6_6 -E sky_fs   out/shaders/sky_fs.hlsl   -Fo out/shaders/sky_fs.dxil
-            "$DXC" -T vs_6_6 -E arena_vs out/shaders/arena_vs.hlsl -Fo out/shaders/arena_vs.dxil
-            "$DXC" -T ps_6_6 -E arena_fs out/shaders/arena_fs.hlsl -Fo out/shaders/arena_fs.dxil
-          else
-            echo "ERROR: Windows SDK dxc.exe not found; cannot compile DXIL SM 6.6 shaders" >&2
-            exit 1
-          fi
+          for ep in \
+            mega_cull_cs megalights_restir_cs xpbd_cloth_cs mega_vbuf_vs mega_vbuf_fs \
+            vsm_depth_vs vsm_depth_fs vsm_feedback_cs hiz_downsample_cs \
+            sky_vs sky_fs arena_vs arena_fs \
+            rc_gtao_cs rc_cascade_merge_cs \
+            bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs; do
+            if [ ! -s "out/shaders/${ep}.dxil" ]; then
+              echo "ERROR: missing compiled DXIL bytecode out/shaders/${ep}.dxil" >&2
+              exit 1
+            fi
+          done
           blood pkg lock
           blood check --all-errors
           blood lint
           blood test --guard --skip-tag vm_fuzz
           blood build pora_cli.main --export-rt --release -o out/pora.exe
-          ./out/pora.exe render out/arena_1080p_dx12.png 1920 1080 beauty 90 dx12
+          RENDER_OUT="$(./out/pora.exe render out/arena_1080p_dx12.png 1920 1080 beauty 90 dx12)"
+          echo "$RENDER_OUT"
+          echo "$RENDER_OUT" | grep -q '"render_flags":63'
       - name: Upload 1080p DX12 WARP render artifact
         uses: actions/upload-artifact@v4
         with:
@@ -128,7 +145,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Compare macOS Metal 1080p vs Linux Vulkan 1.4 Lavapipe & Windows DX12 WARP via uidiff
+      - name: Compare macOS Metal 4 1080p vs Linux Vulkan 1.4 Lavapipe & Windows DX12 WARP via uidiff
         shell: bash
         run: |
           curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/Porabuild/uidiff/releases/download/v1.0.4/uidiff-linux-x64" -o /tmp/uidiff
