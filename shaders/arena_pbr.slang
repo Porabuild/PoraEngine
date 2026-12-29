@@ -421,12 +421,16 @@ float4 arena_fs(VSOut inp) : SV_Target {
         float bump_y = cos(inp.world_pos.y * 5.34) * (1.0 - course) * 0.14;
         N = normalize(N + float3(0.0, bump_y, 0.0));
     } else if (mesh_id_f > 2.5 && mesh_id_f < 3.5) {
-        // Vanguard Warden Hero: dark gunmetal-cobalt ceramite plates + bright electric-cyan visor/conduit core
-        float visor_h = smoothstep(1.38, 1.62, inp.world_pos.y) * smoothstep(1.88, 1.68, inp.world_pos.y);
-        float front_glow = saturate(dot(N, float3(0.0, 0.25, 1.0)) * 0.5 + 0.5);
-        float accent = visor_h * (0.45 + 0.55 * front_glow);
-        albedo = lerp(albedo, float3(0.18, 0.90, 1.0), accent * 0.72);
-        emissive = emissive + accent * 1.85;
+        // Vanguard Warden Hero: dark gunmetal-slate ceramite plates + crisp electric-cyan visor & chest conduit slit
+        float visor_slit = smoothstep(1.66, 1.71, inp.world_pos.y) * smoothstep(1.80, 1.75, inp.world_pos.y);
+        float chest_slit = smoothstep(1.15, 1.20, inp.world_pos.y) * smoothstep(1.29, 1.24, inp.world_pos.y);
+        float front_face = pow(saturate(dot(N, float3(0.0, 0.18, 1.0)) * 0.65 + 0.35), 2.4);
+        float accent = saturate(visor_slit * 1.15 + chest_slit * 0.65) * front_face;
+        // Preserve dark brushed ceramite armor plates on pauldrons, helmet crown & greaves; pop cyan visor/conduit!
+        float3 armor_dark = albedo * 0.68;
+        albedo = lerp(armor_dark, float3(0.14, 0.92, 1.0), accent * 0.92);
+        roughness = lerp(roughness, 0.10, accent);
+        emissive = lerp(0.02, 3.6, accent);
     } else if (mesh_id_f > 3.5 && mesh_id_f < 4.5) {
         // Central Runic Obelisk: carved obsidian crystal facets with crisp glowing electric-cyan sigils
         float edge = pow(1.0 - max(dot(N, V), 0.0), 1.85);

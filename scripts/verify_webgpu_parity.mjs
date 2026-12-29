@@ -160,6 +160,9 @@ async function main() {
     }
     const meta = await page.evaluate(() => window.__PORA_CAPTURE_READY);
     console.log("WEBGPU:", JSON.stringify(meta));
+    if (!meta?.v5Pipeline) {
+      throw new Error(`Expected full 8-pass Wave 5 WebGPU pipeline (v5Pipeline=true), got: ${JSON.stringify(meta)}`);
+    }
     if (consoleErrors.length > 0) console.error("WEBGPU_CONSOLE:", consoleErrors.slice(0, 10).join(" || "));
 
     // Give browser compositor one animation frame to present the submitted WebGPU swapchain texture

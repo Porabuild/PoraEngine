@@ -1053,7 +1053,7 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
         if dist < 0.92f32 {
             let prev_flash = g.hero_flash
             g.hero_hp = std.f32.max(10.0f32, g.hero_hp - dt * 12.0f32)
-            g.hero_flash = 0.8f32
+            g.hero_flash = 0.35f32
             if prev_flash < 0.1f32 {
                 emit_audio_cue(mut g, 6u32, g.hero_x, g.hero_z, 1.0f32)
             }
@@ -1182,8 +1182,8 @@ pub fn ArenaGame.extract_frame(mut g: ArenaGame, width: u32, height: u32, diag: 
     }
     if g.lights.len() < max_lights {
         g.lights.push(pora_rhi.PointLightGpu {
-            pos_radius: std.simd.f32x4.from_array([g.hero_x, 1.65f32, g.hero_z, 12.0f32]),
-            color_intensity: std.simd.f32x4.from_array([0.24f32, 0.78f32, 1.0f32, 11.5f32]),
+            pos_radius: std.simd.f32x4.from_array([g.hero_x, 2.15f32, g.hero_z, 12.5f32]),
+            color_intensity: std.simd.f32x4.from_array([0.22f32, 0.76f32, 1.0f32, 8.0f32]),
         })
     }
 

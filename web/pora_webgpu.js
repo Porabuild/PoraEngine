@@ -979,13 +979,16 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           uCopy[79] = meshPool.meshCount;
           device.queue.writeBuffer(uniformBuf, 0, uCopy);
 
+          const clampedEmitters = Math.min(emitterCount, MAX_PARTICLE_EMITTERS);
+          const activeParticles = clampedEmitters > 6 ? MAX_GPU_PARTICLES : 2048;
           if (hasParticlesPass && partEmitterBuf && partSimUniformBuf && partAliveBuf) {
-            if (emitterView && emitterCount > 0) {
-              device.queue.writeBuffer(partEmitterBuf, 0, emitterView, 0, Math.min(emitterCount, MAX_PARTICLE_EMITTERS) * 8);
+            if (emitterView && clampedEmitters > 0) {
+              device.queue.writeBuffer(partEmitterBuf, 0, emitterView, 0, clampedEmitters * 8);
             }
+            const dtPart = uCopy[78] > 0.0005 ? uCopy[78] : FIXED_DT;
             const simU = new Float32Array([
-              0.75, 0.15, -0.45, FIXED_DT,
-              Math.min(emitterCount, MAX_PARTICLE_EMITTERS), MAX_GPU_PARTICLES, 0.0, (frameSeq + 1) & 0xFFFF,
+              0.85, 0.12, 0.35, dtPart,
+              clampedEmitters, activeParticles, 0.0, frameSeq & 0xFFFF,
             ]);
             device.queue.writeBuffer(partSimUniformBuf, 0, simU);
             device.queue.writeBuffer(partAliveBuf, 0, zeroPartAlive);
@@ -1146,7 +1149,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             const cp = enc.beginComputePass();
             cp.setPipeline(partSimPso);
             cp.setBindGroup(0, partSimBg);
-            cp.dispatchWorkgroups(Math.ceil(MAX_GPU_PARTICLES / 64), 1, 1);
+            cp.dispatchWorkgroups(Math.ceil(activeParticles / 64), 1, 1);
             cp.end();
 
             const pp = enc.beginRenderPass({
@@ -1158,7 +1161,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             });
             pp.setPipeline(partDrawPso);
             pp.setBindGroup(0, partDrawBg);
-            pp.draw(MAX_GPU_PARTICLES * 6, 1, 0, 0);
+            pp.draw(activeParticles * 6, 1, 0, 0);
             pp.end();
           }
 
@@ -1510,6 +1513,7 @@ async function boot() {
       meshPoolVerts: meshPool.vertexCount,
       meshPoolMeshes: meshPool.meshCount,
       v4Pipeline: backend.isV4,
+      v5Pipeline: Boolean(backend.isV5),
     };
     return;
   }

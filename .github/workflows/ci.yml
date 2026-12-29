@@ -40,23 +40,23 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Blood check, lint, and guarded tests (incl. JoltC, Vulkan, DX12, Metal, GI, Destruction, Cloth, Foliage, Acoustics, Co-Op, MCP)
+      - name: Blood check, lint, and guarded tests (incl. JoltC, Vulkan, DX12, Metal, GI, Destruction, Ragdolls, Cloth, Foliage, Acoustics, Co-Op, Native WS, MCP)
         shell: bash
         run: |
           blood pkg lock
           blood check --all-errors
           blood lint
           blood test --guard --skip-tag vm_fuzz
-      - name: Blood VM deterministic fuzz tests (4 suites x 40 cases)
+      - name: Blood VM deterministic fuzz tests (6 suites x 40 cases)
         shell: bash
         run: |
           blood test --tag vm_fuzz --engine vm --fuzz 40
-      - name: Wave 4 Slang 4-target compile (6 modules, 19 entry points), --export-rt build, MCP streaming, WASM32 (<=256 KB) & 7-pass 1080p render
+      - name: Wave 5 Slang 4-target compile (7 modules, 23 entry points), --export-rt build, 14-tool MCP streaming, WASM32 (<=256 KB) & 8-pass 1080p render
         shell: bash
         run: |
           mkdir -p out
           bash scripts/compile_shaders.sh
-          for mod in mega_geometry vsm_shadow hiz_downsample arena_pbr radiance_cascades_gi post_agx_bloom; do
+          for mod in mega_geometry vsm_shadow hiz_downsample arena_pbr radiance_cascades_gi post_agx_bloom gpu_particles; do
             test -s "out/shaders/${mod}.spv"
             test -s "out/shaders/${mod}.slang.metal"
             test -s "out/shaders/${mod}.slang.wgsl"
@@ -65,6 +65,7 @@ jobs:
           ./out/pora emit-abi shaders
           cmp -s shaders/pora_abi_gen.h packages/pora_vulkan/linux/pora_abi_gen.h
           cmp -s shaders/pora_abi_gen.h packages/pora_dx12/win/pora_abi_gen.h
+          cmp -s packages/pora_vulkan/linux/pora_png_geom.h packages/pora_dx12/win/pora_png_geom.h
           ./out/pora lint
           ./out/pora playtest 180 200
           ./out/pora reload 20
@@ -72,7 +73,7 @@ jobs:
           if [ "$(uname -s)" = "Darwin" ]; then
             RENDER_OUT="$(./out/pora render out/arena_1080p_metal.png 1920 1080 beauty 90 metal)"
             echo "$RENDER_OUT"
-            echo "$RENDER_OUT" | grep -q '"render_flags":63'
+            echo "$RENDER_OUT" | grep -q '"render_flags":1023'
           else
             blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
             WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
@@ -81,7 +82,7 @@ jobs:
             node --check web/lobby_server.mjs web/net_client.js web/pora_webgpu.js
             RENDER_OUT="$(./out/pora render out/arena_1080p_vulkan.png 1920 1080 beauty 90 vulkan)"
             echo "$RENDER_OUT"
-            echo "$RENDER_OUT" | grep -q '"render_flags":63'
+            echo "$RENDER_OUT" | grep -q '"render_flags":1023'
           fi
       - name: Upload 1080p native render artifact
         uses: actions/upload-artifact@v4
@@ -108,7 +109,7 @@ jobs:
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
-      - name: Compile all 19 Wave 4 Slang HLSL -> DXIL SM 6.6 entry points, run checks & render 7-pass 1080p on DX12 WARP
+      - name: Compile all 23 Wave 5 Slang HLSL -> DXIL SM 6.6 entry points, run checks & render 8-pass 1080p on DX12 WARP
         shell: bash
         run: |
           mkdir -p out/shaders
@@ -118,7 +119,8 @@ jobs:
             vsm_depth_vs vsm_depth_fs vsm_feedback_cs hiz_downsample_cs \
             sky_vs sky_fs arena_vs arena_fs \
             rc_gtao_cs rc_cascade_merge_cs \
-            bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs; do
+            particle_sim_cs particle_vs particle_fs \
+            ssr_trace_cs bloom_downsample_cs bloom_upsample_cs post_agx_vs post_agx_fs; do
             if [ ! -s "out/shaders/${ep}.dxil" ]; then
               echo "ERROR: missing compiled DXIL bytecode out/shaders/${ep}.dxil" >&2
               exit 1
@@ -131,7 +133,7 @@ jobs:
           blood build pora_cli.main --export-rt --release -o out/pora.exe
           RENDER_OUT="$(./out/pora.exe render out/arena_1080p_dx12.png 1920 1080 beauty 90 dx12)"
           echo "$RENDER_OUT"
-          echo "$RENDER_OUT" | grep -q '"render_flags":63'
+          echo "$RENDER_OUT" | grep -q '"render_flags":1023'
       - name: Upload 1080p DX12 WARP render artifact
         uses: actions/upload-artifact@v4
         with:
