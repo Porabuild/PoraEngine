@@ -426,6 +426,9 @@ priv fn parse_placement_value(
 }
 
 pub fn parse_level_spec_value(val: view std.json.Value) -> Result<ParsedLevelPayload, str> {
+    if !val.is_object() {
+        return .Err("LevelSpec root must be a JSON object")
+    }
     if val.get_view("version") is .Some(vv) {
         let ver = vv.as_u64() ?? 0u64
         if ver != pora_scene.LEVEL_SPEC_VERSION.to_u64() {
@@ -1111,35 +1114,54 @@ priv fn evaluate_level_spec(spec: pora_scene.LevelSpec) -> Result<EvaluatedLevel
 // Live ArenaGame Biome, Custom Prefab Placement, & Quality Preset Application
 // =============================================================================
 
-/// Applies `SunkenCrypt` subterranean mossy-stone + jade-teal crypt lantern styling onto
-/// an `ArenaGame` using the existing 20-mesh `GpuMeshPool` (zero PSO compiles, zero reallocs).
-priv fn apply_sunken_crypt_styling(mut g: pora_game_survivors.ArenaGame) {
-    let jade_mat = pora_scene.OPENPBR_AETHER_SHARD
-    for i in 0..g.static_props.len() {
-        let mid = g.static_props[i].mesh_id
-        if mid > 4.5f32 && mid < 5.5f32 {
-            // Flooded mossy flagstone floor
-            g.static_props[i].openpbr.albedo = pora_math.Vec3.new(0.065f32, 0.105f32, 0.095f32)
-            g.static_props[i].openpbr.roughness = 0.24f32
-            g.static_props[i].openpbr.puddle_mask = 0.92f32
-            g.static_props[i].openpbr.puddle_roughness = 0.05f32
-        } else if mid > 11.5f32 && mid < 12.5f32 {
-            // Ornate braziers -> bioluminescent jade-teal CryptLanterns
-            g.static_props[i].openpbr = jade_mat
-            g.static_props[i].light_r = 0.14f32
-            g.static_props[i].light_g = 0.96f32
-            g.static_props[i].light_b = 0.72f32
-            g.static_props[i].light_intensity = 18.0f32
-            g.static_props[i].light_radius = 14.0f32
-        } else {
-            // Mossy damp subterranean crypt masonry tint
-            let a = g.static_props[i].openpbr.albedo
-            g.static_props[i].openpbr.albedo = pora_math.Vec3.new(a.x * 0.74f32, a.y * 0.92f32, a.z * 0.88f32)
-            if g.static_props[i].light_intensity > 0.0f32 {
-                g.static_props[i].light_r = 0.16f32
-                g.static_props[i].light_g = 0.92f32
-                g.static_props[i].light_b = 0.76f32
-            }
+/// Strictly idempotent per-frame `SunkenCrypt` subterranean mossy-stone + jade-teal lantern
+/// styling applied onto freshly extracted `g.instances` / `g.lights` (never mutating persistent
+/// `g.static_props`, so 60+ frames of `pora play` / `pora perf` have ZERO albedo decay, and
+/// comparing exact `pora_assets.MESH_ID_*` constants so `MESH_ID_ORNATE_BRAZIER` (11) becomes
+/// jade lanterns while `MESH_ID_OBSIDIAN_DAIS` (12) remains dark obsidian stone).
+priv fn apply_sunken_crypt_frame_styling(mut g: pora_game_survivors.ArenaGame) {
+    let sz = std.simd.f32x4.to_array(g.uniforms.sky_zenith_fog)
+    let sh = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
+    let gcm = std.simd.f32x4.to_array(g.uniforms.ground_color_mode)
+    let r0 = std.simd.f32x4.to_array(g.uniforms.reserved0)
+    g.uniforms.sun_color_ambient = std.simd.f32x4.from_array([0.46f32, 0.72f32, 0.78f32, 0.24f32])
+    g.uniforms.sky_zenith_fog = std.simd.f32x4.from_array([0.010f32, 0.032f32, 0.040f32, std.f32.max(sz[3], 0.019f32)])
+    g.uniforms.sky_horizon_exp = std.simd.f32x4.from_array([0.036f32, 0.105f32, 0.118f32, sh[3]])
+    g.uniforms.ground_color_mode = std.simd.f32x4.from_array([0.014f32, 0.034f32, 0.036f32, gcm[3]])
+    g.uniforms.reserved0 = std.simd.f32x4.from_array([std.f32.max(r0[0], 0.90f32), r0[1], r0[2], r0[3]])
+
+    for i in 0..g.instances.len() {
+        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+        let mid = if sm[3] < 0.0f32 { 255u32 } else { (sm[3] + 0.5f32).to_u32() }
+        let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
+        if mid == pora_assets.MESH_ID_COBBLESTONE_FLOOR {
+            g.instances[i].albedo_rough = std.simd.f32x4.from_array([0.065f32, 0.108f32, 0.098f32, 0.16f32])
+        } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
+            g.instances[i].albedo_rough = std.simd.f32x4.from_array([0.14f32, 0.96f32, 0.72f32, 0.18f32])
+            g.instances[i].metal_emit_flash = std.simd.f32x4.from_array([mf[0], 4.2f32, mf[2], mf[3]])
+        } else if mid == pora_assets.MESH_ID_COVER_BLOCK
+            || mid == pora_assets.MESH_ID_FLUTED_COLUMN
+            || mid == pora_assets.MESH_ID_GOTHIC_ARCH
+            || mid == pora_assets.MESH_ID_PERIMETER_BATTLEMENT
+            || mid == pora_assets.MESH_ID_SKYLINE_SPIRE
+            || mid == pora_assets.MESH_ID_OBSIDIAN_DAIS
+            || mid == pora_assets.MESH_ID_MASONRY_RUIN_WALL
+            || mid == pora_assets.MESH_ID_BANNER_STANDARD
+        {
+            g.instances[i].albedo_rough = std.simd.f32x4.from_array([
+                ar[0] * 0.74f32,
+                ar[1] * 0.92f32,
+                ar[2] * 0.88f32,
+                ar[3] * 0.82f32,
+            ])
+        }
+    }
+
+    for i in 0..g.lights.len() {
+        let ci = std.simd.f32x4.to_array(g.lights[i].color_intensity)
+        if ci[0] > 0.80f32 && ci[1] < 0.70f32 && ci[2] < 0.30f32 {
+            g.lights[i].color_intensity = std.simd.f32x4.from_array([0.14f32, 0.96f32, 0.72f32, 18.0f32])
         }
     }
 }
@@ -1155,17 +1177,12 @@ pub fn apply_level_to_arena_game(
     height: u32,
     mode: pora_rhi.DiagnosticMode,
 ) -> u32 {
-    if spec.biome == .SunkenCrypt {
-        apply_sunken_crypt_styling(mut g)
-    }
     let chunks_spawned = apply_scene_mutation_to_game(mut g, mut_cfg, width, height, mode)
 
-    // For SunkenCrypt, bias sky zenith/horizon to deep subterranean jade-indigo cavern atmosphere
+    // Strictly idempotent per-frame SunkenCrypt styling (applied before custom placements so
+    // user-authored prefab materials & lights remain exact).
     if spec.biome == .SunkenCrypt {
-        let sz = std.simd.f32x4.to_array(g.uniforms.sky_zenith_fog)
-        let sh = std.simd.f32x4.to_array(g.uniforms.sky_horizon_exp)
-        g.uniforms.sky_zenith_fog = std.simd.f32x4.from_array([0.010f32, 0.032f32, 0.038f32, std.f32.max(sz[3], 0.019f32)])
-        g.uniforms.sky_horizon_exp = std.simd.f32x4.from_array([0.038f32, 0.105f32, 0.115f32, sh[3]])
+        apply_sunken_crypt_frame_styling(mut g)
     }
 
     // Append custom `LevelSpec.placements` directly into extracted GPU `instances` + `lights`

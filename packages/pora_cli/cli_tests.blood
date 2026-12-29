@@ -282,5 +282,56 @@ test "level_spec_v1_roundtrip_and_all_11_prefab_kinds_validate_cleanly" {
             .None => { assert(false); "" }
         }
         assert(spec_str1 == spec_str2)
+
+        // Reject non-object JSON roots cleanly
+        assert(pora_cli.parse_level_spec_str("[]").is_err())
+        assert(pora_cli.parse_level_spec_str("123").is_err())
+        assert(pora_cli.parse_level_spec_str("\"sunken_crypt\"").is_err())
     }
+}
+
+test "sunken_crypt_frame_styling_is_strictly_idempotent_across_60_frames_with_exact_mesh_ids" {
+    let g_res = try pora_game_survivors.ArenaGame.new(2026u64, 16u32)
+    let g = match move g_res {
+        .Ok(game) => game
+        .Err(_) => { assert(false); return }
+    }
+    let spec = pora_scene.LevelSpec.default_for_biome(.SunkenCrypt, 2026u64)
+    let mut_cfg = pora_scene.SceneMutationConfig.from_weather(.OvercastRain)
+
+    let _ = pora_cli.apply_level_to_arena_game(mut g, spec, mut_cfg, .CompetitiveEsports, 1280u32, 720u32, .Beauty)
+    let col_r_frame1 = 0.0f32
+    let brazier_ok_f1: u32 = 0u32
+    let dais_ok_f1: u32 = 0u32
+    for i in 0..g.instances.len() {
+        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+        let mid = (sm[3] + 0.5f32).to_u32()
+        let ar = std.simd.f32x4.to_array(g.instances[i].albedo_rough)
+        let mf = std.simd.f32x4.to_array(g.instances[i].metal_emit_flash)
+        if mid == pora_assets.MESH_ID_FLUTED_COLUMN && col_r_frame1 == 0.0f32 {
+            col_r_frame1 = ar[0]
+        } else if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            assert(ar[1] > 0.90f32 && mf[1] >= 4.0f32)
+            brazier_ok_f1 += 1u32
+        } else if mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
+            assert(mf[1] < 0.5f32 && ar[1] < 0.5f32)
+            dais_ok_f1 += 1u32
+        }
+    }
+    assert(col_r_frame1 > 0.10f32 && brazier_ok_f1 >= 4u32 && dais_ok_f1 >= 1u32)
+
+    // Repeat 60 frames in a row: persistent static_props must NOT decay!
+    for _ in 0..60u64 {
+        let _ = pora_cli.apply_level_to_arena_game(mut g, spec, mut_cfg, .CompetitiveEsports, 1280u32, 720u32, .Beauty)
+    }
+    let col_r_frame61 = 0.0f32
+    for i in 0..g.instances.len() {
+        let sm = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+        let mid = (sm[3] + 0.5f32).to_u32()
+        if mid == pora_assets.MESH_ID_FLUTED_COLUMN {
+            col_r_frame61 = std.simd.f32x4.to_array(g.instances[i].albedo_rough)[0]
+            break
+        }
+    }
+    assert(col_r_frame61 == col_r_frame1)
 }

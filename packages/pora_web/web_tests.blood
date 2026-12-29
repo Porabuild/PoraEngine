@@ -174,7 +174,27 @@ test "web bridge compact biome_id and competitive preset packing preserves Ultra
     assert ((z_comp_int >> 2u32) & 1u32) == 1u32
     // SunkenCrypt biases sky horizon to subterranean jade-teal (g > r) and boosts SSR wetness
     assert u_comp[49] > u_comp[48] && u_comp[76] >= 0.89f32
-    // Bioluminescent jade-teal crypt lanterns present in extracted point lights
+    // Bioluminescent jade-teal crypt lanterns present in extracted point lights & instances:
+    // MESH_ID_ORNATE_BRAZIER (11) becomes glowing jade while MESH_ID_OBSIDIAN_DAIS (12) stays non-emissive!
+    let ibuf = Vec.filled<f32>(2048u64 * 16u64, 0.0f32)
+    let n_inst = pora_web.pora_web_copy_instances(h, mut ibuf.slice_mut(0u64, ibuf.len()))
+    let brazier_jade_cnt: u32 = 0u32
+    let dais_checked_cnt: u32 = 0u32
+    for i in 0..n_inst.to_u64() {
+        let base = i * 16u64
+        let mid = (ibuf[base + 7u64] + 0.5f32).to_u32()
+        let g_alb = ibuf[base + 9u64]
+        let emit = ibuf[base + 13u64]
+        if mid == pora_assets.MESH_ID_ORNATE_BRAZIER {
+            assert g_alb > 0.90f32 && emit >= 4.0f32
+            brazier_jade_cnt += 1u32
+        } else if mid == pora_assets.MESH_ID_OBSIDIAN_DAIS {
+            assert emit < 0.5f32 && g_alb < 0.5f32
+            dais_checked_cnt += 1u32
+        }
+    }
+    assert brazier_jade_cnt >= 4u32 && dais_checked_cnt >= 1u32
+
     let n_lights = pora_web.pora_web_copy_lights(h, mut l_crypt.slice_mut(0u64, l_crypt.len()))
     let found_jade = false
     for i in 0..n_lights.to_u64() {
