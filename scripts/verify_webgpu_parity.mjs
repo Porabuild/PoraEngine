@@ -41,10 +41,20 @@ function startServer() {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+      if (reqUrl.pathname === "/api/shaders") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ v4Ready: false, files: [] }));
+        return;
+      }
       let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
       if (!rel || rel === "web" || rel === "web/") rel = "web/index.html";
       const abs = path.resolve(ROOT, rel);
-      if (!abs.startsWith(ROOT) || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
+      const allowed = [
+        path.join(ROOT, "web") + path.sep,
+        path.join(ROOT, "shaders") + path.sep,
+        path.join(ROOT, "out", "shaders") + path.sep,
+      ].some((p) => abs.startsWith(p));
+      if (!allowed || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
         res.writeHead(404);
         res.end("Not found");
         return;

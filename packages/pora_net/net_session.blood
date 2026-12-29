@@ -3,11 +3,48 @@
 ///   2. **Visual Error Smoothing** (exponential offset decay -> zero snap/teleport artifacts)
 ///   3. **Server-Authoritative Lag Compensation** (hitbox rewind clamped at 200 ms anti-cheat cap)
 ///   4. **RFC-3550 Adaptive Jitter Buffer & Clock Time-Dilation Pacer** (`±2%` smooth rate nudge)
-///   5. **Play-With-Friends Room-Code Lobby & Simulated Impairment Channel** (RTT, jitter, loss, OOO)
+///   5. **8-Tick Redundant Wire-Efficient Input Bundling (`<= 52B`)** with ack-guided burst recovery
 namespace pora_net
 
-/// Compact 2-player co-op arena state used by `RollbackEngine` (zero-alloc, copyable, bit-deterministic).
+pub const WIRE_MSG_INPUT_BUNDLE: u8 = 1u8
+pub const REDUNDANT_WIRE_MAX_BYTES: u32 = 52u32 // 12B header + 8 * 5B frames <= 64B
+pub const MAX_PREDICTION_TICKS: u32 = 48u32
+
+/// Fixed-size deterministic plasma bolt inside `CoopState` (zero-alloc, Copy).
 @derive(Copy, Eq, Show)
+pub struct CoopBolt {
+    pub active: bool
+    pub owner: u8
+    pub x: f32
+    pub z: f32
+    pub vx: f32
+    pub vz: f32
+    pub life: f32
+}
+
+pub fn CoopBolt.empty() -> CoopBolt {
+    CoopBolt { active: false, owner: 0u8, x: 0.0f32, z: 0.0f32, vx: 0.0f32, vz: 0.0f32, life: 0.0f32 }
+}
+
+/// Fixed-size deterministic arena enemy drone inside `CoopState` (zero-alloc, Copy).
+@derive(Copy, Eq, Show)
+pub struct CoopDrone {
+    pub alive: bool
+    pub kind: u8 // 0 = swarm, 1 = elite
+    pub x: f32
+    pub z: f32
+    pub yaw: f32
+    pub hp: f32
+    pub flash: f32
+}
+
+pub fn CoopDrone.empty() -> CoopDrone {
+    CoopDrone { alive: false, kind: 0u8, x: 0.0f32, z: 0.0f32, yaw: 0.0f32, hp: 0.0f32, flash: 0.0f32 }
+}
+
+/// Full 2-player deterministic co-op combat state used by `RollbackPeer`
+/// (zero-alloc, stack-copyable via `.duplicate()`, bit-deterministic across Native & Browser WASM32).
+@derive(Eq, Show)
 pub struct CoopState {
     pub tick: u32
     pub p0_x: f32
@@ -18,32 +55,205 @@ pub struct CoopState {
     pub p1_z: f32
     pub p1_vx: f32
     pub p1_vz: f32
+    pub p0_yaw: f32
+    pub p0_hp: f32
+    pub p0_dash_cd: f32
+    pub p0_fire_cd: f32
+    pub p0_flash: f32
+    pub p1_yaw: f32
+    pub p1_hp: f32
+    pub p1_dash_cd: f32
+    pub p1_fire_cd: f32
+    pub p1_flash: f32
+    pub coop_score: u32
+    pub coop_kills: u32
+    pub rng_state: u64
+    pub bolts: [CoopBolt; 8]
+    pub drones: [CoopDrone; 16]
 }
 
-pub fn CoopState.initial() -> CoopState {
+@overflow(wrap)
+priv fn xorshift64(state: u64) -> u64 {
+    let x = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+priv fn rng_unit(state: u64) -> (u64, f32) {
+    let nxt = xorshift64(state)
+    let u = ((nxt >> 40u64) & 0xFF_FFFFu64).to_f32() / 16777216.0f32
+    (nxt, u)
+}
+
+priv fn spawn_drone_on_ring(rng_in: u64, slot: u32) -> (u64, CoopDrone) {
+    let (r1, u_ang) = rng_unit(rng_in)
+    let (r2, u_rad) = rng_unit(r1)
+    let (r3, u_kind) = rng_unit(r2)
+    let angle = (slot.to_f32() * 0.3926991f32) + u_ang * 0.55f32
+    let radius = 10.5f32 + u_rad * 7.5f32
+    let (sn, cs) = std.f32.sin_cos(angle)
+    let elite: u8 = if u_kind > 0.78f32 { 1u8 } else { 0u8 }
+    let d = CoopDrone {
+        alive: true,
+        kind: elite,
+        x: cs * radius,
+        z: sn * radius,
+        yaw: angle + std.f32.PI,
+        hp: if elite == 1u8 { 60.0f32 } else { 30.0f32 },
+        flash: 0.0f32,
+    }
+    (r3, d)
+}
+
+pub fn CoopState.initial_seeded(seed: u64) -> CoopState {
+    let eb = CoopBolt.empty()
+    let ed = CoopDrone.empty()
+    let drones: [CoopDrone; 16] = [ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed, ed]
+    let rs = if seed == 0u64 { 2026u64 } else { seed }
+    for i in 0..16u32 {
+        let (nr, d) = spawn_drone_on_ring(rs, i)
+        rs = nr
+        drones[i.to_u64()] = d
+    }
     CoopState {
         tick: 0u32,
         p0_x: -3.0f32, p0_z: 4.0f32, p0_vx: 0.0f32, p0_vz: 0.0f32,
         p1_x:  3.0f32, p1_z: 4.0f32, p1_vx: 0.0f32, p1_vz: 0.0f32,
+        p0_yaw: 0.0f32, p0_hp: 100.0f32, p0_dash_cd: 0.0f32, p0_fire_cd: 0.0f32, p0_flash: 0.0f32,
+        p1_yaw: 0.0f32, p1_hp: 100.0f32, p1_dash_cd: 0.0f32, p1_fire_cd: 0.0f32, p1_flash: 0.0f32,
+        coop_score: 0u32,
+        coop_kills: 0u32,
+        rng_state: rs,
+        bolts: [eb, eb, eb, eb, eb, eb, eb, eb],
+        drones,
     }
 }
 
-/// Deterministic 60 Hz 2-player movement & collision step (identical on all peers & server).
+pub fn CoopState.initial() -> CoopState {
+    CoopState.initial_seeded(2026u64)
+}
+
+/// Zero-alloc explicit value copy of `CoopState` (keeps large struct non-Copy for lint hygiene).
+pub fn CoopState.duplicate(s: CoopState) -> CoopState {
+    CoopState {
+        tick: s.tick,
+        p0_x: s.p0_x, p0_z: s.p0_z, p0_vx: s.p0_vx, p0_vz: s.p0_vz,
+        p1_x: s.p1_x, p1_z: s.p1_z, p1_vx: s.p1_vx, p1_vz: s.p1_vz,
+        p0_yaw: s.p0_yaw, p0_hp: s.p0_hp, p0_dash_cd: s.p0_dash_cd, p0_fire_cd: s.p0_fire_cd, p0_flash: s.p0_flash,
+        p1_yaw: s.p1_yaw, p1_hp: s.p1_hp, p1_dash_cd: s.p1_dash_cd, p1_fire_cd: s.p1_fire_cd, p1_flash: s.p1_flash,
+        coop_score: s.coop_score,
+        coop_kills: s.coop_kills,
+        rng_state: s.rng_state,
+        bolts: s.bolts,
+        drones: s.drones,
+    }
+}
+
+priv fn push_away_from_center_plinth(x: f32, z: f32, body_r: f32) -> (f32, f32) {
+    let min_d = 1.45f32 + body_r
+    let d2 = x * x + z * z
+    if d2 < min_d * min_d {
+        if d2 > 1.0e-5f32 {
+            let d = std.f32.sqrt(d2)
+            let s = min_d / d
+            return (x * s, z * s)
+        }
+        return (min_d, 0.0f32)
+    }
+    (x, z)
+}
+
+priv fn fire_coop_bolt(mut s: CoopState, owner: u8, px: f32, pz: f32, fallback_yaw: f32) {
+    // Find nearest living drone deterministically
+    let best_ix: u64 = 99u64
+    let best_d2 = 1.0e9f32
+    for i in 0..16u64 {
+        if !s.drones[i].alive { continue }
+        let dx = s.drones[i].x - px
+        let dz = s.drones[i].z - pz
+        let d2 = dx * dx + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_ix = i
+        }
+    }
+    let dir_x = std.f32.sin(fallback_yaw)
+    let dir_z = std.f32.cos(fallback_yaw)
+    if best_ix < 16u64 && best_d2 > 1.0e-4f32 {
+        let inv = 1.0f32 / std.f32.sqrt(best_d2)
+        dir_x = (s.drones[best_ix].x - px) * inv
+        dir_z = (s.drones[best_ix].z - pz) * inv
+    }
+
+    // Allocate free bolt slot (or overwrite oldest lowest-life slot)
+    let slot: u64 = 0u64
+    let min_life = 999.0f32
+    for bi in 0..8u64 {
+        if !s.bolts[bi].active {
+            slot = bi
+            break
+        }
+        if s.bolts[bi].life < min_life {
+            min_life = s.bolts[bi].life
+            slot = bi
+        }
+    }
+    s.bolts[slot] = CoopBolt {
+        active: true,
+        owner,
+        x: px + dir_x * 0.65f32,
+        z: pz + dir_z * 0.65f32,
+        vx: dir_x * 19.0f32,
+        vz: dir_z * 19.0f32,
+        life: 1.25f32,
+    }
+}
+
+/// Deterministic 60 Hz 2-player movement, combat & collision step (identical on all peers & server).
 pub fn CoopState.step(mut s: CoopState, in0: NetInputFrame, in1: NetInputFrame) {
     let dt = 1.0f32 / 60.0f32
     let blend = std.f32.min(1.0f32, dt * 14.0f32)
 
+    s.p0_dash_cd = std.f32.max(0.0f32, s.p0_dash_cd - dt)
+    s.p1_dash_cd = std.f32.max(0.0f32, s.p1_dash_cd - dt)
+    s.p0_fire_cd = std.f32.max(0.0f32, s.p0_fire_cd - dt)
+    s.p1_fire_cd = std.f32.max(0.0f32, s.p1_fire_cd - dt)
+    s.p0_flash = std.f32.max(0.0f32, s.p0_flash - dt * 4.5f32)
+    s.p1_flash = std.f32.max(0.0f32, s.p1_flash - dt * 4.5f32)
+
+    let dash0 = in0.dash() && s.p0_dash_cd <= 0.0f32
+    if dash0 { s.p0_dash_cd = 0.75f32 }
     let spd0 = if in0.dash() { 16.0f32 } else { 7.2f32 }
     s.p0_vx = std.f32.lerp(s.p0_vx, in0.move_x() * spd0, blend)
     s.p0_vz = std.f32.lerp(s.p0_vz, in0.move_z() * spd0, blend)
-    s.p0_x = std.f32.clamp(s.p0_x + s.p0_vx * dt, -20.0f32, 20.0f32)
-    s.p0_z = std.f32.clamp(s.p0_z + s.p0_vz * dt, -20.0f32, 20.0f32)
+    let (nx0, nz0) = push_away_from_center_plinth(
+        std.f32.clamp(s.p0_x + s.p0_vx * dt, -19.5f32, 19.5f32),
+        std.f32.clamp(s.p0_z + s.p0_vz * dt, -19.5f32, 19.5f32),
+        0.48f32,
+    )
+    s.p0_x = nx0
+    s.p0_z = nz0
+    if s.p0_vx * s.p0_vx + s.p0_vz * s.p0_vz > 0.04f32 {
+        s.p0_yaw = std.f32.atan2(s.p0_vx, s.p0_vz)
+    }
 
+    let dash1 = in1.dash() && s.p1_dash_cd <= 0.0f32
+    if dash1 { s.p1_dash_cd = 0.75f32 }
     let spd1 = if in1.dash() { 16.0f32 } else { 7.2f32 }
     s.p1_vx = std.f32.lerp(s.p1_vx, in1.move_x() * spd1, blend)
     s.p1_vz = std.f32.lerp(s.p1_vz, in1.move_z() * spd1, blend)
-    s.p1_x = std.f32.clamp(s.p1_x + s.p1_vx * dt, -20.0f32, 20.0f32)
-    s.p1_z = std.f32.clamp(s.p1_z + s.p1_vz * dt, -20.0f32, 20.0f32)
+    let (nx1, nz1) = push_away_from_center_plinth(
+        std.f32.clamp(s.p1_x + s.p1_vx * dt, -19.5f32, 19.5f32),
+        std.f32.clamp(s.p1_z + s.p1_vz * dt, -19.5f32, 19.5f32),
+        0.48f32,
+    )
+    s.p1_x = nx1
+    s.p1_z = nz1
+    if s.p1_vx * s.p1_vx + s.p1_vz * s.p1_vz > 0.04f32 {
+        s.p1_yaw = std.f32.atan2(s.p1_vx, s.p1_vz)
+    }
 
     // Symmetric player-player elastic separation (order-independent!)
     let dx = s.p1_x - s.p0_x
@@ -57,29 +267,254 @@ pub fn CoopState.step(mut s: CoopState, in0: NetInputFrame, in1: NetInputFrame) 
         s.p1_x = s.p1_x + dx * half_push
         s.p1_z = s.p1_z + dz * half_push
     }
+
+    // Co-op auto/button plasma fire (fires on BTN_FIRE or continuous combat cadence)
+    if ((in0.buttons & BTN_FIRE) != 0u8 || (s.tick % 24u32) == 6u32) && s.p0_fire_cd <= 0.0f32 {
+        fire_coop_bolt(mut s, 0u8, s.p0_x, s.p0_z, s.p0_yaw)
+        s.p0_fire_cd = 0.24f32
+    }
+    if ((in1.buttons & BTN_FIRE) != 0u8 || (s.tick % 24u32) == 18u32) && s.p1_fire_cd <= 0.0f32 {
+        fire_coop_bolt(mut s, 1u8, s.p1_x, s.p1_z, s.p1_yaw)
+        s.p1_fire_cd = 0.24f32
+    }
+
+    // Advance bolts & resolve bolt-vs-drone hits
+    for bi in 0..8u64 {
+        if !s.bolts[bi].active { continue }
+        s.bolts[bi].x = s.bolts[bi].x + s.bolts[bi].vx * dt
+        s.bolts[bi].z = s.bolts[bi].z + s.bolts[bi].vz * dt
+        s.bolts[bi].life = s.bolts[bi].life - dt
+        if s.bolts[bi].life <= 0.0f32 || std.f32.abs(s.bolts[bi].x) > 21.0f32 || std.f32.abs(s.bolts[bi].z) > 21.0f32 {
+            s.bolts[bi].active = false
+            continue
+        }
+        for di in 0..16u64 {
+            if !s.drones[di].alive { continue }
+            let hdx = s.drones[di].x - s.bolts[bi].x
+            let hdz = s.drones[di].z - s.bolts[bi].z
+            let hit_r = if s.drones[di].kind == 1u8 { 1.05f32 } else { 0.80f32 }
+            if hdx * hdx + hdz * hdz < hit_r * hit_r {
+                s.drones[di].hp = s.drones[di].hp - 30.0f32
+                s.drones[di].flash = 1.0f32
+                s.bolts[bi].active = false
+                if s.drones[di].hp <= 0.0f32 {
+                    s.coop_kills += 1u32
+                    s.coop_score += if s.drones[di].kind == 1u8 { 250u32 } else { 100u32 }
+                    let (nr, fresh) = spawn_drone_on_ring(s.rng_state, di.to_u32())
+                    s.rng_state = nr
+                    s.drones[di] = fresh
+                }
+                break
+            }
+        }
+    }
+
+    // Advance co-op swarm drones toward nearest player
+    for di in 0..16u64 {
+        if !s.drones[di].alive { continue }
+        s.drones[di].flash = std.f32.max(0.0f32, s.drones[di].flash - dt * 5.0f32)
+        let d0x = s.p0_x - s.drones[di].x
+        let d0z = s.p0_z - s.drones[di].z
+        let d0_sq = d0x * d0x + d0z * d0z
+        let d1x = s.p1_x - s.drones[di].x
+        let d1z = s.p1_z - s.drones[di].z
+        let d1_sq = d1x * d1x + d1z * d1z
+        let tx = if d0_sq <= d1_sq { d0x } else { d1x }
+        let tz = if d0_sq <= d1_sq { d0z } else { d1z }
+        let td2 = if d0_sq <= d1_sq { d0_sq } else { d1_sq }
+        if td2 > 1.0e-4f32 {
+            let inv = 1.0f32 / std.f32.sqrt(td2)
+            let dspd = if s.drones[di].kind == 1u8 { 2.4f32 } else { 3.3f32 }
+            let ndx = std.f32.clamp(s.drones[di].x + tx * inv * dspd * dt, -19.5f32, 19.5f32)
+            let ndz = std.f32.clamp(s.drones[di].z + tz * inv * dspd * dt, -19.5f32, 19.5f32)
+            let (rx, rz) = push_away_from_center_plinth(ndx, ndz, 0.45f32)
+            s.drones[di].x = rx
+            s.drones[di].z = rz
+            s.drones[di].yaw = std.f32.atan2(tx, tz)
+        }
+        if d0_sq < 0.72f32 {
+            s.p0_hp = std.f32.max(15.0f32, s.p0_hp - 6.0f32 * dt)
+            s.p0_flash = 0.65f32
+        }
+        if d1_sq < 0.72f32 {
+            s.p1_hp = std.f32.max(15.0f32, s.p1_hp - 6.0f32 * dt)
+            s.p1_flash = 0.65f32
+        }
+    }
+
     s.tick += 1u32
 }
 
+/// Extracts a frozen `CoopPlayerPose` contract struct for player `0` or `1`.
+pub fn CoopState.player_pose(s: CoopState, player_id: u8) -> CoopPlayerPose {
+    if player_id == 0u8 {
+        CoopPlayerPose {
+            player_id: 0u8,
+            alive: s.p0_hp > 0.0f32,
+            x: s.p0_x, z: s.p0_z, vx: s.p0_vx, vz: s.p0_vz,
+            yaw: s.p0_yaw, hp: s.p0_hp, dash_cd: s.p0_dash_cd, flash: s.p0_flash,
+        }
+    } else {
+        CoopPlayerPose {
+            player_id: 1u8,
+            alive: s.p1_hp > 0.0f32,
+            x: s.p1_x, z: s.p1_z, vx: s.p1_vx, vz: s.p1_vz,
+            yaw: s.p1_yaw, hp: s.p1_hp, dash_cd: s.p1_dash_cd, flash: s.p1_flash,
+        }
+    }
+}
+
+/// Packs current players + active drones into a `Vec<NetEntityPose>` for bit-packed delta snapshots.
+pub fn CoopState.to_entity_poses(s: CoopState, mut out: Vec<NetEntityPose>) {
+    out.clear()
+    out.push(NetEntityPose {
+        entity_id: 0u32, x: s.p0_x, y: 0.95f32, z: s.p0_z,
+        hp_q: std.f32.clamp(s.p0_hp, 0.0f32, 1000.0f32).to_u16(),
+        flags: if s.p0_flash > 0.05f32 { 3u16 } else { 1u16 },
+    })
+    out.push(NetEntityPose {
+        entity_id: 1u32, x: s.p1_x, y: 0.95f32, z: s.p1_z,
+        hp_q: std.f32.clamp(s.p1_hp, 0.0f32, 1000.0f32).to_u16(),
+        flags: if s.p1_flash > 0.05f32 { 3u16 } else { 1u16 },
+    })
+    for i in 0..16u32 {
+        let d = s.drones[i.to_u64()]
+        out.push(NetEntityPose {
+            entity_id: 10u32 + i, x: d.x, y: 0.7f32, z: d.z,
+            hp_q: std.f32.clamp(d.hp, 0.0f32, 1000.0f32).to_u16(),
+            flags: (if d.alive { 1u16 } else { 0u16 }) | (d.kind.to_u16() << 1u16),
+        })
+    }
+}
+
+/// Bit-exact 64-bit FNV-1a `WorldChecksum` over EVERY simulation field in `CoopState`.
 pub fn CoopState.checksum(s: CoopState) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325u64
     h = fnv1a_mix_u64(h, s.tick.to_u64())
-    h = fnv1a_mix_u64(h, s.p0_x.to_bits().to_u64())
-    h = fnv1a_mix_u64(h, s.p0_z.to_bits().to_u64())
-    h = fnv1a_mix_u64(h, s.p0_vx.to_bits().to_u64())
-    h = fnv1a_mix_u64(h, s.p0_vz.to_bits().to_u64())
-    h = fnv1a_mix_u64(h, s.p1_x.to_bits().to_u64())
-    h = fnv1a_mix_u64(h, s.p1_z.to_bits().to_u64())
-    h = fnv1a_mix_u64(h, s.p1_vx.to_bits().to_u64())
-    h = fnv1a_mix_u64(h, s.p1_vz.to_bits().to_u64())
+    h = s.player_pose(0u8).mix_checksum(h)
+    h = s.player_pose(1u8).mix_checksum(h)
+    h = fnv1a_mix_u64(h, s.p0_fire_cd.to_bits().to_u64())
+    h = fnv1a_mix_u64(h, s.p1_fire_cd.to_bits().to_u64())
+    h = fnv1a_mix_u64(h, s.coop_score.to_u64())
+    h = fnv1a_mix_u64(h, s.coop_kills.to_u64())
+    h = fnv1a_mix_u64(h, s.rng_state)
+    for bi in 0..8u64 {
+        let b = s.bolts[bi]
+        h = fnv1a_mix_u64(h, (if b.active { 1u64 } else { 0u64 }) | (b.owner.to_u64() << 1u64))
+        if b.active {
+            h = fnv1a_mix_u64(h, b.x.to_bits().to_u64())
+            h = fnv1a_mix_u64(h, b.z.to_bits().to_u64())
+            h = fnv1a_mix_u64(h, b.vx.to_bits().to_u64())
+            h = fnv1a_mix_u64(h, b.vz.to_bits().to_u64())
+            h = fnv1a_mix_u64(h, b.life.to_bits().to_u64())
+        }
+    }
+    for di in 0..16u64 {
+        let d = s.drones[di]
+        h = fnv1a_mix_u64(h, (if d.alive { 1u64 } else { 0u64 }) | (d.kind.to_u64() << 1u64))
+        if d.alive {
+            h = fnv1a_mix_u64(h, d.x.to_bits().to_u64())
+            h = fnv1a_mix_u64(h, d.z.to_bits().to_u64())
+            h = fnv1a_mix_u64(h, d.hp.to_bits().to_u64())
+        }
+    }
     h
 }
 
-/// Redundant sliding-window input bundle (last 6 ticks in 52 bytes = fits in 1 CPU cache line!).
-@derive(Copy)
+/// 8-tick redundant sliding-window input bundle (wire-encodes to `<= 52 bytes`, fits in 1 cache line!).
+@derive(Eq, Show)
 pub struct RedundantInputPacket {
     pub sender_player: u8
     pub count: u8
-    pub frames: [NetInputFrame; 6]
+    pub frames: [NetInputFrame; 8]
+}
+
+pub fn RedundantInputPacket.duplicate(p: RedundantInputPacket) -> RedundantInputPacket {
+    RedundantInputPacket { sender_player: p.sender_player, count: p.count, frames: p.frames }
+}
+
+pub fn RedundantInputPacket.empty(sender_player: u8) -> RedundantInputPacket {
+    let z = NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
+    RedundantInputPacket { sender_player, count: 0u8, frames: [z, z, z, z, z, z, z, z] }
+}
+
+priv fn write_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off + 0u64] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off + 0u64].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+/// Encodes an 8-tick `RedundantInputPacket` + `ack_tick` into `out` (`12 + 5 * count <= 52` bytes, 0 allocs).
+pub fn encode_redundant_packet(pkt: RedundantInputPacket, ack_tick: u32, mut out: [u8]) -> u32 {
+    let raw_cnt = std.num.min(pkt.count.to_u64(), COOP_REDUNDANT_WINDOW.to_u64())
+    if out.len() < 12u64 { return 0u32 }
+
+    // Find max tick across frames so every valid frame delta fits in 1 byte (`base_tick - tick <= 255`)
+    let base_tick: u32 = 0u32
+    for i in 0..raw_cnt {
+        if pkt.frames[i].tick > base_tick { base_tick = pkt.frames[i].tick }
+    }
+
+    let written: u64 = 0u64
+    let pos: u64 = 12u64
+    for i in 0..raw_cnt {
+        let f = pkt.frames[i]
+        let delta = base_tick - f.tick
+        if delta > 255u32 { continue }
+        if pos + 5u64 > out.len() { break }
+        out[pos + 0u64] = delta.to_u8()
+        out[pos + 1u64] = f.move_x_q.to_u8()
+        out[pos + 2u64] = f.move_z_q.to_u8()
+        out[pos + 3u64] = f.buttons
+        out[pos + 4u64] = f.subtick_frac
+        pos += 5u64
+        written += 1u64
+    }
+
+    out[0] = WIRE_MSG_INPUT_BUNDLE
+    out[1] = pkt.sender_player
+    out[2] = written.to_u8()
+    out[3] = 0u8
+    write_u32_le(mut out, 4u64, base_tick)
+    write_u32_le(mut out, 8u64, ack_tick)
+    pos.to_u32()
+}
+
+/// Decodes a wire-packed redundant input packet (`<= 52B`), returning `(RedundantInputPacket, ack_tick)`.
+pub fn decode_redundant_packet(data: [u8]) -> Option<(RedundantInputPacket, u32)> {
+    if data.len() < 12u64 || data[0] != WIRE_MSG_INPUT_BUNDLE { return .None }
+    let sender = data[1]
+    let cnt = data[2].to_u64()
+    if sender >= MAX_COOP_PLAYERS.to_u8() || cnt > COOP_REDUNDANT_WINDOW.to_u64() { return .None }
+    if data.len() < 12u64 + cnt * 5u64 { return .None }
+
+    let base_tick = read_u32_le(data, 4u64)
+    let ack_tick = read_u32_le(data, 8u64)
+    let pkt = RedundantInputPacket.empty(sender)
+    let valid: u64 = 0u64
+    for i in 0..cnt {
+        let off = 12u64 + i * 5u64
+        let delta = data[off + 0u64].to_u32()
+        if delta > base_tick { continue }
+        pkt.frames[valid] = NetInputFrame {
+            tick: base_tick - delta,
+            move_x_q: data[off + 1u64].to_i8(),
+            move_z_q: data[off + 2u64].to_i8(),
+            buttons: data[off + 3u64],
+            subtick_frac: data[off + 4u64],
+        }
+        valid += 1u64
+    }
+    pkt.count = valid.to_u8()
+    .Some((pkt, ack_tick))
 }
 
 /// Zero-alloc GGPO-grade Rollback + Client-Side Prediction + Visual Smoothing session.
@@ -87,10 +522,14 @@ pub struct RollbackPeer {
     pub local_player: u8
     pub current_tick: u32
     pub confirmed_tick: u32
+    pub remote_ack_tick: u32
     pub state: CoopState
-    /// Visual smoothing offset (damps smoothly to 0 on rollback -> zero snap artifacts!)
+    /// Remote-peer visual smoothing offset (damps smoothly to 0 on rollback -> zero snap artifacts!)
     pub smooth_err_x: f32
     pub smooth_err_z: f32
+    /// Local-peer visual smoothing offset (handles elastic separation nudges smoothly!)
+    pub local_smooth_err_x: f32
+    pub local_smooth_err_z: f32
     pub rollbacks_executed: u64
     pub max_rollback_depth: u32
     /// 64-tick ring buffers (pre-allocated once, 0 allocs per frame!)
@@ -102,17 +541,23 @@ pub struct RollbackPeer {
     pub p1_confirmed_tick: Vec<u32>
 }
 
-pub fn RollbackPeer.new(local_player: u8) -> RollbackPeer {
-    let init = CoopState.initial()
+pub fn RollbackPeer.new_seeded(local_player: u8, seed: u64) -> RollbackPeer {
+    let init = CoopState.initial_seeded(seed)
     let zero_in = NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
-    let ring = Vec.filled<CoopState>(64u64, init)
+    let ring = Vec.with_capacity<CoopState>(64u64)
+    for _ in 0..64u64 {
+        ring.push(init.duplicate())
+    }
     RollbackPeer {
         local_player,
         current_tick: 0u32,
         confirmed_tick: 0u32,
+        remote_ack_tick: 0u32,
         state: init,
         smooth_err_x: 0.0f32,
         smooth_err_z: 0.0f32,
+        local_smooth_err_x: 0.0f32,
+        local_smooth_err_z: 0.0f32,
         rollbacks_executed: 0u64,
         max_rollback_depth: 0u32,
         state_ring: ring,
@@ -121,6 +566,10 @@ pub fn RollbackPeer.new(local_player: u8) -> RollbackPeer {
         p0_confirmed_tick: Vec.filled<u32>(64u64, std.u32.MAX),
         p1_confirmed_tick: Vec.filled<u32>(64u64, std.u32.MAX),
     }
+}
+
+pub fn RollbackPeer.new(local_player: u8) -> RollbackPeer {
+    RollbackPeer.new_seeded(local_player, 2026u64)
 }
 
 priv fn ring_slot(tick: u32) -> u64 { (tick & 63u32).to_u64() }
@@ -137,11 +586,60 @@ priv fn advance_confirmed_frontier(mut peer: RollbackPeer) {
     }
 }
 
-/// Advances local simulation by 1 tick with 0 ms perceived input lag, returning a 6-tick redundant packet.
+pub fn RollbackPeer.prediction_depth(peer: RollbackPeer) -> u32 {
+    if peer.current_tick >= peer.confirmed_tick { peer.current_tick - peer.confirmed_tick } else { 0u32 }
+}
+
+pub fn RollbackPeer.can_predict(peer: RollbackPeer) -> bool {
+    peer.prediction_depth() < MAX_PREDICTION_TICKS
+}
+
+/// Packs an 8-tick redundant local input packet.
+/// Normally sends `[latest, latest-1, ..., latest-7]`; if the remote peer's `ack_tick` fell
+/// more than 7 ticks behind (burst packet drop!), sends 4 newest + 4 oldest unacked ticks
+/// so even prolonged packet bursts recover 100% cleanly within 52 bytes!
+pub fn RollbackPeer.pack_latest_packet(peer: RollbackPeer) -> RedundantInputPacket {
+    let pkt = RedundantInputPacket.empty(peer.local_player)
+    if peer.current_tick == 0u32 { return pkt }
+    let latest = peer.current_tick - 1u32
+    let oldest_valid = if peer.current_tick > MAX_PREDICTION_TICKS { peer.current_tick - MAX_PREDICTION_TICKS } else { 0u32 }
+
+    let cnt: u64 = 0u64
+    let need_recovery = peer.remote_ack_tick + COOP_REDUNDANT_WINDOW <= latest && peer.remote_ack_tick >= oldest_valid
+    let recent_n: u32 = if need_recovery { 4u32 } else { COOP_REDUNDANT_WINDOW }
+
+    let back: u32 = 0u32
+    while back < recent_n && back <= latest && cnt < COOP_REDUNDANT_WINDOW.to_u64() {
+        let rt = latest - back
+        let rslot = ring_slot(rt)
+        pkt.frames[cnt] = if peer.local_player == 0u8 { peer.p0_inputs[rslot] } else { peer.p1_inputs[rslot] }
+        cnt += 1u64
+        back += 1u32
+    }
+
+    if need_recovery {
+        let rec_start = peer.remote_ack_tick
+        let k: u32 = 0u32
+        while k < 4u32 && cnt < COOP_REDUNDANT_WINDOW.to_u64() {
+            let rt = rec_start + k
+            if rt + recent_n <= latest {
+                let rslot = ring_slot(rt)
+                pkt.frames[cnt] = if peer.local_player == 0u8 { peer.p0_inputs[rslot] } else { peer.p1_inputs[rslot] }
+                cnt += 1u64
+            }
+            k += 1u32
+        }
+    }
+
+    pkt.count = cnt.to_u8()
+    pkt
+}
+
+/// Advances local simulation by 1 tick with 0 ms perceived input lag, returning an 8-tick redundant packet.
 pub fn RollbackPeer.advance_local_tick(mut peer: RollbackPeer, local_in: NetInputFrame) -> RedundantInputPacket {
     let t = peer.current_tick
     let slot = ring_slot(t)
-    peer.state_ring[slot] = peer.state
+    peer.state_ring[slot] = peer.state.duplicate()
 
     let zero_in = NetInputFrame { tick: t, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
     if peer.local_player == 0u8 {
@@ -179,33 +677,23 @@ pub fn RollbackPeer.advance_local_tick(mut peer: RollbackPeer, local_in: NetInpu
     peer.current_tick = t + 1u32
     advance_confirmed_frontier(mut peer)
 
-    // Decay visual smoothing offset smoothly (~80ms half-life -> zero snapping!)
+    // Decay visual smoothing offsets smoothly (~80ms half-life -> zero snapping!)
     peer.smooth_err_x = peer.smooth_err_x * 0.82f32
     peer.smooth_err_z = peer.smooth_err_z * 0.82f32
+    peer.local_smooth_err_x = peer.local_smooth_err_x * 0.82f32
+    peer.local_smooth_err_z = peer.local_smooth_err_z * 0.82f32
 
-    // Pack redundant 6-tick sliding window of local inputs for packet-loss immunity
-    let z = NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
-    let arr: [NetInputFrame; 6] = [z, z, z, z, z, z]
-    let cnt: u8 = 0u8
-    let back: u32 = 0u32
-    while back < 6u32 && back <= t {
-        let rt = t - back
-        let rslot = ring_slot(rt)
-        arr[back.to_u64()] = if peer.local_player == 0u8 { peer.p0_inputs[rslot] } else { peer.p1_inputs[rslot] }
-        cnt += 1u8
-        back += 1u32
-    }
-    RedundantInputPacket { sender_player: peer.local_player, count: cnt, frames: arr }
+    peer.pack_latest_packet()
 }
 
 /// Applies an incoming redundant remote input packet; silently rolls back & re-simulates on misprediction!
 pub fn RollbackPeer.receive_remote_packet(mut peer: RollbackPeer, pkt: RedundantInputPacket) {
     if pkt.sender_player == peer.local_player || pkt.sender_player > 1u8 { return }
-    let count = std.num.min(pkt.count.to_u64(), 6u64)
+    let count = std.num.min(pkt.count.to_u64(), COOP_REDUNDANT_WINDOW.to_u64())
 
     // Strict non-aliasing window inside 64-slot ring: 48 ticks back + 12 ticks ahead = 60 < 64
     let earliest_dirty = std.u32.MAX
-    let min_keep = if peer.current_tick > 48u32 { peer.current_tick - 48u32 } else { 0u32 }
+    let min_keep = if peer.current_tick > MAX_PREDICTION_TICKS { peer.current_tick - MAX_PREDICTION_TICKS } else { 0u32 }
     let max_keep = peer.current_tick + 12u32
 
     for i in 0..count {
@@ -237,14 +725,16 @@ pub fn RollbackPeer.receive_remote_packet(mut peer: RollbackPeer, pkt: Redundant
 
     // Silent deterministic rollback & re-simulation to `current_tick` + visual error smoothing!
     if earliest_dirty < peer.current_tick {
-        let pre_x = if peer.local_player == 0u8 { peer.state.p1_x } else { peer.state.p0_x }
-        let pre_z = if peer.local_player == 0u8 { peer.state.p1_z } else { peer.state.p0_z }
+        let pre_rem_x = if peer.local_player == 0u8 { peer.state.p1_x } else { peer.state.p0_x }
+        let pre_rem_z = if peer.local_player == 0u8 { peer.state.p1_z } else { peer.state.p0_z }
+        let pre_loc_x = if peer.local_player == 0u8 { peer.state.p0_x } else { peer.state.p1_x }
+        let pre_loc_z = if peer.local_player == 0u8 { peer.state.p0_z } else { peer.state.p1_z }
 
         let depth = peer.current_tick - earliest_dirty
         if depth > peer.max_rollback_depth { peer.max_rollback_depth = depth }
         peer.rollbacks_executed += 1u64
 
-        let sim = peer.state_ring[ring_slot(earliest_dirty)]
+        let sim = peer.state_ring[ring_slot(earliest_dirty)].duplicate()
         let rt = earliest_dirty
         while rt < peer.current_tick {
             let sl = ring_slot(rt)
@@ -270,27 +760,88 @@ pub fn RollbackPeer.receive_remote_packet(mut peer: RollbackPeer, pkt: Redundant
                     peer.p0_inputs[sl] = NetInputFrame { tick: 0u32, move_x_q: 0i8, move_z_q: 0i8, buttons: 0u8, subtick_frac: 0u8 }
                 }
             }
-            peer.state_ring[sl] = sim
+            peer.state_ring[sl] = sim.duplicate()
             sim.step(peer.p0_inputs[sl], peer.p1_inputs[sl])
             rt += 1u32
         }
-        peer.state = sim
+        peer.state = move sim
 
-        let post_x = if peer.local_player == 0u8 { peer.state.p1_x } else { peer.state.p0_x }
-        let post_z = if peer.local_player == 0u8 { peer.state.p1_z } else { peer.state.p0_z }
-        peer.smooth_err_x = peer.smooth_err_x + (pre_x - post_x)
-        peer.smooth_err_z = peer.smooth_err_z + (pre_z - post_z)
+        let post_rem_x = if peer.local_player == 0u8 { peer.state.p1_x } else { peer.state.p0_x }
+        let post_rem_z = if peer.local_player == 0u8 { peer.state.p1_z } else { peer.state.p0_z }
+        let post_loc_x = if peer.local_player == 0u8 { peer.state.p0_x } else { peer.state.p1_x }
+        let post_loc_z = if peer.local_player == 0u8 { peer.state.p0_z } else { peer.state.p1_z }
+        peer.smooth_err_x = std.f32.clamp(peer.smooth_err_x + (pre_rem_x - post_rem_x), -2.5f32, 2.5f32)
+        peer.smooth_err_z = std.f32.clamp(peer.smooth_err_z + (pre_rem_z - post_rem_z), -2.5f32, 2.5f32)
+        peer.local_smooth_err_x = std.f32.clamp(peer.local_smooth_err_x + (pre_loc_x - post_loc_x), -2.5f32, 2.5f32)
+        peer.local_smooth_err_z = std.f32.clamp(peer.local_smooth_err_z + (pre_loc_z - post_loc_z), -2.5f32, 2.5f32)
     }
 
     advance_confirmed_frontier(mut peer)
 }
 
+/// Applies an incoming redundant packet AND tracks the remote peer's acknowledged tick for burst recovery.
+pub fn RollbackPeer.receive_remote_packet_with_ack(
+    mut peer: RollbackPeer,
+    pkt: RedundantInputPacket,
+    remote_ack_tick: u32,
+) {
+    if pkt.sender_player != peer.local_player && pkt.sender_player <= 1u8 {
+        if remote_ack_tick > peer.remote_ack_tick && remote_ack_tick <= peer.current_tick {
+            peer.remote_ack_tick = remote_ack_tick
+        }
+    }
+    peer.receive_remote_packet(pkt)
+}
+
+/// Returns the deterministic state at `tick` if still resident inside the 64-tick ring.
+pub fn RollbackPeer.state_at_tick(peer: RollbackPeer, tick: u32) -> Option<CoopState> {
+    if tick == peer.current_tick { return .Some(peer.state.duplicate()) }
+    if tick > peer.current_tick { return .None }
+    if peer.current_tick - tick >= 64u32 { return .None }
+    if peer.state_ring[ring_slot(tick)].tick == tick {
+        .Some(peer.state_ring[ring_slot(tick)].duplicate())
+    } else {
+        .None
+    }
+}
+
 /// Returns the confirmed deterministic world state at `peer.confirmed_tick` for zero-desync checksum audits.
 pub fn RollbackPeer.confirmed_state(peer: RollbackPeer) -> CoopState {
     if peer.confirmed_tick == peer.current_tick {
-        return peer.state
+        return peer.state.duplicate()
     }
-    peer.state_ring[ring_slot(peer.confirmed_tick)]
+    if peer.current_tick >= peer.confirmed_tick && (peer.current_tick - peer.confirmed_tick) < 64u32 {
+        if peer.state_ring[ring_slot(peer.confirmed_tick)].tick == peer.confirmed_tick {
+            return peer.state_ring[ring_slot(peer.confirmed_tick)].duplicate()
+        }
+    }
+    peer.state.duplicate()
+}
+
+/// Builds a frozen `CoopNetMetrics` snapshot with exact 64-bit confirmed `WorldChecksum`.
+pub fn RollbackPeer.metrics(
+    peer: RollbackPeer,
+    transport: TransportKind,
+    connected_peers: u32,
+    rtt_ms: f32,
+    jitter_ms: f32,
+    loss_pct: f32,
+) -> CoopNetMetrics {
+    let m = CoopNetMetrics {
+        transport,
+        connected_peers,
+        local_tick: peer.current_tick,
+        confirmed_tick: peer.confirmed_tick,
+        rollback_count: peer.rollbacks_executed,
+        max_rollback_depth: peer.max_rollback_depth,
+        rtt_ms,
+        jitter_ms,
+        loss_pct,
+        checksum_lo: 0u32,
+        checksum_hi: 0u32,
+    }
+    m.set_checksum(peer.confirmed_state().checksum())
+    m
 }
 
 // -----------------------------------------------------------------------------
@@ -379,16 +930,8 @@ pub fn AdaptiveJitterPacer.on_packet(mut jp: AdaptiveJitterPacer, rtt_ms: f32, t
 }
 
 // -----------------------------------------------------------------------------
-// Deterministic Play-With-Friends Room Code Generator & Harsh Network Simulator
+// Deterministic Play-With-Friends Room Code Generator
 // -----------------------------------------------------------------------------
 pub fn make_friend_room_code(seed: u64) -> str {
-    let alphabet: [u8] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    let rng = pora_math.Rng.new(seed)
-    let out = std.bytes.Bytes.with_capacity(9u64)
-    for i in 0..8u64 {
-        if i == 4u64 { out.push_byte(45u8) } // '-'
-        let ix = rng.next_u64() % alphabet.len()
-        out.push_byte(alphabet[ix])
-    }
-    try { out.to_str()? } catch { std.Malformed { .. } => "PORA-2026" }
+    RoomCode.generate(seed).to_str()
 }
