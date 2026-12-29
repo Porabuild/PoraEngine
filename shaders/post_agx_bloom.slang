@@ -88,12 +88,16 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     float gl = length(gn);
     float3 N = (gl > 1e-6) ? (gn / gl) : float3(0.0, 1.0, 0.0);
     if (dot(N, u.camera_pos_time.xyz - P) < 0.0) N = -N;
-    // Restrict screen-space depth-derivative SSR to upward-facing planar surfaces (mirror water, wet puddles,
-    // inlaid rims); Wave 6/9 RT reflections handle glossy vertical/organic curves cleanly!
-    float horiz_fade = smoothstep(0.45, 0.82, N.y);
+    // Restrict screen-space depth-derivative SSR strictly to flat upward-facing planar surfaces
+    // (wet rain puddles & mirror water) and snap their normal to exact (0, 1, 0) so 1-ULP
+    // finite-difference depth gradients cannot diverge SSR rays across Metal/Vulkan/DX12/WebGPU.
+    float horiz_fade = smoothstep(0.86, 0.96, N.y);
     if (horiz_fade <= 0.001) {
         bloom_out.Store(tid.xy, float4(0.0, 0.0, 0.0, 0.0));
         return;
+    }
+    if (N.y > 0.88) {
+        N = float3(0.0, 1.0, 0.0);
     }
 
     float3 V = normalize(u.camera_pos_time.xyz - P);
@@ -162,7 +166,7 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     float3 hit_col = min(hdr_scene.SampleLevel(linear_clamp, hit_uv, 0.0).rgb, float3(7.5, 7.5, 7.5));
     float2 edge = min(hit_uv, float2(1.0, 1.0) - hit_uv);
     float edge_fade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
-    float dist_fade = 1.0 - smoothstep(18.0, 64.0, t_cur);
+    float dist_fade = 1.0 - smoothstep(12.0, 28.0, t_cur);
     float fresnel = 0.14 + 0.86 * pow(1.0 - max(dot(N, V), 0.0), 3.6);
     float conf = saturate(ssr_mask * edge_fade * dist_fade * fresnel * horiz_fade);
 

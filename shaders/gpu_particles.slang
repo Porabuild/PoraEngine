@@ -78,8 +78,8 @@ ParticleGpu spawn_particle(uint pid, uint seed_in, ParticleEmitterGpu em, bool p
         // Kind 0 (Ember): crisp bright incandescent brazier ember sparks
         v0 = float3(cos(v_ang) * h_spd, spd * (0.75 + 0.50 * rand01(seed)), sin(v_ang) * h_spd);
         float heat = rand01(seed);
-        col = lerp(float3(4.2, 1.05, 0.12), float3(6.0, 3.0, 0.65), heat);
-        size_m = 0.010 + 0.010 * rand01(seed);
+        col = lerp(float3(3.4, 0.92, 0.10), float3(4.8, 2.2, 0.42), heat);
+        size_m = 0.018 + 0.014 * rand01(seed);
         life = 1.1 + 1.5 * rand01(seed);
         accel = wind * 0.38 + float3(0.0, 0.28, 0.0);
     } else if (kind == 1u) {
@@ -249,7 +249,12 @@ ParticleVSOut particle_vs(uint vid : SV_VertexID) {
     float3 axis_up = (vel_aligned && v_len > 0.2) ? normalize(v_dir - to_cam * dot(v_dir, to_cam)) : cam_up;
     float3 axis_right = normalize(cross(axis_up, to_cam));
 
-    float scale = size_m * (0.65 + 0.55 * (1.0 - age_n));
+    float orig_scale = size_m * (0.65 + 0.55 * (1.0 - age_n));
+    float vp_h = max(u.viewport_counts.y, 1.0);
+    float dist_cam = length(cam_pos - wpos);
+    float min_scale = (1.55 / vp_h) * dist_cam;
+    float scale = max(orig_scale, min_scale);
+    float aa_energy = (orig_scale < min_scale) ? saturate((orig_scale / scale) * (orig_scale / scale) * 1.35) : 1.0;
     float3 vert_world = wpos + axis_right * (corner.x * scale) + axis_up * (corner.y * scale * stretch);
 
     ParticleVSOut o;
@@ -264,7 +269,7 @@ ParticleVSOut particle_vs(uint vid : SV_VertexID) {
     o.clip_pos = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(vert_world, 1.0));
     o.quad_uv = corner;
     o.hdr_col = p.color_size.rgb;
-    o.alpha_kind = fade;
+    o.alpha_kind = fade * aa_energy;
     return o;
 }
 
