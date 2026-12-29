@@ -91,6 +91,14 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     if (abs(P.y) < 0.14 && N.y > 0.80) {
         N = float3(0.0, 1.0, 0.0);
     }
+    // Restrict screen-space depth-derivative SSR to upward-facing planar surfaces (wet puddles,
+    // inlaid bronze rings, dais steps); Wave 6 RT reflections (t10) handle glossy vertical fins/bevels
+    // cleanly without depth-derivative self-hits or 1-ULP cross-GPU ray divergence.
+    float horiz_fade = smoothstep(0.45, 0.82, N.y);
+    if (horiz_fade <= 0.001) {
+        bloom_out.Store(tid.xy, float4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
 
     float3 V = normalize(u.camera_pos_time.xyz - P);
     float3 R = reflect(-V, N);
@@ -160,7 +168,7 @@ void ssr_trace_cs(uint3 tid : SV_DispatchThreadID) {
     float edge_fade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
     float dist_fade = 1.0 - smoothstep(10.0, 22.0, t_cur);
     float fresnel = 0.14 + 0.86 * pow(1.0 - max(dot(N, V), 0.0), 3.6);
-    float conf = saturate(ssr_mask * edge_fade * dist_fade * fresnel);
+    float conf = saturate(ssr_mask * edge_fade * dist_fade * fresnel * horiz_fade);
 
     bloom_out.Store(tid.xy, float4(hit_col, conf));
 }
