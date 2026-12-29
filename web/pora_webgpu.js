@@ -9,11 +9,21 @@ import {
 } from "./net_client.js";
 
 const MAX_MESH_ASSETS = 64;
-const MAX_INSTANCES = 4096;
+const W10_PCG_GRID_DIM = 24;
+const W10_PCG_MAX_INSTANCES = W10_PCG_GRID_DIM * W10_PCG_GRID_DIM; // 576 fixed slots
+const MAX_INSTANCES = 4096 + W10_PCG_MAX_INSTANCES;
 const MAX_LIGHTS = 1024;
 const UNIFORM_FLOATS = 100;
 const UNIFORM_BYTES = 400;
 const FIXED_DT = 1.0 / 60.0;
+// PoE2-style ~55° top-down isometric camera constants (mirrored from packages/pora_rhi/rhi.blood)
+const W10_CAM_OFFSET_Y = 16.8;
+const W10_CAM_OFFSET_Z = 11.8;
+const W10_CAM_TARGET_Y = 0.85;
+const W10_CAM_FOV_RAD = 0.60;
+const W10_VSM_ORTHO_HALF = 20.0;
+const RPG_CMD_REROLL_SEED = 8;
+const W10_BIOME_NAMES = ["ashen_highlands", "sunken_mire", "obsidian_catacombs"];
 const PORA_FLAG_MEGA_GEOM = 1;
 const PORA_FLAG_VSM = 2;
 const PORA_FLAG_RESTIR = 4;
@@ -31,6 +41,7 @@ const PORA_FLAG_COMPETITIVE_ESPORTS = 8192;
 const PORA_FLAG_NANITE_VISBUF = 16384;
 const PORA_FLAG_NB_SVT = 32768;
 const PORA_FLAG_TSR_MOTION = 65536;
+const PORA_FLAG_GPU_PCG = 131072;
 const MAX_GPU_PARTICLES = 4096;
 const MAX_PARTICLE_EMITTERS = 16;
 const MAX_SKIN_BONES = 4096;
@@ -62,7 +73,7 @@ function formatHex64(lo, hi) {
 }
 
 const HUD_ROOT_IDS = [
-  "hud-top-left", "hud-top-right", "boss-hp-bar", "minimap-wrap", "engine-lab-panel",
+  "hud-top-left", "party-frames", "hud-top-right", "boss-hp-bar", "minimap-wrap", "engine-lab-panel",
   "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls",
   "weapon-toggle", "telemetry-strip", "controls", "coop-panel",
 ];
@@ -665,6 +676,19 @@ function uploadPpakAssets(device, ppakBuf) {
   const capeVertOff = nMeshes > W9_MESH_CAPE_ID ? descsU32[W9_MESH_CAPE_ID * 8] : 0;
   const folVertOff = nMeshes > W9_MESH_GRASS_ID ? descsU32[W9_MESH_GRASS_ID * 8] : 0;
 
+  const terrainBaseVerts = [];
+  for (let m = 0; m < Math.min(3, nMeshes); m++) {
+    const r = ranges[m];
+    const byteStart = r.firstVertex * 32;
+    const byteLen = r.vertexCount * 32;
+    terrainBaseVerts.push({
+      meshId: m,
+      byteStart,
+      vertexCount: r.vertexCount,
+      floats: new Float32Array(vertsBytes.slice(byteStart, byteStart + byteLen).buffer),
+    });
+  }
+
   const meshPool = {
     vBuf, idxBuf, meshDescBuf, clusterBuf, skinWeightBuf, skinWeightCount: nVerts,
     naniteClusterBuf, nanitePackedTriBuf,
@@ -673,6 +697,7 @@ function uploadPpakAssets(device, ppakBuf) {
     naniteClusterStride,
     capeVertOff,
     folVertOff,
+    terrainBaseVerts,
     ranges, meshCount: nMeshes, vertexCount: nVerts, indexCount: nIdxs, clusterCount: nClusters,
   };
 
@@ -754,6 +779,7 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
     let hasParticlesShader = false;
     let hasRtSdfShader = false;
     let v8Ready = false;
+    let hasPcgScatter = false;
     try {
       const probe = await fetch("/api/shaders");
       if (probe.ok) {
@@ -762,12 +788,13 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
         hasParticlesShader = Boolean(info && info.hasParticles);
         hasRtSdfShader = Boolean(info && info.hasRtSdf);
         v8Ready = Boolean(info && info.v8Ready);
+        hasPcgScatter = Boolean(info && info.hasPcgScatter);
       }
     } catch {}
     if (v4Ready) {
       const [
         megaWgsl, vsmWgsl, hizWgsl, arenaWgsl, giWgsl, postWgsl, particleWgsl, rtSdfWgsl,
-        naniteCullWgsl, naniteRasterWgsl, naniteShadeWgsl, naniteTsrWgsl,
+        naniteCullWgsl, naniteRasterWgsl, naniteShadeWgsl, naniteTsrWgsl, pcgScatterWgsl,
       ] = await Promise.all([
         fetchTextIfOk("../out/shaders/mega_geometry.slang.wgsl"),
         fetchTextIfOk("../out/shaders/vsm_shadow.slang.wgsl"),
@@ -781,11 +808,12 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
         v8Ready ? fetchTextIfOk("../out/shaders/nanite_raster.slang.wgsl") : Promise.resolve(null),
         v8Ready ? fetchTextIfOk("../out/shaders/nanite_shade.slang.wgsl") : Promise.resolve(null),
         v8Ready ? fetchTextIfOk("../out/shaders/nanite_tsr.slang.wgsl") : Promise.resolve(null),
+        hasPcgScatter ? fetchTextIfOk("../out/shaders/pcg_scatter.slang.wgsl") : Promise.resolve(null),
       ]);
       if (megaWgsl && vsmWgsl && hizWgsl && arenaWgsl && giWgsl && postWgsl) {
         v4Shaders = {
           megaWgsl, vsmWgsl, hizWgsl, arenaWgsl, giWgsl, postWgsl, particleWgsl, rtSdfWgsl,
-          naniteCullWgsl, naniteRasterWgsl, naniteShadeWgsl, naniteTsrWgsl,
+          naniteCullWgsl, naniteRasterWgsl, naniteShadeWgsl, naniteTsrWgsl, pcgScatterWgsl,
         };
       }
     }
@@ -1256,6 +1284,10 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
       let naniteVisMergeBgl = null, naniteVisMergePso = null;
       let naniteShadeBgl = null, naniteShadePso = null;
       let naniteTsrBgl = null, naniteTsrPso = null;
+      let pcgScatterUniformBuf = null, pcgScatterBgl = null, pcgScatterPso = null, pcgScatterBg = null;
+      let nanitePcgCullUniformBuf = null, nanitePcgCullBg = null;
+      let hasPcgScatterPipeline = false;
+      let lastPcgActive = false;
       let fallbackNbBlocksBuf = null, fallbackNbWeightsUboBuf = null;
       const prevInstScratch = new Float32Array(MAX_INSTANCES * 8);
       let hasPrevInst = false;
@@ -1305,6 +1337,41 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             layout: device.createPipelineLayout({ bindGroupLayouts: [naniteCullBgl] }),
             compute: { module: nCullMod, entryPoint: "nanite_cull_cs" },
           });
+
+          // Pass N-1: Optional Wave 10 GPU-driven procedural scatter (4/8 storage buffers, fixed 24x24 = 576 slots)
+          if (v4Shaders.pcgScatterWgsl) {
+            try {
+              const pcgMod = device.createShaderModule({ code: v4Shaders.pcgScatterWgsl });
+              pcgScatterUniformBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+              nanitePcgCullUniformBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+              pcgScatterBgl = device.createBindGroupLayout({
+                entries: [
+                  { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+                  { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+                  { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+                  { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+                  { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+                ],
+              });
+              pcgScatterPso = device.createComputePipeline({
+                layout: device.createPipelineLayout({ bindGroupLayouts: [pcgScatterBgl] }),
+                compute: { module: pcgMod, entryPoint: "pcg_scatter_cs" },
+              });
+              pcgScatterBg = device.createBindGroup({
+                layout: pcgScatterBgl,
+                entries: [
+                  { binding: 0, resource: { buffer: pcgScatterUniformBuf } },
+                  { binding: 1, resource: { buffer: naniteInstBuf } },
+                  { binding: 2, resource: { buffer: nanitePrevInstBuf } },
+                  { binding: 3, resource: { buffer: meshPool.meshDescBuf } },
+                  { binding: 4, resource: { buffer: countersAndArgsBuf } },
+                ],
+              });
+              hasPcgScatterPipeline = true;
+            } catch (pcgErr) {
+              console.warn("Wave 10 pcg_scatter pipeline disabled (ABI mismatch pending WS-10B merge):", pcgErr);
+            }
+          }
 
           // Pass N0b: nanite_skin_verts_cs (7/8 storage buffers; dispatchIndirect @ offset 20)
           naniteSkinBgl = device.createBindGroupLayout({
@@ -1529,11 +1596,13 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
         hasNaniteVisbuf: hasWave8Pipeline,
         hasNbSvt: Boolean(svtAtlas?.nbSvtBlocksBuf),
         hasTsrMotion: hasWave8Pipeline,
+        hasGpuPcg: hasPcgScatterPipeline,
         nbSvtVramKb: svtAtlas?.nbSvtVramKb || 0,
         rtMode: hasRtSdfPass ? 1 : 0,
         get lastCompetitiveMode() { return lastCompetitiveMode; },
         get lastRenderFlags() { return lastRenderFlags; },
         get lastNaniteActive() { return lastNaniteActive; },
+        get lastPcgActive() { return lastPcgActive; },
         uniformBuf,
         instBuf,
         lightBuf,
@@ -1846,6 +1915,22 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
                 { binding: 8, resource: { buffer: countersAndArgsBuf } },
               ],
             });
+            if (hasPcgScatterPipeline && nanitePcgCullUniformBuf) {
+              nanitePcgCullBg = device.createBindGroup({
+                layout: naniteCullBgl,
+                entries: [
+                  { binding: 0, resource: { buffer: uniformBuf } },
+                  { binding: 1, resource: { buffer: nanitePcgCullUniformBuf } },
+                  { binding: 2, resource: mergedDepthTex.createView() },
+                  { binding: 3, resource: { buffer: naniteInstBuf } },
+                  { binding: 4, resource: { buffer: meshPool.meshDescBuf } },
+                  { binding: 5, resource: { buffer: meshPool.naniteClusterBuf } },
+                  { binding: 6, resource: { buffer: visTasksBuf } },
+                  { binding: 7, resource: { buffer: queuesPackedBuf } },
+                  { binding: 8, resource: { buffer: countersAndArgsBuf } },
+                ],
+              });
+            }
             naniteSwClearBg = device.createBindGroup({
               layout: naniteSwClearBgl,
               entries: [
@@ -2017,9 +2102,11 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
           const isCompetitive = ((zInt >>> 2) & 1) !== 0;
           const useNaniteV8 = hasWave8Pipeline && !isCompetitive
             && meshPool.naniteClusterCount > 0 && Boolean(svtAtlas?.nbSvtBlocksBuf);
+          const useGpuPcg = useNaniteV8 && hasPcgScatterPipeline;
+          lastPcgActive = useGpuPcg;
 
-          // Stamp exact active Wave 4..8 render_flags matching Metal 4 / Vulkan 1.4 / DX12
-          // UltraAAA without cooked Nanite DAG remains 100% bit-identical to Wave 6 (preserving boxes=[] parity!).
+          // Stamp exact active Wave 4..10 render_flags matching Metal 4 / Vulkan 1.4 / DX12
+          // (253855 HW / 249759 SW when GPU PCG is active; 122783 / 118687 before pcg_scatter.slang.wgsl is emitted).
           const activeFlags = isCompetitive
             ? (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_HDR_POST
               | (svtAtlas?.atlasTex ? PORA_FLAG_SVT_ATLAS : 0)
@@ -2034,7 +2121,8 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
               | (hasSsrPass ? PORA_FLAG_SSR : 0)
               | (hasArenaSkinSlots ? PORA_FLAG_GPU_SKINNING : 0)
               | (hasRtSdfPass ? PORA_FLAG_RT_SHADOWS_REFL : 0)
-              | (useNaniteV8 ? (PORA_FLAG_NANITE_VISBUF | PORA_FLAG_NB_SVT | PORA_FLAG_TSR_MOTION) : 0));
+              | (useNaniteV8 ? (PORA_FLAG_NANITE_VISBUF | PORA_FLAG_NB_SVT | PORA_FLAG_TSR_MOTION) : 0)
+              | (useGpuPcg ? PORA_FLAG_GPU_PCG : 0));
           lastCompetitiveMode = isCompetitive;
           lastRenderFlags = activeFlags;
           lastNaniteActive = useNaniteV8;
@@ -2197,12 +2285,55 @@ async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wan
             enc.clearBuffer(countersAndArgsBuf, 0, NANITE_COUNTERS_UINTS * 4);
             enc.clearBuffer(naniteIndirectArgsBuf, 0, 40);
 
-            // Pass N0a: Nanite Continuous DAG Cut Cull -> copy indirect args [5..14] -> Pass N0b: Pre-Skinning
+            // Pass N-1 (Wave 10): Fixed-slot 24x24 GPU PCG scatter (writes [nInst..nInst+576))
+            if (useGpuPcg && pcgScatterPso && pcgScatterBg && pcgScatterUniformBuf) {
+              const cellSize = 4.0;
+              const snapX = Math.floor(uCopy[32] / cellSize) * cellSize;
+              const snapZ = Math.floor(uCopy[34] / cellSize) * cellSize;
+              const pcgBiome = Number(globalThis.__PORA_ACTIVE_BIOME_ID || 0);
+              const pcgSeedLo = (globalThis.__PORA_ACTIVE_SEED_LO || 2026) >>> 0;
+              const pcgWater = pcgBiome === 1 ? 0.0 : pcgBiome === 2 ? -0.35 : -1.65;
+              const pcgBuf = new ArrayBuffer(64);
+              const pf = new Float32Array(pcgBuf);
+              const pu = new Uint32Array(pcgBuf);
+              pf[0] = snapX; pf[1] = snapZ; pf[2] = cellSize; pf[3] = pcgSeedLo & 0xFFFF;
+              pf[4] = pcgBiome; pf[5] = pcgWater; pf[6] = 0.72; pf[7] = 0.78;
+              pu[8] = W10_PCG_GRID_DIM; pu[9] = nInst; pu[10] = pcgSeedLo; pu[11] = 0;
+              pu[12] = 20; pu[13] = 17; pu[14] = 22; pu[15] = 0;
+              device.queue.writeBuffer(pcgScatterUniformBuf, 0, pcgBuf);
+
+              const cPcg = enc.beginComputePass();
+              cPcg.setPipeline(pcgScatterPso);
+              cPcg.setBindGroup(0, pcgScatterBg);
+              cPcg.dispatchWorkgroups(Math.ceil(W10_PCG_MAX_INSTANCES / 64), 1, 1);
+              cPcg.end();
+
+              if (nanitePcgCullUniformBuf && nanitePcgCullBg) {
+                const pcgClStride = Math.max(1, Math.min(80, meshPool.naniteClusterStride));
+                const pcgPairs = W10_PCG_MAX_INSTANCES * pcgClStride;
+                const pcgCullData = new ArrayBuffer(64);
+                const pcf = new Float32Array(pcgCullData);
+                const pcu = new Uint32Array(pcgCullData);
+                pcf[0] = projY; pcf[1] = 1.0; pcf[2] = 32.0; pcf[3] = pcgPairs;
+                pcu[4] = rtW; pcu[5] = rtH; pcu[6] = MAX_NANITE_VIS_CLUSTERS; pcu[7] = meshPool.vertexCount;
+                pcu[8] = W10_PCG_MAX_INSTANCES; pcu[9] = meshPool.meshCount; pcu[10] = meshPool.naniteClusterCount; pcu[11] = enableHiz ? 1 : 0;
+                // reserved_pad = (inst_offset_f, cl_stride_override_f, 0.0, 0.0)
+                pcf[12] = nInst; pcf[13] = pcgClStride; pcf[14] = 0.0; pcf[15] = 0.0;
+                device.queue.writeBuffer(nanitePcgCullUniformBuf, 0, pcgCullData);
+              }
+            }
+
+            // Pass N0a: Nanite Continuous DAG Cut Cull (base + PCG slots) -> copy indirect args [5..14] -> Pass N0b: Pre-Skinning
             if (totalPairs > 0) {
               const cn0 = enc.beginComputePass();
               cn0.setPipeline(naniteCullPso);
               cn0.setBindGroup(0, naniteCullBg);
               cn0.dispatchWorkgroups(Math.ceil(totalPairs / 64), 1, 1);
+              if (useGpuPcg && nanitePcgCullBg) {
+                const pcgClStride = Math.max(1, Math.min(80, meshPool.naniteClusterStride));
+                cn0.setBindGroup(0, nanitePcgCullBg);
+                cn0.dispatchWorkgroups(Math.ceil((W10_PCG_MAX_INSTANCES * pcgClStride) / 64), 1, 1);
+              }
               cn0.end();
 
               enc.copyBufferToBuffer(countersAndArgsBuf, 20, naniteIndirectArgsBuf, 0, 40);
@@ -2700,7 +2831,11 @@ async function boot() {
     ? (MODE_NAMES[modeParam.toLowerCase()] ?? 0)
     : Number(modeParam);
   const biomeParam = (params.get("location") || params.get("biome") || "ashen_highlands").trim().toLowerCase();
-  const initialBiomeId = (biomeParam === "sunken_mire" || biomeParam === "mire" || biomeParam === "obsidian_mire" || biomeParam === "sunken_crypt" || biomeParam === "sunken" || biomeParam === "crypt" || biomeParam === "catacombs" || biomeParam === "1") ? 1 : 0;
+  const initialBiomeId = (biomeParam === "obsidian_catacombs" || biomeParam === "catacombs" || biomeParam === "dungeon" || biomeParam === "2")
+    ? 2
+    : (biomeParam === "sunken_mire" || biomeParam === "mire" || biomeParam === "obsidian_mire" || biomeParam === "sunken_crypt" || biomeParam === "sunken" || biomeParam === "crypt" || biomeParam === "1")
+      ? 1
+      : 0;
   const weaponParam = (params.get("weapon") || "greatsword").trim().toLowerCase();
   const WEAPON_IDS = { greatsword: 0, sword: 0, daggers: 1, twin_daggers: 1, staff: 2, arcane_staff: 2, hammer: 3, war_hammer: 3, "0": 0, "1": 1, "2": 2, "3": 3 };
   const initialWeaponKind = WEAPON_IDS[weaponParam] ?? 0;
@@ -2757,41 +2892,17 @@ async function boot() {
     pora_web_hud_stats: rawEx.pora_web_hud_stats || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 3, 0, p, n)),
     pora_web_coop_checksum: rawEx.pora_web_coop_checksum || ((h, uc, p, n) => rawEx.pora_web_copy_buf_u32(h, 2, uc, p, n)),
     pora_web_coop_can_predict: rawEx.pora_web_coop_can_predict || ((h) => rawEx.pora_web_free(h, 4)),
-    pora_web_arpg_create: (seedVal, bId, pCnt) => rawEx.pora_web_create(seedVal >>> 0, (0x40000000 | (bId & 1) | (((Math.max(1, Math.min(4, pCnt || 2)) - 1) & 3) << 1)) >>> 0),
-    pora_web_arpg_free: (h) => rawEx.pora_web_free(h, 5),
-    pora_web_arpg_step: (h, mx, mz, btns, op, arg, pid, aimYawRad, aimDistM, steps, pMode) => {
-      const yawQ = Math.max(-127, Math.min(127, Math.round((aimYawRad / Math.PI) * 127)));
-      const distQ = Math.max(0, Math.min(255, Math.round((aimDistM / 16.0) * 255)));
-      const cmdBtns = ((btns & 0xFFF) | ((op & 0xF) << 12) | ((arg & 0xFF) << 16) | ((pid & 3) << 24)) >>> 0;
-      const aimPk = ((yawQ + 128) & 0xFF) | ((distQ & 0xFF) << 8);
-      return rawEx.pora_web_step(h, -3.0, mx, mz, cmdBtns, aimPk, steps >>> 0, pMode >>> 0) >>> 0;
-    },
-    pora_web_arpg_hud: (h, pid, p, n) => rawEx.pora_web_copy_buf_u32(h, 4, pid & 3, p, n),
-    pora_web_arpg_gear: (h, pid, p, n) => rawEx.pora_web_copy_buf_u32(h, 4, 4 + (pid & 3), p, n),
-    pora_web_arpg_loot_items: (h, p, n) => rawEx.pora_web_copy_buf_u32(h, 4, 8, p, n),
-    pora_web_arpg_loot_pos: (h, p, n) => rawEx.pora_web_copy_buf_f32(h, 4, 0, p, n),
-    pora_web_arpg_heroes: (h, p, n) => rawEx.pora_web_copy_buf_f32(h, 4, 1, p, n),
-    pora_web_coop_script_input: rawEx.pora_web_coop_script_input || ((sid, slot, tick, p, n) => rawEx.pora_web_copy_buf_f32(BigInt(slot & 3), 3, (((sid & 0xFF) << 24) | (tick & 0xFFFFFF)) >>> 0, p, n)),
-    pora_web_copy_audio_events: rawEx.pora_web_copy_audio_events || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 3, p, n)),
-    pora_web_copy_dynamic_meshes: rawEx.pora_web_copy_dynamic_meshes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 4, p, n)),
-    pora_web_copy_particle_emitters: rawEx.pora_web_copy_particle_emitters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 5, p, n)),
-    pora_web_copy_bone_palettes: rawEx.pora_web_copy_bone_palettes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 6, p, n)),
-    pora_web_copy_sdf_occluders: rawEx.pora_web_copy_sdf_occluders || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 7, p, n)),
-    pora_web_coop_copy_uniforms: rawEx.pora_web_coop_copy_uniforms || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 0, p, n)),
-    pora_web_coop_copy_instances: rawEx.pora_web_coop_copy_instances || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 1, p, n)),
-    pora_web_coop_copy_lights: rawEx.pora_web_coop_copy_lights || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 2, p, n)),
-    pora_web_coop_copy_audio_events: rawEx.pora_web_coop_copy_audio_events || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 3, p, n)),
-    pora_web_coop_copy_dynamic_meshes: rawEx.pora_web_coop_copy_dynamic_meshes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 4, p, n)),
-    pora_web_coop_copy_particle_emitters: rawEx.pora_web_coop_copy_particle_emitters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 5, p, n)),
-    pora_web_coop_copy_bone_palettes: rawEx.pora_web_coop_copy_bone_palettes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 6, p, n)),
-    pora_web_coop_copy_sdf_occluders: rawEx.pora_web_coop_copy_sdf_occluders || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 7, p, n)),
     pora_web_coop_destroy: rawEx.pora_web_coop_destroy || ((h) => rawEx.pora_web_free(h, 1)),
-    pora_web_coop_create: rawEx.pora_web_coop_create || ((seedVal, slotVal) => rawEx.pora_web_create(seedVal >>> 0, (0x80000000 | (slotVal & 1)) >>> 0)),
+    pora_web_coop_create: rawEx.pora_web_coop_create || ((seedVal, slotVal, pCnt = 2, bId = 0) => {
+      const packed = ((slotVal & 3) | ((Math.max(1, Math.min(4, pCnt || 2)) & 7) << 2) | ((bId & 3) << 5)) >>> 0;
+      return rawEx.pora_web_create(seedVal >>> 0, (0x80000000 | packed) >>> 0);
+    }),
     pora_web_coop_extract_frame: rawEx.pora_web_coop_extract_frame || ((h, w, hh, m, uc) => rawEx.pora_web_step(h, uc ? -2.0 : -1.0, 0, 0, 0, w, hh, m)),
     pora_web_coop_metrics: rawEx.pora_web_coop_metrics || ((h, _r, _j, _l, _p, _t, ptr, n) => rawEx.pora_web_copy_buf_f32(h, 1, 8, ptr, n)),
     pora_web_coop_pack_latest: rawEx.pora_web_coop_pack_latest || ((h, p, n) => rawEx.pora_web_coop_pack_u8(h, 0, 0, p, n)),
     pora_web_coop_make_ping: rawEx.pora_web_coop_make_ping || ((h, t, p, n) => rawEx.pora_web_coop_pack_u8(h, 1, t, p, n)),
     pora_web_coop_make_audit: rawEx.pora_web_coop_make_audit || ((h, p, n) => rawEx.pora_web_coop_pack_u8(h, 2, 0, p, n)),
+    pora_web_reheight_terrain_verts: rawEx.pora_web_reheight_terrain_verts || null,
   };
 
   const game = ex.pora_web_create(seed, initialEnemies);
@@ -2800,9 +2911,17 @@ async function boot() {
     window.__PORA_CAPTURE_ERROR = "pora_web_create failed";
     return;
   }
-  const arpgHandle = ex.pora_web_arpg_create(seed, initialBiomeId, 2);
-  if (arpgHandle !== 0n && initialWeaponKind > 0) {
-    ex.pora_web_arpg_step(arpgHandle, 0, 0, 0, 7, initialWeaponKind, 0, 0, 6.0, 1, 0);
+  const packSoloArpgStep = (btns, op, arg, labBits) => (
+    0x80000000 | (btns & 0x0FFF) | ((op & 0x0F) << 12) | ((arg & 0xFF) << 16) | (((labBits & 2) ? 0x01000000 : 0) | ((labBits & 4) ? 0x02000000 : 0))
+  ) >>> 0;
+  const packAimU16 = (aimYawRad, aimDistM) => {
+    const yawQ = Math.max(-127, Math.min(127, Math.round((aimYawRad / Math.PI) * 127)));
+    const distQ = Math.max(0, Math.min(255, Math.round((aimDistM / 16.0) * 255)));
+    return (((yawQ + 128) & 0xFF) | ((distQ & 0xFF) << 8)) >>> 0;
+  };
+  if (initialWeaponKind > 0) {
+    const pInitMode = ((initialDiagMode & 0xF) | ((initialQualityPreset & 1) << 4) | ((initialBiomeId & 3) << 5) | (packAimU16(0, 6.0) << 8)) >>> 0;
+    ex.pora_web_step(game, FIXED_DT, 0, 0, packSoloArpgStep(0, 7, initialWeaponKind, 0), 1, 1, pInitMode);
   }
 
   // Persistent WASM scratch transfer buffers (zero per-frame allocs!)
@@ -2820,13 +2939,27 @@ async function boot() {
   const bonePtr = ex.blood_alloc(MAX_SKIN_BONES * 12 * 4, 16) >>> 0;
   const sdfPtr = ex.blood_alloc(MAX_SDF_OCCLUDERS * 8 * 4, 16) >>> 0;
   const scriptInPtr = ex.blood_alloc(4 * 4, 16) >>> 0;
-  const arpgHudPtr = ex.blood_alloc(35 * 4, 16) >>> 0;
+  const arpgHudPtr = ex.blood_alloc(40 * 4, 16) >>> 0;
   const arpgGearPtr = ex.blood_alloc(88 * 4, 16) >>> 0;
-  const arpgLootPosPtr = ex.blood_alloc(32 * 4 * 4, 16) >>> 0;
-  const arpgHeroesPtr = ex.blood_alloc(4 * 8 * 4, 16) >>> 0;
   const engineTelPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
 
   const { meshPool, svtAtlas } = uploadPpakAssets(device, ppakBuf);
+  const maxTerrainVerts = meshPool.terrainBaseVerts.reduce((acc, t) => Math.max(acc, t.vertexCount), 0);
+  const terrainReheightPtr = maxTerrainVerts > 0 ? (ex.blood_alloc(maxTerrainVerts * 8 * 4, 16) >>> 0) : 0;
+  let lastTerrainSeedLo = seed >>> 0;
+  let lastTerrainBiomeId = initialBiomeId;
+  const reheightTerrainInPlace = (targetBiomeId, seedLo, seedHi = 0) => {
+    if (!ex.pora_web_reheight_terrain_verts || terrainReheightPtr === 0 || !meshPool.terrainBaseVerts.length) return;
+    for (const tb of meshPool.terrainBaseVerts) {
+      const dst = new Float32Array(ex.memory.buffer, terrainReheightPtr, tb.vertexCount * 8);
+      dst.set(tb.floats);
+      ex.pora_web_reheight_terrain_verts(targetBiomeId & 3, seedLo >>> 0, seedHi >>> 0, terrainReheightPtr, tb.vertexCount * 8);
+      const updated = new Float32Array(ex.memory.buffer, terrainReheightPtr, tb.vertexCount * 8);
+      device.queue.writeBuffer(meshPool.vBuf, tb.byteStart, updated);
+    }
+    lastTerrainSeedLo = seedLo >>> 0;
+    lastTerrainBiomeId = targetBiomeId & 3;
+  };
   const dynMaxVerts = meshPool.meshCount > W9_MESH_GRASS_ID
     ? (meshPool.ranges[W9_MESH_CAPE_ID].vertexCount + meshPool.ranges[W9_MESH_GRASS_ID].vertexCount)
     : W9_DYNAMIC_TOTAL_VERTS;
@@ -2872,7 +3005,11 @@ async function boot() {
   let biomeId = initialBiomeId;
   let weaponKind = initialWeaponKind;
   let qualityPreset = initialQualityPreset;
-  const packedDiagMode = () => ((diagMode & 0xF) | ((qualityPreset & 1) << 4) | ((biomeId & 1) << 5)) >>> 0;
+  globalThis.__PORA_ACTIVE_BIOME_ID = biomeId;
+  globalThis.__PORA_ACTIVE_SEED_LO = seed >>> 0;
+  const packedDiagMode = (aimPacked = 0) => (
+    (diagMode & 0xF) | ((qualityPreset & 1) << 4) | ((biomeId & 3) << 5) | ((aimPacked & 0xFFFF) << 8)
+  ) >>> 0;
   const syncLabControls = () => {
     document.querySelectorAll("[data-lab-preset]").forEach((b) => b.classList.toggle("active", Number(b.dataset.labPreset) === qualityPreset));
     document.querySelectorAll("[data-lab-mode]").forEach((b) => b.classList.toggle("active", Number(b.dataset.labMode) === diagMode));
@@ -2895,9 +3032,15 @@ async function boot() {
     syncLabControls();
   };
   const setBiome = (bId) => {
-    biomeId = bId ? 1 : 0;
+    const nb = (bId | 0);
+    biomeId = nb >= 0 && nb <= 2 ? nb : 0;
+    globalThis.__PORA_ACTIVE_BIOME_ID = biomeId;
     document.querySelectorAll("#biome-toggle button").forEach((b) => b.classList.toggle("active", Number(b.dataset.biome) === biomeId));
     queueRpgCmd(6, biomeId);
+    reheightTerrainInPlace(biomeId, lastTerrainSeedLo, 0);
+  };
+  const rerollWorldSeed = () => {
+    queueRpgCmd(RPG_CMD_REROLL_SEED, 255);
   };
   const setWeapon = (wk) => {
     weaponKind = wk & 3;
@@ -2957,9 +3100,32 @@ async function boot() {
     }
   };
 
-  // Mouse ray-terrain ground-plane aiming (`pointer NDC -> inverse VP -> y = heroY`)
+  // PoE2-style ~55° top-down isometric mouse ray-terrain picking (`pointer NDC -> inverse VP -> y = heroY`)
   const updateAimFromPointer = () => {
+    const hx = lastHeroPos[0], hy = lastHeroPos[1], hz = lastHeroPos[2];
     if (!invertMat4(lastVpMat, invVpScratch)) {
+      const eyeY = Math.max(hy + W10_CAM_OFFSET_Y, 4.0);
+      const eyeZ = hz + W10_CAM_OFFSET_Z;
+      const tY = hy + W10_CAM_TARGET_Y;
+      const halfTan = Math.tan(W10_CAM_FOV_RAD * 0.5);
+      const aspect = Math.max(0.5, curW / Math.max(1, curH));
+      const fLen = Math.hypot(tY - eyeY, -W10_CAM_OFFSET_Z);
+      const fwdY = (tY - eyeY) / fLen, fwdZ = -W10_CAM_OFFSET_Z / fLen;
+      const rightX = 1.0;
+      const upY = -fwdZ, upZ = fwdY;
+      const rayX = mouseState.ndcX * halfTan * aspect * rightX;
+      const rayY = fwdY + mouseState.ndcY * halfTan * upY;
+      const rayZ = fwdZ + mouseState.ndcY * halfTan * upZ;
+      if (Math.abs(rayY) > 1e-4) {
+        const hitT = (hy - eyeY) / rayY;
+        if (hitT > 0 && hitT < 500) {
+          const hitX = hx + rayX * hitT;
+          const hitZ = eyeZ + rayZ * hitT;
+          mouseState.aimYaw = Math.atan2(hitX - hx, hitZ - hz);
+          mouseState.aimDist = Math.max(0, Math.min(16, Math.hypot(hitX - hx, hitZ - hz)));
+          return;
+        }
+      }
       mouseState.aimYaw = Math.atan2(mouseState.ndcX, -mouseState.ndcY);
       mouseState.aimDist = Math.min(16, Math.hypot(mouseState.ndcX, mouseState.ndcY) * 10);
       return;
@@ -2976,7 +3142,6 @@ async function boot() {
     const [ox, oy, oz] = unproj(0.0);
     const [fx, fy, fz] = unproj(1.0);
     const dx = fx - ox, dy = fy - oy, dz = fz - oz;
-    const hx = lastHeroPos[0], hy = lastHeroPos[1], hz = lastHeroPos[2];
     if (Math.abs(dy) > 1e-4) {
       const t = (hy - oy) / dy;
       if (t > 0 && t < 500) {
@@ -3001,6 +3166,7 @@ async function boot() {
   document.querySelectorAll("#biome-toggle button").forEach((b) => b.addEventListener("click", () => setBiome(Number(b.dataset.biome))));
   document.querySelectorAll("#weapon-toggle button").forEach((b) => b.addEventListener("click", () => setWeapon(Number(b.dataset.weapon))));
   document.querySelectorAll("#preset-toggle button").forEach((b) => b.addEventListener("click", () => setPreset(Number(b.dataset.preset))));
+  document.getElementById("btn-reroll-seed")?.addEventListener("click", () => rerollWorldSeed());
   document.getElementById("diag-toggle-btn")?.addEventListener("click", () => document.getElementById("diag")?.classList.toggle("collapsed"));
   document.getElementById("lab-toggle-btn")?.addEventListener("click", () => setLabOpen(!labOpen));
   document.getElementById("lab-close-btn")?.addEventListener("click", () => setLabOpen(false));
@@ -3153,6 +3319,9 @@ async function boot() {
   let lastMinimapMs = 0;
   const elBossBar = document.getElementById("boss-hp-bar");
   const elBossSub = document.getElementById("boss-sub");
+  const elBossFill = document.getElementById("boss-hp-fill");
+  const elBossTxt = document.getElementById("boss-hp-txt");
+  const elBossPhase = document.getElementById("boss-phase-badge");
   const elMinimap = document.getElementById("minimap-canvas");
   const minimapCtx = elMinimap ? elMinimap.getContext("2d") : null;
   const MINIMAP_SIZE = 140;
@@ -3161,8 +3330,7 @@ async function boot() {
   const MINIMAP_COURTYARD_R = 24.0;
   const MINIMAP_SCALE = 64.0 / MINIMAP_RANGE_M;
 
-  // Live Boss Bar + Circular Dark-Gothic Minimap strictly from live `DrawInstance[]`
-  // (No fabricated Boss HP numbers: exact Boss HP is not exposed by current WASM exports.)
+  // Minimap strictly from live `DrawInstance[]` (Boss HP bar is driven authoritatively by ArpgHudSnapshot[35..38]!)
   const updateBossAndMinimap = (iView, copiedInst) => {
     if (captureMode || hideHudParam || !iView || copiedInst <= 0) return;
     const nowMs = performance.now();
@@ -3206,20 +3374,12 @@ async function boot() {
     const heroZ = localHeroIdx >= 0 ? iView[localHeroIdx * 16 + 2] : hzRef;
     const heroYaw = localHeroIdx >= 0 ? iView[localHeroIdx * 16 + 3] : mouseState.aimYaw;
 
-    // 1. Ornate Top-Center Boss Health Bar (presence + distance + hit-flash + bossKills)
-    if (elBossBar) {
-      const showBoss = bossCount > 0;
-      const distM = showBoss ? Math.round(Math.hypot(bossX - heroX, bossZ - heroZ)) : 0;
-      const hitOn = showBoss && bossFlash > 0.05;
-      const subTxt = showBoss
-        ? `WORLD BOSS · ${distM}M${lastBossKills > 0 ? ` · SLAIN ${lastBossKills}` : ""}`
-        : "";
-      const key = `${showBoss ? 1 : 0}|${hitOn ? 1 : 0}|${subTxt}`;
-      if (key !== lastBossBarKey) {
-        lastBossBarKey = key;
-        elBossBar.classList.toggle("active", showBoss);
-        elBossBar.classList.toggle("hit", hitOn);
-        if (elBossSub && showBoss) elBossSub.textContent = subTxt;
+    // 1. Distance & hit-flash hint on Boss header (visibility + HP + phase owned by syncArpgHud)
+    if (elBossBar && bossCount > 0) {
+      const distM = Math.round(Math.hypot(bossX - heroX, bossZ - heroZ));
+      elBossBar.classList.toggle("hit", bossFlash > 0.05);
+      if (elBossSub) {
+        elBossSub.textContent = `WORLD BOSS · ${distM}M${lastBossKills > 0 ? ` · SLAIN ${lastBossKills}` : ""}`;
       }
     }
 
@@ -3397,11 +3557,17 @@ async function boot() {
     ctx2.restore();
   };
 
+  const BOSS_PHASE_LABELS = ["DEFEATED", "PHASE I", "PHASE II", "PHASE III"];
   const syncArpgHud = (snapGpuMs = 0) => {
-    if (arpgHandle === 0n || captureMode || hideHudParam) return null;
-    ex.pora_web_arpg_hud(arpgHandle, 0, arpgHudPtr, 35);
-    const hu = new Uint32Array(ex.memory.buffer, arpgHudPtr, 35);
-    const hf = new Float32Array(ex.memory.buffer, arpgHudPtr, 35);
+    if (captureMode || hideHudParam) return null;
+    const isCoop = coopActive && coopHandle !== 0n;
+    const activeSlot = isCoop ? (netClient.slot & 3) : 0;
+    const hudCopied = isCoop
+      ? (ex.pora_web_copy_buf_u32(coopHandle, 2, 10 + activeSlot, arpgHudPtr, 40) >>> 0)
+      : (ex.pora_web_copy_buf_u32(game, 3, 2, arpgHudPtr, 40) >>> 0);
+    if (hudCopied < 40) return null;
+    const hu = new Uint32Array(ex.memory.buffer, arpgHudPtr, 40);
+    const hf = new Float32Array(ex.memory.buffer, arpgHudPtr, 40);
     const lvl = hu[3], xp = hu[4], xpNext = Math.max(1, hu[5]);
     const hp = hf[6], maxHp = Math.max(1, hf[7]);
     const mana = hf[8], maxMana = Math.max(1, hf[9]), shield = hf[10];
@@ -3409,10 +3575,42 @@ async function boot() {
     const mask = hu[18], wk = hu[19] & 3;
     lastBossKills = hu[28] >>> 0;
     const lootCnt = hu[30], allyHpPct = hu[31], allyDowned = hu[32] !== 0;
+    const bossHp = hf[35];
+    const bossMaxHp = Math.max(1, hf[36] || 1200);
+    const bossPhase = hu[37] >>> 0;
+    const bossFlags = hu[38] >>> 0;
+    const worldSeedLo = hu[39] >>> 0;
+
+    if (worldSeedLo !== lastTerrainSeedLo || (hu[1] & 3) !== lastTerrainBiomeId) {
+      globalThis.__PORA_ACTIVE_SEED_LO = worldSeedLo;
+      globalThis.__PORA_ACTIVE_BIOME_ID = hu[1] & 3;
+      reheightTerrainInPlace(hu[1] & 3, worldSeedLo, 0);
+    }
 
     if (lvl > prevArpgLevel) audio.dispatchEvents(new Float32Array([18, 0, 0, 1.0]), 1);
     if (lootCnt > prevArpgLoot) audio.dispatchEvents(new Float32Array([19, 0, 0, 1.0]), 1);
     prevArpgLevel = lvl; prevArpgLoot = lootCnt;
+
+    // Authoritative Boss HP Bar driven strictly by ArpgHudSnapshot[35..38]
+    const showBoss = bossHp > 0 && (bossFlags & 1) !== 0;
+    const bossEnraged = (bossFlags & 2) !== 0;
+    const bossCataclysm = (bossFlags & 4) !== 0;
+    const bossSlamWarn = (bossFlags & 8) !== 0;
+    if (elBossBar) {
+      elBossBar.classList.toggle("active", showBoss);
+      elBossBar.classList.toggle("enraged", showBoss && bossEnraged);
+      elBossBar.classList.toggle("cataclysm", showBoss && bossCataclysm);
+      elBossBar.classList.toggle("slam-warn", showBoss && bossSlamWarn);
+      if (showBoss) {
+        const bPct = Math.max(0, Math.min(100, (bossHp / bossMaxHp) * 100));
+        if (elBossFill) elBossFill.style.width = `${bPct.toFixed(1)}%`;
+        if (elBossTxt) elBossTxt.textContent = `${Math.ceil(bossHp)} / ${Math.round(bossMaxHp)}`;
+        if (elBossPhase) elBossPhase.textContent = BOSS_PHASE_LABELS[Math.min(3, bossPhase)] || "PHASE I";
+      }
+    }
+
+    const elSeed = document.getElementById("h-seed");
+    if (elSeed) elSeed.textContent = worldSeedLo === 2026 ? "2026" : `0x${worldSeedLo.toString(16).padStart(8, "0")}`;
 
     const hpPct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
     const mpPct = Math.max(0, Math.min(100, (mana / maxMana) * 100));
@@ -3436,9 +3634,40 @@ async function boot() {
       elPips.querySelectorAll(".flask-pip").forEach((p, idx) => p.classList.toggle("filled", idx < flasks));
     }
     document.getElementById("flask-btn")?.classList.toggle("empty", flasks === 0);
-    const elAllyF = document.getElementById("h-ally-fill"); if (elAllyF) elAllyF.style.width = `${allyHpPct}%`;
-    const elAllyH = document.getElementById("h-ally-hp"); if (elAllyH) elAllyH.textContent = `${allyHpPct}%`;
-    const elAllyA = document.getElementById("ally-downed-alert"); if (elAllyA) elAllyA.style.display = allyDowned ? "block" : "none";
+
+    // 4-Player Party Frames (P1..P4)
+    const activePeerCount = isCoop ? Math.max(1, Math.min(4, netState?.peers || 1)) : 1;
+    let anyDowned = allyDowned;
+    for (let s = 0; s < 4; s++) {
+      const card = document.querySelector(`.party-card[data-slot="${s}"]`);
+      const fill = document.getElementById(`p${s}-hp-fill`);
+      const txt = document.getElementById(`p${s}-hp-txt`);
+      let pPct = 0, pActive = false, pDowned = false;
+      if (s === activeSlot) {
+        pActive = true;
+        pPct = Math.round(hpPct);
+        pDowned = hp <= 0.1;
+      } else if (isCoop && s < activePeerCount) {
+        const pn = ex.pora_web_copy_buf_u32(coopHandle, 2, 10 + s, arpgHudPtr, 40) >>> 0;
+        if (pn >= 40) {
+          const phf = new Float32Array(ex.memory.buffer, arpgHudPtr, 40);
+          pActive = true;
+          pPct = Math.max(0, Math.min(100, Math.round((phf[6] / Math.max(1, phf[7])) * 100)));
+          pDowned = phf[6] <= 0.1;
+        }
+      } else if (!isCoop && s === 1 && allyHpPct > 0) {
+        pActive = false;
+      }
+      if (pDowned && s !== activeSlot) anyDowned = true;
+      if (card) {
+        card.classList.toggle("active", pActive);
+        card.classList.toggle("local", s === activeSlot);
+        card.classList.toggle("downed", pActive && pDowned);
+      }
+      if (fill) fill.style.width = pActive ? `${pPct}%` : "0%";
+      if (txt) txt.textContent = pActive ? (pDowned ? "DOWN" : `${pPct}%`) : "—";
+    }
+    const elAllyA = document.getElementById("ally-downed-alert"); if (elAllyA) elAllyA.style.display = anyDowned ? "block" : "none";
     const elLoot = document.getElementById("h-loot"); if (elLoot) elLoot.textContent = String(lootCnt);
     const elGpu = document.getElementById("h-gpu-ms"); if (elGpu && snapGpuMs > 0) elGpu.textContent = `${snapGpuMs.toFixed(1)} ms`;
 
@@ -3471,7 +3700,11 @@ async function boot() {
         const avail = !unlocked && prereqOk && skillPts > 0;
         treeNodeEls[i].className = `tree-node${unlocked ? " unlocked" : avail ? " available" : ""}`;
       }
-      ex.pora_web_arpg_gear(arpgHandle, 0, arpgGearPtr, 88);
+      if (isCoop) {
+        ex.pora_web_copy_buf_u32(coopHandle, 2, 14 + activeSlot, arpgGearPtr, 88);
+      } else {
+        ex.pora_web_copy_buf_u32(game, 3, 3, arpgGearPtr, 88);
+      }
       const gBuf = new Uint32Array(ex.memory.buffer, arpgGearPtr, 88);
       let sig = `${hu[0]}:${wk}`;
       for (let k = 0; k < 88; k += 4) sig += `:${gBuf[k]}`;
@@ -3500,7 +3733,10 @@ async function boot() {
         }
       }
     }
-    return { tick: hu[0], biomeId: hu[1], level: lvl, hp, mana, shield, weaponKind: wk, lootCnt, skillMask: mask };
+    return {
+      tick: hu[0], biomeId: hu[1], level: lvl, hp, mana, shield, weaponKind: wk, lootCnt, skillMask: mask,
+      bossHp, bossMaxHp, bossPhase, bossFlags, worldSeedLo,
+    };
   };
 
   canvas.addEventListener("pointermove", (e) => {
@@ -3670,13 +3906,16 @@ async function boot() {
       ticks: captureTicks,
       mode: diagMode,
       biome: biomeId === 1 ? "sunken_crypt" : "eday_courtyard",
-      location: biomeId === 1 ? "sunken_mire" : "ashen_highlands",
+      location: W10_BIOME_NAMES[biomeId] || "ashen_highlands",
       weapon: ARPG_WEAPON_NAMES[weaponKind] || "Greatsword",
       biomeId,
+      seed: lastTerrainSeedLo,
       preset: qualityPreset === 1 ? "competitive_esports" : "ultra_aaa",
       qualityId: qualityPreset,
       competitiveMode: Boolean(backend.lastCompetitiveMode),
       activeRenderFlags: backend.lastRenderFlags || 0,
+      hasGpuPcg: Boolean(backend.hasGpuPcg),
+      pcgActive: Boolean(backend.lastPcgActive),
       instances: copiedInst,
       lights: copiedLights,
       score: sView[0],
@@ -3744,9 +3983,16 @@ async function boot() {
     coopRenderConfirmed = false;
   };
 
-  const initCoopSession = (sessionSeed, slot) => {
+  const initCoopSession = (sessionSeed, slot, pCount = 2, roomBiome = biomeId) => {
     destroyCoopHandle();
-    coopHandle = ex.pora_web_coop_create(sessionSeed >>> 0, slot >>> 0);
+    const usePCnt = Math.max(1, Math.min(4, pCount | 0));
+    const useBiome = Math.max(0, Math.min(2, roomBiome | 0));
+    biomeId = useBiome;
+    globalThis.__PORA_ACTIVE_BIOME_ID = biomeId;
+    globalThis.__PORA_ACTIVE_SEED_LO = sessionSeed >>> 0;
+    document.querySelectorAll("#biome-toggle button").forEach((b) => b.classList.toggle("active", Number(b.dataset.biome) === biomeId));
+    coopHandle = ex.pora_web_coop_create(sessionSeed >>> 0, slot >>> 0, usePCnt, useBiome);
+    reheightTerrainInPlace(useBiome, sessionSeed >>> 0, 0);
     coopActive = coopHandle !== 0n;
     coopMatchRunning = true;
     coopAccum = 0;
@@ -3779,16 +4025,22 @@ async function boot() {
           elDot.className = `dot ${st.peers >= 2 ? "synced" : "syncing"}`;
         }
         const mTrans = document.getElementById("m-transport");
-        if (mTrans) mTrans.textContent = `${st.peers}/2 · ${st.transportName}`;
+        if (mTrans) mTrans.textContent = `${st.peers}/4 · ${st.transportName}`;
       } else {
         if (elIdle) elIdle.style.display = "block";
         if (elActive) elActive.style.display = "none";
         destroyCoopHandle();
       }
     },
-    onMatchStart: ({ seed: matchSeed, slot }) => {
-      initCoopSession(matchSeed, slot);
-      setCoopMsg(`Live co-op active (Slot P${slot + 1}, seed ${matchSeed})`);
+    onMatchStart: ({ seed: matchSeed, slot, peers, biome: roomBiome }) => {
+      initCoopSession(matchSeed, slot, peers || 2, roomBiome ?? biomeId);
+      setCoopMsg(`Live co-op active (Slot P${slot + 1}/${peers || 2}, seed ${matchSeed})`);
+    },
+    onWorldUpdate: ({ seed: nextSeed, biome: nextBiome }) => {
+      biomeId = Math.max(0, Math.min(2, nextBiome | 0));
+      globalThis.__PORA_ACTIVE_BIOME_ID = biomeId;
+      globalThis.__PORA_ACTIVE_SEED_LO = nextSeed >>> 0;
+      reheightTerrainInPlace(biomeId, nextSeed >>> 0, 0);
     },
     onBinaryPacket: (bytes) => {
       if (!coopActive || coopHandle === 0n || bytes.byteLength > 128) return;
@@ -3811,7 +4063,7 @@ async function boot() {
   document.getElementById("btn-create-room")?.addEventListener("click", () => {
     audio.unlock();
     setCoopMsg("Creating room...");
-    netClient.createRoom(null, seed).catch((e) => setCoopMsg(String(e)));
+    netClient.createRoom(null, seed, biomeId).catch((e) => setCoopMsg(String(e)));
   });
 
   document.getElementById("btn-join-room")?.addEventListener("click", () => {
@@ -3822,7 +4074,7 @@ async function boot() {
       return;
     }
     setCoopMsg(`Joining ${code}...`);
-    netClient.joinRoom(code, seed).catch((e) => setCoopMsg(String(e)));
+    netClient.joinRoom(code, seed, biomeId).catch((e) => setCoopMsg(String(e)));
   });
 
   document.getElementById("btn-copy-invite")?.addEventListener("click", () => {
@@ -3973,7 +4225,7 @@ async function boot() {
     setText("h-enemies", "16");
     setText("h-lights", String(Math.round(new Float32Array(ex.memory.buffer, mPtr, 16)[15])));
     setText("h-hp", String(snap.slot === 0 ? snap.p0Hp : snap.p1Hp));
-    setText("m-transport", `${snap.peers}/2 · ${snap.transportName}`);
+    setText("m-transport", `${snap.peers}/4 · ${snap.transportName}`);
     setText("m-rtt", `${snap.rttMs.toFixed(0)} ms / ${snap.jitterMs.toFixed(0)} ms`);
     setText("m-rollbacks", `${snap.rollbacks} · ${snap.lossPct.toFixed(1)}%`);
     setText("m-tick", `${snap.localTick} (${snap.confirmedTick})`);
@@ -3998,6 +4250,14 @@ async function boot() {
     setDrawerOpen: (v) => setDrawerOpen(v),
     setLocation: (id) => setBiome(id),
     setWeapon: (wk) => setWeapon(wk),
+    rerollSeed: () => rerollWorldSeed(),
+    cameraSpec: () => ({
+      offsetY: W10_CAM_OFFSET_Y,
+      offsetZ: W10_CAM_OFFSET_Z,
+      targetY: W10_CAM_TARGET_Y,
+      fovRad: W10_CAM_FOV_RAD,
+      vsmOrthoHalf: W10_VSM_ORTHO_HALF,
+    }),
   };
   window.__PORA_ENGINE_LAB = {
     setOpen: (v) => setLabOpen(v),
@@ -4070,24 +4330,21 @@ async function boot() {
       return;
     }
 
-    let mx = 0, mz = 0, buttons = 1;
+    let mx = 0, mz = 0, cmdBtns = 1, aimPk = packAimU16(0, 6.0);
     if (coopScriptMode) {
       const sc = getScriptedInput(netClient.slot, snap.localTick);
-      mx = sc.mx; mz = sc.mz; buttons = sc.buttons;
+      mx = sc.mx; mz = sc.mz; cmdBtns = sc.buttons & 0x0FFF;
     } else {
       mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
       mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
-      const dash = keys.has("Space") ? 4 : 0;
-      const fire = keys.has("KeyF") ? 1 : 0;
-      buttons = dash | fire;
+      const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
+      const arpgBtns = collectArpgButtons();
+      cmdBtns = ((arpgBtns & 0x0FFF) | ((nextCmd.op & 0x0F) << 12) | ((nextCmd.arg & 0xFF) << 16)) >>> 0;
+      aimPk = packAimU16(mouseState.aimYaw, mouseState.aimDist);
     }
 
-    let pktLen = ex.pora_web_coop_step(coopHandle, mx, mz, buttons, pktOutPtr, 96) >>> 0;
+    let pktLen = ex.pora_web_coop_step(coopHandle, mx, mz, cmdBtns, aimPk, pktOutPtr, 96) >>> 0;
     sendWasmPacket(pktOutPtr, pktLen);
-    if (arpgHandle !== 0n && !coopScriptMode) {
-      const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
-      ex.pora_web_arpg_step(arpgHandle, mx, mz, collectArpgButtons(), nextCmd.op, nextCmd.arg, netClient.slot & 3, mouseState.aimYaw, mouseState.aimDist, 1, packedDiagMode());
-    }
 
     const nEv = ex.pora_web_coop_copy_audio_events(coopHandle, aPtr, 64 * 4) >>> 0;
     if (nEv > 0) {
@@ -4142,15 +4399,13 @@ async function boot() {
     } else {
       const mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
       const mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
-      const dash = (keys.has("Space") ? 1 : 0) | pendingEngineLabBits;
+      const labBits = pendingEngineLabBits;
       pendingEngineLabBits = 0;
-      if (arpgHandle !== 0n) {
-        const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
-        const arpgBtns = collectArpgButtons();
-        ex.pora_web_arpg_step(arpgHandle, mx, mz, arpgBtns, nextCmd.op, nextCmd.arg, 0, mouseState.aimYaw, mouseState.aimDist, 1, packedDiagMode());
-      }
+      const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
+      const soloBtns = packSoloArpgStep(collectArpgButtons(), nextCmd.op, nextCmd.arg, labBits);
+      const soloMode = packedDiagMode(packAimU16(mouseState.aimYaw, mouseState.aimDist));
 
-      ex.pora_web_step(game, dt, mx, mz, dash, curW, curH, packedDiagMode());
+      ex.pora_web_step(game, dt, mx, mz, soloBtns, curW, curH, soloMode);
       if (typeof ex.pora_web_copy_audio_events === "function") {
         const nEv = ex.pora_web_copy_audio_events(game, aPtr, 64 * 4) >>> 0;
         if (nEv > 0) {

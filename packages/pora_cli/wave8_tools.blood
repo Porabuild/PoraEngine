@@ -37,6 +37,8 @@ pub struct ZoomAuditConfig {
     pub mode: str
     pub biome: str
     pub preset: str
+    pub seed: u64
+    pub asset_pack: str
 }
 
 pub fn ZoomAuditConfig.default_cfg() -> ZoomAuditConfig {
@@ -49,6 +51,8 @@ pub fn ZoomAuditConfig.default_cfg() -> ZoomAuditConfig {
         mode: "beauty",
         biome: "ashen_highlands",
         preset: "ultra_aaa",
+        seed: 2026u64,
+        asset_pack: "",
     }
 }
 
@@ -125,6 +129,22 @@ pub fn parse_zoom_audit_args(args: [str]) -> ZoomAuditConfig {
         if tok.starts_with("--preset=") {
             let tb: [u8] = tok
             cfg.preset = (try std.text.from_utf8_slice(tb[9u64..tb.len()])).ok() ?? cfg.preset
+            i += 1u64; continue
+        }
+        if tok == "--seed" && i + 1u64 < args.len() {
+            cfg.seed = (try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.seed; i += 2u64; continue
+        }
+        if tok.starts_with("--seed=") {
+            let tb: [u8] = tok
+            let s = (try std.text.from_utf8_slice(tb[7u64..tb.len()])).ok() ?? ""
+            cfg.seed = (try std.num.parse_u64(s)).ok() ?? cfg.seed; i += 1u64; continue
+        }
+        if tok == "--asset-pack" && i + 1u64 < args.len() {
+            cfg.asset_pack = args[i + 1u64].clone(); i += 2u64; continue
+        }
+        if tok.starts_with("--asset-pack=") {
+            let tb: [u8] = tok
+            cfg.asset_pack = (try std.text.from_utf8_slice(tb[13u64..tb.len()])).ok() ?? cfg.asset_pack
             i += 1u64; continue
         }
         if !tok.starts_with("--") {
@@ -235,10 +255,12 @@ pub fn run_zoom_audit_json(
     let mode = parse_diag_mode_any(cfg.mode)
     let canon_mode = diag_mode_canonical_name(mode)
 
-    let biome = match parse_biome_any(cfg.biome) {
-        .Some(b) => b
-        .None => return "{\"ok\":false,\"error\":\"unknown biome: ${json_escape(cfg.biome)}\"}"
+    let z_loc_id = match parse_location_any(cfg.biome) {
+        .Some(id) => id
+        .None => return "{\"ok\":false,\"error\":\"unknown biome: ${json_escape(cfg.biome)} (expected ashen_highlands|sunken_mire|obsidian_catacombs)\"}"
     }
+    let biome = location_to_biome_kind(z_loc_id)
+    let use_seed = if cfg.seed == 0u64 { 2026u64 } else { cfg.seed }
     let quality = match parse_quality_preset_any(cfg.preset) {
         .Some(q) => q
         .None => return "{\"ok\":false,\"error\":\"unknown preset: ${json_escape(cfg.preset)}\"}"
@@ -249,7 +271,7 @@ pub fn run_zoom_audit_json(
     }
     clear_stale_zoom_frames(out_dir)
 
-    let g = pora_game_survivors.ArenaGame.new_for_biome(biome, 2026u64, 240u32)
+    let g = pora_game_survivors.ArenaGame.new_for_biome(biome, use_seed, 240u32)
     let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
         .Ok(r) => move r
         .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
@@ -264,7 +286,7 @@ pub fn run_zoom_audit_json(
         let (sn, cs) = std.f32.sin_cos(angle)
         mt.step_mt(rt, mut g, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
     }
-    let level_spec = pora_scene.LevelSpec.default_for_biome(biome, 2026u64)
+    let level_spec = pora_scene.LevelSpec.default_for_biome(biome, use_seed)
     let mut_cfg = pora_scene.default_mutation_for_biome(biome)
     if biome == .SunkenMire {
         let _ = apply_level_to_arena_game_mt(mut mt, rt, mut g, level_spec, mut_cfg, quality, w, h, mode)
@@ -499,7 +521,7 @@ pub fn run_zoom_audit_json(
         && hybrid_sw_hw_active
         && motion_ok
 
-    "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"location\":\"${biome.name()}\",\"weapon\":\"$wk_name\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"peak_tris\":$peak_tris,\"peak_dist_m\":$peak_dist_m,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"rt_blas_count\":$final_blas,\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mt_worker_threads\":$final_mt,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
+    "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"location\":\"${biome.name()}\",\"seed\":$use_seed,\"asset_pack\":\"${json_escape(cfg.asset_pack)}\",\"weapon\":\"$wk_name\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"peak_tris\":$peak_tris,\"peak_dist_m\":$peak_dist_m,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"rt_blas_count\":$final_blas,\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mt_worker_threads\":$final_mt,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
 }
 
 // =============================================================================

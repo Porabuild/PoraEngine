@@ -2,6 +2,9 @@
 /// Zero C/external image library dependencies — uses Blood's `std.compress.deflate` zlib codec +
 /// IEEE 802.3 CRC32 + all 5 PNG scanline unfilters so `pora_capture_grid` runs identically across
 /// macOS, Linux, Windows, and guarded CI tests.
+/// Phase 10.5 merge note (WS-10A): once `packages/pora_cook/pbr_image.blood` (`png_decode_rgba`,
+/// `png_encode_rgba`) merges, delete the duplicate inflate/deflate codec below and delegate to
+/// `pora_cook`, leaving only `RgbaImage` grid-stitching helpers here.
 namespace pora_cli
 
 pub struct RgbaImage {
