@@ -442,24 +442,24 @@ void pora_nvme_close(uint64_t handle) {
 #  endif
 
 static long pora_sys_io_uring_setup(uint32_t entries, struct io_uring_params *params) {
-#  if defined(__APPLE__)
+#  if defined(__clang__)
 #    pragma clang diagnostic push
 #    pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #  endif
     long rc = syscall(SYS_io_uring_setup, (long)entries, params);
-#  if defined(__APPLE__)
+#  if defined(__clang__)
 #    pragma clang diagnostic pop
 #  endif
     return rc;
 }
 
 static long pora_sys_io_uring_enter(int ring_fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags) {
-#  if defined(__APPLE__)
+#  if defined(__clang__)
 #    pragma clang diagnostic push
 #    pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #  endif
     long rc = syscall(SYS_io_uring_enter, (long)ring_fd, (long)to_submit, (long)min_complete, (long)flags, NULL, (size_t)0);
-#  if defined(__APPLE__)
+#  if defined(__clang__)
 #    pragma clang diagnostic pop
 #  endif
     return rc;

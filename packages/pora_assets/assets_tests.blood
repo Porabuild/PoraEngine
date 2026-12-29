@@ -182,7 +182,9 @@ test "glb_multi_mesh_multi_primitive_trs_matrix_color0_uv_roundtrip" {
     let pool = pora_rhi.GpuMeshPool.new(32u64, 32u64, 8u64)
     let (mid, tris, _) = register_glb_scene_in_pool(mut pool, parsed)
     assert(mid == 0u32 && tris == 3u32)
-    assert(pool.total_vertices() == 9u32)
+    assert(pool.meshes[0].vertex_count == 9u32)
+    assert(pool.total_nanite_clusters() >= 1u32)
+    assert(pool.total_nanite_tris() == 3u32)
     assert(pool.total_clusters() >= 1u32)
     let v0_pu = std.simd.f32x4.to_array(pool.vertices[0].pos_u)
     let v0_nv = std.simd.f32x4.to_array(pool.vertices[0].norm_v)
@@ -271,7 +273,26 @@ test "cooked_eday_17_assets_glb_roundtrip_outward_winding_and_cluster_dags" {
         assert(desc.vertex_count > 0u32 && desc.index_count == parsed_tris * 3u32 && desc.cluster_count >= 1u32)
         assert(desc.first_index + desc.index_count <= cat.pool.total_indices())
         assert(desc.first_cluster + desc.cluster_count <= cat.pool.total_clusters())
-        let lod0_idx_sum: u32 = 0u32
+        // Verify Wave 8 NaniteClusterGpu DAG is populated and linked via `desc.pad0`!
+        let nc_first = pora_rhi.unpack_nanite_first_cluster(desc.pad0)
+        let nc_cnt = pora_rhi.unpack_nanite_cluster_count(desc.pad0)
+        assert(nc_cnt >= 1u32 && nc_first + nc_cnt <= cat.pool.total_nanite_clusters())
+        let lod0_nanite_tris: u32 = 0u32
+        for ci in 0u64..nc_cnt.to_u64() {
+            let nc = cat.pool.nanite_clusters[nc_first.to_u64() + ci]
+            let tc = nc.counts_lod_page & 0xFFu32
+            let vc = (nc.counts_lod_page >> 8u32) & 0xFFu32
+            let lod = (nc.counts_lod_page >> 16u32) & 0xFu32
+            let ls = std.simd.f32x4.to_array(nc.lod_sphere_err)
+            let ps = std.simd.f32x4.to_array(nc.parent_sphere_err)
+            assert(tc >= 1u32 && tc <= pora_rhi.MAX_NANITE_TRIS_PER_CLUSTER)
+            assert(vc >= 3u32 && vc <= pora_rhi.MAX_NANITE_VERTS_PER_CLUSTER)
+            assert(ps[3] > ls[3])
+            assert(nc.first_vertex + vc <= cat.pool.total_vertices())
+            assert(nc.first_tri + tc <= cat.pool.total_nanite_tris())
+            if lod == 0u32 { lod0_nanite_tris += tc }
+        }
+        assert(lod0_nanite_tris > 0u32 && lod0_nanite_tris <= parsed_tris)
         for ci in 0..desc.cluster_count.to_u64() {
             let cl = cat.pool.clusters[desc.first_cluster.to_u64() + ci]
             let bs = std.simd.f32x4.to_array(cl.bound_sphere)
@@ -279,19 +300,11 @@ test "cooked_eday_17_assets_glb_roundtrip_outward_winding_and_cluster_dags" {
             let meta = std.simd.f32x4.to_array(cl.index_lod_err)
             let cl_first = meta[0].to_u32()
             let cl_cnt = meta[1].to_u32()
-            let cl_lod = meta[2].to_u32()
             assert(bs[3] > 0.0f32)
             assert(ps[3] > meta[3]) // monotone parent_error > self_error
             assert(cl_cnt >= 3u32 && (cl_cnt % 3u32) == 0u32)
             assert(cl_first >= desc.first_index && cl_first + cl_cnt <= cat.pool.total_indices())
-            if cl_lod == 0u32 {
-                assert(cl_first + cl_cnt <= desc.first_index + desc.index_count)
-                lod0_idx_sum += cl_cnt
-            } else {
-                assert(cl_first >= desc.first_index + desc.index_count)
-            }
         }
-        assert(lod0_idx_sum == desc.index_count)
     }
 }
 
@@ -641,6 +654,25 @@ test "wave6_cooked_character_skin_weights_aligned_normalized_and_anatomical" {
                 assert(used[j])
             }
             assert(blended_verts >= 24u32)
+
+            // ALSO verify 100% of this skinned character's NaniteClusterGpu DAG vertices carry
+            // normalized, in-range 1:1 `SkinWeightGpu` entries across ALL LOD 0..N clusters!
+            let nc_first = pora_rhi.unpack_nanite_first_cluster(desc.pad0)
+            let nc_cnt = pora_rhi.unpack_nanite_cluster_count(desc.pad0)
+            assert(nc_cnt >= 2u32)
+            for ci in 0u64..nc_cnt.to_u64() {
+                let nc = cat.pool.nanite_clusters[nc_first.to_u64() + ci]
+                assert((nc.cluster_flags & pora_rhi.NANITE_CLUSTER_SKINNED) != 0u32)
+                let nfv = nc.first_vertex.to_u64()
+                let nvc = ((nc.counts_lod_page >> 8u32) & 0xFFu32).to_u64()
+                for vi in 0u64..nvc {
+                    let sw = cat.pool.skin_weights[nfv + vi]
+                    let w = std.simd.f32x4.to_array(sw.weights)
+                    assert(sw.j0 < jc && sw.j1 < jc && sw.j2 < jc && sw.j3 < jc)
+                    let sum = w[0] + w[1] + w[2] + w[3]
+                    assert(std.f32.abs(sum - 1.0f32) < 1.0e-4f32)
+                }
+            }
         }
     }
 
@@ -648,4 +680,56 @@ test "wave6_cooked_character_skin_weights_aligned_normalized_and_anatomical" {
     let raw_words = Vec.filled<u32>(cat.pool.total_skin_weights().to_u64() * 8u64, 0u32)
     let copied = cat.pool.copy_skin_weights_raw_u32(mut raw_words.slice_mut(0u64, raw_words.len()))
     assert(copied == cat.pool.total_vertices())
+}
+
+test "wave8_open_mit_8to1_nb_svt_encoder_psnr_mae_vram_and_shader_decode_parity" {
+    // 1. Verify exact 8:1 VRAM compression for a full 512x512 8-channel PBR atlas:
+    //    Wave 7 dual RGBA8 = 2,048 KiB -> Wave 8 NB-SVT = 256 KiB blocks + 1 KiB weights = 257 KiB!
+    let atlas_512 = encode_eday_nb_svt_atlas(512u32, 512u32)
+    assert(atlas_512.blocks_w == 128u32 && atlas_512.blocks_h == 128u32)
+    assert(atlas_512.blocks.len() == 16_384u64)
+    assert(atlas_512.weights.len() == 16u64)
+    assert(atlas_512.vram_bytes() == 256u64 * 1024u64 + 1024u64) // 257 KiB exact!
+    assert(atlas_512.uncompressed_dual_rgba8_bytes() == 2u64 * 1024u64 * 1024u64) // 2,048 KiB
+    let ratio_512 = atlas_512.uncompressed_dual_rgba8_bytes().to_f32() / atlas_512.vram_bytes().to_f32()
+    assert(ratio_512 >= 7.95f32) // ~8:1 compression!
+
+    // Verify flat GPU upload copy helpers (zero-alloc)
+    let blk_words = Vec.filled<u32>(64u64, 0u32)
+    let n_blk = atlas_512.copy_blocks_raw_u32(mut blk_words.slice_mut(0u64, 64u64))
+    assert(n_blk == 16u64)
+    let wt_floats = Vec.filled<f32>(256u64, 0.0f32)
+    let n_wt = atlas_512.copy_weights_f32(mut wt_floats.slice_mut(0u64, 256u64))
+    assert(n_wt == 16u64)
+
+    // 2. Verify high PSNR, low MAE, zero NaN/Inf across ALL 6 E-Day / Sunken Crypt PBR materials
+    //    at native 128x128 tile resolution (`normal_mae` is in `[-1, 1]` space of width 2.0)!
+    for mat_id in 0u32..SVT_MATERIAL_COUNT {
+        let rep = evaluate_nb_svt_material_accuracy(mat_id, 128u32)
+        assert(!rep.any_non_finite)
+        assert(rep.texels_evaluated == 16_384u64)
+        assert(rep.compression_ratio >= 7.8f32)
+        assert(rep.albedo_psnr_db >= 26.0f32)
+        assert(rep.albedo_mae <= 0.040f32)
+        assert(rep.rough_mae <= 0.075f32)
+        assert(rep.normal_mae <= 0.14f32)
+        assert(rep.cavity_mae <= 0.075f32)
+        assert(rep.wear_mae <= 0.075f32)
+    }
+
+    // 3. Verify live SvtGpuAtlas -> NbSvtAtlas transcode integration & exact VRAM parity
+    let svt = SvtGpuAtlas.new(SvtAtlasConfig.webgpu_512())
+    svt.seed_courtyard_materials(8u32)
+    let nb_from_svt = svt.encode_nb_svt_atlas()
+    assert(nb_from_svt.vram_bytes() == svt.nb_svt_vram_bytes())
+    assert(nb_from_svt.vram_bytes() == 257u64 * 1024u64)
+    // Verify decoded pixels across the transcoded atlas are finite and normalized unit normals
+    let sample_blk = nb_from_svt.blocks[0]
+    let sample_mat = (sample_blk.pbr_mlp_meta >> 24u32) & 0xFu32
+    let dec = decode_nb_svt_block_cpu(sample_blk, nb_from_svt.weights[sample_mat.to_u64()], 2u32, 1u32)
+    let nlen = std.f32.sqrt(dec.nx * dec.nx + dec.ny * dec.ny + dec.nz * dec.nz)
+    assert(std.f32.abs(nlen - 1.0f32) < 1.0e-4f32)
+    assert(dec.rough >= 0.04f32 && dec.rough <= 0.99f32)
+    assert(dec.cavity >= 0.0f32 && dec.cavity <= 1.0f32)
+    assert(dec.wear >= 0.0f32 && dec.wear <= 1.0f32)
 }

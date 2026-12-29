@@ -1,6 +1,17 @@
 namespace pora_world.tests
 
 @budget(max_heap_allocs: 0)
+priv fn zero_alloc_nanite_world_tick(
+    mut s: pora_world.NaniteWorldStreamer,
+    cam_pos: pora_world.WorldPos64,
+    cam_vel: pora_math.Vec3,
+    cam_fwd_xz: pora_math.Vec2,
+    dt_s: f32,
+) -> pora_world.NaniteWorldTickStats {
+    s.tick(cam_pos, cam_vel, cam_fwd_xz, dt_s)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn zero_alloc_partition_tick(
     mut wp: pora_world.WorldPartition,
     cam_pos: pora_world.WorldPos64,
@@ -12,7 +23,6 @@ priv fn zero_alloc_partition_tick(
 }
 
 test "world_pos64_proves_sub_1e5m_precision_at_50km_and_origin_rebasing" {
-    // Place camera and target 50,000 meters (50 km) from world origin!
     let base_x: f64 = 50000.0f64
     let base_y: f64 = 12.5f64
     let base_z: f64 = -50000.0f64
@@ -23,31 +33,23 @@ test "world_pos64_proves_sub_1e5m_precision_at_50km_and_origin_rebasing" {
     let exact_dz: f64 = -0.654321f64
     let prop = pora_world.WorldPos64.from_f64(base_x + exact_dx, base_y + exact_dy, base_z + exact_dz)
 
-    // Verify sector decomposition at 50 km (`50000 / 64 = 781.25 -> sector 781, local 16.0`)
     assert cam.sector_x == 781i32
     assert cam.local_x >= 0.0f32 && cam.local_x < 64.0f32
     assert cam.sector_z == -782i32
     assert cam.local_z >= 0.0f32 && cam.local_z < 64.0f32
 
-    // Rebase camera-relative WorldOrigin to 50 km
     let origin = pora_world.WorldOrigin.new()
     assert origin.update_for_camera(cam)
     assert origin.rebase_count == 1u64
 
-    // Compute GPU f32 camera-relative coordinates after origin rebasing
     let cam_gpu = origin.to_render_pos(cam)
     let prop_gpu = origin.to_render_pos(prop)
     let rel_delta = prop_gpu.sub(cam_gpu)
 
-    // Prove local precision error is strictly < 1e-5 m at 50,000 m from origin!
-    let err_x = std.f64.abs(rel_delta.x.to_f64() - exact_dx)
-    let err_y = std.f64.abs(rel_delta.y.to_f64() - exact_dy)
-    let err_z = std.f64.abs(rel_delta.z.to_f64() - exact_dz)
-    assert err_x < 1.0e-5f64
-    assert err_y < 1.0e-5f64
-    assert err_z < 1.0e-5f64
+    assert std.f64.abs(rel_delta.x.to_f64() - exact_dx) < 1.0e-5f64
+    assert std.f64.abs(rel_delta.y.to_f64() - exact_dy) < 1.0e-5f64
+    assert std.f64.abs(rel_delta.z.to_f64() - exact_dz) < 1.0e-5f64
 
-    // Also verify delta_to_f32 and inverse from_render_pos round-trip at 50 km
     let direct_delta = cam.delta_to_f32(prop)
     assert std.f32.abs(direct_delta.x - exact_dx.to_f32()) < 1.0e-5f32
     assert std.f32.abs(direct_delta.z - exact_dz.to_f32()) < 1.0e-5f32
@@ -59,55 +61,63 @@ test "world_pos64_proves_sub_1e5m_precision_at_50km_and_origin_rebasing" {
     assert std.f64.abs(rz - (base_z + exact_dz)) < 1.0e-5f64
 }
 
-test "world_partition_16km_100k_props_10km_sprint_zero_alloc_sub_05ms_and_deterministic" {
-    let wp = pora_world.WorldPartition.new(0x7D_1616_2026u64)
-    let wp_ref = pora_world.WorldPartition.new(0x7D_1616_2026u64)
+test "wave8_unified_nanite_world_streamer_16km_100k_props_10km_sprint_zero_alloc_sub_05ms" {
+    let streamer = pora_world.NaniteWorldStreamer.new(0x8B_1616_2026u64)
+    let streamer_ref = pora_world.NaniteWorldStreamer.new(0x8B_1616_2026u64)
 
-    // 1. Verify full 16 km x 16 km (256+ km²) grid with 100,000+ logical world props
-    assert wp.cells.len() == pora_world.WORLD_CELL_COUNT
-    assert wp.total_logical_props >= 100_000u64
-    assert wp.horizon_landmarks.len() == pora_world.HORIZON_LANDMARK_COUNT
+    // 1. Verify full 16 km x 16 km (268.4 km²) continuous Nanite world with 100,000+ logical props
+    assert streamer.sectors.len() == pora_world.WORLD_SECTOR_COUNT
+    assert streamer.macro_roots.len() == pora_world.WORLD_MACRO_COUNT
+    assert streamer.total_logical_props >= 100_000u64
 
-    // 2. Simulate a continuous 10 km sprint diagonally across the 16 km x 16 km open world:
-    //    500 ticks x 20 m/tick = 10,000 m continuous sprint (velocity ~ 1200 m/min = 20 m/step)
+    // 2. Verify real 4096B NVMe `.ppak` Nanite cluster page cooking & direct zero-alloc load!
+    let sample_sectors: [u32; 4] = [1024u32, 1025u32, 2048u32, 2049u32]
+    let ppak_bytes = streamer.cook_sectors_ppak(sample_sectors, true)?
+    assert (ppak_bytes.len() & 4095u64) == 0u64
+    let reader = pora_io.PpakReader.open(ppak_bytes.view_of())?
+    let ppak_pool = pora_world.NanitePagePool.new()
+    assert ppak_pool.load_page_from_ppak_into_slot(reader, ppak_bytes.view_of(), 2048u32, 0u8, 0u64, 1u32, 4.0f32, false)?
+    assert ppak_pool.slots[0].occupied && ppak_pool.slots[0].sector_id == 2048u32
+    assert ppak_pool.slots[0].cluster_count >= 25u16 && ppak_pool.slots[0].cluster_count <= 31u16
+
+    // 3. Continuous 10 km diagonal sprint across the 16 km x 16 km world (500 ticks × 20 m/tick = 10,000 m)
     let cam = pora_world.WorldPos64.from_f64(-4800.0f64, 2.0f64, -4800.0f64)
     let dir = pora_math.Vec2.new(0.70710678f32, 0.70710678f32)
     let step_m: f32 = 20.0f32
     let dt_s: f32 = 1.0f32 / 60.0f32
-    // Express real-time sprint velocity for 1.5s predictive lookahead (~120 m/s fast traversal vehicle/sprint)
     let vel = pora_math.Vec3.new(dir.x * 120.0f32, 0.0f32, dir.y * 120.0f32)
 
-    // Warm up 8 ticks before timing window
+    // Warm up 8 ticks so initial nearby LOD 0/1 `.ppak` pages stream in cleanly
     for _ in 0u32..8u32 {
-        let _ = zero_alloc_partition_tick(mut wp, cam, vel, dir, dt_s)
+        let _ = zero_alloc_nanite_world_tick(mut streamer, cam, vel, dir, dt_s)
     }
 
     let ticks: u64 = 500u64
-    let seen_near: u64 = 0u64
-    let seen_mid: u64 = 0u64
-    let seen_far: u64 = 0u64
-    let seen_horizon: u64 = 0u64
-    let max_active_draws: u32 = 0u32
+    let seen_lod0: u64 = 0u64
+    let seen_lod1: u64 = 0u64
+    let seen_lod2: u64 = 0u64
+    let seen_lod3: u64 = 0u64
+    let max_active: u32 = 0u32
 
     let t0 = std.perf.now_ns()
     for _ in 0u64..ticks {
         cam = cam.offset_m(dir.x * step_m, 0.0f32, dir.y * step_m)
-        let st = zero_alloc_partition_tick(mut wp, cam, vel, dir, dt_s)
+        let st = zero_alloc_nanite_world_tick(mut streamer, cam, vel, dir, dt_s)
 
-        // Strict <= 1 cell/frame load & unload stutter budget!
-        assert st.cells_loaded <= 1u32
-        assert st.cells_unloaded <= 1u32
-        // Bounded active draw instances!
+        // Strict bounded <= 4 pages/tick load & eviction budget (zero streaming stutter!)
+        assert st.pages_loaded <= pora_world.NANITE_MAX_STREAM_PAGES_PER_TICK
+        assert st.pages_evicted <= pora_world.NANITE_MAX_STREAM_PAGES_PER_TICK
+        assert st.resident_pages.to_u64() <= pora_world.NANITE_MAX_RESIDENT_PAGES
         assert st.active_draw_instances > 0u32
-        assert st.active_draw_instances.to_u64() <= pora_world.MAX_VISIBLE_INSTANCES
-        assert st.resident_cells.to_u64() <= pora_world.MAX_RESIDENT_CELLS
+        assert st.active_draw_instances.to_u64() <= pora_world.NANITE_MAX_VISIBLE_CLUSTERS
+        assert st.total_tris_drawn > 0u32
 
-        seen_near += st.near_draws.to_u64()
-        seen_mid += st.mid_draws.to_u64()
-        seen_far += st.far_draws.to_u64()
-        seen_horizon += st.horizon_draws.to_u64()
-        if st.active_draw_instances > max_active_draws {
-            max_active_draws = st.active_draw_instances
+        seen_lod0 += st.lod0_leaf_clusters.to_u64()
+        seen_lod1 += st.lod1_clusters.to_u64()
+        seen_lod2 += st.lod2_sector_clusters.to_u64()
+        seen_lod3 += st.lod3_macro_clusters.to_u64()
+        if st.active_draw_instances > max_active {
+            max_active = st.active_draw_instances
         }
     }
     let elapsed_ns = std.perf.now_ns() - t0
@@ -115,32 +125,49 @@ test "world_partition_16km_100k_props_10km_sprint_zero_alloc_sub_05ms_and_determ
 
     // Distance covered across sprint MUST be >= 10,000 m (10 km)!
     let start_pos = pora_world.WorldPos64.from_f64(-4800.0f64, 2.0f64, -4800.0f64)
-    let sprint_dist_m = start_pos.dist_xz_f64(cam)
-    assert sprint_dist_m >= 9999.0f64
+    assert start_pos.dist_xz_f64(cam) >= 9999.0f64
 
-    // Verify all 4 HLOD rings contributed draws, origin rebased repeatedly, and predictive prefetch fired!
-    assert seen_near > 0u64
-    assert seen_mid > 0u64
-    assert seen_far > 0u64
-    assert seen_horizon > 0u64
-    assert wp.origin.rebase_count >= 50u64
-    assert wp.total_cells_loaded >= 40u64
-    assert wp.total_cells_unloaded >= 10u64
-    assert wp.total_prefetched_cells > 0u64
-    assert max_active_draws.to_u64() <= pora_world.MAX_VISIBLE_INSTANCES
+    // Prove continuous error-driven LOD 0 (sub-pixel leaves) through LOD 3 (16 km roots),
+    // repeated 64-bit origin rebasing, 4096B `.ppak` page decode throughput, and velocity prefetch!
+    assert seen_lod0 > 0u64
+    assert seen_lod1 > 0u64
+    assert seen_lod2 > 0u64
+    assert seen_lod3 > 0u64
+    assert streamer.origin.rebase_count >= 50u64
+    assert streamer.page_pool.total_pages_loaded >= 60u64
+    assert streamer.page_pool.total_pages_evicted >= 20u64
+    assert streamer.page_pool.total_pages_prefetched > 0u64
+    assert streamer.page_pool.total_ppak_bytes_decoded == streamer.page_pool.total_pages_loaded * 4096u64
+    assert max_active.to_u64() <= pora_world.NANITE_MAX_VISIBLE_CLUSTERS
 
-    // Hard Wave 7 SLA: average CPU time per tick MUST be < 500 us (< 0.5 ms)!
+    // Hard Wave 8 SLA: average CPU time per tick MUST be < 500 us (< 0.5 ms)!
     assert avg_us < 500u64
 
-    // 3. Verify bit-identical determinism on a second independent WorldPartition instance
+    // 4. Prove continuous error-target adaptation (tighter error_px = more fine detail, NO hardcoded rings!)
+    let s_coarse = pora_world.NaniteWorldStreamer.new(0x8B_1616_2026u64)
+    let s_fine = pora_world.NaniteWorldStreamer.new(0x8B_1616_2026u64)
+    s_coarse.set_projection(8.0f32, pora_world.NANITE_DEFAULT_PROJ_SCALE)
+    s_fine.set_projection(0.5f32, pora_world.NANITE_DEFAULT_PROJ_SCALE)
+    let probe_cam = pora_world.WorldPos64.from_f64(0.0f64, 4.0f64, 0.0f64)
+    let zero_v = pora_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+    let fwd = pora_math.Vec2.new(0.0f32, -1.0f32)
+    for _ in 0u32..12u32 {
+        let _ = zero_alloc_nanite_world_tick(mut s_coarse, probe_cam, zero_v, fwd, dt_s)
+        let _ = zero_alloc_nanite_world_tick(mut s_fine, probe_cam, zero_v, fwd, dt_s)
+    }
+    let st_coarse = zero_alloc_nanite_world_tick(mut s_coarse, probe_cam, zero_v, fwd, dt_s)
+    let st_fine = zero_alloc_nanite_world_tick(mut s_fine, probe_cam, zero_v, fwd, dt_s)
+    assert st_fine.lod0_leaf_clusters + st_fine.lod1_clusters > st_coarse.lod0_leaf_clusters + st_coarse.lod1_clusters
+
+    // 5. Verify bit-identical determinism & WorldPartition façade zero-alloc parity
     let cam_ref = pora_world.WorldPos64.from_f64(-4800.0f64, 2.0f64, -4800.0f64)
-    let wp_check = pora_world.WorldPartition.new(0x7D_1616_2026u64)
+    let wp_check = pora_world.WorldPartition.new(0x8B_1616_2026u64)
     for _ in 0u32..24u32 {
         cam_ref = cam_ref.offset_m(dir.x * step_m, 0.0f32, dir.y * step_m)
-        let a = zero_alloc_partition_tick(mut wp_ref, cam_ref, vel, dir, dt_s)
+        let a = zero_alloc_nanite_world_tick(mut streamer_ref, cam_ref, vel, dir, dt_s)
         let b = zero_alloc_partition_tick(mut wp_check, cam_ref, vel, dir, dt_s)
         assert a.draw_checksum == b.draw_checksum
         assert a.active_draw_instances == b.active_draw_instances
-        assert a.cells_loaded == b.cells_loaded
+        assert a.pages_loaded == b.pages_loaded
     }
 }

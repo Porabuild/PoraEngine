@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "pora_io" }
         Dep { name: "pora_math" }
+        Dep { name: "pora_rhi" }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["pora_nvme_*"]

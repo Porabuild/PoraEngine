@@ -178,3 +178,76 @@ test "nvme_direct_ppak_write_aligned_readback_checksum_and_throughput" {
         assert pora_io_native.remove_ppak_file(odd_path)
     }
 }
+
+test "nvme_direct_nanite_cluster_page_ppak_streaming_roundtrip" {
+    provide { pora_io_native.NativeNvme } {
+        let src_clusters = Vec.with_capacity<pora_rhi.NaniteClusterGpu>(32u64)
+        for i in 0u32..32u32 {
+            let fi = i.to_f32()
+            src_clusters.push(pora_rhi.NaniteClusterGpu {
+                cull_sphere: std.simd.f32x4.from_array([fi * 3.0f32, 1.5f32, -fi * 2.0f32, 6.0f32]),
+                cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, -0.25f32]),
+                lod_sphere_err: std.simd.f32x4.from_array([fi * 3.0f32, 1.5f32, -fi * 2.0f32, 0.0f32]),
+                parent_sphere_err: std.simd.f32x4.from_array([48.0f32, 2.0f32, -32.0f32, 0.28f32]),
+                first_vertex: i * 64u32,
+                first_tri: i * 124u32,
+                counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(116u32, 60u32, 0u32, 42u32),
+                radii_f16_packed: pora_rhi.pack_f16_ceil_u16(6.0f32) | (pora_rhi.pack_f16_ceil_u16(24.0f32) << 16u32),
+                group_id: i / 4u32,
+                material_slot_tag: i % 6u32,
+                mesh_id: i % 17u32,
+                cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF,
+            })
+        }
+
+        let p0 = pora_io.encode_nanite_cluster_page(1u32, 2048u32, 0u8, 1u8, src_clusters.view_of())?
+        let p1 = pora_io.encode_nanite_cluster_page(2u32, 2048u32, 1u8, 1u8, src_clusters.view_of()[0u64..12u64])?
+        let pages = Vec.with_capacity<u8>(8192u64)
+        for k in 0u64..4096u64 { pages.push(p0[k]) }
+        for k in 0u64..4096u64 { pages.push(p1[k]) }
+        let ids = [pora_io.nanite_page_asset_id(2048u32, 0u8), pora_io.nanite_page_asset_id(2048u32, 1u8)]
+        let ppak_bytes = pora_io.pack_nanite_pages_to_ppak(ids, pages.view_of(), true)?
+        assert (ppak_bytes.len() & 4095u64) == 0u64
+
+        let path = pora_io_native.nvme_temp_path("wave8_nanite_pages.ppak")
+        pora_io_native.write_ppak_file(path, ppak_bytes.view_of())?
+        {
+            let f = pora_io_native.NvmeFile.open(path)?
+            defer f.close()
+            let (hdr, toc) = f.load_ppak_toc()?
+            assert hdr.entry_count == 2u32
+
+            let page_scratch = Vec.filled<u8>(4096u64, 0u8)
+            let raw_scratch = Vec.filled<u8>(4096u64, 0u8)
+            let out_clusters = Vec.filled<pora_rhi.NaniteClusterGpu>(42u64, pora_io.zero_nanite_cluster_gpu())
+            let (ph0, _) = f.stream_nanite_page_into(
+                hdr,
+                toc.view_of(),
+                2048u32,
+                0u8,
+                mut page_scratch.slice_mut(0u64, 4096u64),
+                mut raw_scratch.slice_mut(0u64, 4096u64),
+                mut out_clusters.slice_mut(0u64, 42u64),
+            )?
+            assert ph0.sector_id == 2048u32 && ph0.lod_level == 0u8 && ph0.cluster_count == 32u16
+            for i in 0u64..32u64 {
+                assert pora_io.nanite_cluster_bit_eq(out_clusters[i], src_clusters[i])
+            }
+
+            let (ph1, _) = f.stream_nanite_page_into(
+                hdr,
+                toc.view_of(),
+                2048u32,
+                1u8,
+                mut page_scratch.slice_mut(0u64, 4096u64),
+                mut raw_scratch.slice_mut(0u64, 4096u64),
+                mut out_clusters.slice_mut(0u64, 42u64),
+            )?
+            assert ph1.sector_id == 2048u32 && ph1.lod_level == 1u8 && ph1.cluster_count == 12u16
+            for i in 0u64..12u64 {
+                assert pora_io.nanite_cluster_bit_eq(out_clusters[i], src_clusters[i])
+            }
+        }
+        assert pora_io_native.remove_ppak_file(path)
+    }
+}

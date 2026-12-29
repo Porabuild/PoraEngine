@@ -217,6 +217,37 @@ pub fn NvmeFile.stream_ppak_asset_into(
     (raw_n, lat_us)
 }
 
+/// Zero-seek direct NVMe 4096-byte Nanite Cluster Page stream + FNV-1a verification + unpack
+/// directly into caller-owned `out_clusters` (zero steady-state heap allocations!).
+/// Returns `(decoded_header, nvme_read_latency_us)`.
+pub fn NvmeFile.stream_nanite_page_into(
+    f: NvmeFile,
+    header: pora_io.PpakHeader,
+    toc_bytes: [u8],
+    sector_id: u32,
+    lod_level: u8,
+    mut page_scratch_4k: [u8],
+    mut raw_scratch_4k: [u8],
+    mut out_clusters: [pora_rhi.NaniteClusterGpu],
+) -> (pora_io.NanitePageHeader, u64) needs { NativeNvme } fails { NvmeError, pora_io.PpakError } {
+    if raw_scratch_4k.len() < pora_io.NANITE_PAGE_BYTES {
+        fail pora_io.PpakError.OutputBufferTooSmall
+    }
+    let asset_id = pora_io.nanite_page_asset_id(sector_id, lod_level)
+    let (raw_n, lat_us) = f.stream_ppak_asset_into(
+        header,
+        toc_bytes,
+        asset_id,
+        mut page_scratch_4k,
+        mut raw_scratch_4k[0u64..pora_io.NANITE_PAGE_BYTES],
+    )?
+    if raw_n != pora_io.NANITE_PAGE_BYTES {
+        fail pora_io.PpakError.AssetBoundsInvalid
+    }
+    let ph = pora_io.decode_nanite_cluster_page_into(raw_scratch_4k[0u64..pora_io.NANITE_PAGE_BYTES], mut out_clusters)?
+    (ph, lat_us)
+}
+
 pub fn NvmeFile.close(move f: NvmeFile) needs { NativeNvme } {
     let NvmeFile { handle, .. } = move f
     if handle != 0u64 {

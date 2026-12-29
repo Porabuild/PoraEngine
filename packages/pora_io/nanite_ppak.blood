@@ -1,0 +1,301 @@
+/// Pora Engine Wave 8 — 4096-Byte NVMe LBA-Aligned `.ppak` Nanite Cluster Page Codec (`pora_io`).
+/// 100% Pure Blood (`caps: []`), zero C FFI, WASM32 & VM-fuzz safe, `@budget(max_heap_allocs: 0)`
+/// on both page encoding (`encode_nanite_cluster_page_into`) and decoding (`decode_nanite_cluster_page_into`).
+///
+/// Binary Layout of One 4096-Byte NVMe Nanite Cluster Page:
+///   - `0..4`   (`u32`): Magic `NANITE_PAGE_MAGIC = 0x504E_414E` (`"NANP"`)
+///   - `4..8`   (`u32`): `version = 1`
+///   - `8..12`  (`u32`): `page_id`
+///   - `12..16` (`u32`): `sector_id`
+///   - `16..18` (`u16`): `cluster_count` (`<= 42`)
+///   - `18`     (`u8`):  `lod_level` (`0` = sub-pixel leaf page .. `3` = coarse root page)
+///   - `19`     (`u8`):  `biome_id`
+///   - `20..24` (`u32`): `flags` (reserved `0`)
+///   - `24..32` (`u64`): `page_fnv64` (FNV-1a over `bytes[0..24]` + `bytes[32..4096]`)
+///   - `32..4064`: `cluster_count` × 96-byte little-endian `pora_rhi.NaniteClusterGpu` records
+///                 (`32 + 42 * 96 = 4064 <= 4096 B`)
+///   - `4064..4096`: zero padding to exact `4096 B` NVMe LBA page boundary!
+namespace pora_io
+
+pub const NANITE_PAGE_MAGIC: u32 = 0x504E_414Eu32 // "NANP"
+pub const NANITE_PAGE_VERSION: u32 = 1u32
+pub const NANITE_PAGE_BYTES: u64 = PPAK_PAGE_SIZE // 4096 B exact
+pub const NANITE_PAGE_HEADER_BYTES: u64 = 32u64
+pub const NANITE_CLUSTER_RECORD_BYTES: u64 = 96u64
+pub const NANITE_MAX_CLUSTERS_PER_PAGE: u32 = 42u32 // 32 + 42 * 96 = 4064 <= 4096 B
+pub const PPAK_KIND_NANITE_PAGE: u16 = 0x4Eu16
+
+/// Returns a zero-initialized `pora_rhi.NaniteClusterGpu` placeholder for pre-allocated page buffers.
+@inline
+pub fn zero_nanite_cluster_gpu() -> pora_rhi.NaniteClusterGpu {
+    let z = std.simd.f32x4.splat(0.0f32)
+    pora_rhi.NaniteClusterGpu {
+        cull_sphere: z,
+        cone_axis_cutoff: z,
+        lod_sphere_err: z,
+        parent_sphere_err: z,
+        first_vertex: 0u32,
+        first_tri: 0u32,
+        counts_lod_page: 0u32,
+        radii_f16_packed: 0u32,
+        group_id: 0u32,
+        material_slot_tag: 0u32,
+        mesh_id: 0u32,
+        cluster_flags: 0u32,
+    }
+}
+
+@inline
+priv fn f32x4_bit_eq(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    std.f32.to_bits(aa[0]) == std.f32.to_bits(bb[0])
+        && std.f32.to_bits(aa[1]) == std.f32.to_bits(bb[1])
+        && std.f32.to_bits(aa[2]) == std.f32.to_bits(bb[2])
+        && std.f32.to_bits(aa[3]) == std.f32.to_bits(bb[3])
+}
+
+/// Bit-exact equality across all 96 bytes of two `pora_rhi.NaniteClusterGpu` records.
+pub fn nanite_cluster_bit_eq(a: pora_rhi.NaniteClusterGpu, b: pora_rhi.NaniteClusterGpu) -> bool {
+    f32x4_bit_eq(a.cull_sphere, b.cull_sphere)
+        && f32x4_bit_eq(a.cone_axis_cutoff, b.cone_axis_cutoff)
+        && f32x4_bit_eq(a.lod_sphere_err, b.lod_sphere_err)
+        && f32x4_bit_eq(a.parent_sphere_err, b.parent_sphere_err)
+        && a.first_vertex == b.first_vertex
+        && a.first_tri == b.first_tri
+        && a.counts_lod_page == b.counts_lod_page
+        && a.radii_f16_packed == b.radii_f16_packed
+        && a.group_id == b.group_id
+        && a.material_slot_tag == b.material_slot_tag
+        && a.mesh_id == b.mesh_id
+        && a.cluster_flags == b.cluster_flags
+}
+
+/// Decoded 32-byte header of one 4096B NVMe-aligned `.ppak` Nanite Cluster Page.
+@derive(Copy, Eq, Show)
+pub struct NanitePageHeader {
+    pub page_id: u32
+    pub sector_id: u32
+    pub cluster_count: u16
+    pub lod_level: u8
+    pub biome_id: u8
+    pub page_fnv64: u64
+}
+
+/// Deterministic non-zero 64-bit `.ppak` asset ID for `(sector_id, lod_level)` Nanite Cluster Pages.
+@inline
+@overflow(wrap)
+pub fn nanite_page_asset_id(sector_id: u32, lod_level: u8) -> u64 {
+    let h = fnv1a_mix_u64(FNV1A_OFFSET_BASIS, 0x4E41_4E49_5445_5047u64) // "NANITEPG"
+    let h2 = fnv1a_mix_u64(h, sector_id.to_u64() | (lod_level.to_u64() << 32u64))
+    let h3 = fnv1a_mix_u64(h2, 0x5738_434Cu64)
+    if h3 == 0u64 { 1u64 } else { h3 }
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv1a_nanite_page(page_bytes: [u8]) -> u64 {
+    let h = FNV1A_OFFSET_BASIS
+    for i in 0u64..24u64 {
+        h = (h ^ page_bytes[i].to_u64()) * FNV1A_PRIME
+    }
+    for i in NANITE_PAGE_HEADER_BYTES..NANITE_PAGE_BYTES {
+        h = (h ^ page_bytes[i].to_u64()) * FNV1A_PRIME
+    }
+    h
+}
+
+@inline
+priv fn write_f32x4_le(mut dst: [u8], off: u64, v: simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(v)
+    write_u32_le(mut dst, off + 0u64, std.f32.to_bits(a[0]))
+    write_u32_le(mut dst, off + 4u64, std.f32.to_bits(a[1]))
+    write_u32_le(mut dst, off + 8u64, std.f32.to_bits(a[2]))
+    write_u32_le(mut dst, off + 12u64, std.f32.to_bits(a[3]))
+}
+
+@inline
+priv fn read_f32x4_le(src: [u8], off: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(read_u32_le(src, off + 0u64)),
+        std.f32.from_bits(read_u32_le(src, off + 4u64)),
+        std.f32.from_bits(read_u32_le(src, off + 8u64)),
+        std.f32.from_bits(read_u32_le(src, off + 12u64)),
+    ])
+}
+
+/// Zero-alloc serializer writing up to `42` `NaniteClusterGpu` records into an exact 4096-byte
+/// NVMe LBA-aligned page buffer with full 4096B FNV-1a integrity protection.
+pub fn encode_nanite_cluster_page_into(
+    page_id: u32,
+    sector_id: u32,
+    lod_level: u8,
+    biome_id: u8,
+    clusters: [pora_rhi.NaniteClusterGpu],
+    mut out_page_4k: [u8],
+) -> u64 fails { PpakError } {
+    if out_page_4k.len() < NANITE_PAGE_BYTES {
+        fail .OutputBufferTooSmall
+    }
+    if clusters.len() > NANITE_MAX_CLUSTERS_PER_PAGE.to_u64() {
+        fail .AssetBoundsInvalid
+    }
+    for i in 0u64..NANITE_PAGE_BYTES {
+        out_page_4k[i] = 0u8
+    }
+
+    let n = clusters.len()
+    write_u32_le(mut out_page_4k, 0u64, NANITE_PAGE_MAGIC)
+    write_u32_le(mut out_page_4k, 4u64, NANITE_PAGE_VERSION)
+    write_u32_le(mut out_page_4k, 8u64, page_id)
+    write_u32_le(mut out_page_4k, 12u64, sector_id)
+    write_u16_le(mut out_page_4k, 16u64, n.to_u16())
+    out_page_4k[18u64] = lod_level
+    out_page_4k[19u64] = biome_id
+    write_u32_le(mut out_page_4k, 20u64, 0u32)
+
+    for i in 0u64..n {
+        let c = clusters[i]
+        let base = NANITE_PAGE_HEADER_BYTES + i * NANITE_CLUSTER_RECORD_BYTES
+        write_f32x4_le(mut out_page_4k, base + 0u64, c.cull_sphere)
+        write_f32x4_le(mut out_page_4k, base + 16u64, c.cone_axis_cutoff)
+        write_f32x4_le(mut out_page_4k, base + 32u64, c.lod_sphere_err)
+        write_f32x4_le(mut out_page_4k, base + 48u64, c.parent_sphere_err)
+        write_u32_le(mut out_page_4k, base + 64u64, c.first_vertex)
+        write_u32_le(mut out_page_4k, base + 68u64, c.first_tri)
+        write_u32_le(mut out_page_4k, base + 72u64, c.counts_lod_page)
+        write_u32_le(mut out_page_4k, base + 76u64, c.radii_f16_packed)
+        write_u32_le(mut out_page_4k, base + 80u64, c.group_id)
+        write_u32_le(mut out_page_4k, base + 84u64, c.material_slot_tag)
+        write_u32_le(mut out_page_4k, base + 88u64, c.mesh_id)
+        write_u32_le(mut out_page_4k, base + 92u64, c.cluster_flags)
+    }
+
+    let hash = fnv1a_nanite_page(out_page_4k)
+    write_u64_le(mut out_page_4k, 24u64, hash)
+    hash
+}
+
+/// Convenience allocating wrapper returning an exact 4096-byte NVMe Nanite Cluster Page `Vec<u8>`.
+pub fn encode_nanite_cluster_page(
+    page_id: u32,
+    sector_id: u32,
+    lod_level: u8,
+    biome_id: u8,
+    clusters: [pora_rhi.NaniteClusterGpu],
+) -> Vec<u8> fails { PpakError } {
+    let buf = Vec.filled<u8>(NANITE_PAGE_BYTES, 0u8)
+    let _ = encode_nanite_cluster_page_into(
+        page_id,
+        sector_id,
+        lod_level,
+        biome_id,
+        clusters,
+        mut buf.slice_mut(0u64, NANITE_PAGE_BYTES),
+    )?
+    buf
+}
+
+/// Zero-alloc decoder & strict FNV-1a verifier unpacking one 4096-byte NVMe Nanite Cluster Page
+/// directly into caller-owned `out_clusters` (`@budget(max_heap_allocs: 0)` safe!).
+pub fn decode_nanite_cluster_page_into(
+    page_bytes: [u8],
+    mut out_clusters: [pora_rhi.NaniteClusterGpu],
+) -> NanitePageHeader fails { PpakError } {
+    if page_bytes.len() < NANITE_PAGE_BYTES {
+        fail .TruncatedHeader
+    }
+    let magic = read_u32_le(page_bytes, 0u64)
+    if magic != NANITE_PAGE_MAGIC {
+        fail .BadMagic
+    }
+    let version = read_u32_le(page_bytes, 4u64)
+    if version != NANITE_PAGE_VERSION {
+        fail .UnsupportedVersion
+    }
+    let page_id = read_u32_le(page_bytes, 8u64)
+    let sector_id = read_u32_le(page_bytes, 12u64)
+    let cluster_count = read_u16_le(page_bytes, 16u64)
+    let lod_level = page_bytes[18u64]
+    let biome_id = page_bytes[19u64]
+    let stored_hash = read_u64_le(page_bytes, 24u64)
+
+    if cluster_count.to_u32() > NANITE_MAX_CLUSTERS_PER_PAGE {
+        fail .AssetBoundsInvalid
+    }
+    if out_clusters.len() < cluster_count.to_u64() {
+        fail .OutputBufferTooSmall
+    }
+    let calc_hash = fnv1a_nanite_page(page_bytes)
+    if calc_hash != stored_hash {
+        fail .PayloadChecksumMismatch
+    }
+
+    let n = cluster_count.to_u64()
+    for i in 0u64..n {
+        let base = NANITE_PAGE_HEADER_BYTES + i * NANITE_CLUSTER_RECORD_BYTES
+        out_clusters[i] = pora_rhi.NaniteClusterGpu {
+            cull_sphere: read_f32x4_le(page_bytes, base + 0u64),
+            cone_axis_cutoff: read_f32x4_le(page_bytes, base + 16u64),
+            lod_sphere_err: read_f32x4_le(page_bytes, base + 32u64),
+            parent_sphere_err: read_f32x4_le(page_bytes, base + 48u64),
+            first_vertex: read_u32_le(page_bytes, base + 64u64),
+            first_tri: read_u32_le(page_bytes, base + 68u64),
+            counts_lod_page: read_u32_le(page_bytes, base + 72u64),
+            radii_f16_packed: read_u32_le(page_bytes, base + 76u64),
+            group_id: read_u32_le(page_bytes, base + 80u64),
+            material_slot_tag: read_u32_le(page_bytes, base + 84u64),
+            mesh_id: read_u32_le(page_bytes, base + 88u64),
+            cluster_flags: read_u32_le(page_bytes, base + 92u64),
+        }
+    }
+
+    NanitePageHeader {
+        page_id,
+        sector_id,
+        cluster_count,
+        lod_level,
+        biome_id,
+        page_fnv64: stored_hash,
+    }
+}
+
+/// Packs `asset_ids.len()` contiguous 4096-byte Nanite cluster pages (`pages_4k`) into a
+/// 4096B-LBA-aligned `.ppak` archive via `PpakBuilder`.
+pub fn pack_nanite_pages_to_ppak(
+    asset_ids: [u64],
+    pages_4k: [u8],
+    compress: bool,
+) -> Vec<u8> fails { PpakError } {
+    if pages_4k.len() < asset_ids.len() * NANITE_PAGE_BYTES {
+        fail .AssetBoundsInvalid
+    }
+    let builder = PpakBuilder.new()
+    for i in 0u64..asset_ids.len() {
+        let start = i * NANITE_PAGE_BYTES
+        let end = start + NANITE_PAGE_BYTES
+        builder.add_asset_id(asset_ids[i], pages_4k[start..end], compress, PPAK_KIND_NANITE_PAGE)?
+    }
+    builder.build()?
+}
+
+/// Zero-alloc O(1) `.ppak` lookup + LZ4/RAW decode + 4096B Nanite Cluster Page unpack directly
+/// into `out_clusters` (`@budget(max_heap_allocs: 0)` safe!).
+pub fn read_nanite_page_from_ppak_into(
+    reader: PpakReader,
+    pack_bytes: [u8],
+    sector_id: u32,
+    lod_level: u8,
+    mut scratch_4k: [u8],
+    mut out_clusters: [pora_rhi.NaniteClusterGpu],
+) -> NanitePageHeader fails { PpakError } {
+    if scratch_4k.len() < NANITE_PAGE_BYTES {
+        fail .OutputBufferTooSmall
+    }
+    let aid = nanite_page_asset_id(sector_id, lod_level)
+    let got = reader.read_asset_into(pack_bytes, aid, mut scratch_4k[0u64..NANITE_PAGE_BYTES])?
+    if got != NANITE_PAGE_BYTES {
+        fail .AssetBoundsInvalid
+    }
+    decode_nanite_cluster_page_into(scratch_4k[0u64..NANITE_PAGE_BYTES], mut out_clusters)?
+}
