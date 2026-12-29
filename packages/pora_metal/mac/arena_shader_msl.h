@@ -1,10 +1,11 @@
 #ifndef PORA_ARENA_SHADER_MSL_H
 #define PORA_ARENA_SHADER_MSL_H
 
-// Metal utility kernels complementing single-source Khronos Slang Wave 4 shaders:
+// Metal utility kernels complementing single-source Khronos Slang Wave 5 shaders:
 //   - depth_prepass_vs: ultra-fast 1x D32F primary depth prepass (VertexGpu 32B)
-//   - hiz_downsample_cs: computes 120x68 max-depth Hi-Z + center surface depth for ReSTIR
-//   - build_indirect_args_cs: converts GPU mega_cull_cs output into MTLDrawIndexedPrimitivesIndirectArguments
+//   - hiz_downsample_cs: fallback 120x68 max-depth Hi-Z + center depth
+//   - build_indirect_args_cs: converts GPU mega_cull_cs surviving IndirectClusterCmds into
+//     per-cluster MTLDrawIndexedPrimitivesIndirectArguments (`use_cluster_cmds == 1`) + whole-mesh VSM args!
 static const char *kPoraMetalUtilShaderCStr =
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -110,7 +111,7 @@ static const char *kPoraMetalUtilShaderCStr =
 "    uint max_cmds;\n"
 "    uint bucket_count;\n"
 "    uint use_cluster_cmds;\n"
-"    uint pad0;\n"
+"    uint pool_cluster_count;\n"
 "};\n"
 "\n"
 "kernel void build_indirect_args_cs(\n"
@@ -119,34 +120,41 @@ static const char *kPoraMetalUtilShaderCStr =
 "    device const MeshBucketInfo *buckets [[buffer(1)]],\n"
 "    device const IndirectClusterCmd *cluster_cmds [[buffer(2)]],\n"
 "    device const uint *draw_counter [[buffer(3)]],\n"
-"    device MtlIndirectDrawArgs *out_args [[buffer(4)]]\n"
+"    device MtlIndirectDrawArgs *out_args [[buffer(4)]],\n"
+"    device const uint *world_to_pool [[buffer(5)]],\n"
+"    device const uint *pool_to_mesh [[buffer(6)]],\n"
+"    device MtlIndirectDrawArgs *out_cluster_args [[buffer(7)]]\n"
 ") {\n"
-"    if (tid >= p.max_cmds) return;\n"
-"    MtlIndirectDrawArgs a;\n"
-"    a.indexCount = 0u;\n"
-"    a.instanceCount = 0u;\n"
-"    a.indexStart = 0u;\n"
-"    a.baseVertex = 0;\n"
-"    a.baseInstance = 0u;\n"
-"    if (p.use_cluster_cmds != 0u) {\n"
-"        uint emitted = min(draw_counter[0], p.max_cmds);\n"
-"        if (tid < emitted) {\n"
-"            IndirectClusterCmd c = cluster_cmds[tid];\n"
-"            a.indexCount = c.index_count;\n"
-"            a.instanceCount = 1u;\n"
-"            a.indexStart = c.first_index;\n"
-"            a.baseVertex = 0;\n"
-"            a.baseInstance = 0u;\n"
-"        }\n"
-"    } else if (tid < p.bucket_count) {\n"
+"    if (tid < p.bucket_count) {\n"
 "        MeshBucketInfo b = buckets[tid];\n"
+"        MtlIndirectDrawArgs a;\n"
 "        a.indexCount = b.index_count;\n"
 "        a.instanceCount = b.instance_count;\n"
 "        a.indexStart = b.first_index;\n"
 "        a.baseVertex = 0;\n"
 "        a.baseInstance = 0u;\n"
+"        out_args[tid] = a;\n"
 "    }\n"
-"    out_args[tid] = a;\n"
+"    if (p.use_cluster_cmds != 0u) {\n"
+"        uint emitted = min(draw_counter[0], p.max_cmds);\n"
+"        if (tid < emitted) {\n"
+"            IndirectClusterCmd c = cluster_cmds[tid];\n"
+"            if (c.cluster_id < p.max_cmds) {\n"
+"                uint pool_cid = world_to_pool[c.cluster_id];\n"
+"                if (pool_cid < p.pool_cluster_count) {\n"
+"                    uint mesh_id = pool_to_mesh[pool_cid];\n"
+"                    uint icnt = (mesh_id < p.bucket_count) ? buckets[mesh_id].instance_count : 1u;\n"
+"                    MtlIndirectDrawArgs ca;\n"
+"                    ca.indexCount = c.index_count;\n"
+"                    ca.instanceCount = icnt;\n"
+"                    ca.indexStart = c.first_index;\n"
+"                    ca.baseVertex = 0;\n"
+"                    ca.baseInstance = 0u;\n"
+"                    out_cluster_args[pool_cid] = ca;\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
 "}\n";
 
 // Minimal fallback shader ONLY used when out/shaders/*.metallib and out/shaders/*.slang.metal

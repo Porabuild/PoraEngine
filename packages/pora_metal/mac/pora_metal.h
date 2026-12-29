@@ -152,6 +152,8 @@ int32_t pora_metal_upload_particle_emitters(
     size_t emitter_count
 );
 
+int32_t pora_metal_verify_gpu_cloth(uint32_t steps);
+
 int32_t pora_metal_render_png(
     const PoraFrameUniforms *uniforms,
     const PoraDrawInstance *instances,

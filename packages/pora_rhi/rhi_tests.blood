@@ -130,6 +130,17 @@ test "Wave 4 7-pass GPU-driven render graph keeps all passes live, infers barrie
     assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
 }
 
+test "Wave 5 8-pass GPU-driven render graph includes particles + Hi-Z SSR, infers barriers, and aliases VRAM" {
+    assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64
+    assert std.mem.size_of<pora_rhi.ParticleEmitterGpu>() == 32u64
+    let g = pora_rhi.build_wave5_render_graph(1920u32, 1080u32)
+    let compiled = g.compile()
+    assert compiled.culled_passes == 0u32
+    assert compiled.ordered_passes.len() == 8u64
+    assert compiled.barriers.len() >= 18u64
+    assert compiled.peak_aliased_bytes < compiled.unaliased_bytes
+}
+
 test "Tier 0 Gpu.Sim executes linear handle pass lifecycle cleanly" {
     provide { gpu.Gpu.Sim } {
         let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {

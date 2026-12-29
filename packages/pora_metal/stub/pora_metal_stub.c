@@ -49,6 +49,11 @@ int32_t pora_metal_upload_particle_emitters(
     return -99;
 }
 
+int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
+    (void)steps;
+    return -99;
+}
+
 int32_t pora_metal_render_png(
     const PoraFrameUniforms *uniforms,
     const PoraDrawInstance *instances,

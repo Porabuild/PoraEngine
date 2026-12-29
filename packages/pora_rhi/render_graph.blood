@@ -273,3 +273,77 @@ pub fn build_wave4_render_graph(width: u32, height: u32) -> RenderGraph {
     ])
     g
 }
+
+/// Builds the full Wave 5 8-pass GPU-Driven Render Graph:
+///   0. `mega_geometry_cull_cloth` (Compute: Per-cluster LOD/frustum/Hi-Z culling + GPU XPBD cloth + indirect args)
+///   1. `vsm_shadow_atlas_cached` (Graphics: Static-vs-Dynamic cached 2048x2048 D32F VSM atlas)
+///   2. `depth_prepass_hiz` (Graphics+Compute: Per-cluster indirect D32F prepass, coarse Hi-Z, VSM feedback)
+///   3. `megalights_restir_di` (Compute: 120x68 ReSTIR DI reservoirs + local screen-space shadows)
+///   4. `radiance_cascades_gi_gtao` (Compute: 4-cascade GI + GTAO + bilateral merge)
+///   5. `primary_hdr_pbr` (Graphics: 4x MSAA FP16 HDR PBR + SVT Albedo/Normal `t9` + Specular IBL)
+///   6. `gpu_particles_sim_draw` (Compute+Graphics: 4,096 deterministic GPU particles + additive HDR billboards)
+///   7. `ssr_bloom_godrays_agx_rcas` (Compute+Graphics: Half-res Hi-Z SSR `t7` + Dual-Kawase bloom + god-rays + AgX + RCAS)
+pub fn build_wave5_render_graph(width: u32, height: u32) -> RenderGraph {
+    let w = std.num.max(width, 64u32).to_u64()
+    let h = std.num.max(height, 64u32).to_u64()
+    let hw = (w + 1u64) / 2u64
+    let hh = (h + 1u64) / 2u64
+
+    let g = RenderGraph.new()
+    let indirect_cmds = g.create_transient("mega_cluster_indirect_args", 4096u64 * 20u64)
+    let vsm_atlas = g.create_transient("vsm_depth_2048_cached", 2048u64 * 2048u64 * 4u64)
+    let scene_depth = g.create_transient("scene_depth_d32f", w * h * 4u64)
+    let hiz_buf = g.create_transient("hiz_coarse_120x68", 120u64 * 68u64 * 4u64)
+    let restir_res = g.create_transient("restir_reservoirs", 120u64 * 68u64 * 32u64)
+    let gi_ao_raw = g.create_transient("rc_gi_ao_raw_rgba16f", hw * hh * 8u64)
+    let gi_ao_merged = g.create_transient("rc_gi_ao_merged_rgba16f", hw * hh * 8u64)
+    let hdr_color = g.create_transient("hdr_scene_rgba16f", w * h * 8u64)
+    let particle_buf = g.create_transient("gpu_particles_4096", 4096u64 * 48u64)
+    let ssr_tex = g.create_transient("hiz_ssr_rgba16f", hw * hh * 8u64)
+    let bloom_chain = g.create_transient("dual_kawase_bloom_rgba16f", hw * hh * 8u64 * 2u64)
+    let swapchain = g.import_external("swapchain_present", w * h * 4u64)
+
+    let _ = g.add_pass("mega_geometry_cull_cloth", .Compute, false, [
+        ResourceAccess { res_id: indirect_cmds, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("vsm_shadow_atlas_cached", .Graphics, false, [
+        ResourceAccess { res_id: indirect_cmds, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: vsm_atlas, usage: .DepthWrite, is_write: true },
+    ])
+    let _ = g.add_pass("depth_prepass_hiz", .Graphics, false, [
+        ResourceAccess { res_id: indirect_cmds, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: scene_depth, usage: .DepthWrite, is_write: true },
+        ResourceAccess { res_id: hiz_buf, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("megalights_restir_di", .Compute, false, [
+        ResourceAccess { res_id: hiz_buf, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: restir_res, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("radiance_cascades_gi_gtao", .Compute, false, [
+        ResourceAccess { res_id: scene_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: gi_ao_raw, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: gi_ao_merged, usage: .StorageWrite, is_write: true },
+    ])
+    let _ = g.add_pass("primary_hdr_pbr", .Graphics, false, [
+        ResourceAccess { res_id: indirect_cmds, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: vsm_atlas, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: scene_depth, usage: .DepthWrite, is_write: false },
+        ResourceAccess { res_id: restir_res, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: gi_ao_merged, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: hdr_color, usage: .RenderTarget, is_write: true },
+    ])
+    let _ = g.add_pass("gpu_particles_sim_draw", .Graphics, false, [
+        ResourceAccess { res_id: scene_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: particle_buf, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: hdr_color, usage: .RenderTarget, is_write: true },
+    ])
+    let _ = g.add_pass("ssr_bloom_godrays_agx_rcas", .Graphics, true, [
+        ResourceAccess { res_id: hdr_color, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: scene_depth, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: vsm_atlas, usage: .ShaderRead, is_write: false },
+        ResourceAccess { res_id: ssr_tex, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: bloom_chain, usage: .StorageWrite, is_write: true },
+        ResourceAccess { res_id: swapchain, usage: .Present, is_write: true },
+    ])
+    g
+}
