@@ -65,30 +65,45 @@ Bytes `64..95` append 8 hardware-timestamped per-pass microsecond counters (`uin
 
 ## 2. Frozen Shader Slot Contract (Wave 5 Additions)
 
-### Pass 3 (`shaders/arena_pbr.slang`) — Additive SVT Normal/Roughness Atlas (`t9`)
-All Wave 4 slots (`b0`, `t1..t8`, `s0`) remain **unchanged**:
-- `b0`: `FrameUniforms`
-- `t1`: `DrawInstance[]`, `t2`: `PointLightGpu[]`, `t3`: `vsm_atlas` (D32F), `t4`: `restir_reservoirs`, `t5`: `gi_ao_merged`, `t6`: `svt_atlas` (RGBA8 albedo), `t7`: `svt_indirection` (RGBA8), `t8`: `scene_depth_copy` (R32F, optional / fallback)
-- **`t9` (NEW)**: `Texture2D<float4> svt_normal_atlas` — Tangent-space normal `(RG)` + micro-roughness `(B)` + cavity AO `(A)`, sampled with the exact same virtual-to-physical tile UV computed from `t7` (`svt_indirection`), perturbed in screen-space via cotangent frame (`ddx`/`ddy` of `world_pos` and `uv`). When `PORA_FLAG_SVT_NORMAL` is unset, backends bind a `1x1` neutral fallback `(128, 128, 128, 255)` (`N=(0,0,1)`, neutral roughness/AO).
+### Pass 3 (`shaders/arena_pbr.slang`) — Additive SVT Normal/Detail Atlas (`t9`)
+All Wave 4 Set 0 / Space 0 / `@group(0)` slots (`b0`, `t1..t3`, `s4`, `t5..t8`) remain **unchanged**:
+- `[[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0)`
+- `[[vk::binding(1, 0)]] StructuredBuffer<DrawInstance> instances : register(t1, space0)`
+- `[[vk::binding(2, 0)]] StructuredBuffer<PointLightGpu> lights : register(t2, space0)`
+- `[[vk::binding(3, 0)]] Texture2D<float> vsm_atlas : register(t3, space0)`
+- `[[vk::binding(4, 0)]] SamplerState linear_clamp : register(s4, space0)`
+- `[[vk::binding(5, 0)]] Texture2D<float4> gi_ao_tex : register(t5, space0)`
+- `[[vk::binding(6, 0)]] Texture2D<float4> svt_atlas : register(t6, space0)`
+- `[[vk::binding(7, 0)]] Texture2D<float4> svt_indirection : register(t7, space0)`
+- `[[vk::binding(8, 0)]] StructuredBuffer<LightReservoirGpu> restir_reservoirs : register(t8, space0)`
+- **`[[vk::binding(9, 0)]] Texture2D<float4> svt_normal_atlas : register(t9, space0)` (NEW)**:
+  - Canonical `RGBA8Unorm` channel packing (shared 1:1 between WS-5B producer and WS-5A shader consumer):
+    - `R`: tangent-space `Nx` (`nx = r * 2.0 - 1.0`, neutral `128`)
+    - `G`: tangent-space `Ny` (`ny = g * 2.0 - 1.0`, neutral `128`; `nz = sqrt(max(1.0 - nx*nx - ny*ny, 0.01))`)
+    - `B`: **cavity / soot occlusion** (`0` = deep dark crevice/soot, `255` = clean unoccluded surface; neutral `255`)
+    - `A`: **edge-wear / moss & micro-roughness detail** (`128` = neutral zero delta; `< 128` = rougher moss/weathered dust, `> 128` = burnished edge-wear / wet specular polish)
+  - Sampled at the exact virtual-to-physical tile UV computed from `t7` (`svt_indirection`) and perturbed via screen-space cotangent frame (`ddx`/`ddy` of `world_pos` and `uv`).
+  - **Neutral 1x1 fallback texel** when `PORA_FLAG_SVT_NORMAL` is unset: `RGBA8(128, 128, 255, 128)` (`N=(0,0,1)`, `cavity=1.0`, `wear_delta=0.0`).
 
 ### Pass 5B (`shaders/gpu_particles.slang` — NEW) — Compute Sim + Soft-Depth Billboards
-Set 0 / Space 0 / `@group(0)` uniform layout:
+Set 0 / Space 0 / `@group(0)` non-colliding bindings:
 - **Compute (`particle_sim_cs`, `[numthreads(64, 1, 1)]`, 64 groups = 4,096 particles):**
-  - `b0`: `FrameUniforms`
-  - `b1`: `ParticleSimUniforms` (32B: `wind_dt (wx, wy, wz, dt_s)`, `counts_seed (emitter_count, max_particles, weather_kind, frame_seed)`)
-  - `t2`: `StructuredBuffer<ParticleEmitterGpu>` (up to 16 emitters)
-  - `t3`: `Texture2D<float>` `scene_depth` (collision/floor kill check)
-  - `u4`: `RWStructuredBuffer<ParticleGpu>` (4,096 persistent particles, ping-pong or in-place atomic-safe per-index)
-  - `u5`: `RWStructuredBuffer<uint>` `alive_counter` (1 `u32`, telemetry)
-- **Graphics (`particle_vs` / `particle_fs`, camera-facing quads, soft-depth alpha fade into HDR color buffer BEFORE Pass 6 post):**
-  - `b0`: `FrameUniforms`
-  - `t1`: `StructuredBuffer<ParticleGpu>`
-  - `t2`: `Texture2D<float>` `scene_depth` (soft-depth edge fade `saturate((scene_z - part_z) / 0.35)`)
-  - `s0`: `SamplerState` linear clamp
+  - `[[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0)`
+  - `[[vk::binding(1, 0)]] ConstantBuffer<ParticleSimUniforms> sim_u : register(b1, space0)` (32B: `wind_dt (wx, wy, wz, dt_s)`, `counts_seed (emitter_count, max_particles, weather_kind, frame_seed)`)
+  - `[[vk::binding(2, 0)]] StructuredBuffer<ParticleEmitterGpu> emitters : register(t2, space0)` (up to 16 emitters)
+  - `[[vk::binding(3, 0)]] Texture2D<float> scene_depth : register(t3, space0)` (collision/floor kill check)
+  - `[[vk::binding(4, 0)]] RWStructuredBuffer<ParticleGpu> particles : register(u4, space0)` (4,096 persistent particles)
+  - `[[vk::binding(5, 0)]] RWStructuredBuffer<uint> alive_counter : register(u5, space0)` (1 `u32`, telemetry)
+- **Graphics (`particle_vs` / `particle_fs`, camera-facing quads, soft-depth fade into HDR color buffer BEFORE Pass 6 post):**
+  - `[[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0)`
+  - `[[vk::binding(1, 0)]] StructuredBuffer<ParticleGpu> particles : register(t1, space0)`
+  - `[[vk::binding(2, 0)]] Texture2D<float> scene_depth : register(t2, space0)` (soft-depth edge fade `saturate((scene_z - part_z) / 0.35)`)
+  - `[[vk::binding(3, 0)]] SamplerState linear_clamp : register(s3, space0)`
 
-### Pass 6 (`shaders/post_hdr.slang`) — Hi-Z SSR + Volumetric God-Rays + AgX + RCAS
-- Adds optional Hi-Z SSR compute pass (`ssr_trace_cs`, half-res, reads `hdr_color`, `scene_depth`, `hiz_max`, writes `ssr_tex`) composited cleanly onto wet/low-roughness surfaces weighted by `reserved0.x` (`ssr_strength`).
-- `post_agx_fs` reads `unpack_godray_strength(reserved0.y)` for screen-space radial sun-shaft scattering occluded by `scene_depth`, applies AgX Punchy tonemapping, and applies 5-tap AMD FidelityFX RCAS-style contrast-adaptive sharpening weighted by `unpack_sharpen_strength(reserved0.y)`.
+### Pass 5/6 (`shaders/post_agx_bloom.slang`) — Hi-Z SSR + Volumetric God-Rays + AgX + RCAS
+Existing Set 0 / Space 0 / `@group(0)` slots remain **unchanged** (`b0` `u`, `t1` `hdr_scene`, `t2` `scene_depth`, `t3` `bloom_tex`, `s4` `linear_clamp`, `t5` `vsm_atlas`, `u6` `bloom_out`):
+- Adds half-res Hi-Z SSR compute (`ssr_trace_cs` writing `RGBA16F` reflection + confidence to `u6` `bloom_out` or dedicated SSR target) and binds **`[[vk::binding(7, 0)]] Texture2D<float4> ssr_tex : register(t7, space0)`** in `post_agx_fs` (with `1x1` transparent black fallback `(0, 0, 0, 0)` when `PORA_FLAG_SSR` is unset), weighted by `u.reserved0.x` (`ssr_strength`).
+- `post_agx_fs` reads `unpack_godray_strength(u.reserved0.y)` for screen-space volumetric sun shafts occluded by `scene_depth` & `vsm_atlas`, applies Troy Sobotka AgX Punchy tonemapping, and applies 5-tap RCAS contrast-adaptive sharpening weighted by `unpack_sharpen_strength(u.reserved0.y)`.
 
 ---
 
@@ -109,13 +124,14 @@ Added in Phase 5.0 across `pora_metal`, `pora_metal_stub`, `pora_vulkan`, and `p
 
 ## 5. Wave 5 Strictly Disjoint Workstream Ownership Matrix
 
-After Phase 5.0 is verified and committed on `main`, 4 parallel workers run on isolated git worktrees (`wave5/ws5a-gpu`, `wave5/ws5b-lookdev`, `wave5/ws5c-net`, `wave5/ws5d-agent`) with **ZERO file collisions**:
+After Phase 5.0 is verified and committed on `main`, 4 parallel workers run on isolated git worktrees (`wave5/gpu-pipeline`, `wave5/lookdev-assets`, `wave5/multiplayer-web`, `wave5/physics-audio-mcp`) with **ZERO file collisions**:
 
 | Workstream | Branch | Exclusive Owned Files / Directories |
 | --- | --- | --- |
-| **WS-5A (GPU Pipeline, Indirect Clusters, SSR, Particles, Hardware Timers & 4-Backend Parity)** | `wave5/ws5a-gpu` | `shaders/arena_pbr.slang`, `shaders/mega_geometry.slang`, `shaders/post_hdr.slang`, `shaders/gpu_particles.slang` (new), `scripts/compile_shaders.sh`, `packages/pora_metal/**`, `packages/pora_vulkan/**`, `packages/pora_dx12/**`, `packages/pora_rhi/rhi_tests.blood` |
-| **WS-5B (E-Day Hero & Courtyard Look-Dev, Procedural SVT Normal/Roughness Maps, Destruction & Cloth)** | `wave5/ws5b-lookdev` | `packages/pora_assets/**`, `packages/pora_geometry/**`, `packages/pora_scene/arena_architecture.blood`, `packages/pora_scene/materials_openpbr.blood`, `packages/pora_scene/scene.blood`, `packages/pora_scene/scene_tests.blood`, `packages/pora_physics/**`, `packages/pora_game_survivors/**` |
-| **WS-5C (Native+Browser Live Cross-Play Multiplayer & Lobby)** | `wave5/ws5c-net` | `packages/pora_net/**`, `packages/pora_net_native/**` (new), `web/lobby_server.mjs`, `web/net_client.mjs`, `web/tests/**` |
-| **WS-5D (AI-Agent Live Mutation MCP, Live HUD, WebGPU Wave 5 Parity & Telemetry)** | `wave5/ws5d-agent` | `packages/pora_cli/**`, `packages/pora_web/**`, `web/renderer_webgpu.mjs`, `web/index.html`, `web/main.mjs`, `web/play.mjs` |
+| **WS-5A (GPU Pipeline, Indirect Clusters, SSR, Particles, Hardware Timers & Native Backends)** | `wave5/gpu-pipeline` | `shaders/*.slang` (excl. `pora_common.slang`), `scripts/compile_shaders.sh`, `packages/pora_metal/**`, `packages/pora_vulkan/**`, `packages/pora_dx12/**`, `packages/pora_geometry/**`, `packages/pora_gi/**`, `packages/pora_rhi/render_graph.blood`, `packages/pora_rhi/rhi_tests.blood` |
+| **WS-5B (E-Day Hero & Courtyard Look-Dev, Procedural SVT Normal/Detail Maps & Combat VFX)** | `wave5/lookdev-assets` | `packages/pora_assets/**`, `packages/pora_scene/materials_openpbr.blood`, `packages/pora_scene/arena_architecture.blood`, `packages/pora_scene/scene_tests.blood`, `packages/pora_scene/combat_vfx.blood` (new) |
+| **WS-5C (Native+Browser Live Cross-Play Multiplayer, WebGPU Wave 5 Parity & Web HUD)** | `wave5/multiplayer-web` | `packages/pora_net/**`, `packages/pora_net_native/**` (new), `packages/pora_web/**`, `web/index.html`, `web/lobby_server.mjs`, `web/net_client.js`, `web/pora_webgpu.js`, `web/pora_audioworklet.js`, `web/serve.py`, `scripts/verify_webgpu_parity.mjs`, `scripts/verify_multiplayer_desync.mjs` |
+| **WS-5D (Physics Destruction/Cloth, Spatial Audio, AI-Agent Mutation MCP & CLI Telemetry)** | `wave5/physics-audio-mcp` | `packages/pora_physics/**`, `packages/pora_physics_jolt/**`, `packages/pora_audio/**`, `packages/pora_cli/**`, `sim_fuzz/**` |
+| **Phase 5.5 (`@architect` Integration & Final Verification)** | `main` (post-merge) | `packages/pora_game_survivors/**`, `scripts/verify_all.sh`, `.github/workflows/ci.yml` |
 
-> **Rule:** No Wave 5 worker edits `packages/pora_rhi/rhi.blood`, `packages/pora_scene/scene_mutate_api.blood`, `shaders/pora_common.slang`, or `docs/WAVE5_ABI_CONTRACT.md` without an explicit coordinator/architect ABI revision.
+> **Rule:** No Wave 5 worker edits `packages/pora_rhi/rhi.blood`, `packages/pora_scene/scene_mutate_api.blood`, `packages/pora_scene/scene.blood`, `shaders/pora_common.slang`, or `docs/WAVE5_ABI_CONTRACT.md` without an explicit coordinator/architect ABI revision.
