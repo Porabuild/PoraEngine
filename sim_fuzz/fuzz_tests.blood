@@ -36,12 +36,12 @@ test "fuzz: random player inputs never cause NaN, out-of-bounds, terrain drift, 
 
         let h0 = g.arpg.heroes[0]
         let bm = g.arpg.active_biome
-        let gh = pora_math.terrain_height(bm, h0.x, h0.z)
+        let gh = pora_math.terrain_height_seeded(bm, g.arpg.world_seed, h0.x, h0.z)
         assert std.f32.is_finite(h0.x) && std.f32.is_finite(h0.y) && std.f32.is_finite(h0.z)
         assert std.f32.is_finite(g.hero_x) && std.f32.is_finite(g.hero_y) && std.f32.is_finite(g.hero_z)
         assert std.f32.abs(h0.x) <= g.arena_half + 0.01f32
         assert std.f32.abs(h0.z) <= g.arena_half + 0.01f32
-        assert std.f32.abs(h0.y - gh) < 0.05f32
+        assert std.f32.abs(h0.y - gh) < 0.001f32
         assert h0.x == g.hero_x && h0.y == g.hero_y && h0.z == g.hero_z
         assert std.f32.is_finite(h0.hp) && h0.hp >= 0.0f32 && h0.hp <= h0.max_hp + 0.01f32
         assert std.f32.is_finite(h0.mana) && h0.mana >= 0.0f32 && h0.mana <= h0.max_mana + 0.01f32

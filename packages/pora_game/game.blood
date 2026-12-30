@@ -43,12 +43,12 @@ pub fn advance<G: Game>(mut s: Session<G>, inp: Input) {
     s.step += 1u64
 }
 
-pub fn save_text<G: Game + std.Json>(s: Session<G>) -> str {
+pub fn save_text<G: Game + std.Json + std.Storable>(s: Session<G>) -> str {
     std.json.encode<SaveFile>(SaveFile { game: Game.title<G>(), step: s.step, state: std.json.encode<G>(s.game) })
 }
 
 /// `.Err` says why the text is not a save of this game.
-pub fn load_text<G: Game + std.Json>(text: str) -> Result<Session<G>, str> {
+pub fn load_text<G: Game + std.Json + std.Storable>(text: str) -> Result<Session<G>, str> {
     let file = match move (try std.json.decode<SaveFile>(text)) {
         .Ok(f) => move f
         .Err(e) => return .Err("not a save file: ${bad_text(e)}")
@@ -67,7 +67,7 @@ priv fn bad_text(e: std.json.Bad) -> str {
 
 /// Checks what every game must get right, by playing `inputs`: the same inputs give the same game, a save holds
 /// everything, and drawing works all the way, looked at four times a second. "" when all is well.
-pub fn check_game<G: Game + std.Json>(seed: u64, inputs: [Input]) -> str {
+pub fn check_game<G: Game + std.Json + std.Storable>(seed: u64, inputs: [Input]) -> str {
     let a = start_session<G>(seed)
     let b = start_session<G>(seed)
     let half = inputs.len() / 2u64

@@ -45,7 +45,7 @@ fn wav(stereo: [f32]) -> Vec<u8> {
 
 /// Plays the script and writes what a player would hear. The answer lists each sound with its step, because an agent
 /// reads better than it hears.
-fn listen<G: pora_game.Game + std.Json>(mut s: pora_game.Session<G>, inputs: [pora_game.Input], out: str) -> str needs { std.sys.Fs, pora_audio.NativeClips } fails { pora_args.CliError } {
+fn listen<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, inputs: [pora_game.Input], out: str) -> str needs { std.sys.Fs, pora_audio.NativeClips } fails { pora_args.CliError } {
     let player = match move (try pora_audio.ClipPlayer.open(.Rendered)) {
         .Ok(p) => move p
         .Err(e) => fail pora_args.CliError { message: "sound: ${e.message}" }

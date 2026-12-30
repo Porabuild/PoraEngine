@@ -1,6 +1,6 @@
 # Pora Engine — Agent & Researcher Engineering Rules
 
-This repository is built in **Blood (`v0.0.25`)** as an **AI-agent-first, cross-platform (macOS Metal 4, Linux Vulkan 1.4, Windows DirectX 12 / DXR 1.2, Browser WebGPU + WASM32 SIMD128) bleeding-edge game engine**.
+This repository is built in **Blood (`v0.0.28`)** as an **AI-agent-first, cross-platform (macOS Metal 4, Linux Vulkan 1.4, Windows DirectX 12 / DXR 1.2, Browser WebGPU + WASM32 SIMD128) bleeding-edge game engine**.
 
 ---
 
@@ -32,8 +32,8 @@ This repository is built in **Blood (`v0.0.25`)** as an **AI-agent-first, cross-
    - **Never vendor or bundle** proprietary NVIDIA RTX SDKs (`RTXNTC`, `RTXNRC`, `RTXMG`, `RTXDI`, `NRD`), Inria non-commercial 3DGS code, or GPL/AGPL dependencies into core packages.
    - Use **AMD GPUOpen FidelityFX (MIT)**, **Intel TSNC (MIT)** / **Intel OIDN (Apache-2.0)**, **Microsoft DirectX 12 / DXR 1.2 / Work Graphs**, **Khronos Vulkan 1.4 & Slang (Apache-2.0)**, **Apple Metal 4 / MetalFX 4 / `MTLTensor` (OS framework)**, **KTX2 + Basis Universal (Apache-2.0)**, **Jolt Physics (MIT)**, **`miniaudio` (MIT-0)**, **Steam Audio (Apache-2.0)**, and clean-room MIT/Apache-2.0 Blood/Slang algorithms (Nanite QEM DAG + Hybrid SW/HW VisBuffer, Neural Block SVT, Online NRC, Radiance Cascades, ReSTIR DI/GI/PT, SVGF, TSR, `gsplat`-compatible 3DGS, WebTransport).
    - Proprietary vendor upscalers/accelerators (e.g., NVIDIA Streamline/DLSS) may ONLY integrate through optional external runtime plugin traits supplied by end users.
-6. **Blood `0.0.25` Hygiene:**
-   - Pin `toolchain: "0.0.25"` in `workspace.blood`.
+6. **Blood `0.0.28` Hygiene:**
+   - Pin `toolchain: "0.0.28"` in `workspace.blood`.
    - Keep `sim_fuzz/` (`@tag("vm_fuzz")` VM `std.Tape` fuzz/property tests) gated cleanly via `blood test --guard --skip-tag vm_fuzz` and `blood test --tag vm_fuzz --engine vm --fuzz 40`.
    - Never commit symlinks or parent-relative `../` C include paths inside any Blood package (`blood load` refuses them).
    - Never use Blood's unaudited `std.crypto` / `pkg/tls` / `pkg/quic` for production networking or auth.

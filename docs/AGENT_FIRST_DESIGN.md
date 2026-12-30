@@ -1,6 +1,6 @@
 # AI-Agent-First Game Engine Design: How Claude, Codex & Antigravity Build Frontier Games Faster Than Any Engine
 
-> **Core Thesis (+ Law #0):** Existing engines (Unreal 5, Unity, Godot 4, Bevy, Three.js) were built for human GUI editors and carry decades of legacy compatibility debt. When AI coding agents use them, they hit the **Multimodal Cliff** (spatial blindness, ugly/broken shaders, GUI-hidden state, slow compiles, zero automated playtesting). **Pora Engine** eliminates all 5 failure modes structurally in **Blood (`v0.0.25`)** while enforcing **Law #0 (`AGENTS.md`): Zero Legacy, Zero Backwards Compatibility, Pure 2026–2030 Bleeding-Edge Frontier**.
+> **Core Thesis (+ Law #0):** Existing engines (Unreal 5, Unity, Godot 4, Bevy, Three.js) were built for human GUI editors and carry decades of legacy compatibility debt. When AI coding agents use them, they hit the **Multimodal Cliff** (spatial blindness, ugly/broken shaders, GUI-hidden state, slow compiles, zero automated playtesting). **Pora Engine** eliminates all 5 failure modes structurally in **Blood (`v0.0.28`)** while enforcing **Law #0 (`AGENTS.md`): Zero Legacy, Zero Backwards Compatibility, Pure 2026–2030 Bleeding-Edge Frontier**.
 
 ---
 

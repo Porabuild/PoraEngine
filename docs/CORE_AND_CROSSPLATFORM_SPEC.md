@@ -4,6 +4,8 @@
 
 ---
 
+> The project moved to Blood `0.0.28` on 2026-12-30. The measurements below were made with `0.0.25` and were not repeated one by one.
+
 ## 1. Blood 0.0.25 Language Reality Check (Strengths & Constraints)
 
 ### Empirical Benchmarks Proven on Target Hardware

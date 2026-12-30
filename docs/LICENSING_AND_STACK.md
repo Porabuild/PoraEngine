@@ -15,7 +15,7 @@ Pora Engine itself is dual-licensed under **MIT OR Apache-2.0** (MIT simplicity 
 | **NVIDIA DLSS / Streamline binaries** | Proprietary redistribution / EULA | **Clean-Room MIT Slang TSR** + **AMD FidelityFX FSR 3.1/4 (MIT)** + **Apple MetalFX 4 (OS framework)**; NVIDIA Streamline allowed ONLY as an external end-user-supplied plugin |
 | **Original Inria 3D Gaussian Splatting (`graphdeco-inria`)** | **Non-commercial research license** (illegal in commercial games!) | Clean-room **MIT/Apache-2.0** compute splat renderer compatible with **`gsplat`** (Apache-2.0 with patent grant) `.ply`/`.splat` formats |
 | **GPL / AGPL Libraries (`OpenSplat`, etc.)** | Viral copyleft incompatible with commercial closed-source games | Strictly permissive **MIT / Apache-2.0 / BSD-2 / BSD-3 / Zlib / MIT-0** only |
-| **Unaudited Blood `std.crypto`, `pkg/tls`, `pkg/quic`** | Explicitly unaudited pre-alpha in Blood `0.0.25` | Wrap audited OS/C crypto & QUIC libraries (Apple Security / OpenSSL 3 / BCrypt / **`msquic` MIT** / **`quiche` BSD-2** / Browser **`WebTransport`**) |
+| **Unaudited Blood `std.crypto`, `pkg/tls`, `pkg/quic`** | Explicitly unaudited pre-alpha in Blood `0.0.28` | Wrap audited OS/C crypto & QUIC libraries (Apple Security / OpenSSL 3 / BCrypt / **`msquic` MIT** / **`quiche` BSD-2** / Browser **`WebTransport`**) |
 
 ---
 
@@ -23,7 +23,7 @@ Pora Engine itself is dual-licensed under **MIT OR Apache-2.0** (MIT simplicity 
 
 | Engine Subsystem | Chosen Open Frontier Technology | License | Platforms Covered | Commercial & Patent Clearance |
 | --- | --- | --- | --- | --- |
-| **Core Language & Runtime** | **Blood `v0.0.25`** (`@derive(std.SoA)`, `@derive(abi.*)`, `linear`, VM `std.Tape`) | Permissive / Own | macOS, Linux, Windows, WASM32 | Native LLVM + `<= 256 KB` WASM32 |
+| **Core Language & Runtime** | **Blood `v0.0.28`** (`@derive(std.SoA)`, `@derive(abi.*)`, `linear`, VM `std.Tape`) | Permissive / Own | macOS, Linux, Windows, WASM32 | Native LLVM + `<= 256 KB` WASM32 |
 | **Graphics APIs (Hardware + CI)** | **Apple Metal 4** (`MTLTensor`, MetalFX 4), **Khronos Vulkan 1.4** (`VK_KHR_ray_query`, `VK_EXT_mesh_shader`, `VK_AMDX_shader_enqueue`), **DirectX 12** (DXR 1.2 OMM+SER, Work Graphs 1.1), **W3C Core WebGPU** | OS Framework / Apache-2.0 / MS Redist / W3C | macOS, Linux, Windows, Browser | Zero vendor lock-in; Lavapipe + WARP + WebGPU CI |
 | **Single-Source Shader Compiler** | **Khronos Slang (`2026.24.2+`)** | **Apache-2.0** (with LLVM Exception) | SPIR-V 1.6, MSL, WGSL, HLSL/DXIL SM 6.6–6.9 | Apache-2.0 explicit patent grant; CoopVec & Autodiff ready |
 | **Virtualized Micropolygon Geometry (Wave 8)** | **Pure-Blood Boundary-Locked QEM Cluster Group DAG (`nanite_dag.blood`)** + **Single-Source Slang Hybrid SW/HW VisBuffer** (Garland-Heckbert 1997 + Karis SIGGRAPH 2021 published algorithms) | **Own (MIT OR Apache-2.0)** | Metal 4, Vulkan 1.4, DX12, Core WebGPU | 100% clean-room Pure Blood + Slang; zero external C++ build chain |

@@ -24,7 +24,7 @@ Measured on an Apple M5 Pro at 1080p: about 4.2 ms of GPU time per frame in the 
 
 ## Quickstart
 
-Requires Blood `0.0.25`, Khronos Slang `2026.24.2` in `.tools/slang/bin/slangc`, Clang 16+, CMake 3.16+, Node.js, and on macOS the Xcode Command Line Tools. Visual comparison uses [`uidiff`](https://github.com/Porabuild/uidiff).
+Requires Blood `0.0.28`, Khronos Slang `2026.24.2` in `.tools/slang/bin/slangc`, Clang 16+, CMake 3.16+, Node.js, and on macOS the Xcode Command Line Tools. Visual comparison uses [`uidiff`](https://github.com/Porabuild/uidiff).
 
 ```sh
 bash scripts/build_joltc.sh

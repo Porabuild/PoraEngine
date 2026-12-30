@@ -38,7 +38,7 @@ priv fn parse_size(s: str) -> (u32, u32) fails { pora_args.CliError } {
 }
 
 /// Reads a save file. `.Err` says what is wrong with it.
-fn read_session<G: pora_game.Game + std.Json>(path: str) -> Result<pora_game.Session<G>, str> needs { std.sys.Fs } {
+fn read_session<G: pora_game.Game + std.Json + std.Storable>(path: str) -> Result<pora_game.Session<G>, str> needs { std.sys.Fs } {
     let text: Option<str> = try std.sys.Fs.read_text(path)
     match move text {
         .None => .Err("cannot read save '$path'")
@@ -50,7 +50,7 @@ fn read_session<G: pora_game.Game + std.Json>(path: str) -> Result<pora_game.Ses
 }
 
 /// Runs the command line. Returns the JSON to print; a failure is `CliError`.
-pub fn run_command<G: pora_game.Game + std.Json>(argv: [str]) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_metal.NativeMetal } fails { pora_args.CliError } {
+pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_metal.NativeMetal } fails { pora_args.CliError } {
     if argv.len() == 0u64 { fail pora_args.CliError { message: USAGE.clone() } }
     let cmd = argv[0].clone()
     let rest = argv[1u64..argv.len()]
@@ -139,7 +139,7 @@ priv fn draw_png(cmd: str, scene: pora_game.Scene, mut sent: u64, out: str, w: u
     }
 }
 
-priv fn render<G: pora_game.Game + std.Json>(s: pora_game.Session<G>, out: str, w: u32, h: u32) -> str needs { pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn render<G: pora_game.Game + std.Json + std.Storable>(s: pora_game.Session<G>, out: str, w: u32, h: u32) -> str needs { pora_metal.NativeMetal } fails { pora_args.CliError } {
     let scene = pora_game.Scene.new()
     scene.begin(w, h)
     s.game.draw(mut scene)
@@ -150,7 +150,7 @@ priv fn render<G: pora_game.Game + std.Json>(s: pora_game.Session<G>, out: str, 
 }
 
 /// Plays the inputs and saves a picture of every `every`th step as `dir`/00001.png and so on.
-priv fn film<G: pora_game.Game + std.Json>(mut s: pora_game.Session<G>, inputs: [pora_game.Input], dir: str, w: u32, h: u32, every: u64) -> str needs { std.sys.Fs, pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn film<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, inputs: [pora_game.Input], dir: str, w: u32, h: u32, every: u64) -> str needs { std.sys.Fs, pora_metal.NativeMetal } fails { pora_args.CliError } {
     if inputs.len() == 0u64 || every == 0u64 { fail pora_args.CliError { message: "film: --script is needed and --every must be 1 or more" } }
     if (try std.sys.Fs.make_dir_all(dir)).is_err() { fail pora_args.CliError { message: "film: cannot create '$dir'" } }
     let scene = pora_game.Scene.new()
@@ -171,7 +171,7 @@ priv fn film<G: pora_game.Game + std.Json>(mut s: pora_game.Session<G>, inputs: 
 /// Opens a window and plays until it is closed or Escape is pressed. With `frames` above 0 it draws that many frames
 /// without showing them, one step each, then stops: a test that needs no person. With a `shared` session file it follows
 /// what `mcp` does to the game, and stops with `reload` when the program on disk is a new one.
-priv fn play<G: pora_game.Game + std.Json>(mut s: pora_game.Session<G>, w: u32, h: u32, frames: u64, shared: str) -> str needs { std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, w: u32, h: u32, frames: u64, shared: str) -> str needs { std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_metal.NativeMetal } fails { pora_args.CliError } {
     let scene = pora_game.Scene.new()
     if (try upload_meshes(scene)).is_err() { fail gpu_error("play: the GPU is not available") }
     let meshes_version = scene.meshes_version
@@ -238,7 +238,7 @@ priv fn play<G: pora_game.Game + std.Json>(mut s: pora_game.Session<G>, w: u32, 
 
 /// The body of a game's `main`:
 /// `pub fn main() -> u8 { provide { std.sys.Host, pora_audio.NativeClips, pora_metal.NativeMetal } { pora_game_native.main_for<MyGame>() } }`
-pub fn main_for<G: pora_game.Game + std.Json>() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, pora_audio.NativeClips, pora_metal.NativeMetal } {
+pub fn main_for<G: pora_game.Game + std.Json + std.Storable>() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, pora_audio.NativeClips, pora_metal.NativeMetal } {
     let argv = std.os.args()
     if argv.len() == 1u64 && argv[0] == "mcp" {
         match move (try serve_mcp(pora_game.Game.title<G>())) {

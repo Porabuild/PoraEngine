@@ -5,7 +5,7 @@ description: Write, test and debug Blood (.blood) code. Read before writing or r
 
 # Blood in one page
 
-Pinned toolchain: 0.0.25 (`workspace.blood`). The compiler ships its own manual: `blood guide` (overview), `blood guide std` (library signatures), `blood guide language|ownership|effects|testing|perf|traps`. Look things up there instead of guessing. `blood show std.sys.Fs --sig` prints any API.
+Pinned toolchain: 0.0.28 (`workspace.blood`). The compiler ships its own manual: `blood guide` (overview), `blood guide std` (library signatures), `blood guide language|ownership|effects|testing|perf|traps`. Look things up there instead of guessing. `blood show std.sys.Fs --sig` prints any API.
 
 ## Work loop
 
@@ -14,6 +14,14 @@ Pinned toolchain: 0.0.25 (`workspace.blood`). The compiler ships its own manual:
 3. `blood lint` must report `ok: 0 lint findings`.
 
 **Read the counts, not just the first word.** `blood check PACKAGE` can print `ok` while a test block has errors. A test that did not compile is listed as `unprepared` and `refused`, and it did **not** run. You want `executed` equal to `picked`, `failed=0` and `refused=0`. Fuzz tests are the exception: they need `blood test --tag vm_fuzz --engine vm --fuzz 40`.
+
+## New since 0.0.25
+
+- List every package whose names you use in `deps`, also those that only a `@derive` uses (`abi`). Otherwise: `undeclared_dep`.
+- `cannot_mutate_immutable_borrow` on a value of a type parameter `G` means the bound is missing: write `G: ... + std.Storable`.
+- `{ LIMIT }` in a pattern always makes a new variable `LIMIT`. To compare with a constant write `{ LIMIT: LIMIT }`.
+- A host built with `--export-rt` and its reloaded library must come from the same compiler version.
+- After a trap a WASM instance is dead. Make a new one, do not call into it again.
 
 ## The basics, compiled
 

@@ -308,14 +308,14 @@ fn SharedSession.new(path: str) -> SharedSession needs { std.sys.Fs, std.sys.Pro
     SharedSession { path: path.clone(), exe, exe_seen, file_seen }
 }
 
-fn SharedSession.write<G: pora_game.Game + std.Json>(mut l: SharedSession, s: pora_game.Session<G>) needs { std.sys.Fs } {
+fn SharedSession.write<G: pora_game.Game + std.Json + std.Storable>(mut l: SharedSession, s: pora_game.Session<G>) needs { std.sys.Fs } {
     if l.path.is_empty() { return }
     let .Some(lock) = take_live(true) else { return }
     if changed_at(l.exe) == l.exe_seen && changed_at(l.path) == l.file_seen { l.put<G>(s) }
     release_live(move lock)
 }
 
-priv fn SharedSession.put<G: pora_game.Game + std.Json>(mut l: SharedSession, s: pora_game.Session<G>) needs { std.sys.Fs } {
+priv fn SharedSession.put<G: pora_game.Game + std.Json + std.Storable>(mut l: SharedSession, s: pora_game.Session<G>) needs { std.sys.Fs } {
     let part = "${l.path}.window"
     if (try std.sys.Fs.write(part, std.bytes.of_str(pora_game.save_text<G>(s)))).is_ok() && move_file(part, l.path) { l.file_seen = changed_at(l.path) }
 }
@@ -325,7 +325,7 @@ priv fn SharedSession.put<G: pora_game.Game + std.Json>(mut l: SharedSession, s:
 enum Shared { Same, OtherState, NewProgram }
 
 /// Takes over changes made by others, or tells them this window's state.
-fn SharedSession.sync<G: pora_game.Game + std.Json>(mut l: SharedSession, mut s: pora_game.Session<G>) -> Shared needs { std.sys.Fs } {
+fn SharedSession.sync<G: pora_game.Game + std.Json + std.Storable>(mut l: SharedSession, mut s: pora_game.Session<G>) -> Shared needs { std.sys.Fs } {
     if l.path.is_empty() { return .Same }
     let .Some(lock) = take_live(false) else { return .Same }
     // First of all: an old program must not write over a state that was fitted to the new one
@@ -338,7 +338,7 @@ fn SharedSession.sync<G: pora_game.Game + std.Json>(mut l: SharedSession, mut s:
 }
 
 /// Right after new code arrived the state may still be on its way, so this waits for one that fits.
-fn open_shared<G: pora_game.Game + std.Json>(path: str) -> pora_game.Session<G> needs { std.sys.Clock, std.sys.Fs } fails { pora_args.CliError } {
+fn open_shared<G: pora_game.Game + std.Json + std.Storable>(path: str) -> pora_game.Session<G> needs { std.sys.Clock, std.sys.Fs } fails { pora_args.CliError } {
     let t0 = std.perf.now_ns()
     while true {
         match move read_session<G>(path) {

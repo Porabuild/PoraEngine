@@ -156,7 +156,7 @@ pub fn cmd_new(args: [str]) -> str needs { std.sys.Fs, std.sys.Env } fails { por
         copy_file("$engine/$name", "$dir/engine/$name")?
     }
     copy_file("$engine/package.lock", "$dir/package.lock")?
-    write_file("$dir/workspace.blood", std.bytes.of_str("Workspace {\n    toolchain: \"0.0.25\"\n    members: [\"game\", \"engine/*\"]\n}\n"))?
+    write_file("$dir/workspace.blood", std.bytes.of_str("Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"game\", \"engine/*\"]\n}\n"))?
     write_file("$dir/AGENTS.md", std.bytes.of_str(PROJECT_AGENTS_MD))?
     write_file("$dir/CLAUDE.md", std.bytes.of_str("Read and follow [`AGENTS.md`](AGENTS.md).\n"))?
     write_file("$dir/.mcp.json", std.bytes.of_str("{\"mcpServers\":{\"game\":{\"command\":\"./out/game\",\"args\":[\"mcp\"]}}}\n"))?
