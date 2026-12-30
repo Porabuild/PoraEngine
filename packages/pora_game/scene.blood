@@ -27,6 +27,8 @@ pub struct Scene {
     pub surface: pora_actor.Surface
     /// `.Rich` until the game changes it; side views are always `.Fast`
     pub quality: Quality
+    /// The letters of `text`: `.Pixel` or `.Carved`
+    pub font: Font
     /// Set in `draw` to hide the pointer and get endless mouse movement, for first person games
     pub capture_pointer: bool
     /// Set for a sky with clouds, the sun or moon where `sun` points, and stars when `sky` is dark; otherwise it is a plain
@@ -39,7 +41,9 @@ pub struct Scene {
     /// Boxes, lights and flat shapes that did not fit
     pub dropped: u32
     pub instances: Vec<pora_rhi.DrawInstance>
+    /// After `finish`, behind the `light_count` real ones: the colors that lamps shine on, see `finish_lamps`
     pub lights: Vec<pora_rhi.PointLightGpu>
+    pub light_count: u32
     pub uniforms: pora_rhi.FrameUniforms
     pub pool: pora_rhi.GpuMeshPool
     /// Flat shapes in screen pixels, ready after `finish`
@@ -87,10 +91,10 @@ pub fn Scene.new() -> Scene {
     let (tube, _, _) = pora_assets.register_raw_mesh_in_pool_skinned(mut pool, tv.view_of(), ti.view_of(), [], 0u32, 0u32)
     let s = Scene {
         camera: .Flat { x: 0.0f32, y: 0.0f32, height: 10.0f32 },
-        sky: [0.0f32; 3], sun: pora_math.VEC3_UP, sun_strength: 0.0f32, sun_color: [1.0f32; 3], ambient: 0.0f32, fog: 0.0f32, wet: 0.0f32, surface: .Plain, quality: .Rich,
+        sky: [0.0f32; 3], sun: pora_math.VEC3_UP, sun_strength: 0.0f32, sun_color: [1.0f32; 3], ambient: 0.0f32, fog: 0.0f32, wet: 0.0f32, surface: .Plain, quality: .Rich, font: .Pixel,
         capture_pointer: false, clouds: false, screen_w: 0.0f32, problem: "", dropped: 0u32,
         instances: Vec.with_capacity<pora_rhi.DrawInstance>(pora_rhi.MAX_DRAW_INSTANCES.to_u64()),
-        lights: Vec.with_capacity<pora_rhi.PointLightGpu>(pora_rhi.MAX_POINT_LIGHTS.to_u64()),
+        lights: Vec.with_capacity<pora_rhi.PointLightGpu>(pora_rhi.MAX_POINT_LIGHTS.to_u64()), light_count: 0u32,
         uniforms: pora_rhi.FrameUniforms.zeroed(),
         lamp_draws: Vec.new<pora_rhi.LampDrawGpu>(), lamp_instances: Vec.new<pora_rhi.DrawInstance>(), lamp_order: Vec.new<u64>(),
         flat: Vec.new<pora_rhi.FlatQuadGpu>(), flat_items: Vec.new<FlatItem>(), effects: Vec.new<Effect>(), art: ArtStore.new(),
@@ -118,6 +122,7 @@ pub fn Scene.begin(mut s: Scene, width: u32, height: u32) {
     s.wet = 0.0f32
     s.surface = .Plain
     s.quality = .Rich
+    s.font = .Pixel
     s.capture_pointer = false
     s.clouds = false
     s.screen_w = screen_width(width, height)
@@ -191,7 +196,7 @@ pub fn Scene.body(mut s: Scene, b: Body, color: [f32; 3]) {
 }
 
 pub fn Scene.light(mut s: Scene, pos: pora_math.Vec3, radius: f32, color: [f32; 3], strength: f32) {
-    if s.lights.len() >= pora_rhi.MAX_POINT_LIGHTS.to_u64() { s.dropped += 1u32; return }
+    if s.lights.len() >= (pora_rhi.MAX_POINT_LIGHTS - LAMP_TILES * 4u32).to_u64() { s.dropped += 1u32; return }
     s.lights.push(pora_rhi.PointLightGpu {
         pos_radius: std.simd.f32x4.from_array([pos.x, pos.y, pos.z, radius]),
         color_intensity: std.simd.f32x4.from_array([color[0], color[1], color[2], strength]),
@@ -292,7 +297,7 @@ pub fn Scene.actor(mut s: Scene, a: pora_actor.Actor, name: str, make: fn() -> p
         pos_yaw: std.simd.f32x4.from_array([a.pos.x, a.pos.y, a.pos.z, a.yaw]),
         scale_mesh: std.simd.f32x4.from_array([size, size, size, mesh.to_f32()]),
         albedo_rough: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, 0.5f32]),
-        metal_emit_flash: std.simd.f32x4.from_array([0.0f32, flash * 0.18f32, flash, pora_rhi.pack_instance_skin_tag(0u32, first)]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.0f32, flash * 0.10f32, flash, pora_rhi.pack_instance_skin_tag(0u32, first)]),
     })
 }
 
@@ -350,6 +355,7 @@ pub fn Scene.finish(mut s: Scene, width: u32, height: u32) {
     let rich = s.is_rich()
     // What a first person sees is ahead of the eye, and a hero stands where the camera looks
     let lamps = s.pick_lamps(eye.add(focus.sub(eye).normalize_or_zero().scale(std.f32.min(eye.dist(focus), 6.0f32))), rich)
+    s.light_count = s.lights.len().to_u32()
     s.finish_lamps(lamps)
     let prev = s.last_vp ?? vp
     s.last_vp = .Some(vp)
@@ -379,7 +385,7 @@ pub fn Scene.finish(mut s: Scene, width: u32, height: u32) {
     u.sky_zenith_fog = std.simd.f32x4.from_array([s.sky[0], s.sky[1], s.sky[2], s.fog])
     u.sky_horizon_exp = std.simd.f32x4.from_array([s.sky[0], s.sky[1], s.sky[2], 1.0f32])
     u.ground_color_mode = std.simd.f32x4.from_array([0.2f32, 0.2f32, 0.2f32, 0.0f32])
-    u.viewport_counts = std.simd.f32x4.from_array([width.to_f32(), height.to_f32(), s.lights.len().to_f32(), s.instances.len().to_f32()])
+    u.viewport_counts = std.simd.f32x4.from_array([width.to_f32(), height.to_f32(), s.light_count.to_f32(), s.instances.len().to_f32()])
     u.player_pos_aura = std.simd.f32x4.from_array([focus.x, focus.y, focus.z, if s.clouds { 0.0f32 } else { -1.0f32 }])
     // Exposure, what counts as bright, how wet the ground is, and how strongly it shines over its edges
     u.post_params = std.simd.f32x4.from_array([1.0f32, 1.2f32, std.f32.clamp(s.wet, 0.0f32, 1.0f32), 0.35f32])

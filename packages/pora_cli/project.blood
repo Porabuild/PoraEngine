@@ -110,12 +110,17 @@ priv fn copy_tree(source: str, dest: str, endings: [str]) -> u64 needs { std.sys
 priv fn copy_starter(engine: str, kind: str, dest: str) needs { std.sys.Fs } fails { pora_args.CliError } {
     let own = "pora_$kind"
     if (try std.sys.Fs.make_dir_all(dest)).is_err() { fail pora_args.CliError { message: "new: cannot create '$dest'" } }
-    for name in ["game.blood", "main.blood", "web.blood", "package.blood"] {
-        let source = "$engine/$STARTERS_DIR/$kind/$name"
-        let text: Option<str> = try std.sys.Fs.read_text(source)
+    let folder = "$engine/$STARTERS_DIR/$kind"
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let files = found ?? Vec.new<std.sys.DirEntry>()
+    if files.is_empty() { fail pora_args.CliError { message: "new: cannot read '$folder'" } }
+    for i in 0..files.len() {
+        let name = files[i].name.clone()
+        if !name.ends_with(".blood") { continue }
+        let text: Option<str> = try std.sys.Fs.read_text("$folder/$name")
         match text {
             .Some(t) => write_file("$dest/$name", std.bytes.of_str(t.replace(own, "game")))?
-            .None => fail pora_args.CliError { message: "new: cannot read '$source'" }
+            .None => fail pora_args.CliError { message: "new: cannot read '$folder/$name'" }
         }
     }
 }

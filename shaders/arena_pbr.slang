@@ -186,37 +186,64 @@ float eval_vsm_smooth(float3 world_pos, float3 N, float3 sunL) {
 
 bool has_rich_light() { return ((uint)u.svt_params.w & PORA_FLAG_RC_GI_AO) != 0u; }
 
-// How much of lamp `li` reaches a point; the same soft filter as for the sun
+// One number out of 4x4 places in a lamp's tile, `gap` texels apart: the lit part, or with `blockers` the mean distance
+// of what stands in front of it (0 for nothing). It changes evenly with `t`, so shadows have neither steps nor grain.
+float lamp_filter(int2 corner, float2 t, float gap, float receiver, float radius, bool blockers) {
+    float2 g = t / gap - 0.5, f = frac(g);
+    int2 base = int2(floor(g)) - int2(1, 1);
+    float sum = 0.0, weights = 0.0;
+    for (int y = 0; y < 4; y++) {
+        float wy = (y == 0) ? 1.0 - f.y : ((y == 3) ? f.y : 1.0);
+        for (int x = 0; x < 4; x++) {
+            float w = wy * ((x == 0) ? 1.0 - f.x : ((x == 3) ? f.x : 1.0));
+            int2 at = clamp(int2((float2(base + int2(x, y)) + 0.5) * gap), int2(0, 0), int2(LAMP_TILE_PX - 1, LAMP_TILE_PX - 1));
+            float z = vsm_atlas.Load(int3(corner + at, 0));
+            if (blockers) {
+                if (z < receiver) { sum += lamp_ahead(z, radius) * w; weights += w; }
+            } else sum += (receiver <= z) ? w : 0.0;
+        }
+    }
+    return blockers ? ((weights > 0.0) ? sum / weights : 0.0) : sum / 9.0;
+}
+
+// How wide a flame is
+static const float LAMP_SIZE_M = 0.10;
+
+// How much of lamp `li` reaches a point. The edge of a shadow is sharp where things touch and wider farther from them.
 float lamp_reaches(uint li, PointLightGpu l, float3 world_pos, float3 N) {
     if (!has_rich_light() || li >= min((uint)u.gi_vsm_params.z, SHADOW_LAMPS) || l.color_intensity.w <= 0.0) return 1.0;
     float3 from = world_pos - l.pos_radius.xyz;
     float3 size = abs(from);
     // A texel covers more the farther it is
-    float3 d = from + N * (0.02 + 0.008 * max(size.x, max(size.y, size.z)));
+    float texel = max(size.x, max(size.y, size.z));
+    float3 d = from + N * (0.02 + 0.008 * texel);
     size = abs(d);
     uint side = (size.x >= size.y && size.x >= size.z) ? ((d.x > 0.0) ? 0u : 1u) : ((size.y >= size.z) ? ((d.y > 0.0) ? 2u : 3u) : ((d.z > 0.0) ? 4u : 5u));
-    LampView v = lamp_view(d, side);
-    float receiver_z = lamp_depth(v.ahead * 0.994 - 0.01, l.pos_radius.w);
-    float2 ndc = v.across * (LAMP_ZOOM / max(v.ahead, 1e-4));
-    float2 t = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * (float)LAMP_TILE_PX - 0.5;
-    float2 f = frac(t);
-    int2 base = int2(floor(t)) - int2(1, 1);
     uint tile = li * 6u + side;
     int2 corner = int2((int)(tile % 4u) * LAMP_TILE_PX, SUN_SHADOW_PX + (int)(tile / 4u) * LAMP_TILE_PX);
+    #define ON_TILE(v) ((float2(v.across.x, -v.across.y) * (LAMP_ZOOM / max(v.ahead, 1e-4)) * 0.5 + 0.5) * (float)LAMP_TILE_PX)
+    // From where the widest filter looks, so it knows all that the filter may meet
+    LampView v = lamp_view(d + N * (0.028 * texel), side);
+    float block = lamp_filter(corner, ON_TILE(v), 8.0, lamp_depth(v.ahead * 0.97 - 0.02, l.pos_radius.w), l.pos_radius.w, true);
+    // The width of the edge in texels; the filter covers three gaps
+    float wide = (block > 0.0) ? LAMP_SIZE_M * 2.0 * max(v.ahead - block, 0.0) / (block * v.ahead) * LAMP_ZOOM * 0.5 * (float)LAMP_TILE_PX : 0.0;
+    float level = log2(clamp(wide / 3.0, 1.0, 8.0));
+    float gap = exp2(floor(level)), part = frac(level);
     float lit = 0.0;
-    for (int y = 0; y < 4; y++) {
-        float wy = (y == 0) ? 1.0 - f.y : ((y == 3) ? f.y : 1.0);
-        for (int x = 0; x < 4; x++) {
-            float wx = (x == 0) ? 1.0 - f.x : ((x == 3) ? f.x : 1.0);
-            int2 at = clamp(base + int2(x, y), int2(0, 0), int2(LAMP_TILE_PX - 1, LAMP_TILE_PX - 1));
-            lit += (receiver_z <= vsm_atlas.Load(int3(corner + at, 0))) ? wx * wy : 0.0;
-        }
+    for (int i = 0; i < 2; i++) {
+        // A wider filter looks at more of a slanted surface
+        LampView w = lamp_view(d + N * (0.004 * texel * (gap - 1.0)), side);
+        float share = (i == 0) ? 1.0 - part : part;
+        if (share > 0.0) lit += share * lamp_filter(corner, ON_TILE(w), gap, lamp_depth(w.ahead * 0.994 - 0.01, l.pos_radius.w), l.pos_radius.w, false);
+        gap *= 2.0;
     }
-    return lerp(1.0, without_cracks(lit / 9.0), l.color_intensity.w);
+    return lerp(1.0, without_cracks(lit), l.color_intensity.w);
 }
 
-// How open the surroundings are, from the smaller picture of `occlusion_blur_cs`: the neighbours at the same distance
-float surroundings_open(VSOut inp) {
+// How open the surroundings are, and in `light` what bounces off them, from the smaller picture of `occlusion_blur_cs`:
+// the neighbours at the same distance
+float surroundings_open(VSOut inp, out float3 light) {
+    light = float3(0.0, 0.0, 0.0);
     if (!has_rich_light()) return 1.0;
     uint w, h;
     gi_ao_tex.GetDimensions(w, h);
@@ -231,8 +258,10 @@ float surroundings_open(VSOut inp) {
         float k = ((o.x == 1) ? f.x : 1.0 - f.x) * ((o.y == 1) ? f.y : 1.0 - f.y) + 0.01;
         k /= 0.02 + abs(v.w - own) / own;
         sum += v.x * k;
+        light += unpack_bounce(v.yz) * k;
         weights += k;
     }
+    light /= weights;
     return sum / weights;
 }
 
@@ -314,6 +343,9 @@ float4 ground_structure(uint kind, float3 q, float px) {
     return float4(ax * st.x + ay * st.y + az * st.z, st.w);
 }
 
+// The rim of something that was just hit, nearly white, so it does not look like fire
+static const float3 HIT_COLOR = float3(0.42, 0.36, 0.30);
+
 // Light on a figure: real reflections, light through skin, soft cloth, and the fine structure of its surface
 float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
     uint kind = (uint)round(inp.figure.w) - 1u;
@@ -322,7 +354,8 @@ float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
     float far = length(to_eye);
     float3 V = to_eye / max(far, 1e-4);
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
-    float near_open = surroundings_open(inp);
+    float3 bounce;
+    float near_open = surroundings_open(inp, bounce);
     float open = min(inp.uv_mesh_tag.x, near_open);
     float3 albedo = inp.albedo;
     float roughness = inp.pbr_params.x;
@@ -402,6 +435,7 @@ float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
     float3 tint = lerp(float3(1.0, 1.0, 1.0), sky_c / max(dot(sky_c, float3(0.2126, 0.7152, 0.0722)), 1e-3), 0.3);
     float3 around = tint * u.sun_color_ambient.w;
     lit += albedo * (1.0 - metallic) * around * (lerp(0.45, 1.0, N.y * 0.5 + 0.5) * open);
+    lit += albedo * (1.0 - metallic) * bounce * open;
     // What the surface mirrors: bright sky, a brighter horizon and dark ground, blurred on rough surfaces
     float3 R = reflect(-V, N);
     float blur = 0.12 + roughness * 0.75;
@@ -422,12 +456,11 @@ float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
         if (ratio < 1.0) {
             float win = 1.0 - ratio;
             float3 L = toL * rsqrt(max(dist2, 1e-4));
-            lit += eval_ggx(N, V, L, albedo, roughness, metallic) * l.color_intensity.rgb * (win * win / (dist2 + 0.55) * lerp(open, 1.0, 0.5) * lamp_reaches(li, l, inp.world_pos, normalize(inp.world_norm)));
+            if (dot(N, L) > 0.0) lit += eval_ggx(N, V, L, albedo, roughness, metallic) * l.color_intensity.rgb * (win * win / (dist2 + 0.55) * lerp(open, 1.0, 0.5) * lamp_reaches(li, l, inp.world_pos, normalize(inp.world_norm)));
             if (through > 0.0) lit += albedo * l.color_intensity.rgb * (through * saturate(-dot(N, L)) * 0.31831 * win * win / (dist2 + 0.55));
         }
     }
-    float edge = graze * graze * graze;
-    return lit + albedo * inp.pbr_params.z + float3(0.95, 0.24, 0.08) * (inp.pbr_params.w * edge * 0.65);
+    return lit + albedo * inp.pbr_params.z + HIT_COLOR * (inp.pbr_params.w * graze * graze * graze);
 }
 
 // Light on a plain solid
@@ -441,9 +474,11 @@ float3 plain_light(VSOut inp) {
     float3 light = u.sun_color_ambient.rgb * (u.sun_dir_intensity.w * ndl * 0.31831 * shadow);
 
     // `ambient` is the strength alone and the sky only tints it, so shadows do not turn blue
+    float3 bounce;
+    float open = surroundings_open(inp, bounce);
     float3 sky_c = u.sky_zenith_fog.rgb;
     float3 tint = sky_c / max(dot(sky_c, float3(0.2126, 0.7152, 0.0722)), 1e-3);
-    light += lerp(float3(1.0, 1.0, 1.0), tint, 0.3) * (u.sun_color_ambient.w * lerp(0.6, 1.0, N.y * 0.5 + 0.5)) * bounced(surroundings_open(inp), albedo);
+    light += lerp(float3(1.0, 1.0, 1.0), tint, 0.3) * (u.sun_color_ambient.w * lerp(0.6, 1.0, N.y * 0.5 + 0.5)) * bounced(open, albedo) + bounce * open;
 
     uint light_count = min((uint)u.viewport_counts.z, FLAT_LIGHTS_MAX);
     for (uint li = 0u; li < light_count; li++) {
@@ -458,7 +493,7 @@ float3 plain_light(VSOut inp) {
         }
     }
     float edge = 1.0 - max(dot(N, V), 0.0);
-    return albedo * (light + inp.pbr_params.z) + float3(0.95, 0.24, 0.08) * (inp.pbr_params.w * edge * edge * edge * 0.65);
+    return albedo * (light + inp.pbr_params.z) + HIT_COLOR * (inp.pbr_params.w * edge * edge * edge);
 }
 
 // The light of games made with `pora new`, the same in the direct pass (Metal) and the pass with a separate tone

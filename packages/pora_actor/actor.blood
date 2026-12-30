@@ -155,10 +155,11 @@ pub fn Actor.step(mut a: Actor, want_in: pora_math.Vec3, look: Option<f32>) {
         let last = c.count.to_f32() - 1.0f32
         let over = !c.loops && a.at >= last
         a.at = if c.loops { a.at } else { std.f32.min(a.at, last) }
-        if c.travels {
-            let (v, _) = decode_travel(data, c.first.to_u64() + a.at.to_u64())
-            a.vel = pora_math.Quat.from_yaw(a.yaw).turn(pora_math.Vec3.new(v.x, 0.0f32, v.y)).scale(a.height / 1.8f32)
-        } else { a.vel = approach(a.vel, pora_math.VEC3_ZERO, 22.0f32 * STEP) }
+        // What is left of the speed it came with runs out, and the steps of the move itself come on top
+        let first = c.first.to_u64()
+        let own = if c.travels { a.travel(data, first + before.to_u64()) } else { pora_math.VEC3_ZERO }
+        let next = if c.travels && !over { a.travel(data, first + a.at.to_u64()) } else { pora_math.VEC3_ZERO }
+        a.vel = next.add(approach(a.vel.sub(own), pora_math.VEC3_ZERO, 22.0f32 * STEP))
         if look is .Some(y) { if a.at < c.hit.to_f32() { a.yaw = turn_towards(a.yaw, y, 12.0f32) } }
         if over && a.clip != Move.index(.Die) { a.search(want, look ?? a.yaw, true) }
         a.stride += (1.0f32 - a.stride) * 0.2f32
@@ -178,6 +179,12 @@ pub fn Actor.step(mut a: Actor, want_in: pora_math.Vec3, look: Option<f32>) {
     a.step_upper()
     a.pos = a.pos.add(a.vel.scale(STEP))
     a.step_feet(data)
+}
+
+/// How fast the body moves over the ground in a frame of the recordings, in the world.
+priv fn Actor.travel(a: Actor, data: [u8], frame: u64) -> pora_math.Vec3 {
+    let (v, _) = decode_travel(data, frame)
+    pora_math.Quat.from_yaw(a.yaw).turn(pora_math.Vec3.new(v.x, 0.0f32, v.y)).scale(a.height / 1.8f32)
 }
 
 priv fn approach(v: pora_math.Vec3, to: pora_math.Vec3, most: f32) -> pora_math.Vec3 {
@@ -457,6 +464,8 @@ pub fn Actor.placed(a: Actor) -> Placed {
     let back = pora_math.Quat.from_yaw(-a.yaw)
     for s in 0u64..2u64 {
         let off = back.turn((if s == 0u64 { a.left } else { a.right }).off).scale(1.8f32 / a.height)
+        // Between two recordings a foot may dip into the ground
+        off.y += std.f32.max(-p.pos[17u64 + s * 4u64].y, 0.0f32)
         if off.len_sq() > 0.000001f32 { p.reach(14u64 + s * 4u64, p.pos[16u64 + s * 4u64].add(off)) }
     }
     p

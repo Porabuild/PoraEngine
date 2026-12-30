@@ -146,7 +146,7 @@ priv fn render<G: pora_game.Game + std.Json + std.Storable>(s: pora_game.Session
     scene.finish(w, h)
     let sent: u64 = 0u64
     let st = draw_png("render", scene, mut sent, out, w, h)?
-    ",\"picture\":\"${pora_args.json_escape(out)}\",\"width\":$w,\"height\":$h,\"boxes\":${scene.instances.len()},\"flat\":${scene.flat.len()},\"lights\":${scene.lights.len()},\"lighting\":\"${if scene.is_rich() { "rich" } else { "fast" }}\",\"dropped\":${scene.dropped},\"gpu_us\":${st.gpu_time_us}"
+    ",\"picture\":\"${pora_args.json_escape(out)}\",\"width\":$w,\"height\":$h,\"boxes\":${scene.instances.len()},\"flat\":${scene.flat.len()},\"lights\":${scene.light_count},\"lighting\":\"${if scene.is_rich() { "rich" } else { "fast" }}\",\"dropped\":${scene.dropped},\"gpu_us\":${st.gpu_time_us}"
 }
 
 /// Plays the inputs and saves a picture of every `every`th step as `dir`/00001.png and so on.
@@ -166,6 +166,26 @@ priv fn film<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
         let _ = draw_png("film", scene, mut sent, "$dir/${digits[1u64..digits.len()]}.png", w, h)?
     }
     "{\"ok\":true,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"pictures\":$pictures,\"folder\":\"${pora_args.json_escape(dir)}\",\"pictures_per_second\":${60u64 / every}}"
+}
+
+/// How long frames took, from one to the next. The first one also builds the characters, so it is counted alone.
+@derive(Copy)
+priv struct FrameTimes { count: u64, first_ms: f64, sum_ms: f64, slowest_ms: f64, slowest_at: u64, over_16: u64, over_33: u64 }
+
+priv fn FrameTimes.add(mut t: FrameTimes, ms: f64) {
+    t.count += 1u64
+    if t.count == 1u64 { t.first_ms = ms; return }
+    t.sum_ms += ms
+    if ms > t.slowest_ms { t.slowest_ms = ms; t.slowest_at = t.count }
+    if ms > 16.7f64 { t.over_16 += 1u64 }
+    if ms > 33.4f64 { t.over_33 += 1u64 }
+}
+
+priv fn tenths(ms: f64) -> f64 { std.f64.round(ms * 10.0f64) / 10.0f64 }
+
+priv fn FrameTimes.json(t: FrameTimes) -> str {
+    let average = if t.count > 1u64 { t.sum_ms / (t.count - 1u64).to_f64() } else { 0.0f64 }
+    "{\"first\":${tenths(t.first_ms)},\"average\":${tenths(average)},\"slowest\":${tenths(t.slowest_ms)},\"slowest_frame\":${t.slowest_at},\"over_16_7\":${t.over_16},\"over_33_4\":${t.over_33}}"
 }
 
 /// Opens a window and plays until it is closed or Escape is pressed. With `frames` above 0 it draws that many frames
@@ -189,6 +209,7 @@ priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
             let clock = pora_ecs.FixedClock.new(60.0f32)
             let last_ns = std.perf.now_ns()
             let drawn: u64 = 0u64
+            let times = FrameTimes { count: 0u64, first_ms: 0.0f64, sum_ms: 0.0f64, slowest_ms: 0.0f64, slowest_at: 0u64, over_16: 0u64, over_33: 0u64 }
             let failed = false
             let problem = ""
             let link = SharedSession.new(shared)
@@ -218,6 +239,7 @@ priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
                 if (try win.present(scene.uniforms, scene.instances.view_of(), scene.lights.view_of())).is_err() { failed = true; break }
                 play_heard(player, mut known, scene)
                 drawn += 1u64
+                times.add((std.perf.now_ns() - now_ns).to_f64() / 1_000_000.0f64)
                 if drawn % SHARE_EVERY_FRAMES == 0u64 {
                     match link.sync<G>(mut s) {
                         .Same => {}
@@ -231,7 +253,7 @@ priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
             if !problem.is_empty() { fail pora_args.CliError { message: "play: $problem" } }
             if failed { fail gpu_error("play: drawing stopped at frame $drawn") }
             let reload = if new_code { ",\"reload\":true" } else { "" }
-            "{\"ok\":true$reload,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"frames\":$drawn,\"state\":${std.json.encode<G>(s.game)}}"
+            "{\"ok\":true$reload,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"frames\":$drawn,\"frame_ms\":${times.json()},\"state\":${std.json.encode<G>(s.game)}}"
         }
     }
 }

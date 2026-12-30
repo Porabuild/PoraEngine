@@ -43,8 +43,8 @@ priv fn volume(m: FigureMesh) -> f32 {
 }
 
 test "every look builds a sound mesh" {
-    for i in 0u32..4u32 {
-        let m = made(match i { 0u32 => knight(), 1u32 => ghoul(), 2u32 => brute(), _ => cultist() })
+    for i in 0u32..5u32 {
+        let m = made(match i { 0u32 => knight(), 1u32 => ghoul(), 2u32 => brute(), 3u32 => cultist(), _ => warden() })
         assert m.vertices.len() == m.weights.len() && m.indices.len() % 3u64 == 0u64 && m.indices.len() > 60000u64
         assert wrong_vertices(m) == 0u32
         // A person of 1.8 m has about 0.07 m3
@@ -96,6 +96,7 @@ test "things without joints have a sound mesh and stand on the ground" {
     assert wrong_between(made(rubble()), 1.0f32, -0.06f32, 0.7f32) == 0u32
     assert wrong_between(made(bones()), 0.65f32, -0.03f32, 0.3f32) == 0u32
     assert wrong_between(made(brazier()), 0.42f32, -0.01f32, 1.2f32) == 0u32
+    assert wrong_between(made(carpet([0.1f32, 0.01f32, 0.01f32], [0.2f32, 0.1f32, 0.03f32])), 1.6f32, -0.05f32, 0.1f32) == 0u32
     assert wrong_between(made(banner([0.1f32, 0.02f32, 0.02f32])), 0.6f32, -2.1f32, 0.1f32) == 0u32
     assert wrong_between(made(splash([0.1f32, 0.002f32, 0.002f32])), 0.65f32, -0.03f32, 0.03f32) == 0u32
     assert wrong_between(made(dead_tree()), 3.5f32, -0.2f32, 6.0f32) == 0u32

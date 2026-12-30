@@ -201,14 +201,15 @@ function colorAt(p, [x, y, z]) {
  *  Under the moon a statue stands on wet ground that mirrors a lamp. */
 async function lookPart(dir, blood) {
   fs.copyFileSync(path.join(ROOT, "scripts", "look_probe.blood"), path.join(dir, "game", "game.blood"));
+  for (const other of ["powers.blood", "place.blood"]) fs.rmSync(path.join(dir, "game", other)); // belong to the game this replaces
   blood(["build", "game.main", "--dev", "-o", "out/game"]);
   blood(["build", "game", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "3", "--lto", "full", "-o", "out/game.wasm"]);
   served = dir;
   const page = await (await browser.newContext({ viewport: { width: 640, height: 360 } })).newPage();
   const looks = [];
   for (const where of ["mac", "web"]) {
-    const [plain, turned, people, night, rain] = ["wait", "Space", "F", "R", "E"].map((script) => path.join(process.argv[2] || tmp, `look_${script}_${where}.png`));
-    for (const [script, file] of [["wait", plain], ["Space", turned], ["F", people], ["R", night], ["E", rain]]) {
+    const [plain, turned, people, night, rain, room] = ["wait", "Space", "F", "R", "E", "Q"].map((script) => path.join(process.argv[2] || tmp, `look_${script}_${where}.png`));
+    for (const [script, file] of [["wait", plain], ["Space", turned], ["F", people], ["R", night], ["E", rain], ["Q", room]]) {
       if (where === "mac") json(path.join(dir, "out", "game"), ["render", file, "--script", script, "--size", "640x360"], tmp);
       else {
         await page.goto(`http://127.0.0.1:${server.address().port}/web/?w=640&h=360&script=${script}`);
@@ -240,11 +241,32 @@ async function lookPart(dir, blood) {
     let leak = 0;
     for (let x = 0; x <= 0.7; x += 0.01) for (let far = 5; far <= 6.8; far += 0.02) leak = Math.max(leak, seen(x, -1.6, far)[2]);
     assert.ok(leak < 105, `${where}: water mirrors the moon through cracks in a wall (${leak})`);
-    looks.push([people, night, rain]);
+    // Places no lamp reaches; the wanted light comes from tracing 60,000 rays from each
+    const q = readPng(room), scale = q.h / 2 / Math.tan(37.5 * Math.PI / 180);
+    // The mean of 8x8 pixels, because colors are spread over a 4x4 pattern of half the picture's size
+    const inRoom = (x, y, z, wide = 8) => {
+      const sum = [0, 0, 0], X = Math.round(q.w / 2 + x / (2.9 - z) * scale), Y = Math.round(q.h / 2 - (y - 2) / (2.9 - z) * scale);
+      for (let i = 0; i < wide * wide; i++) {
+        const at = ((Y + Math.floor(i / wide) - (wide >> 1)) * q.w + X + i % wide - (wide >> 1)) * q.ch;
+        for (let c = 0; c < 3; c++) sum[c] += ((q.px[at + c] / 255 + 0.055) / 1.055) ** 2.4 / (wide * wide);
+      }
+      return sum;
+    };
+    for (const [x, y, z, wanted] of [[-2, 4, -1, 0.177], [2, 4, -1, 0.178], [-2, 3.4, -3, 0.096], [0, 3.4, -3, 0.107], [2, 3.4, -3, 0.094]]) {
+      const got = inRoom(x, y, z)[0];
+      assert.ok(Math.abs(got / wanted - 1) < 0.2, `${where}: light that bounces to (${x}, ${y}, ${z}) is ${got.toFixed(3)} and should be ${wanted}`);
+    }
+    const tint = [-2, 2].map((x) => { const c = inRoom(x, 4, -1); return c[0] / c[1]; });
+    assert.ok(tint[0] > tint[1] + 0.05, `${where}: a red wall does not color the ceiling next to it (${tint.map((v) => v.toFixed(2))})`);
+    // The edge of the roof's shadow on the far wall is 2 m behind the roof, so it is wide; every row is a step of it
+    let steps = 0;
+    for (let y = 2.7; y < 3.3; y += 0.005) { const v = inRoom(0, y, -3, 1)[0]; if (v > 0.13 && v < 0.4) steps++; }
+    assert.ok(steps >= 6, `${where}: a shadow far from what casts it has a hard edge (${steps} steps)`);
+    looks.push([people, night, rain, room]);
   }
-  for (const i of [0, 1, 2]) {
+  for (const i of [0, 1, 2, 3]) {
     const apart = meanDiff(readPng(looks[0][i]), readPng(looks[1][i]));
-    assert.ok(apart < 1, `${["characters look", "a lamp looks", "rain, grass and a statue look"][i]} ${apart.toFixed(2)} levels different in the browser`);
+    assert.ok(apart < 1, `${["characters look", "a lamp looks", "rain, grass and a statue look", "light that bounces looks"][i]} ${apart.toFixed(2)} levels different in the browser`);
   }
   await page.context().close();
 }
@@ -318,6 +340,7 @@ try {
       assert.ok(film.pictures >= 2 && pictures.length === film.pictures && pictures.includes("00001.png"), JSON.stringify(film));
       const played = json(game, ["play", "--frames", "40", "--size", "320x180"], tmp);
       assert.deepEqual([played.frames, played.step], [40, 40]);
+      assert.ok(played.frame_ms.average > 0 && played.frame_ms.slowest >= played.frame_ms.average && played.frame_ms.slowest_frame > 1);
       blood(["build", "game", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "3", "--lto", "full", "-o", "out/game.wasm"]);
       const off = await browserPart(kind, dir, full, { save: fs.readFileSync(save, "utf8"), rest: parts.slice(2).join(" ") }, shots[1], want);
       match = `, same game in the browser (picture ${off.toFixed(2)} levels off, ${Math.ceil(fs.statSync(path.join(dir, "out/game.wasm")).size / 1024)} KB)`;

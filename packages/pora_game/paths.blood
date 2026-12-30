@@ -1,0 +1,162 @@
+/// Finding the way around walls. Mark what is closed on a `Ground`, ask it once per step for the `Ways` to a target, and
+/// let everybody who goes there follow them: one search serves a whole crowd.
+namespace pora_game
+
+/// A square of ground in cells, open until something closes them. Build it once for a place that does not change; it may be
+/// part of the game's state.
+@derive(std.Json)
+pub struct Ground {
+    middle: pora_math.Vec3
+    cell: f32
+    /// Cells along one side
+    side: u32
+    closed: Vec<bool>
+}
+
+/// How far it is from every cell to the target, around everything closed.
+pub struct Ways { far: Vec<f32>, target: pora_math.Vec3 }
+
+const NO_WAY: f32 = 1.0e30f32
+
+/// Ground that reaches `half` metres from `middle` to each side. Cells of 0.4 to 0.5 m suit people.
+pub fn Ground.new(middle: pora_math.Vec3, half: f32, cell: f32) -> Ground {
+    let side = std.num.clamp(std.f32.ceil(2.0f32 * half / std.f32.max(cell, 0.05f32)).to_u32(), 1u32, 512u32)
+    let closed = Vec.new<bool>()
+    for _ in 0u32..side * side { closed.push(false) }
+    Ground { middle, cell: 2.0f32 * half / side.to_f32(), side, closed }
+}
+
+/// The middle of a cell.
+priv fn Ground.spot(g: Ground, i: u32) -> pora_math.Vec3 {
+    let half = g.side.to_f32() * 0.5f32
+    g.middle.add(pora_math.Vec3.new(((i % g.side).to_f32() + 0.5f32 - half) * g.cell, 0.0f32, ((i / g.side).to_f32() + 0.5f32 - half) * g.cell))
+}
+
+/// The cell of a point; points outside belong to the nearest one.
+priv fn Ground.cell_of(g: Ground, p: pora_math.Vec3) -> u32 {
+    let (half, most) = (g.side.to_f32() * 0.5f32, g.side.to_f32() - 1.0f32)
+    let x = std.f32.clamp(std.f32.floor((p.x - g.middle.x) / g.cell + half), 0.0f32, most).to_u32()
+    let z = std.f32.clamp(std.f32.floor((p.z - g.middle.z) / g.cell + half), 0.0f32, most).to_u32()
+    z * g.side + x
+}
+
+priv fn Ground.mark_round(mut g: Ground, at: pora_math.Vec3, radius: f32, closed: bool) {
+    for i in 0u32..g.side * g.side { if g.spot(i).dist_xz(at) < radius { g.closed[i.to_u64()] = closed } }
+}
+
+priv fn Ground.mark_box(mut g: Ground, center: pora_math.Vec3, size: pora_math.Vec3, yaw: f32, room: f32, closed: bool) {
+    let back = pora_math.Quat.from_yaw(-yaw)
+    for i in 0u32..g.side * g.side {
+        let p = back.turn(g.spot(i).sub(center))
+        if std.f32.abs(p.x) < size.x * 0.5f32 + room && std.f32.abs(p.z) < size.z * 0.5f32 + room { g.closed[i.to_u64()] = closed }
+    }
+}
+
+/// Closes everything, to open rooms and passages one after another.
+pub fn Ground.close_all(mut g: Ground) { for i in 0..g.closed.len() { g.closed[i] = true } }
+
+pub fn Ground.open_round(mut g: Ground, at: pora_math.Vec3, radius: f32) { g.mark_round(at, radius, false) }
+
+/// Opens a box that is turned by `yaw`; `size` as in `cube`.
+pub fn Ground.open_box(mut g: Ground, center: pora_math.Vec3, size: pora_math.Vec3, yaw: f32) { g.mark_box(center, size, yaw, 0.0f32, false) }
+
+/// Closes a circle, for example around a pillar. Add the width of who walks there to `radius`.
+pub fn Ground.close_round(mut g: Ground, at: pora_math.Vec3, radius: f32) { g.mark_round(at, radius, true) }
+
+/// Closes a box that is turned by `yaw`; `size` as in `cube`. `room` is added on every side.
+pub fn Ground.close_box(mut g: Ground, center: pora_math.Vec3, size: pora_math.Vec3, yaw: f32, room: f32) { g.mark_box(center, size, yaw, room, true) }
+
+pub fn Ground.open_at(g: Ground, p: pora_math.Vec3) -> bool { !g.closed[g.cell_of(p).to_u64()] }
+
+/// The cell next to `i` in direction `k` of eight, if one can walk there; nobody slips through between two closed corners.
+priv fn Ground.next(g: Ground, i: u32, k: u32) -> Option<u32> {
+    let (x, z) = ((i % g.side).to_i32() + STEP_X[k.to_u64()], (i / g.side).to_i32() + STEP_Z[k.to_u64()])
+    let n = g.side.to_i32()
+    if x < 0i32 || z < 0i32 || x >= n || z >= n { return .None }
+    let to = (z * n + x).to_u32()
+    if g.closed[to.to_u64()] { return .None }
+    if k >= 4u32 && (g.closed[((i / g.side).to_i32() * n + x).to_u64()] || g.closed[(z * n + (i % g.side).to_i32()).to_u64()]) { return .None }
+    .Some(to)
+}
+
+const STEP_X: [i32; 8] = [1i32, -1i32, 0i32, 0i32, 1i32, 1i32, -1i32, -1i32]
+const STEP_Z: [i32; 8] = [0i32, 0i32, 1i32, -1i32, 1i32, -1i32, 1i32, -1i32]
+
+/// Finds the ways from everywhere to `target`.
+pub fn Ground.ways_to(g: Ground, target: pora_math.Vec3) -> Ways {
+    let far = Vec.new<f32>()
+    for _ in 0..g.closed.len() { far.push(NO_WAY) }
+    let queue = Vec.new<u32>()
+    let start = g.cell_of(target)
+    far[start.to_u64()] = 0.0f32
+    queue.push(start)
+    let at: u64 = 0u64
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1u64
+        for k in 0u32..8u32 {
+            if g.next(i, k) is .Some(to) {
+                let d = far[i.to_u64()] + (if k < 4u32 { g.cell } else { g.cell * 1.4142135f32 })
+                if d < far[to.to_u64()] - 0.0001f32 { far[to.to_u64()] = d; queue.push(to) }
+            }
+        }
+    }
+    Ways { far, target }
+}
+
+/// True when nothing closed lies on the straight line.
+pub fn Ground.free_line(g: Ground, from: pora_math.Vec3, to: pora_math.Vec3) -> bool {
+    // Goes from cell to cell through every one that the line crosses. Places are counted in cells from the corner here.
+    let half = g.side.to_f32() * 0.5f32
+    let (x, z) = ((from.x - g.middle.x) / g.cell + half, (from.z - g.middle.z) / g.cell + half)
+    let (dx, dz) = ((to.x - from.x) / g.cell, (to.z - from.z) / g.cell)
+    let (cx, cz) = (std.f32.floor(x), std.f32.floor(z))
+    let (ex, ez) = (std.f32.floor(x + dx), std.f32.floor(z + dz))
+    // How much of the line there is up to the next edge in each direction, and from edge to edge
+    let (step_x, step_z) = (1.0f32 / std.f32.max(std.f32.abs(dx), 1.0e-6f32), 1.0f32 / std.f32.max(std.f32.abs(dz), 1.0e-6f32))
+    let next_x = (if dx > 0.0f32 { cx + 1.0f32 - x } else { x - cx }) * step_x
+    let next_z = (if dz > 0.0f32 { cz + 1.0f32 - z } else { z - cz }) * step_z
+    for _ in 0u32..g.side * 4u32 {
+        if !g.open_cell(cx, cz) { return false }
+        if cx == ex && cz == ez || next_x > 1.0f32 && next_z > 1.0f32 { return true }
+        if next_x < next_z { cx += if dx > 0.0f32 { 1.0f32 } else { -1.0f32 }; next_x += step_x } else { cz += if dz > 0.0f32 { 1.0f32 } else { -1.0f32 }; next_z += step_z }
+    }
+    true
+}
+
+/// What lies outside of the ground counts as open, for lines that only pass there.
+priv fn Ground.open_cell(g: Ground, x: f32, z: f32) -> bool {
+    let n = g.side.to_f32()
+    x < 0.0f32 || z < 0.0f32 || x >= n || z >= n || !g.closed[(z * n + x).to_u64()]
+}
+
+/// The direction to walk from `from`, of length 1. Zero when there is no way or it has arrived.
+pub fn Ways.dir(w: Ways, g: Ground, from: pora_math.Vec3) -> pora_math.Vec3 {
+    if g.free_line(from, w.target) { return flat_dir(from, w.target) }
+    let i = g.cell_of(from)
+    // Whoever was pushed into something closed walks out by the nearest side first
+    if g.closed[i.to_u64()] {
+        let (best, out) = (NO_WAY, from)
+        for k in 0u32..g.side * g.side { let d = g.spot(k).dist_xz(from); if w.far[k.to_u64()] < NO_WAY && d < best && !g.closed[k.to_u64()] { best = d; out = g.spot(k) } }
+        return flat_dir(from, out)
+    }
+    // Follows the cells for a while and goes straight to the last one in sight, so nobody walks in a zigzag
+    let goal: Option<pora_math.Vec3> = .None
+    for _ in 0u32..24u32 {
+        let (best, to) = (w.far[i.to_u64()], i)
+        for k in 0u32..8u32 { if g.next(i, k) is .Some(n) { if w.far[n.to_u64()] < best { best = w.far[n.to_u64()]; to = n } } }
+        if to == i { break }
+        i = to
+        // The next cell is right beside this one, so it always counts
+        if goal is .None || g.free_line(from, g.spot(i)) { goal = .Some(g.spot(i)) } else { break }
+    }
+    match goal { .Some(p) => flat_dir(from, p), .None => pora_math.VEC3_ZERO }
+}
+
+/// How far it is to walk, or nothing when there is no way.
+pub fn Ways.length(w: Ways, g: Ground, from: pora_math.Vec3) -> Option<f32> {
+    let d = w.far[g.cell_of(from).to_u64()]
+    if d >= NO_WAY { .None } else { .Some(d) }
+}
+
+priv fn flat_dir(from: pora_math.Vec3, to: pora_math.Vec3) -> pora_math.Vec3 { pora_math.Vec3.new(to.x - from.x, 0.0f32, to.z - from.z).normalize_or_zero() }

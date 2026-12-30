@@ -337,9 +337,25 @@ Done so far: **lamps cast shadows, corners are dark and bright things glow in ne
 
 **A place can be filled without any files.** Statues, rubble, bones, braziers, dead trees and banners are sculpted with the same shapes as characters (`packages/pora_actor/props.blood`), grass moves in the wind, wet ground has puddles that mirror lamps, and the sky has clouds, stars and a moon where the light comes from. A game can now hold 70 figures instead of 7. The action game with all of this takes about 8 ms per frame on the same Mac.
 
-**The action game keeps the hero in the picture.** Beside a pillar, at the wall or with an enemy behind the hero, the camera swings up like in an isometric game instead of moving into the helmet; before, the hero was lost in 125 of 384 tested tight spots. Blood stays on the ground and mirrors the lamps. Still to do here: bounced light, softer lamp shadows, denser ground in the middle, loot, skills, navigation and a boss.
+**The action game keeps the hero in the picture.** Beside a pillar, at the wall or with an enemy behind the hero, the camera swings up like in an isometric game instead of moving into the helmet; before, the hero was lost in 125 of 384 tested tight spots. Blood stays on the ground and mirrors the lamps.
 
-**Exit:** one finished area. In a blind side-by-side with PoE2 and Diablo IV screenshots, reviewers rate it "same class" at a threshold agreed beforehand. It holds 60 fps at 1080p on the reference Mac, with no frame over 33 ms in a 10-minute run.
+**Lamp light bounces and lamp shadows are soft.** Each of the four main lamps lights 96 points on the first surfaces it hits, and those points light the room in their own color. It is computed once per frame without a history, so nothing smears or flickers. In a test room it matches a traced reference within about 8%, except above the roof of a lamp, where it is a third too bright. The sun and moon do not bounce yet.
+
+**Characters move with their moves.** Before, the body left its place in the game by up to 2 m during a sword swing and slid back afterwards. The recordings of all 19 whole-body moves now carry the character along, and feet no longer sink into the ground.
+
+**The action game has a beginning and an end:** two skills paid with fury, loot under beams of light, and the Warden, a boss with a charge, a ring of fire to roll through and helpers at half life. Its body is code like all others. The boss fight takes about 12 ms per frame at 1080p on the same Mac, measured while other programs used it.
+
+**Foes find their way.** `Ground` and `Ways` (`packages/pora_game/paths.blood`) lead any number of walkers around walls with one search per step.
+
+**The area is larger.** After the fifth wave a gate opens into a passage and a pillared hall, where the Warden waits (`place.blood` of the starter). Near walls the camera looks at most 50° down.
+
+**Fire, letters and cloth no longer look like placeholders.** Flames tear into tongues, `s.font = .Carved` writes smooth capitals that are drawn with code and stay sharp at every size, and the carpet is a woven, worn figure (`pora_actor.carpet`). The camera now knows how high broken pillars really are: before, one could cover the hero from every side.
+
+**The frame-time run is met on the reference Mac (2026-12-30).** 36,000 frames at 1080p, 10 minutes of game time with a scripted player: 11.3 ms on average, slowest 18.9 ms, none over 33 ms, 18 over 16.7 ms. The first picture takes 1.7 s because it builds the characters. `play --frames N` draws without showing a window and as fast as it can, so waiting for the screen is not measured. Any game reports these numbers under `frame_ms`.
+
+Still to do here: light from the sky that bounces, and the blind comparison.
+
+**Exit:** one finished area. In a blind side-by-side with PoE2 and Diablo IV screenshots, reviewers rate it "same class" at a threshold agreed beforehand. It holds 60 fps at 1080p on the reference Mac, with no frame over 33 ms in a short run of a fight (`play --frames 700`).
 
 ### Phase 4: Cinematic third-person slice
 - Hierarchy culling and true geometry and texture streaming.

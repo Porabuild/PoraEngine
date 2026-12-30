@@ -1,5 +1,6 @@
-/// Third person fight in a ruined courtyard: a knight against waves of ghouls, cultists and brutes. All characters move by
-/// motion matching and are built with code in `pora_actor/looks.blood`. Rules first, drawing at the end.
+/// Third person fight in a ruined courtyard: a knight against waves of ghouls, cultists and brutes, and the Warden at the
+/// end. All characters move by motion matching and are built with code in `pora_actor/looks.blood`. Rules first, drawing at
+/// the end; skills, loot and the Warden are in `powers.blood`.
 namespace pora_action
 
 const DT: f32 = pora_game.STEP_S
@@ -9,16 +10,15 @@ const WALK_SPEED: f32 = 1.5f32
 const LOOK_SPEED: f32 = 0.0025f32
 /// Radians per second with the stick pushed all the way
 const STICK_LOOK_SPEED: f32 = 2.6f32
-/// Nobody gets farther away from the middle
-const YARD: f32 = 12.4f32
 const SWORD_REACH: f32 = 2.05f32
 const BOLT_SPEED: f32 = 8.0f32
-const LAST_WAVE: u32 = 5u32
+/// The Warden comes in the last one
+const LAST_WAVE: u32 = 6u32
 const SWORD_TIP: pora_math.Vec3 = pora_math.Vec3 { x: 0.076f32, y: -0.022f32, z: -0.98f32 }
 const SWORD_BASE: pora_math.Vec3 = pora_math.Vec3 { x: 0.076f32, y: -0.022f32, z: -0.30f32 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum Kind { Ghoul, Brute, Cultist }
+pub enum Kind { Ghoul, Brute, Cultist, Warden }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -30,6 +30,8 @@ pub struct Foe {
     pub flash: f32
     /// Seconds until it may strike again
     pub rest_s: f32
+    /// Blows it has started
+    pub strikes: u32
     /// Seconds since it died
     pub dead_s: f32
 }
@@ -55,6 +57,12 @@ const STAINS: u64 = 48u64
 pub struct Courtyard {
     pub hero: pora_actor.Actor
     pub life: f32
+    /// The most life the hero can have
+    pub full: f32
+    /// Every hit gives fury, skills cost it
+    pub fury: f32
+    /// How good the edge of the sword is, 0 to 3
+    pub edge: u32
     pub flash: f32
     /// Which strike of the series comes next
     pub series: u32
@@ -77,9 +85,16 @@ pub struct Courtyard {
     pub bolts: Vec<Bolt>
     pub specks: Vec<Speck>
     pub stains: Vec<Stain>
+    pub rings: Vec<Ring>
+    pub loot: Vec<Loot>
+    /// What was picked up last, and how long it is still shown
+    pub note: str
+    pub note_s: f32
     /// Where the blade was in the last steps
     pub trail: Vec<pora_game.Edge>
     pub wave: u32
+    /// How far the gate to the hall has gone up, 0 to 1
+    pub gate: f32
     pub pause_s: f32
     pub kills: u32
     // Counted for the sounds
@@ -88,17 +103,20 @@ pub struct Courtyard {
     pub blocks: u32
     pub hurts: u32
     pub casts: u32
+    pub blasts: u32
+    pub finds: u32
+    pub gates: u32
     pub rng: u64
 }
 
-priv fn at(x: f32, y: f32, z: f32) -> pora_math.Vec3 { pora_math.Vec3.new(x, y, z) }
+fn at(x: f32, y: f32, z: f32) -> pora_math.Vec3 { pora_math.Vec3.new(x, y, z) }
 
-priv fn full_life(k: Kind) -> f32 { match k { .Ghoul => 3.0f32, .Brute => 9.0f32, .Cultist => 2.0f32 } }
+fn full_life(k: Kind) -> f32 { match k { .Ghoul => 3.0f32, .Brute => 9.0f32, .Cultist => 2.0f32, .Warden => 42.0f32 } }
 
 /// Room a body takes, as the radius of a circle
-priv fn width(k: Kind) -> f32 { if k == .Brute { 0.62f32 } else { 0.38f32 } }
+priv fn width(k: Kind) -> f32 { match k { .Warden => 0.75f32, .Brute => 0.62f32, _ => 0.38f32 } }
 
-priv fn Courtyard.random(mut g: Courtyard, low: f32, high: f32) -> f32 {
+fn Courtyard.random(mut g: Courtyard, low: f32, high: f32) -> f32 {
     let r = pora_math.Rng.new(g.rng)
     let v = r.range_f32(low, high)
     g.rng = r.next_u64() >> 12u64
@@ -109,39 +127,48 @@ priv fn Courtyard.new(seed: u64) -> Courtyard {
     let hero = pora_actor.Actor.new(at(0.0f32, 0.0f32, 4.0f32))
     hero.style = .Armed
     Courtyard {
-        hero, life: 10.0f32, flash: 0.0f32, series: 0u32, series_s: 0.0f32, again: false, blocking: false,
-        yaw: 0.0f32, pitch: -0.20f32, out: 1.0f32, raise: 0.0f32, shake: 0.0f32, time: 0.0f32, foes: Vec.new<Foe>(), bolts: Vec.new<Bolt>(), specks: Vec.new<Speck>(), stains: Vec.new<Stain>(), trail: Vec.new<pora_game.Edge>(),
-        wave: 0u32, pause_s: 1.0f32, kills: 0u32, swings: 0u32, hits: 0u32, blocks: 0u32, hurts: 0u32, casts: 0u32, rng: seed & 0xffffffffu64,
+        hero, life: 10.0f32, full: 10.0f32, fury: 0.0f32, edge: 0u32, flash: 0.0f32, series: 0u32, series_s: 0.0f32, again: false, blocking: false,
+        yaw: 0.0f32, pitch: -0.20f32, out: 1.0f32, raise: 0.0f32, shake: 0.0f32, time: 0.0f32, foes: Vec.new<Foe>(), bolts: Vec.new<Bolt>(), specks: Vec.new<Speck>(), stains: Vec.new<Stain>(), rings: Vec.new<Ring>(), loot: Vec.new<Loot>(), note: "", note_s: 0.0f32, trail: Vec.new<pora_game.Edge>(),
+        wave: 0u32, gate: 0.0f32, pause_s: 1.0f32, kills: 0u32, swings: 0u32, hits: 0u32, blocks: 0u32, hurts: 0u32, casts: 0u32, blasts: 0u32, finds: 0u32, gates: 0u32, rng: seed & 0xffffffffu64,
     }
 }
 
-priv fn Courtyard.add_foe(mut g: Courtyard, kind: Kind, angle: f32) {
+fn Courtyard.add_foe(mut g: Courtyard, kind: Kind, angle: f32) {
     let (sn, cs) = std.f32.sin_cos(angle)
-    let body = pora_actor.Actor.new(at(sn * 10.5f32, 0.0f32, -cs * 10.5f32))
-    body.yaw = pora_actor.yaw_of(body.pos.neg())
+    // In the hall they come from its corners
+    let middle = if g.gate_open() { HALL } else { pora_math.VEC3_ZERO }
+    let far = if g.gate_open() { 8.0f32 } else { 10.5f32 }
+    let body = pora_actor.Actor.new(inside(middle.add(at(sn * far, 0.0f32, -cs * far)), g.gate_open()))
+    body.yaw = pora_actor.yaw_of(middle.sub(body.pos))
     match kind {
         .Ghoul => { body.style = .Zombie; body.height = g.random(1.68f32, 1.86f32) }
         .Brute => { body.style = .Heavy; body.height = 2.35f32 }
         .Cultist => { body.height = 1.85f32 }
+        .Warden => { body.style = .Heavy; body.height = 2.9f32 }
     }
     let rest_s = g.random(0.6f32, 1.8f32)
-    g.foes.push(Foe { kind, body, life: full_life(kind), flash: 0.0f32, rest_s, dead_s: 0.0f32 })
+    g.foes.push(Foe { kind, body, life: full_life(kind), flash: 0.0f32, rest_s, strikes: 0u32, dead_s: 0.0f32 })
 }
+
+/// True once somebody fits under the gate.
+fn Courtyard.gate_open(g: Courtyard) -> bool { g.gate > 0.8f32 }
 
 priv fn Courtyard.next_wave(mut g: Courtyard) {
     g.wave += 1u32
-    let ghouls = [3u32, 3u32, 2u32, 4u32, 5u32][(g.wave - 1u32).to_u64()]
-    let cultists = [0u32, 1u32, 1u32, 2u32, 2u32][(g.wave - 1u32).to_u64()]
-    let brutes = [0u32, 0u32, 1u32, 1u32, 2u32][(g.wave - 1u32).to_u64()]
+    let ghouls = [3u32, 3u32, 2u32, 4u32, 5u32, 0u32][(g.wave - 1u32).to_u64()]
+    let cultists = [0u32, 1u32, 1u32, 2u32, 2u32, 0u32][(g.wave - 1u32).to_u64()]
+    let brutes = [0u32, 0u32, 1u32, 1u32, 2u32, 0u32][(g.wave - 1u32).to_u64()]
     let all = ghouls + cultists + brutes
     let first = g.random(-0.5f32, 0.5f32)
+    // The Warden waits in front of its throne
+    if g.wave == LAST_WAVE { g.add_foe(.Warden, 0.0f32) }
     for i in 0u32..all {
         let angle = first + i.to_f32() * 6.2831853f32 / all.to_f32()
         g.add_foe(if i < brutes { .Brute } else if i < brutes + cultists { .Cultist } else { .Ghoul }, angle)
     }
 }
 
-priv fn Courtyard.burst(mut g: Courtyard, from: pora_math.Vec3, way: pora_math.Vec3, count: u32, spark: bool) {
+fn Courtyard.burst(mut g: Courtyard, from: pora_math.Vec3, way: pora_math.Vec3, count: u32, spark: bool) {
     for _ in 0u32..count {
         let vel = way.scale(g.random(0.5f32, 3.4f32)).add(at(g.random(-1.6f32, 1.6f32), g.random(0.2f32, 3.0f32), g.random(-1.6f32, 1.6f32)))
         let left_s = g.random(0.35f32, 0.9f32)
@@ -165,9 +192,9 @@ priv fn Courtyard.step_stains(mut g: Courtyard) {
 }
 
 /// True while the hero cannot be hit.
-priv fn Courtyard.rolling(g: Courtyard) -> bool { g.hero.doing(.Roll) && g.hero.busy() }
+fn Courtyard.rolling(g: Courtyard) -> bool { g.hero.doing(.Roll) && g.hero.busy() }
 
-priv fn Courtyard.hurt_hero(mut g: Courtyard, from: pora_math.Vec3, damage: f32) {
+fn Courtyard.hurt_hero(mut g: Courtyard, from: pora_math.Vec3, damage: f32) {
     if g.life <= 0.0f32 || g.rolling() { return }
     let way = g.hero.pos.sub(from)
     way.y = 0.0f32
@@ -194,27 +221,17 @@ priv fn Courtyard.hurt_hero(mut g: Courtyard, from: pora_math.Vec3, damage: f32)
 
 priv fn Courtyard.strike(mut g: Courtyard) {
     let look = g.hero.forward()
-    let heavy = g.hero.doing(.Overhead)
+    // A lunge goes through everybody in the way
+    let lunge = g.hero.doing(.Lunge)
+    let heavy = lunge || g.hero.doing(.Overhead)
     for i in 0u64..g.foes.len() {
         if g.foes[i].life <= 0.0f32 { continue }
         let way = g.foes[i].body.pos.sub(g.hero.pos)
         way.y = 0.0f32
         let far = way.len()
-        if far > SWORD_REACH + width(g.foes[i].kind) || way.normalize_or_zero().dot(look) < 0.35f32 { continue }
-        g.foes[i].life -= if heavy { 2.0f32 } else { 1.0f32 }
-        g.foes[i].flash = 1.0f32
-        g.hits += 1u32
-        g.shake = std.f32.max(g.shake, if heavy { 0.6f32 } else { 0.35f32 })
-        let chest = g.foes[i].body.pos.add(at(0.0f32, g.foes[i].body.height * 0.68f32, 0.0f32))
-        g.burst(chest.sub(look.scale(0.15f32)), look, 14u32, false)
-        if g.foes[i].life <= 0.0f32 {
-            g.kills += 1u32
-            g.foes[i].body.play(.Die)
-        } else if g.foes[i].kind != .Brute || heavy {
-            g.foes[i].body.yaw = pora_actor.yaw_of(way.neg())
-            g.foes[i].body.play(if heavy && g.foes[i].kind != .Brute { .Knockback } else { .FlinchHead })
-            g.foes[i].rest_s = std.f32.max(g.foes[i].rest_s, 0.5f32)
-        }
+        if far > SWORD_REACH + width(g.foes[i].kind) || way.normalize_or_zero().dot(look) < (if lunge { -0.5f32 } else { 0.35f32 }) { continue }
+        g.wound(i, if heavy { 2.0f32 } else { 1.0f32 }, look, heavy)
+        if !lunge { g.fury = std.f32.min(g.fury + 1.0f32, FURY_MOST) }
     }
 }
 
@@ -245,6 +262,14 @@ priv fn Courtyard.step_hero(mut g: Courtyard, inp: pora_game.Input) {
         g.hero.yaw = toward
         g.hero.play(.Roll)
         g.again = false
+    } else if (inp.pressed(.Q) || inp.pressed(.PadY)) && !g.hero.busy() && g.fury >= RING_COST {
+        g.fury -= RING_COST
+        g.hero.play(.Cast)
+    } else if (inp.pressed(.E) || inp.pressed(.PadR1)) && !g.hero.busy() && g.fury >= LUNGE_COST {
+        g.fury -= LUNGE_COST
+        g.hero.yaw = g.aim(if going { toward } else { g.yaw })
+        g.hero.play(.Lunge)
+        g.swings += 1u32
     } else if g.again && !g.hero.busy() {
         g.again = false
         g.hero.yaw = g.aim(if going { toward } else { g.yaw })
@@ -258,39 +283,41 @@ priv fn Courtyard.step_hero(mut g: Courtyard, inp: pora_game.Input) {
     let speed = if g.blocking || inp.held(.Shift) { WALK_SPEED } else { RUN_SPEED }
     // Behind the shield it faces where the camera looks, otherwise where it goes
     g.hero.step(want.scale(speed), if g.blocking { .Some(g.yaw) } else if g.hero.busy() { .Some(g.hero.yaw) } else { .None })
-    if g.hero.landed && !g.blocking { g.strike() }
+    if g.hero.landed && !g.blocking { if g.hero.doing(.Cast) { g.light_ring(g.hero.pos, 6.0f32, true) } else { g.strike() } }
 
-    let striking = g.hero.busy() && (g.hero.doing(.Slash) || g.hero.doing(.Backslash) || g.hero.doing(.Overhead))
+    let striking = g.hero.busy() && (g.hero.doing(.Slash) || g.hero.doing(.Backslash) || g.hero.doing(.Overhead) || g.hero.doing(.Lunge))
     if striking { g.trail.push(pora_game.Edge { near: g.hero.on(.RHand, SWORD_BASE), tip: g.hero.on(.RHand, SWORD_TIP) }) }
     if g.trail.len() > 9u64 || !striking && g.trail.len() > 0u64 { let _ = (try g.trail.remove(0u64)).is_ok() }
 }
 
-priv fn Courtyard.step_foe(mut g: Courtyard, i: u64) {
+/// `to_hero` finds the way around pillars and fire, the same for all foes.
+priv fn Courtyard.step_foe(mut g: Courtyard, i: u64, yard: pora_game.Ground, to_hero: pora_game.Ways) {
     let f = g.foes[i].clone()
     f.flash = std.f32.max(f.flash - DT * 5.0f32, 0.0f32)
     if f.life <= 0.0f32 {
         // The body has come to rest
-        if f.dead_s < 1.1f32 && f.dead_s + DT >= 1.1f32 { g.stain(f.body.on(.Chest, pora_math.VEC3_ZERO), if f.kind == .Brute { 1.9f32 } else { 1.35f32 }) }
+        if f.dead_s < 1.1f32 && f.dead_s + DT >= 1.1f32 { g.stain(f.body.on(.Chest, pora_math.VEC3_ZERO), match f.kind { .Warden => 2.6f32, .Brute => 1.9f32, _ => 1.35f32 }) }
         f.dead_s += DT
         f.body.step(pora_math.VEC3_ZERO, .None)
         g.foes[i] = move f
         return
     }
+    if f.kind == .Warden { g.foes[i] = move f; g.step_warden(i, to_hero.dir(yard, g.foes[i].body.pos)); return }
     f.rest_s -= DT
     let way = g.hero.pos.sub(f.body.pos)
     way.y = 0.0f32
     let far = way.len()
     let dir = way.normalize_or_zero()
     let look = pora_actor.yaw_of(dir)
-    let reach = match f.kind { .Ghoul => 1.6f32, .Brute => 2.3f32, .Cultist => 9.0f32 }
+    let reach = match f.kind { .Ghoul => 1.6f32, .Brute => 2.3f32, _ => 9.0f32 }
     let alive = g.life > 0.0f32
     let want = pora_math.VEC3_ZERO
     if alive {
-        let speed = match f.kind { .Ghoul => 1.5f32, .Brute => 1.35f32, .Cultist => 1.4f32 }
-        if far > reach * 0.85f32 { want = dir.scale(speed) } else if f.kind == .Cultist && far < 5.0f32 { want = dir.scale(-speed) }
+        let speed = match f.kind { .Ghoul => 1.5f32, .Brute => 1.35f32, _ => 1.4f32 }
+        if far > reach * 0.85f32 { want = to_hero.dir(yard, f.body.pos).scale(speed) } else if f.kind == .Cultist && far < 5.0f32 { want = dir.scale(-speed) }
         if far < reach && f.rest_s <= 0.0f32 && !f.body.busy() {
-            f.body.play(match f.kind { .Ghoul => .Claw, .Brute => .Overhead, .Cultist => .Cast })
-            f.rest_s = match f.kind { .Ghoul => 2.2f32, .Brute => 2.8f32, .Cultist => 3.4f32 }
+            f.body.play(match f.kind { .Ghoul => .Claw, .Brute => .Overhead, _ => .Cast })
+            f.rest_s = match f.kind { .Ghoul => 2.2f32, .Brute => 2.8f32, _ => 3.4f32 }
         }
     }
     f.body.step(want, if alive { .Some(look) } else { .None })
@@ -307,13 +334,6 @@ priv fn Courtyard.step_foe(mut g: Courtyard, i: u64) {
     g.foes[i] = move f
 }
 
-/// Keeps `a` and `b` apart; returns how far to move `a`.
-priv fn push_away(a: pora_math.Vec3, b: pora_math.Vec3, room: f32) -> pora_math.Vec3 {
-    let d = at(a.x - b.x, 0.0f32, a.z - b.z)
-    let far = d.len()
-    if far >= room || far < 0.0001f32 { pora_math.VEC3_ZERO } else { d.scale((room - far) / far) }
-}
-
 priv fn Courtyard.keep_apart(mut g: Courtyard) {
     for i in 0u64..g.foes.len() {
         if g.foes[i].life <= 0.0f32 { continue }
@@ -324,27 +344,12 @@ priv fn Courtyard.keep_apart(mut g: Courtyard) {
             g.foes[k].body.pos = g.foes[k].body.pos.sub(p)
         }
         let p = push_away(g.hero.pos, g.foes[i].body.pos, width(g.foes[i].kind) + 0.4f32)
-        let give = if g.foes[i].kind == .Brute { 0.1f32 } else { 0.4f32 }
+        let give = match g.foes[i].kind { .Warden => 0.0f32, .Brute => 0.1f32, _ => 0.4f32 }
         g.hero.pos = g.hero.pos.add(p.scale(1.0f32 - give))
         g.foes[i].body.pos = g.foes[i].body.pos.sub(p.scale(give))
-        g.foes[i].body.pos = inside(g.foes[i].body.pos)
+        g.foes[i].body.pos = inside(g.foes[i].body.pos, g.gate_open())
     }
-    g.hero.pos = inside(g.hero.pos)
-}
-
-/// Pillars and the wall around the yard
-priv fn inside(p_in: pora_math.Vec3) -> pora_math.Vec3 {
-    let p = p_in
-    for i in 0u32..PILLARS { p = p.add(push_away(p, pillar(i), 1.2f32)) }
-    let far = std.f32.sqrt(p.x * p.x + p.z * p.z)
-    if far > YARD { p = p.scale(YARD / far) }
-    p
-}
-
-const PILLARS: u32 = 8u32
-priv fn pillar(i: u32) -> pora_math.Vec3 {
-    let (sn, cs) = std.f32.sin_cos((i.to_f32() + 0.5f32) * 6.2831853f32 / PILLARS.to_f32())
-    at(sn * 8.6f32, 0.0f32, cs * 8.6f32)
+    g.hero.pos = inside(g.hero.pos, g.gate_open())
 }
 
 impl pora_game.Game for Courtyard {
@@ -359,8 +364,14 @@ impl pora_game.Game for Courtyard {
         g.shake = std.f32.max(g.shake - DT * 4.0f32, 0.0f32)
         g.flash = std.f32.max(g.flash - DT * 4.0f32, 0.0f32)
         g.step_hero(inp)
-        for i in 0u64..g.foes.len() { g.step_foe(i) }
+        if !g.foes.is_empty() {
+            let yard = walkable(g.gate_open())
+            let to_hero = yard.ways_to(g.hero.pos)
+            for i in 0u64..g.foes.len() { g.step_foe(i, yard, to_hero) }
+        }
+        g.step_rings()
         g.keep_apart()
+        g.step_loot()
         g.step_stains()
         g.move_camera()
         let i: u64 = 0u64
@@ -388,7 +399,12 @@ impl pora_game.Game for Courtyard {
 
         if g.alive_foes() == 0u32 && g.wave < LAST_WAVE && g.life > 0.0f32 {
             g.pause_s -= DT
-            if g.pause_s <= 0.0f32 { g.pause_s = 2.5f32; g.life = std.f32.min(g.life + 2.0f32, 10.0f32); g.next_wave() }
+            if g.wave + 1u32 == LAST_WAVE {
+                // The gate goes up; the last fight starts when the hero comes into the hall
+                if g.pause_s <= 0.0f32 && g.gate == 0.0f32 { g.life = std.f32.min(g.life + 2.0f32, g.full); g.gates += 1u32 }
+                if g.pause_s <= 0.0f32 { g.gate = std.f32.min(g.gate + DT / 3.0f32, 1.0f32) }
+                if g.hero.pos.z < THRESHOLD_Z { g.next_wave() }
+            } else if g.pause_s <= 0.0f32 { g.pause_s = 2.5f32; g.life = std.f32.min(g.life + 2.0f32, g.full); g.next_wave() }
         }
     }
 
@@ -398,12 +414,16 @@ impl pora_game.Game for Courtyard {
         let _ = s.figure("ghoul", pora_actor.ghoul)
         let _ = s.figure("brute", pora_actor.brute)
         let _ = s.figure("cultist", pora_actor.cultist)
+        let _ = s.figure("warden", pora_actor.warden)
+        let _ = s.figure("loose blade", loose_blade)
+        let _ = s.figure("blood", blood)
+        let _ = s.figure("carpet", red_carpet)
         s.capture_pointer = g.life > 0.0f32 && !g.won()
         s.sky = [0.010f32, 0.014f32, 0.028f32]
         s.sun = at(-0.55f32, 0.42f32, -0.42f32)
-        s.sun_strength = 2.9f32
+        s.sun_strength = 1.7f32
         s.sun_color = [0.58f32, 0.74f32, 1.0f32]
-        s.ambient = 0.10f32
+        s.ambient = 0.055f32
         s.fog = 0.022f32
         s.wet = 0.65f32
         s.clouds = true
@@ -411,10 +431,15 @@ impl pora_game.Game for Courtyard {
         let (eye, look) = (g.eye(), g.look())
         s.camera = .Look { eye, target: eye.add(look.turn(pora_math.VEC3_FORWARD)), fov_deg: 52.0f32 }
         draw_yard(mut s, g.time)
+        draw_gate(mut s, g.gate)
+        // From far away in the yard the hall lies in the dark
+        if g.gate > 0.0f32 { draw_hall(mut s, g.time, g.hero.pos.z < -4.0f32) }
         s.surface = .Plain
 
         for t in g.stains.view_of() { s.prop("blood", blood, t.pos, pora_math.Quat.from_yaw(t.turn), t.size, pora_game.WHITE) }
         s.actor(g.hero, "knight", pora_actor.knight, g.flash)
+        // A weak light goes with the hero, so nobody fights in the dark at the wall
+        s.light(g.hero.pos.add(look.turn(at(0.0f32, 0.0f32, 0.9f32))).add(at(0.0f32, 2.6f32, 0.0f32)), 7.0f32, [1.0f32, 0.72f32, 0.48f32], 7.0f32)
         for i in 0u64..g.foes.len() {
             let sunk = std.f32.max(g.foes[i].dead_s - 5.5f32, 0.0f32) * 0.5f32
             let b = g.foes[i].body.clone()
@@ -422,6 +447,15 @@ impl pora_game.Game for Courtyard {
             match g.foes[i].kind {
                 .Ghoul => s.actor(b, "ghoul", pora_actor.ghoul, g.foes[i].flash)
                 .Brute => s.actor(b, "brute", pora_actor.brute, g.foes[i].flash)
+                .Warden => {
+                    s.actor(b, "warden", pora_actor.warden, g.foes[i].flash)
+                    if g.foes[i].life > 0.0f32 {
+                        // Its fire lights the ground, and flares up before a blow
+                        let rage = if b.busy() { 1.0f32 } else { 0.0f32 }
+                        s.light(b.on(.Chest, at(0.0f32, 0.1f32, -0.45f32)), 5.0f32, [1.0f32, 0.26f32, 0.05f32], 10.0f32 + 12.0f32 * rage)
+                        for k in 0u32..5u32 { s.glow(b.on(.RHand, at(0.1f32, -0.028f32, -0.25f32 - 0.2f32 * k.to_f32())), 0.34f32, [1.0f32, 0.22f32, 0.03f32], 0.16f32 + 0.30f32 * rage) }
+                    }
+                }
                 .Cultist => {
                     s.actor(b, "cultist", pora_actor.cultist, g.foes[i].flash)
                     // The spell grows in the hand before it leaves
@@ -432,12 +466,13 @@ impl pora_game.Game for Courtyard {
                     }
                 }
             }
-            if g.foes[i].life > 0.0f32 && g.foes[i].life < full_life(g.foes[i].kind) {
-                let over = g.foes[i].body.pos.add(at(0.0f32, g.foes[i].body.height + (if g.foes[i].kind == .Brute { 0.45f32 } else { 0.28f32 }), 0.0f32))
-                s.panel(.World { at: over }, 0.72f32, 0.07f32, 0.0f32, [0.02f32, 0.015f32, 0.015f32], 0.75f32)
-                s.panel(.World { at: over }, 0.68f32 * g.foes[i].life / full_life(g.foes[i].kind), 0.04f32, 0.0f32, [0.55f32, 0.03f32, 0.02f32], 1.0f32)
+            if g.foes[i].kind != .Warden && g.foes[i].life > 0.0f32 && g.foes[i].life < full_life(g.foes[i].kind) {
+                let over = g.foes[i].body.joint(.Head).add(at(0.0f32, if g.foes[i].kind == .Brute { 0.48f32 } else { 0.36f32 }, 0.0f32))
+                s.gauge(.World { at: over }, 0.72f32, 0.07f32, g.foes[i].life / full_life(g.foes[i].kind), [0.55f32, 0.03f32, 0.02f32])
             }
         }
+        for r in g.rings.view_of() { draw_ring(mut s, r, g.time) }
+        for l in g.loot.view_of() { draw_loot(mut s, l, g.time) }
         for b in g.bolts.view_of() {
             s.ball(b.pos, 0.06f32, [0.8f32, 0.6f32, 1.0f32], 2.5f32)
             for k in 0u32..6u32 { s.glow(b.pos.sub(b.vel.scale(0.022f32 * k.to_f32())), 0.42f32 - 0.055f32 * k.to_f32(), [0.42f32, 0.10f32, 1.0f32], 0.85f32 - 0.12f32 * k.to_f32()) }
@@ -447,7 +482,7 @@ impl pora_game.Game for Courtyard {
             let size = std.f32.min(p.left_s, 0.35f32) * (if p.spark { 0.045f32 } else { 0.085f32 })
             if p.spark { s.glow(p.pos, size * 3.0f32, [1.0f32, 0.45f32, 0.10f32], 1.0f32) } else { s.ball(p.pos, size * 0.5f32, [0.16f32, 0.005f32, 0.004f32], 0.0f32) }
         }
-        s.trail(g.trail.view_of(), [0.62f32, 0.72f32, 0.90f32], 0.32f32)
+        s.trail(g.trail.view_of(), EDGE_COLORS[g.edge.to_u64()], if g.edge == 0u32 { 0.32f32 } else { 0.55f32 })
         // Mist drifts over the ground
         for i in 0u32..14u32 {
             let a = i.to_f32() * 2.4f32 + g.time * 0.02f32
@@ -463,6 +498,9 @@ impl pora_game.Game for Courtyard {
         s.sound("square 1900-1500 0.05 0.25 | triangle 2400-2100 0.35 0.35 + noise 6000 0.06 0.4", g.blocks, 0.4f32)
         s.sound("noise 700-90 0.25 0.8 + sine 90-40 0.3 0.8", g.hurts, 0.42f32)
         s.sound("sine 240-900 0.3 0.4 + noise 3000-7000 0.35 0.2", g.casts, 0.4f32)
+        s.sound("noise 200-2600 0.12 0.7 + noise 1800-120 0.8 0.8 + sine 70-34 0.7 0.9", g.blasts, 0.5f32)
+        s.sound("triangle 784 0.07 0.5 | triangle 1175 0.09 0.5 | triangle 1568 0.3 0.4", g.finds, 0.35f32)
+        s.sound("noise 220-90 2.6 0.6 + saw 41-38 2.6 0.4 | noise 900-80 0.3 0.9", g.gates, 0.5f32)
         s.sound("saw 70-46 0.9 0.35 + noise 300-120 0.9 0.3", g.wave, 0.4f32)
     }
 }
@@ -487,7 +525,9 @@ priv fn Courtyard.view_at(g: Courtyard, raise: f32) -> pora_math.Quat {
 priv fn Courtyard.move_camera(mut g: Courtyard) {
     let need = 0.0f32
     while need < RAISE_MOST + g.pitch {
-        if g.free_way(need) >= 1.0f32 && !g.hidden(g.eye_at(need, 1.0f32)) { break }
+        // The higher it is, the closer it may come instead of going up further
+        let out = g.free_way(need)
+        if out >= 1.0f32 - need * CLOSER && !g.hidden(g.eye_at(need, out)) { break }
         need += 0.07f32
     }
     // Up fast, down slowly, and not for every small step of a foe
@@ -497,12 +537,18 @@ priv fn Courtyard.move_camera(mut g: Courtyard) {
 }
 
 /// The steepest look down that the camera takes by itself
-const RAISE_MOST: f32 = 1.2f32
+const RAISE_MOST: f32 = 0.93f32
+const CLOSER: f32 = 0.6f32
 
-/// How much of the way from the head to the camera is free of pillars and walls.
+/// How much of the way from the head to the camera is free of pillars and walls, with the hero in sight down to the belt.
 priv fn Courtyard.free_way(g: Courtyard, raise: f32) -> f32 {
     let (head, arm) = (g.hero.pos.add(at(0.0f32, 1.62f32, 0.0f32)), g.arm(raise))
-    for i in 1u32..=48u32 { if !open(head.add(arm.scale(i.to_f32() / 48.0f32))) { return (i - 1u32).to_f32() / 48.0f32 } }
+    let belt = g.hero.pos.add(at(0.0f32, 1.0f32, 0.0f32))
+    for i in 1u32..=48u32 {
+        let p = head.add(arm.scale(i.to_f32() / 48.0f32))
+        // A little more room than the camera needs, because it also stops between these points
+        if !open(p, g.gate_open(), 0.1f32) || covered(belt, p) { return (i - 1u32).to_f32() / 48.0f32 }
+    }
     1.0f32
 }
 
@@ -533,16 +579,7 @@ priv fn Courtyard.hidden(g: Courtyard, eye: pora_math.Vec3) -> bool {
     false
 }
 
-/// True where the camera can be.
-priv fn open(p: pora_math.Vec3) -> bool {
-    for i in 0u32..PILLARS {
-        let q = pillar(i)
-        if (p.y < 1.2f32 || i % 3u32 != 1u32) && at(p.x - q.x, 0.0f32, p.z - q.z).len() < 1.1f32 { return false }
-    }
-    at(p.x, 0.0f32, p.z).len() < 13.2f32
-}
-
-priv fn Courtyard.alive_foes(g: Courtyard) -> u32 {
+fn Courtyard.alive_foes(g: Courtyard) -> u32 {
     let n: u32 = 0u32
     for i in 0u64..g.foes.len() { if g.foes[i].life > 0.0f32 { n += 1u32 } }
     n
@@ -551,11 +588,11 @@ priv fn Courtyard.alive_foes(g: Courtyard) -> u32 {
 pub fn Courtyard.won(g: Courtyard) -> bool { g.wave == LAST_WAVE && g.alive_foes() == 0u32 }
 
 priv fn Courtyard.draw_screen(g: Courtyard, mut s: pora_game.Scene) {
+    s.font = .Carved
     let mid = s.screen_w * 0.5f32
-    s.panel(.Screen { x: mid, y: 694.0f32 }, 372.0f32, 22.0f32, 5.0f32, [0.01f32, 0.008f32, 0.008f32], 0.8f32)
-    let full = g.life / 10.0f32
-    if full > 0.0f32 { s.panel(.Screen { x: mid - 182.0f32 * (1.0f32 - full), y: 694.0f32 }, 364.0f32 * full, 14.0f32, 3.0f32, [0.36f32 + g.flash * 0.4f32, 0.015f32, 0.012f32], 1.0f32) }
+    s.gauge(.Screen { x: mid, y: 694.0f32 }, 372.0f32, 22.0f32, g.life / g.full, [0.36f32 + g.flash * 0.4f32, 0.015f32, 0.012f32])
     s.text("WAVE ${g.wave} OF $LAST_WAVE", .Screen { x: 28.0f32, y: 32.0f32 }, 18.0f32, .Left, [0.62f32, 0.54f32, 0.42f32])
+    g.draw_powers(mut s)
     s.text("SLAIN ${g.kills}", .Screen { x: s.screen_w - 28.0f32, y: 32.0f32 }, 18.0f32, .Right, [0.62f32, 0.54f32, 0.42f32])
     if g.life <= 0.0f32 || g.won() {
         s.panel(.Screen { x: mid, y: 330.0f32 }, s.screen_w, 150.0f32, 0.0f32, [0.0f32; 3], 0.6f32)
@@ -567,7 +604,7 @@ priv fn Courtyard.draw_screen(g: Courtyard, mut s: pora_game.Scene) {
 }
 
 /// A number from 0 to 1 that belongs to a place, for uneven stones.
-priv fn uneven(a: i32, b: i32) -> f32 {
+fn uneven(a: i32, b: i32) -> f32 {
     let v = std.f32.sin(a.to_f32() * 12.9898f32 + b.to_f32() * 78.233f32) * 43758.547f32
     v - std.f32.floor(v)
 }
@@ -583,18 +620,25 @@ priv fn draw_things(mut s: pora_game.Scene, time: f32) {
         let n = i.to_i32()
         if i % 3u32 == 1u32 {
             // What broke off lies next to it
-            s.prop("rubble", pora_actor.rubble, p.add(inward.scale(-1.5f32)).add(at(0.0f32, -0.02f32, 0.0f32)), pora_math.Quat.from_yaw(turn + 0.7f32), 1.15f32, pora_game.WHITE)
-            s.prop("rubble", pora_actor.rubble, p.add(pora_math.Quat.from_yaw(1.1f32).turn(inward).scale(1.25f32)).sub(at(0.0f32, 0.04f32, 0.0f32)), pora_math.Quat.from_yaw(turn * 3.0f32), 0.62f32, pora_game.WHITE)
+            s.prop("rubble", pora_actor.rubble, p.add(inward.scale(-1.5f32)).add(at(0.0f32, -0.02f32, 0.0f32)), pora_math.Quat.from_yaw(turn + 0.7f32), 1.15f32, [1.9f32; 3])
+            s.prop("rubble", pora_actor.rubble, p.add(pora_math.Quat.from_yaw(1.1f32).turn(inward).scale(1.25f32)).sub(at(0.0f32, 0.04f32, 0.0f32)), pora_math.Quat.from_yaw(turn * 3.0f32), 0.62f32, [1.9f32; 3])
         } else {
             // On the outer side of the pillar, it moves a little in the wind
             let sway = pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, 0.03f32 + 0.025f32 * std.f32.sin(time * 1.1f32 + turn * 5.0f32))
             let side = pora_math.Quat.from_yaw(1.5707963f32).turn(inward)
             s.prop("banner", red_banner, p.add(side.scale(0.50f32)).add(at(0.0f32, 4.5f32, 0.0f32)), pora_math.Quat.from_yaw(pora_actor.yaw_of(side)).mul(sway), 0.95f32, pora_game.WHITE)
         }
+        // Candles at the foot of the pillar, and single stones that lie around in the yard
+        let beside = pora_math.Quat.from_yaw(0.12f32 + 0.05f32 * uneven(n, 3i32)).turn(p)
+        draw_candles(mut s, beside.scale(0.86f32), n + 3i32, time)
+        let lies = pora_math.Quat.from_yaw(0.39f32).turn(p).scale(0.62f32 + 0.30f32 * uneven(n, 13i32))
+        s.prop("rubble", pora_actor.rubble, lies.sub(at(0.0f32, 0.05f32, 0.0f32)), pora_math.Quat.from_yaw(turn * 7.0f32), 0.30f32 + 0.16f32 * uneven(n, 15i32), [1.7f32; 3])
         // Between the pillars, along the wall
         let q = pora_math.Quat.from_yaw(6.2831853f32 / PILLARS.to_f32() * 0.5f32).turn(p).normalize_or_zero()
         let look = pora_math.Quat.from_yaw(pora_actor.yaw_of(q.neg()))
-        if i % 2u32 == 0u32 { s.prop("statue", pora_actor.statue, q.scale(12.7f32), look, 1.15f32, pora_game.WHITE) }
+        // Where the gate is, nothing stands in the way
+        if q.z < -0.9f32 { continue }
+        if i % 2u32 == 0u32 { s.prop("statue", pora_actor.statue, q.scale(12.7f32), look, 1.15f32, [1.9f32; 3]) }
         else { s.prop("bones", pora_actor.bones, q.scale(12.2f32 + uneven(n, 2i32)), pora_math.Quat.from_yaw(turn * 2.0f32), 1.1f32, pora_game.WHITE) }
         s.prop("tree", pora_actor.dead_tree, q.scale(17.0f32 + 3.0f32 * uneven(n, 8i32)), pora_math.Quat.from_yaw(turn * 5.0f32), 1.5f32 + 0.6f32 * uneven(n, 6i32), pora_game.WHITE)
     }
@@ -605,6 +649,7 @@ priv fn draw_things(mut s: pora_game.Scene, time: f32) {
         let far = if i < 500i32 { 13.55f32 - k * k * 2.6f32 * thick } else { 3.5f32 + 9.0f32 * std.f32.sqrt(k) }
         let (sn, cs) = std.f32.sin_cos(a)
         let spot = at(sn * far, -0.02f32, cs * far)
+        if spot.z < -11.0f32 && std.f32.abs(spot.x) < 2.6f32 { continue }
         // Out in the yard only in the gaps between the slabs
         if i >= 500i32 { spot.z = std.f32.round(spot.z / 1.5f32 - 0.5f32) * 1.5f32 + 0.75f32 }
         let high = if i < 500i32 { 0.22f32 + 0.26f32 * uneven(i, 53i32) } else { 0.10f32 + 0.08f32 * uneven(i, 53i32) }
@@ -615,55 +660,103 @@ priv fn draw_things(mut s: pora_game.Scene, time: f32) {
 
 fn blood() -> pora_actor.Figure { pora_actor.splash([0.026f32, 0.0010f32, 0.0008f32]) }
 
+/// The middle of the yard: rings of old paving around a fire
+priv fn draw_circle(mut s: pora_game.Scene, time: f32) {
+    s.surface = .Stone
+    for ring in 0i32..6i32 {
+        let mid = 0.95f32 + 0.56f32 * ring.to_f32()
+        let n = (6.2831853f32 * mid / 0.86f32).to_i32()
+        // The outer ring is a raised, lighter edge
+        let edge = ring == 5i32
+        for i in 0i32..n {
+            let k = uneven(i + 31i32 * ring, 71i32)
+            let a = (i.to_f32() + 0.5f32 * (ring % 2i32).to_f32()) * 6.2831853f32 / n.to_f32()
+            let (sn, cs) = std.f32.sin_cos(a)
+            let c = if edge { 0.170f32 + 0.060f32 * k } else { 0.070f32 + 0.075f32 * k }
+            let high = if edge { -0.060f32 } else { -0.102f32 + 0.016f32 * k }
+            s.cube_with(at(sn * mid, high, cs * mid), at(6.2831853f32 * mid / n.to_f32() - 0.035f32, 0.2f32, 0.525f32), a, [c, c * 0.95f32, c * 0.86f32], 0.0f32)
+        }
+    }
+    s.prop("brazier", pora_actor.brazier, pora_math.VEC3_ZERO, pora_math.Quat.from_yaw(0.4f32), 1.25f32, pora_game.WHITE)
+    let top = at(0.0f32, 1.02f32, 0.0f32)
+    for k in 0u32..3u32 {
+        let (sn, cs) = std.f32.sin_cos(k.to_f32() * 2.094f32 + 0.5f32)
+        s.flame(top.add(at(sn * 0.16f32, 0.0f32, cs * 0.16f32)), 0.85f32 - 0.13f32 * k.to_f32(), [1.0f32, 0.34f32, 0.05f32], time + k.to_f32() * 5.3f32)
+    }
+    s.glow(top.add(at(0.0f32, 0.25f32, 0.0f32)), 1.1f32, [1.0f32, 0.36f32, 0.08f32], 0.40f32)
+    s.smoke(top.add(at(0.1f32, 1.2f32, 0.0f32)), 0.6f32, [0.05f32, 0.045f32, 0.045f32], 0.28f32, time)
+    let flicker = 1.0f32 + 0.09f32 * std.f32.sin(time * 9.0f32) + 0.06f32 * std.f32.sin(time * 15.7f32)
+    s.light(top.add(at(0.0f32, 1.25f32, 0.0f32)), 13.0f32, [1.0f32, 0.44f32, 0.14f32], 46.0f32 * flicker)
+}
+
+/// Candles that have burned down to different heights, in a group on the ground
+priv fn draw_candles(mut s: pora_game.Scene, middle: pora_math.Vec3, seed: i32, time: f32) {
+    s.surface = .Plain
+    for k in 0i32..7i32 {
+        let (a, far) = (uneven(k, seed) * 6.2831853f32, 0.08f32 + 0.30f32 * uneven(seed, k + 5i32))
+        let (sn, cs) = std.f32.sin_cos(a)
+        let high = 0.06f32 + 0.20f32 * uneven(k + 9i32, seed)
+        let foot = middle.add(at(sn * far, 0.0f32, cs * far))
+        s.tube(foot.add(at(0.0f32, high * 0.5f32, 0.0f32)), 0.022f32 + 0.012f32 * uneven(seed, k), high, pora_math.QUAT_IDENTITY, [0.50f32, 0.40f32, 0.26f32], 0.12f32)
+        s.flame(foot.add(at(0.0f32, high, 0.0f32)), 0.075f32, [1.0f32, 0.50f32, 0.14f32], time + k.to_f32() * 2.9f32 + seed.to_f32())
+        s.glow(foot.add(at(0.0f32, high + 0.04f32, 0.0f32)), 0.16f32, [1.0f32, 0.45f32, 0.12f32], 0.30f32)
+    }
+}
+
+/// A pillar of round stones on two steps, with an iron basket of fire on the side of `inward`; some are broken
+fn draw_pillar(mut s: pora_game.Scene, p: pora_math.Vec3, turn: f32, inward: pora_math.Vec3, i: u32, whole: f32, time: f32) {
+    s.surface = .Stone
+    let broken = is_broken(i)
+    let high = if broken { broken_high(i) } else { whole }
+    let stone = [0.215f32, 0.200f32, 0.178f32]
+    s.cube_with(p.add(at(0.0f32, 0.14f32, 0.0f32)), at(1.30f32, 0.28f32, 1.30f32), turn, stone, 0.0f32)
+    s.cube_with(p.add(at(0.0f32, 0.36f32, 0.0f32)), at(1.08f32, 0.18f32, 1.08f32), turn, stone, 0.0f32)
+    let parts = (high / 0.62f32).to_u32()
+    s.tube(p.add(at(0.0f32, 0.42f32 + parts.to_f32() * 0.31f32, 0.0f32)), 0.393f32, parts.to_f32() * 0.62f32 - 0.08f32, pora_math.QUAT_IDENTITY, MORTAR, 0.0f32)
+    for k in 0u32..parts {
+        let w = 0.40f32 + 0.008f32 * uneven(k.to_i32(), i.to_i32())
+        s.tube(p.add(at(0.0f32, 0.76f32 + k.to_f32() * 0.62f32, 0.0f32)), w, 0.60f32, pora_math.Quat.from_yaw(k.to_f32()), stone, 0.0f32)
+    }
+    if broken { s.prop("rubble", pora_actor.rubble, p.add(at(0.02f32, 0.43f32 + parts.to_f32() * 0.62f32, 0.0f32)), pora_math.Quat.from_yaw(i.to_f32() * 1.7f32), 0.36f32, [1.9f32; 3]) }
+    if !broken {
+        s.cube_with(p.add(at(0.0f32, high + 0.45f32, 0.0f32)), at(1.10f32, 0.26f32, 1.10f32), turn, stone, 0.0f32)
+        // An iron basket with fire, towards the middle
+        let q = p.add(inward.scale(0.72f32)).add(at(0.0f32, 1.95f32, 0.0f32))
+        s.tube(q.sub(at(0.0f32, 0.10f32, 0.0f32)), 0.10f32, 0.12f32, pora_math.QUAT_IDENTITY, [0.03f32, 0.028f32, 0.026f32], 0.0f32)
+        s.cube_with(q.add(inward.scale(-0.25f32)).sub(at(0.0f32, 0.12f32, 0.0f32)), at(0.06f32, 0.05f32, 0.5f32), turn, [0.03f32, 0.028f32, 0.026f32], 0.0f32)
+        let t = time + i.to_f32() * 3.7f32
+        s.flame(q.sub(at(0.0f32, 0.06f32, 0.0f32)), 0.62f32, [1.0f32, 0.34f32, 0.05f32], t)
+        s.glow(q.add(at(0.0f32, 0.16f32, 0.0f32)), 0.75f32, [1.0f32, 0.36f32, 0.08f32], 0.42f32)
+        s.smoke(q.add(at(0.1f32, 0.85f32, 0.0f32)), 0.42f32, [0.05f32, 0.045f32, 0.045f32], 0.30f32, t)
+        let flicker = 1.0f32 + 0.10f32 * std.f32.sin(t * 11.0f32) + 0.07f32 * std.f32.sin(t * 17.3f32)
+        s.light(q.add(at(0.0f32, 0.42f32, 0.0f32)), 14.0f32, [1.0f32, 0.46f32, 0.15f32], 38.0f32 * flicker)
+    }
+}
+
 priv fn draw_yard(mut s: pora_game.Scene, time: f32) {
     draw_things(mut s, time)
     s.surface = .Earth
-    s.cube(at(0.0f32, -0.62f32, 0.0f32), at(70.0f32, 1.0f32, 70.0f32), [0.022f32, 0.021f32, 0.020f32])
+    s.cube(at(0.0f32, -0.62f32, 0.0f32), at(70.0f32, 1.0f32, 70.0f32), [0.050f32, 0.044f32, 0.036f32])
     // Flagstones
     s.surface = .Stone
     for x in -9i32..=9i32 { for z in -9i32..=9i32 {
         let shift = if z % 2i32 == 0i32 { 0.75f32 } else { 0.0f32 }
         let p = at(x.to_f32() * 1.5f32 + shift, 0.0f32, z.to_f32() * 1.5f32)
-        if p.x * p.x + p.z * p.z > 185.0f32 { continue }
+        let far2 = p.x * p.x + p.z * p.z
+        if far2 > 185.0f32 || far2 < 9.0f32 { continue }
         let k = uneven(x, z)
-        let c = 0.050f32 + 0.040f32 * k
+        let c = 0.095f32 + 0.085f32 * k
         s.cube_with(at(p.x, -0.112f32 + 0.012f32 * uneven(z, x), p.z), at(1.45f32, 0.2f32, 1.45f32), 0.0f32, [c, c * 0.96f32, c * 0.90f32], 0.0f32)
     } }
-    // Pillars with fires, some of them broken
-    for i in 0u32..PILLARS {
-        let p = pillar(i)
-        let turn = (i.to_f32() + 0.5f32) * 6.2831853f32 / PILLARS.to_f32()
-        let broken = i % 3u32 == 1u32
-        let high = if broken { 1.5f32 + uneven(i.to_i32(), 3i32) } else { 5.2f32 }
-        let stone = [0.105f32, 0.098f32, 0.088f32]
-        s.cube_with(p.add(at(0.0f32, 0.14f32, 0.0f32)), at(1.30f32, 0.28f32, 1.30f32), turn, stone, 0.0f32)
-        s.cube_with(p.add(at(0.0f32, 0.36f32, 0.0f32)), at(1.08f32, 0.18f32, 1.08f32), turn, stone, 0.0f32)
-        let parts = (high / 0.62f32).to_u32()
-        s.tube(p.add(at(0.0f32, 0.46f32 + parts.to_f32() * 0.31f32, 0.0f32)), 0.393f32, parts.to_f32() * 0.62f32 - 0.04f32, pora_math.QUAT_IDENTITY, MORTAR, 0.0f32)
-        for k in 0u32..parts {
-            let w = 0.40f32 + 0.008f32 * uneven(k.to_i32(), i.to_i32())
-            s.tube(p.add(at(0.0f32, 0.76f32 + k.to_f32() * 0.62f32, 0.0f32)), w, 0.60f32, pora_math.Quat.from_yaw(k.to_f32()), stone, 0.0f32)
-        }
-        if !broken {
-            s.cube_with(p.add(at(0.0f32, high + 0.45f32, 0.0f32)), at(1.10f32, 0.26f32, 1.10f32), turn, stone, 0.0f32)
-            // An iron basket with fire, towards the middle
-            let q = p.add(p.normalize_or_zero().scale(-0.72f32)).add(at(0.0f32, 1.95f32, 0.0f32))
-            s.tube(q.sub(at(0.0f32, 0.10f32, 0.0f32)), 0.10f32, 0.12f32, pora_math.QUAT_IDENTITY, [0.03f32, 0.028f32, 0.026f32], 0.0f32)
-            s.cube_with(q.add(p.normalize_or_zero().scale(0.25f32)).sub(at(0.0f32, 0.12f32, 0.0f32)), at(0.06f32, 0.05f32, 0.5f32), turn, [0.03f32, 0.028f32, 0.026f32], 0.0f32)
-            let t = time + i.to_f32() * 3.7f32
-            s.flame(q.sub(at(0.0f32, 0.06f32, 0.0f32)), 0.62f32, [1.0f32, 0.34f32, 0.05f32], t)
-            s.glow(q.add(at(0.0f32, 0.16f32, 0.0f32)), 0.75f32, [1.0f32, 0.36f32, 0.08f32], 0.42f32)
-            s.smoke(q.add(at(0.1f32, 0.85f32, 0.0f32)), 0.42f32, [0.05f32, 0.045f32, 0.045f32], 0.30f32, t)
-            let flicker = 1.0f32 + 0.10f32 * std.f32.sin(t * 11.0f32) + 0.07f32 * std.f32.sin(t * 17.3f32)
-            s.light(q.add(at(0.0f32, 0.42f32, 0.0f32)), 14.0f32, [1.0f32, 0.46f32, 0.15f32], 58.0f32 * flicker)
-        }
-    }
+    draw_circle(mut s, time)
+    for i in 0u32..PILLARS { draw_pillar(mut s, pillar(i), (i.to_f32() + 0.5f32) * 6.2831853f32 / PILLARS.to_f32(), pillar(i).normalize_or_zero().neg(), i, 5.2f32, time) }
     // The wall around the yard, in courses of blocks and broken at the top
     for row in 0i32..7i32 { for i in 0i32..36i32 {
         if row.to_f32() > 2.6f32 + 4.6f32 * uneven(i / 4i32, 5i32) + 0.9f32 * uneven(i, 9i32) { continue }
         let a = (i.to_f32() + (row % 2i32).to_f32() * 0.5f32) * 6.2831853f32 / 36.0f32
         let (sn, cs) = std.f32.sin_cos(a)
-        let c = 0.060f32 + 0.036f32 * uneven(i, row)
+        if cs < 0.0f32 && std.f32.abs(sn) * 14.2f32 < 3.2f32 { continue }
+        let c = 0.125f32 + 0.075f32 * uneven(i, row)
         let far = 14.2f32 + 0.04f32 * uneven(row, i)
         s.cube_with(at(sn * far, 0.36f32 + row.to_f32() * 0.72f32, cs * far), at(2.50f32, 0.71f32, 0.95f32), a, [c, c * 0.95f32, c * 0.88f32], 0.0f32)
         // Dark mortar, or the light on the block below shines out of the joint
@@ -671,7 +764,7 @@ priv fn draw_yard(mut s: pora_game.Scene, time: f32) {
     } }
 }
 
-const MORTAR: [f32; 3] = [0.010f32, 0.009f32, 0.008f32]
+const MORTAR: [f32; 3] = [0.018f32, 0.016f32, 0.014f32]
 
 priv fn play(script: str) -> Courtyard {
     let g: Courtyard = pora_game.Game.start<Courtyard>(1u64)
@@ -680,6 +773,13 @@ priv fn play(script: str) -> Courtyard {
         .Err(_) => assert false
     }
     g
+}
+
+priv fn run(mut g: Courtyard, script: str) {
+    match pora_game.parse_script(script) {
+        .Ok(inputs) => { for i in 0..inputs.len() { g.step(inputs[i]) } }
+        .Err(_) => assert false
+    }
 }
 
 /// One foe right in front of the hero, with nobody else coming.
@@ -698,8 +798,15 @@ priv fn duel(kind: Kind, far: f32, script: str) -> Courtyard {
 }
 
 test "the hero runs where the camera looks and stays in the yard" {
-    let g = play("W*90")
-    assert g.hero.pos.z < -1.0f32 && std.f32.abs(g.hero.pos.x) < 0.3f32
+    let g = play("W*30")
+    assert g.hero.pos.z < 3.0f32 && std.f32.abs(g.hero.pos.x) < 0.01f32
+    // Straight at the fire: the hero goes around it, not through it, and does not stop
+    for steps in 31u32..150u32 {
+        let v = play("W*$steps").hero.pos
+        assert v.len() > FIRE_ROOM - 0.12f32
+    }
+    let past = play("W*150").hero.pos
+    assert past.z < -2.0f32 && std.f32.abs(past.x) < 1.3f32
     let r = play("mouse:62.8318,0*10 W*90")
     assert r.hero.pos.x > 3.0f32 && std.f32.abs(r.hero.pos.z - 4.0f32) < 1.0f32
     let far = play("S*400").hero.pos
@@ -710,10 +817,10 @@ test "the camera never goes into a pillar or the wall" {
     let g = play("")
     for i in 0u32..PILLARS { for k in 0u32..24u32 {
         for near in [pillar(i).add(at(0.3f32, 0.0f32, 0.2f32)), pillar(i).scale(1.6f32)] {
-            g.hero.pos = inside(near)
+            g.hero.pos = inside(near, g.gate_open())
             g.yaw = k.to_f32() * 0.2618f32
             g.out = g.free_way(g.raise)
-            assert open(g.eye())
+            assert open(g.eye(), g.gate_open(), 0.0f32)
         }
     } }
 }
@@ -728,16 +835,20 @@ priv fn Courtyard.shows(g: Courtyard, p: pora_math.Vec3) -> bool {
 
 test "the hero stays in the picture beside pillars and the wall" {
     let g = play("")
-    let lost = 0u32
-    for i in 0u32..PILLARS { for k in 0u32..24u32 {
-        for near in [pillar(i).add(at(0.3f32, 0.0f32, 0.2f32)), pillar(i).scale(1.6f32)] {
-            g.hero.pos = inside(near)
+    g.gate = 1.0f32
+    let (lost, steepest) = (0u32, 0.0f32)
+    for i in 0u32..PILLARS + HALL_PILLARS { for k in 0u32..24u32 {
+        // Beside the pillar and at the wall behind it, and in the hall also in the corners
+        for near in [pillar(i).add(at(0.3f32, 0.0f32, 0.2f32)), if i < PILLARS { pillar(i).scale(1.6f32) } else { pillar(i).add(at(pillar(i).x, 0.0f32, (i.to_f32() - 11.5f32) * 3.0f32)) }] {
+            g.hero.pos = inside(near, g.gate_open())
             g.yaw = k.to_f32() * 0.2618f32
-            for _ in 0u32..90u32 { g.move_camera(); assert open(g.eye()) }
+            for _ in 0u32..90u32 { g.move_camera(); assert open(g.eye(), g.gate_open(), 0.0f32) }
             if !in_picture(g) { lost += 1u32 }
+            steepest = std.f32.min(steepest, g.look().turn(pora_math.VEC3_FORWARD).y)
         }
     } }
-    assert lost == 0u32
+    // Never more than 50 degrees down: from above a fight is only floor
+    assert lost == 0u32 && steepest > -0.766f32
 }
 
 test "with the back to the wall the hero sees who comes" {
@@ -764,8 +875,9 @@ test "a foe behind the hero does not hide the hero" {
 test "three clicks make a series that kills a ghoul" {
     let g = duel(.Ghoul, 1.4f32, "MouseLeft*2 wait*26 MouseLeft*2 wait*30 MouseLeft*2 wait*60")
     assert g.swings == 3u32 && g.kills == 1u32 && g.foes[0].body.doing(.Die)
-    // Out of reach nothing happens
-    assert duel(.Ghoul, 4.0f32, "MouseLeft*2 wait*20").hits == 0u32
+    // The swing steps forward, so it still gets a ghoul that comes closer, but not one behind the fire
+    assert duel(.Ghoul, 2.9f32, "MouseLeft*2 wait*20").hits == 1u32
+    assert duel(.Ghoul, 5.5f32, "MouseLeft*2 wait*20").hits == 0u32
 }
 
 test "blood stays where a foe fell, and the ground never fills up" {
@@ -797,10 +909,162 @@ test "cultists throw bolts, and death ends the fight until R" {
     assert end.life == 10.0f32 && end.wave == 0u32
 }
 
+test "a foe behind the fire comes around it" {
+    let g = duel(.Ghoul, 6.5f32, "wait*420")
+    assert g.foes[0].body.pos.sub(g.hero.pos).len() < 2.0f32
+    // It keeps its distance instead of rubbing along the fire or a pillar
+    let h = duel(.Brute, 6.5f32, "")
+    h.hero.pos = pillar(0u32).scale(0.8f32)
+    h.foes[0].body.pos = pillar(0u32).scale(1.25f32)
+    h.life = 1000.0f32
+    // How near it gets to the pillar and to the hero
+    let (rubs, near) = (100.0f32, 100.0f32)
+    for _ in 0u32..420u32 {
+        run(mut h, "wait")
+        rubs = std.f32.min(rubs, h.foes[0].body.pos.dist_xz(pillar(0u32)))
+        near = std.f32.min(near, h.foes[0].body.pos.dist_xz(h.hero.pos))
+    }
+    assert near < 2.0f32 && rubs > 1.1f32
+}
+
 test "waves come one after another" {
     let g = play("wait*70")
     assert g.wave == 1u32 && g.foes.len() == 3u64
     for i in 0u64..g.foes.len() { g.foes[i].life = 0.0f32; g.foes[i].body.play(.Die) }
     match pora_game.parse_script("wait*600") { .Ok(inputs) => { for i in 0..inputs.len() { g.step(inputs[i]) } }, .Err(_) => assert false }
     assert g.wave == 2u32 && g.alive_foes() == 4u32
+}
+
+test "the gate opens after the fifth wave, and the Warden waits in the hall" {
+    let g = play("")
+    g.wave = LAST_WAVE - 1u32
+    g.pause_s = 0.5f32
+    // Closed: nobody gets through
+    run(mut g, "wait*2")
+    g.hero.pos = at(0.0f32, 0.0f32, -13.0f32)
+    run(mut g, "wait")
+    assert g.hero.pos.len() <= YARD + 0.01f32 && !g.gate_open()
+    run(mut g, "wait*240")
+    assert g.gate == 1.0f32 && g.gates == 1u32 && g.wave == LAST_WAVE - 1u32 && !g.won()
+    // Straight ahead through the gate and the passage
+    run(mut g, "W*300")
+    assert g.hero.pos.z < THRESHOLD_Z && g.wave == LAST_WAVE && g.foes.len() == 1u64 && g.foes[0].kind == .Warden
+    // It comes, and who runs back is followed
+    g.life = 1000.0f32
+    g.hero.pos = at(4.0f32, 0.0f32, 0.0f32)
+    for _ in 0u32..1500u32 { run(mut g, "wait") }
+    assert g.foes[0].body.pos.dist_xz(g.hero.pos) < 6.0f32
+}
+
+test "hits give fury, and the ring of fire burns everybody around the hero" {
+    let g = duel(.Brute, 1.8f32, "")
+    for k in 0u32..3u32 { g.add_foe(.Ghoul, 0.0f32); g.foes[(k + 1u32).to_u64()].body.pos = g.hero.pos.add(at(2.0f32 - 2.0f32 * k.to_f32(), 0.0f32, 3.0f32)) }
+    run(mut g, "Q*2 wait*10")
+    // Without fury nothing happens
+    assert g.rings.is_empty() && !g.hero.busy()
+    g.fury = 5.0f32
+    // A blow would break the spell
+    for i in 0u64..g.foes.len() { g.foes[i].rest_s = 9.0f32 }
+    run(mut g, "Q*2 wait*95")
+    assert g.blasts == 1u32 && g.fury == 1.0f32 && g.hits == 4u32
+    for i in 0u64..g.foes.len() { assert g.foes[i].life == full_life(g.foes[i].kind) - 2.0f32 }
+    let h = duel(.Ghoul, 1.4f32, "MouseLeft*2 wait*20")
+    assert h.fury == 1.0f32
+}
+
+test "a lunge crosses the ground and goes through everybody in the way" {
+    let g = duel(.Ghoul, 2.6f32, "")
+    g.add_foe(.Ghoul, 0.0f32)
+    g.foes[1].body.pos = g.foes[0].body.pos.add(at(0.5f32, 0.0f32, 0.0f32))
+    g.fury = 2.0f32
+    let from = g.hero.pos
+    run(mut g, "E*2 wait*30")
+    assert g.hits == 2u32 && g.fury == 0.0f32 && g.hero.pos.dist_xz(from) > 1.0f32
+}
+
+test "loot is picked up by walking over it, and a better blade strikes harder" {
+    let g = duel(.Ghoul, 9.0f32, "")
+    g.foes.clear()
+    g.life = 5.0f32
+    for l in [(Find.Flask, 2u32), (.Heart, 2u32), (.Blade, 2u32)] { g.loot.push(Loot { pos: g.hero.pos, find: l.0, worth: l.1, age_s: 0.0f32 }) }
+    g.loot.push(Loot { pos: g.hero.pos.add(at(3.0f32, 0.0f32, 0.0f32)), find: .Flask, worth: 2u32, age_s: 0.0f32 })
+    run(mut g, "wait*60")
+    assert g.finds == 3u32 && g.loot.len() == 1u64 && g.life == 9.0f32 && g.full == 12.0f32 && g.edge == 2u32
+    g.add_foe(.Brute, 0.0f32)
+    g.foes[0].body.pos = g.hero.pos.add(at(0.0f32, 0.0f32, -1.6f32))
+    run(mut g, "MouseLeft*2 wait*20")
+    assert std.f32.abs(g.foes[0].life - (9.0f32 - EDGE_POWER[2])) < 0.001f32
+    // Old steel is no use as a blade
+    g.loot.push(Loot { pos: g.hero.pos, find: .Blade, worth: 1u32, age_s: 1.0f32 })
+    run(mut g, "wait*2")
+    assert g.edge == 2u32 && g.fury == FURY_MOST
+}
+
+test "the Warden comes last, its slam can be rolled through, and it calls the dead" {
+    let g = play("")
+    g.wave = LAST_WAVE - 1u32
+    g.next_wave()
+    assert g.foes.len() == 1u64 && g.foes[0].kind == .Warden && !g.won()
+
+    for rolls in [false, true] {
+        let g = duel(.Warden, 4.0f32, "")
+        g.foes[0].body.pos = g.hero.pos.add(at(4.0f32, 0.0f32, 0.0f32))
+        g.foes[0].strikes = 2u32
+        for _ in 0u32..120u32 { if g.rings.is_empty() { run(mut g, "wait") } }
+        assert g.rings.len() == 1u64 && !g.rings[0].ours
+        for _ in 0u32..70u32 {
+            let near = !g.rings.is_empty() && g.hero.pos.dist_xz(g.rings[0].pos) - g.rings[0].far < 1.2f32
+            run(mut g, if rolls && near && !g.rolling() { "Space" } else { "wait" })
+            if g.rings.is_empty() { break }
+        }
+        assert g.hurts == (if rolls { 0u32 } else { 1u32 })
+    }
+
+    let calls = duel(.Warden, 7.0f32, "")
+    calls.foes[0].life = 10.0f32
+    run(mut calls, "wait*120")
+    assert calls.casts >= 1u32 && calls.alive_foes() == 4u32
+    // Its death ends the fight and leaves the best blade
+    calls.wave = LAST_WAVE
+    for i in 0u64..calls.foes.len() { calls.wound(i, 50.0f32, pora_math.VEC3_FORWARD, true) }
+    assert calls.won() && calls.loot[0].worth == 3u32
+}
+
+test "everything is built in the first picture, so the game never stops for it later" {
+    let g = play("")
+    let s = pora_game.Scene.new()
+    s.begin(320u32, 180u32)
+    g.draw(mut s)
+    let built = s.meshes_version
+    // All kinds of foes, blood, loot, fire, the gate open and the hero in the hall
+    g.gate = 1.0f32
+    g.hero.pos = HALL
+    for k in [Kind.Ghoul, Kind.Brute, Kind.Cultist, Kind.Warden] { g.add_foe(k, 0.0f32) }
+    g.stain(HALL, 1.0f32)
+    g.light_ring(HALL, 5.0f32, true)
+    for f in [Find.Flask, Find.Blade, Find.Heart] { g.loot.push(Loot { pos: HALL, find: f, worth: 1u32, age_s: 1.0f32 }) }
+    s.begin(320u32, 180u32)
+    g.draw(mut s)
+    assert s.meshes_version == built
+}
+
+test "a broken pillar never hides the hero" {
+    let g = play("")
+    let hidden: u32 = 0u32
+    for i in 0u32..PILLARS + HALL_PILLARS { if is_broken(i) { for k in 0u32..48u32 {
+        let (sn, cs) = std.f32.sin_cos(k.to_f32() * 0.1309f32)
+        g.gate = if i < PILLARS { 0.0f32 } else { 1.0f32 }
+        g.hero.pos = inside(pillar(i).add(at(-sn * 1.3f32, 0.0f32, -cs * 1.3f32)), g.gate_open())
+        // The pillar stands between the hero and the camera
+        g.yaw = k.to_f32() * 0.1309f32
+        for _ in 0u32..90u32 { g.move_camera() }
+        let (eye, belt) = (g.eye(), g.hero.pos.add(at(0.0f32, 1.0f32, 0.0f32)))
+        let covered = false
+        for n in 0u32..=60u32 {
+            let p = belt.lerp(eye, n.to_f32() / 60.0f32)
+            if p.y < pillar_top(i) && p.dist_xz(pillar(i)) < 0.41f32 { covered = true }
+        }
+        if covered { hidden += 1u32 }
+    } } }
+    assert hidden == 0u32
 }

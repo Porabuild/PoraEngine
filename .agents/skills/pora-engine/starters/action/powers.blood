@@ -1,0 +1,230 @@
+/// What makes the hero stronger: skills that cost fury, and things that fallen foes leave behind.
+namespace pora_action
+
+/// A ring of fire that runs outwards over the ground and burns whoever it passes
+@derive(Copy, std.Json)
+pub struct Ring {
+    pub pos: pora_math.Vec3
+    /// How far it has got
+    pub far: f32
+    pub reach: f32
+    /// True for the hero's fire, false for the Warden's
+    pub ours: bool
+}
+
+const RING_SPEED: f32 = 8.0f32
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Find {
+    /// Gives life back
+    Flask
+    /// A stronger edge for the sword
+    Blade
+    /// More life for the rest of the fight
+    Heart
+}
+
+@derive(Copy, std.Json)
+pub struct Loot { pub pos: pora_math.Vec3, pub find: Find, pub worth: u32, pub age_s: f32 }
+
+/// How much stronger each edge makes a strike
+const EDGE_POWER: [f32; 4] = [1.0f32, 1.3f32, 1.7f32, 2.2f32]
+const EDGE_NAMES: [str; 4] = ["PLAIN BLADE", "KEEN BLADE", "CRUEL BLADE", "KINGSLAYER"]
+const EDGE_COLORS: [[f32; 3]; 4] = [[0.62f32, 0.72f32, 0.90f32], [0.25f32, 0.45f32, 1.0f32], [1.0f32, 0.46f32, 0.08f32], [1.0f32, 0.16f32, 0.03f32]]
+
+const FURY_MOST: f32 = 6.0f32
+/// What the ring of fire (Q) and the lunge (E) cost
+const RING_COST: f32 = 4.0f32
+const LUNGE_COST: f32 = 2.0f32
+/// How close the hero has to come to pick something up
+const GRASP: f32 = 1.1f32
+
+/// Takes life from foe `i`. `way` points from the blow to the foe; a heavy blow throws it back.
+fn Courtyard.wound(mut g: Courtyard, i: u64, base: f32, way: pora_math.Vec3, heavy: bool) {
+    let kind = g.foes[i].kind
+    let before = g.foes[i].life
+    g.foes[i].life -= base * EDGE_POWER[g.edge.to_u64()]
+    g.foes[i].flash = 1.0f32
+    g.hits += 1u32
+    g.shake = std.f32.max(g.shake, if heavy { 0.6f32 } else { 0.35f32 })
+    let chest = g.foes[i].body.pos.add(at(0.0f32, g.foes[i].body.height * 0.68f32, 0.0f32))
+    g.burst(chest.sub(way.scale(0.15f32)), way, 14u32, kind == .Warden)
+    if g.foes[i].life <= 0.0f32 {
+        g.kills += 1u32
+        g.foes[i].body.play(.Die)
+        g.drop_loot(kind, g.foes[i].body.pos)
+        return
+    }
+    // The Warden only staggers once, when half of its life is gone
+    let staggers = match kind { .Warden => before > full_life(kind) * 0.5f32 && g.foes[i].life <= full_life(kind) * 0.5f32, .Brute => heavy, _ => true }
+    if !staggers { return }
+    g.foes[i].body.yaw = pora_actor.yaw_of(way.neg())
+    g.foes[i].body.play(if heavy && (kind == .Ghoul || kind == .Cultist) { .Knockback } else { .FlinchHead })
+    g.foes[i].rest_s = std.f32.max(g.foes[i].rest_s, 0.5f32)
+}
+
+fn Courtyard.drop_loot(mut g: Courtyard, kind: Kind, pos: pora_math.Vec3) {
+    let luck = g.random(0.0f32, 1.0f32)
+    let better = std.num.min(g.edge + 1u32, 2u32)
+    let find: Option<(Find, u32)> = match kind {
+        .Ghoul => if luck < 0.25f32 { .Some((.Flask, 2u32)) } else if luck < 0.34f32 { .Some((.Blade, 1u32)) } else { .None }
+        .Cultist => .Some(if luck < 0.5f32 { (.Flask, 3u32) } else { (.Blade, better) })
+        .Brute => .Some(if luck < 0.5f32 { (.Heart, 2u32) } else { (.Blade, better) })
+        .Warden => .Some((.Blade, 3u32))
+    }
+    if find is .Some(found) { g.loot.push(Loot { pos: inside(at(pos.x, 0.0f32, pos.z), g.gate_open()), find: found.0, worth: found.1, age_s: 0.0f32 }) }
+}
+
+/// Picks up what lies at the hero's feet.
+fn Courtyard.step_loot(mut g: Courtyard) {
+    g.note_s = std.f32.max(g.note_s - DT, 0.0f32)
+    let i: u64 = 0u64
+    while i < g.loot.len() {
+        let l = g.loot[i]
+        l.age_s += DT
+        g.loot[i] = l
+        if g.life <= 0.0f32 || l.age_s < 0.6f32 || l.pos.dist_xz(g.hero.pos) > GRASP { i += 1u64; continue }
+        match l.find {
+            .Flask => { g.life = std.f32.min(g.life + l.worth.to_f32(), g.full); g.note = "LIFE +${l.worth}" }
+            .Heart => { g.full += l.worth.to_f32(); g.life += l.worth.to_f32(); g.note = "STOUT HEART: MOST LIFE +${l.worth}" }
+            .Blade => {
+                let percent = (EDGE_POWER[l.worth.to_u64()] * 100.0f32 - 99.5f32).to_u32()
+                g.note = if l.worth > g.edge { "${EDGE_NAMES[l.worth.to_u64()]}: DAMAGE +$percent%" } else { g.fury = FURY_MOST; "OLD STEEL: FURY FULL" }
+                g.edge = std.num.max(g.edge, l.worth)
+            }
+        }
+        g.note_s = 2.6f32
+        g.finds += 1u32
+        let _ = (try g.loot.remove(i)).is_ok()
+    }
+}
+
+fn Courtyard.step_rings(mut g: Courtyard) {
+    let i: u64 = 0u64
+    while i < g.rings.len() {
+        let r = g.rings[i]
+        let before = r.far
+        r.far += RING_SPEED * DT
+        if r.ours {
+            for k in 0u64..g.foes.len() {
+                let way = g.foes[k].body.pos.sub(r.pos)
+                way.y = 0.0f32
+                let d = way.len()
+                if g.foes[k].life > 0.0f32 && d > before && d <= r.far { g.wound(k, 2.0f32, way.normalize_or_zero(), true) }
+            }
+        } else {
+            let d = g.hero.pos.dist_xz(r.pos)
+            if d > before && d <= r.far { g.hurt_hero(r.pos, 2.0f32) }
+        }
+        if r.far >= r.reach { let _ = (try g.rings.remove(i)).is_ok() } else { g.rings[i] = r; i += 1u64 }
+    }
+}
+
+fn Courtyard.light_ring(mut g: Courtyard, pos: pora_math.Vec3, reach: f32, ours: bool) {
+    g.rings.push(Ring { pos: at(pos.x, 0.0f32, pos.z), far: 0.0f32, reach, ours })
+    g.blasts += 1u32
+    g.shake = 1.0f32
+}
+
+/// The last foe. It charges from afar, swings twice, then slams the ground; with half its life gone it calls the dead.
+fn Courtyard.step_warden(mut g: Courtyard, i: u64, path: pora_math.Vec3) {
+    let f = g.foes[i].clone()
+    let way = g.hero.pos.sub(f.body.pos)
+    way.y = 0.0f32
+    let (far, dir) = (way.len(), way.normalize_or_zero())
+    let (alive, angry) = (g.life > 0.0f32, f.life <= full_life(.Warden) * 0.5f32)
+    let want = pora_math.VEC3_ZERO
+    f.rest_s -= DT
+    if alive {
+        if far > 2.6f32 { want = path.scale(if angry { 2.1f32 } else { 1.6f32 }) }
+        if f.rest_s <= 0.0f32 && !f.body.busy() {
+            let next: Option<pora_actor.Move> = if angry && f.strikes % 5u32 == 0u32 && g.alive_foes() < 3u32 { .Some(.Cast) }
+                else if far > 5.0f32 && far < 9.0f32 { .Some(.Lunge) }
+                else if f.strikes % 3u32 == 2u32 && far < 6.0f32 { .Some(.Overhead) }
+                else if far < 3.3f32 { .Some(if f.strikes % 3u32 == 0u32 { .HeavySlash } else { .Slash }) } else { .None }
+            if next is .Some(m) {
+                f.body.play(m)
+                f.strikes += 1u32
+                f.rest_s = if angry { 1.5f32 } else { 2.1f32 }
+            }
+        }
+    }
+    f.body.step(want, if alive { .Some(pora_actor.yaw_of(dir)) } else { .None })
+    let (landed, from) = (f.body.landed && alive, f.body.pos)
+    let reaches = far < 3.6f32 && f.body.forward().dot(dir) > 0.35f32
+    let (slams, calls) = (f.body.doing(.Overhead), f.body.doing(.Cast))
+    let tip = f.body.on(.RHand, WARDEN_TIP)
+    g.foes[i] = move f
+    if !landed { return }
+    if calls {
+        g.casts += 1u32
+        let first = g.random(0.0f32, 6.28f32)
+        for k in 0u32..3u32 { g.add_foe(.Ghoul, first + k.to_f32() * 2.094f32) }
+    } else {
+        // The slam hurts with its ring, so one blow never counts twice
+        if slams { g.light_ring(tip, 7.5f32, false); g.burst(at(tip.x, 0.1f32, tip.z), pora_math.VEC3_UP, 26u32, true) } else if reaches { g.hurt_hero(from, 2.0f32) }
+    }
+}
+
+const WARDEN_TIP: pora_math.Vec3 = pora_math.Vec3 { x: 0.100f32, y: -0.028f32, z: -1.15f32 }
+
+/// Flames that stand in a circle, a shine on the ground and light in the middle
+fn draw_ring(mut s: pora_game.Scene, r: Ring, time: f32) {
+    let left = std.f32.clamp((r.reach - r.far) / 2.0f32, 0.0f32, 1.0f32)
+    let color: [f32; 3] = if r.ours { [1.0f32, 0.42f32, 0.08f32] } else { [1.0f32, 0.24f32, 0.03f32] }
+    let n = std.num.min((10.0f32 + r.far * 15.0f32).to_u32(), 90u32)
+    for i in 0u32..n {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * 6.2831853f32 / n.to_f32())
+        let k = uneven(i.to_i32(), 91i32)
+        let foot = r.pos.add(at(sn * (r.far - 0.45f32 * k), 0.0f32, cs * (r.far - 0.45f32 * k)))
+        s.flame(foot, (0.55f32 + 0.75f32 * uneven(i.to_i32(), 17i32)) * left, color, time * 1.4f32 + k * 17.0f32)
+        if i % 2u32 == 0u32 { s.glow(foot.add(at(0.0f32, 0.12f32, 0.0f32)), 1.0f32, color, 0.40f32 * left) }
+    }
+    // Four lamps run along, so the fire lights walls and people it passes
+    for i in 0u32..4u32 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * 1.5707963f32 + 0.4f32)
+        s.light(r.pos.add(at(sn * r.far, 0.7f32, cs * r.far)), 6.0f32, color, 26.0f32 * left)
+    }
+}
+
+/// Loot turns slowly under a thin beam of light in the color of its worth.
+fn draw_loot(mut s: pora_game.Scene, l: Loot, time: f32) {
+    let color = match l.find { .Flask => [1.0f32, 0.06f32, 0.04f32], .Heart => [0.25f32, 1.0f32, 0.30f32], .Blade => EDGE_COLORS[l.worth.to_u64()] }
+    let up = std.f32.min(l.age_s * 2.0f32, 1.0f32)
+    let p = l.pos.add(at(0.0f32, 0.42f32 * up + 0.05f32 * std.f32.sin(time * 2.0f32 + l.pos.x), 0.0f32))
+    if l.find == .Blade { s.prop("loose blade", loose_blade, p.add(at(0.0f32, 0.45f32, 0.0f32)), pora_math.Quat.from_yaw(time * 1.2f32).mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, -1.5707963f32)), 1.0f32, pora_game.WHITE) }
+    else {
+        s.ball(p, 0.085f32, color, 0.9f32)
+        s.surface = .Metal
+        s.tube(p.add(at(0.0f32, 0.105f32, 0.0f32)), 0.030f32, 0.06f32, pora_math.QUAT_IDENTITY, [0.30f32, 0.18f32, 0.05f32], 0.0f32)
+        s.surface = .Plain
+    }
+    for i in 0u32..14u32 { s.glow(l.pos.add(at(0.0f32, 0.1f32 + 0.17f32 * i.to_f32() * up, 0.0f32)), 0.17f32, color, 0.30f32 * (1.0f32 - i.to_f32() / 14.0f32)) }
+    s.glow(p, 0.40f32, color, 0.35f32)
+    s.light(p.add(at(0.0f32, 0.3f32, 0.0f32)), 3.0f32, color, 4.0f32)
+}
+
+fn loose_blade() -> pora_actor.Figure {
+    let f = pora_actor.Figure.new()
+    f.sword(.Hips, 0.86f32, pora_actor.Paint.metal([0.55f32, 0.56f32, 0.60f32]))
+    f
+}
+
+/// Fury and the two skills beside the life bar, lit while they can be used
+fn Courtyard.draw_powers(g: Courtyard, mut s: pora_game.Scene) {
+    let mid = s.screen_w * 0.5f32
+    s.gauge(.Screen { x: mid, y: 676.0f32 }, 372.0f32, 9.0f32, g.fury / FURY_MOST, [0.75f32, 0.24f32, 0.02f32])
+    for (key, name, cost, side) in [("Q", "FIRE", RING_COST, -1.0f32), ("E", "LUNGE", LUNGE_COST, 1.0f32)] {
+        let (x, ready) = (mid + side * 226.0f32, g.fury >= cost)
+        s.panel(.Screen { x, y: 685.0f32 }, 48.0f32, 42.0f32, 6.0f32, if ready { [0.30f32, 0.075f32, 0.008f32] } else { [0.012f32, 0.01f32, 0.01f32] }, 0.85f32)
+        s.text(key, .Screen { x, y: 679.0f32 }, 18.0f32, .Center, if ready { [1.0f32, 0.75f32, 0.40f32] } else { [0.16f32, 0.14f32, 0.12f32] })
+        s.text(name, .Screen { x, y: 698.0f32 }, 8.5f32, .Center, if ready { [0.9f32, 0.6f32, 0.30f32] } else { [0.14f32, 0.12f32, 0.10f32] })
+    }
+    if g.edge > 0u32 { s.text(EDGE_NAMES[g.edge.to_u64()], .Screen { x: 28.0f32, y: 60.0f32 }, 12.0f32, .Left, EDGE_COLORS[g.edge.to_u64()]) }
+    if g.note_s > 0.0f32 { s.text(g.note, .Screen { x: mid, y: 640.0f32 }, 16.0f32, .Center, [0.95f32, 0.80f32, 0.50f32]) }
+    for i in 0u64..g.foes.len() {
+        if g.foes[i].kind != .Warden || g.foes[i].life <= 0.0f32 { continue }
+        s.text("THE ASHEN WARDEN", .Screen { x: mid, y: 44.0f32 }, 18.0f32, .Center, [0.85f32, 0.55f32, 0.30f32])
+        s.gauge(.Screen { x: mid, y: 68.0f32 }, 560.0f32, 14.0f32, g.foes[i].life / full_life(.Warden), [0.50f32, 0.05f32, 0.012f32])
+    }
+}

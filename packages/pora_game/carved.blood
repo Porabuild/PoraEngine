@@ -1,0 +1,182 @@
+/// Smooth capitals as if cut into stone, drawn for this engine with the strokes of a broad pen. They are kept as distances
+/// to their edge, so one picture of each letter is sharp at every size (`shaders/flat_layer.slang`).
+namespace pora_game
+
+/// From ' ' to '`', then '{' to '~'; small letters are small capitals. First the width, then strokes on a grid where
+/// capitals are 100 high: `l x y x y f` is a line with a foot at its start (1), its end (2) or both (3), `o x y rx ry a b`
+/// an arc from `a` to `b` degrees, `d x y` a dot.
+const CARVED: [str; 69] = [
+    "34",
+    "28 l 14 34 14 100 0 d 14 5",
+    "36 l 11 100 11 74 0 l 25 100 25 74 0",
+    "68 l 20 8 28 92 0 l 40 8 48 92 0 l 8 34 56 34 0 l 12 66 60 66 0",
+    "60 o 30 75 21 25 50 270 o 30 25 22 25 -130 90 l 30 -6 30 104 0",
+    "84 o 22 76 14 22 0 360 o 62 24 14 22 0 360 l 16 0 68 100 0",
+    "84 o 35 79 17 21 -60 215 l 21 67 74 0 2 o 32 27 25 27 110 330 l 54 14 70 44 0",
+    "20 l 10 100 10 74 0",
+    "34 o 40 45 26 62 120 240",
+    "34 o -6 45 26 62 -60 60",
+    "44 l 22 100 22 64 0 l 7 91 37 73 0 l 7 73 37 91 0",
+    "60 l 30 22 30 74 0 l 4 48 56 48 0",
+    "24 d 12 5 l 14 4 7 -14 0",
+    "42 l 8 44 34 44 0",
+    "24 d 12 5",
+    "46 l 4 -8 42 104 0",
+    "60 o 30 50 23 50 0 360",
+    "60 l 32 0 32 100 1 l 32 100 16 84 0",
+    "60 o 30 73 21 27 -30 170 l 48 59 8 0 0 l 8 0 54 0 0 l 54 0 54 12 0",
+    "60 o 28 76 20 24 -90 140 o 28 26 24 26 -140 90",
+    "60 l 42 0 42 100 1 l 42 100 6 30 0 l 6 30 56 30 0",
+    "60 l 50 100 16 100 0 l 16 100 14 56 0 o 28 32 25 32 -140 125",
+    "60 o 30 31 22 31 0 360 o 54 40 46 62 110 185",
+    "60 l 6 100 54 100 0 l 54 100 22 0 0 l 6 100 6 86 0",
+    "60 o 30 76 19 24 0 360 o 30 26 23 26 0 360",
+    "60 o 30 69 22 31 0 360 o 6 60 46 62 -70 5",
+    "24 d 12 5 d 12 56",
+    "24 d 12 56 d 12 5 l 14 4 7 -14 0",
+    "60 l 50 78 10 48 0 l 10 48 50 18 0",
+    "60 l 8 60 52 60 0 l 8 36 52 36 0",
+    "60 l 10 78 50 48 0 l 50 48 10 18 0",
+    "52 o 25 76 19 24 -60 160 l 34 55 25 32 0 d 25 5",
+    "100 o 50 42 44 52 -50 290 o 48 42 18 22 0 360 l 66 62 66 28 0",
+    "84 l 8 0 40 100 1 l 40 100 74 0 2 l 20 36 61 36 0",
+    "68 l 16 0 16 100 3 l 16 100 34 100 0 o 34 76 22 24 -90 90 l 16 52 36 52 0 o 36 26 26 26 -90 90 l 36 0 16 0 0",
+    "78 o 44 50 36 50 48 312 l 69 88 69 72 0",
+    "84 l 16 0 16 100 3 l 16 100 34 100 0 o 34 50 42 50 -90 90 l 34 0 16 0 0",
+    "64 l 16 0 16 100 3 l 16 100 56 100 0 l 16 52 46 52 0 l 56 100 56 87 0 l 46 58 46 46 0 l 16 0 58 0 0 l 58 0 58 14 0",
+    "60 l 16 0 16 100 3 l 16 100 56 100 0 l 16 52 46 52 0 l 56 100 56 87 0 l 46 58 46 46 0",
+    "84 o 44 50 36 50 48 312 l 69 88 69 72 0 l 70 12 70 42 0 l 58 42 80 42 0",
+    "84 l 16 0 16 100 3 l 68 0 68 100 3 l 16 52 68 52 0",
+    "32 l 16 0 16 100 3",
+    "42 l 26 100 26 10 1 o 8 10 18 24 -80 0",
+    "76 l 16 0 16 100 3 l 16 44 60 100 2 l 32 62 68 0 2",
+    "62 l 16 0 16 100 3 l 16 0 56 0 0 l 56 0 56 15 0",
+    "98 l 14 0 20 100 1 l 20 100 49 8 0 l 49 8 78 100 0 l 78 100 84 0 2",
+    "84 l 16 0 16 100 3 l 16 100 68 0 0 l 68 0 68 100 2",
+    "88 o 44 50 36 50 0 360",
+    "64 l 16 0 16 100 3 l 16 100 32 100 0 o 32 73 24 27 -90 90 l 32 46 16 46 0",
+    "88 o 44 50 36 50 0 360 l 48 8 82 -14 0",
+    "76 l 16 0 16 100 3 l 16 100 32 100 0 o 32 73 24 27 -90 90 l 32 46 16 46 0 l 34 46 68 0 2",
+    "60 o 30 75 21 25 50 270 o 30 25 22 25 -130 90",
+    "76 l 38 0 38 100 1 l 6 100 70 100 0 l 6 100 6 87 0 l 70 100 70 87 0",
+    "82 l 16 28 16 100 2 l 66 28 66 100 2 o 41 28 25 28 180 360",
+    "80 l 8 100 40 0 1 l 40 0 72 100 2",
+    "112 l 8 100 32 0 1 l 32 0 56 100 0 l 56 100 80 0 0 l 80 0 104 100 2",
+    "78 l 8 100 68 0 3 l 10 0 66 100 3",
+    "76 l 8 100 38 48 1 l 38 48 68 100 2 l 38 0 38 48 1",
+    "70 l 8 100 60 100 0 l 60 100 8 0 0 l 8 0 62 0 0 l 8 100 8 87 0 l 62 0 62 14 0",
+    "34 l 12 104 12 -12 0 l 12 104 28 104 0 l 12 -12 28 -12 0",
+    "46 l 4 104 42 -8 0",
+    "34 l 22 104 22 -12 0 l 22 104 6 104 0 l 22 -12 6 -12 0",
+    "56 l 8 64 28 100 0 l 28 100 48 64 0",
+    "60 l 0 -8 60 -8 0",
+    "28 l 8 104 20 84 0",
+    "34 l 26 104 16 100 0 l 16 100 16 58 0 l 16 58 8 48 0 l 8 48 16 38 0 l 16 38 16 -4 0 l 16 -4 26 -12 0",
+    "24 l 12 104 12 -12 0",
+    "34 l 8 104 18 100 0 l 18 100 18 58 0 l 18 58 26 48 0 l 26 48 18 38 0 l 18 38 18 -4 0 l 18 -4 8 -12 0",
+    "56 l 6 44 20 54 0 l 20 54 36 42 0 l 36 42 50 52 0",
+]
+
+/// Height of capitals in the pictures of letters, and the room around them, in pixels
+const CARVED_CAP: f32 = 40.0f32
+const CARVED_LEFT: u32 = 6u32
+const CARVED_BELOW: u32 = 14u32
+const CARVED_ROWS: u32 = 64u32
+/// Distances up to this many pixels are kept; the shader knows the same number
+const CARVED_REACH: f32 = 6.0f32
+const SMALL_CAPS: f32 = 0.78f32
+
+/// Which letter to draw for a byte, and how large
+fn carved_of(ch: u8) -> (u64, f32) {
+    if ch >= 'a' && ch <= 'z' { return ((ch - 64u8).to_u64(), SMALL_CAPS) }
+    if ch >= 32u8 && ch <= 96u8 { return ((ch - 32u8).to_u64(), 1.0f32) }
+    if ch >= 123u8 && ch <= 126u8 { return ((ch - 58u8).to_u64(), 1.0f32) }
+    (31u64, 1.0f32)
+}
+
+/// Reads the next word of a letter as a number; `at` moves behind it.
+priv fn next_number(text: str, mut at: u64) -> f32 {
+    while at < text.len() && text.byte(at) == ' ' { at += 1u64 }
+    let (v, minus) = (0i32, false)
+    if at < text.len() && text.byte(at) == '-' { minus = true; at += 1u64 }
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { v = v * 10i32 + (text.byte(at) - '0').to_i32(); at += 1u64 }
+    if minus { -v.to_f32() } else { v.to_f32() }
+}
+
+priv fn body_width(letter: u64) -> f32 { let at = 0u64; next_number(CARVED[letter], mut at) }
+
+/// From one letter to the next
+fn carved_width(letter: u64) -> f32 { body_width(letter) + 9.0f32 }
+fn carved_columns(letter: u64) -> u32 { (body_width(letter) * CARVED_CAP / 100.0f32).to_u32() + CARVED_LEFT * 2u32 + 1u32 }
+
+/// A piece of a stroke, `half` its half width
+@derive(Copy)
+priv struct Mark { x0: f32, y0: f32, x1: f32, y1: f32, half: f32 }
+
+/// The pen is held at 20 degrees: upright strokes are thick, level ones thin.
+priv fn pen(x0: f32, y0: f32, x1: f32, y1: f32) -> Mark {
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let long = std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 0.001f32)
+    Mark { x0, y0, x1, y1, half: 1.6f32 + 5.2f32 * std.f32.abs(dx * 0.342f32 - dy * 0.940f32) / long }
+}
+
+priv fn foot(mut marks: Vec<Mark>, x: f32, y: f32) { marks.push(Mark { x0: x - 12.0f32, y0: y, x1: x + 12.0f32, y1: y, half: 2.3f32 }) }
+
+priv fn marks_of(text: str) -> Vec<Mark> {
+    let marks = Vec.new<Mark>()
+    let at = 0u64
+    let _ = next_number(text, mut at)
+    while at + 1u64 < text.len() {
+        let kind = text.byte(at + 1u64)
+        at += 2u64
+        let (x, y) = (next_number(text, mut at), next_number(text, mut at))
+        if kind == 'd' { marks.push(Mark { x0: x, y0: y, x1: x, y1: y, half: 8.0f32 }); continue }
+        let (a, b) = (next_number(text, mut at), next_number(text, mut at))
+        if kind == 'l' {
+            marks.push(pen(x, y, a, b))
+            let feet = next_number(text, mut at).to_u32()
+            if feet & 1u32 != 0u32 { foot(mut marks, x, y) }
+            if feet & 2u32 != 0u32 { foot(mut marks, a, b) }
+            continue
+        }
+        let (from, to) = (next_number(text, mut at), next_number(text, mut at))
+        let (s0, c0) = std.f32.sin_cos(from * 0.017453293f32)
+        let (px, py) = (x + a * c0, y + b * s0)
+        for i in 1u32..=24u32 {
+            let (sn, cs) = std.f32.sin_cos((from + (to - from) * i.to_f32() / 24.0f32) * 0.017453293f32)
+            let (qx, qy) = (x + a * cs, y + b * sn)
+            marks.push(pen(px, py, qx, qy))
+            px = qx
+            py = qy
+        }
+    }
+    marks
+}
+
+/// Metres do not matter here: all in the grid of the letter. Below 0 is inside.
+priv fn distance(marks: [Mark], x: f32, y: f32) -> f32 {
+    let best = 1000.0f32
+    for i in 0u64..marks.len() {
+        let m = marks[i]
+        let (dx, dy, qx, qy) = (m.x1 - m.x0, m.y1 - m.y0, x - m.x0, y - m.y0)
+        let t = std.f32.clamp((qx * dx + qy * dy) / std.f32.max(dx * dx + dy * dy, 0.0001f32), 0.0f32, 1.0f32)
+        let (ex, ey) = (qx - dx * t, qy - dy * t)
+        best = std.f32.min(best, std.f32.sqrt(ex * ex + ey * ey) - m.half)
+    }
+    best
+}
+
+/// Adds the pictures of all letters to `pixels`; returns where each one starts.
+fn carve(mut pixels: Vec<u32>) -> Vec<u32> {
+    let firsts = Vec.with_capacity<u32>(CARVED.len())
+    for c in 0u64..CARVED.len() {
+        firsts.push(pixels.len().to_u32())
+        let marks = marks_of(CARVED[c])
+        for row in 0u32..CARVED_ROWS { for col in 0u32..carved_columns(c) {
+            let (x, y) = ((col.to_f32() + 0.5f32 - CARVED_LEFT.to_f32()) * 100.0f32 / CARVED_CAP, ((CARVED_ROWS - CARVED_BELOW).to_f32() - row.to_f32() - 0.5f32) * 100.0f32 / CARVED_CAP)
+            let d = distance(marks.view_of(), x, y) * CARVED_CAP / 100.0f32
+            pixels.push(0xffffffu32 | (std.f32.clamp(0.5f32 - d / (CARVED_REACH * 2.0f32), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() << 24u32)
+        } }
+    }
+    firsts
+}

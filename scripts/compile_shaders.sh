@@ -232,7 +232,7 @@ compile_slang_module "shaders/pcg_scatter.slang" "pcg_scatter" \
 
 # Sprites, panels and text of new games, over the finished picture
 compile_slang_module "shaders/scene_rich.slang" "scene_rich" \
-  lamp_vs occlusion_cs occlusion_blur_cs
+  lamp_vs bounce_points_cs occlusion_cs occlusion_blur_cs
 
 compile_slang_module "shaders/flat_layer.slang" "flat_layer" \
   flat_vs flat_fs

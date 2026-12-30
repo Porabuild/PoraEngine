@@ -1,4 +1,5 @@
-// The rich lighting of new games: the shadow pictures of lamps and the darkness in corners (`packages/pora_game/lamps.blood`).
+// The rich lighting of new games: the shadow pictures of lamps, the darkness in corners and the light that bounces off
+// what lamps shine on (`packages/pora_game/lamps.blood`).
 #include "pora_common.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0);
@@ -7,6 +8,16 @@
 [[vk::binding(3, 0)]] Texture2D<float> scene_depth : register(t3, space0);
 [[vk::binding(4, 0)]] Texture2D<float4> raw_open : register(t4, space0);
 [[vk::binding(5, 0)]] [[vk::image_format("rgba16f")]] WTexture2D<float4> open_out : register(u5, space0);
+[[vk::binding(6, 0)]] Texture2D<float> shadow_atlas : register(t6, space0);
+
+static const int BOUNCE_CELLS = 4;
+struct BouncePoint {
+    float4 pos_area;
+    float4 normal;
+    float4 light;
+};
+[[vk::binding(7, 0)]] RWStructuredBuffer<BouncePoint> bounce_out : register(u7, space0);
+[[vk::binding(8, 0)]] StructuredBuffer<BouncePoint> bounce_points : register(t8, space0);
 [[vk::binding(11, 0)]] StructuredBuffer<SkinWeightGpu> skin_weights : register(t11, space0);
 [[vk::binding(12, 0)]] StructuredBuffer<BoneMatGpu> bone_palettes : register(t12, space0);
 
@@ -38,6 +49,67 @@ float4 lamp_vs(LampVertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID)
 static const float REACH_M = 1.4;
 static const uint SLICES = 2u;
 static const uint STEPS = 4u;
+
+// Where the ray through a texel of a lamp's tile ends, seen from the lamp, and how far ahead that is; 0 if it hits nothing
+float3 lamp_hit(int2 corner, int2 at, uint side, float radius, out float ahead) {
+    float z = shadow_atlas.Load(int3(corner + clamp(at, int2(0, 0), int2(LAMP_TILE_PX - 1, LAMP_TILE_PX - 1)), 0));
+    ahead = (z >= 0.99999) ? 0.0 : lamp_ahead(z, radius);
+    float2 across = float2(((float)at.x + 0.5) / (float)LAMP_TILE_PX * 2.0 - 1.0, 1.0 - ((float)at.y + 0.5) / (float)LAMP_TILE_PX * 2.0) / LAMP_ZOOM;
+    return lamp_ray(across, side) * ahead;
+}
+
+// Light after one bounce. The shadow picture of a lamp knows what the lamp shines on; each side is split into 4x4 parts
+// that shine back in the color of what stands there. They are found once for each picture. Nothing is kept between
+// pictures, so nothing trails or flickers.
+[shader("compute")]
+[numthreads(16, 1, 1)]
+void bounce_points_cs(uint3 tid : SV_DispatchThreadID) {
+    uint tile = tid.y, part = tid.x, side = tile % 6u;
+    BouncePoint b;
+    b.pos_area = float4(0.0, 0.0, 0.0, 1.0);
+    b.normal = float4(0.0, 1.0, 0.0, 0.0);
+    b.light = float4(0.0, 0.0, 0.0, 0.0);
+    PointLightGpu l = lights[tile / 6u];
+    if (tile < min((uint)u.gi_vsm_params.z, SHADOW_LAMPS) * 6u && l.color_intensity.w > 0.0) {
+        int step_px = LAMP_TILE_PX / BOUNCE_CELLS;
+        int2 at = int2((int)(part & 3u), (int)(part >> 2u)) * step_px + step_px / 2;
+        int2 corner = int2((int)(tile % 4u) * LAMP_TILE_PX, SUN_SHADOW_PX + (int)(tile / 4u) * LAMP_TILE_PX);
+        float ahead, ax, ay;
+        float3 d = lamp_hit(corner, at, side, l.pos_radius.w, ahead);
+        if (ahead > 0.0) {
+            float3 dx = lamp_hit(corner, at + int2(3, 0), side, l.pos_radius.w, ax) - d, dy = lamp_hit(corner, at + int2(0, 3), side, l.pos_radius.w, ay) - d;
+            float far2 = max(dot(d, d), 1e-6);
+            float3 back = -d * rsqrt(far2);
+            float3 m = cross(dx, dy);
+            // An edge has no side to shine from; it shines back to the lamp
+            m = (ax <= 0.0 || ay <= 0.0 || max(abs(ax - ahead), abs(ay - ahead)) > 0.1 * ahead) ? back : normalize(m);
+            if (dot(m, back) < 0.0) m = -m;
+            float win = saturate(1.0 - far2 / (l.pos_radius.w * l.pos_radius.w));
+            // The part of a full turn that this piece of the side covers
+            float turn = ahead * ahead * ahead / (far2 * sqrt(far2)) * 4.0 / (float)(BOUNCE_CELLS * BOUNCE_CELLS);
+            uint color = (uint)u.viewport_counts.z + tile * 4u + (part & 2u) / 2u + (part >> 3u) * 2u;
+            b.pos_area = float4(l.pos_radius.xyz + d, turn * far2 / max(dot(m, back), 0.2) * 0.31831 + 0.05);
+            b.normal = float4(m, 0.0);
+            // Every point asks one of the 16 parts
+            b.light = float4(l.color_intensity.rgb * lights[color].color_intensity.rgb
+                * (l.color_intensity.w * win * win * turn * far2 / (far2 + 0.55) * 0.31831 * 0.31831 * 16.0), 1.0);
+        }
+    }
+    bounce_out[tile * 16u + part] = b;
+}
+
+// Asks one part of each side; `occlusion_blur_cs` gathers all 16
+float3 bounce(float3 p, float3 n, uint cell) {
+    float3 sum = float3(0.0, 0.0, 0.0);
+    uint tiles = min((uint)u.gi_vsm_params.z, SHADOW_LAMPS) * 6u;
+    for (uint tile = 0u; tile < tiles; tile++) {
+        BouncePoint b = bounce_points[tile * 16u + ((cell + tile * 5u) & 15u)];
+        float3 to = b.pos_area.xyz - p;
+        float r2 = dot(to, to);
+        sum += b.light.rgb * (max(dot(n, to), 0.0) * max(-dot(b.normal.xyz, to), 0.0) / (max(r2, 1e-6) * (r2 + b.pos_area.w)));
+    }
+    return sum;
+}
 
 // How much of the sky each point sees past what stands around it on the screen: ground truth ambient occlusion after
 // Jimenez et al. 2016. Half the size of the picture; the directions repeat in a 4x4 pattern that `occlusion_blur_cs` removes.
@@ -102,7 +174,11 @@ void occlusion_cs(uint3 tid : SV_DispatchThreadID) {
         float base = cos(n), lean = sin(n);
         open += weight * 0.25 * ((base + 2.0 * ha * lean - cos(2.0 * ha - n)) + (base + 2.0 * hb * lean - cos(2.0 * hb - n)));
     }
-    open_out.Store(tid.xy, float4(saturate(open / (float)SLICES), 0.0, 0.0, far));
+    float3 ahead_dir = normalize(cross(up, right));
+    float3 world_n = right * N.x + up * N.y - ahead_dir * N.z;
+    float3 world_p = u.camera_pos_time.xyz + right * P.x + up * P.y - ahead_dir * P.z;
+    float2 light = pack_bounce(bounce(world_p + world_n * 0.02, world_n, cell), tid.xy);
+    open_out.Store(tid.xy, float4(saturate(open / (float)SLICES), light, far));
 }
 
 // The mean of the 4x4 pattern, over points at about the same distance
@@ -113,15 +189,24 @@ void occlusion_blur_cs(uint3 tid : SV_DispatchThreadID) {
     open_out.GetDimensions(out_w, out_h);
     if (tid.x >= out_w || tid.y >= out_h) return;
     float4 mid = raw_open.Load(int3(int2(tid.xy), 0));
+    // One over the distance changes evenly along a flat surface, however slanted it is
+    int2 last = int2((int)out_w, (int)out_h) - 1, p = int2(tid.xy);
+    float own = 1.0 / mid.w;
+    #define NEAR(o) (1.0 / raw_open.Load(int3(clamp(p + (o), int2(0, 0), last), 0)).w)
+    float l = own - NEAR(int2(-1, 0)), r = NEAR(int2(1, 0)) - own, a = own - NEAR(int2(0, -1)), b = NEAR(int2(0, 1)) - own;
+    float2 slope = float2((abs(l) < abs(r)) ? l : r, (abs(a) < abs(b)) ? a : b);
     float sum = 0.0, weights = 0.0;
+    float3 light = float3(0.0, 0.0, 0.0);
     for (int y = -2; y <= 2; y++) {
         for (int x = -2; x <= 2; x++) {
             int2 at = clamp(int2(tid.xy) + int2(x, y), int2(0, 0), int2((int)out_w, (int)out_h) - 1);
             float4 v = raw_open.Load(int3(at, 0));
-            float w = ((abs(x) == 2) ? 0.5 : 1.0) * ((abs(y) == 2) ? 0.5 : 1.0) * saturate(1.0 - abs(v.w - mid.w) / (0.03 * mid.w + 0.02));
+            float w = ((abs(x) == 2) ? 0.5 : 1.0) * ((abs(y) == 2) ? 0.5 : 1.0) * saturate(1.0 - abs(1.0 / v.w - own - dot(slope, float2((float)x, (float)y))) / (own * 0.03));
             sum += v.x * w;
+            light += unpack_bounce(v.yz) * w;
             weights += w;
         }
     }
-    open_out.Store(tid.xy, float4((weights > 0.0) ? sum / weights : mid.x, 0.0, 0.0, mid.w));
+    if (weights <= 0.0) { open_out.Store(tid.xy, mid); return; }
+    open_out.Store(tid.xy, float4(sum / weights, pack_bounce(light / weights, tid.xy), mid.w));
 }

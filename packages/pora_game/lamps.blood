@@ -70,7 +70,33 @@ priv fn around(s: Scene, v: pora_rhi.DrawInstance, is_built: bool) -> (pora_math
     (at, 0.5f32 * pora_math.Vec3.new(size[0], size[1], size[2]).len())
 }
 
-/// Lists what each side of each lamp sees: `lamp_instances` in the order of `lamp_draws`.
+/// The color of an instance for light that bounces off it. Figures are painted point by point; most of that is dark.
+priv fn shines_back(v: pora_rhi.DrawInstance) -> [f32; 3] {
+    let c = std.simd.f32x4.to_array(v.albedo_rough)
+    if c[3] >= 15.0f32 { [c[0] * 0.12f32, c[1] * 0.11f32, c[2] * 0.10f32] } else { [c[0], c[1], c[2]] }
+}
+
+/// How far along `ray` from `lamp` a box that is only turned around the vertical axis is met
+priv fn meets(v: pora_rhi.DrawInstance, lamp: pora_math.Vec3, ray: pora_math.Vec3) -> Option<f32> {
+    let p = std.simd.f32x4.to_array(v.pos_yaw)
+    let size = std.simd.f32x4.to_array(v.scale_mesh)
+    if std.simd.f32x4.to_array(v.metal_emit_flash)[3] < 0.0f32 { return .None }
+    let (sn, cs) = std.f32.sin_cos(p[3])
+    let d = lamp.sub(pora_math.Vec3.new(p[0], p[1], p[2]))
+    let from = [d.x * cs - d.z * sn, d.y, d.x * sn + d.z * cs]
+    let way = [ray.x * cs - ray.z * sn, ray.y, ray.x * sn + ray.z * cs]
+    let (near, far) = (0.0f32, 1.0e6f32)
+    for i in 0u64..3u64 {
+        let w = if std.f32.abs(way[i]) < 1.0e-6f32 { 1.0e-6f32 } else { way[i] }
+        let (a, b) = ((-0.5f32 * size[i] - from[i]) / w, (0.5f32 * size[i] - from[i]) / w)
+        near = std.f32.max(near, std.f32.min(a, b))
+        far = std.f32.min(far, std.f32.max(a, b))
+    }
+    if near > 0.0f32 && near <= far { .Some(near) } else { .None }
+}
+
+/// Lists what each side of each lamp sees: `lamp_instances` in the order of `lamp_draws`. Behind the lights it puts the
+/// colors of what the lamp shines on, four for each tile. A quarter where no solid is met has the mean color of the tile.
 fn Scene.finish_lamps(mut s: Scene, lamps: u32) {
     s.lamp_draws.clear()
     s.lamp_instances.clear()
@@ -88,13 +114,32 @@ fn Scene.finish_lamps(mut s: Scene, lamps: u32) {
     for tile in 0u32..lamps * 6u32 {
         let l = std.simd.f32x4.to_array(s.lights[(tile / 6u32).to_u64()].pos_radius)
         let lamp = pora_math.Vec3.new(l[0], l[1], l[2])
+        let (sum, weights) = ([0.0f32; 3], 0.0f32)
+        // The middles of the four quarters, from the top left as in the picture
+        let (rays, nearest, colors) = ([pora_math.VEC3_ZERO; 4], [1.0e6f32; 4], [[0.0f32; 3]; 4])
+        for q in 0u64..4u64 {
+            let (a, b) = (if q % 2u64 == 0u64 { -0.5f32 } else { 0.5f32 }, if q < 2u64 { 0.5f32 } else { -0.5f32 })
+            let ahead = if tile % 2u32 == 0u32 { 1.0f32 } else { -1.0f32 }
+            rays[q] = match tile % 6u32 / 2u32 {
+                0u32 => pora_math.Vec3.new(ahead, a, b)
+                1u32 => pora_math.Vec3.new(b, ahead, a)
+                _ => pora_math.Vec3.new(a, b, ahead)
+            }
+        }
         for k in 0u64..s.lamp_order.len() {
             let mesh = (s.lamp_order[k] >> 32u64).to_u32()
             let v = s.instances[s.lamp_order[k] & 0xffffffffu64]
             let (mid, radius) = around(s, v, mesh > s.tube_mesh)
             let d = mid.sub(lamp)
             if d.len() - radius > l[3] || !side_sees(d, radius, tile % 6u32) { continue }
-            if s.lamp_instances.len() >= MAX_LAMP_INSTANCES { s.dropped += 1u32; return }
+            if s.lamp_instances.len() >= MAX_LAMP_INSTANCES { s.dropped += 1u32; break }
+            let c = shines_back(v)
+            let part = std.f32.min(radius * radius / std.f32.max(d.dot(d), 0.01f32), 1.0f32)
+            for n in 0u64..3u64 { sum[n] += c[n] * part }
+            weights += part
+            if mesh <= s.tube_mesh {
+                for q in 0u64..4u64 { if meets(v, lamp, rays[q]) is .Some(far) { if far < nearest[q] { nearest[q] = far; colors[q] = c } } }
+            }
             let size = std.simd.f32x4.to_array(v.scale_mesh)
             // The shadow shader reads the tile where the others read the mesh
             v.scale_mesh = std.simd.f32x4.from_array([size[0], size[1], size[2], tile.to_f32()])
@@ -104,6 +149,11 @@ fn Scene.finish_lamps(mut s: Scene, lamps: u32) {
             if last > 0u64 && s.lamp_draws[last - 1u64].tile == tile && s.lamp_draws[last - 1u64].mesh == mesh {
                 s.lamp_draws[last - 1u64].count += 1u32
             } else { s.lamp_draws.push(pora_rhi.LampDrawGpu { tile, mesh, first, count: 1u32 }) }
+        }
+        let whole = std.f32.max(weights, 0.0001f32)
+        for q in 0u64..4u64 {
+            let c = if nearest[q] < 1.0e6f32 { colors[q] } else { [sum[0] / whole, sum[1] / whole, sum[2] / whole] }
+            s.lights.push(pora_rhi.PointLightGpu { pos_radius: std.simd.f32x4.splat(0.0f32), color_intensity: std.simd.f32x4.from_array([c[0], c[1], c[2], 0.0f32]) })
         }
     }
 }

@@ -232,6 +232,47 @@ pub fn banner(color: [f32; 3]) -> Figure {
     f
 }
 
+/// A worn runner of 1.9 m by 3 m with a woven border, for floors: lay pieces of it end to end along Z. It is wavy, has
+/// holes, and its edges are frayed.
+pub fn carpet(color: [f32; 3], trim: [f32; 3]) -> Figure {
+    let f = Figure.new()
+    let flat = pora_math.QUAT_IDENTITY
+    f.layer(Paint.cloth(color), .Stiff, 0.03f32)
+    f.fine(0.020f32)
+    f.slab(.Ground, v3(0.0f32, 0.010f32, 0.0f32), v3(0.95f32, 0.016f32, 1.50f32), 0.012f32, flat)
+    // Where feet have pushed it together
+    for i in 0u32..5u32 {
+        let (x, z) = (-0.3f32 + 0.6f32 * hash3(i, 2u32, 7u32), -1.2f32 + 0.55f32 * i.to_f32() + 0.2f32 * hash3(i, 4u32, 3u32))
+        let (long, turn) = (0.22f32 + 0.22f32 * hash3(i, 6u32, 2u32), 0.5f32 * hash3(i, 8u32, 5u32) - 0.25f32)
+        f.limb(.Ground, v3(x - long, 0.004f32, z - turn * long), v3(x + long, 0.006f32, z + turn * long), 0.029f32, 0.022f32)
+    }
+    f.cutting = true
+    for i in 0u32..14u32 {
+        let side = if i % 2u32 == 0u32 { -1.0f32 } else { 1.0f32 }
+        let deep = 0.03f32 + 0.10f32 * hash3(i, 1u32, 4u32) * hash3(i, 3u32, 4u32)
+        f.ball(.Ground, v3(side * 0.99f32, 0.0f32, -1.4f32 + 0.21f32 * i.to_f32()), v3(deep + 0.03f32, 0.2f32, 0.03f32 + 0.07f32 * hash3(i, 5u32, 8u32)))
+    }
+    f.ball(.Ground, v3(0.38f32, 0.0f32, -0.52f32), v3(0.13f32, 0.2f32, 0.08f32))
+    f.ball(.Ground, v3(0.47f32, 0.0f32, -0.44f32), v3(0.07f32, 0.2f32, 0.11f32))
+    f.cutting = false
+    f.folds(0.006f32)
+    // Woven lines along both edges and lozenges between them
+    f.layer(Paint.cloth(trim), .Stiff, 0.002f32)
+    f.fine(0.014f32)
+    for s in [-1.0f32, 1.0f32] {
+        f.slab(.Ground, v3(s * 0.78f32, 0.014f32, 0.0f32), v3(0.028f32, 0.016f32, 1.50f32), 0.006f32, flat)
+        f.slab(.Ground, v3(s * 0.69f32, 0.014f32, 0.0f32), v3(0.010f32, 0.016f32, 1.50f32), 0.004f32, flat)
+    }
+    for i in 0u32..3u32 {
+        let z = -1.0f32 + i.to_f32()
+        for s in [-1.0f32, 1.0f32] { for t in [-1.0f32, 1.0f32] {
+            f.limb(.Ground, v3(s * 0.40f32, 0.018f32, z), v3(0.0f32, 0.018f32, z + t * 0.40f32), 0.013f32, 0.013f32)
+        } }
+        f.slab(.Ground, v3(0.0f32, 0.014f32, z), v3(0.085f32, 0.017f32, 0.085f32), 0.006f32, pora_math.Quat.from_yaw(0.7853982f32))
+    }
+    f
+}
+
 /// Blades of grass around the origin, 1 m high and 1.7 m wide; games draw it smaller. It is seen from both sides.
 /// `simple` from 0 to 2 leaves out blades and makes the rest wider, for tufts farther away.
 pub fn tuft(simple: u32) -> FigureMesh {

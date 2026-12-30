@@ -32,7 +32,7 @@ Right-handed, Y up, **-Z forward**, 1 unit = 1 metre, angles in radians, 60 fixe
 ## Start a new game
 
 ```bash
-out/pora new ../my_game --kind platformer   # or fps, or action (third person melee with a knight and three enemies)
+out/pora new ../my_game --kind platformer   # or fps, or action (third person melee with a knight, three enemies and a boss)
                                             # or a finished game to change: acorn-moon (pixel art platformer), dead-orbit (shooter)
 cd ../my_game
 blood test game --guard
@@ -60,7 +60,7 @@ Put **everything that changes** in the struct and give it `@derive(std.Json)` an
 ./out/game check  --script "D*60 Space A*30"               # same input = same game; a save holds everything
 ./out/game run    --script "D*40" --save a.json            # go on later with --load a.json
 ./out/game play                                            # a window; Escape closes it
-./out/game play   --frames 60                              # draws without showing: a test without a person
+./out/game play   --frames 60                              # draws without showing: a test without a person; `frame_ms` tells the average and slowest frame
 ```
 
 **Work on the running game through MCP.** `.mcp.json` in the project starts `./out/game mcp` (build once first). The loop: `game_state`, `game_play` with a script, `game_look`, edit `game/game.blood`, `game_reload`. A reload takes a second or two and keeps the state; fields you add start as in a new game. `game_set_state` puts you straight into a situation, `game_save` and `game_load` bring you back to it. Compiler errors, crashes and endless loops come back as answers and leave the game as it was. Ask the user to run `./out/game live`: a window on the same game, where they can play while you change it.
@@ -95,6 +95,8 @@ Flat shapes are drawn over the 3D picture, each one over those before it, so dra
 ```text
 s.picture(HERO, COLORS, .World { at: pos }, 1.0f32, pora_game.AS_DRAWN)      // pixel art, 1 m high, centred on pos
 s.panel(.Screen { x: 92.0f32, y: 44.0f32 }, 136.0f32, 48.0f32, 12.0f32, [0.0f32; 3], 0.45f32)  // width, height, corner radius, color, opacity
+s.gauge(.Screen { x: 92.0f32, y: 80.0f32 }, 136.0f32, 14.0f32, g.life / 10.0f32, pora_game.rgb(0xd82020))  // a bar for life or energy: width, height, how full (0 to 1), color
+s.font = .Carved                                            // smooth stone capitals, sharp at every size; without this line text is pixel art
 s.text("COINS 3", .Screen { x: 24.0f32, y: 44.0f32 }, 21.0f32, .Left, pora_game.WHITE)
 ```
 
@@ -112,6 +114,7 @@ A place needs things in it. They are sculpted with code like characters, and the
 s.prop("statue", pora_actor.statue, pos, pora_math.Quat.from_yaw(1.2f32), 1.0f32, pora_game.WHITE)  // also rubble, bones, brazier, dead_tree
 fn blood() -> pora_actor.Figure { pora_actor.splash([0.026f32, 0.001f32, 0.0008f32]) }              // flat and shiny: blood, oil; let one grow under a body
 s.grass(pos, 0.3f32, [0.24f32, 0.23f32, 0.09f32], time)                                            // one tuft 0.3 m high; set hundreds
+fn runner() -> pora_actor.Figure { pora_actor.carpet([0.085f32, 0.008f32, 0.008f32], [0.16f32, 0.085f32, 0.022f32]) }  // worn, 1.9 by 3 m, lay them end to end along Z
 fn flag() -> pora_actor.Figure { pora_actor.banner([0.13f32, 0.012f32, 0.01f32]) }                 // hangs down from pos
 ```
 
@@ -135,7 +138,7 @@ A `pora_actor.Actor` in the state is a body that moves like a recorded person. Y
 ```text
 let hero = pora_actor.Actor.new(pos)              // .style = .Free .Armed .Crouched .Zombie .Heavy; .height in metres
 g.hero.step(want, .None)                          // each step; want is a velocity, .Some(yaw) looks somewhere else
-g.hero.play(.Slash)                               // a whole body move; play_upper(.Block) lets the legs walk on
+g.hero.play(.Slash)                               // a whole body move, its steps move `pos`; play_upper(.Block) lets the legs walk on
 if g.hero.landed { }                              // true in the one step in which the strike hits
 g.hero.busy(), g.hero.doing(.Roll), g.hero.forward(), g.hero.joint(.Head), g.hero.on(.RHand, off)
 s.actor(g.hero, "knight", pora_actor.knight, g.flash)   // in draw; flash 0 to 1 after a hit
@@ -147,7 +150,9 @@ s.actor(g.hero, "knight", pora_actor.knight, g.flash)   // in draw; flash 0 to 1
 - A figure is layers from the skin outwards: `f.body(build, Paint.skin(c))`, `f.head(..)`, then `f.layer(Paint.metal(c), .Stiff, 0.004f32)` and shapes: `ball`, `limb`, `slab`, `ring`, `blade`, `cover(joints, grow)` for clothes over the body; `cutting = true` takes away. Left shapes appear on the right too unless `one_side`.
 - Building one takes 0.1 to 0.4 s, so call `s.figure("ghoul", pora_actor.ghoul)` in every `draw` for all that may appear later. At most 70 figures in a game, props included, and about 180 characters at once.
 - Look at each new figure from the front, the side and behind, and in motion, before you call it done.
-- The `action` starter shows a full fight: strikes in a row, blocking, rolling, waves, blood that stays, and a third person camera that swings up over walls and foes instead of losing the hero. Copy its `move_camera` for any game seen from behind.
+- Foes that walk around walls: `let ground = pora_game.Ground.new(middle, half_m, 0.5f32)`, `ground.close_round(pillar, radius)` and `ground.close_box(center, size, yaw, room)` (add the walker's width), then once per step `let ways = ground.ways_to(hero)` and for each foe `ways.dir(ground, foe)`: the direction to walk, zero when there is no way. For rooms joined by doors start with `ground.close_all()` and open the floors with `ground.open_box(...)` and `ground.open_round(...)`.
+- Call `s.figure(name, build)` for everything the game can ever show in the first picture, also for things that appear later. A shape built in the middle of a fight stops the game for about 40 ms. Test it: `s.meshes_version` must not change after the first picture.
+- The `action` starter shows a full fight: strikes in a row, blocking, rolling, waves, a boss, skills, loot (these three in its `powers.blood`), a gate that opens into a second area (`place.blood`), blood that stays, and a third person camera that swings up over walls and foes instead of losing the hero. Copy its `move_camera` for any game seen from behind.
 - The recordings are free to use with credit: a published game must show the line in `engine/pora_actor/MOTION_CREDITS.md`.
 
 Physics is a `pora_game.World` in the game's struct, so saves, replays and the browser get it for free:

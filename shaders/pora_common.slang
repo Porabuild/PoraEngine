@@ -732,6 +732,33 @@ float lamp_depth(float ahead, float radius) {
     return far * (ahead - LAMP_NEAR) / ((far - LAMP_NEAR) * ((abs(ahead) > 1e-6) ? ahead : 1e-6));
 }
 
+// Back from `lamp_depth` to metres, and from a place in a tile to the direction with length 1 along the side
+float lamp_ahead(float z, float radius) {
+    float far = max(radius, 0.1);
+    return far * LAMP_NEAR / max(far - z * (far - LAMP_NEAR), 1e-6);
+}
+
+float3 lamp_ray(float2 across, uint side) {
+    float ahead = ((side & 1u) == 0u) ? 1.0 : -1.0;
+    return (side < 2u) ? float3(ahead, across.x, across.y) : ((side < 4u) ? float3(across.y, ahead, across.x) : float3(across.x, across.y, ahead));
+}
+
+// A color in two numbers of 16 bits: the sum of its parts, and 45 steps of red and blue in it, exact in a half float.
+// The rounding differs between the pixels `at` of a 4x4 pattern, so that their mean has no steps.
+float2 pack_bounce(float3 c, uint2 at) {
+    uint cell = (at.x & 3u) + (at.y & 3u) * 4u;
+    float up = ((float)((cell * 7u + (at.y & 3u) * 2u) & 15u) + 0.5) / 16.0;
+    float all = c.x + c.y + c.z;
+    if (all <= 1e-5) return float2(0.0, 0.0);
+    return float2(all, floor(c.x / all * 43.999 + up) * 45.0 + floor(c.z / all * 43.999 + 1.0 - up));
+}
+
+float3 unpack_bounce(float2 v) {
+    float red = floor(v.y / 45.0);
+    float blue = v.y - red * 45.0;
+    return float3(red, max(44.0 - red - blue, 0.0), blue) * (v.x / 44.0);
+}
+
 // Follows the Khronos PBR Neutral tone mapper: colors below 0.76 stay as they are and brighter ones roll off to
 // white. Its toe is left out, because it makes up for a reflection that the flat lighting does not add.
 float3 true_color_srgb(float3 hdr_linear) {

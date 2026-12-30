@@ -6,7 +6,8 @@ struct FlatQuadGpu {
     float4 center_half; // centre and half size in pixels, Y down
     float4 turn_round;  // cosine and sine of the turn, corner radius in pixels, 0
     float4 color;       // sRGB and opacity
-    uint4 art;          // first pixel in `art_pixels`, width, height (0 = plain color), 1 = mirrored
+    uint4 art;          // first pixel in `art_pixels`, width, height (0 = plain color), 1 = mirrored, 4 = a smooth letter
+    // (`packages/pora_game/carved.blood`): the opacity of its pixels is the distance to its edge, 0.5 at the edge
     // With 2 in the last number it is an effect: the first three fields hold its corners a, b, c and, in their last
     // values, d. `art` is then color and shine (4 x 8 bits), opacity (8 bits) and softness in mm (16) - of
     // a sheet the opacity at its four corners -, time,
@@ -93,17 +94,27 @@ float4 effect_color(FlatOut inp, FlatQuadGpu q) {
         float n = body_noise(float3(at * 1.6, time * 0.35)).w * 0.6 + body_noise(float3(at * 3.7 + 5.2, time * 0.6)).w * 0.4;
         a *= smoothstep(0.0, 0.75, d * (0.35 + n * 1.1) - 0.10);
     } else if (kind == 3u) {
+        // `at.x` is the width of the quad, which is as wide as high. Candles are small and burn calmly.
+        float high = length(float3(q.center_half.w, q.turn_round.w, q.color.w) - q.center_half.xyz);
+        float wild = smoothstep(0.12, 0.45, high);
         float y = at.y * 0.5 + 0.5;
-        float sway = body_noise(float3(1.3, y * 1.6 - time * 1.7, time * 0.9)).w - 0.5;
-        float2 p = float2(at.x + sway * y * 0.75, y);
-        float n = body_noise(float3(p.x * 3.4, y * 3.0 - time * 3.4, time * 1.3)).w * 0.62 + body_noise(float3(p.x * 7.5, y * 6.5 - time * 5.6, time * 2.1)).w * 0.38;
-        // A drop: wide near the foot and thin at the top
-        float wide = 0.46 * pow(saturate(1.0 - y), 0.62) * smoothstep(-0.05, 0.16, y);
+        // Slow bends of the whole fire, then quick ones that tear its edge
+        float bend = body_noise(float3(1.3, y * 1.5 - time * 1.6, time * 0.7)).w - 0.5;
+        float curl = body_noise(float3(at.x * 2.6 + 4.1, y * 3.2 - time * 2.9, time * 0.9)).w - 0.5;
+        float2 p = float2(at.x + bend * y * lerp(0.35, 0.80, wild) + curl * lerp(0.10, 0.62, wild) * smoothstep(0.0, 0.5, y), y);
+        // Tongues: high ridges of noise that stand upright and run upwards
+        float r1 = 1.0 - abs(body_noise(float3(p.x * 4.2, y * 1.5 - time * 2.3, time * 0.8)).w * 2.0 - 1.0);
+        float r2 = 1.0 - abs(body_noise(float3(p.x * 9.0 + 7.7, y * 3.6 - time * 4.4, time * 1.4)).w * 2.0 - 1.0);
+        float tongue = r1 * 0.68 + r2 * 0.32;
+        float wide = lerp(0.36, 0.60, wild) * pow(saturate(1.0 - y), lerp(0.62, 0.80, wild)) * smoothstep(-0.06, 0.16, y);
         float body = 1.0 - abs(p.x) / max(wide, 1e-3);
-        float heat = saturate(body * 1.25 - (1.0 - n) * (0.35 + 1.35 * y) + 0.25);
+        float eaten = (1.0 - tongue) * lerp(0.35 + 0.9 * y, 0.45 + 1.9 * y, wild);
+        float heat = saturate(body * 1.25 - eaten + lerp(0.25, 0.30, wild) * (1.0 - y * 0.5));
+        // Hot at the foot and inside, red and thin at the tips
         float3 core = (((uint)u.svt_params.w & PORA_FLAG_RC_GI_AO) != 0u) ? float3(1.0, 0.86, 0.48) : float3(1.0, 0.95, 0.75);
-        color = lerp(color * 0.75, lerp(color, core, 0.75), smoothstep(0.30, 0.95, heat));
-        a *= smoothstep(0.02, 0.40, heat);
+        float glow = smoothstep(0.25, 0.95, heat) * lerp(1.0, saturate(1.25 - y * 0.95), wild);
+        color = lerp(color * float3(0.80, 0.55, 0.45), lerp(color, core, 0.75), glow);
+        a *= smoothstep(0.02, lerp(0.40, 0.55, wild), heat);
     }
     float seen = saturate((far_of(scene_depth.Load(int3(int2(inp.pos.xy), 0))) - inp.far) / max(soft, 0.001) + ((kind == 0u) ? 1.0 : 0.0));
     // It fades out before the eye goes through it
@@ -126,6 +137,18 @@ float4 flat_fs(FlatOut inp) : SV_Target {
         float2 per_pixel = size / max(inp.half_size * 2.0, float2(1e-3, 1e-3));
         float2 at = (inp.local + inp.half_size) * per_pixel;
         if ((q.art.w & 1u) != 0u) at.x = size.x - at.x;
+        if ((q.art.w & 4u) != 0u) {
+            float2 lp = at - 0.5;
+            int2 li = int2(floor(lp));
+            float2 lf = lp - floor(lp);
+            float edge = lerp(lerp(art_pixel(q.art, li).a, art_pixel(q.art, li + int2(1, 0)).a, lf.x), lerp(art_pixel(q.art, li + int2(0, 1)).a, art_pixel(q.art, li + int2(1, 1)).a, lf.x), lf.y);
+            // 6 pixels of the picture on both sides of the edge, turned into pixels of the screen
+            float inside = (edge - 0.5) * 12.0 / max(per_pixel.x, 1e-3);
+            float ink = saturate(inside + 0.5);
+            // A dark edge around it, at most as wide as the picture keeps distances
+            float shade = saturate(edge * 2.4 - 0.2) * 0.62;
+            return float4(q.color.rgb * ink, ink + shade * (1.0 - ink)) * q.color.a;
+        }
         // Hard pixel edges, softened over one screen pixel
         float2 p = at - 0.5;
         int2 i = int2(floor(p));

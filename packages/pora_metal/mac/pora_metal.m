@@ -652,7 +652,7 @@ typedef struct {
     id<MTLRenderPipelineState> mesh_smooth_pso[2];
     // Rich lighting of new games: into the HDR picture
     id<MTLRenderPipelineState> mesh_rich_pso, flat_hdr_pso, lamp_pso;
-    id<MTLComputePipelineState> occlusion_pso, occlusion_blur_pso;
+    id<MTLComputePipelineState> bounce_pso, occlusion_pso, occlusion_blur_pso;
     id<MTLRenderPipelineState> particle_hdr_pso;
     id<MTLRenderPipelineState> post_rgba_pso;
     id<MTLRenderPipelineState> post_bgra_pso;
@@ -763,6 +763,7 @@ typedef struct {
     PoraLampDrawGpu *lamp_draws;
     PoraDrawInstance *lamp_insts;
     size_t lamp_draw_count, lamp_draw_cap, lamp_inst_count, lamp_inst_cap;
+    id<MTLBuffer> bounce_buf;       // 16 points for each lamp tile that shine back, `BouncePoint` in `scene_rich.slang`
     id<MTLTexture> rich_shadow_tex; // the sun's shadows and below them those of lamps, made on first use
     id<MTLBuffer> flat_art_buf;
     size_t flat_art_count;
@@ -1315,6 +1316,7 @@ static PoraMetalCtx *get_ctx(void) {
     lampDesc.vertexDescriptor = vd;
     lampDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     ctx.lamp_pso = build_render_pso(&ctx, lampDesc, &archive_dirty);
+    ctx.bounce_pso = build_compute_pso(&ctx, lib_rich, @"bounce_points_cs", &archive_dirty);
     ctx.occlusion_pso = build_compute_pso(&ctx, lib_rich, @"occlusion_cs", &archive_dirty);
     ctx.occlusion_blur_pso = build_compute_pso(&ctx, lib_rich, @"occlusion_blur_cs", &archive_dirty);
 
@@ -1364,7 +1366,7 @@ static PoraMetalCtx *get_ctx(void) {
         && ctx.nanite_hw_vis_pso && ctx.nanite_sw_clear_pso
         && ctx.nanite_sw_depth_pso && ctx.nanite_sw_vis_pso && ctx.nanite_vis_merge_pso
         && ctx.nanite_shade_pso && ctx.nanite_tsr_pso
-        && ctx.mesh_rich_pso && ctx.flat_hdr_pso && ctx.lamp_pso && ctx.occlusion_pso && ctx.occlusion_blur_pso;
+        && ctx.mesh_rich_pso && ctx.flat_hdr_pso && ctx.lamp_pso && ctx.bounce_pso && ctx.occlusion_pso && ctx.occlusion_blur_pso;
     if (!all_pipelines_ready) {
         pora_gpu_error_set("a GPU pipeline from %s failed to build", shader_dir_c);
         return NULL;
@@ -2407,6 +2409,8 @@ static int encode_wave5_frame(
             rs.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             ctx->rich_shadow_tex = [ctx->device newTextureWithDescriptor:rs];
             if (!ctx->rich_shadow_tex) return -8;
+            ctx->bounce_buf = [ctx->device newBufferWithLength:PORA_LAMP_TILES * 16u * 48u options:MTLResourceStorageModePrivate];
+            if (!ctx->bounce_buf) return -8;
         }
         active_vsm_tex = ctx->rich_shadow_tex;
         size_t bytes = ctx->lamp_inst_count * sizeof(PoraDrawInstance);
@@ -2714,12 +2718,19 @@ static int encode_wave5_frame(
         if (is_rich) {
             // How open the surroundings of each point are, then without its 4x4 pattern
             id<MTLTexture> steps[2][2] = {{ts->gi_ao_raw_tex, ctx->fallback_black_tex}, {ts->gi_ao_merged_tex, ts->gi_ao_raw_tex}};
+            [ce setComputePipelineState:ctx->bounce_pso];
+            [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+            [ce setBuffer:slot->light_buf offset:0 atIndex:2];
+            [ce setTexture:active_vsm_tex atIndex:6];
+            [ce setBuffer:ctx->bounce_buf offset:0 atIndex:7];
+            [ce dispatchThreadgroups:MTLSizeMake(1, PORA_LAMP_TILES, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
             for (uint32_t k = 0; k < 2u; k++) {
                 [ce setComputePipelineState:(k == 0u ? ctx->occlusion_pso : ctx->occlusion_blur_pso)];
                 [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
                 [ce setTexture:steps[k][0] atIndex:0];
                 [ce setTexture:active_depth_tex atIndex:3];
                 [ce setTexture:steps[k][1] atIndex:4];
+                [ce setBuffer:ctx->bounce_buf offset:0 atIndex:8];
                 [ce dispatchThreadgroups:MTLSizeMake((ts->gi_ao_raw_tex.width + 7u) / 8u, (ts->gi_ao_raw_tex.height + 7u) / 8u, 1)
                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             }

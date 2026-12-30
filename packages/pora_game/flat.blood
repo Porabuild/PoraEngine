@@ -64,6 +64,18 @@ struct FlatItem {
 @derive(Copy)
 struct ArtSlot { key: u64, first: u32, w: u32, h: u32 }
 
+/// The `key` of smooth letters; drawings have hashes
+const LETTER: u64 = 1u64
+
+/// How `Scene.text` looks
+@derive(Copy, Eq)
+pub enum Font {
+    /// Square pixels, for pixel art
+    Pixel
+    /// Smooth capitals as if cut into stone, sharp at every size, with a dark edge that keeps them readable
+    Carved
+}
+
 const NO_ART: ArtSlot = ArtSlot { key: 0u64, first: 0u32, w: 0u32, h: 0u32 }
 
 /// All art of a game as one list of pixels. It only grows, so a new length means new content.
@@ -73,10 +85,12 @@ struct ArtStore {
     /// What is wrong with each slot
     mistakes: Vec<str>
     glyph_widths: Vec<u32>
+    /// Where each smooth letter starts, empty until a game uses them
+    carved: Vec<u32>
 }
 
 fn ArtStore.new() -> ArtStore {
-    let a = ArtStore { pixels: Vec.new<u32>(), slots: Vec.new<ArtSlot>(), mistakes: Vec.new<str>(), glyph_widths: Vec.new<u32>() }
+    let a = ArtStore { pixels: Vec.new<u32>(), slots: Vec.new<ArtSlot>(), mistakes: Vec.new<str>(), glyph_widths: Vec.new<u32>(), carved: Vec.new<u32>() }
     for c in 0u64..FONT_5X7.len() {
         let width: u32 = 0u32
         for i in 0u64..GLYPH_W * GLYPH_H {
@@ -187,8 +201,27 @@ pub fn Scene.panel(mut s: Scene, place: Place, width: f32, height: f32, round: f
     })
 }
 
-/// Width of one line of text when capitals are `height` high.
+/// Draws a bar for life, energy or loading: `part` of it (0 to 1) is filled from the left with `color`, on a dark plate.
+pub fn Scene.gauge(mut s: Scene, place: Place, width: f32, height: f32, part: f32, color: [f32; 3]) {
+    let rim = height * 0.2f32
+    s.panel(place, width, height, rim, [0.012f32, 0.01f32, 0.01f32], 0.8f32)
+    let (room, k) = (width - rim * 2.0f32, std.f32.clamp(part, 0.0f32, 1.0f32))
+    if k <= 0.0f32 { return }
+    let look = AS_DRAWN
+    look.tint = color
+    s.add_flat(FlatItem {
+        place, off_x: room * (k - 1.0f32) * 0.5f32, off_y: 0.0f32, half_w: room * k * 0.5f32, half_h: height * 0.5f32 - rim,
+        round: std.f32.min(rim * 0.5f32, room * k * 0.5f32), look, art: NO_ART,
+    })
+}
+
+/// Width of one line of text when capitals are `height` high, in the font that is set.
 pub fn Scene.text_width(s: Scene, text: str, height: f32) -> f32 {
+    if s.font == .Carved {
+        let w = 0.0f32
+        for i in 0u64..text.len() { let (letter, size) = carved_of(text.byte(i)); w += carved_width(letter) * size }
+        return w * height / 100.0f32
+    }
     let w: u32 = 0u32
     for i in 0u64..text.len() { w += s.art.glyph_widths[glyph_of(text.byte(i))] + 1u32 }
     if w == 0u32 { 0.0f32 } else { (w - 1u32).to_f32() * height / GLYPH_H.to_f32() }
@@ -197,14 +230,33 @@ pub fn Scene.text_width(s: Scene, text: str, height: f32) -> f32 {
 /// Index in the font, that of '?' (31) for what the font lacks
 priv fn glyph_of(ch: u8) -> u64 { if ch >= 32u8 && ch < 127u8 { (ch - 32u8).to_u64() } else { 31u64 } }
 
-/// Writes one line in the built-in pixel font, letters `height` high, with `place` in the middle of that height. The
-/// font has printable ASCII; anything else shows as '?'.
+/// Writes one line in the built-in font that `Scene.font` names, capitals `height` high, with `place` in the middle of that
+/// height. The fonts have printable ASCII; anything else shows as '?'.
 pub fn Scene.text(mut s: Scene, text: str, place: Place, height: f32, align: Align, color: [f32; 3]) {
     let px = height / GLYPH_H.to_f32()
     let width = s.text_width(text, height)
     let look = AS_DRAWN
     look.tint = color
     let x = match align { .Left => 0.0f32, .Center => -width * 0.5f32, .Right => -width }
+    if s.font == .Carved {
+        if s.art.carved.len() == 0u64 { s.art.carved = carve(mut s.art.pixels) }
+        for i in 0u64..text.len() {
+            let (letter, size) = carved_of(text.byte(i))
+            let k = height * size / CARVED_CAP
+            let columns = carved_columns(letter)
+            if letter != 0u64 {
+                // The picture has more room below the letter than above it
+                let up = (CARVED_ROWS.to_f32() * 0.5f32 - CARVED_BELOW.to_f32()) * k - height * 0.5f32
+                s.add_flat(FlatItem {
+                    place, off_x: x + (columns.to_f32() * 0.5f32 - CARVED_LEFT.to_f32()) * k, off_y: up, half_w: columns.to_f32() * 0.5f32 * k,
+                    half_h: CARVED_ROWS.to_f32() * 0.5f32 * k, round: 0.0f32, look,
+                    art: ArtSlot { key: LETTER, first: s.art.carved[letter], w: columns, h: CARVED_ROWS },
+                })
+            }
+            x += carved_width(letter) * size * height / 100.0f32
+        }
+        return
+    }
     for i in 0u64..text.len() {
         let g = glyph_of(text.byte(i))
         let w = s.art.glyph_widths[g].to_f32()
@@ -245,7 +297,7 @@ fn Scene.finish_flat(mut s: Scene, vp: pora_math.Mat4, width: f32, height: f32) 
                 it.round * k, 0.0f32,
             ]),
             color: std.simd.f32x4.from_array([to_srgb(l.tint[0]), to_srgb(l.tint[1]), to_srgb(l.tint[2]), std.f32.clamp(l.opacity, 0.0f32, 1.0f32)]),
-            art_first: it.art.first, art_w: it.art.w, art_h: it.art.h, mirrored: if l.mirrored { 1u32 } else { 0u32 },
+            art_first: it.art.first, art_w: it.art.w, art_h: it.art.h, mirrored: if it.art.key == LETTER { 4u32 } else if l.mirrored { 1u32 } else { 0u32 },
         })
     }
 }

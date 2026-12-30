@@ -169,3 +169,45 @@ test "a strike lands once, a roll moves the body and the dead stay down" {
     for i in 0u64..600u64 { a.step(pora_math.Vec3.new(0.0f32, 0.0f32, -3.0f32), .None) }
     assert a.doing(.Die) && a.placed().pos[0].y < 0.5f32
 }
+
+/// How far the hips get from the place of the character during a move, how far its feet slide over the ground and how
+/// deep they sink into it, in metres.
+priv fn strays(m: Move) -> (f32, f32, f32) {
+    let a = Actor.new(pora_math.VEC3_ZERO)
+    a.play(m)
+    let (away, slide, deep) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0u32..200u32 {
+        let old = a.clone()
+        a.step(pora_math.VEC3_ZERO, .None)
+        away = std.f32.max(away, a.joint(.Hips).dist_xz(a.pos))
+        for toe in [Joint.LToe, Joint.RToe] {
+            let (was, is) = (old.joint(toe), a.joint(toe))
+            if was.y < 0.04f32 && is.y < 0.04f32 { slide += is.dist_xz(was) }
+            deep = std.f32.max(deep, -is.y)
+        }
+    }
+    (away, slide, deep)
+}
+
+/// Otherwise the body leaves the place the game knows, walks through walls, and slides back when the move ends.
+test "the place of a character stays under its body in every move" {
+    for m in [Move.Slash, Move.Backslash, Move.Overhead, Move.Lunge, Move.HeavySlash, Move.Block, Move.ShieldBash, Move.Jab, Move.Punch, Move.Hook, Move.Claw, Move.Throw,
+        Move.Cast, Move.Roll, Move.Flinch, Move.FlinchHead, Move.Knockback, Move.GetUp, Move.Die, Move.Land, Move.Shoot, Move.Reload, Move.Use, Move.PickUp, Move.Drink] {
+        let (away, _, deep) = strays(m)
+        assert away < 0.25f32 && deep < 0.025f32
+    }
+    // The steps of a swing are real steps: before they moved the character, its feet slid 7.2 m in the third swing
+    for m in [Move.Slash, Move.Backslash, Move.Overhead] { let (_, slide, _) = strays(m); assert slide < 2.7f32 }
+}
+
+test "a strike takes the speed along that the character came with" {
+    let a = Actor.new(pora_math.VEC3_ZERO)
+    let ahead = pora_math.Vec3.new(0.0f32, 0.0f32, -4.0f32)
+    for i in 0u64..90u64 { a.step(ahead, .None) }
+    a.play(.Slash)
+    for i in 0u64..12u64 {
+        let old = a.vel
+        a.step(ahead, .None)
+        assert a.vel.sub(old).len() < 0.9f32
+    }
+}

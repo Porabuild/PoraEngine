@@ -119,8 +119,10 @@ function createRichLight(device, code, { uniformBuf, lightBuf, bonePaletteBuf, m
     primitive: { topology: "triangle-list", cullMode: "none" },
     depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less-equal" },
   });
-  const [openPso, blurPso] = ["occlusion_cs", "occlusion_blur_cs"].map((entryPoint) => device.createComputePipeline({ layout: "auto", compute: { module, entryPoint } }));
-  let instances = null, lampGroup = null, draws = new Uint32Array(0), openGroup = null, blurGroup = null, size = [0, 0];
+  const [bouncePso, openPso, blurPso] = ["bounce_points_cs", "occlusion_cs", "occlusion_blur_cs"].map((entryPoint) => device.createComputePipeline({ layout: "auto", compute: { module, entryPoint } }));
+  let instances = null, lampGroup = null, draws = new Uint32Array(0), bounceGroup = null, openGroup = null, blurGroup = null, size = [0, 0];
+  // 16 points for each lamp tile that shine back, `BouncePoint` in `scene_rich.slang`
+  const bounceBuf = device.createBuffer({ size: LAMP_COLS * LAMP_ROWS * 16 * 48, usage: GPUBufferUsage.STORAGE });
   const buffers = (list) => list.map(([binding, buffer]) => ({ binding, resource: { buffer } }));
   return {
     /** `lamp_draws` and `lamp_instances` of a `pora_game.Scene` */
@@ -148,14 +150,18 @@ function createRichLight(device, code, { uniformBuf, lightBuf, bonePaletteBuf, m
         pass.drawIndexed(range.count, count, range.first, 0, first);
       }
     },
-    resize(depth, raw, out) {
+    resize(depth, raw, out, shadows) {
       size = [Math.ceil(raw.width / 8), Math.ceil(raw.height / 8)];
-      const views = (pso, list) => device.createBindGroup({ layout: pso.getBindGroupLayout(0), entries: list.map(([binding, t]) => ({ binding, resource: t === uniformBuf ? { buffer: t } : t.createView() })) });
-      openGroup = views(openPso, [[0, uniformBuf], [3, depth], [5, raw]]);
+      const views = (pso, list) => device.createBindGroup({ layout: pso.getBindGroupLayout(0), entries: list.map(([binding, t]) => ({ binding, resource: t === uniformBuf || t === lightBuf || t === bounceBuf ? { buffer: t } : t.createView() })) });
+      bounceGroup = views(bouncePso, [[0, uniformBuf], [2, lightBuf], [6, shadows], [7, bounceBuf]]);
+      openGroup = views(openPso, [[0, uniformBuf], [3, depth], [5, raw], [8, bounceBuf]]);
       blurGroup = views(blurPso, [[4, raw], [5, out]]);
     },
     findOpen(enc) {
       const pass = enc.beginComputePass();
+      pass.setPipeline(bouncePso);
+      pass.setBindGroup(0, bounceGroup);
+      pass.dispatchWorkgroups(1, LAMP_COLS * LAMP_ROWS, 1);
       for (const [pso, group] of [[openPso, openGroup], [blurPso, blurGroup]]) {
         pass.setPipeline(pso);
         pass.setBindGroup(0, group);
@@ -1052,7 +1058,7 @@ export async function createRenderBackend(device, canvasFormat, meshPool, svtAtl
             size: [hw, hh], format: hdrFormat,
             usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
           });
-          rich?.resize(sceneDepthTex, giAoRawTex, giAoMergedTex);
+          rich?.resize(sceneDepthTex, giAoRawTex, giAoMergedTex, vsmAtlasTex);
           if (hasRtSdfPass) {
             rtShadowReflTex = device.createTexture({
               size: [Math.max(1, (w + 1) >> 1), Math.max(1, (h + 1) >> 1)],

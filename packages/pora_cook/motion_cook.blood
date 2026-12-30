@@ -9,7 +9,7 @@ priv enum Travel {
     Treadmill
     /// Stays where it is
     Stays
-    /// Moves without turning, like a roll
+    /// Moves without turning, like a roll or the steps of a sword swing. The ground point stays under the hips
     Moves
     /// Walks and turns freely
     Roams
@@ -43,25 +43,25 @@ priv const RECIPE: [Wanted; 42] = [
     Wanted { name: "ZombieRoam", style: .Zombie, file: "Zombie_TR1.bvh", parts: "380 1100", travel: .Roams, loops: false, moments: .None },
     Wanted { name: "HeavyIdle", style: .Heavy, file: "Heavyset_ID.bvh", parts: "700 940", travel: .Stays, loops: false, moments: .None },
     Wanted { name: "HeavyRoam", style: .Heavy, file: "Heavyset_TR1.bvh", parts: "820 1960", travel: .Roams, loops: false, moments: .None },
-    Wanted { name: "Slash", style: .Action, file: UAL2, parts: "Sword_Regular_A+Sword_Regular_A_Rec", travel: .Stays, loops: false, moments: .None },
-    Wanted { name: "Backslash", style: .Action, file: UAL2, parts: "Sword_Regular_B+Sword_Regular_B_Rec", travel: .Stays, loops: false, moments: .None },
-    Wanted { name: "Overhead", style: .Action, file: UAL2, parts: "Sword_Regular_C", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Slash", style: .Action, file: UAL2, parts: "Sword_Regular_A+Sword_Regular_A_Rec", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Backslash", style: .Action, file: UAL2, parts: "Sword_Regular_B+Sword_Regular_B_Rec", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Overhead", style: .Action, file: UAL2, parts: "Sword_Regular_C", travel: .Moves, loops: false, moments: .None },
     Wanted { name: "Lunge", style: .Action, file: UAL2, parts: "Sword_Dash_RM", travel: .Moves, loops: false, moments: .None },
     Wanted { name: "HeavySlash", style: .Action, file: UAL1, parts: "Sword_Attack_RM", travel: .Moves, loops: false, moments: .None },
-    Wanted { name: "Block", style: .Action, file: UAL2, parts: "Sword_Block", travel: .Stays, loops: false, moments: .Some((4u64, 20u64)) },
-    Wanted { name: "ShieldBash", style: .Action, file: UAL2, parts: "Shield_OneShot", travel: .Stays, loops: false, moments: .None },
-    Wanted { name: "Jab", style: .Action, file: UAL1, parts: "Punch_Jab", travel: .Stays, loops: false, moments: .None },
-    Wanted { name: "Punch", style: .Action, file: UAL1, parts: "Punch_Cross", travel: .Stays, loops: false, moments: .None },
-    Wanted { name: "Hook", style: .Action, file: UAL2, parts: "Melee_Hook+Melee_Hook_Rec", travel: .Stays, loops: false, moments: .None },
-    Wanted { name: "Claw", style: .Action, file: UAL2, parts: "Zombie_Scratch", travel: .Stays, loops: false, moments: .None },
-    Wanted { name: "Throw", style: .Action, file: UAL2, parts: "OverhandThrow", travel: .Stays, loops: false, moments: .None },
-    Wanted { name: "Cast", style: .Action, file: UAL1, parts: "Spell_Simple_Enter+Spell_Simple_Shoot+Spell_Simple_Exit", travel: .Stays, loops: false, moments: .Some((20u64, 32u64)) },
+    Wanted { name: "Block", style: .Action, file: UAL2, parts: "Sword_Block", travel: .Moves, loops: false, moments: .Some((4u64, 20u64)) },
+    Wanted { name: "ShieldBash", style: .Action, file: UAL2, parts: "Shield_OneShot", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Jab", style: .Action, file: UAL1, parts: "Punch_Jab", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Punch", style: .Action, file: UAL1, parts: "Punch_Cross", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Hook", style: .Action, file: UAL2, parts: "Melee_Hook+Melee_Hook_Rec", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Claw", style: .Action, file: UAL2, parts: "Zombie_Scratch", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Throw", style: .Action, file: UAL2, parts: "OverhandThrow", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Cast", style: .Action, file: UAL1, parts: "Spell_Simple_Enter+Spell_Simple_Shoot+Spell_Simple_Exit", travel: .Moves, loops: false, moments: .Some((20u64, 32u64)) },
     Wanted { name: "Roll", style: .Action, file: UAL1, parts: "Roll_RM", travel: .Moves, loops: false, moments: .Some((0u64, 27u64)) },
-    Wanted { name: "Flinch", style: .Action, file: UAL1, parts: "Hit_Chest", travel: .Stays, loops: false, moments: .Some((0u64, 7u64)) },
-    Wanted { name: "FlinchHead", style: .Action, file: UAL1, parts: "Hit_Head", travel: .Stays, loops: false, moments: .Some((0u64, 9u64)) },
+    Wanted { name: "Flinch", style: .Action, file: UAL1, parts: "Hit_Chest", travel: .Moves, loops: false, moments: .Some((0u64, 7u64)) },
+    Wanted { name: "FlinchHead", style: .Action, file: UAL1, parts: "Hit_Head", travel: .Moves, loops: false, moments: .Some((0u64, 9u64)) },
     Wanted { name: "Knockback", style: .Action, file: UAL2, parts: "Hit_Knockback_RM", travel: .Moves, loops: false, moments: .Some((0u64, 20u64)) },
-    Wanted { name: "GetUp", style: .Action, file: UAL2, parts: "LayToIdle", travel: .Stays, loops: false, moments: .Some((0u64, 40u64)) },
-    Wanted { name: "Die", style: .Action, file: UAL1, parts: "Death01", travel: .Stays, loops: false, moments: .Some((0u64, 72u64)) },
+    Wanted { name: "GetUp", style: .Action, file: UAL2, parts: "LayToIdle", travel: .Moves, loops: false, moments: .Some((0u64, 40u64)) },
+    Wanted { name: "Die", style: .Action, file: UAL1, parts: "Death01", travel: .Moves, loops: false, moments: .Some((0u64, 72u64)) },
     Wanted { name: "Jump", style: .Action, file: UAL1, parts: "Jump_Start", travel: .Stays, loops: false, moments: .None },
     Wanted { name: "Fall", style: .Action, file: UAL1, parts: "Jump_Loop", travel: .Stays, loops: true, moments: .None },
     Wanted { name: "Land", style: .Action, file: UAL1, parts: "Jump_Land", travel: .Stays, loops: false, moments: .Some((0u64, 12u64)) },
@@ -217,7 +217,7 @@ priv fn ground_path(t: Take, travel: Travel) -> Vec<Ground> {
     for i in 0u64..t.len() {
         out.push(match travel {
             .Treadmill | .Stays => Ground { x: 0.0f32, z: 0.0f32, yaw: 0.0f32 }
-            .Moves => Ground { x: smooth(x, i, 6u64) - x[0], z: smooth(z, i, 6u64) - z[0], yaw: 0.0f32 }
+            .Moves => Ground { x: smooth(x, i, 2u64), z: smooth(z, i, 2u64), yaw: 0.0f32 }
             .Roams => Ground { x: smooth(x, i, 9u64), z: smooth(z, i, 9u64), yaw: smooth(yaw, i, 9u64) }
         })
     }
