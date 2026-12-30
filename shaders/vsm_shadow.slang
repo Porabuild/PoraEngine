@@ -39,18 +39,16 @@ VsmVSOut vsm_depth_vs(VsmVertexIn v, uint vid : SV_VertexID, uint iid : SV_Insta
         apply_skin_4bones(local_pos, local_norm, sw.weights, b0, b1, b2, b3, local_pos, local_norm);
     }
 
-    float yaw = inst.pos_yaw.w;
-    float s = sin(yaw);
-    float c = cos(yaw);
+    InstanceTurn turn = instance_turn(inst.pos_yaw.w, inst.metal_emit_flash.w);
     float3 scaled = local_pos * inst.scale_mesh.xyz;
-    float3 rpos = float3(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
+    float3 rpos = turned(turn, scaled);
     float3 wpos = rpos + inst.pos_yaw.xyz;
 
     float3 inv_s = float3(1.0, 1.0, 1.0) / max(inst.scale_mesh.xyz, float3(1e-4, 1e-4, 1e-4));
     float3 sn_raw = local_norm * inv_s;
     float sn_len = length(sn_raw);
     float3 sn = (sn_len > 1e-5) ? (sn_raw / sn_len) : float3(0.0, 1.0, 0.0);
-    float3 wnorm = normalize(float3(sn.x * c + sn.z * s, sn.y, -sn.x * s + sn.z * c));
+    float3 wnorm = normalize(turned(turn, sn));
     // Subtle normal-offset slope bias eliminates self-shadowing acne on fluted columns & angled faces
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float ndl = saturate(dot(wnorm, sunL));

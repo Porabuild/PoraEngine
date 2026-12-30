@@ -1,0 +1,285 @@
+/// Ready things to fill a place with, sculpted with the same shapes as characters. Use them as they are, or copy one into
+/// the game and change it. They stand on the origin with all shapes on `.Ground` and look along -Z.
+namespace pora_actor
+
+const OLD_STONE: [f32; 3] = [0.120f32, 0.112f32, 0.100f32]
+const IRON: [f32; 3] = [0.060f32, 0.054f32, 0.050f32]
+const OLD_BONE: [f32; 3] = [0.42f32, 0.35f32, 0.25f32]
+
+/// A mourning figure in a hood, leaning on a sword, 2.6 m high with its foot.
+pub fn statue() -> Figure {
+    let f = Figure.new()
+    let stone = Paint.stone(OLD_STONE)
+    // The foot it stands on
+    f.layer(stone, .Stiff, 0.004f32)
+    f.fine(0.018f32)
+    f.slab(.Ground, v3(0.0f32, 0.09f32, 0.0f32), v3(0.50f32, 0.09f32, 0.50f32), 0.015f32, pora_math.QUAT_IDENTITY)
+    f.slab(.Ground, v3(0.0f32, 0.28f32, 0.0f32), v3(0.41f32, 0.14f32, 0.41f32), 0.015f32, pora_math.QUAT_IDENTITY)
+    f.slab(.Ground, v3(0.0f32, 0.44f32, 0.0f32), v3(0.45f32, 0.04f32, 0.45f32), 0.012f32, pora_math.QUAT_IDENTITY)
+    f.rocky(0.012f32, 0.12f32)
+    // Robe, wide sleeves and hood
+    f.layer(stone, .Stiff, 0.07f32)
+    f.fine(0.012f32)
+    f.limb(.Ground, v3(0.0f32, 0.62f32, 0.02f32), v3(0.0f32, 1.45f32, 0.0f32), 0.30f32, 0.185f32)
+    f.limb(.Ground, v3(-0.17f32, 1.86f32, 0.02f32), v3(0.17f32, 1.86f32, 0.02f32), 0.115f32, 0.115f32)
+    f.ball(.Ground, v3(0.0f32, 1.68f32, 0.0f32), v3(0.215f32, 0.27f32, 0.165f32))
+    for s in [-1.0f32, 1.0f32] {
+        f.limb(.Ground, v3(s * 0.235f32, 1.82f32, 0.02f32), v3(s * 0.285f32, 1.52f32, -0.06f32), 0.085f32, 0.095f32)
+        f.limb(.Ground, v3(s * 0.285f32, 1.52f32, -0.06f32), v3(s * 0.085f32, 1.45f32, -0.29f32), 0.095f32, 0.085f32)
+        f.limb(.Ground, v3(s * 0.24f32, 1.42f32, -0.13f32), v3(s * 0.20f32, 1.14f32, -0.12f32), 0.075f32, 0.035f32)
+    }
+    f.ball(.Ground, v3(0.0f32, 2.10f32, -0.03f32), v3(0.150f32, 0.185f32, 0.175f32))
+    f.limb(.Ground, v3(0.0f32, 2.20f32, 0.03f32), v3(0.0f32, 2.02f32, 0.15f32), 0.11f32, 0.06f32)
+    f.cutting = true
+    f.ball(.Ground, v3(0.0f32, 2.045f32, -0.215f32), v3(0.088f32, 0.125f32, 0.13f32))
+    f.slab(.Ground, v3(0.0f32, 0.36f32, 0.0f32), v3(0.6f32, 0.12f32, 0.6f32), 0.004f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.folds(0.020f32)
+    // A face deep in the hood, hands and sword
+    f.layer(stone, .Stiff, 0.012f32)
+    f.fine(0.008f32)
+    f.ball(.Ground, v3(0.0f32, 2.06f32, -0.095f32), v3(0.066f32, 0.095f32, 0.062f32))
+    f.limb(.Ground, v3(0.0f32, 2.075f32, -0.150f32), v3(0.0f32, 2.040f32, -0.168f32), 0.010f32, 0.015f32)
+    f.limb(.Ground, v3(-0.04f32, 2.09f32, -0.143f32), v3(0.04f32, 2.09f32, -0.143f32), 0.014f32, 0.014f32)
+    for s in [-1.0f32, 1.0f32] {
+        f.ball(.Ground, v3(s * 0.032f32, 1.445f32 + s * 0.022f32, -0.345f32), v3(0.050f32, 0.036f32, 0.050f32))
+        for i in 0u32..4u32 { let y = 1.468f32 - i.to_f32() * 0.019f32 + s * 0.022f32; f.limb(.Ground, v3(s * 0.05f32, y, -0.38f32), v3(-s * 0.025f32, y - 0.004f32, -0.402f32), 0.0115f32, 0.0105f32) }
+    }
+    f.rocky(0.004f32, 0.05f32)
+    f.layer(stone, .Stiff, 0.004f32)
+    f.fine(0.009f32)
+    f.limb(.Ground, v3(0.0f32, 1.32f32, -0.37f32), v3(0.0f32, 1.56f32, -0.37f32), 0.017f32, 0.017f32)
+    f.ball(.Ground, v3(0.0f32, 1.60f32, -0.37f32), v3(0.036f32, 0.034f32, 0.030f32))
+    f.slab(.Ground, v3(0.0f32, 1.315f32, -0.37f32), v3(0.150f32, 0.021f32, 0.024f32), 0.008f32, pora_math.QUAT_IDENTITY)
+    f.blade(.Ground, v3(0.0f32, 1.32f32, -0.37f32), 0.86f32, 0.090f32, 0.040f32, tilt(pora_math.VEC3_RIGHT, -1.5707963f32))
+    f.rocky(0.005f32, 0.07f32)
+    f
+}
+
+/// Broken pieces of a wall, about 1.8 m wide.
+pub fn rubble() -> Figure {
+    let f = Figure.new()
+    let pieces: [[f32; 7]; 9] = [
+        // x, y, z, half sizes, turn
+        [-0.30f32, 0.17f32, 0.05f32, 0.30f32, 0.17f32, 0.21f32, 0.4f32], [0.32f32, 0.13f32, 0.18f32, 0.24f32, 0.13f32, 0.19f32, 1.3f32],
+        [0.02f32, 0.38f32, 0.10f32, 0.22f32, 0.12f32, 0.17f32, 2.2f32], [0.16f32, 0.09f32, -0.38f32, 0.17f32, 0.09f32, 0.13f32, 0.9f32],
+        [-0.62f32, 0.07f32, -0.24f32, 0.12f32, 0.07f32, 0.10f32, 2.7f32], [0.70f32, 0.06f32, -0.14f32, 0.11f32, 0.06f32, 0.08f32, 0.2f32],
+        [-0.12f32, 0.05f32, -0.62f32, 0.08f32, 0.05f32, 0.07f32, 1.8f32], [0.48f32, 0.04f32, -0.60f32, 0.06f32, 0.04f32, 0.05f32, 0.7f32],
+        [-0.78f32, 0.04f32, 0.32f32, 0.07f32, 0.04f32, 0.06f32, 1.1f32],
+    ]
+    for i in 0u64..9u64 {
+        let p = pieces[i]
+        let k = 0.85f32 + 0.05f32 * (i % 5u64).to_f32()
+        f.layer(Paint.stone([OLD_STONE[0] * k, OLD_STONE[1] * k, OLD_STONE[2] * k]), .Stiff, 0.01f32)
+        f.fine(if p[3] > 0.15f32 { 0.017f32 } else { 0.010f32 })
+        f.slab(.Ground, v3(p[0], p[1], p[2]), v3(p[3], p[4], p[5]), 0.02f32, pora_math.Quat.from_yaw(p[6]).mul(tilt(v3(0.8f32, 0.0f32, 0.6f32), if i == 2u64 { 0.45f32 } else { 0.12f32 })))
+        f.rocky(std.f32.min(0.045f32, p[4] * 0.4f32), p[3] * 0.8f32)
+    }
+    f
+}
+
+/// A place on a thing that is turned and has another size
+priv fn spot(at: pora_math.Vec3, turn: pora_math.Quat, size: f32, x: f32, y: f32, z: f32) -> pora_math.Vec3 { at.add(turn.turn(v3(x, y, z).scale(size))) }
+
+priv fn Figure.skull(mut f: Figure, at: pora_math.Vec3, turn: pora_math.Quat, size: f32) {
+    f.ball_turned(.Ground, spot(at, turn, size, 0.0f32, 0.125f32, 0.010f32), v3(0.074f32, 0.078f32, 0.094f32).scale(size), turn)
+    f.ball_turned(.Ground, spot(at, turn, size, 0.0f32, 0.070f32, -0.050f32), v3(0.050f32, 0.050f32, 0.040f32).scale(size), turn)
+    f.limb(.Ground, spot(at, turn, size, -0.040f32, 0.106f32, -0.066f32), spot(at, turn, size, 0.040f32, 0.106f32, -0.066f32), 0.013f32 * size, 0.013f32 * size)
+    f.slab(.Ground, spot(at, turn, size, 0.0f32, 0.026f32, -0.056f32), v3(0.030f32, 0.018f32, 0.026f32).scale(size), 0.010f32 * size, turn)
+    for s in [-1.0f32, 1.0f32] { f.limb(.Ground, spot(at, turn, size, s * 0.052f32, 0.076f32, -0.050f32), spot(at, turn, size, s * 0.064f32, 0.082f32, 0.0f32), 0.009f32 * size, 0.008f32 * size) }
+    f.cutting = true
+    for s in [-1.0f32, 1.0f32] { f.ball_turned(.Ground, spot(at, turn, size, s * 0.027f32, 0.086f32, -0.086f32), v3(0.018f32, 0.017f32, 0.026f32).scale(size), turn) }
+    f.ball_turned(.Ground, spot(at, turn, size, 0.0f32, 0.056f32, -0.092f32), v3(0.009f32, 0.014f32, 0.018f32).scale(size), turn)
+    f.slab(.Ground, spot(at, turn, size, 0.0f32, 0.028f32, -0.082f32), v3(0.026f32, 0.0025f32, 0.014f32).scale(size), 0.001f32, turn)
+    f.cutting = false
+}
+
+/// Skulls and bones on a heap, about 0.9 m wide.
+pub fn bones() -> Figure {
+    let f = Figure.new()
+    let bone = Paint.bone(OLD_BONE)
+    f.layer(bone, .Stiff, 0.006f32)
+    f.fine(0.0075f32)
+    // Long bones with thick ends
+    for i in 0u32..11u32 {
+        let k = i.to_f32()
+        let (sn, cs) = std.f32.sin_cos(k * 2.399f32)
+        let mid = v3(sn * (0.10f32 + 0.026f32 * k), 0.030f32 + 0.045f32 * (i % 3u32).to_f32() * (1.0f32 - k * 0.07f32), cs * (0.10f32 + 0.026f32 * k))
+        let way = pora_math.Quat.from_yaw(k * 1.7f32).turn(v3(0.0f32, 0.12f32 - 0.10f32 * (i % 2u32).to_f32(), 1.0f32)).normalize_or_zero().scale(0.15f32 + 0.015f32 * (i % 4u32).to_f32())
+        f.limb(.Ground, mid.sub(way), mid.add(way), 0.014f32, 0.012f32)
+        for e in [mid.sub(way), mid.add(way)] { f.ball(.Ground, e, v3(0.024f32, 0.020f32, 0.024f32)) }
+    }
+    f.rocky(0.003f32, 0.04f32)
+    f.layer(bone, .Stiff, 0.006f32)
+    f.fine(0.006f32)
+    f.skull(v3(0.02f32, 0.075f32, -0.03f32), pora_math.Quat.from_yaw(0.3f32).mul(tilt(pora_math.VEC3_RIGHT, 0.18f32)), 1.0f32)
+    f.skull(v3(-0.24f32, 0.0f32, -0.17f32), pora_math.Quat.from_yaw(1.0f32).mul(tilt(pora_math.VEC3_FORWARD, 0.35f32)), 1.0f32)
+    f.skull(v3(0.27f32, 0.02f32, 0.09f32), pora_math.Quat.from_yaw(-1.2f32).mul(tilt(pora_math.VEC3_FORWARD, -0.5f32)), 0.95f32)
+    f.rocky(0.002f32, 0.03f32)
+    f
+}
+
+/// A splash of something wet, about 1 m across and flat on the ground: blood, oil, slime. Being shiny, it shows the light.
+/// Set many small ones with other turns, or let one grow under a body.
+pub fn splash(color: [f32; 3]) -> Figure {
+    let f = Figure.new()
+    f.layer(Paint { color, surface: .Plain, rough: 0.10f32, metal: 0.0f32, glow: 0.0f32, wear: 0.0f32 }, .Stiff, 0.03f32)
+    f.fine(0.011f32)
+    // Tongues of different lengths run out of the middle, some with drops in front of them
+    f.ball(.Ground, pora_math.VEC3_ZERO, v3(0.24f32, 0.016f32, 0.20f32))
+    for i in 0u32..11u32 {
+        let k = i.to_f32()
+        let (sn, cs) = std.f32.sin_cos(k * 0.571f32 + 0.16f32 * (i % 3u32).to_f32())
+        let far = 0.17f32 + 0.052f32 * ((i * 7u32) % 5u32).to_f32()
+        let wide = 0.10f32 - 0.012f32 * ((i * 5u32) % 4u32).to_f32()
+        f.ball(.Ground, v3(sn * far, 0.0f32, cs * far), v3(wide, 0.014f32, wide * 0.85f32))
+        if i % 2u32 == 0u32 { f.ball(.Ground, v3(sn * (far + 0.16f32), 0.0f32, cs * (far + 0.16f32)), v3(0.030f32 + 0.004f32 * k, 0.012f32, 0.034f32)) }
+    }
+    f
+}
+
+/// An iron bowl with coals on three legs, 1.05 m high. Put a flame and a light at `(0, 1.0, 0)`.
+pub fn brazier() -> Figure {
+    let f = Figure.new()
+    let iron = Paint.metal(IRON)
+    f.layer(iron, .Stiff, 0.008f32)
+    f.fine(0.010f32)
+    f.ball(.Ground, v3(0.0f32, 0.96f32, 0.0f32), v3(0.30f32, 0.21f32, 0.30f32))
+    f.cutting = true
+    f.ball(.Ground, v3(0.0f32, 1.00f32, 0.0f32), v3(0.275f32, 0.20f32, 0.275f32))
+    f.slab(.Ground, v3(0.0f32, 1.20f32, 0.0f32), v3(0.4f32, 0.24f32, 0.4f32), 0.002f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.layer(iron, .Stiff, 0.006f32)
+    f.fine(0.009f32)
+    f.ring(.Ground, v3(0.0f32, 0.955f32, 0.0f32), v3(0.315f32, 0.022f32, 0.315f32), 0.032f32, pora_math.QUAT_IDENTITY)
+    f.ring(.Ground, v3(0.0f32, 0.40f32, 0.0f32), v3(0.205f32, 0.012f32, 0.205f32), 0.020f32, pora_math.QUAT_IDENTITY)
+    for i in 0u32..3u32 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * 2.0943951f32)
+        f.limb(.Ground, v3(sn * 0.25f32, 0.93f32, cs * 0.25f32), v3(sn * 0.17f32, 0.45f32, cs * 0.17f32), 0.019f32, 0.017f32)
+        f.limb(.Ground, v3(sn * 0.17f32, 0.45f32, cs * 0.17f32), v3(sn * 0.33f32, 0.03f32, cs * 0.33f32), 0.017f32, 0.022f32)
+        f.ball(.Ground, v3(sn * 0.34f32, 0.03f32, cs * 0.34f32), v3(0.040f32, 0.030f32, 0.040f32))
+        f.blade(.Ground, v3(sn * 0.305f32, 0.95f32, cs * 0.305f32), 0.17f32, 0.045f32, 0.022f32, tilt(v3(cs, 0.0f32, -sn), 0.25f32).mul(tilt(pora_math.VEC3_RIGHT, 1.5707963f32)))
+    }
+    f.rocky(0.003f32, 0.04f32)
+    // Coals, dark on top and glowing between
+    f.layer(Paint { color: [1.0f32, 0.16f32, 0.02f32], surface: .Plain, rough: 0.9f32, metal: 0.0f32, glow: 1.0f32, wear: 0.0f32 }, .Stiff, 0.01f32)
+    f.fine(0.014f32)
+    f.ball(.Ground, v3(0.0f32, 0.865f32, 0.0f32), v3(0.235f32, 0.040f32, 0.235f32))
+    f.layer(Paint.stone([0.014f32, 0.012f32, 0.011f32]), .Stiff, 0.002f32)
+    f.fine(0.012f32)
+    for i in 0u32..15u32 {
+        let k = i.to_f32()
+        let (sn, cs) = std.f32.sin_cos(k * 2.399f32)
+        let r = 0.052f32 * std.f32.sqrt(k)
+        f.slab(.Ground, v3(sn * r, 0.905f32 - r * 0.06f32, cs * r), v3(0.036f32, 0.022f32, 0.030f32), 0.010f32, pora_math.Quat.from_yaw(k).mul(tilt(pora_math.VEC3_RIGHT, 0.3f32)))
+    }
+    f.rocky(0.010f32, 0.05f32)
+    f
+}
+
+priv fn Figure.branch(mut f: Figure, from: pora_math.Vec3, way: pora_math.Vec3, length: f32, thick: f32, left: u32, seed: u32) {
+    // Three bends make a gnarled branch
+    let (p, w, r) = (from, way, thick)
+    for k in 0u32..3u32 {
+        let crook = v3(hash3(seed, k, 1u32) - 0.5f32, (hash3(seed, k, 2u32) - 0.35f32) * 0.7f32, hash3(seed, k, 3u32) - 0.5f32).scale(0.75f32)
+        w = w.add(crook).normalize_or_zero()
+        let q = p.add(w.scale(length / 3.0f32))
+        // Thinner twigs than the triangles would break into pieces
+        f.limb(.Ground, p, q, std.f32.max(r, 0.034f32), std.f32.max(r * 0.80f32, 0.034f32))
+        p = q
+        r *= 0.80f32
+        if left > 0u32 && k > 0u32 {
+            let side = v3(hash3(seed, k, 5u32) - 0.5f32, 0.12f32 + hash3(seed, k, 6u32) * 0.4f32, hash3(seed, k, 7u32) - 0.5f32).normalize_or_zero()
+            f.branch(p, w.scale(0.55f32).add(side).normalize_or_zero(), length * 0.66f32, r * 0.72f32, left - 1u32, seed * 5u32 + k + 1u32)
+        }
+    }
+}
+
+/// A dead tree without leaves, about 4 m high.
+pub fn dead_tree() -> Figure {
+    let f = Figure.new()
+    f.layer(Paint.wood([0.070f32, 0.056f32, 0.044f32]), .Stiff, 0.05f32)
+    f.fine(0.026f32)
+    for i in 0u32..6u32 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * 1.05f32 + 0.3f32)
+        f.limb(.Ground, v3(sn * 0.06f32, 0.34f32, cs * 0.06f32), v3(sn * (0.42f32 + 0.07f32 * (i % 3u32).to_f32()), -0.05f32, cs * 0.48f32), 0.12f32, 0.045f32)
+    }
+    f.branch(v3(0.0f32, 0.15f32, 0.0f32), v3(0.05f32, 1.0f32, 0.05f32), 2.5f32, 0.185f32, 3u32, 7u32)
+    f.rocky(0.022f32, 0.16f32)
+    f
+}
+
+/// A torn banner, 0.8 m wide and 2 m long. It hangs down from the origin.
+pub fn banner(color: [f32; 3]) -> Figure {
+    let f = Figure.new()
+    f.layer(Paint.cloth(color), .Stiff, 0.035f32)
+    f.fine(0.012f32)
+    // It hangs in upright waves
+    for i in 0u32..8u32 {
+        f.slab(.Ground, v3(-0.367f32 + i.to_f32() * 0.105f32, -1.0f32, 0.0f32), v3(0.062f32, 0.98f32, 0.013f32), 0.012f32, pora_math.Quat.from_yaw(if i % 2u32 == 0u32 { 0.45f32 } else { -0.45f32 }))
+    }
+    f.cutting = true
+    for i in 0u32..7u32 {
+        let x = -0.39f32 + i.to_f32() * 0.13f32
+        let high = 0.12f32 + 0.42f32 * hash3(i, 3u32, 9u32)
+        f.blade(.Ground, v3(x, -2.06f32, 0.0f32), high + 0.08f32, 0.11f32 + 0.07f32 * hash3(i, 5u32, 1u32), 0.30f32, tilt(pora_math.VEC3_RIGHT, 1.5707963f32))
+    }
+    f.cutting = false
+    f.folds(0.007f32)
+    f.layer(Paint.metal(IRON), .Stiff, 0.004f32)
+    f.limb(.Ground, v3(-0.48f32, 0.0f32, 0.0f32), v3(0.48f32, 0.0f32, 0.0f32), 0.020f32, 0.020f32)
+    for s in [-1.0f32, 1.0f32] { f.ball(.Ground, v3(s * 0.49f32, 0.0f32, 0.0f32), v3(0.036f32, 0.034f32, 0.034f32)) }
+    f
+}
+
+/// Blades of grass around the origin, 1 m high and 1.7 m wide; games draw it smaller. It is seen from both sides.
+/// `simple` from 0 to 2 leaves out blades and makes the rest wider, for tufts farther away.
+pub fn tuft(simple: u32) -> FigureMesh {
+    let out = FigureMesh { vertices: Vec.new<pora_rhi.VertexGpu>(), weights: Vec.new<pora_rhi.SkinWeightGpu>(), indices: Vec.new<u32>() }
+    let count = [44u32, 20u32, 9u32][simple.to_u64()]
+    let parts = [4u32, 3u32, 2u32][simple.to_u64()]
+    for i in 0u32..count {
+        let around = i.to_f32() * 2.399f32
+        let far = std.f32.sqrt((i.to_f32() + 0.5f32) / count.to_f32()) * 0.62f32
+        let (sn, cs) = std.f32.sin_cos(around)
+        let foot = v3(sn * far, -0.06f32, cs * far)
+        let high = 0.45f32 + 0.55f32 * hash3(i, 1u32, 77u32)
+        // Outer blades hang over more
+        let lean = v3(sn + hash3(i, 2u32, 77u32) - 0.5f32, 0.0f32, cs + hash3(i, 3u32, 77u32) - 0.5f32).normalize_or_zero().scale(0.12f32 + 0.62f32 * hash3(i, 4u32, 77u32) * (0.4f32 + far))
+        let (s2, c2) = std.f32.sin_cos(hash3(i, 5u32, 77u32) * 6.2831853f32)
+        let wide = v3(c2, 0.0f32, s2).scale((0.017f32 + 0.014f32 * hash3(i, 6u32, 77u32)) * [1.0f32, 1.5f32, 2.4f32][simple.to_u64()])
+        let shade = 0.72f32 + 0.5f32 * hash3(i, 7u32, 77u32)
+        let first = out.vertices.len().to_u32()
+        for side in [1.0f32, -1.0f32] {
+            for k in 0u32..=parts {
+                let t = k.to_f32() / parts.to_f32()
+                let mid = foot.add(lean.scale(t * t)).add(v3(0.0f32, high * t * (1.0f32 - 0.25f32 * lean.len() * t), 0.0f32))
+                let along = lean.scale(2.0f32 * t).add(v3(0.0f32, high, 0.0f32))
+                // Half of the light comes from above, as in a meadow
+                let n = wide.cross(along).normalize_or_zero().scale(side).add(v3(0.0f32, 0.55f32, 0.0f32)).normalize_or_zero()
+                let c = shade * (0.30f32 + 0.55f32 * t)
+                let paint = Paint { color: [c * (1.0f32 + 0.10f32 * t), c, c * 0.92f32], surface: .Leaf, rough: 0.62f32, metal: 0.0f32, glow: 0.0f32, wear: 0.0f32 }
+                for e in [-1.0f32, 1.0f32] {
+                    let p = mid.add(wide.scale(e * (1.0f32 - t * t * 0.96f32)))
+                    out.vertices.push(pora_rhi.VertexGpu {
+                        pos_u: std.simd.f32x4.from_array([p.x, p.y, p.z, pack_color(paint.color)]),
+                        norm_v: std.simd.f32x4.from_array([n.x, n.y, n.z, pack_surface(paint, 0.30f32 + 0.70f32 * t)]),
+                    })
+                    out.weights.push(pora_rhi.SkinWeightGpu { j0: 0u32, j1: 0u32, j2: 0u32, j3: 0u32, weights: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]) })
+                }
+            }
+        }
+        for k in 0u32..parts {
+            let (a, b) = (first + k * 2u32, first + (parts + 1u32) * 2u32 + k * 2u32)
+            for v in [a, a + 1u32, a + 3u32, a, a + 3u32, a + 2u32, b, b + 3u32, b + 1u32, b, b + 2u32, b + 3u32] { out.indices.push(v) }
+        }
+    }
+    out
+}
+
+/// How far the mesh reaches from the origin
+pub fn FigureMesh.reach(m: FigureMesh) -> f32 {
+    let far = 0.0f32
+    for v in m.vertices.view_of() { let p = std.simd.f32x4.to_array(v.pos_u); far = std.f32.max(far, v3(p[0], p[1], p[2]).len_sq()) }
+    std.f32.sqrt(far)
+}

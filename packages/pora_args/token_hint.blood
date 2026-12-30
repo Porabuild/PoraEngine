@@ -1,0 +1,66 @@
+/// Shared "unknown token" checks: name the bad word and the closest valid one, so a typo is an error with a fix.
+namespace pora_args
+
+/// Levenshtein distance over bytes.
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let row = Vec.with_capacity<u64>(bb.len() + 1u64)
+    for j in 0..(bb.len() + 1u64) { row.push(j) }
+    for i in 0..ab.len() {
+        let diag = row[0]
+        row[0] = i + 1u64
+        for j in 0..bb.len() {
+            let sub = diag + (if ab[i] == bb[j] { 0u64 } else { 1u64 })
+            diag = row[j + 1u64]
+            row[j + 1u64] = std.num.min(sub, std.num.min(diag, row[j]) + 1u64)
+        }
+    }
+    row[bb.len()]
+}
+
+/// The valid token closest to `token`; `.None` when nothing is close enough to be a likely typo.
+pub fn closest_token(token: str, valid: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let best_d: u64 = std.num.max(2u64, token.len() / 2u64) + 1u64
+    for i in 0..valid.len() {
+        let d = edit_distance(token, valid[i])
+        if d < best_d {
+            best_d = d
+            best = .Some(valid[i].clone())
+        }
+    }
+    best
+}
+
+pub fn unknown_token_text(what: str, token: str, valid: [str]) -> str {
+    let hint = match closest_token(token, valid) {
+        .Some(c) => "; did you mean '$c'?"
+        .None => ""
+    }
+    let list = ""
+    for i in 0..valid.len() {
+        list = if i == 0u64 { valid[i].clone() } else { "$list, ${valid[i]}" }
+    }
+    "unknown $what '$token'$hint (valid: $list)"
+}
+
+/// "" when every member of object `v` is one of `valid` and appears once; otherwise what is wrong with it.
+pub fn check_object_keys(v: view std.json.Value, path: str, valid: [str]) -> str {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let known = false
+                for k in 0..valid.len() {
+                    if keys[i] == valid[k] { known = true }
+                }
+                if !known { return unknown_token_text("key in $path", keys[i], valid) }
+                for j in 0..i {
+                    if keys[j] == keys[i] { return "duplicate key '${keys[i]}' in $path" }
+                }
+            }
+            ""
+        }
+        _ => "$path must be a JSON object"
+    }
+}

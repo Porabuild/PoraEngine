@@ -12,18 +12,6 @@ pub fn format_hex_u64(v: u64) -> str {
 
 /// Parses `WeatherPreset` accepting both snake_case (`storm_dusk`, `blood_eclipse`,
 /// `overcast_rain`, `ash_dawn`) and PascalCase (`StormDusk`, `BloodEclipse`, `OvercastRain`, `AshDawn`).
-pub fn parse_weather_preset_any(s: str) -> Option<pora_scene.WeatherPreset> {
-    if pora_scene.WeatherPreset.from_name(s) is .Some(w) {
-        return .Some(w)
-    }
-    let t = s.trim()
-    if t == "StormDusk" { .Some(.StormDusk) }
-    else if t == "BloodEclipse" { .Some(.BloodEclipse) }
-    else if t == "OvercastRain" { .Some(.OvercastRain) }
-    else if t == "AshDawn" { .Some(.AshDawn) }
-    else { .None }
-}
-
 /// Applies a `SceneMutationConfig` directly onto an `ArenaGame` (single source of truth via
 /// `ArenaGame.set_mutation` + `ArenaGame.extract_frame`: weather atmosphere, sun orbit, wetness,
 /// exposure, bloom, SSR, god-rays/sharpen, camera orbit/zoom, particle emitters, and cover detonation).
@@ -132,6 +120,18 @@ pub fn run_scene_mutate_json_v7(
     req: SceneMutateRequest,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
     let act = req.action.trim()
+    if act != "" && act != "mutate" && act != "get" && act != "undo" && act != "reset" {
+        return pora_args.err_json(pora_args.unknown_token_text("action", act, ["mutate", "get", "undo", "reset"]))
+    }
+    // Checked before anything changes, so a bad preview request cannot leave a half-applied mutation
+    let diag = match parse_diag_mode(req.mode) {
+        .Ok(m) => m
+        .Err(e) => return pora_args.err_json(e)
+    }
+    if req.render_preview {
+        let size_err = size_problem(req.width, req.height, 128u32, 128u32)
+        if size_err != "" { return pora_args.err_json(size_err) }
+    }
     let undone = false
 
     if act == "undo" {
@@ -189,41 +189,42 @@ pub fn run_scene_mutate_json_v7(
 
     let preview_json = "null"
     if req.render_preview {
-        let w = if req.width < 128u32 { 1280u32 } else { req.width }
-        let h = if req.height < 128u32 { 720u32 } else { req.height }
+        let w = req.width
+        let h = req.height
         let out_p = if req.out_path.trim().is_empty() { "out/mcp_mutated_preview.png" } else { req.out_path.trim() }
         let pdir_opt: Option<str> = try std.path.parent(out_p)
         if pdir_opt is .Some(pdir) {
             if !pdir.is_empty() && (try std.sys.Fs.make_dir_all(pdir)).is_err() {
-                return "{\"ok\":false,\"error\":\"failed to create preview output directory\"}"
+                return applied_without_preview("scene mutated", "cannot create folder $pdir")
             }
         }
-        let g = pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed, 240u32)
+        let g = pora_game_survivors.ArenaGame.new_for_biome(session.spec.biome, session.spec.seed)
+        g.start_level(session.spec)
         for t in 0..req.ticks {
             let angle = t.to_f32() * 0.055f32
             let (sn, cs) = std.f32.sin_cos(angle)
             g.step(1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash: false })
         }
-        let diag = parse_diag_mode_any(req.mode)
         let fractured_chunks = apply_level_to_arena_game(mut g, session.spec, cfg, session.quality, w, h, diag)
         match render_extracted_frame(g, w, h, out_p, req.backend) {
-            .Err(err) => preview_json = "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Err(err) => return applied_without_preview("scene mutated", err)
             .Ok(res) => {
-                preview_json = "{\"ok\":true,\"out_path\":\"${json_escape(out_p)}\",\"backend\":\"${json_escape(res.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${res.stats.width},\"height\":${res.stats.height},\"gpu_time_us\":${res.stats.gpu_time_us},\"fractured_chunks\":$fractured_chunks,\"render_flags\":${res.stats.render_flags}}"
+                preview_json = "{\"ok\":true,\"out_path\":\"${pora_args.json_escape(out_p)}\",\"backend\":\"${pora_args.json_escape(res.backend)}\",\"mode\":\"${diag_mode_canonical_name(diag)}\",\"width\":${res.stats.width},\"height\":${res.stats.height},\"gpu_time_us\":${res.stats.gpu_time_us},\"fractured_chunks\":$fractured_chunks,\"render_flags\":${res.stats.render_flags}}"
             }
         }
     }
 
     let act_out = if act.is_empty() { "mutate" } else { act }
-    "{\"ok\":true,\"action\":\"${json_escape(act_out)}\",\"undone\":${if undone { "true" } else { "false" }},\"undo_depth\":$depth,\"biome\":\"${session.spec.biome.name()}\",\"preset\":\"${session.quality.name()}\",\"quality_id\":${session.quality.to_u32()},\"placement_count\":${session.spec.placements.len()},\"config\":{\"weather\":\"${cfg.weather.to_name()}\",\"preset\":\"${session.quality.name()}\",\"sun_azimuth_deg\":${cfg.sun_azimuth_deg},\"sun_elevation_deg\":${cfg.sun_elevation_deg},\"fog_density\":${cfg.fog_density},\"exposure_ev\":${cfg.exposure_ev},\"bloom_intensity\":${cfg.bloom_intensity},\"ssr_strength\":${cfg.ssr_strength},\"wetness\":${cfg.wetness},\"godray_strength\":${cfg.godray_strength},\"sharpen_strength\":${cfg.sharpen_strength},\"cam_yaw_offset_deg\":${cfg.cam_yaw_offset_deg},\"cam_pitch_offset_deg\":${cfg.cam_pitch_offset_deg},\"cam_zoom_scale\":${cfg.cam_zoom_scale},\"blast_cover_mask\":${cfg.blast_cover_mask},\"packed_godray_sharpen\":${cfg.packed_godray_sharpen()}},\"atmosphere\":{\"sun_dir\":[${sun.x},${sun.y},${sun.z}],\"sun_color\":[${atm.sun_color_r},${atm.sun_color_g},${atm.sun_color_b}],\"sun_intensity\":${atm.sun_intensity},\"sky_zenith\":[${atm.sky_zenith_r},${atm.sky_zenith_g},${atm.sky_zenith_b}],\"sky_horizon\":[${atm.sky_horizon_r},${atm.sky_horizon_g},${atm.sky_horizon_b}],\"ambient_strength\":${atm.ambient_strength}},\"preview\":$preview_json}"
+    "{\"ok\":true,\"action\":\"${pora_args.json_escape(act_out)}\",\"undone\":${if undone { "true" } else { "false" }},\"undo_depth\":$depth,\"biome\":\"${session.spec.biome.name()}\",\"preset\":\"${session.quality.name()}\",\"quality_id\":${session.quality.to_u32()},\"placement_count\":${session.spec.placements.len()},\"config\":{\"weather\":\"${cfg.weather.to_name()}\",\"preset\":\"${session.quality.name()}\",\"sun_azimuth_deg\":${cfg.sun_azimuth_deg},\"sun_elevation_deg\":${cfg.sun_elevation_deg},\"fog_density\":${cfg.fog_density},\"exposure_ev\":${cfg.exposure_ev},\"bloom_intensity\":${cfg.bloom_intensity},\"ssr_strength\":${cfg.ssr_strength},\"wetness\":${cfg.wetness},\"godray_strength\":${cfg.godray_strength},\"sharpen_strength\":${cfg.sharpen_strength},\"cam_yaw_offset_deg\":${cfg.cam_yaw_offset_deg},\"cam_pitch_offset_deg\":${cfg.cam_pitch_offset_deg},\"cam_zoom_scale\":${cfg.cam_zoom_scale},\"blast_cover_mask\":${cfg.blast_cover_mask},\"packed_godray_sharpen\":${cfg.packed_godray_sharpen()}},\"atmosphere\":{\"sun_dir\":[${sun.x},${sun.y},${sun.z}],\"sun_color\":[${atm.sun_color_r},${atm.sun_color_g},${atm.sun_color_b}],\"sun_intensity\":${atm.sun_intensity},\"sky_zenith\":[${atm.sky_zenith_r},${atm.sky_zenith_g},${atm.sky_zenith_b}],\"sky_horizon\":[${atm.sky_horizon_r},${atm.sky_horizon_g},${atm.sky_horizon_b}],\"ambient_strength\":${atm.ambient_strength}},\"preview\":$preview_json}"
 }
 
-priv fn parse_transport_kind(s: str) -> (pora_net.TransportKind, str) {
+priv fn parse_transport_kind(s: str) -> Option<(pora_net.TransportKind, str)> {
     let t = s.trim()
-    if t == "ws" || t == "websocket" || t == "relay" { (.WebSocketRelay, "websocket_relay") }
-    else if t == "quic" || t == "webtransport" { (.WebTransportQuic, "webtransport_quic") }
-    else if t == "loopback" || t == "local" { (.LocalLoopback, "local_loopback") }
-    else { (.WebRtcDataChannel, "webrtc_datachannel") }
+    if t == "" || t == "webrtc" || t == "webrtc_datachannel" || t == "datachannel" { .Some((.WebRtcDataChannel, "webrtc_datachannel")) }
+    else if t == "ws" || t == "websocket" || t == "relay" || t == "websocket_relay" { .Some((.WebSocketRelay, "websocket_relay")) }
+    else if t == "quic" || t == "webtransport" || t == "webtransport_quic" { .Some((.WebTransportQuic, "webtransport_quic")) }
+    else if t == "loopback" || t == "local" || t == "local_loopback" { .Some((.LocalLoopback, "local_loopback")) }
+    else { .None }
 }
 
 priv struct DelayedWirePacket {
@@ -253,11 +254,18 @@ pub fn run_net_inspect_json(
             .None => return "{\"ok\":false,\"error\":\"invalid room_code (expected XXXX-XXXX)\"}"
         }
     }
-    let ticks = std.num.clamp(ticks_in, 10u64, 360u64).to_u32()
-    let rtt_ms = std.f32.clamp(rtt_ms_in, 0.0f32, 320.0f32)
-    let jitter_ms = std.f32.clamp(jitter_ms_in, 0.0f32, 80.0f32)
-    let loss_pct = std.f32.clamp(loss_pct_in, 0.0f32, 35.0f32)
-    let (transport, transport_name) = parse_transport_kind(transport_in)
+    if ticks_in < 10u64 || ticks_in > 360u64 { return pora_args.err_json("ticks must be 10..360, got $ticks_in") }
+    if !(rtt_ms_in >= 0.0f32 && rtt_ms_in <= 320.0f32) { return pora_args.err_json("rtt_ms must be 0..320, got $rtt_ms_in") }
+    if !(jitter_ms_in >= 0.0f32 && jitter_ms_in <= 80.0f32) { return pora_args.err_json("jitter_ms must be 0..80, got $jitter_ms_in") }
+    if !(loss_pct_in >= 0.0f32 && loss_pct_in <= 35.0f32) { return pora_args.err_json("loss_pct must be 0..35, got $loss_pct_in") }
+    let ticks = ticks_in.to_u32()
+    let rtt_ms = rtt_ms_in
+    let jitter_ms = jitter_ms_in
+    let loss_pct = loss_pct_in
+    let (transport, transport_name) = match parse_transport_kind(transport_in) {
+        .Some(t) => t
+        .None => return pora_args.err_json(pora_args.unknown_token_text("transport", transport_in, ["webrtc", "websocket", "quic", "loopback"]))
+    }
     let seed = room.seed()
 
     // 1. Handshake Host (slot 0) <-> Joiner (slot 1) via wire-encoded Hello / HelloAck
@@ -393,9 +401,9 @@ pub fn run_net_inspect_json(
         p1_score, p1_conf.boss_kills,
     )
     let audit_bytes = [0u8; 32]
-    let a_n = pora_net.encode_checksum_audit(audit1, mut audit_bytes)
+    let a_n = pora_net.encode_checksum_audit(audit1, 1u8, mut audit_bytes)
     let status_s = "pending"
-    if pora_net.decode_checksum_audit(audit_bytes[0u64..a_n.to_u64()]) is .Some(dec_a) {
+    if pora_net.decode_checksum_audit(audit_bytes[0u64..a_n.to_u64()]) is .Some((_, dec_a)) {
         let ver = host_sess.verify_raw_checksum(
             p0_conf.tick, cs0_raw,
             p0_conf.heroes[0].x, p0_conf.heroes[0].z,
@@ -419,11 +427,11 @@ pub fn run_net_inspect_json(
     let cs1 = cs1_raw
     let phase_s = "${host_sess.phase}"
     let room_s = room.to_str()
-    let arpg_enemies = count_active_arpg_enemies(p0_conf)
+    let arpg_enemies = pora_rpg.count_active_enemies(p0_conf)
     let loc_s = location_canonical_name(p0_conf.active_biome)
     let wk_s = weapon_canonical_name(p0_conf.heroes[0].weapon_kind())
 
-    "{\"ok\":true,\"room_code\":\"$room_s\",\"room_seed\":$seed,\"transport\":\"$transport_name\",\"location\":\"$loc_s\",\"weapon\":\"$wk_s\",\"arpg_level\":${p0_conf.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"phase\":\"${json_escape(phase_s)}\",\"peer_count\":${metrics.connected_peers},\"local_tick\":${metrics.local_tick},\"confirmed_tick\":${metrics.confirmed_tick},\"rtt_ms\":${metrics.rtt_ms},\"jitter_ms\":${metrics.jitter_ms},\"loss_pct\":${metrics.loss_pct},\"clock_rate_scale\":${host_sess.pacer.clock_rate_scale},\"rollback_count\":${metrics.rollback_count},\"max_rollback_depth\":${metrics.max_rollback_depth},\"peer1_rollback_count\":${p1.rollbacks_executed},\"checksum_hex\":\"${format_hex_u64(cs0)}\",\"checksum_lo\":${(cs0 & 0xFFFF_FFFFu64).to_u32()},\"checksum_hi\":${((cs0 >> 32u64) & 0xFFFF_FFFFu64).to_u32()},\"peer0_checksum_hex\":\"${format_hex_u64(cs0)}\",\"peer1_checksum_hex\":\"${format_hex_u64(cs1)}\",\"verified_audits\":${host_sess.verified_audits},\"desync_count\":${host_sess.desync_count},\"desync_status\":\"$status_s\",\"coop_score\":$p0_score,\"coop_kills\":${p0_conf.total_kills}}"
+    "{\"ok\":true,\"room_code\":\"$room_s\",\"room_seed\":$seed,\"transport\":\"$transport_name\",\"location\":\"$loc_s\",\"weapon\":\"$wk_s\",\"arpg_level\":${p0_conf.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"phase\":\"${pora_args.json_escape(phase_s)}\",\"peer_count\":${metrics.connected_peers},\"local_tick\":${metrics.local_tick},\"confirmed_tick\":${metrics.confirmed_tick},\"rtt_ms\":${metrics.rtt_ms},\"jitter_ms\":${metrics.jitter_ms},\"loss_pct\":${metrics.loss_pct},\"clock_rate_scale\":${host_sess.pacer.clock_rate_scale},\"rollback_count\":${metrics.rollback_count},\"max_rollback_depth\":${metrics.max_rollback_depth},\"peer1_rollback_count\":${p1.rollbacks_executed},\"checksum_hex\":\"${format_hex_u64(cs0)}\",\"checksum_lo\":${(cs0 & 0xFFFF_FFFFu64).to_u32()},\"checksum_hi\":${((cs0 >> 32u64) & 0xFFFF_FFFFu64).to_u32()},\"peer0_checksum_hex\":\"${format_hex_u64(cs0)}\",\"peer1_checksum_hex\":\"${format_hex_u64(cs1)}\",\"verified_audits\":${host_sess.verified_audits},\"desync_count\":${host_sess.desync_count},\"desync_status\":\"$status_s\",\"coop_score\":$p0_score,\"coop_kills\":${p0_conf.total_kills}}"
 }
 
 priv fn abs_i32(x: i32) -> i32 {
@@ -441,25 +449,25 @@ pub fn compare_pngs_pure_blood_json(
     let b1_res = try std.sys.Fs.read(ref_path)
     let b1 = match move b1_res {
         .Ok(v) => v
-        .Err(e) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to read ref_path: ${json_escape("$e")}\"}"
+        .Err(e) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to read ref_path: ${pora_args.json_escape("$e")}\"}"
     }
     let b2_res = try std.sys.Fs.read(after_path)
     let b2 = match move b2_res {
         .Ok(v) => v
-        .Err(e) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to read after_path: ${json_escape("$e")}\"}"
+        .Err(e) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to read after_path: ${pora_args.json_escape("$e")}\"}"
     }
     let img1 = match png_decode_rgba(b1.view_of()) {
         .Ok(im) => im
-        .Err(err) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to decode ref PNG: ${json_escape(err)}\"}"
+        .Err(err) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to decode ref PNG: ${pora_args.json_escape(err)}\"}"
     }
     let img2 = match png_decode_rgba(b2.view_of()) {
         .Ok(im) => im
-        .Err(err) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to decode after PNG: ${json_escape(err)}\"}"
+        .Err(err) => return "{\"ok\":false,\"engine\":\"pure_blood\",\"error\":\"failed to decode after PNG: ${pora_args.json_escape(err)}\"}"
     }
 
     let size_mismatch = img1.width != img2.width || img1.height != img2.height
     if size_mismatch {
-        return "{\"ok\":true,\"engine\":\"pure_blood\",\"pass\":false,\"profile\":\"${json_escape(profile)}\",\"ref_path\":\"${json_escape(ref_path)}\",\"after_path\":\"${json_escape(after_path)}\",\"ref_w\":${img1.width},\"ref_h\":${img1.height},\"after_w\":${img2.width},\"after_h\":${img2.height},\"size_mismatch\":true,\"fg_iou\":0.0,\"whole_mae\":255.0,\"oklab_mae\":100.0,\"active_diff_px\":0,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"dimension mismatch (${img1.width}x${img1.height} vs ${img2.width}x${img2.height})\"}"
+        return "{\"ok\":true,\"engine\":\"pure_blood\",\"pass\":false,\"profile\":\"${pora_args.json_escape(profile)}\",\"ref_path\":\"${pora_args.json_escape(ref_path)}\",\"after_path\":\"${pora_args.json_escape(after_path)}\",\"ref_w\":${img1.width},\"ref_h\":${img1.height},\"after_w\":${img2.width},\"after_h\":${img2.height},\"size_mismatch\":true,\"fg_iou\":0.0,\"whole_mae\":255.0,\"oklab_mae\":100.0,\"active_diff_px\":0,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"dimension mismatch (${img1.width}x${img1.height} vs ${img2.width}x${img2.height})\"}"
     }
 
     let total_px = img1.width.to_u64() * img1.height.to_u64()
@@ -511,7 +519,7 @@ pub fn compare_pngs_pure_blood_json(
         "FAIL (pure_blood): whole_mae=$whole_mae (max $max_mae) fg_iou=$fg_iou (min $min_iou) active_diff_px=$active_diff_px"
     }
 
-    "{\"ok\":true,\"engine\":\"pure_blood\",\"pass\":${if pass { "true" } else { "false" }},\"profile\":\"${json_escape(profile)}\",\"ref_path\":\"${json_escape(ref_path)}\",\"after_path\":\"${json_escape(after_path)}\",\"ref_w\":${img1.width},\"ref_h\":${img1.height},\"after_w\":${img2.width},\"after_h\":${img2.height},\"size_mismatch\":false,\"fg_iou\":$fg_iou,\"whole_mae\":$whole_mae,\"oklab_mae\":$whole_mae,\"active_diff_px\":$active_diff_px,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"${json_escape(summary)}\"}"
+    "{\"ok\":true,\"engine\":\"pure_blood\",\"pass\":${if pass { "true" } else { "false" }},\"profile\":\"${pora_args.json_escape(profile)}\",\"ref_path\":\"${pora_args.json_escape(ref_path)}\",\"after_path\":\"${pora_args.json_escape(after_path)}\",\"ref_w\":${img1.width},\"ref_h\":${img1.height},\"after_w\":${img2.width},\"after_h\":${img2.height},\"size_mismatch\":false,\"fg_iou\":$fg_iou,\"whole_mae\":$whole_mae,\"oklab_mae\":$whole_mae,\"active_diff_px\":$active_diff_px,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"${pora_args.json_escape(summary)}\"}"
 }
 
 priv fn json_f64_or(v: std.json.Value, key: str, fallback: f64) -> f64 {
@@ -605,7 +613,7 @@ pub fn run_compare_renders_json(
                     let pass = status_s == "PASS" && !size_mismatch && whole_mae <= max_mae && fg_iou >= min_iou
                     let summary = "${if pass { "PASS" } else { "FAIL" }} (uidiff/$profile): fg_iou=$fg_iou whole_mae=$whole_mae oklab_mae=$oklab_mae active_diff_px=$active_diff_px missing=$missing_c extra=$extra_c shifted=$shifted_c changed=$changed_c"
 
-                    "{\"ok\":true,\"engine\":\"uidiff\",\"pass\":${if pass { "true" } else { "false" }},\"status\":\"${json_escape(status_s)}\",\"profile\":\"${json_escape(profile)}\",\"ref_path\":\"${json_escape(ref_path)}\",\"after_path\":\"${json_escape(after_path)}\",\"ref_w\":$ref_w,\"ref_h\":$ref_h,\"after_w\":$after_w,\"after_h\":$after_h,\"size_mismatch\":${if size_mismatch { "true" } else { "false" }},\"fg_iou\":$fg_iou,\"whole_mae\":$whole_mae,\"oklab_mae\":$oklab_mae,\"active_diff_px\":$active_diff_px,\"missing_count\":$missing_c,\"extra_count\":$extra_c,\"shifted_count\":$shifted_c,\"changed_count\":$changed_c,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"${json_escape(summary)}\"}"
+                    "{\"ok\":true,\"engine\":\"uidiff\",\"pass\":${if pass { "true" } else { "false" }},\"status\":\"${pora_args.json_escape(status_s)}\",\"profile\":\"${pora_args.json_escape(profile)}\",\"ref_path\":\"${pora_args.json_escape(ref_path)}\",\"after_path\":\"${pora_args.json_escape(after_path)}\",\"ref_w\":$ref_w,\"ref_h\":$ref_h,\"after_w\":$after_w,\"after_h\":$after_h,\"size_mismatch\":${if size_mismatch { "true" } else { "false" }},\"fg_iou\":$fg_iou,\"whole_mae\":$whole_mae,\"oklab_mae\":$oklab_mae,\"active_diff_px\":$active_diff_px,\"missing_count\":$missing_c,\"extra_count\":$extra_c,\"shifted_count\":$shifted_c,\"changed_count\":$changed_c,\"max_mae\":$max_mae,\"min_iou\":$min_iou,\"diff_summary\":\"${pora_args.json_escape(summary)}\"}"
                 }
             }
         }

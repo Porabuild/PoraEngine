@@ -1,0 +1,116 @@
+/// `pora playtest` / `pora_playtest`: a scripted fight that reports what actually happened, and fails when nothing did.
+namespace pora_cli
+
+/// What a playtest saw, measured from the simulation state after every tick.
+@derive(Copy)
+pub struct PlaytestActivity {
+    pub ticks: u64
+    pub enemies_spawned: u32
+    /// Metres the hero walked; jumps of a respawn are left out.
+    pub hero_path_m: f32
+    /// Enemies that ended a tick more than 0.25 m from where they started.
+    pub enemies_moved: u32
+    /// Enemy-ticks in which an enemy lost health.
+    pub hits_landed: u32
+    pub damage_dealt: f32
+    pub damage_taken: f32
+    pub kills: u32
+    pub xp_gained: u32
+}
+
+/// "" for a run worth trusting; otherwise why the run proves nothing. The script steers the hero every tick.
+pub fn playtest_failure(a: PlaytestActivity) -> str {
+    if a.ticks == 0u64 { return "no ticks were simulated" }
+    let still = a.hero_path_m < 0.05f32
+    if still && a.enemies_moved == 0u32 && a.hits_landed == 0u32 && a.damage_taken <= 0.0f32 && a.kills == 0u32 && a.xp_gained == 0u32 {
+        return "nothing happened in ${a.ticks} ticks: nobody moved, no attack landed, no kills or XP"
+    }
+    if still && a.ticks >= 10u64 { return "the hero never moved although the script steered it for ${a.ticks} ticks" }
+    ""
+}
+
+/// Things that did not happen but may be fine for a short or empty fight, as a JSON string array.
+priv fn playtest_warnings(a: PlaytestActivity) -> str {
+    let w = Vec.new<str>()
+    if a.enemies_spawned > 0u32 {
+        if a.enemies_moved == 0u32 { w.push("no enemy moved") }
+        if a.hits_landed == 0u32 { w.push("no attack landed") }
+        if a.kills == 0u32 { w.push("no enemy was killed") }
+    }
+    let out = "["
+    for i in 0..w.len() {
+        let sep = if i > 0u64 { "," } else { "" }
+        out = "$out$sep\"${w[i]}\""
+    }
+    "$out]"
+}
+
+pub fn run_playtest_json(ticks: u64, enemies: u32, seed: u64) -> str {
+    let g = pora_game_survivors.ArenaGame.new(seed)
+    let spawned = pora_rpg.set_enemy_count(mut g.arpg, enemies)
+    let t0 = std.perf.now_ns()
+    let act = PlaytestActivity {
+        ticks, enemies_spawned: spawned, hero_path_m: 0.0f32, enemies_moved: 0u32,
+        hits_landed: 0u32, damage_dealt: 0.0f32, damage_taken: 0.0f32, kills: 0u32, xp_gained: 0u32,
+    }
+    let start = g.arpg.enemies
+    let moved = Vec.filled<bool>(48u64, false)
+    let kills0 = g.kills
+    let xp0 = g.xp
+    let out_of_bounds = false
+    let finite_ok = true
+    let ground_ok = true
+    for t in 0..ticks {
+        let angle = t.to_f32() * 0.055f32
+        let (sn, cs) = std.f32.sin_cos(angle)
+        let inp = pora_game_survivors.PlayerInput {
+            move_x: cs,
+            move_z: sn,
+            dash: (t % 75u64) == 30u64,
+            aim_yaw: angle,
+            aim_dist: 6.0f32,
+            buttons: if (t % 18u64) == 0u64 { pora_net.BTN_LMB_ATTACK } else { 0u16 },
+        }
+        let before = g.arpg.enemies
+        let hero = g.arpg.heroes[0]
+        g.step(1.0f32 / 60.0f32, inp)
+
+        let dx = g.arpg.heroes[0].x - hero.x
+        let dz = g.arpg.heroes[0].z - hero.z
+        let step_m = std.f32.sqrt(dx * dx + dz * dz)
+        if step_m < 3.0f32 { act.hero_path_m += step_m }
+        act.damage_taken += std.f32.max(hero.hp - g.arpg.heroes[0].hp, 0.0f32)
+        for i in 0..48u64 {
+            let e = g.arpg.enemies[i]
+            if !before[i].active { continue }
+            let lost = if e.active { before[i].hp - e.hp } else { before[i].hp }
+            if lost > 0.0f32 {
+                act.hits_landed += 1u32
+                act.damage_dealt += lost
+            }
+            if start[i].active && (std.f32.abs(e.x - start[i].x) > 0.25f32 || std.f32.abs(e.z - start[i].z) > 0.25f32) { moved[i] = true }
+        }
+        if std.f32.abs(g.hero_x) > pora_math.PLAYABLE_BASIN_HALF_M + 1.0f32 || std.f32.abs(g.hero_z) > pora_math.PLAYABLE_BASIN_HALF_M + 1.0f32 {
+            out_of_bounds = true
+        }
+        if !std.f32.is_finite(g.hero_x) || !std.f32.is_finite(g.hero_y) || !std.f32.is_finite(g.hero_z) { finite_ok = false }
+        let gy = pora_math.terrain_height_seeded(g.arpg.active_biome, g.arpg.world_seed, g.hero_x, g.hero_z)
+        if std.f32.abs(g.hero_y - gy) > 1.5f32 { ground_ok = false }
+    }
+    g.extract_frame(1920u32, 1080u32, .Beauty)
+    for i in 0..48u64 {
+        if moved[i] { act.enemies_moved += 1u32 }
+    }
+    act.kills = if g.kills > kills0 { g.kills - kills0 } else { 0u32 }
+    act.xp_gained = if g.xp > xp0 { g.xp - xp0 } else { 0u32 }
+
+    let failure = if !finite_ok { "the hero position became NaN or infinite" }
+        else if out_of_bounds { "the hero left the playable area" }
+        else if !ground_ok { "the hero was more than 1.5 m off the ground" }
+        else { playtest_failure(act) }
+    let err_field = if failure == "" { "" } else { ",\"error\":\"${pora_args.json_escape(failure)}\"" }
+    let wall_us = (std.perf.now_ns() - t0) / 1000u64
+    let us_per_tick = if ticks > 0u64 { wall_us / ticks } else { 0u64 }
+    let alive = pora_rpg.count_active_enemies(g.arpg)
+    "{\"ok\":${if failure == "" { "true" } else { "false" }}$err_field,\"ticks\":$ticks,\"seed\":$seed,\"enemies_requested\":$enemies,\"enemies_spawned\":$spawned,\"enemies_cap\":${pora_rpg.ARPG_ENEMY_CAP},\"enemies_capped\":${if enemies > spawned { "true" } else { "false" }},\"hero_path_m\":${act.hero_path_m},\"enemies_moved\":${act.enemies_moved},\"hits_landed\":${act.hits_landed},\"damage_dealt\":${act.damage_dealt},\"damage_taken\":${act.damage_taken},\"xp_gained\":${act.xp_gained},\"warnings\":${playtest_warnings(act)},\"wall_us\":$wall_us,\"us_per_tick\":$us_per_tick,\"location\":\"${g.active_biome.name()}\",\"weapon\":\"${weapon_canonical_name(g.arpg.heroes[0].weapon_kind())}\",\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$alive,\"enemies\":$alive,\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"score\":${g.score},\"kills\":${act.kills},\"xp\":${g.xp},\"wave\":${g.wave},\"instances\":${g.instances.len()},\"lights\":${g.lights.len()},\"tunneled\":${if out_of_bounds { "true" } else { "false" }}}"
+}

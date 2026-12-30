@@ -87,7 +87,7 @@ pub fn RenderStats.zeroed(width: u32, height: u32) -> RenderStats {
 }
 
 @repr(C)
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct WindowInput {
     pub move_x: f32
     pub move_z: f32
@@ -102,6 +102,15 @@ pub struct WindowInput {
     pub buttons: u32
     pub rpg_cmd_op: u32
     pub rpg_cmd_arg: u32
+    /// One bit per macOS key code: held, or tapped since the last poll
+    pub key_codes: [u32; 4] = [0u32; 4]
+    /// Points moved since the last poll, right and down positive
+    pub mouse_dx: f32 = 0.0f32
+    pub mouse_dy: f32 = 0.0f32
+    /// First gamepad: A, B, X, Y, up, down, left, right, L1, R1, L2, R2, start, from the lowest bit
+    pub pad_buttons: u32 = 0u32
+    /// Left stick x, y, right stick x, y: -1 to 1, right and up positive
+    pub pad_sticks: [f32; 4] = [0.0f32; 4]
 }
 
 pub extern service NativeMetal {
@@ -170,10 +179,17 @@ pub extern service NativeMetal {
         mut out_stats: RenderStats,
     ) -> i32 = "pora_metal_render_png"
 
-    fn device_name(mut dst: [u8]) -> u64 = "pora_metal_device_name"
+    fn set_flat_layer(quads: [pora_rhi.FlatQuadGpu], art: [u32]) -> i32 = "pora_metal_set_flat_layer"
+    fn set_lamp_shadows(draws: [pora_rhi.LampDrawGpu], instances: [pora_rhi.DrawInstance]) -> i32 = "pora_metal_set_lamp_shadows"
 
-    fn win_open(width: u32, height: u32, title: std.ffi.CStr, activate_app: u32) -> u64 = "pora_metal_win_open"
+    fn device_name(mut dst: [u8]) -> u64 = "pora_metal_device_name"
+    fn last_error(mut dst: [u8]) -> u64 = "pora_metal_last_error"
+    fn validate_shader_dir(dir: std.ffi.CStr) -> i32 = "pora_metal_validate_shader_dir"
+
+    fn win_open(width: u32, height: u32, title: std.ffi.CStr, activate_app: u32, present: u32) -> u64 = "pora_metal_win_open"
     fn win_poll(handle: u64, mut out_input: WindowInput) -> i32 = "pora_metal_win_poll"
+
+    fn win_capture_pointer(handle: u64, capture: u32) = "pora_metal_win_capture_pointer"
     fn win_present(
         handle: u64,
         uniforms: pora_rhi.FrameUniforms,
@@ -264,6 +280,20 @@ pub fn upload_sdf_occluders(
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }
 
+/// Sprites, panels and text drawn over every following frame. `art` holds the pixels of all pictures; it may only grow.
+pub fn set_flat_layer(quads: [pora_rhi.FlatQuadGpu], art: [u32]) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.set_flat_layer(quads, art)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
+/// What lamps see in every following frame with rich lighting: `lamp_draws` and `lamp_instances` of a `pora_game.Scene`.
+pub fn set_lamp_shadows(draws: [pora_rhi.LampDrawGpu], instances: [pora_rhi.DrawInstance]) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.set_lamp_shadows(draws, instances)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
+}
+
 pub fn upload_nanite_dag(
     clusters: [pora_rhi.NaniteClusterGpu],
     packed_tris: [u32],
@@ -318,6 +348,24 @@ pub fn render_frame_png(
     }
 }
 
+/// Why the last call failed, naming the shader file when one is missing or does not compile ("" when nothing failed).
+pub fn last_error() -> str needs { NativeMetal } {
+    let buf = Vec.filled<u8>(2048u64, 0u8)
+    let n = std.num.min(NativeMetal.last_error(mut buf.slice_mut(0u64, 2048u64)), 2048u64)
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => "GPU error text is not valid UTF-8" }
+}
+
+/// Checks that every shader library the renderer needs exists in `dir` ("" = the normal lookup) and compiles.
+/// `Err` text names the first file that is missing or broken.
+pub fn validate_shader_dir(dir: str) -> Result<bool, str> needs { NativeMetal } {
+    provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(dir)) {
+            .Err(_) => .Err("shader directory path contains a NUL byte")
+            .Ok(cdir) => if NativeMetal.validate_shader_dir(cdir) == 0i32 { .Ok(true) } else { .Err(last_error()) }
+        }
+    }
+}
+
 pub fn gpu_device_name() -> str needs { NativeMetal } {
     let buf = Vec.filled<u8>(128u64, 0u8)
     let n = NativeMetal.device_name(mut buf.slice_mut(0u64, 128u64))
@@ -331,10 +379,16 @@ pub linear struct MetalWindow {
     priv handle: u64
 }
 
-pub fn MetalWindow.open(width: u32, height: u32, title: str, activate_app: bool) -> MetalWindow needs { NativeMetal } fails { MetalError } {
+/// `DrawnOnly` draws every frame but never shows it, to time the frame alone. A shown window adds the system compositor's
+/// own GPU work to the reading, and waiting for the display makes the GPU slow its clock to fit the refresh.
+/// `Shown` draws as fast as it can in the competitive preset; `Paced` always keeps to the display, so simple games stay cool.
+@derive(Copy, Eq)
+pub enum FrameOutput { Shown, Paced, DrawnOnly }
+
+pub fn MetalWindow.open(width: u32, height: u32, title: str, activate_app: bool, output: FrameOutput) -> MetalWindow needs { NativeMetal } fails { MetalError } {
     provide { std.mem.Arena } {
         let ctitle = try { std.ffi.CStr.from_str(title)? } catch { std.Malformed { .. } => fail .InvalidPath }
-        let h = NativeMetal.win_open(width, height, ctitle, if activate_app { 1u32 } else { 0u32 })
+        let h = NativeMetal.win_open(width, height, ctitle, if activate_app { 1u32 } else { 0u32 }, match output { .DrawnOnly => 0u32, .Shown => 1u32, .Paced => 2u32 })
         if h == 0u64 { fail .Unavailable }
         MetalWindow { handle: h }
     }
@@ -358,6 +412,11 @@ pub fn MetalWindow.poll(w: MetalWindow) -> WindowInput needs { NativeMetal } {
     }
     let _ = NativeMetal.win_poll(w.handle, mut inp)
     inp
+}
+
+/// Hides the pointer and holds it in place while the window is in front, for mouse look.
+pub fn MetalWindow.capture_pointer(w: MetalWindow, capture: bool) needs { NativeMetal } {
+    NativeMetal.win_capture_pointer(w.handle, if capture { 1u32 } else { 0u32 })
 }
 
 pub fn MetalWindow.present(

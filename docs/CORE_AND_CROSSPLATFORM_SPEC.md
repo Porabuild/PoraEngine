@@ -22,7 +22,7 @@
 3. **Zero-alloc hot paths (`@budget(max_heap_allocs: 0)`):** Use `v[i]` / `view_of()` / `slice_mut()` (avoiding silent-cloning `.get()`/`.slice()`); place `@budget` on test wrappers (never hot leaf helpers, as `@budget` suppresses inlining).
 4. **No symlinks or `../` C include paths inside packages:** `blood load` rejects them. Keep `sim_fuzz/` (`@tag("vm_fuzz")`) gated cleanly via `--skip-tag vm_fuzz` and `--tag vm_fuzz --engine vm --fuzz 40`.
 5. **Unaudited Blood crypto/TLS:** Never use `std.crypto`, `pkg/tls`, or `pkg/quic` in production networking; wrap audited OS/C crypto & QUIC libraries (`msquic` MIT / `quiche` BSD-2) via thin C23 shims.
-6. **WASM32 Single-Threaded + `<= 256 KB` Hard Discipline:** Never import native-FFI packages (`pora_io_native`, `pora_jobs`, `pora_physics_jolt`, `pora_net_native`) or JSON parsers (`level_loader.blood`) into `pora_web` or `pora_game_survivors`. Actively delete legacy dead weight on every wave so `web/pora_web.wasm` stays **`<= 246 KB` on macOS / `<= 254 KB` on Linux CI**.
+6. **WASM32 Single-Threaded + `<= 256 KB` Hard Discipline:** Never import native-FFI packages (`pora_io_native`, `pora_jobs`, `pora_physics_jolt`, `pora_net_native`) or JSON parsers (`level_json.blood`) into `pora_web` or `pora_game_survivors`. Actively delete legacy dead weight on every wave so `web/pora_web.wasm` stays **`<= 246 KB` on macOS / `<= 254 KB` on Linux CI**.
 
 ---
 

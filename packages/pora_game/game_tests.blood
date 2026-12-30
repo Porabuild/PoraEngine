@@ -1,0 +1,452 @@
+namespace pora_game.tests
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct Walker { x: f32, jumps: u32, seed: u64 }
+
+impl pora_game.Game for Walker {
+    fn title() -> str { "Walker" }
+    fn start(seed: u64) -> Walker { Walker { x: 0.0f32, jumps: 0u32, seed } }
+    fn step(mut g: Walker, inp: pora_game.Input) {
+        g.x += inp.axis(.A, .D) * 0.1f32
+        if inp.pressed(.Space) { g.jumps += 1u32 }
+    }
+    fn draw(g: Walker, mut s: pora_game.Scene) { s.cube(pora_math.Vec3.new(g.x, 0.0f32, 0.0f32), pora_math.Vec3.new(1.0f32, 1.0f32, 1.0f32), [1.0f32, 0.0f32, 0.0f32]) }
+}
+
+/// Grows until its numbers are no longer numbers, which no save can hold
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct Exploding { x: f32 }
+
+impl pora_game.Game for Exploding {
+    fn title() -> str { "Exploding" }
+    fn start(seed: u64) -> Exploding { Exploding { x: 1.0e30f32 } }
+    fn step(mut g: Exploding, inp: pora_game.Input) { g.x *= 1.0e30f32 }
+    fn draw(g: Exploding, mut s: pora_game.Scene) {}
+}
+
+fn script(text: str) -> Vec<pora_game.Input> {
+    match move pora_game.parse_script(text) { .Ok(v) => move v, .Err(_) => { assert false; Vec.new<pora_game.Input>() } }
+}
+
+fn script_error(text: str) -> str {
+    match move pora_game.parse_script(text) { .Ok(_) => "", .Err(e) => e.clone() }
+}
+
+fn load_error(text: str) -> str {
+    match move pora_game.load_text<Walker>(text) { .Ok(_) => "", .Err(e) => e.clone() }
+}
+
+test "scripts hold keys, press once and move the mouse" {
+    let s = script("wait*2 D*3 D+Space*2 mouse:4,-2.5*2 at:0.5,-1+MouseLeft")
+    assert s.len() == 10u64
+    assert !s[1].held(.D) && s[2].held(.D) && s[2].pressed(.D) && !s[3].pressed(.D)
+    assert s[5].pressed(.Space) && !s[5].pressed(.D) && s[6].held(.Space) && !s[6].pressed(.Space)
+    assert s[7].mouse_dx == 4.0f32 && s[8].mouse_dy == -2.5f32 && s[9].mouse_dx == 0.0f32
+    assert s[9].pointer_x == 0.5f32 && s[9].pointer_y == -1.0f32 && s[9].pressed(.MouseLeft)
+    assert s[2].axis(.A, .D) == 1.0f32 && s[0].axis(.A, .D) == 0.0f32
+}
+
+test "a wrong script says what is wrong" {
+    assert script_error("Spce").contains("did you mean 'Space'?")
+    assert script_error("D*x").contains("not a number of steps")
+    assert script_error("D*0").contains("steps must be")
+    assert script_error("D*30000 D*30000").contains("longer than")
+    assert script_error("mouse:1").contains("needs two numbers")
+}
+
+test "every key has its own bit" {
+    for i in 0..pora_game.ALL_KEYS.len() { assert pora_game.ALL_KEYS[i].mask() == 1u64 << i }
+}
+
+test "a quick tap reaches exactly one step however frames and steps line up" {
+    let f = pora_game.InputFeed.new()
+    let space = pora_game.Key.Space.mask()
+    // A frame without a step, then one with two steps
+    f.frame(pora_game.Input { down: space, mouse_dx: 3.0f32 })
+    f.frame(pora_game.Input { down: 0u64, mouse_dx: 2.0f32 })
+    let a = f.take()
+    let b = f.take()
+    assert a.pressed(.Space) && a.held(.Space) && a.mouse_dx == 5.0f32
+    assert !b.pressed(.Space) && !b.held(.Space) && b.mouse_dx == 0.0f32
+    // Held over several frames counts as one press
+    f.frame(pora_game.Input { down: space, mouse_dx: 0.0f32 })
+    assert f.take().pressed(.Space)
+    f.frame(pora_game.Input { down: space, mouse_dx: 0.0f32 })
+    let c = f.take()
+    assert c.held(.Space) && !c.pressed(.Space)
+}
+
+test "a save restores the game and refuses other text" {
+    let s = pora_game.start_session<Walker>(9_007_199_254_740_993u64)
+    for inp in script("D*7 Space A*2") { pora_game.advance<Walker>(mut s, inp) }
+    let text = pora_game.save_text<Walker>(s)
+    match move pora_game.load_text<Walker>(text) {
+        .Ok(l) => assert l.step == 10u64 && l.game.x == s.game.x && l.game.jumps == 1u32 && l.game.seed == 9_007_199_254_740_993u64
+        .Err(_) => assert false
+    }
+    assert load_error(text.replace("Walker", "Chess")).contains("not of 'Walker'")
+    assert load_error(text.replace("jumps", "hops")).contains("does not fit")
+    assert load_error("[]").contains("not a save file")
+}
+
+test "check_game accepts a sound game" {
+    assert pora_game.check_game<Walker>(1u64, script("D*20 Space A*20").view_of()) == ""
+}
+
+test "check_game refuses a game that cannot be saved" {
+    assert pora_game.check_game<Exploding>(1u64, script("wait*10").view_of()).contains("cannot load its own save")
+}
+
+test "a full scene counts what it leaves out" {
+    let s = pora_game.Scene.new()
+    let one = pora_math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+    for _ in 0..(pora_rhi.MAX_DRAW_INSTANCES + 3u32) { s.cube(one, one, [1.0f32; 3]) }
+    assert s.dropped == 3u32
+    s.begin(640u32, 360u32)
+    assert s.dropped == 0u32 && s.instances.len() == 0u64
+}
+
+const DOT: [str; 2] = ["R.", ".K"]
+
+test "pictures become screen pixels and are stored once" {
+    let s = pora_game.Scene.new()
+    s.begin(1440u32, 720u32)
+    assert s.screen_w == 1440.0f32
+    s.camera = .Flat { x: 2.0f32, y: 1.0f32, height: 7.2f32 }
+    let letters = s.art_pixels().len()
+    s.picture(DOT, "R=ff0000 K=102030", .World { at: pora_math.Vec3.new(3.0f32, 1.5f32, 0.0f32) }, 1.0f32, pora_game.AS_DRAWN)
+    s.picture(DOT, "R=ff0000 K=102030", .Screen { x: 10.0f32, y: 20.0f32 }, 4.0f32, pora_game.AS_DRAWN)
+    s.finish(1440u32, 720u32)
+    assert s.problem == "" && s.flat.len() == 2u64
+    // One metre is 100 pixels here: one metre right of the middle and half a metre up
+    let a = std.simd.f32x4.to_array(s.flat[0u64].center_half)
+    assert std.f32.abs(a[0] - 820.0f32) < 0.01f32 && std.f32.abs(a[1] - 310.0f32) < 0.01f32
+    assert std.f32.abs(a[2] - 50.0f32) < 0.01f32 && std.f32.abs(a[3] - 50.0f32) < 0.01f32
+    let b = std.simd.f32x4.to_array(s.flat[1u64].center_half)
+    assert b[0] == 10.0f32 && b[1] == 20.0f32 && b[3] == 2.0f32
+    // Both use the same four pixels, red in the lowest byte
+    assert s.art_pixels().len() == letters + 4u64 && s.flat[0u64].art_first == s.flat[1u64].art_first
+    let px = s.art_pixels()
+    assert px[letters] == 0xff0000ffu32 && px[letters + 1u64] == 0u32 && px[letters + 3u64] == 0xff302010u32
+}
+
+test "a mistake in a picture is reported" {
+    let s = pora_game.Scene.new()
+    s.picture(DOT, "R=ff0000", .Screen { x: 0.0f32, y: 0.0f32 }, 4.0f32, pora_game.AS_DRAWN)
+    assert s.problem == "row 1 of a picture uses 'K', but its colors are 'R=ff0000'"
+    s.begin(640u32, 360u32)
+    assert s.problem == ""
+    let ragged: [str; 2] = ["RR", "R"]
+    s.picture(ragged, "R=ff0000", .Screen { x: 0.0f32, y: 0.0f32 }, 4.0f32, pora_game.AS_DRAWN)
+    assert s.problem == "row 1 of a picture has 1 letters, the first row has 2"
+    // Drawing the same wrong picture again must say so again
+    s.begin(640u32, 360u32)
+    s.picture(ragged, "R=ff0000", .Screen { x: 0.0f32, y: 0.0f32 }, 4.0f32, pora_game.AS_DRAWN)
+    assert s.problem != ""
+}
+
+test "text is as wide as it says and aligns" {
+    let s = pora_game.Scene.new()
+    s.begin(1280u32, 720u32)
+    // H is 5 pixels wide, i is 1, one between them
+    assert s.text_width("Hi", 14.0f32) == 14.0f32
+    s.text("Hi", .Screen { x: 100.0f32, y: 50.0f32 }, 14.0f32, .Right, pora_game.WHITE)
+    s.text(" ", .Screen { x: 100.0f32, y: 50.0f32 }, 14.0f32, .Left, pora_game.WHITE)
+    s.finish(1280u32, 720u32)
+    assert s.flat.len() == 2u64
+    let h = std.simd.f32x4.to_array(s.flat[0u64].center_half)
+    assert h[0] - h[2] == 86.0f32 && h[1] == 50.0f32
+}
+
+test "a label over a 3D point shrinks with distance and hides behind the camera" {
+    let s = pora_game.Scene.new()
+    s.begin(720u32, 720u32)
+    s.camera = .Look { eye: pora_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), target: pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), fov_deg: 90.0f32 }
+    for z in [-2.0f32, -4.0f32, 3.0f32] { s.panel(.World { at: pora_math.Vec3.new(0.0f32, 1.0f32, z) }, 1.0f32, 1.0f32, 0.0f32, pora_game.WHITE, 1.0f32) }
+    s.finish(720u32, 720u32)
+    assert s.flat.len() == 2u64
+    let near = std.simd.f32x4.to_array(s.flat[0u64].center_half)
+    let far = std.simd.f32x4.to_array(s.flat[1u64].center_half)
+    assert std.f32.abs(near[1] - 180.0f32) < 0.1f32 && std.f32.abs(near[2] - 90.0f32) < 0.1f32
+    assert std.f32.abs(far[1] - 270.0f32) < 0.1f32 && std.f32.abs(far[2] - 45.0f32) < 0.1f32
+}
+
+priv fn loudest(pcm: [f32]) -> f32 {
+    let m = 0.0f32
+    for i in 0..pcm.len() { m = std.f32.max(m, std.f32.abs(pcm[i])) }
+    m
+}
+
+/// How often the wave crosses zero upwards in a second
+priv fn pitch(pcm: [f32]) -> f32 {
+    let n: u32 = 0u32
+    for i in 1..pcm.len() { if pcm[i - 1u64] <= 0.0f32 && pcm[i] > 0.0f32 { n += 1u32 } }
+    n.to_f32() * 44100.0f32 / pcm.len().to_f32()
+}
+
+test "sounds have the pitch, length and loudness they say" {
+    match pora_game.make_sound("square 440 0.5 0.4") {
+        .Ok(a) => {
+            assert a.len() == 22050u64
+            assert std.f32.abs(pitch(a.view_of()) - 440.0f32) < 6.0f32
+            assert loudest(a.view_of()) > 0.35f32 && loudest(a.view_of()) < 0.5f32
+            // It starts and ends in silence, or it would click
+            assert std.f32.abs(a[0]) < 0.01f32 && std.f32.abs(a[a.len() - 1u64]) < 0.01f32
+        }
+        .Err(_) => assert false
+    }
+    match pora_game.make_sound("sine 200 0.1 | sine 400 0.1 + noise 5000-200 0.3 0.2") {
+        .Ok(a) => assert a.len() == 13230u64
+        .Err(_) => assert false
+    }
+    assert pora_game.make_sound("sqare 440 0.5") is .Err(e) && e.starts_with("sound 'sqare 440 0.5':")
+    assert pora_game.make_sound("sine 440 99").is_err() && pora_game.make_sound("").is_err()
+}
+
+test "tunes loop, hold notes and name mistakes" {
+    // 120 beats a minute: a step is a quarter of a second
+    match pora_game.make_tune("bpm 120 | sine 0.5 A4 - . . | drums 0.3 k h") {
+        .Ok(t) => {
+            assert t.len() == 44100u64
+            assert loudest(t[11025u64..14000u64]) > 0.2f32
+        }
+        .Err(_) => assert false
+    }
+    match pora_game.make_tune("bpm 120 | sine 0.5 A4 - . .") {
+        .Ok(t) => {
+            assert std.f32.abs(pitch(t[0u64..22050u64]) - 440.0f32) < 6.0f32
+            assert loudest(t[22060u64..44100u64]) == 0.0f32
+        }
+        .Err(_) => assert false
+    }
+    assert pora_game.make_tune("bpm 120 | sine 0.5 H4") is .Err(e) && e.starts_with("tune: 'H4' in track 1 is not a note")
+    assert pora_game.make_tune("sine 0.5 A4").is_err()
+}
+
+const BLIP: str = "sine 800 0.05"
+
+priv fn heard(mut s: pora_game.Scene, a: u32, b: u32) -> u64 {
+    s.begin(640u32, 360u32)
+    s.camera = .Flat { x: 0.0f32, y: 0.0f32, height: 9.0f32 }
+    s.sound(BLIP, a, 0.5f32)
+    s.sound_at(BLIP, b, 0.5f32, pora_math.Vec3.new(-8.0f32, 0.0f32, 0.0f32))
+    s.finish(640u32, 360u32)
+    assert s.problem == ""
+    s.heard.len()
+}
+
+test "a sound plays when its number grows and only then" {
+    let s = pora_game.Scene.new()
+    assert heard(mut s, 5u32, 1u32) == 0u64
+    assert heard(mut s, 5u32, 1u32) == 0u64
+    assert heard(mut s, 6u32, 1u32) == 1u64 && s.heard[0].pan == 0.0f32
+    // The same recipe follows a second number of its own, heard from the left
+    assert heard(mut s, 6u32, 2u32) == 1u64 && s.heard[0].pan < -0.5f32
+    assert heard(mut s, 3u32, 0u32) == 0u64
+    assert heard(mut s, 4u32, 1u32) == 2u64
+    // A loaded game is not a burst of sound
+    s.forget_sounds()
+    assert heard(mut s, 90u32, 90u32) == 0u64
+    assert s.clip_count() == 1u32
+}
+
+test "a stick at rest is still, and every way to walk is equally fast" {
+    let f = pora_game.InputFeed.new()
+    f.frame(pora_game.Input { stick_x: 0.1f32, look_y: -0.09f32 })
+    let rest = f.take()
+    assert rest.stick_x == 0.0f32 && rest.look_y == 0.0f32
+    f.frame(pora_game.Input { stick_x: 0.0f32, stick_y: 1.0f32, look_x: -0.575f32 })
+    let full = f.take()
+    assert full.stick_y == 1.0f32 && std.f32.abs(full.look_x + 0.5f32) < 0.001f32
+    for i in [pora_game.Input { down: pora_game.Key.W.mask() | pora_game.Key.D.mask() }, pora_game.Input { stick_x: 0.8f32, stick_y: 0.8f32 },
+        pora_game.Input { down: pora_game.Key.PadUp.mask() | pora_game.Key.Up.mask() }] {
+        let (x, y) = i.go()
+        assert std.f32.abs(std.f32.sqrt(x * x + y * y) - 1.0f32) < 0.001f32 && y > 0.7f32
+    }
+}
+
+/// Which button of three is lit after a script, and which were chosen.
+priv fn use_menu(script: str) -> (u32, Vec<u32>) {
+    let rects = pora_game.column(3u32, 640.0f32, 300.0f32, 300.0f32, 60.0f32, 20.0f32)
+    let m = pora_game.Menu {}
+    let chosen = Vec.new<u32>()
+    match pora_game.parse_script(script) {
+        .Ok(inputs) => { for i in 0u64..inputs.len() { if m.step(inputs[i], rects.view_of()) is .Some(b) { chosen.push(b) } } }
+        .Err(_) => assert false
+    }
+    (m.at, move chosen)
+}
+
+test "a menu works with pointer, keys, pad and stick" {
+    // The third button lies at (640, 460): the pointer lights it, a click chooses it, a click beside it does nothing
+    let (lit, none) = use_menu("at:0,-0.2778")
+    assert lit == 2u32 && none.len() == 0u64
+    let (_, clicked) = use_menu("at:0,-0.2778+MouseLeft*5")
+    assert clicked.len() == 1u64 && clicked[0] == 2u32
+    let (_, beside) = use_menu("at:0.5,-0.2778+MouseLeft")
+    assert beside.len() == 0u64
+    // Held keys and a held stick move one place; the light goes round
+    let (down, _) = use_menu("Down*20 wait PadDown*3 wait stick:0,-1*20")
+    assert down == 0u32
+    let (up, chosen) = use_menu("stick:0,1*9 wait PadA*9")
+    assert up == 2u32 && chosen.len() == 1u64 && chosen[0] == 2u32
+    // A pointer that rests on a button does not hold the light there
+    let (moved, _) = use_menu("at:0,-0.2778*3 at:0,-0.2778+Down")
+    assert moved == 0u32
+}
+
+test "scripts take sticks and say what is wrong with them" {
+    match pora_game.parse_script("stick:1,-0.5+PadA*2") {
+        .Ok(i) => assert i.len() == 2u64 && i[1].stick_y == -0.5f32 && i[0].pressed(.PadA) && !i[1].pressed(.PadA)
+        .Err(_) => assert false
+    }
+    for bad in ["stick:2,0", "stik:1,0", "look:1"] { assert pora_game.parse_script(bad).is_err() }
+}
+
+/// Draws a picture with a mistake, but only for a moment.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct Blink { steps: u32 }
+
+impl pora_game.Game for Blink {
+    fn title() -> str { "Blink" }
+    fn start(seed: u64) -> Blink { Blink { steps: 0u32 } }
+    fn step(mut g: Blink, inp: pora_game.Input) { g.steps += 1u32 }
+    fn draw(g: Blink, mut s: pora_game.Scene) {
+        if g.steps > 20u32 && g.steps < 40u32 { s.picture(["RX"], "R=ff0000", .Screen { x: 0.0f32, y: 0.0f32 }, 10.0f32, pora_game.AS_DRAWN) }
+    }
+}
+
+test "check_game finds a drawing mistake in the middle of a game" {
+    assert pora_game.check_game<Blink>(1u64, script("wait*90").view_of()).contains("drawing")
+}
+
+test "effects come first, the farthest before the nearer ones, and are counted" {
+    let s = pora_game.Scene.new()
+    s.begin(1280u32, 720u32)
+    s.camera = .Look { eye: pora_math.Vec3.new(0.0f32, 1.0f32, 5.0f32), target: pora_math.VEC3_ZERO, fov_deg: 60.0f32 }
+    s.panel(.Screen { x: 10.0f32, y: 10.0f32 }, 8.0f32, 8.0f32, 0.0f32, pora_game.WHITE, 1.0f32)
+    s.glow(pora_math.Vec3.new(0.0f32, 1.0f32, 2.0f32), 0.5f32, pora_game.WHITE, 1.0f32)
+    s.smoke(pora_math.Vec3.new(0.0f32, 1.0f32, -4.0f32), 0.5f32, pora_game.WHITE, 1.0f32, 0.0f32)
+    let a = pora_game.Edge { near: pora_math.VEC3_ZERO, tip: pora_math.VEC3_UP }
+    let b = pora_game.Edge { near: pora_math.VEC3_RIGHT, tip: pora_math.Vec3.new(1.0f32, 1.0f32, 0.0f32) }
+    s.trail([a, b], pora_game.WHITE, 1.0f32)
+    // The outer half of a trail ends in nothing at the tip, so it never has a hard edge
+    let outer = s.effects[s.effects.len() - 1u64]
+    assert outer.at[2].dist(b.tip) < 0.001f32 && outer.fade[2] == 0.0f32 && outer.fade[3] == 1.0f32
+    s.finish(1280u32, 720u32)
+    assert s.flat.len() == 3u64 + 10u64
+    // Kind in bits 2 and up: smoke, sheets, glow, then the panel
+    assert s.flat[0].mirrored == 10u32 && s.flat[1].mirrored == 2u32 && s.flat[s.flat.len() - 2u64].mirrored == 6u32 && s.flat[s.flat.len() - 1u64].mirrored == 0u32
+    // The trail starts at one edge and ends at the other
+    let last = std.simd.f32x4.to_array(s.flat[10u64].color)
+    let first = std.simd.f32x4.to_array(s.flat[1].center_half)
+    assert std.f32.abs(last[0]) < 1.01f32 && std.f32.abs(first[0]) < 1.01f32
+    for _ in 0u64..pora_game.MAX_EFFECTS + 5u64 { s.glow(pora_math.VEC3_ZERO, 0.1f32, pora_game.WHITE, 1.0f32) }
+    assert s.dropped == 5u32 + 2u32 + 10u32
+}
+
+test "solids remember what they are made of" {
+    let s = pora_game.Scene.new()
+    s.begin(1280u32, 720u32)
+    s.cube(pora_math.VEC3_ZERO, pora_math.Vec3.splat(1.0f32), pora_game.WHITE)
+    s.surface = .Stone
+    s.cube(pora_math.VEC3_ZERO, pora_math.Vec3.splat(1.0f32), pora_game.WHITE)
+    let (plain, stone) = (std.simd.f32x4.to_array(s.instances[0].albedo_rough)[3], std.simd.f32x4.to_array(s.instances[1].albedo_rough)[3])
+    assert plain == 0.85f32 && std.f32.floor(stone) == 7.0f32
+    s.begin(1280u32, 720u32)
+    assert s.surface == .Plain && s.fog == 0.0f32
+}
+
+priv fn lamp_scene(quality: pora_game.Quality) -> pora_game.Scene {
+    let s = pora_game.Scene.new()
+    s.begin(1280u32, 720u32)
+    s.camera = .Look { eye: pora_math.Vec3.new(0.0f32, 2.0f32, 6.0f32), target: pora_math.VEC3_ZERO, fov_deg: 60.0f32 }
+    s.quality = quality
+    s
+}
+
+test "a lamp draws each thing only on the sides that see it" {
+    let s = lamp_scene(.Rich)
+    let one = pora_math.Vec3.splat(1.0f32)
+    s.light(pora_math.VEC3_ZERO, 10.0f32, pora_game.WHITE, 5.0f32)
+    s.cube(pora_math.Vec3.new(4.0f32, 0.0f32, 0.0f32), one, pora_game.WHITE)
+    s.ball(pora_math.Vec3.new(0.0f32, -4.0f32, 0.0f32), 0.5f32, pora_game.WHITE, 0.0f32)
+    // Out of reach, and a thing that shines by itself
+    s.cube(pora_math.Vec3.new(0.0f32, 0.0f32, 14.0f32), one, pora_game.WHITE)
+    s.cube_with(pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), one, 0.0f32, pora_game.WHITE, 2.0f32)
+    s.finish(1280u32, 720u32)
+    assert s.lamp_draws.len() == 2u64 && s.lamp_instances.len() == 2u64
+    // Sides are +X, -X, +Y, -Y, +Z, -Z, and the instance carries its tile
+    assert s.lamp_draws[0].tile == 0u32 && s.lamp_draws[1].tile == 3u32 && s.lamp_draws[0].mesh != s.lamp_draws[1].mesh
+    assert std.simd.f32x4.to_array(s.lamp_instances[1].scale_mesh)[3] == 3.0f32
+}
+
+test "a thing across an edge is on both sides, and neighbours with one mesh are drawn together" {
+    let s = lamp_scene(.Rich)
+    s.light(pora_math.VEC3_ZERO, 10.0f32, pora_game.WHITE, 5.0f32)
+    for y in [0.0f32, 0.2f32] { s.cube(pora_math.Vec3.new(3.0f32, y, 3.0f32), pora_math.Vec3.splat(1.0f32), pora_game.WHITE) }
+    s.finish(1280u32, 720u32)
+    assert s.lamp_draws.len() == 2u64 && s.lamp_draws[0].count == 2u32 && s.lamp_draws[1].tile == 4u32 && s.lamp_draws[1].first == 2u32
+}
+
+priv fn shadow_of(s: pora_game.Scene, i: u64) -> f32 { std.simd.f32x4.to_array(s.lights[i].color_intensity)[3] }
+
+test "the lamps that matter cast shadows, and the last one fades before it changes" {
+    let s = lamp_scene(.Rich)
+    for i in 0u32..6u32 { s.light(pora_math.Vec3.new(i.to_f32() * 3.0f32, 0.0f32, 0.0f32), 5.0f32, pora_game.WHITE, 2.0f32) }
+    // The nearest was added last
+    s.light(pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 9.0f32, pora_game.WHITE, 2.0f32)
+    // As near as the fourth of the others
+    s.light(pora_math.Vec3.new(-6.0f32, 0.0f32, 0.0f32), 5.0f32, pora_game.WHITE, 2.0f32)
+    s.finish(1280u32, 720u32)
+    assert std.simd.f32x4.to_array(s.lights[0].pos_radius)[3] == 9.0f32 && shadow_of(s, 0u64) == 1.0f32
+    assert shadow_of(s, 3u64) < 0.01f32 && shadow_of(s, 4u64) == 0.0f32
+    // The color holds the strength
+    assert std.simd.f32x4.to_array(s.lights[7].color_intensity)[0] == 2.0f32
+}
+
+test "fast lighting and side views have no lamp shadows" {
+    for flat in [false, true] {
+        let s = lamp_scene(if flat { .Rich } else { .Fast })
+        if flat { s.camera = .Flat { x: 0.0f32, y: 0.0f32, height: 10.0f32 } }
+        s.light(pora_math.VEC3_ZERO, 10.0f32, pora_game.WHITE, 5.0f32)
+        s.cube(pora_math.Vec3.new(2.0f32, 0.0f32, 0.0f32), pora_math.Vec3.splat(1.0f32), pora_game.WHITE)
+        s.finish(1280u32, 720u32)
+        assert !s.is_rich() && s.lamp_draws.len() == 0u64
+    }
+}
+
+test "statues and grass are built once and drawn often" {
+    let s = lamp_scene(.Rich)
+    let zero = pora_math.VEC3_ZERO
+    let version = s.meshes_version
+    for i in 0u32..50u32 {
+        s.prop("bones", pora_actor.bones, zero, pora_math.Quat.from_yaw(i.to_f32()), 1.0f32, [1.0f32; 3])
+        s.grass(zero, 0.3f32, [0.2f32, 0.2f32, 0.1f32], i.to_f32())
+    }
+    assert s.meshes_version == version + 2u64 && s.instances.len() == 100u64 && s.problem == ""
+    // Far away each gets a simpler mesh
+    s.camera = .Look { eye: pora_math.Vec3.new(0.0f32, 1.0f32, 40.0f32), target: zero, fov_deg: 50.0f32 }
+    let near = std.simd.f32x4.to_array(s.instances[0].scale_mesh)[3]
+    s.finish(1600u32, 900u32)
+    assert std.simd.f32x4.to_array(s.instances[0].scale_mesh)[3] == near + 2.0f32
+}
+
+test "a lamp sees a statue with its whole height" {
+    let s = lamp_scene(.Rich)
+    s.light(pora_math.Vec3.new(0.0f32, 2.2f32, 0.0f32), 6.0f32, [1.0f32; 3], 10.0f32)
+    // Its foot is below the lamp and its head beside it
+    s.prop("statue", pora_actor.statue, pora_math.Vec3.new(1.2f32, 0.0f32, 0.0f32), pora_math.QUAT_IDENTITY, 1.0f32, [1.0f32; 3])
+    s.finish(1600u32, 900u32)
+    let sides: u32 = 0u32
+    for d in s.lamp_draws.view_of() { sides |= 1u32 << d.tile }
+    assert (sides & 1u32) != 0u32 && (sides & 8u32) != 0u32 && (sides & 2u32) == 0u32
+}
+
+test "a game can hold seventy figures" {
+    let s = pora_game.Scene.new()
+    assert (pora_rhi.MAX_MESH_ASSETS - 1u32 - s.pool.mesh_count()) / 3u32 >= 70u32
+}

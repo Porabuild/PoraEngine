@@ -304,9 +304,26 @@ float4 post_agx_fs(PostVSOut inp) : SV_Target {
         return float4(scene_col.rgb, 1.0);
     }
 
+    if ((((uint)u.svt_params.w) & (8192u | PORA_FLAG_RC_GI_AO)) == (8192u | PORA_FLAG_RC_GI_AO)) {
+        // New games with rich lighting: what is brighter than white shines over its edges
+        float3 seen = max(scene_col.rgb, float3(0.0, 0.0, 0.0)) + bloom_tex.SampleLevel(linear_clamp, inp.uv, 0.0).rgb * u.post_params.w;
+        // Finer than one step of the display, so dark skies show no bands
+        float grain = (interleaved_gradient_noise(inp.clip_pos.xy, 0.0) - 0.5) / 255.0;
+        return float4(true_color_srgb(seen * ((u.post_params.x > 0.01) ? u.post_params.x : 1.0)) + grain, 1.0);
+    }
+
+    // `sky_fs` marks a plain sky, which keeps its exact color
+    if (scene_col.a < -0.5) {
+        float3 c = saturate(u.sky_zenith_fog.rgb);
+        return float4(lerp(c * 12.92, 1.055 * pow(max(c, float3(1e-5, 1e-5, 1e-5)), float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) - 0.055, step(float3(0.0031308, 0.0031308, 0.0031308), c)), 1.0);
+    }
+
     uint flags = (uint)u.svt_params.w;
     bool is_esports = ((flags & 8192u) != 0u);
     float3 hdr = max(scene_col.rgb, float3(0.0, 0.0, 0.0));
+    if (is_esports && wants_true_color(u.reserved0.z)) {
+        return float4(true_color_srgb(hdr * ((u.post_params.x > 0.01) ? u.post_params.x : 1.0)), 1.0);
+    }
 
     // 0. Clean-room 5-tap RCAS contrast-adaptive sharpening (zero halos/ringing, crisp AAA masonry & esports silhouettes!)
     float sharpen_str = (u.reserved0.y > 0.0001) ? unpack_sharpen_strength(u.reserved0.y) : 0.38;

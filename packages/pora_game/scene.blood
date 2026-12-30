@@ -1,0 +1,485 @@
+/// What a game draws into: boxes, lights, flat shapes and a camera. Colors are linear RGB, 0 to 1.
+namespace pora_game
+
+@derive(Copy)
+pub enum Camera {
+    /// Side view for 2D games, looking along -Z: `height` metres are visible from top to bottom
+    Flat { x: f32, y: f32, height: f32 }
+    /// 3D view with a vertical field of view in degrees
+    Look { eye: pora_math.Vec3, target: pora_math.Vec3, fov_deg: f32 }
+}
+
+pub struct Scene {
+    pub camera: Camera
+    pub sky: [f32; 3]
+    /// Direction towards the sun
+    pub sun: pora_math.Vec3
+    pub sun_strength: f32
+    /// Color of the sunlight, a little warm; `[0.6, 0.75, 1.0]` is moonlight
+    pub sun_color: [f32; 3]
+    /// Light that reaches everything, shadows included
+    pub ambient: f32
+    /// Part of the light that one metre of air swallows; 0.02 is a hazy evening. Far things take the color of the sky.
+    pub fog: f32
+    /// Rain on stone and earth, 0 to 1: they get dark and shiny, and water stands in the low places. Only in 3D views.
+    pub wet: f32
+    /// What cubes, balls and tubes are made of until the game changes it: `.Stone`, `.Wood`, `.Earth`, `.Metal`, `.Plain` ...
+    pub surface: pora_actor.Surface
+    /// `.Rich` until the game changes it; side views are always `.Fast`
+    pub quality: Quality
+    /// Set in `draw` to hide the pointer and get endless mouse movement, for first person games
+    pub capture_pointer: bool
+    /// Set for a sky with clouds, the sun or moon where `sun` points, and stars when `sky` is dark; otherwise it is a plain
+    /// `sky` color
+    pub clouds: bool
+    /// Width of the screen for `Place.Screen`; its height is always `SCREEN_H`. Set before `draw`.
+    pub screen_w: f32
+    /// The first mistake found in what the game drew, "" when there is none. The tools report it as an error.
+    pub problem: str
+    /// Boxes, lights and flat shapes that did not fit
+    pub dropped: u32
+    pub instances: Vec<pora_rhi.DrawInstance>
+    pub lights: Vec<pora_rhi.PointLightGpu>
+    pub uniforms: pora_rhi.FrameUniforms
+    pub pool: pora_rhi.GpuMeshPool
+    /// Flat shapes in screen pixels, ready after `finish`
+    pub flat: Vec<pora_rhi.FlatQuadGpu>
+    /// What the lamps see, ready after `finish`: which mesh goes how often into which tile
+    pub lamp_draws: Vec<pora_rhi.LampDrawGpu>
+    pub lamp_instances: Vec<pora_rhi.DrawInstance>
+    priv lamp_order: Vec<u64>
+    priv flat_items: Vec<FlatItem>
+    priv effects: Vec<Effect>
+    priv art: ArtStore
+    /// Sounds to start in this frame, ready after `finish`
+    pub heard: Vec<Heard>
+    /// The tune that plays now
+    pub music_clip: Option<u32>
+    pub music_volume: f32
+    priv sounds: SoundStore
+    priv sound_calls: Vec<SoundCall>
+    /// Joints of all characters in this frame
+    pub bones: Vec<pora_rhi.BoneMatGpu>
+    /// Goes up when a new figure was built, so the GPU needs the meshes again
+    pub meshes_version: u64
+    priv figures: Vec<BuiltFigure>
+    /// Which instances are characters
+    priv actors: Vec<u64>
+    /// Which instances are statues, trees, grass and the like
+    priv sculpts: Vec<u64>
+    priv box_mesh: u32
+    priv ball_mesh: u32
+    priv tube_mesh: u32
+    priv last_vp: Option<pora_math.Mat4>
+}
+
+/// The shaders still treat lower mesh numbers as terrain, water, heroes and so on
+const RESERVED_MESH_SLOTS: u32 = 40u32
+
+pub fn Scene.new() -> Scene {
+    let pool = pora_rhi.GpuMeshPool.new(256u64, 256u64, 16u64)
+    let (v, ix) = unit_cube()
+    for _ in 0u32..RESERVED_MESH_SLOTS { let _ = pool.register_mesh(v.view_of(), ix.view_of(), [], 0u32) }
+    let (id, _, _) = pora_assets.register_raw_mesh_in_pool_skinned(mut pool, v.view_of(), ix.view_of(), [], 0u32, 0u32)
+    let (bv, bi) = unit_ball()
+    let (ball, _, _) = pora_assets.register_raw_mesh_in_pool_skinned(mut pool, bv.view_of(), bi.view_of(), [], 0u32, 0u32)
+    let (tv, ti) = unit_tube()
+    let (tube, _, _) = pora_assets.register_raw_mesh_in_pool_skinned(mut pool, tv.view_of(), ti.view_of(), [], 0u32, 0u32)
+    let s = Scene {
+        camera: .Flat { x: 0.0f32, y: 0.0f32, height: 10.0f32 },
+        sky: [0.0f32; 3], sun: pora_math.VEC3_UP, sun_strength: 0.0f32, sun_color: [1.0f32; 3], ambient: 0.0f32, fog: 0.0f32, wet: 0.0f32, surface: .Plain, quality: .Rich,
+        capture_pointer: false, clouds: false, screen_w: 0.0f32, problem: "", dropped: 0u32,
+        instances: Vec.with_capacity<pora_rhi.DrawInstance>(pora_rhi.MAX_DRAW_INSTANCES.to_u64()),
+        lights: Vec.with_capacity<pora_rhi.PointLightGpu>(pora_rhi.MAX_POINT_LIGHTS.to_u64()),
+        uniforms: pora_rhi.FrameUniforms.zeroed(),
+        lamp_draws: Vec.new<pora_rhi.LampDrawGpu>(), lamp_instances: Vec.new<pora_rhi.DrawInstance>(), lamp_order: Vec.new<u64>(),
+        flat: Vec.new<pora_rhi.FlatQuadGpu>(), flat_items: Vec.new<FlatItem>(), effects: Vec.new<Effect>(), art: ArtStore.new(),
+        heard: Vec.new<Heard>(), music_clip: .None, music_volume: 0.0f32, sounds: SoundStore.new(), sound_calls: Vec.new<SoundCall>(),
+        bones: Vec.new<pora_rhi.BoneMatGpu>(), meshes_version: 1u64, figures: Vec.new<BuiltFigure>(), actors: Vec.new<u64>(), sculpts: Vec.new<u64>(),
+        pool, box_mesh: id, ball_mesh: ball, tube_mesh: tube, last_vp: .None,
+    }
+    s.begin(16u32, 9u32)
+    s
+}
+
+/// Width of the screen in the units of `Place.Screen` for a picture of this size.
+pub fn screen_width(width: u32, height: u32) -> f32 { SCREEN_H * width.to_f32() / std.f32.max(1.0f32, height.to_f32()) }
+
+/// Empties the scene and puts the settings back, so a frame never depends on the one before. Takes the picture size.
+pub fn Scene.begin(mut s: Scene, width: u32, height: u32) {
+    s.camera = .Flat { x: 0.0f32, y: 0.0f32, height: 10.0f32 }
+    s.sky = [0.25f32, 0.5f32, 0.95f32]
+    s.sun = pora_math.Vec3.new(0.35f32, 0.75f32, 0.55f32)
+    // Together about 1 on the ground, so a color looks the way the game gave it
+    s.sun_strength = 2.8f32
+    s.sun_color = [1.0f32, 0.97f32, 0.9f32]
+    s.ambient = 0.3f32
+    s.fog = 0.0f32
+    s.wet = 0.0f32
+    s.surface = .Plain
+    s.quality = .Rich
+    s.capture_pointer = false
+    s.clouds = false
+    s.screen_w = screen_width(width, height)
+    s.problem = ""
+    s.flat_items.clear()
+    s.effects.clear()
+    s.sound_calls.clear()
+    s.sounds.frame += 1u64
+    s.music_clip = .None
+    s.dropped = 0u32
+    s.instances.clear()
+    s.bones.clear()
+    s.actors.clear()
+    s.sculpts.clear()
+    s.lights.clear()
+}
+
+pub fn Scene.cube(mut s: Scene, center: pora_math.Vec3, size: pora_math.Vec3, color: [f32; 3]) {
+    s.cube_with(center, size, 0.0f32, color, 0.0f32)
+}
+
+/// `yaw` turns the box around the vertical axis in radians; `glow` makes it shine by itself.
+pub fn Scene.cube_with(mut s: Scene, center: pora_math.Vec3, size: pora_math.Vec3, yaw: f32, color: [f32; 3], glow: f32) {
+    s.solid(s.box_mesh, center, size, yaw, color, glow)
+}
+
+/// Draws one of the built-in meshes, each 1 m in size.
+priv fn Scene.solid(mut s: Scene, mesh: u32, center: pora_math.Vec3, size: pora_math.Vec3, yaw: f32, color: [f32; 3], glow: f32) {
+    if s.instances.len() >= pora_rhi.MAX_DRAW_INSTANCES.to_u64() { s.dropped += 1u32; return }
+    s.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([center.x, center.y, center.z, yaw]),
+        scale_mesh: std.simd.f32x4.from_array([size.x, size.y, size.z, mesh.to_f32()]),
+        // The whole part names the surface, see `arena_vs`
+        albedo_rough: std.simd.f32x4.from_array([color[0], color[1], color[2], s.surface.number().to_f32() + (if s.surface == .Metal { 0.4f32 } else { 0.85f32 })]),
+        metal_emit_flash: std.simd.f32x4.from_array([if s.surface == .Metal { 1.0f32 } else { 0.0f32 }, glow, 0.0f32, 0.0f32]),
+    })
+}
+
+/// A box turned any way, for example with the `turn` of a physics body.
+pub fn Scene.cube_turned(mut s: Scene, center: pora_math.Vec3, size: pora_math.Vec3, turn: pora_math.Quat, color: [f32; 3], glow: f32) {
+    s.solid_turned(s.box_mesh, center, size, turn, color, glow)
+}
+
+priv fn Scene.solid_turned(mut s: Scene, mesh: u32, center: pora_math.Vec3, size: pora_math.Vec3, turn: pora_math.Quat, color: [f32; 3], glow: f32) {
+    let before = s.instances.len()
+    s.solid(mesh, center, size, 0.0f32, color, glow)
+    if s.instances.len() > before { s.instances[before] = s.instances[before].turned(turn) }
+}
+
+pub fn Scene.ball(mut s: Scene, center: pora_math.Vec3, radius: f32, color: [f32; 3], glow: f32) {
+    s.solid(s.ball_mesh, center, pora_math.Vec3.splat(radius * 2.0f32), 0.0f32, color, glow)
+}
+
+/// A round bar along its own Y axis, without round ends.
+pub fn Scene.tube(mut s: Scene, center: pora_math.Vec3, radius: f32, length: f32, turn: pora_math.Quat, color: [f32; 3], glow: f32) {
+    s.solid_turned(s.tube_mesh, center, pora_math.Vec3.new(radius * 2.0f32, length, radius * 2.0f32), turn, color, glow)
+}
+
+/// A physics body in its shape, where it is now.
+pub fn Scene.body(mut s: Scene, b: Body, color: [f32; 3]) {
+    match b.shape {
+        .Box { half } => s.cube_turned(b.pos, half.scale(2.0f32), b.turn, color, 0.0f32)
+        .Ball { radius } => s.ball(b.pos, radius, color, 0.0f32)
+        .Capsule { radius, half } => {
+            let up = b.turn.turn(pora_math.VEC3_UP).scale(half)
+            s.tube(b.pos, radius, half * 2.0f32, b.turn, color, 0.0f32)
+            s.ball(b.pos.add(up), radius, color, 0.0f32)
+            s.ball(b.pos.sub(up), radius, color, 0.0f32)
+        }
+    }
+}
+
+pub fn Scene.light(mut s: Scene, pos: pora_math.Vec3, radius: f32, color: [f32; 3], strength: f32) {
+    if s.lights.len() >= pora_rhi.MAX_POINT_LIGHTS.to_u64() { s.dropped += 1u32; return }
+    s.lights.push(pora_rhi.PointLightGpu {
+        pos_radius: std.simd.f32x4.from_array([pos.x, pos.y, pos.z, radius]),
+        color_intensity: std.simd.f32x4.from_array([color[0], color[1], color[2], strength]),
+    })
+}
+
+/// The three meshes follow each other: full detail, then for things farther away. `reach` is how far it goes from its place.
+priv struct BuiltFigure { name: str, mesh: u32, reach: f32 }
+
+/// Triangles of the simpler meshes in metres, for something as large as a person
+const FARTHER: [f32; 2] = [0.017f32, 0.045f32]
+/// How far a person reaches from the ground between the feet
+const PERSON: f32 = 1.8f32
+
+/// The mesh with this name, or `.Err` with whether there is room for a new one.
+priv fn Scene.built(mut s: Scene, name: str) -> Result<u32, bool> {
+    for i in 0..s.figures.len() { if s.figures[i].name == name { return .Ok(s.figures[i].mesh) } }
+    if s.pool.mesh_count() + 3u32 <= pora_rhi.MAX_MESH_ASSETS - 1u32 { return .Err(true) }
+    if s.problem.is_empty() { s.problem = "figure '$name': a game can hold ${s.figures.len()} figures, and all of them are used" }
+    .Err(false)
+}
+
+priv fn Scene.keep(mut s: Scene, name: str, reach: f32, details: [pora_actor.FigureMesh; 3]) -> u32 {
+    let id = s.pool.mesh_count()
+    for i in 0u64..3u64 { let _ = s.pool.register_skinned_mesh(details[i].vertices.view_of(), details[i].weights.view_of(), details[i].indices.view_of(), [], 0u32) }
+    s.figures.push(BuiltFigure { name: name.clone(), mesh: id, reach })
+    s.meshes_version += 1u64
+    id
+}
+
+/// Builds a figure if it is not there yet, which takes a few tenths of a second. Call it in every `draw` for all figures
+/// that may appear later, so the game does not stop when one does. Returns its number, or nothing when it is wrong.
+pub fn Scene.figure(mut s: Scene, name: str, make: fn() -> pora_actor.Figure) -> Option<u32> {
+    match s.built(name) {
+        .Ok(mesh) => { return .Some(mesh) }
+        .Err(room) => { if !room { return .None } }
+    }
+    match move make().build() {
+        .Err(e) => {
+            if s.problem.is_empty() { s.problem = "figure '$name': $e" }
+            .None
+        }
+        .Ok(m) => {
+            let reach = m.reach()
+            let k = reach / PERSON
+            let (mid, far) = (m.simpler(FARTHER[0] * k), m.simpler(FARTHER[1] * k))
+            .Some(s.keep(name, reach, [move m, move mid, move far]))
+        }
+    }
+}
+
+/// Draws something that `make` builds and that has no joints: a statue, a rock, a tree. `size` 1 is the size it was made
+/// in, and `color` colors it, white leaves it as it is. Built once for each `name`, like the figure of an actor.
+pub fn Scene.prop(mut s: Scene, name: str, make: fn() -> pora_actor.Figure, at: pora_math.Vec3, turn: pora_math.Quat, size: f32, color: [f32; 3]) {
+    if s.figure(name, make) is .Some(mesh) { s.sculpted(mesh, at, turn, size, color) }
+}
+
+/// A tuft of grass, `height` metres high and nearly twice as wide, that moves in the wind with `time` in seconds. Set
+/// hundreds of them close together; they look different by themselves. `[0.10, 0.11, 0.04]` is dry grass.
+pub fn Scene.grass(mut s: Scene, at: pora_math.Vec3, height: f32, color: [f32; 3], time: f32) {
+    let mesh = match s.built("(grass)") {
+        .Ok(m) => m
+        .Err(room) => {
+            if !room { return }
+            s.keep("(grass)", 1.2f32, [pora_actor.tuft(0u32), pora_actor.tuft(1u32), pora_actor.tuft(2u32)])
+        }
+    }
+    // Gusts run over the ground, and every tuft trembles a little on its own
+    let gust = std.f32.sin(time * 1.3f32 - at.x * 0.55f32 - at.z * 0.3f32) * 0.055f32 + std.f32.sin(time * 4.1f32 + at.x * 5.3f32 + at.z * 3.7f32) * 0.022f32
+    let turn = pora_math.Quat.from_axis_angle(pora_math.Vec3.new(0.4f32, 0.0f32, -0.9165f32), 0.05f32 + gust).mul(pora_math.Quat.from_yaw(at.x * 37.0f32 + at.z * 71.0f32))
+    s.sculpted(mesh, at, turn, height, color)
+}
+
+/// The whole part of the roughness that marks something sculpted, see `arena_vs`
+const SCULPTED: f32 = 15.5f32
+
+priv fn Scene.sculpted(mut s: Scene, mesh: u32, at: pora_math.Vec3, turn: pora_math.Quat, size: f32, color: [f32; 3]) {
+    if s.instances.len() >= pora_rhi.MAX_DRAW_INSTANCES.to_u64() { s.dropped += 1u32; return }
+    s.sculpts.push(s.instances.len())
+    s.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([at.x, at.y, at.z, 0.0f32]),
+        scale_mesh: std.simd.f32x4.from_array([size, size, size, mesh.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([color[0], color[1], color[2], SCULPTED]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.0f32; 4]),
+    }.turned(turn))
+}
+
+/// Draws a character in the figure that `make` builds. It is built once for each `name`, so use a new name for another
+/// look. `flash` from 0 to 1 lights it up, for example when it is hit.
+pub fn Scene.actor(mut s: Scene, a: pora_actor.Actor, name: str, make: fn() -> pora_actor.Figure, flash: f32) {
+    let .Some(mesh) = s.figure(name, make) else { return }
+    let first = s.bones.len().to_u32()
+    if s.instances.len() >= pora_rhi.MAX_DRAW_INSTANCES.to_u64() || first + pora_actor.JOINTS.to_u32() > BONES_MAX { s.dropped += 1u32; return }
+    a.placed().bones(mut s.bones)
+    s.actors.push(s.instances.len())
+    let size = a.height / 1.8f32
+    s.instances.push(pora_rhi.DrawInstance {
+        pos_yaw: std.simd.f32x4.from_array([a.pos.x, a.pos.y, a.pos.z, a.yaw]),
+        scale_mesh: std.simd.f32x4.from_array([size, size, size, mesh.to_f32()]),
+        albedo_rough: std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, 0.5f32]),
+        metal_emit_flash: std.simd.f32x4.from_array([0.0f32, flash * 0.18f32, flash, pora_rhi.pack_instance_skin_tag(0u32, first)]),
+    })
+}
+
+/// `MAX_SKIN_BONES` of the shaders, less the last one that an instance cannot name
+const BONES_MAX: u32 = 4094u32
+
+/// Characters and things that are small on the screen get a simpler mesh.
+priv fn Scene.pick_detail(mut s: Scene) {
+    for n in 0u64..s.actors.len() + s.sculpts.len() {
+        let sculpt = n >= s.actors.len()
+        let i = if sculpt { s.sculpts[n - s.actors.len()] } else { s.actors[n] }
+        let at = std.simd.f32x4.to_array(s.instances[i].pos_yaw)
+        // How large a metre is on the screen, against the height of the picture
+        let seen = match s.camera {
+            .Flat { x, y, height } => 1.0f32 / height
+            .Look { eye, target, fov_deg } => {
+                let (sn, cs) = std.f32.sin_cos(fov_deg * 0.0087266f32)
+                cs / (2.0f32 * sn * std.f32.max(pora_math.Vec3.new(at[0], at[1], at[2]).dist(eye) - 1.0f32, 0.3f32))
+            }
+        }
+        let shape = std.simd.f32x4.to_array(s.instances[i].scale_mesh)
+        // The simpler meshes of large things are coarser
+        if sculpt { seen *= s.reach_of(shape[3].to_u32()) * shape[1] / PERSON }
+        if seen > 0.17f32 { continue }
+        s.instances[i].scale_mesh = std.simd.f32x4.from_array([shape[0], shape[1], shape[2], shape[3] + (if seen > 0.05f32 { 1.0f32 } else { 2.0f32 })])
+    }
+}
+
+/// How far a built mesh of size 1 reaches from its place
+fn Scene.reach_of(s: Scene, mesh: u32) -> f32 {
+    let k = ((mesh - s.tube_mesh - 1u32) / 3u32).to_u64()
+    if k < s.figures.len() { s.figures[k].reach } else { PERSON }
+}
+
+/// Whether this picture gets the rich lighting: `quality` asks for it and the camera is not a side view.
+pub fn Scene.is_rich(s: Scene) -> bool { s.quality == .Rich && s.camera is .Look { eye: _, target: _, fov_deg: _ } }
+
+/// Fills the values the renderer needs. The tools call this after `draw`.
+pub fn Scene.finish(mut s: Scene, width: u32, height: u32) {
+    s.pick_detail()
+    let aspect = width.to_f32() / std.f32.max(1.0f32, height.to_f32())
+    let (vp, eye, focus) = match s.camera {
+        .Flat { x, y, height: h } => {
+            let eye = pora_math.Vec3.new(x, y, 30.0f32)
+            let focus = pora_math.Vec3.new(x, y, 0.0f32)
+            let half = h * 0.5f32
+            let proj = pora_math.Mat4.ortho_rh_zo(-half * aspect, half * aspect, -half, half, 0.1f32, 100.0f32)
+            (proj.mul(pora_math.Mat4.look_at_rh(eye, focus, pora_math.VEC3_UP)), eye, focus)
+        }
+        .Look { eye, target, fov_deg } => {
+            let proj = pora_math.Mat4.perspective_rh_zo(fov_deg * 0.017453293f32, aspect, 0.05f32, 500.0f32)
+            (proj.mul(pora_math.Mat4.look_at_rh(eye, target, pora_math.VEC3_UP)), eye, target)
+        }
+    }
+    let rich = s.is_rich()
+    // What a first person sees is ahead of the eye, and a hero stands where the camera looks
+    let lamps = s.pick_lamps(eye.add(focus.sub(eye).normalize_or_zero().scale(std.f32.min(eye.dist(focus), 6.0f32))), rich)
+    s.finish_lamps(lamps)
+    let prev = s.last_vp ?? vp
+    s.last_vp = .Some(vp)
+    let sun = s.sun.normalize_or_zero()
+    let sv = pora_math.Mat4.ortho_rh_zo(-24.0f32, 24.0f32, -24.0f32, 24.0f32, 1.0f32, 160.0f32)
+        .mul(pora_math.Mat4.look_at_rh(focus.add(sun.scale(68.0f32)), focus, pora_math.VEC3_UP))
+    // Whole texels only: otherwise shadow edges crawl whenever the camera moves
+    let texel = 2.0f32 / 2048.0f32
+    sv.c3.x = std.f32.round(sv.c3.x / texel) * texel
+    sv.c3.y = std.f32.round(sv.c3.y / texel) * texel
+    let u = pora_rhi.FrameUniforms.zeroed()
+    u.vp_col0 = vp.c0.to_simd4()
+    u.vp_col1 = vp.c1.to_simd4()
+    u.vp_col2 = vp.c2.to_simd4()
+    u.vp_col3 = vp.c3.to_simd4()
+    u.prev_vp_col0 = prev.c0.to_simd4()
+    u.prev_vp_col1 = prev.c1.to_simd4()
+    u.prev_vp_col2 = prev.c2.to_simd4()
+    u.prev_vp_col3 = prev.c3.to_simd4()
+    u.sun_vp_col0 = sv.c0.to_simd4()
+    u.sun_vp_col1 = sv.c1.to_simd4()
+    u.sun_vp_col2 = sv.c2.to_simd4()
+    u.sun_vp_col3 = sv.c3.to_simd4()
+    u.camera_pos_time = std.simd.f32x4.from_array([eye.x, eye.y, eye.z, 1.0f32])
+    u.sun_dir_intensity = std.simd.f32x4.from_array([sun.x, sun.y, sun.z, s.sun_strength])
+    u.sun_color_ambient = std.simd.f32x4.from_array([s.sun_color[0], s.sun_color[1], s.sun_color[2], s.ambient])
+    u.sky_zenith_fog = std.simd.f32x4.from_array([s.sky[0], s.sky[1], s.sky[2], s.fog])
+    u.sky_horizon_exp = std.simd.f32x4.from_array([s.sky[0], s.sky[1], s.sky[2], 1.0f32])
+    u.ground_color_mode = std.simd.f32x4.from_array([0.2f32, 0.2f32, 0.2f32, 0.0f32])
+    u.viewport_counts = std.simd.f32x4.from_array([width.to_f32(), height.to_f32(), s.lights.len().to_f32(), s.instances.len().to_f32()])
+    u.player_pos_aura = std.simd.f32x4.from_array([focus.x, focus.y, focus.z, if s.clouds { 0.0f32 } else { -1.0f32 }])
+    // Exposure, what counts as bright, how wet the ground is, and how strongly it shines over its edges
+    u.post_params = std.simd.f32x4.from_array([1.0f32, 1.2f32, std.f32.clamp(s.wet, 0.0f32, 1.0f32), 0.35f32])
+    u.gi_vsm_params = std.simd.f32x4.from_array([2048.0f32, 0.0018f32, lamps.to_f32(), 0.5f32])
+    u.svt_params = std.simd.f32x4.from_array([1.0f32, 16.0f32, 1.0f32, 0.0f32])
+    // 16 = rich lighting, 8 = true colors, 4 = the flat lighting preset without ARPG scenery, 3 = no ray tracing; the fraction is the
+    // frame time
+    u.reserved0 = std.simd.f32x4.from_array([0.0f32, 0.0f32, (if rich { 31.0f32 } else { 15.0f32 }) + STEP_S, pora_rhi.pack_pool_rt_params(s.pool.mesh_count(), 0u32, 0.0f32)])
+    s.uniforms = u
+    s.flat.clear()
+    s.finish_effects(eye, focus)
+    s.finish_flat(vp, width.to_f32(), height.to_f32())
+    s.finish_sounds(aspect)
+}
+
+priv fn push_face(mut v: Vec<pora_rhi.VertexGpu>, mut ix: Vec<u32>, n: pora_math.Vec3, a: pora_math.Vec3, b: pora_math.Vec3) {
+    let base = v.len().to_u32()
+    let us: [f32; 4] = [-0.5f32, 0.5f32, 0.5f32, -0.5f32]
+    let vs: [f32; 4] = [-0.5f32, -0.5f32, 0.5f32, 0.5f32]
+    for i in 0u64..4u64 {
+        let p = n.scale(0.5f32).add(a.scale(us[i])).add(b.scale(vs[i]))
+        v.push(pora_rhi.VertexGpu {
+            pos_u: std.simd.f32x4.from_array([p.x, p.y, p.z, us[i] + 0.5f32]),
+            norm_v: std.simd.f32x4.from_array([n.x, n.y, n.z, vs[i] + 0.5f32]),
+        })
+    }
+    let order: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    for i in 0u64..6u64 { ix.push(base + order[i]) }
+}
+
+priv fn unit_cube() -> (Vec<pora_rhi.VertexGpu>, Vec<u32>) {
+    let v = Vec.new<pora_rhi.VertexGpu>()
+    let ix = Vec.new<u32>()
+    let x = pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let y = pora_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let z = pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    push_face(mut v, mut ix, x, y, z)
+    push_face(mut v, mut ix, x.neg(), z, y)
+    push_face(mut v, mut ix, y, z, x)
+    push_face(mut v, mut ix, y.neg(), x, z)
+    push_face(mut v, mut ix, z, x, y)
+    push_face(mut v, mut ix, z.neg(), y, x)
+    (v, ix)
+}
+
+priv fn vertex(p: pora_math.Vec3, n: pora_math.Vec3, u: f32, v: f32) -> pora_rhi.VertexGpu {
+    pora_rhi.VertexGpu { pos_u: std.simd.f32x4.from_array([p.x, p.y, p.z, u]), norm_v: std.simd.f32x4.from_array([n.x, n.y, n.z, v]) }
+}
+
+const ROUND: u32 = 24u32
+
+priv fn unit_ball() -> (Vec<pora_rhi.VertexGpu>, Vec<u32>) {
+    let v = Vec.new<pora_rhi.VertexGpu>()
+    let ix = Vec.new<u32>()
+    let rows = ROUND / 2u32
+    for r in 0u32..=rows {
+        let (sr, cr) = std.f32.sin_cos(r.to_f32() / rows.to_f32() * 3.1415927f32)
+        for c in 0u32..=ROUND {
+            let (sc, cc) = std.f32.sin_cos((c % ROUND).to_f32() / ROUND.to_f32() * TWO_PI)
+            let n = pora_math.Vec3.new(sr * sc, cr, sr * cc)
+            v.push(vertex(n.scale(0.5f32), n, c.to_f32() / ROUND.to_f32(), r.to_f32() / rows.to_f32()))
+        }
+    }
+    grid(mut ix, 0u32, rows)
+    (v, ix)
+}
+
+/// Triangles between `rows` + 1 rings of ROUND + 1 points, from the top ring down.
+priv fn grid(mut ix: Vec<u32>, first: u32, rows: u32) {
+    for r in 0u32..rows {
+        for c in 0u32..ROUND {
+            let a = first + r * (ROUND + 1u32) + c
+            let b = a + ROUND + 1u32
+            for i in [a, b, b + 1u32, a, b + 1u32, a + 1u32] { ix.push(i) }
+        }
+    }
+}
+
+priv fn unit_tube() -> (Vec<pora_rhi.VertexGpu>, Vec<u32>) {
+    let v = Vec.new<pora_rhi.VertexGpu>()
+    let ix = Vec.new<u32>()
+    for y in [0.5f32, -0.5f32] {
+        for c in 0u32..=ROUND {
+            let (sc, cc) = std.f32.sin_cos((c % ROUND).to_f32() / ROUND.to_f32() * TWO_PI)
+            v.push(vertex(pora_math.Vec3.new(sc * 0.5f32, y, cc * 0.5f32), pora_math.Vec3.new(sc, 0.0f32, cc), c.to_f32() / ROUND.to_f32(), 0.5f32 - y))
+        }
+    }
+    grid(mut ix, 0u32, 1u32)
+    for y in [0.5f32, -0.5f32] {
+        let mid = v.len().to_u32()
+        let n = pora_math.Vec3.new(0.0f32, y * 2.0f32, 0.0f32)
+        v.push(vertex(pora_math.Vec3.new(0.0f32, y, 0.0f32), n, 0.5f32, 0.5f32))
+        for c in 0u32..ROUND {
+            let (sc, cc) = std.f32.sin_cos(c.to_f32() / ROUND.to_f32() * TWO_PI)
+            v.push(vertex(pora_math.Vec3.new(sc * 0.5f32, y, cc * 0.5f32), n, 0.5f32 + sc * 0.5f32, 0.5f32 + cc * 0.5f32))
+        }
+        for c in 0u32..ROUND {
+            let (a, b) = (mid + 1u32 + c, mid + 1u32 + (c + 1u32) % ROUND)
+            for i in (if y > 0.0f32 { [mid, a, b] } else { [mid, b, a] }) { ix.push(i) }
+        }
+    }
+    (v, ix)
+}

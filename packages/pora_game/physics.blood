@@ -1,0 +1,688 @@
+/// Bodies that fall, stack, roll and get pushed, in 2D and 3D.
+///
+/// A `World` is plain data in the game's state. So saves, replays, code reload and the browser need nothing extra, and
+/// the same steps give the same result on every computer.
+namespace pora_game
+
+@derive(Copy, Eq, std.Json)
+pub enum Shape {
+    Box { half: pora_math.Vec3 }
+    Ball { radius: f32 }
+    /// A standing pill: `half` is half the distance between the middles of its round ends
+    Capsule { radius: f32, half: f32 }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Kind {
+    /// Never moves: ground and walls
+    Fixed
+    /// Moves with the velocity the game gives it and is not pushed back: lifts and doors
+    Driven
+    /// Falls and gets pushed
+    Loose
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Body {
+    /// Set by `add`; stays the same for as long as the body exists
+    pub id: u32
+    pub kind: Kind
+    pub shape: Shape
+    pub pos: pora_math.Vec3
+    pub turn: pora_math.Quat
+    /// Metres per second
+    pub vel: pora_math.Vec3
+    /// Radians per second around each axis
+    pub spin: pora_math.Vec3
+    /// Kilograms per cubic metre. Water has 1000, wood 600, a cardboard box 100
+    pub density: f32
+    /// 0 is ice, 1 is rubber
+    pub friction: f32
+    /// 0 does not bounce, 1 bounces back to nearly the same height
+    pub bounce: f32
+    /// Never tips over. Characters need it
+    pub upright: bool
+    /// Reports touches but does not push: coins, goals, traps
+    pub ghost: bool
+    /// Free for the game, for example to tell enemies from crates
+    pub tag: u32
+    /// Up from the ground this body stands on, all zero in the air. Only kept for `upright` bodies
+    pub ground: pora_math.Vec3
+    /// The body it stands on
+    pub ground_id: u32
+    /// How long it has hardly moved. After half a second it sleeps until something moves it
+    pub quiet_s: f32
+    /// How long `World.walk` still has no say, because a blast threw this character. Set it yourself for other knocks
+    pub thrown_s: f32
+}
+
+priv fn Body.new(kind: Kind, shape: Shape, pos: pora_math.Vec3) -> Body {
+    let z = pora_math.VEC3_ZERO
+    Body {
+        id: 0u32, kind, shape, pos, turn: pora_math.QUAT_IDENTITY, vel: z, spin: z, density: 400.0f32, friction: 0.6f32, bounce: 0.0f32,
+        upright: false, ghost: false, tag: 0u32, ground: z, ground_id: 0u32, quiet_s: 0.0f32, thrown_s: 0.0f32,
+    }
+}
+
+/// A box that falls; `size` is its full size, `pos` its middle.
+pub fn Body.crate(pos: pora_math.Vec3, size: pora_math.Vec3) -> Body { Body.new(.Loose, .Box { half: size.scale(0.5f32) }, pos) }
+/// A box that never moves. Give it a `turn` to make a ramp.
+pub fn Body.wall(pos: pora_math.Vec3, size: pora_math.Vec3) -> Body { Body.new(.Fixed, .Box { half: size.scale(0.5f32) }, pos) }
+pub fn Body.ball(pos: pora_math.Vec3, radius: f32) -> Body { Body.new(.Loose, .Ball { radius }, pos) }
+/// A character for `World.walk`: a standing pill, `pos` is its middle.
+pub fn Body.walker(pos: pora_math.Vec3, radius: f32, height: f32) -> Body {
+    let b = Body.new(.Loose, .Capsule { radius, half: std.f32.max(0.0f32, height * 0.5f32 - radius) }, pos)
+    b.upright = true
+    b.friction = 0.0f32
+    b.density = 1000.0f32
+    b
+}
+
+/// What is remembered about a point of contact, so stacks stay calm.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Touch { pub a: u32, pub b: u32, pub feature: u32, pub push: f32, pub rub1: f32, pub rub2: f32 }
+
+/// Two bodies that began to touch in the last step. `speed` is how fast they met, for sound and damage.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Hit { pub a: u32, pub b: u32, pub speed: f32, pub at: pora_math.Vec3 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct World {
+    pub gravity: pora_math.Vec3
+    /// A 2D world: nothing leaves the picture plane, and bodies turn only around Z
+    pub flat: bool
+    /// Ordered by `id`. Change a body in place; add and remove with the functions
+    pub bodies: Vec<Body>
+    pub next_id: u32
+    pub touches: Vec<Touch>
+    pub hits: Vec<Hit>
+}
+
+@derive(Copy)
+pub struct RayHit { pub id: u32, pub distance: f32, pub at: pora_math.Vec3, pub normal: pora_math.Vec3 }
+
+const SUBSTEPS: u32 = 4u32
+/// Contacts are allowed to overlap this much, or they would come and go
+const SLOP: f32 = 0.001f32
+const MARGIN: f32 = 0.02f32
+/// Overlap is pushed out no faster than this
+const PUSH_SPEED: f32 = 3.0f32
+const SLEEP_AFTER_S: f32 = 0.5f32
+const SLEEP_SPEED: f32 = 0.1f32
+const GHOST_TOUCH: u32 = 0xffffffffu32
+/// The steepest ground a character stands on: 50 degrees
+const STAND_UP: f32 = 0.64f32
+const NOBODY: u64 = 0xffffffffffffffffu64
+
+pub fn World.new() -> World {
+    World { gravity: pora_math.Vec3.new(0.0f32, -9.81f32, 0.0f32), flat: false, bodies: Vec.new<Body>(), next_id: 1u32, touches: Vec.new<Touch>(), hits: Vec.new<Hit>() }
+}
+
+/// A 2D world in the plane z = 0. Boxes need a depth too; any will do.
+pub fn World.new_flat() -> World {
+    let w = World.new()
+    w.flat = true
+    w
+}
+
+/// Puts a body into the world and returns its id.
+pub fn World.add(mut w: World, b: Body) -> u32 {
+    let id = w.next_id
+    w.next_id += 1u32
+    let c = Body {
+        id, kind: b.kind, shape: b.shape, pos: b.pos, turn: b.turn.normalized(), vel: b.vel, spin: b.spin, density: b.density, friction: b.friction,
+        bounce: b.bounce, upright: b.upright, ghost: b.ghost, tag: b.tag, ground: b.ground, ground_id: b.ground_id, quiet_s: b.quiet_s, thrown_s: b.thrown_s,
+    }
+    w.bodies.push(move c)
+    id
+}
+
+/// Position of a body in `bodies`; `.None` when it is gone.
+pub fn World.find(w: World, id: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = w.bodies.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if w.bodies[mid].id < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < w.bodies.len() && w.bodies[lo].id == id { .Some(lo) } else { .None }
+}
+
+/// Takes a body out and wakes everything that touched it. False when there is none.
+pub fn World.remove(mut w: World, id: u32) -> bool {
+    let .Some(i) = w.find(id) else { return false }
+    for k in 0u64..w.touches.len() {
+        let t = w.touches[k]
+        if t.a == id { w.wake(t.b) } else if t.b == id { w.wake(t.a) }
+    }
+    (try w.bodies.remove(i)).is_ok()
+}
+
+pub fn World.wake(mut w: World, id: u32) { if w.find(id) is .Some(i) { w.bodies[i].quiet_s = 0.0f32 } }
+
+/// Changes a body's speed at once: `push` is kilograms times metres per second.
+pub fn World.push(mut w: World, id: u32, push: pora_math.Vec3) {
+    if w.find(id) is .Some(i) { w.push_at(id, push, w.bodies[i].pos) }
+}
+
+/// The same at a point of the body, which also turns it.
+pub fn World.push_at(mut w: World, id: u32, push: pora_math.Vec3, at: pora_math.Vec3) {
+    let .Some(i) = w.find(id) else { return }
+    if w.bodies[i].kind != .Loose { return }
+    let m = mass_of(w.bodies[i], w.flat)
+    w.bodies[i].vel = w.bodies[i].vel.add(push.scale(m.inv))
+    w.bodies[i].spin = w.bodies[i].spin.add(m.turned_by(at.sub(w.bodies[i].pos).cross(push)))
+    w.bodies[i].quiet_s = 0.0f32
+}
+
+/// An explosion: bodies within `radius` fly away with up to `speed` metres per second, less when farther away.
+pub fn World.blast(mut w: World, at: pora_math.Vec3, radius: f32, speed: f32) {
+    for i in 0u64..w.bodies.len() {
+        if w.bodies[i].kind != .Loose { continue }
+        let d = w.bodies[i].pos.sub(at)
+        let far = d.len()
+        if far >= radius { continue }
+        let away = if far > 0.001f32 { d.scale(1.0f32 / far) } else { pora_math.VEC3_UP }
+        w.bodies[i].vel = w.bodies[i].vel.add(away.scale(speed * (1.0f32 - far / radius)))
+        if w.bodies[i].upright { w.bodies[i].thrown_s = 0.35f32; w.bodies[i].ground = pora_math.VEC3_ZERO }
+        w.bodies[i].quiet_s = 0.0f32
+    }
+}
+
+/// Moves a `walker` for this step: `want` is its speed along the ground, `jump` its speed upwards when it starts a jump
+/// (0 for none). It follows slopes and lifts. Returns whether it stands on something; call it before `step`.
+pub fn World.walk(mut w: World, id: u32, want: pora_math.Vec3, jump: f32) -> bool {
+    let .Some(i) = w.find(id) else { return false }
+    let n = w.bodies[i].ground
+    let stands = n.y > 0.0f32
+    if w.bodies[i].thrown_s > 0.0f32 { w.bodies[i].thrown_s -= STEP_S; return stands }
+    let under = if w.find(w.bodies[i].ground_id) is .Some(g) { w.bodies[g].vel } else { pora_math.VEC3_ZERO }
+    let v = pora_math.Vec3.new(want.x, w.bodies[i].vel.y, want.z)
+    if stands {
+        // Along the ground, so it neither hops off a slope nor slides down
+        v = pora_math.Vec3.new(want.x + under.x, under.y - (n.x * want.x + n.z * want.z) / n.y, want.z + under.z)
+        if jump > 0.0f32 {
+            v.y = under.y + jump
+            w.bodies[i].ground = pora_math.VEC3_ZERO
+        }
+    }
+    if v.sub(w.bodies[i].vel).len_sq() > 0.0f32 { w.bodies[i].quiet_s = 0.0f32 }
+    w.bodies[i].vel = v
+    stands
+}
+
+/// Ids of everything that touches the body now, ghosts included.
+pub fn World.touching(w: World, id: u32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for k in 0u64..w.touches.len() {
+        let t = w.touches[k]
+        let other = if t.a == id { t.b } else if t.b == id { t.a } else { continue }
+        let known = false
+        for i in 0u64..out.len() { if out[i] == other { known = true } }
+        if !known { out.push(other) }
+    }
+    out
+}
+
+priv fn ends(b: Body) -> (pora_math.Vec3, pora_math.Vec3, f32) {
+    match b.shape {
+        .Capsule { radius, half } => {
+            let up = b.turn.turn(pora_math.VEC3_UP).scale(half)
+            (b.pos.sub(up), b.pos.add(up), radius)
+        }
+        .Ball { radius } => (b.pos, b.pos, radius)
+        .Box { .. } => (b.pos, b.pos, 0.0f32)
+    }
+}
+
+/// The first body on a line of sight, ghosts and the body `skip` left out (0 skips none). `dir` needs no fixed length.
+pub fn World.ray(w: World, from: pora_math.Vec3, dir: pora_math.Vec3, far: f32, skip: u32) -> Option<RayHit> {
+    let d = dir.normalize_or_zero()
+    let best = far
+    let found: Option<RayHit> = .None
+    for i in 0u64..w.bodies.len() {
+        if w.bodies[i].ghost || w.bodies[i].id == skip { continue }
+        let hit = match w.bodies[i].shape {
+            .Box { half } => ray_to_box(world_box(w.bodies[i].pos, w.bodies[i].turn, half), from, d)
+            _ => { let (p, q, r) = ends(w.bodies[i]); ray_to_round(p, q, r, from, d) }
+        }
+        if hit is .Some(h) {
+            if h.0 <= best {
+                best = h.0
+                found = .Some(RayHit { id: w.bodies[i].id, distance: h.0, at: from.add(d.scale(h.0)), normal: h.1 })
+            }
+        }
+    }
+    found
+}
+
+/// Solid ground from rows of text, one letter per metre: `solid` letters become walls, the bottom row lies on y = 0.
+/// Neighbours are joined into large boxes, so nothing trips over the seams.
+pub fn World.add_tiles(mut w: World, rows: [str], solid: u8) {
+    let used = Vec.new<Vec<bool>>()
+    for r in 0u64..rows.len() { used.push(Vec.filled<bool>(rows[r].len(), false)) }
+    for r in 0u64..rows.len() {
+        for c in 0u64..rows[r].len() {
+            if !unused(rows, used, solid, r, c) { continue }
+            let wide: u64 = 1u64
+            while unused(rows, used, solid, r, c + wide) { wide += 1u64 }
+            let high: u64 = 1u64
+            while true {
+                let whole = true
+                for k in 0u64..wide { if !unused(rows, used, solid, r + high, c + k) { whole = false } }
+                if !whole { break }
+                high += 1u64
+            }
+            for y in 0u64..high { for x in 0u64..wide { used[r + y][c + x] = true } }
+            let size = pora_math.Vec3.new(wide.to_f32(), high.to_f32(), 1.0f32)
+            let left = pora_math.Vec3.new(c.to_f32(), (rows.len() - r - high).to_f32(), -0.5f32)
+            let _ = w.add(Body.wall(left.add(size.scale(0.5f32)), size))
+        }
+    }
+}
+
+priv fn unused(rows: [str], used: Vec<Vec<bool>>, solid: u8, r: u64, c: u64) -> bool {
+    r < rows.len() && c < rows[r].len() && rows[r].byte(c) == solid && !used[r][c]
+}
+
+/// One over the mass, and one over the resistance to turning as a symmetric matrix in the world.
+@derive(Copy)
+priv struct Mass { inv: f32, xx: f32, yy: f32, zz: f32, xy: f32, xz: f32, yz: f32 }
+
+priv fn Mass.turned_by(m: Mass, t: pora_math.Vec3) -> pora_math.Vec3 {
+    pora_math.Vec3.new(m.xx * t.x + m.xy * t.y + m.xz * t.z, m.xy * t.x + m.yy * t.y + m.yz * t.z, m.xz * t.x + m.yz * t.y + m.zz * t.z)
+}
+
+priv fn mass_of(b: Body, flat: bool) -> Mass {
+    let none = Mass { inv: 0.0f32, xx: 0.0f32, yy: 0.0f32, zz: 0.0f32, xy: 0.0f32, xz: 0.0f32, yz: 0.0f32 }
+    if b.kind != .Loose { return none }
+    let (volume, ix, iy, iz) = match b.shape {
+        .Box { half: h } => (8.0f32 * h.x * h.y * h.z, (h.y * h.y + h.z * h.z) / 3.0f32, (h.x * h.x + h.z * h.z) / 3.0f32, (h.x * h.x + h.y * h.y) / 3.0f32)
+        .Ball { radius: r } => { let i = 0.4f32 * r * r; (4.18879f32 * r * r * r, i, i, i) }
+        .Capsule { radius: r, half } => {
+            // As a cylinder of the same height
+            let h = half + r
+            let side = (3.0f32 * r * r + 4.0f32 * h * h) / 12.0f32
+            (3.1415927f32 * r * r * (half * 2.0f32 + r * 1.3333f32), side, r * r * 0.5f32, side)
+        }
+    }
+    let inv = 1.0f32 / std.f32.max(0.0001f32, volume * b.density)
+    if b.upright { let m = none; m.inv = inv; return m }
+    if flat { let m = none; m.inv = inv; m.zz = inv / iz; return m }
+    let x = b.turn.turn(pora_math.VEC3_RIGHT)
+    let y = b.turn.turn(pora_math.VEC3_UP)
+    let z = x.cross(y)
+    let (a, c, e) = (inv / ix, inv / iy, inv / iz)
+    Mass {
+        inv,
+        xx: a * x.x * x.x + c * y.x * y.x + e * z.x * z.x, yy: a * x.y * x.y + c * y.y * y.y + e * z.y * z.y, zz: a * x.z * x.z + c * y.z * y.z + e * z.z * z.z,
+        xy: a * x.x * x.y + c * y.x * y.y + e * z.x * z.y, xz: a * x.x * x.z + c * y.x * y.z + e * z.x * z.z, yz: a * x.y * x.z + c * y.y * y.z + e * z.y * z.z,
+    }
+}
+
+/// A point of contact while it is being solved.
+priv struct Contact {
+    a: u64
+    b: u64
+    feature: u32
+    n: pora_math.Vec3
+    t1: pora_math.Vec3
+    t2: pora_math.Vec3
+    at: pora_math.Vec3
+    ra: pora_math.Vec3
+    rb: pora_math.Vec3
+    gap: f32
+    /// Speed at which the bodies came together, below zero when closing
+    met: f32
+    mass_n: f32
+    mass_1: f32
+    mass_2: f32
+    friction: f32
+    bounce: f32
+    /// Fixed or driven partner: may be stiffer
+    hard: bool
+    push: f32
+    most: f32
+    rub1: f32
+    rub2: f32
+}
+
+priv fn cover(b: Body, grow: f32) -> pora_math.Aabb {
+    let half = match b.shape {
+        .Box { half: h } => {
+            let o = world_box(pora_math.VEC3_ZERO, b.turn, h)
+            pora_math.Vec3.new(
+                std.f32.abs(o.x.x) * h.x + std.f32.abs(o.y.x) * h.y + std.f32.abs(o.z.x) * h.z,
+                std.f32.abs(o.x.y) * h.x + std.f32.abs(o.y.y) * h.y + std.f32.abs(o.z.y) * h.z,
+                std.f32.abs(o.x.z) * h.x + std.f32.abs(o.y.z) * h.y + std.f32.abs(o.z.z) * h.z)
+        }
+        _ => {
+            let (p, q, r) = ends(b)
+            let d = q.sub(p).scale(0.5f32)
+            pora_math.Vec3.new(std.f32.abs(d.x) + r, std.f32.abs(d.y) + r, std.f32.abs(d.z) + r)
+        }
+    }
+    let move_by = b.vel.scale(STEP_S)
+    let more = pora_math.Vec3.new(std.f32.abs(move_by.x) + grow, std.f32.abs(move_by.y) + grow, std.f32.abs(move_by.z) + grow)
+    pora_math.Aabb.from_center_half(b.pos, half.add(more))
+}
+
+priv fn awake(b: Body) -> bool { (b.kind == .Loose && b.quiet_s < SLEEP_AFTER_S) || (b.kind == .Driven && b.vel.len_sq() + b.spin.len_sq() > 0.0f32) }
+
+priv fn overlap(a: pora_math.Aabb, b: pora_math.Aabb, flat: bool) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && (flat || (a.min.z <= b.max.z && b.min.z <= a.max.z))
+}
+
+/// Pairs of positions in `bodies` that may touch, lower position first, in a fixed order.
+priv fn World.pairs(w: World) -> Vec<u64> {
+    let covers = Vec.with_capacity<pora_math.Aabb>(w.bodies.len())
+    let order = Vec.with_capacity<u64>(w.bodies.len())
+    for i in 0u64..w.bodies.len() {
+        covers.push(cover(w.bodies[i], MARGIN))
+        // The bits of a float sort like the float once negative ones are turned around
+        let bits = std.f32.to_bits(covers[i].min.x)
+        let key = if (bits >> 31u32) != 0u32 { bits ^ 0xffffffffu32 } else { bits | 0x80000000u32 }
+        order.push((key.to_u64() << 32u64) | i)
+    }
+    order.sort()
+    let out = Vec.new<u64>()
+    for k in 0u64..order.len() {
+        let i = order[k] & 0xffffffffu64
+        for m in k + 1u64..order.len() {
+            let j = order[m] & 0xffffffffu64
+            if covers[j].min.x > covers[i].max.x { break }
+            if w.bodies[i].kind != .Loose && w.bodies[j].kind != .Loose { continue }
+            if !overlap(covers[i], covers[j], w.flat) { continue }
+            out.push((std.num.min(i, j) << 32u64) | std.num.max(i, j))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Wakes sleepers next to something that moves, and everything they lean on.
+priv fn World.wake_neighbours(mut w: World, pairs: Vec<u64>) {
+    let woken = Vec.new<u64>()
+    for k in 0u64..pairs.len() {
+        let (i, j) = (pairs[k] >> 32u64, pairs[k] & 0xffffffffu64)
+        for (from, to) in [(i, j), (j, i)] {
+            let moves = awake(w.bodies[from]) && w.bodies[from].quiet_s == 0.0f32 && !w.bodies[from].ghost
+            if moves && w.bodies[to].kind == .Loose && !awake(w.bodies[to]) { w.bodies[to].quiet_s = 0.0f32; woken.push(to) }
+        }
+    }
+    let next: u64 = 0u64
+    while next < woken.len() {
+        let id = w.bodies[woken[next]].id
+        next += 1u64
+        for k in 0u64..w.touches.len() {
+            let t = w.touches[k]
+            let other = if t.a == id { t.b } else if t.b == id { t.a } else { continue }
+            if w.find(other) is .Some(o) {
+                if w.bodies[o].kind == .Loose && !awake(w.bodies[o]) { w.bodies[o].quiet_s = 0.0f32; woken.push(o) }
+            }
+        }
+    }
+}
+
+priv fn meet(a: Body, b: Body, flat: bool, margin: f32, mut out: Vec<Meeting>) {
+    let (pa, qa, ra) = ends(a)
+    let (pb, qb, rb) = ends(b)
+    match (a.shape, b.shape) {
+        (.Box { half: ha }, .Box { half: hb }) => meet_boxes(world_box(a.pos, a.turn, ha), world_box(b.pos, b.turn, hb), margin, flat, mut out)
+        (.Box { half }, _) => meet_box_round(world_box(a.pos, a.turn, half), pb, qb, rb, margin, flat, mut out)
+        (_, .Box { half }) => {
+            meet_box_round(world_box(b.pos, b.turn, half), pa, qa, ra, margin, flat, mut out)
+            for i in 0u64..out.len() { out[i].n = out[i].n.neg() }
+        }
+        _ => meet_round(pa, qa, ra, pb, qb, rb, margin, mut out)
+    }
+}
+
+/// How hard it is to change the speed between two bodies along `d`, as one over the mass.
+priv fn stiffness(ma: Mass, mb: Mass, ra: pora_math.Vec3, rb: pora_math.Vec3, d: pora_math.Vec3) -> f32 {
+    let ca = ra.cross(d)
+    let cb = rb.cross(d)
+    let k = ma.inv + mb.inv + ca.dot(ma.turned_by(ca)) + cb.dot(mb.turned_by(cb))
+    if k > 0.0f32 { 1.0f32 / k } else { 0.0f32 }
+}
+
+/// Moves the world on by one step of the game.
+pub fn World.step(mut w: World) {
+    w.hits.clear()
+    let pairs = w.pairs()
+    w.wake_neighbours(pairs)
+    let mass = Vec.with_capacity<Mass>(w.bodies.len())
+    for i in 0u64..w.bodies.len() {
+        let asleep = w.bodies[i].kind == .Loose && !awake(w.bodies[i])
+        if asleep { w.bodies[i].vel = pora_math.VEC3_ZERO; w.bodies[i].spin = pora_math.VEC3_ZERO }
+        if w.flat { w.bodies[i].pos.z = 0.0f32; w.bodies[i].vel.z = 0.0f32 }
+        mass.push(mass_of(w.bodies[i], w.flat))
+        if asleep { mass[i].inv = 0.0f32; mass[i].xx = 0.0f32; mass[i].yy = 0.0f32; mass[i].zz = 0.0f32; mass[i].xy = 0.0f32; mass[i].xz = 0.0f32; mass[i].yz = 0.0f32 }
+    }
+
+    // 1. Find the points of contact
+    let contacts = Vec.new<Contact>()
+    let kept = Vec.new<Touch>()
+    let found = Vec.with_capacity<Meeting>(8u64)
+    let old: u64 = 0u64
+    for k in 0u64..pairs.len() {
+        let (i, j) = (pairs[k] >> 32u64, pairs[k] & 0xffffffffu64)
+        let (a, b) = (w.bodies[i].id, w.bodies[j].id)
+        // Touches are in the same order as pairs, so one walk through both lists finds the old ones
+        while old < w.touches.len() && (w.touches[old].a < a || (w.touches[old].a == a && w.touches[old].b < b)) { old += 1u64 }
+        let ghost = w.bodies[i].ghost || w.bodies[j].ghost
+        if !awake(w.bodies[i]) && !awake(w.bodies[j]) {
+            let t = old
+            while t < w.touches.len() && w.touches[t].a == a && w.touches[t].b == b { kept.push(w.touches[t]); t += 1u64 }
+            continue
+        }
+        let closing = w.bodies[i].vel.sub(w.bodies[j].vel).len() * STEP_S
+        found.clear()
+        meet(w.bodies[i], w.bodies[j], w.flat, if ghost { 0.0f32 } else { MARGIN + closing }, mut found)
+        if ghost {
+            if found.len() > 0u64 { kept.push(Touch { a, b, feature: GHOST_TOUCH, push: 0.0f32, rub1: 0.0f32, rub2: 0.0f32 }) }
+            continue
+        }
+        for m in 0u64..found.len() {
+            let n = found[m].n
+            let at = found[m].at
+            let t1 = (if std.f32.abs(n.x) < 0.6f32 { n.cross(pora_math.VEC3_RIGHT) } else { n.cross(pora_math.VEC3_UP) }).normalize_or_zero()
+            let t2 = n.cross(t1)
+            let ra = at.sub(w.bodies[i].pos)
+            let rb = at.sub(w.bodies[j].pos)
+            let met = w.point_speed(j, rb).sub(w.point_speed(i, ra)).dot(n)
+            let c = Contact {
+                a: i, b: j, feature: found[m].feature, n, t1, t2, at, ra, rb, gap: found[m].gap, met,
+                mass_n: stiffness(mass[i], mass[j], ra, rb, n), mass_1: stiffness(mass[i], mass[j], ra, rb, t1), mass_2: stiffness(mass[i], mass[j], ra, rb, t2),
+                friction: std.f32.sqrt(w.bodies[i].friction * w.bodies[j].friction), bounce: std.f32.max(w.bodies[i].bounce, w.bodies[j].bounce),
+                hard: mass[i].inv == 0.0f32 || mass[j].inv == 0.0f32, push: 0.0f32, most: 0.0f32, rub1: 0.0f32, rub2: 0.0f32,
+            }
+            let t = old
+            while t < w.touches.len() && w.touches[t].a == a && w.touches[t].b == b {
+                if w.touches[t].feature == c.feature { c.push = w.touches[t].push; c.rub1 = w.touches[t].rub1; c.rub2 = w.touches[t].rub2 }
+                t += 1u64
+            }
+            contacts.push(move c)
+        }
+    }
+
+    // Whatever touches something also loses its spin sooner, or balls would roll on forever
+    let drag = Vec.filled<f32>(w.bodies.len(), 0.1f32)
+    for k in 0u64..contacts.len() { drag[contacts[k].a] = 1.5f32; drag[contacts[k].b] = 1.5f32 }
+
+    // 2. Four short steps: speeds first, then places. Contacts act like stiff springs, which keeps stacks quiet
+    let h = STEP_S / SUBSTEPS.to_f32()
+    for _ in 0u32..SUBSTEPS {
+        for i in 0u64..w.bodies.len() {
+            if mass[i].inv == 0.0f32 { continue }
+            // Pulling a standing character into the ground, not down the slope, keeps it in place
+            let g = w.bodies[i].ground
+            let pull = if g.y > 0.0f32 { g.scale(w.gravity.dot(g)) } else { w.gravity }
+            w.bodies[i].vel = w.bodies[i].vel.add(pull.scale(h))
+            w.bodies[i].spin = w.bodies[i].spin.scale(1.0f32 / (1.0f32 + h * drag[i]))
+        }
+        for k in 0u64..contacts.len() { w.apply(contacts[k], mass, contacts[k].n.scale(contacts[k].push).add(contacts[k].t1.scale(contacts[k].rub1)).add(contacts[k].t2.scale(contacts[k].rub2))) }
+        for k in 0u64..contacts.len() { w.solve(mut contacts[contacts.len() - 1u64 - k], mass, h, true) }
+        for i in 0u64..w.bodies.len() {
+            if w.bodies[i].kind == .Fixed || (w.bodies[i].kind == .Loose && mass[i].inv == 0.0f32) { continue }
+            w.bodies[i].pos = w.bodies[i].pos.add(w.bodies[i].vel.scale(h))
+            let s = if w.flat { pora_math.Vec3.new(0.0f32, 0.0f32, w.bodies[i].spin.z) } else { w.bodies[i].spin }
+            if s.len_sq() > 0.0f32 {
+                let q = w.bodies[i].turn
+                let d = pora_math.Quat { x: s.x * h * 0.5f32, y: s.y * h * 0.5f32, z: s.z * h * 0.5f32, w: 0.0f32 }.mul(q)
+                w.bodies[i].turn = pora_math.Quat { x: q.x + d.x, y: q.y + d.y, z: q.z + d.z, w: q.w + d.w }.normalized()
+            }
+        }
+        for k in 0u64..contacts.len() { contacts[k].gap += w.closing(contacts[k]) * h }
+        // Twice and in the other order: with less, a tower of 15 crates sways until it falls
+        for _ in 0u32..2u32 { for k in 0u64..contacts.len() { w.solve(mut contacts[k], mass, h, false) } }
+    }
+
+    // 3. Bounce
+    for k in 0u64..contacts.len() {
+        if contacts[k].bounce == 0.0f32 || contacts[k].met > -0.5f32 || contacts[k].most == 0.0f32 { continue }
+        let more = -contacts[k].mass_n * (w.closing(contacts[k]) + contacts[k].bounce * contacts[k].met)
+        let next = std.f32.max(0.0f32, contacts[k].push + more)
+        w.apply(contacts[k], mass, contacts[k].n.scale(next - contacts[k].push))
+        contacts[k].push = next
+    }
+    w.finish(contacts, kept)
+}
+
+priv fn World.point_speed(w: World, i: u64, r: pora_math.Vec3) -> pora_math.Vec3 { w.bodies[i].vel.add(w.bodies[i].spin.cross(r)) }
+priv fn World.between(w: World, c: Contact) -> pora_math.Vec3 { w.point_speed(c.b, c.rb).sub(w.point_speed(c.a, c.ra)) }
+priv fn World.closing(w: World, c: Contact) -> f32 { w.between(c).dot(c.n) }
+
+/// Pushes the second body by `p` and the first one back.
+priv fn World.apply(mut w: World, c: Contact, mass: Vec<Mass>, p: pora_math.Vec3) {
+    let (ma, mb) = (mass[c.a], mass[c.b])
+    if ma.inv > 0.0f32 {
+        w.bodies[c.a].vel = w.bodies[c.a].vel.sub(p.scale(ma.inv))
+        w.bodies[c.a].spin = w.bodies[c.a].spin.sub(ma.turned_by(c.ra.cross(p)))
+    }
+    if mb.inv > 0.0f32 {
+        w.bodies[c.b].vel = w.bodies[c.b].vel.add(p.scale(mb.inv))
+        w.bodies[c.b].spin = w.bodies[c.b].spin.add(mb.turned_by(c.rb.cross(p)))
+    }
+}
+
+/// One round of the soft contact solver (as in Box2D 3): `press` also pushes overlap out, the round without it takes the
+/// speed that this added away again.
+priv fn World.solve(mut w: World, mut c: Contact, mass: Vec<Mass>, h: f32, press: bool) {
+    let bias = 0.0f32
+    let share = 1.0f32
+    let give = 0.0f32
+    if c.gap > 0.0f32 {
+        // Not there yet: may come exactly this close
+        bias = c.gap / h
+    } else if press && c.gap < -SLOP {
+        let omega = 6.2831855f32 * (if c.hard { 60.0f32 } else { 30.0f32 })
+        let a1 = 20.0f32 + h * omega
+        let a2 = h * omega * a1
+        bias = std.f32.max((c.gap + SLOP) * omega / a1, -PUSH_SPEED)
+        share = a2 / (1.0f32 + a2)
+        give = 1.0f32 / (1.0f32 + a2)
+    }
+    let dv = w.between(c)
+    let next = std.f32.max(0.0f32, c.push - c.mass_n * share * (dv.dot(c.n) + bias) - give * c.push)
+    let p = c.n.scale(next - c.push)
+    c.push = next
+    c.most = std.f32.max(c.most, next)
+    w.apply(c, mass, p)
+    if c.friction == 0.0f32 { return }
+
+    let dt = w.between(c)
+    let r1 = c.rub1 - c.mass_1 * dt.dot(c.t1)
+    let r2 = c.rub2 - c.mass_2 * dt.dot(c.t2)
+    let len = std.f32.sqrt(r1 * r1 + r2 * r2)
+    let limit = c.friction * c.push
+    let fit = if len > limit { limit / len } else { 1.0f32 }
+    let q = c.t1.scale(r1 * fit - c.rub1).add(c.t2.scale(r2 * fit - c.rub2))
+    c.rub1 = r1 * fit
+    c.rub2 = r2 * fit
+    w.apply(c, mass, q)
+}
+
+/// Remembers the touches, reports hits, finds the ground of characters and lets quiet groups sleep.
+priv fn World.finish(mut w: World, contacts: Vec<Contact>, move kept: Vec<Touch>) {
+    let before = w.touches.clone()
+    let now = move kept
+    for i in 0u64..w.bodies.len() { if awake(w.bodies[i]) { w.bodies[i].ground = pora_math.VEC3_ZERO; w.bodies[i].ground_id = 0u32 } }
+    // Groups of loose bodies that touch: each points to another one of its group, the first one to itself
+    let group = Vec.with_capacity<u64>(w.bodies.len())
+    for i in 0u64..w.bodies.len() { group.push(i) }
+    for k in 0u64..contacts.len() {
+        let (i, j) = (contacts[k].a, contacts[k].b)
+        let (a, b) = (w.bodies[i].id, w.bodies[j].id)
+        let near = contacts[k].gap < MARGIN
+        if near {
+            for (own, other, up) in [(i, j, contacts[k].n.neg()), (j, i, contacts[k].n)] {
+                if w.bodies[own].upright && up.y > STAND_UP && up.y > w.bodies[own].ground.y && w.bodies[own].vel.sub(w.bodies[other].vel).dot(up) < 0.5f32 {
+                    w.bodies[own].ground = up
+                    w.bodies[own].ground_id = w.bodies[other].id
+                }
+            }
+        }
+        if contacts[k].most == 0.0f32 && !near { continue }
+        now.push(Touch { a, b, feature: contacts[k].feature, push: contacts[k].push, rub1: contacts[k].rub1, rub2: contacts[k].rub2 })
+        if w.bodies[i].kind == .Loose && w.bodies[j].kind == .Loose {
+            let (gi, gj) = (top(group, i), top(group, j))
+            if gi != gj { group[std.num.max(gi, gj)] = std.num.min(gi, gj) }
+        }
+        if contacts[k].most > 0.0f32 && contacts[k].met < -0.1f32 && !had(before, a, b) {
+            let last = w.hits.len()
+            if last > 0u64 && w.hits[last - 1u64].a == a && w.hits[last - 1u64].b == b {
+                if -contacts[k].met > w.hits[last - 1u64].speed { w.hits[last - 1u64].speed = -contacts[k].met; w.hits[last - 1u64].at = contacts[k].at }
+            } else { w.hits.push(Hit { a, b, speed: -contacts[k].met, at: contacts[k].at }) }
+        }
+    }
+    w.touches = sorted(move now)
+
+    let calm = Vec.filled<f32>(w.bodies.len(), 1000.0f32)
+    for i in 0u64..w.bodies.len() {
+        if w.bodies[i].kind != .Loose || !awake(w.bodies[i]) { continue }
+        let still = w.bodies[i].vel.len() < SLEEP_SPEED && w.bodies[i].spin.len() < SLEEP_SPEED * 2.0f32
+        // Stops just short of sleep, which is decided for the whole group
+        w.bodies[i].quiet_s = if still { std.f32.min(w.bodies[i].quiet_s + STEP_S, SLEEP_AFTER_S - 0.001f32) } else { 0.0f32 }
+        let g = top(group, i)
+        calm[g] = std.f32.min(calm[g], w.bodies[i].quiet_s)
+    }
+    for i in 0u64..w.bodies.len() {
+        if w.bodies[i].kind == .Loose && awake(w.bodies[i]) && calm[top(group, i)] >= SLEEP_AFTER_S - 0.002f32 {
+            w.bodies[i].quiet_s = SLEEP_AFTER_S
+            w.bodies[i].vel = pora_math.VEC3_ZERO
+            w.bodies[i].spin = pora_math.VEC3_ZERO
+        }
+    }
+}
+
+priv fn top(group: Vec<u64>, i: u64) -> u64 {
+    let g = i
+    while group[g] != g { g = group[g] }
+    g
+}
+
+priv fn had(touches: Vec<Touch>, a: u32, b: u32) -> bool {
+    // Ordered, so half of the rest can be skipped each time
+    let lo: u64 = 0u64
+    let hi = touches.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if touches[mid].a < a || (touches[mid].a == a && touches[mid].b < b) { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo < touches.len() && touches[lo].a == a && touches[lo].b == b
+}
+
+/// By pair; points of one pair keep their order.
+priv fn sorted(move t: Vec<Touch>) -> Vec<Touch> {
+    let keys = Vec.with_capacity<(u64, u64)>(t.len())
+    for i in 0u64..t.len() { keys.push(((t[i].a.to_u64() << 32u64) | t[i].b.to_u64(), i)) }
+    keys.sort()
+    let out = Vec.with_capacity<Touch>(t.len())
+    for i in 0u64..keys.len() { out.push(t[keys[i].1]) }
+    out
+}

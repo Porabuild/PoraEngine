@@ -222,7 +222,7 @@ pub fn McpArpgSession.spawn_loot_drop(mut sess: McpArpgSession, rarity: u8, play
     let dist = 2.0f32 + ((r >> 12u64) & 0x3Fu64).to_f32() * 0.04f32
     let lx = std.f32.clamp(hero.x + std.f32.cos(ang) * dist, -pora_math.PLAYABLE_BASIN_HALF_M, pora_math.PLAYABLE_BASIN_HALF_M)
     let lz = std.f32.clamp(hero.z + std.f32.sin(ang) * dist, -pora_math.PLAYABLE_BASIN_HALF_M, pora_math.PLAYABLE_BASIN_HALF_M)
-    let ly = pora_math.terrain_height(sess.state.active_biome, lx, lz)
+    let ly = pora_math.terrain_height_seeded(sess.state.active_biome, sess.state.world_seed, lx, lz)
     let item_id = sess.state.next_item_id
     sess.state.next_item_id += 1u16
     let ilvl = std.num.min(30u32, hero.level.to_u32()).to_u8()
@@ -344,7 +344,7 @@ pub fn run_arpg_inspect_json(
     if has_location && !location_s.trim().is_empty() {
         match parse_location_any(location_s) {
             .Some(bid) => sess.ensure_location(bid)
-            .None => return "{\"ok\":false,\"error\":\"unknown location: ${json_escape(location_s)} (expected ashen_highlands|sunken_mire|obsidian_catacombs)\"}"
+            .None => return "{\"ok\":false,\"error\":\"unknown location: ${pora_args.json_escape(location_s)} (expected ashen_highlands|sunken_mire|obsidian_catacombs)\"}"
         }
     }
     if ticks > 0u64 {
@@ -387,6 +387,11 @@ pub fn ArpgActionRequest.empty(action: str) -> ArpgActionRequest {
     }
 }
 
+/// Slot number in a text argument: empty means slot 0, anything else that is not a number is out of every range.
+priv fn arg_slot(s: str) -> u64 {
+    if s.trim().is_empty() { 0u64 } else { (try std.num.parse_u64(s.trim())).ok() ?? std.u64.MAX }
+}
+
 /// MCP Tool #20 (`pora_arpg_action`).
 pub fn run_arpg_action_json(
     mut sess: McpArpgSession,
@@ -403,19 +408,19 @@ pub fn run_arpg_action_json(
     let spawned_id: u16 = 0u16
 
     if act == "equip" {
-        let slot = if req.has_arg_int { req.arg_int } else { (try std.num.parse_u64(req.arg_str)).ok() ?? 0u64 }
+        let slot = if req.has_arg_int { req.arg_int } else { arg_slot(req.arg_str) }
         if slot >= 16u64 { return "{\"ok\":false,\"error\":\"equip arg out of range (expected 0..15)\"}" }
         cmd_op = pora_net.RPG_CMD_EQUIP_INV_SLOT
         cmd_arg = slot.to_u8()
         arg_resolved = "$slot"
     } else if act == "unequip" {
-        let slot = if req.has_arg_int { req.arg_int } else { (try std.num.parse_u64(req.arg_str)).ok() ?? 0u64 }
+        let slot = if req.has_arg_int { req.arg_int } else { arg_slot(req.arg_str) }
         if slot >= 6u64 { return "{\"ok\":false,\"error\":\"unequip arg out of range (expected 0..5)\"}" }
         cmd_op = pora_net.RPG_CMD_UNEQUIP_GEAR_SLOT
         cmd_arg = slot.to_u8()
         arg_resolved = "$slot"
     } else if act == "salvage" {
-        let slot = if req.has_arg_int { req.arg_int } else { (try std.num.parse_u64(req.arg_str)).ok() ?? 0u64 }
+        let slot = if req.has_arg_int { req.arg_int } else { arg_slot(req.arg_str) }
         if slot >= 16u64 { return "{\"ok\":false,\"error\":\"salvage arg out of range (expected 0..15)\"}" }
         cmd_op = pora_net.RPG_CMD_SALVAGE_INV_SLOT
         cmd_arg = slot.to_u8()
@@ -479,11 +484,13 @@ pub fn run_arpg_action_json(
             .None => return "{\"ok\":false,\"error\":\"invalid spawn_loot rarity (expected 0..3 or common|rare|epic|legendary)\"}"
         }
     } else {
-        return "{\"ok\":false,\"error\":\"unknown arpg action: ${json_escape(act)} (expected equip|alloc_stat|unlock_node|cast_skill|swap_weapon|switch_location|spawn_loot)\"}"
+        return "{\"ok\":false,\"error\":\"unknown arpg action: ${pora_args.json_escape(act)} (expected equip|alloc_stat|unlock_node|cast_skill|swap_weapon|switch_location|spawn_loot)\"}"
     }
 
     let t0 = sess.state.tick
-    sess.step_with_input(pid, req.ticks, req.aim_yaw_deg, req.aim_dist_m, btns, cmd_op, cmd_arg)
+    let is_world_cmd = cmd_op == pora_net.RPG_CMD_SWITCH_LOCATION || cmd_op == pora_net.RPG_CMD_REROLL_SEED
+    let act_pid = if is_world_cmd { pora_rpg.WORLD_OWNER_SLOT.to_u8() } else { pid }
+    sess.step_with_input(act_pid, req.ticks, req.aim_yaw_deg, req.aim_dist_m, btns, cmd_op, cmd_arg)
     let stepped = sess.state.tick - t0
     sess.action_count += 1u32
     let state_j = build_arpg_state_json(sess, pid)
@@ -493,15 +500,17 @@ pub fn run_arpg_action_json(
         let use_spec = clone_level_spec(level_sess.spec)
         use_spec.biome = location_to_biome_kind(sess.state.active_biome)
         let use_mut = history.current.clone_cfg()
-        let is_custom = use_spec.biome != .AshenHighlands || use_spec.placements.len() > 0u64
-        preview_j = run_render_json_v7(
+        preview_j = run_render_json_v9(
             req.out_path, req.width, req.height, "beauty", 30u64,
-            use_spec.initial_enemies, req.backend, use_spec, use_mut, level_sess.quality, is_custom,
+            req.backend, use_spec, use_mut, level_sess.quality, sess.state.heroes[0].weapon_kind(),
         )
+        if !preview_j.starts_with("{\"ok\":true") {
+            return "{\"ok\":false,\"applied\":true,\"error\":\"action applied, but its preview failed\",\"action\":\"${pora_args.json_escape(act)}\",\"ticks_stepped\":$stepped,\"state\":$state_j,\"preview\":$preview_j}"
+        }
     }
 
     let spawn_field = if spawned_id > 0u16 { ",\"spawned_item_id\":$spawned_id" } else { "" }
-    "{\"ok\":true,\"action\":\"${json_escape(act)}\",\"arg_resolved\":\"${json_escape(arg_resolved)}\",\"ticks_stepped\":$stepped$spawn_field,\"state\":$state_j,\"preview\":$preview_j}"
+    "{\"ok\":true,\"action\":\"${pora_args.json_escape(act)}\",\"arg_resolved\":\"${pora_args.json_escape(arg_resolved)}\",\"ticks_stepped\":$stepped$spawn_field,\"state\":$state_j,\"preview\":$preview_j}"
 }
 
 /// CLI `pora import-glb <in.glb> <out.ppak> [--tile-res 256|512]` & MCP #21 `pora_import_glb`.
@@ -519,22 +528,22 @@ pub fn run_import_glb_json(in_path: str, out_path: str, tile_res: u32) -> str ne
     let cook_v = pora_cook.cook_version()
     let in_bytes_res = try std.sys.Fs.read(in_p)
     match move in_bytes_res {
-        .Err(_) => "{\"ok\":false,\"error\":\"input glb not found: ${json_escape(in_p)}\",\"cook_version\":$cook_v}"
+        .Err(_) => "{\"ok\":false,\"error\":\"input glb not found: ${pora_args.json_escape(in_p)}\",\"cook_version\":$cook_v}"
         .Ok(bytes) => {
             if bytes.len() < 12u64 {
-                return "{\"ok\":false,\"error\":\"invalid glb (< 12 bytes): ${json_escape(in_p)}\",\"cook_version\":$cook_v}"
+                return "{\"ok\":false,\"error\":\"invalid glb (< 12 bytes): ${pora_args.json_escape(in_p)}\",\"cook_version\":$cook_v}"
             }
             let is_glb = bytes[0] == 103u8 && bytes[1] == 108u8 && bytes[2] == 84u8 && bytes[3] == 70u8
             if !is_glb {
-                return "{\"ok\":false,\"error\":\"invalid glb magic (expected glTF): ${json_escape(in_p)}\",\"cook_version\":$cook_v}"
+                return "{\"ok\":false,\"error\":\"invalid glb magic (expected glTF): ${pora_args.json_escape(in_p)}\",\"cook_version\":$cook_v}"
             }
             match pora_cook.cook_glb_bytes_to_ppak(bytes.view_of(), tile_res) {
-                .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\",\"in\":\"${json_escape(in_p)}\",\"cook_version\":$cook_v}"
+                .Err(err) => "{\"ok\":false,\"error\":\"${pora_args.json_escape(err)}\",\"in\":\"${pora_args.json_escape(in_p)}\",\"cook_version\":$cook_v}"
                 .Ok((ppak_bytes, rep)) => {
                     if move (try std.sys.Fs.write_atomic(out_p, ppak_bytes.view_of())) is .Err(we) {
-                        return "{\"ok\":false,\"error\":\"failed to write ${json_escape(out_p)}\",\"cook_version\":$cook_v}"
+                        return "{\"ok\":false,\"error\":\"failed to write ${pora_args.json_escape(out_p)}\",\"cook_version\":$cook_v}"
                     }
-                    "{\"ok\":true,\"in\":\"${json_escape(in_p)}\",\"out\":\"${json_escape(out_p)}\",\"tile_res\":$tile_res,\"cook_version\":$cook_v,\"in_bytes\":${bytes.len()},\"ppak_bytes\":${rep.ppak_bytes},\"mesh_count\":${rep.mesh_count},\"prim_count\":${rep.prim_count},\"material_count\":${rep.material_count},\"image_count\":${rep.image_count},\"vertex_count\":${rep.vertex_count},\"triangle_count\":${rep.triangle_count},\"nanite_cluster_count\":${rep.nanite_cluster_count},\"nanite_tri_count\":${rep.nanite_tri_count},\"max_lod\":${rep.max_lod},\"nb_svt_width\":${rep.nb_svt_width},\"nb_svt_height\":${rep.nb_svt_height},\"nb_svt_blocks\":${rep.nb_svt_blocks},\"nb_svt_vram_bytes\":${rep.nb_svt_vram_bytes},\"uncompressed_pbr_bytes\":${rep.uncompressed_pbr_bytes},\"compression_ratio\":${rep.compression_ratio},\"min_albedo_psnr_db\":${rep.min_albedo_psnr_db},\"avg_albedo_psnr_db\":${rep.avg_albedo_psnr_db}}"
+                    "{\"ok\":true,\"in\":\"${pora_args.json_escape(in_p)}\",\"out\":\"${pora_args.json_escape(out_p)}\",\"tile_res\":$tile_res,\"cook_version\":$cook_v,\"in_bytes\":${bytes.len()},\"ppak_bytes\":${rep.ppak_bytes},\"mesh_count\":${rep.mesh_count},\"prim_count\":${rep.prim_count},\"material_count\":${rep.material_count},\"image_count\":${rep.image_count},\"vertex_count\":${rep.vertex_count},\"triangle_count\":${rep.triangle_count},\"nanite_cluster_count\":${rep.nanite_cluster_count},\"nanite_tri_count\":${rep.nanite_tri_count},\"max_lod\":${rep.max_lod},\"nb_svt_width\":${rep.nb_svt_width},\"nb_svt_height\":${rep.nb_svt_height},\"nb_svt_blocks\":${rep.nb_svt_blocks},\"nb_svt_vram_bytes\":${rep.nb_svt_vram_bytes},\"uncompressed_pbr_bytes\":${rep.uncompressed_pbr_bytes},\"compression_ratio\":${rep.compression_ratio},\"min_albedo_psnr_db\":${rep.min_albedo_psnr_db},\"avg_albedo_psnr_db\":${rep.avg_albedo_psnr_db}}"
                 }
             }
         }

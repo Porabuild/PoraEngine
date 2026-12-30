@@ -1,0 +1,144 @@
+// Sprites, panels and text of a new game (`packages/pora_game/flat.blood`), drawn over the finished picture, and before
+// them the see-through shapes in the world (`packages/pora_game/effects.blood`).
+#include "pora_common.slang"
+
+struct FlatQuadGpu {
+    float4 center_half; // centre and half size in pixels, Y down
+    float4 turn_round;  // cosine and sine of the turn, corner radius in pixels, 0
+    float4 color;       // sRGB and opacity
+    uint4 art;          // first pixel in `art_pixels`, width, height (0 = plain color), 1 = mirrored
+    // With 2 in the last number it is an effect: the first three fields hold its corners a, b, c and, in their last
+    // values, d. `art` is then color and shine (4 x 8 bits), opacity (8 bits) and softness in mm (16) - of
+    // a sheet the opacity at its four corners -, time,
+    // and 2 + 4 * kind.
+};
+
+[[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0);
+[[vk::binding(1, 0)]] StructuredBuffer<FlatQuadGpu> quads : register(t1, space0);
+[[vk::binding(2, 0)]] StructuredBuffer<uint> art_pixels : register(t2, space0); // sRGB, red in the lowest byte
+[[vk::binding(3, 0)]] Texture2D<float> scene_depth : register(t3, space0);
+
+struct FlatOut {
+    float4 pos : SV_Position;
+    float2 local : TEXCOORD0; // pixels from the centre, before turning
+    nointerpolation float2 half_size : TEXCOORD1;
+    nointerpolation uint quad : TEXCOORD2;
+    float far : TEXCOORD3; // effects: distance along the view
+};
+
+static const float2 CORNERS[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
+
+// Level quads end on whole pixels, so neighbouring tiles meet without a seam or an overlap.
+bool ends_on_pixels(FlatQuadGpu q) { return q.turn_round.y == 0.0 && q.turn_round.z == 0.0; }
+
+float far_of(float depth) { return view_distance(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, depth); }
+
+[shader("vertex")]
+FlatOut flat_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    FlatQuadGpu q = quads[iid];
+    if ((q.art.w & 2u) != 0u) {
+        FlatOut e;
+        e.local = CORNERS[vid];
+        float3 p = (vid == 0u || vid == 3u) ? q.center_half.xyz : (vid == 1u) ? q.turn_round.xyz : (vid == 5u) ? float3(q.center_half.w, q.turn_round.w, q.color.w) : q.color.xyz;
+        e.pos = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(p, 1.0));
+        e.half_size = float2(1.0, 1.0);
+        e.quad = iid;
+        e.far = far_of(e.pos.z / max(e.pos.w, 1e-4));
+        if (length(float3(u.vp_col0.w, u.vp_col1.w, u.vp_col2.w)) > 0.5) e.far = e.pos.w;
+        return e;
+    }
+    float2 center = q.center_half.xy, half_size = q.center_half.zw;
+    float grow = 1.0;
+    if (ends_on_pixels(q)) {
+        float2 lo = floor(center - half_size + 0.5), hi = floor(center + half_size + 0.5);
+        center = (lo + hi) * 0.5;
+        half_size = (hi - lo) * 0.5;
+        grow = 0.0;
+    }
+    FlatOut o;
+    o.local = CORNERS[vid] * (half_size + grow);
+    float2 p = center + float2(o.local.x * q.turn_round.x - o.local.y * q.turn_round.y, o.local.x * q.turn_round.y + o.local.y * q.turn_round.x);
+    float2 ndc = p / u.viewport_counts.xy * 2.0 - 1.0;
+    o.pos = float4(ndc.x, -ndc.y, 0.0, 1.0);
+    o.half_size = half_size;
+    o.quad = iid;
+    o.far = 0.0;
+    return o;
+}
+
+float4 art_pixel(uint4 art, int2 at) {
+    int2 p = clamp(at, int2(0, 0), int2(art.yz) - 1);
+    uint c = art_pixels[art.x + (uint)p.y * art.y + (uint)p.x];
+    float4 v = float4(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u), float(c >> 24u)) / 255.0;
+    return float4(v.rgb * v.a, v.a);
+}
+
+float4 effect_color(FlatOut inp, FlatQuadGpu q) {
+    float3 color = float3((float)(q.art.x & 255u), (float)((q.art.x >> 8u) & 255u), (float)((q.art.x >> 16u) & 255u)) / 255.0;
+    float shine = (float)(q.art.x >> 24u) / 255.0;
+    float2 at = inp.local;
+    float4 corners = float4((float)(q.art.y & 255u), (float)((q.art.y >> 8u) & 255u), (float)((q.art.y >> 16u) & 255u), (float)(q.art.y >> 24u)) / 255.0;
+    float a = corners.x;
+    float soft = (float)(q.art.y >> 16u) * 0.001;
+    float time = asfloat(q.art.z);
+    uint kind = q.art.w >> 2u;
+    if (kind == 0u) {
+        a = lerp(lerp(corners.x, corners.y, at.x * 0.5 + 0.5), lerp(corners.w, corners.z, at.x * 0.5 + 0.5), at.y * 0.5 + 0.5);
+        soft = 0.03;
+    } else if (kind == 1u) {
+        float d = saturate(1.0 - dot(at, at));
+        a *= d * d * d;
+    } else if (kind == 2u) {
+        float d = saturate(1.0 - dot(at, at));
+        float n = body_noise(float3(at * 1.6, time * 0.35)).w * 0.6 + body_noise(float3(at * 3.7 + 5.2, time * 0.6)).w * 0.4;
+        a *= smoothstep(0.0, 0.75, d * (0.35 + n * 1.1) - 0.10);
+    } else if (kind == 3u) {
+        float y = at.y * 0.5 + 0.5;
+        float sway = body_noise(float3(1.3, y * 1.6 - time * 1.7, time * 0.9)).w - 0.5;
+        float2 p = float2(at.x + sway * y * 0.75, y);
+        float n = body_noise(float3(p.x * 3.4, y * 3.0 - time * 3.4, time * 1.3)).w * 0.62 + body_noise(float3(p.x * 7.5, y * 6.5 - time * 5.6, time * 2.1)).w * 0.38;
+        // A drop: wide near the foot and thin at the top
+        float wide = 0.46 * pow(saturate(1.0 - y), 0.62) * smoothstep(-0.05, 0.16, y);
+        float body = 1.0 - abs(p.x) / max(wide, 1e-3);
+        float heat = saturate(body * 1.25 - (1.0 - n) * (0.35 + 1.35 * y) + 0.25);
+        float3 core = (((uint)u.svt_params.w & PORA_FLAG_RC_GI_AO) != 0u) ? float3(1.0, 0.86, 0.48) : float3(1.0, 0.95, 0.75);
+        color = lerp(color * 0.75, lerp(color, core, 0.75), smoothstep(0.30, 0.95, heat));
+        a *= smoothstep(0.02, 0.40, heat);
+    }
+    float seen = saturate((far_of(scene_depth.Load(int3(int2(inp.pos.xy), 0))) - inp.far) / max(soft, 0.001) + ((kind == 0u) ? 1.0 : 0.0));
+    // It fades out before the eye goes through it
+    a *= seen * ((length(float3(u.vp_col0.w, u.vp_col1.w, u.vp_col2.w)) < 0.5) ? 1.0 : saturate(inp.far * 2.0 - 0.3));
+    if (((uint)u.svt_params.w & PORA_FLAG_RC_GI_AO) != 0u) {
+        // Into the picture before its tone mapping, where a flame is brighter than white
+        float strength = (kind == 3u) ? 3.5 : 1.6;
+        return float4(lerp(srgb_to_linear(color) * a, srgb_to_linear(color * a) * strength, shine), a * (1.0 - shine));
+    }
+    return float4(color * a, a * (1.0 - shine));
+}
+
+[shader("fragment")]
+float4 flat_fs(FlatOut inp) : SV_Target {
+    FlatQuadGpu q = quads[inp.quad];
+    if ((q.art.w & 2u) != 0u) return effect_color(inp, q);
+    float4 c = float4(q.color.rgb, 1.0);
+    if (q.art.z > 0u) {
+        float2 size = float2(q.art.yz);
+        float2 per_pixel = size / max(inp.half_size * 2.0, float2(1e-3, 1e-3));
+        float2 at = (inp.local + inp.half_size) * per_pixel;
+        if ((q.art.w & 1u) != 0u) at.x = size.x - at.x;
+        // Hard pixel edges, softened over one screen pixel
+        float2 p = at - 0.5;
+        int2 i = int2(floor(p));
+        float2 f = saturate((p - floor(p) - 0.5) / per_pixel + 0.5);
+        float4 top = lerp(art_pixel(q.art, i), art_pixel(q.art, i + int2(1, 0)), f.x);
+        float4 low = lerp(art_pixel(q.art, i + int2(0, 1)), art_pixel(q.art, i + int2(1, 1)), f.x);
+        c = lerp(top, low, f.y);
+        c.rgb *= q.color.rgb;
+    }
+    float cover = 1.0;
+    if (!ends_on_pixels(q)) {
+        float2 d = abs(inp.local) - inp.half_size + q.turn_round.z;
+        cover = saturate(0.5 - (length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - q.turn_round.z));
+    }
+    return c * (q.color.a * cover);
+}

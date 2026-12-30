@@ -37,6 +37,8 @@ pub fn pack_pool_and_nb_svt_to_ppak(
     pool: pora_rhi.GpuMeshPool,
     nb: pora_assets.NbSvtAtlas,
 ) -> Result<Vec<u8>, str> {
+    let range_err = pool.nanite_range_error()
+    if range_err != "" { return .Err(range_err) }
     let n_verts = pool.vertices.len()
     let n_indices = pool.indices.len()
     let n_clusters = pool.clusters.len()

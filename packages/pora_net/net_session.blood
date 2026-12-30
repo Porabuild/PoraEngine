@@ -592,6 +592,32 @@ priv fn read_u32_le(data: [u8], off: u64) -> u32 {
         | (data[off + 3u64].to_u32() << 24u32)
 }
 
+/// Writes one player's input as 8 bytes; the tick travels as its distance from a tick in the packet header.
+pub fn write_input_frame(mut out: [u8], pos: u64, delta: u8, f: NetInputFrame) {
+    out[pos + 0u64] = delta
+    out[pos + 1u64] = f.move_x_q.to_u8()
+    out[pos + 2u64] = f.move_z_q.to_u8()
+    out[pos + 3u64] = f.aim_yaw_q.to_u8()
+    out[pos + 4u64] = f.aim_dist_q
+    out[pos + 5u64] = (f.buttons & 0xFFu16).to_u8()
+    out[pos + 6u64] = (((f.buttons >> 8u16) & 0x0Fu16) | ((f.rpg_cmd_op.to_u16() & 0x0Fu16) << 4u16)).to_u8()
+    out[pos + 7u64] = f.rpg_cmd_arg
+}
+
+pub fn read_input_frame(data: [u8], pos: u64, tick: u32) -> NetInputFrame {
+    let b_hi_op = data[pos + 6u64]
+    NetInputFrame {
+        tick,
+        move_x_q: data[pos + 1u64].to_i8(),
+        move_z_q: data[pos + 2u64].to_i8(),
+        aim_yaw_q: data[pos + 3u64].to_i8(),
+        aim_dist_q: data[pos + 4u64],
+        buttons: data[pos + 5u64].to_u16() | ((b_hi_op & 0x0Fu8).to_u16() << 8u16),
+        rpg_cmd_op: (b_hi_op >> 4u8) & 0x0Fu8,
+        rpg_cmd_arg: data[pos + 7u64],
+    }
+}
+
 /// Encodes an 8-tick `RedundantInputPacket` + `ack_tick` into `out` (`12 + 8 * count <= 76` bytes, 0 allocs).
 pub fn encode_redundant_packet(pkt: RedundantInputPacket, ack_tick: u32, mut out: [u8]) -> u32 {
     let raw_cnt = std.num.min(pkt.count.to_u64(), COOP_REDUNDANT_WINDOW.to_u64())
@@ -610,16 +636,7 @@ pub fn encode_redundant_packet(pkt: RedundantInputPacket, ack_tick: u32, mut out
         let delta = base_tick - f.tick
         if delta > 255u32 { continue }
         if pos + 8u64 > out.len() { break }
-        let b_lo = (f.buttons & 0xFFu16).to_u8()
-        let b_hi_op = (((f.buttons >> 8u16) & 0x0Fu16) | ((f.rpg_cmd_op.to_u16() & 0x0Fu16) << 4u16)).to_u8()
-        out[pos + 0u64] = delta.to_u8()
-        out[pos + 1u64] = f.move_x_q.to_u8()
-        out[pos + 2u64] = f.move_z_q.to_u8()
-        out[pos + 3u64] = f.aim_yaw_q.to_u8()
-        out[pos + 4u64] = f.aim_dist_q
-        out[pos + 5u64] = b_lo
-        out[pos + 6u64] = b_hi_op
-        out[pos + 7u64] = f.rpg_cmd_arg
+        write_input_frame(mut out, pos, delta.to_u8(), f)
         pos += 8u64
         written += 1u64
     }
@@ -631,6 +648,22 @@ pub fn encode_redundant_packet(pkt: RedundantInputPacket, ack_tick: u32, mut out
     write_u32_le(mut out, 4u64, base_tick)
     write_u32_le(mut out, 8u64, ack_tick)
     pos.to_u32()
+}
+
+/// Inputs, leave reports and checksums belong to one match, whose number is in byte 3.
+priv fn is_match_packet(packet: [u8]) -> bool {
+    packet.len() >= 12u64
+        && (packet[0] == WIRE_MSG_INPUT_BUNDLE || packet[0] == WIRE_MSG_LEAVE_REPORT || packet[0] == WIRE_MSG_CHECKSUM_AUDIT)
+}
+
+/// Marks an encoded packet with the lobby's match number. Packet types that belong to no match are left alone.
+pub fn stamp_match_epoch(mut packet: [u8], epoch: u8) {
+    if epoch != 0u8 && is_match_packet(packet) { packet[3] = epoch }
+}
+
+/// False for a packet sent before the latest match (re)start.
+pub fn is_current_match(packet: [u8], epoch: u8) -> bool {
+    epoch == 0u8 || !is_match_packet(packet) || packet[3] == epoch
 }
 
 /// Decodes a Wave 9 wire-packed redundant input packet (`<= 76B`), returning `(RedundantInputPacket, ack_tick)`.
@@ -649,20 +682,7 @@ pub fn decode_redundant_packet(data: [u8]) -> Option<(RedundantInputPacket, u32)
         let off = 12u64 + i * 8u64
         let delta = data[off + 0u64].to_u32()
         if delta > base_tick { continue }
-        let b_lo = data[off + 5u64].to_u16()
-        let b_hi_op = data[off + 6u64]
-        let buttons = b_lo | ((b_hi_op & 0x0Fu8).to_u16() << 8u16)
-        let rpg_cmd_op = (b_hi_op >> 4u8) & 0x0Fu8
-        pkt.frames[valid] = NetInputFrame {
-            tick: base_tick - delta,
-            move_x_q: data[off + 1u64].to_i8(),
-            move_z_q: data[off + 2u64].to_i8(),
-            aim_yaw_q: data[off + 3u64].to_i8(),
-            aim_dist_q: data[off + 4u64],
-            buttons,
-            rpg_cmd_op,
-            rpg_cmd_arg: data[off + 7u64],
-        }
+        pkt.frames[valid] = read_input_frame(data, off, base_tick - delta)
         valid += 1u64
     }
     pkt.count = valid.to_u8()
@@ -742,8 +762,10 @@ pub fn RollbackPeer.prediction_depth(peer: RollbackPeer) -> u32 {
     if peer.current_tick >= peer.confirmed_tick { peer.current_tick - peer.confirmed_tick } else { 0u32 }
 }
 
+/// False when this peer must wait: it is too far ahead of the inputs it knows, or of the inputs the other player is known to have.
+/// Running past the second limit would drop inputs that still need resending, and the match would hang.
 pub fn RollbackPeer.can_predict(peer: RollbackPeer) -> bool {
-    peer.prediction_depth() < MAX_PREDICTION_TICKS
+    peer.prediction_depth() < MAX_PREDICTION_TICKS && peer.current_tick < peer.remote_ack_tick + MAX_PREDICTION_TICKS
 }
 
 /// Packs an 8-tick redundant local input packet.
@@ -851,6 +873,7 @@ pub fn RollbackPeer.advance_local_tick(mut peer: RollbackPeer, local_in: NetInpu
 }
 
 /// Applies an incoming redundant remote input packet; silently rolls back & re-simulates on misprediction!
+/// The first input received for a tick is final, so a peer cannot rewrite confirmed history.
 pub fn RollbackPeer.receive_remote_packet(mut peer: RollbackPeer, pkt: RedundantInputPacket) {
     if pkt.sender_player == peer.local_player || pkt.sender_player > 1u8 { return }
     let count = std.num.min(pkt.count.to_u64(), COOP_REDUNDANT_WINDOW.to_u64())
@@ -862,27 +885,23 @@ pub fn RollbackPeer.receive_remote_packet(mut peer: RollbackPeer, pkt: Redundant
 
     for i in 0..count {
         let f = pkt.frames[i]
-        if f.tick < min_keep || f.tick >= max_keep { continue }
+        if f.tick < min_keep || f.tick < peer.confirmed_tick || f.tick >= max_keep { continue }
         let slot = ring_slot(f.tick)
         if pkt.sender_player == 0u8 {
-            let was_conf = peer.p0_confirmed_tick[slot] == f.tick
+            if peer.p0_confirmed_tick[slot] == f.tick { continue }
             let prev_in = peer.p0_inputs[slot]
-            if !was_conf || prev_in != f {
-                peer.p0_inputs[slot] = f
-                peer.p0_confirmed_tick[slot] = f.tick
-                if f.tick < peer.current_tick && prev_in != f && f.tick < earliest_dirty {
-                    earliest_dirty = f.tick
-                }
+            peer.p0_inputs[slot] = f
+            peer.p0_confirmed_tick[slot] = f.tick
+            if f.tick < peer.current_tick && prev_in != f && f.tick < earliest_dirty {
+                earliest_dirty = f.tick
             }
         } else {
-            let was_conf = peer.p1_confirmed_tick[slot] == f.tick
+            if peer.p1_confirmed_tick[slot] == f.tick { continue }
             let prev_in = peer.p1_inputs[slot]
-            if !was_conf || prev_in != f {
-                peer.p1_inputs[slot] = f
-                peer.p1_confirmed_tick[slot] = f.tick
-                if f.tick < peer.current_tick && prev_in != f && f.tick < earliest_dirty {
-                    earliest_dirty = f.tick
-                }
+            peer.p1_inputs[slot] = f
+            peer.p1_confirmed_tick[slot] = f.tick
+            if f.tick < peer.current_tick && prev_in != f && f.tick < earliest_dirty {
+                earliest_dirty = f.tick
             }
         }
     }
@@ -1061,7 +1080,9 @@ pub fn AdaptiveJitterPacer.new() -> AdaptiveJitterPacer {
     }
 }
 
-/// Feeds measured RTT and arrival delta, updating adaptive playout buffer & smooth `±2%` clock nudge.
+/// Feeds measured RTT and arrival delta, updating the playout buffer and the clock rate. Small gaps between two players
+/// close at up to 2%, which nobody sees. Beyond 60 ms the rate goes up to 10%: a player who loaded slowly would
+/// otherwise stay behind for many seconds, and everybody ahead would see long corrections.
 pub fn AdaptiveJitterPacer.on_packet(mut jp: AdaptiveJitterPacer, rtt_ms: f32, transit_delta_ms: f32, queue_depth_ms: f32) {
     jp.ewma_rtt_ms = std.f32.lerp(jp.ewma_rtt_ms, rtt_ms, 0.125f32)
     let d = std.f32.abs(transit_delta_ms)
@@ -1069,8 +1090,9 @@ pub fn AdaptiveJitterPacer.on_packet(mut jp: AdaptiveJitterPacer, rtt_ms: f32, t
     jp.target_buffer_ms = std.f32.clamp(16.67f32 + jp.jitter_ms * 2.5f32, 16.67f32, 120.0f32)
 
     let err_ms = queue_depth_ms - jp.target_buffer_ms
-    // Smooth time-dilation within [0.98, 1.02] -> eliminates buffer underrun hitches imperceptibly!
-    jp.clock_rate_scale = std.f32.clamp(1.0f32 + err_ms * 0.001f32, 0.98f32, 1.02f32)
+    let far_ms = std.f32.max(0.0f32, std.f32.abs(err_ms) - 60.0f32)
+    let most = std.f32.min(0.1f32, 0.02f32 + far_ms * 0.0005f32)
+    jp.clock_rate_scale = 1.0f32 + std.f32.clamp(err_ms * 0.001f32, -most, most)
 }
 
 // -----------------------------------------------------------------------------

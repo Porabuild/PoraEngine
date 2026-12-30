@@ -120,8 +120,8 @@ priv fn trigger_engine_lab_blast(mut g: pora_game_survivors.ArenaGame) {
     let _ = g.trigger_blast(target, 5.5f32, 32.0f32, 160.0f32)
 }
 
-priv fn create_arena_impl(seed: u32, initial_enemies: u32) -> u64 {
-    let game = pora_game_survivors.ArenaGame.new_sim_only(seed.to_u64(), initial_enemies)
+priv fn create_arena_impl(seed: u32) -> u64 {
+    let game = pora_game_survivors.ArenaGame.new_sim_only(seed.to_u64())
     std.hot.box_new<pora_game_survivors.ArenaGame>(move game)
 }
 
@@ -217,9 +217,16 @@ priv fn coop_pack_u8_impl(handle: u64, kind: u32, arg: u32, mut out_pkt: [u8]) -
             } else if kind == 1u32 {
                 let ping = h.lobby.make_ping(arg, h.peer.current_tick)
                 pora_net.encode_ping(ping, mut out_pkt)
+            } else if kind == 3u32 {
+                let p = (arg & 3u32).to_u8()
+                h.peer.player_left(p)
+                h.peer.leave_report(p, (arg >> 8u32).to_u8(), mut out_pkt)
+            } else if kind == 4u32 {
+                h.peer.play_on_alone()
+                0u32
             } else {
                 let audit = h.peer.checksum_audit_packet()
-                pora_net.encode_checksum_audit(audit, mut out_pkt)
+                pora_net.encode_checksum_audit(audit, h.peer.local_player, mut out_pkt)
             }
             std.hot.box_put<WebCoopHost>(handle, move h)
             n
@@ -231,16 +238,16 @@ priv fn coop_pack_u8_impl(handle: u64, kind: u32, arg: u32, mut out_pkt: [u8]) -
 // 1. Single-Player ArenaGame Bridge (Wave 9 Organic Pool + Multiplexed ABI)
 // =============================================================================
 @export("pora_web_create")
-pub fn pora_web_create(seed: u32, initial_enemies: u32) -> u64 {
-    if (initial_enemies & 0x8000_0000u32) != 0u32 {
-        pora_web_coop_create(seed, initial_enemies & 0x7FFF_FFFFu32)
-    } else if (initial_enemies & 0x4000_0000u32) != 0u32 {
-        let biome_id = initial_enemies & 3u32
-        let player_cnt = (((initial_enemies >> 2u32) & 3u32) + 1u32).to_u8()
+pub fn pora_web_create(seed: u32, mode: u32) -> u64 {
+    if (mode & 0x8000_0000u32) != 0u32 {
+        pora_web_coop_create(seed, mode & 0x7FFF_FFFFu32)
+    } else if (mode & 0x4000_0000u32) != 0u32 {
+        let biome_id = mode & 3u32
+        let player_cnt = (((mode >> 2u32) & 3u32) + 1u32).to_u8()
         let s64 = if seed == 0u32 { 2026u64 } else { seed.to_u64() }
         std.hot.box_new<pora_rpg.CoopArpgState>(pora_rpg.CoopArpgState.initial_seeded(s64, biome_id, player_cnt))
     } else {
-        create_arena_impl(seed, initial_enemies)
+        create_arena_impl(seed)
     }
 }
 
@@ -511,11 +518,14 @@ pub fn pora_web_coop_create(seed: u32, local_player: u32) -> u64 {
     let player_count: u8 = if slot >= base_pc { slot + 1u8 } else { base_pc }
     let raw_biome = (local_player >> 5u32) & 3u32
     let biome_id: u32 = if raw_biome <= 2u32 { raw_biome } else { 0u32 }
+    // Bits 7..10: taken slots (0: all of them)
+    let slots = ((local_player >> 7u32) & 15u32).to_u8()
     let s64 = if seed == 0u32 { 2026u64 } else { seed.to_u64() }
-    let game_h = create_arena_impl(s64.to_u32(), 0u32)
+    let game_h = create_arena_impl(s64.to_u32())
     if game_h == 0u64 { return 0u64 }
 
     let peer = pora_rpg.ArpgRollbackPeer.new_seeded(slot, player_count, s64, biome_id)
+    if slots != 0u8 { peer.set_present_slots(slots) }
     let lobby = pora_net.LobbySession {
         room: pora_net.RoomCode { bytes: [80u8, 82u8, 65u8, 66u8, 45u8, 50u8, 51u8, 52u8, 53u8] },
         room_seed: s64,
@@ -706,6 +716,9 @@ pub fn pora_web_coop_recv(handle: u64, pkt_bytes: [u8], now_ms: u32, mut out_rep
                     }
                     res = (rlen << 8u32) | status
                 }
+            } else if msg_type == pora_net.WIRE_MSG_LEAVE_REPORT {
+                h.peer.receive_leave_report(pkt_bytes)
+                res = 8u32
             } else if msg_type == pora_net.WIRE_MSG_PING {
                 if pora_net.decode_ping(pkt_bytes) is .Some(ping) {
                     let pong = h.lobby.on_ping(ping, now_ms, h.peer.current_tick)
@@ -718,26 +731,22 @@ pub fn pora_web_coop_recv(handle: u64, pkt_bytes: [u8], now_ms: u32, mut out_rep
                     res = 5u32
                 }
             } else if msg_type == pora_net.WIRE_MSG_CHECKSUM_AUDIT {
-                if pora_net.decode_checksum_audit(pkt_bytes) is .Some(audit) {
-                    if audit.tick > h.peer.confirmed_tick {
-                        res = 16u32
-                    } else {
-                        res = match h.peer.state_at_tick(audit.tick) {
-                            .None => 16u32
-                            .Some(ls) => match h.lobby.verify_raw_checksum(
-                                ls.tick,
-                                ls.checksum_u64(),
-                                ls.heroes[0].x,
-                                ls.heroes[0].z,
-                                ls.heroes[1].x,
-                                ls.heroes[1].z,
-                                ls.total_kills,
-                                audit,
-                            ) {
-                                .Match { .. } => 6u32
-                                .Pending { .. } => 16u32
-                                .Mismatch { .. } => 26u32
-                            }
+                if pora_net.decode_checksum_audit(pkt_bytes) is .Some((sender, audit)) {
+                    res = match h.peer.audit_state_for(sender, audit.tick) {
+                        .None => 16u32
+                        .Some(ls) => match h.lobby.verify_raw_checksum(
+                            ls.tick,
+                            ls.checksum_u64(),
+                            ls.heroes[0].x,
+                            ls.heroes[0].z,
+                            ls.heroes[1].x,
+                            ls.heroes[1].z,
+                            ls.total_kills,
+                            audit,
+                        ) {
+                            .Match { .. } => 6u32
+                            .Pending { .. } => 16u32
+                            .Mismatch { .. } => 26u32
                         }
                     }
                 }

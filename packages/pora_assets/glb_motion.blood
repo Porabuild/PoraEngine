@@ -1,0 +1,162 @@
+/// Animation clips of a GLB file: every node's movement, sampled at an even rate.
+namespace pora_assets
+
+pub struct NodeTrack {
+    pub name: str
+    /// Index in `GlbMotion.nodes`; always lower than this node's own
+    pub parent: Option<u64>
+    pub rest: NodePlace
+}
+
+@derive(Copy)
+pub struct NodePlace {
+    pub pos: pora_math.Vec3
+    pub turn: pora_math.Quat
+}
+
+pub struct GlbMotion {
+    /// Parents first
+    pub nodes: Vec<NodeTrack>
+    file_index: Vec<u64>
+    root: std.json.Value
+    bin: Vec<u8>
+}
+
+priv struct Channel {
+    node: u64
+    turns: bool
+    times: AccessorInfo
+    values: AccessorInfo
+    steps: bool
+}
+
+priv fn glb_chunks(data: [u8]) -> (std.json.Value, Vec<u8>) fails { AssetError } {
+    if data.len() < 28u64 { fail AssetError { message: "GLB buffer too short (< 28 bytes)" } }
+    if read_u32_le(data, 0u64)? != 0x4654_6C67u32 || read_u32_le(data, 4u64)? != 2u32 { fail AssetError { message: "not a GLB file of version 2" } }
+    let json_len = read_u32_le(data, 12u64)?.to_u64()
+    if read_u32_le(data, 16u64)? != 0x4E4F_534Au32 || json_len > data.len() - 28u64 { fail AssetError { message: "invalid or truncated GLB JSON chunk" } }
+    let text = (try std.text.from_utf8_slice(data[20u64..20u64 + json_len])).ok() ?? ""
+    let root = match try std.json.Value.parse(text.trim()) {
+        .Ok(v) => v
+        .Err(_) => fail AssetError { message: "GLB JSON parse failed" }
+    }
+    let at = 20u64 + json_len
+    let bin_len = read_u32_le(data, at)?.to_u64()
+    if read_u32_le(data, at + 4u64)? != 0x004E_4942u32 || bin_len > data.len() - at - 8u64 { fail AssetError { message: "invalid or truncated GLB BIN chunk" } }
+    (root, data[at + 8u64..at + 8u64 + bin_len].to_vec())
+}
+
+priv fn json_vec(v: view std.json.Value, key: str, fallback: [f32; 4]) -> [f32; 4] {
+    let out = fallback
+    if v.get_view(key) is .Some(a) { for i in 0u64..4u64 { out[i] = json_arr_f32(a, i, fallback[i]) } }
+    out
+}
+
+pub fn GlbMotion.read(data: [u8]) -> GlbMotion fails { AssetError } {
+    let (root, bin) = glb_chunks(data)?
+    let .Some(list) = root.get_view("nodes") else { fail AssetError { message: "glTF has no nodes" } }
+    let n = json_array_len(list)
+    let above = Vec.filled<Option<u64>>(n, .None)
+    for i in 0u64..n {
+        let .Some(node) = list.at_view(i) else { continue }
+        let .Some(children) = node.get_view("children") else { continue }
+        for k in 0u64..json_array_len(children) {
+            let child = match children.at_view(k) { .Some(c) => c.as_u64() ?? n, .None => n }
+            if child >= n || above[child] is .Some(_) || child == i { fail AssetError { message: "glTF node $i has a bad child" } }
+            above[child] = .Some(i)
+        }
+    }
+    let nodes = Vec.with_capacity<NodeTrack>(n)
+    let file_index = Vec.with_capacity<u64>(n)
+    let place = Vec.filled<Option<u64>>(n, .None)
+    // Repeated passes put parents before their children; a cycle never gets its turn
+    while file_index.len() < n {
+        let before = file_index.len()
+        for i in 0u64..n {
+            if place[i] is .Some(_) { continue }
+            let parent: Option<u64> = .None
+            if above[i] is .Some(up) {
+                if place[up] is .None { continue }
+                parent = place[up]
+            }
+            let .Some(node) = list.at_view(i) else { continue }
+            let t = json_vec(node, "translation", [0.0f32; 4])
+            let r = json_vec(node, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            place[i] = .Some(nodes.len())
+            nodes.push(NodeTrack {
+                name: match node.get_view("name") { .Some(s) => (s.as_str() ?? "").clone(), .None => "" }, parent,
+                rest: NodePlace { pos: pora_math.Vec3.new(t[0], t[1], t[2]), turn: pora_math.Quat { x: r[0], y: r[1], z: r[2], w: r[3] }.normalized() },
+            })
+            file_index.push(i)
+        }
+        if file_index.len() == before { fail AssetError { message: "glTF nodes form a circle" } }
+    }
+    GlbMotion { nodes, file_index, root, bin }
+}
+
+/// The named clip in the files' own node space: `frames` places for each node, frame after frame, at `fps`.
+pub fn GlbMotion.clip(m: GlbMotion, name: str, fps: f32) -> Vec<NodePlace> fails { AssetError } {
+    let .Some(clips) = m.root.get_view("animations") else { fail AssetError { message: "glTF has no animations" } }
+    let found: Option<u64> = .None
+    for i in 0u64..json_array_len(clips) {
+        if clips.at_view(i) is .Some(a) { if a.get_view("name") is .Some(s) { if (s.as_str() ?? "") == name { found = .Some(i) } } }
+    }
+    let .Some(at) = found else { fail AssetError { message: "glTF has no animation called '$name'" } }
+    let .Some(clip) = clips.at_view(at) else { fail AssetError { message: "glTF animation missing" } }
+    let .Some(channels) = clip.get_view("channels") else { fail AssetError { message: "glTF animation '$name' has no channels" } }
+    let .Some(samplers) = clip.get_view("samplers") else { fail AssetError { message: "glTF animation '$name' has no samplers" } }
+    let bin_len = m.bin.len()
+    let tracks = Vec.new<Channel>()
+    let end = 0.0f32
+    for i in 0u64..json_array_len(channels) {
+        let .Some(c) = channels.at_view(i) else { continue }
+        let .Some(target) = c.get_view("target") else { continue }
+        let path = match target.get_view("path") { .Some(p) => p.as_str() ?? "", .None => "" }
+        if path != "translation" && path != "rotation" { continue }
+        let .Some(file_node) = json_index(target, "node")? else { continue }
+        let .Some(sampler) = samplers.at_view(json_index(c, "sampler")? ?? 0u64) else { fail AssetError { message: "glTF animation '$name' points at a missing sampler" } }
+        let kind = match sampler.get_view("interpolation") { .Some(k) => k.as_str() ?? "LINEAR", .None => "LINEAR" }
+        if kind != "LINEAR" && kind != "STEP" { fail AssetError { message: "glTF animation '$name' uses $kind keys; export it with linear keys" } }
+        let times = accessor_slice_info(m.root, json_index(sampler, "input")? ?? 0u64, bin_len)?
+        let values = accessor_slice_info(m.root, json_index(sampler, "output")? ?? 0u64, bin_len)?
+        let turns = path == "rotation"
+        if times.count == 0u64 || times.comp_type != 5126u64 || values.comp_type != 5126u64 || values.count != times.count || times.num_components != 1u64 || values.num_components != (if turns { 4u64 } else { 3u64 }) {
+            fail AssetError { message: "glTF animation '$name' has keys of an unsupported layout" }
+        }
+        let node: u64 = m.nodes.len()
+        for k in 0..m.file_index.len() { if m.file_index[k] == file_node { node = k } }
+        if node == m.nodes.len() { fail AssetError { message: "glTF animation '$name' moves a missing node" } }
+        end = std.f32.max(end, read_f32_le(m.bin.view_of(), times.offset + (times.count - 1u64) * times.stride)?)
+        tracks.push(Channel { node, turns, times, values, steps: kind == "STEP" })
+    }
+    if !(end >= 0.0f32 && end < 600.0f32) { fail AssetError { message: "glTF animation '$name' is longer than ten minutes" } }
+    let frames = std.f32.round(end * fps).to_u64() + 1u64
+    let out = Vec.with_capacity<NodePlace>(frames * m.nodes.len())
+    for _ in 0u64..frames { for i in 0..m.nodes.len() { out.push(m.nodes[i].rest) } }
+    let bin = m.bin.view_of()
+    for i in 0..tracks.len() {
+        let c = tracks[i]
+        let key: u64 = 0u64
+        for f in 0u64..frames {
+            let t = f.to_f32() / fps
+            while key + 1u64 < c.times.count && read_f32_le(bin, c.times.offset + (key + 1u64) * c.times.stride)? <= t { key += 1u64 }
+            let next = std.num.min(key + 1u64, c.times.count - 1u64)
+            let (t0, t1) = (read_f32_le(bin, c.times.offset + key * c.times.stride)?, read_f32_le(bin, c.times.offset + next * c.times.stride)?)
+            let k = if c.steps || t1 <= t0 { 0.0f32 } else { std.f32.clamp((t - t0) / (t1 - t0), 0.0f32, 1.0f32) }
+            let v: [f32; 4] = [0.0f32; 4]
+            let w: [f32; 4] = [0.0f32; 4]
+            for e in 0u64..c.values.num_components {
+                v[e] = read_f32_le(bin, c.values.offset + key * c.values.stride + e * 4u64)?
+                w[e] = read_f32_le(bin, c.values.offset + next * c.values.stride + e * 4u64)?
+            }
+            let slot = f * m.nodes.len() + c.node
+            if c.turns {
+                let s = if v[0] * w[0] + v[1] * w[1] + v[2] * w[2] + v[3] * w[3] < 0.0f32 { -k } else { k }
+                out[slot].turn = pora_math.Quat { x: v[0] * (1.0f32 - k) + w[0] * s, y: v[1] * (1.0f32 - k) + w[1] * s, z: v[2] * (1.0f32 - k) + w[2] * s, w: v[3] * (1.0f32 - k) + w[3] * s }.normalized()
+            } else {
+                out[slot].pos = pora_math.Vec3.new(v[0], v[1], v[2]).lerp(pora_math.Vec3.new(w[0], w[1], w[2]), k)
+            }
+        }
+    }
+    out
+}

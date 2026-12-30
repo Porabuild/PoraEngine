@@ -2,7 +2,7 @@ namespace pora_metal.tests
 
 test "Metal v8 RenderStats ABI is 144 bytes and Wave 8 GPU PODs match" {
     assert std.mem.size_of<pora_metal.RenderStats>() == 152u64
-    assert std.mem.size_of<pora_metal.WindowInput>() == 52u64
+    assert std.mem.size_of<pora_metal.WindowInput>() == 96u64
     assert std.mem.size_of<pora_rhi.FrameUniforms>() == 400u64
     assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64
     assert std.mem.size_of<pora_rhi.ParticleEmitterGpu>() == 32u64
@@ -1105,5 +1105,31 @@ test "Wave 8 Metal Nanite GPU Continuous Cut + Hybrid SW/HW VisBuffer + 8:1 NB-S
         pora_metal.upload_particle_emitters([])?
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
         pora_metal.upload_mesh_pool(empty_pool)?
+    }
+}
+
+@target(os: "macos")
+test "a missing or broken shader module is an error that names the file" {
+    provide { std.sys.Host, pora_metal.NativeMetal } {
+        assert pora_metal.validate_shader_dir("").is_ok()
+
+        let gone = pora_metal.validate_shader_dir("out/no_such_shader_dir")
+        match gone {
+            .Ok(_) => { assert(false) }
+            .Err(e) => { assert e.contains("out/no_such_shader_dir/mega_geometry.slang.metal") }
+        }
+
+        let dir = "out/test_broken_shader_dir"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/mega_geometry.slang.metal", "this is not metal")?
+        let broken = pora_metal.validate_shader_dir(dir)
+        std.sys.Fs.remove("$dir/mega_geometry.slang.metal")?
+        match broken {
+            .Ok(_) => { assert(false) }
+            .Err(e) => {
+                assert e.contains("failed to compile")
+                assert e.contains("mega_geometry.slang.metal")
+            }
+        }
     }
 }

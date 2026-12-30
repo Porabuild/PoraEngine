@@ -114,6 +114,7 @@ pub struct W9ActorAnimInput {
     pub aim_yaw: f32
     pub speed_mps: f32
     pub stride_phase: f32
+    /// World seconds for locomotion; forward `0..1` phase for every other `action_tag`.
     pub action_time: f32
     pub blend_alpha: f32
     pub recoil_impulse: f32
@@ -191,19 +192,22 @@ pub fn eval_enemy_procedural_pose(
 
     let tag = inp.action_tag
     if tag == pora_rhi.ACTION_TAG_COMBO_1 || tag == pora_rhi.ACTION_TAG_COMBO_2 || tag == pora_rhi.ACTION_TAG_COMBO_3 || tag == pora_rhi.ACTION_TAG_HEAVY_RMB {
-        let u = det_clamp(t * 1.8f32, 0.0f32, 1.0f32)
+        let u = det_clamp(t, 0.0f32, 1.0f32)
         let (sw, _) = det_sin_cos(u * DET_PI)
-        let slam = if u < 0.45f32 { u / 0.45f32 } else { 1.0f32 - ((u - 0.45f32) / 0.55f32) * 1.85f32 }
+        // Wind up, strike through, then recover to neutral so the hand-off to locomotion doesn't pop
+        let slam = if u < 0.45f32 { u / 0.45f32 }
+            else if u < 0.70f32 { 1.0f32 - ((u - 0.45f32) / 0.25f32) * 1.85f32 }
+            else { -0.85f32 + ((u - 0.70f32) / 0.30f32) * 0.85f32 }
         pose.local[sp].rot = quat_from_euler_xyz(-0.32f32 * slam, 0.18f32 * sw, 0.0f32)
         pose.local[la].rot = quat_from_euler_xyz(1.35f32 * slam, 0.0f32, -0.25f32)
         pose.local[ra].rot = quat_from_euler_xyz(1.35f32 * slam, 0.0f32, 0.25f32)
         pose.local[jt].rot = quat_from_euler_xyz(-0.55f32 * det_max(0.0f32, sw), 0.0f32, 0.0f32)
     } else if tag == pora_rhi.ACTION_TAG_HIT_FLINCH {
-        let (fl, _) = det_sin_cos(det_clamp(t * 3.5f32, 0.0f32, 1.0f32) * DET_PI)
+        let (fl, _) = det_sin_cos(det_clamp(t, 0.0f32, 1.0f32) * DET_PI)
         pose.local[sp].rot = quat_from_euler_xyz(-0.38f32 * fl, 0.22f32 * fl, 0.10f32 * fl)
         pose.local[hd].rot = quat_from_euler_xyz(-0.28f32 * fl, -0.18f32 * fl, 0.0f32)
     } else if tag == pora_rhi.ACTION_TAG_DEATH {
-        let d = det_clamp(t * 1.4f32, 0.0f32, 1.0f32)
+        let d = det_clamp(t, 0.0f32, 1.0f32)
         let fall = d * d
         pose.local[EJOINT_PELVIS.to_u64()].trans.y = det_lerp(skel.joints[0].rest_local_pos.y, 0.24f32, fall)
         pose.local[EJOINT_PELVIS.to_u64()].rot = quat_from_euler_xyz(-1.42f32 * fall, 0.0f32, 0.15f32 * fall)

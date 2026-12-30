@@ -1,0 +1,91 @@
+/// Holds every MCP call to the tool's published input schema, so a misspelt argument or a value of the wrong
+/// type is an error that names it, never a silent default.
+namespace pora_mcp
+
+priv fn json_type_ok(v: view std.json.Value, want: str, key: str) -> bool {
+    if want == "string" { return v.is_str() }
+    if want == "boolean" { return v.as_bool().is_some() }
+    if want == "array" { return v.is_array() }
+    if want == "number" { return v.as_f64().is_some() || v.as_i64().is_some() }
+    if want == "object" { return match v { .Object { .. } => true, _ => false } }
+    // Every integer argument is unsigned, and only seeds are wider than 32 bits
+    match v.as_u64() {
+        .Some(n) => key == "seed" || n <= 0xFFFF_FFFFu64
+        .None => false
+    }
+}
+
+/// `.None` when `v` fits `rule` (`type`, `oneOf`, `enum`); otherwise what is wrong with it.
+priv fn schema_value_error(v: view std.json.Value, rule: view std.json.Value, key: str) -> Option<str> {
+    let wanted = Vec.new<str>()
+    if rule.get_view("type") is .Some(t) { wanted.push((t.as_str() ?? "").clone()) }
+    if rule.get_view("oneOf") is .Some(alts) {
+        for i in 0..alts.len() {
+            if alts.at_view(i) is .Some(alt) {
+                if alt.get_view("type") is .Some(t) { wanted.push((t.as_str() ?? "").clone()) }
+            }
+        }
+    }
+    let fits = false
+    let names = ""
+    for i in 0..wanted.len() {
+        if json_type_ok(v, wanted[i], key) { fits = true }
+        let shown = if wanted[i] == "integer" { "non-negative integer" } else { wanted[i].clone() }
+        names = if i == 0u64 { shown } else { "$names or $shown" }
+    }
+    if !fits { return .Some("argument '$key' must be a $names, got ${v.encode()}") }
+    if rule.get_view("enum") is .Some(allowed) {
+        let got = v.encode()
+        let valid = Vec.new<str>()
+        for i in 0..allowed.len() {
+            if allowed.at_view(i) is .Some(a) {
+                if a.encode() == got { return .None }
+                valid.push(match a.as_str() { .Some(s) => s.clone(), .None => a.encode() })
+            }
+        }
+        return .Some(pora_args.unknown_token_text(key, v.as_str() ?? got, valid.view_of()))
+    }
+    .None
+}
+
+/// `.None` when the call fits the tool's schema, or when no such tool exists (the caller reports that).
+pub fn mcp_schema_error(tools_json: str, tool: str, args: Option<view std.json.Value>) -> Option<str> {
+    let tools = match move (try std.json.Value.parse(tools_json)) {
+        .Ok(t) => move t
+        .Err(_) => return .Some("internal error: the MCP tool list is not valid JSON")
+    }
+    for ti in 0..tools.len() {
+        let entry = match tools.at_view(ti) { .Some(e) => e, .None => continue }
+        let name = match entry.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+        if name != tool { continue }
+        let schema = match entry.get_view("inputSchema") { .Some(x) => x, .None => return .None }
+        if args is .Some(a) {
+            if schema.get_view("properties") is .Some(props) {
+                let valid = Vec.new<str>()
+                if props is .Object { keys, .. } {
+                    for i in 0..keys.len() { valid.push(keys[i].clone()) }
+                }
+                let key_err = pora_args.check_object_keys(a, "$tool arguments", valid.view_of())
+                if key_err != "" { return .Some(key_err) }
+                for i in 0..valid.len() {
+                    if a.get_view(valid[i]) is .Some(v) {
+                        if props.get_view(valid[i]) is .Some(rule) {
+                            if schema_value_error(v, rule, valid[i]) is .Some(why) { return .Some("$tool: $why") }
+                        }
+                    }
+                }
+            }
+        }
+        if schema.get_view("required") is .Some(req) {
+            for i in 0..req.len() {
+                if req.at_view(i) is .Some(r) {
+                    let key = r.as_str() ?? ""
+                    let present = match args { .Some(a) => a.get_view(key).is_some(), .None => false }
+                    if !present { return .Some("$tool: missing required argument '$key'") }
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}

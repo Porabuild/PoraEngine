@@ -14,7 +14,7 @@ Package {
             c_sources: ["mac/pora_metal.m"]
             include_dirs: ["mac"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["Foundation", "AppKit", "QuartzCore", "Metal", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers"]
+            frameworks: ["Foundation", "AppKit", "QuartzCore", "Metal", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers", "GameController"]
         }
         linux: Link {
             c_sources: ["stub/pora_metal_stub.c"]

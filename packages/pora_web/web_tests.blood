@@ -109,7 +109,7 @@ test "web bridge exports ArpgRollbackPeer co-op FFI, packet packing, checksum au
     assert (pora_web.pora_web_coop_recv(h1, reply[0..17], 1120u32, mut pkt0.slice_mut(0u64, 64u64)) & 0xFFu32) == 5u32
 
     let an = pora_web.pora_web_coop_pack_u8(h1, 2u32, 0u32, mut pkt1.slice_mut(0u64, 64u64))
-    assert an == 29u32
+    assert an == 32u32
     assert (pora_web.pora_web_coop_recv(h0, pkt1[0..an.to_u64()], 1120u32, mut reply.slice_mut(0u64, 64u64)) & 0xFFu32) == 6u32
 
     let cs0 = Vec.filled<u32>(4u64, 0u32)

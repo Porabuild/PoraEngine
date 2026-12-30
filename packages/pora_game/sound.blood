@@ -1,0 +1,310 @@
+/// Sound effects and music written as text and turned into samples by the engine. No sound files.
+///
+/// A sound belongs to a number in the game's state and plays when that number grows. So `step` stays free of side
+/// effects, saves and replays stay exact, and a test can ask the state whether something was heard.
+namespace pora_game
+
+pub const SOUND_RATE: u32 = 44100u32
+
+const RATE_F: f32 = 44100.0f32
+const TWO_PI: f32 = 6.2831855f32
+/// Longest effect and longest tune, in seconds
+const MAX_SOUND_S: f32 = 10.0f32
+const MAX_TUNE_S: f32 = 64.0f32
+/// More different texts than this are a mistake: a recipe put together from changing numbers
+const MAX_CLIPS: u64 = 256u64
+/// Every sound starts and ends this softly, or it clicks
+const EDGE_S: f32 = 0.004f32
+
+@derive(Copy, Eq)
+priv enum Wave { Square, Triangle, Saw, Sine, Noise }
+
+priv fn wave_named(name: str) -> Option<Wave> {
+    if name == "square" { .Some(.Square) } else if name == "triangle" { .Some(.Triangle) } else if name == "saw" { .Some(.Saw) }
+    else if name == "sine" { .Some(.Sine) } else if name == "noise" { .Some(.Noise) } else { .None }
+}
+
+/// Rounds the jump of a wave over the neighbouring samples, or high notes ring with false tones. `t` is the phase,
+/// `dt` its step.
+priv fn soft_edge(t: f32, dt: f32) -> f32 {
+    if t < dt { let x = t / dt; x + x - x * x - 1.0f32 }
+    else if t > 1.0f32 - dt { let x = (t - 1.0f32) / dt; x * x + x + x + 1.0f32 }
+    else { 0.0f32 }
+}
+
+@derive(Copy)
+priv struct Oscillator { phase: f32, seed: u32, held: f32 }
+
+priv fn Oscillator.next(mut o: Oscillator, wave: Wave, hz: f32) -> f32 {
+    let dt = std.f32.clamp(hz / RATE_F, 0.0f32, 0.45f32)
+    let p = o.phase
+    o.phase += dt
+    if o.phase >= 1.0f32 {
+        o.phase -= 1.0f32
+        o.seed = o.seed ^ (o.seed << 13u32)
+        o.seed = o.seed ^ (o.seed >> 17u32)
+        o.seed = o.seed ^ (o.seed << 5u32)
+        o.held = (o.seed & 65535u32).to_f32() / 32767.5f32 - 1.0f32
+    }
+    match wave {
+        .Sine => std.f32.sin(p * TWO_PI)
+        .Triangle => 4.0f32 * std.f32.abs(p - 0.5f32) - 1.0f32
+        .Saw => 2.0f32 * p - 1.0f32 - soft_edge(p, dt)
+        .Square => {
+            let q = if p >= 0.5f32 { p - 0.5f32 } else { p + 0.5f32 }
+            (if p < 0.5f32 { 1.0f32 } else { -1.0f32 }) + soft_edge(p, dt) - soft_edge(q, dt)
+        }
+        // A new random value `hz` times a second: high is hiss, low is rumble
+        .Noise => o.held
+    }
+}
+
+/// Adds one gliding tone to `out` from sample `at` on.
+priv fn add_tone(mut out: Vec<f32>, at: u64, wave: Wave, from_hz: f32, to_hz: f32, seconds: f32, volume: f32, dies: bool) {
+    let n = (seconds * RATE_F).to_u64()
+    if out.len() < at + n {
+        out.reserve(at + n - out.len())
+        while out.len() < at + n { out.push(0.0f32) }
+    }
+    let o = Oscillator { phase: 0.0f32, seed: 22222u32 + from_hz.to_u32(), held: 0.0f32 }
+    let edge = std.f32.min(EDGE_S * RATE_F, n.to_f32() * 0.5f32)
+    // Pitch glides by equal ratios, as ears expect
+    let hz = from_hz
+    let glide = std.f32.pow(to_hz / from_hz, 1.0f32 / std.f32.max(1.0f32, n.to_f32()))
+    for i in 0u64..n {
+        let left = 1.0f32 - i.to_f32() / n.to_f32()
+        let level = if dies { left * left } else { 0.5f32 + 0.5f32 * left }
+        let soft = std.f32.min(1.0f32, std.f32.min(i.to_f32(), (n - i).to_f32()) / edge)
+        out[at + i] = out[at + i] + o.next(wave, hz) * level * soft * volume
+        hz *= glide
+    }
+}
+
+priv fn number(t: str) -> Option<f32> {
+    let v = (try std.num.parse_f32(t)).ok() ?? -1.0f32
+    if v >= 0.0f32 && v < 1000000.0f32 { .Some(v) } else { .None }
+}
+
+const SOUND_HELP: str = "a sound is `WAVE HZ[-HZ] SECONDS [VOLUME]`, parts one after another joined by `|`, layers by `+`; waves are square, triangle, saw, sine, noise"
+
+/// One part, for example `square 880-440 0.2 0.5`: wave, pitch from and to, seconds, volume.
+priv fn read_part(part: str) -> Option<(Wave, f32, f32, f32, f32)> {
+    let words = Vec.new<str>()
+    let split = part.split(" ")
+    for i in 0..split.len() { if !split[i].is_empty() { words.push(split[i].clone()) } }
+    if words.len() < 3u64 || words.len() > 4u64 { return .None }
+    let .Some(wave) = wave_named(words[0]) else { return .None }
+    let hz = words[1].split("-")
+    if hz.len() > 2u64 { return .None }
+    let .Some(from) = number(hz[0]) else { return .None }
+    let .Some(to) = number(hz[hz.len() - 1u64]) else { return .None }
+    let .Some(seconds) = number(words[2]) else { return .None }
+    let .Some(volume) = number(if words.len() == 4u64 { words[3].clone() } else { "0.5" }) else { return .None }
+    if from < 1.0f32 || to < 1.0f32 || from > 20000.0f32 || to > 20000.0f32 || seconds <= 0.0f32 || volume > 1.0f32 { return .None }
+    .Some((wave, from, to, seconds, volume))
+}
+
+/// The samples of a sound effect. `.Err` says what is wrong with the text.
+pub fn make_sound(recipe: str) -> Result<Vec<f32>, str> {
+    let out = Vec.new<f32>()
+    let layers = recipe.split("+")
+    for l in 0..layers.len() {
+        let parts = layers[l].split("|")
+        let at: u64 = 0u64
+        for p in 0..parts.len() {
+            let .Some(part) = read_part(parts[p]) else { return .Err("sound '${parts[p].trim()}': $SOUND_HELP") }
+            let (wave, from, to, seconds, volume) = part
+            if at.to_f32() / RATE_F + seconds > MAX_SOUND_S { return .Err("sound '$recipe' is longer than ${MAX_SOUND_S} seconds") }
+            add_tone(mut out, at, wave, from, to, seconds, volume, p + 1u64 == parts.len())
+            at += (seconds * RATE_F).to_u64()
+        }
+    }
+    .Ok(move out)
+}
+
+/// Pitch of a note such as `A4`, `C#5` or `Bb3`.
+priv fn note_hz(name: str) -> Option<f32> {
+    if name.len() < 2u64 { return .None }
+    let letter = name.byte(0u64)
+    let semitone: i32 = if letter == 'C' { 0i32 } else if letter == 'D' { 2i32 } else if letter == 'E' { 4i32 } else if letter == 'F' { 5i32 }
+        else if letter == 'G' { 7i32 } else if letter == 'A' { 9i32 } else if letter == 'B' { 11i32 } else { return .None }
+    let i: u64 = 1u64
+    if name.byte(i) == '#' { semitone += 1i32; i += 1u64 } else if name.byte(i) == 'b' { semitone -= 1i32; i += 1u64 }
+    if i + 1u64 != name.len() || name.byte(i) < '0' || name.byte(i) > '8' { return .None }
+    let octave = (name.byte(i) - '0').to_i32()
+    .Some(440.0f32 * std.f32.pow(2.0f32, (octave * 12i32 + semitone - 57i32).to_f32() / 12.0f32))
+}
+
+const TUNE_HELP: str = "a tune is `bpm N` and then tracks, joined by `|`. A track is `WAVE VOLUME` and half-beat steps: notes like C4, F#5, Bb3, `-` holds the note, `.` is silence. The track `drums VOLUME` takes k (kick), s (snare), h (hat)"
+
+priv fn add_drum(mut out: Vec<f32>, at: u64, kind: str, volume: f32) -> bool {
+    if kind == "k" { add_tone(mut out, at, .Sine, 150.0f32, 45.0f32, 0.18f32, volume, true) }
+    else if kind == "s" {
+        add_tone(mut out, at, .Noise, 9000.0f32, 5000.0f32, 0.14f32, volume * 0.6f32, true)
+        add_tone(mut out, at, .Triangle, 220.0f32, 140.0f32, 0.08f32, volume * 0.6f32, true)
+    }
+    else if kind == "h" { add_tone(mut out, at, .Noise, 18000.0f32, 18000.0f32, 0.04f32, volume * 0.35f32, true) }
+    else { return false }
+    true
+}
+
+/// The samples of a tune, made to loop without a gap. Shorter tracks repeat until the longest one ends.
+pub fn make_tune(tune: str) -> Result<Vec<f32>, str> {
+    let tracks = Vec.new<Vec<str>>()
+    let split = tune.split("|")
+    for i in 0..split.len() {
+        let words = Vec.new<str>()
+        // Line breaks are spaces, so a tune can be laid out in lines
+        let raw = split[i].replace("\n", " ").split(" ")
+        for k in 0..raw.len() { if !raw[k].is_empty() { words.push(raw[k].clone()) } }
+        tracks.push(move words)
+    }
+    let bpm = if tracks[0].len() == 2u64 && tracks[0][0] == "bpm" { number(tracks[0][1]) ?? 0.0f32 } else { 0.0f32 }
+    if bpm < 20.0f32 || bpm > 400.0f32 || tracks.len() < 2u64 { return .Err("tune: $TUNE_HELP") }
+    let step = (RATE_F * 30.0f32 / bpm).to_u64()
+    let steps: u64 = 0u64
+    for t in 1..tracks.len() { steps = std.num.max(steps, if tracks[t].len() > 2u64 { tracks[t].len() - 2u64 } else { 0u64 }) }
+    if steps == 0u64 { return .Err("tune: $TUNE_HELP") }
+    let total = step * steps
+    if total.to_f32() / RATE_F > MAX_TUNE_S { return .Err("the tune is longer than ${MAX_TUNE_S} seconds") }
+
+    let out = Vec.new<f32>()
+    for t in 1..tracks.len() {
+        if tracks[t].len() < 3u64 { return .Err("tune: track $t has no steps. $TUNE_HELP") }
+        let drums = tracks[t][0] == "drums"
+        let wave: Wave = .Sine
+        if !drums {
+            let .Some(w) = wave_named(tracks[t][0]) else { return .Err("tune: track $t starts with '${tracks[t][0]}'. $TUNE_HELP") }
+            wave = w
+        }
+        let volume = number(tracks[t][1]) ?? 2.0f32
+        if volume > 1.0f32 { return .Err("tune: track $t needs a volume from 0 to 1, not '${tracks[t][1]}'") }
+        let own = tracks[t].len() - 2u64
+        for i in 0u64..steps {
+            let word = tracks[t][2u64 + i % own].clone()
+            if word == "." || (word == "-" && !drums) { continue }
+            if drums {
+                if !add_drum(mut out, i * step, word, volume) { return .Err("tune: '$word' in track $t is not a drum. $TUNE_HELP") }
+                continue
+            }
+            let .Some(hz) = note_hz(word) else { return .Err("tune: '$word' in track $t is not a note. $TUNE_HELP") }
+            let length: u64 = 1u64
+            while i + length < steps && tracks[t][2u64 + (i + length) % own] == "-" { length += 1u64 }
+            add_tone(mut out, i * step, wave, hz, hz, (length * step).to_f32() / RATE_F, volume, false)
+        }
+    }
+    // What rings on after the end belongs to the start of the next round
+    for i in total..out.len() { out[i % total] = out[i % total] + out[i] }
+    if out.len() < total {
+        out.reserve(total - out.len())
+        while out.len() < total { out.push(0.0f32) }
+    }
+    .Ok(out[0u64..total].to_vec())
+}
+
+/// One sound to start now: which clip, how loud, and from -1 (left) to 1 (right).
+@derive(Copy)
+pub struct Heard { pub clip: u32, pub volume: f32, pub pan: f32 }
+
+@derive(Copy)
+struct SoundCall { clip: u32, volume: f32, at: Option<pora_math.Vec3> }
+
+/// A number that a sound follows. The same recipe can follow several numbers: the first call in a frame, the second...
+@derive(Copy)
+priv struct Follower { key: u64, nth: u32, count: u32, seen: u64 }
+
+struct SoundStore {
+    clips: Vec<Vec<f32>>
+    texts: Vec<str>
+    keys: Vec<u64>
+    mistakes: Vec<str>
+    followers: Vec<Follower>
+    frame: u64
+}
+
+fn SoundStore.new() -> SoundStore {
+    SoundStore { clips: Vec.new<Vec<f32>>(), texts: Vec.new<str>(), keys: Vec.new<u64>(), mistakes: Vec.new<str>(), followers: Vec.new<Follower>(), frame: 0u64 }
+}
+
+priv fn Scene.clip_for(mut s: Scene, text: str, tune: bool) -> u32 {
+    let key = hash_bytes(if tune { 7u64 } else { 11u64 }, text)
+    let at = s.sounds.keys.len()
+    for i in 0u64..s.sounds.keys.len() { if s.sounds.keys[i] == key { at = i; break } }
+    if at == MAX_CLIPS {
+        if s.problem.is_empty() { s.problem = "more than $MAX_CLIPS different sounds; keep each recipe in a constant" }
+        return 0u32
+    }
+    if at == s.sounds.keys.len() {
+        s.sounds.keys.push(key)
+        s.sounds.texts.push(text.clone())
+        match move (if tune { make_tune(text) } else { make_sound(text) }) {
+            .Ok(pcm) => { s.sounds.clips.push(move pcm); s.sounds.mistakes.push("") }
+            .Err(e) => { s.sounds.clips.push(Vec.new<f32>()); s.sounds.mistakes.push(move e) }
+        }
+    }
+    if s.problem.is_empty() { s.problem = s.sounds.mistakes[at].clone() }
+    at.to_u32()
+}
+
+/// Number of clips made so far, and the samples and text of one. Clips never change.
+pub fn Scene.clip_count(s: Scene) -> u32 { s.sounds.clips.len().to_u32() }
+pub fn Scene.clip(s: Scene, i: u32) -> [f32] { s.sounds.clips[i.to_u64()].view_of() }
+pub fn Scene.clip_text(s: Scene, i: u32) -> str { s.sounds.texts[i.to_u64()].clone() }
+
+/// Forgets all counts, so a loaded or restarted game does not play the sounds of everything that is different now.
+pub fn Scene.forget_sounds(mut s: Scene) { s.sounds.followers.clear() }
+
+priv fn Scene.follow(mut s: Scene, recipe: str, count: u32, volume: f32, at: Option<pora_math.Vec3>) {
+    let clip = s.clip_for(recipe, false)
+    let key = s.sounds.keys[clip.to_u64()]
+    let nth: u32 = 0u32
+    for i in 0u64..s.sounds.followers.len() {
+        let f = s.sounds.followers[i]
+        if f.key != key { continue }
+        if f.seen == s.sounds.frame { nth += 1u32; continue }
+        // The first of this recipe that was not used in this frame yet
+        s.sounds.followers[i] = Follower { key, nth: f.nth, count, seen: s.sounds.frame }
+        if count > f.count { s.sound_calls.push(SoundCall { clip, volume: std.f32.clamp(volume, 0.0f32, 1.0f32), at }) }
+        return
+    }
+    s.sounds.followers.push(Follower { key, nth, count, seen: s.sounds.frame })
+}
+
+/// Plays a sound each time `count` is larger than in the frame before: `s.sound(COIN, g.collected, 0.6f32)`. Call it in
+/// every frame. `recipe` is text like `"square 988 0.07 | square 1319 0.25"`; keep it in a constant.
+pub fn Scene.sound(mut s: Scene, recipe: str, count: u32, volume: f32) { s.follow(recipe, count, volume, .None) }
+
+/// The same, coming from a point in the world: from its side of the picture, and quieter far away.
+pub fn Scene.sound_at(mut s: Scene, recipe: str, count: u32, volume: f32, at: pora_math.Vec3) { s.follow(recipe, count, volume, .Some(at)) }
+
+/// Loops a tune for as long as this is called in every frame.
+pub fn Scene.music(mut s: Scene, tune: str, volume: f32) {
+    s.music_clip = .Some(s.clip_for(tune, true))
+    s.music_volume = std.f32.clamp(volume, 0.0f32, 1.0f32)
+}
+
+/// Turns world positions into loudness and side, once the camera is known.
+fn Scene.finish_sounds(mut s: Scene, aspect: f32) {
+    s.heard.clear()
+    for i in 0u64..s.sound_calls.len() {
+        let c = s.sound_calls[i]
+        let (near, pan) = match c.at {
+            .None => (1.0f32, 0.0f32)
+            .Some(at) => match s.camera {
+                .Flat { x, height, .. } => {
+                    // Everything in the picture is near, what is outside fades
+                    let side = (at.x - x) / std.f32.max(0.01f32, height * aspect * 0.5f32)
+                    let past = std.f32.max(0.0f32, std.f32.abs(side) - 1.0f32)
+                    (1.0f32 / (1.0f32 + past * past * 4.0f32), side * 0.7f32)
+                }
+                .Look { eye, target, .. } => {
+                    let to = at.sub(eye)
+                    let d = std.f32.sqrt(to.dot(to))
+                    let right = target.sub(eye).cross(pora_math.VEC3_UP).normalize_or_zero()
+                    (8.0f32 / (8.0f32 + d), if d > 0.01f32 { to.dot(right) / d * 0.8f32 } else { 0.0f32 })
+                }
+            }
+        }
+        s.heard.push(Heard { clip: c.clip, volume: c.volume * near, pan: std.f32.clamp(pan, -1.0f32, 1.0f32) })
+    }
+}

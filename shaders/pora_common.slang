@@ -45,6 +45,16 @@ struct PointLightGpu {
     float4 color_intensity;
 };
 
+// `ArenaGame.order_lights` puts the lights that reach the view first, so a pass that evaluates the first N drops only the
+// least important ones. Never skip through the list: a skipped light goes dark and its neighbour has to be faked brighter.
+static const uint SHADED_LIGHTS_MAX = 48u;
+static const uint SHADED_LIGHTS_ESPORTS = 12u;
+static const uint REFLECTED_LIGHTS_MAX = 8u;
+
+float light_radius(PointLightGpu l) { return abs(l.pos_radius.w); }
+// A light with a negative radius also cracks the ground under it open (`PointLightGpu.cracks_ground`).
+bool light_cracks_ground(PointLightGpu l) { return l.pos_radius.w < 0.0; }
+
 struct VertexGpu {
     float4 pos_u;
     float4 norm_v;
@@ -354,6 +364,43 @@ float unpack_rt_refl_strength(float packed) {
     return (rq > 0u) ? ((float)rq / 255.0) : 0.72;
 }
 
+// Rotation of an instance: where its own X, Y and Z axes point. `packed` is `metal_emit_flash.w`: below zero it holds a
+// tilt instead of a tag, written by `DrawInstance.turned` (same maths as `pora_turn.h`).
+struct InstanceTurn {
+    float3 x;
+    float3 y;
+    float3 z;
+};
+
+InstanceTurn instance_turn(float yaw, float packed) {
+    float s = sin(yaw);
+    float c = cos(yaw);
+    InstanceTurn t;
+    t.x = float3(c, 0.0, -s);
+    t.y = float3(0.0, 1.0, 0.0);
+    t.z = float3(s, 0.0, c);
+    if (packed < 0.0) {
+        uint bits = asuint(packed) - 0x80800000u;
+        float2 a = (float2(float(bits / 45001u), float(bits % 45001u)) - 22500.0) / 22500.0;
+        float len = length(a);
+        if (len > 1e-6) {
+            float st = sin(len * 3.14159265);
+            float ct = cos(len * 3.14159265);
+            float k = 1.0 - ct;
+            a /= len;
+            float3 rx = float3(ct + a.x * a.x * k, a.y * st, a.x * a.y * k);
+            float3 ry = float3(-a.y * st, ct, a.x * st);
+            float3 rz = float3(a.x * a.y * k, -a.x * st, ct + a.y * a.y * k);
+            t.x = rx * c - rz * s;
+            t.y = ry;
+            t.z = rx * s + rz * c;
+        }
+    }
+    return t;
+}
+
+float3 turned(InstanceTurn t, float3 v) { return t.x * v.x + t.y * v.y + t.z * v.z; }
+
 uint unpack_instance_tag12(float packed) {
     return ((uint)round(max(packed, 0.0))) & 0xFFFu;
 }
@@ -594,6 +641,111 @@ float3 agx_tonemap_srgb(float3 hdr_linear) {
     float luma = dot(val, float3(0.2126, 0.7152, 0.0722));
     val = lerp(float3(luma, luma, luma), val, 1.22);
     return saturate(val);
+}
+
+// Smooth random height (w) and its slope (xyz) come from this
+float body_hash(float3 p) {
+    float3 q = frac(p * float3(0.1031, 0.1130, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return frac((q.x + q.y) * q.z);
+}
+
+float4 body_noise(float3 p) {
+    float3 i = floor(p);
+    float3 f = p - i;
+    float3 s = f * f * (3.0 - 2.0 * f);
+    float3 ds = 6.0 * f * (1.0 - f);
+    float a = body_hash(i), b = body_hash(i + float3(1.0, 0.0, 0.0)), c = body_hash(i + float3(0.0, 1.0, 0.0)), d = body_hash(i + float3(1.0, 1.0, 0.0));
+    float e = body_hash(i + float3(0.0, 0.0, 1.0)), g = body_hash(i + float3(1.0, 0.0, 1.0)), h = body_hash(i + float3(0.0, 1.0, 1.0)), k = body_hash(i + float3(1.0, 1.0, 1.0));
+    float k1 = b - a, k2 = c - a, k3 = e - a, k4 = a - b - c + d, k5 = a - c - e + h, k6 = a - b - e + g, k7 = -a + b + c - d + e - g - h + k;
+    return float4(
+        ds * float3(k1 + k4 * s.y + k6 * s.z + k7 * s.y * s.z, k2 + k5 * s.z + k4 * s.x + k7 * s.z * s.x, k3 + k6 * s.x + k5 * s.y + k7 * s.x * s.y),
+        a + k1 * s.x + k2 * s.y + k3 * s.z + k4 * s.x * s.y + k5 * s.y * s.z + k6 * s.z * s.x + k7 * s.x * s.y * s.z);
+}
+
+// Games made with `pora new` ask for this in bit 3 of the quality policy: a surface in full light keeps the color
+// that the game gave it. AgX trades that for a film look.
+// A point of a figure made with `pora_actor.Figure`: its two spare values hold a color of 3 x 8 bits, stored as square
+// roots, and roughness 6 bits, metal 4, light in hollows 6, surface kind 4, glow 4.
+struct PaintedVertex {
+    float3 color;
+    float roughness;
+    float metal;
+    float open;
+    float kind;
+    float glow;
+};
+
+PaintedVertex painted_vertex(float color_bits, float surface_bits) {
+    uint c = (uint)round(max(color_bits, 0.0));
+    uint s = (uint)round(max(surface_bits, 0.0));
+    PaintedVertex p;
+    float3 root = float3((float)((c >> 16u) & 255u), (float)((c >> 8u) & 255u), (float)(c & 255u)) / 255.0;
+    p.color = root * root;
+    p.roughness = (float)((s >> 18u) & 63u) / 63.0;
+    p.metal = (float)((s >> 14u) & 15u) / 15.0;
+    p.open = (float)((s >> 8u) & 63u) / 63.0;
+    p.kind = (float)((s >> 4u) & 15u);
+    p.glow = (float)(s & 15u) / 15.0;
+    return p;
+}
+
+bool wants_true_color(float quality_policy) {
+    return (((uint)max(quality_policy, 0.0)) & 8u) != 0u;
+}
+
+// Metres along the view from the value in the depth buffer; in a side view only differences count.
+float view_distance(float4 c0, float4 c1, float4 c2, float4 c3, float depth) {
+    float slope = length(float3(c0.z, c1.z, c2.z));
+    if (length(float3(c0.w, c1.w, c2.w)) < 0.5) return depth / max(slope, 1e-6);
+    return (c3.z - slope * c3.w) / min(depth - slope, -1e-7);
+}
+
+float3 srgb_to_linear(float3 c) {
+    return lerp(c / 12.92, pow(max((c + 0.055) / 1.055, float3(0.0, 0.0, 0.0)), float3(2.4, 2.4, 2.4)), step(float3(0.04045, 0.04045, 0.04045), c));
+}
+
+// Shadows of lamps, below the sun's in the same picture. The numbers are those of `packages/pora_game/lamps.blood`.
+static const uint SHADOW_LAMPS = 4u;
+static const int LAMP_TILE_PX = 512;
+static const int SUN_SHADOW_PX = 2048;
+static const float LAMP_NEAR = 0.05;
+// A little less than the whole tile, so a soft edge finds its neighbours
+static const float LAMP_ZOOM = 0.975;
+
+struct LampView {
+    float2 across;
+    float ahead;
+};
+
+// `d` from the lamp, seen through side +X, -X, +Y, -Y, +Z or -Z of a cube
+LampView lamp_view(float3 d, uint side) {
+    LampView v;
+    float3 turned_d = (side < 2u) ? d : ((side < 4u) ? d.yzx : d.zxy);
+    v.across = turned_d.yz;
+    v.ahead = ((side & 1u) == 0u) ? turned_d.x : -turned_d.x;
+    return v;
+}
+
+float lamp_depth(float ahead, float radius) {
+    float far = max(radius, 0.1);
+    return far * (ahead - LAMP_NEAR) / ((far - LAMP_NEAR) * ((abs(ahead) > 1e-6) ? ahead : 1e-6));
+}
+
+// Follows the Khronos PBR Neutral tone mapper: colors below 0.76 stay as they are and brighter ones roll off to
+// white. Its toe is left out, because it makes up for a reflection that the flat lighting does not add.
+float3 true_color_srgb(float3 hdr_linear) {
+    float3 c = max(hdr_linear, float3(0.0, 0.0, 0.0));
+    float peak = max(c.x, max(c.y, c.z));
+    const float start = 0.76;
+    if (peak > start) {
+        float d = 1.0 - start;
+        float new_peak = 1.0 - d * d / (peak + d - start);
+        c *= new_peak / peak;
+        float g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
+        c = lerp(c, float3(new_peak, new_peak, new_peak), g);
+    }
+    return linear_to_srgb(saturate(c));
 }
 
 // =============================================================================

@@ -104,14 +104,14 @@ test "query_spatial_returns_radius_and_frustum_matches_with_destructibles_and_li
 
 test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
     let a1 = ["1920", "1080", "10", "vsm", "--room", "EDAY-5555", "--lobby", "ws://127.0.0.1:8787"]
-    let c1 = pora_cli.parse_play_args(a1)
+    let c1 = pora_cli.parse_play_args(a1)?
     assert(c1.width == 1920u32 && c1.height == 1080u32 && c1.max_frames == 10u64)
     assert(c1.initial_mode == "vsm")
     assert(c1.room_code == "EDAY-5555")
     assert(c1.lobby_url == "ws://127.0.0.1:8787")
 
     let a2 = ["--room=ABCD-EF23", "--mode=rt", "--frames=5", "--coop-script=soak_v1", "--coop-ticks=300", "--capture-out=out/c.png", "--stats-out=out/s.json"]
-    let c2 = pora_cli.parse_play_args(a2)
+    let c2 = pora_cli.parse_play_args(a2)?
     assert(c2.width == 1280u32 && c2.height == 720u32 && !c2.has_explicit_size && c2.max_frames == 5u64)
     assert(c2.initial_mode == "rt")
     assert(c2.room_code == "ABCD-EF23")
@@ -120,7 +120,7 @@ test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
     assert(c2.capture_out == "out/c.png" && c2.stats_out == "out/s.json")
 
     let a3 = ["--room", "PRAB-2345", "--lobby", "ws://127.0.0.1:9123/ws", "--coop-script", "combat", "--coop-ticks", "120", "--capture-out", "out/n.png", "--stats-out", "out/n.json"]
-    let c3 = pora_cli.parse_play_args(a3)
+    let c3 = pora_cli.parse_play_args(a3)?
     assert(c3.room_code == "PRAB-2345" && c3.lobby_url == "ws://127.0.0.1:9123/ws")
     assert(c3.coop_script == "combat" && c3.coop_ticks == 120u32)
     assert(c3.capture_out == "out/n.png" && c3.stats_out == "out/n.json")
@@ -132,11 +132,11 @@ test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
 
     // Wave 7/9 CLI flags: --backend, --biome/--location, --preset / --quality, --level, --cam-*
     let a4 = ["--backend", "vulkan", "--biome", "sunken_mire", "--preset", "competitive", "--level", "out/custom.json", "--frames=12"]
-    let c4 = pora_cli.parse_play_args(a4)
+    let c4 = pora_cli.parse_play_args(a4)?
     assert(c4.backend == "vulkan" && c4.biome == "sunken_mire" && c4.preset == "competitive" && c4.level_path == "out/custom.json" && c4.max_frames == 12u64)
 
     let a5 = ["--backend=dx12", "--biome=ashen_highlands", "--quality=competitive_esports", "--level=out/lv.json"]
-    let c5 = pora_cli.parse_play_args(a5)
+    let c5 = pora_cli.parse_play_args(a5)?
     assert(c5.backend == "dx12" && c5.biome == "ashen_highlands" && c5.preset == "competitive_esports" && c5.level_path == "out/lv.json")
 
     let r1 = pora_cli.parse_render_args(["out/sc.png", "1280", "720", "beauty", "30", "metal", "--location", "sunken_mire", "--preset", "competitive", "--cam-dist", "32.5", "--cam-yaw", "-25.0", "--cam-pitch", "18.5"])
@@ -148,7 +148,7 @@ test "parse_play_args_supports_positional_and_crossplay_room_lobby_flags" {
     // Wave 10 CLI flags: --seed <u64>, --asset-pack <path.ppak>, --players 1..4, --location obsidian_catacombs
     let r3 = pora_cli.parse_render_args(["--location", "obsidian_catacombs", "--seed", "9999999999", "--asset-pack", "out/prop.ppak"])
     assert(r3.biome == "obsidian_catacombs" && r3.has_seed && r3.seed == 9999999999u64 && r3.asset_pack == "out/prop.ppak")
-    let p3 = pora_cli.parse_play_args(["--location=obsidian_catacombs", "--seed=9876543210", "--asset-pack=out/hero.ppak", "--players=4"])
+    let p3 = pora_cli.parse_play_args(["--location=obsidian_catacombs", "--seed=9876543210", "--asset-pack=out/hero.ppak", "--players=4"])?
     assert(p3.biome == "obsidian_catacombs" && p3.seed_override == 9876543210u64 && p3.asset_pack == "out/hero.ppak" && p3.player_count == 4u8)
     let z3 = pora_cli.parse_zoom_audit_args(["--location=obsidian_catacombs", "--seed=424242", "--asset-pack=out/z.ppak"])
     assert(z3.biome == "obsidian_catacombs" && z3.seed == 424242u64 && z3.asset_pack == "out/z.ppak")
@@ -314,14 +314,14 @@ test "level_spec_v1_roundtrip_and_all_11_prefab_kinds_validate_cleanly" {
         assert(spec_str1 == spec_str2)
 
         // Reject non-object JSON roots cleanly
-        assert(pora_cli.parse_level_spec_str("[]").is_err())
-        assert(pora_cli.parse_level_spec_str("123").is_err())
-        assert(pora_cli.parse_level_spec_str("\"sunken_mire\"").is_err())
+        assert(pora_scene.parse_level_spec_str("[]").is_err())
+        assert(pora_scene.parse_level_spec_str("123").is_err())
+        assert(pora_scene.parse_level_spec_str("\"sunken_mire\"").is_err())
     }
 }
 
 test "sunken_mire_frame_styling_is_strictly_idempotent_with_w9_meshes_and_513kb_nb_svt" {
-    let g = pora_game_survivors.ArenaGame.new(2026u64, 16u32)
+    let g = pora_game_survivors.ArenaGame.new(2026u64)
     let spec = pora_scene.LevelSpec.default_for_biome(.SunkenMire, 2026u64)
     let mut_cfg = pora_scene.sunken_mire_default_mutation()
 
@@ -346,8 +346,9 @@ test "sunken_mire_frame_styling_is_strictly_idempotent_with_w9_meshes_and_513kb_
         let _ = pora_cli.apply_level_to_arena_game(mut g, spec, mut_cfg, .CompetitiveEsports, 1280u32, 720u32, .Beauty)
     }
     assert(g.instances.len() == count_f1)
+}
 
-    // Verify Wave 7D + Wave 8 + Wave 9 live telemetry in streaming stats
+test "streaming_stats_report_wave_7_to_9_telemetry_of_the_whole_world" {
     provide { pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
         let st_j = pora_cli.run_streaming_stats_json(15u64)
         assert(st_j.contains("\"ok\":true"))
@@ -389,7 +390,7 @@ test "wave9_single_source_nb_svt_prev_instances_and_zoom_audit_args" {
     let vram_kb = ((nb.vram_bytes() + 1023u64) / 1024u64).to_u32()
     assert(vram_kb == 513u32) // 512 KB blocks + 1 KB 16-material micro-MLP weights!
 
-    let g = pora_game_survivors.ArenaGame.new(2026u64, 16u32)
+    let g = pora_game_survivors.ArenaGame.new(2026u64)
     g.extract_frame(640u32, 360u32, .MotionVectors)
     let prev = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(g.instances.len())
     pora_cli.snapshot_prev_instances(g.instances.view_of(), mut prev)
@@ -404,8 +405,8 @@ test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_ke
         }
         defer pora_jobs.JobRuntime.shutdown(move rt)
 
-        let g_ser = pora_game_survivors.ArenaGame.new(2026u64, 240u32)
-        let g_mt = pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+        let g_ser = pora_game_survivors.ArenaGame.new(2026u64)
+        let g_mt = pora_game_survivors.ArenaGame.new(2026u64)
 
         let mt = pora_cli.MtArenaSession.new(g_mt.mm_db)
         for t in 0..30u64 {
@@ -431,7 +432,7 @@ test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_ke
         assert(mt.last_metrics.mt_worker_threads == rt.threads)
         assert(mt.last_metrics.dispatches_total >= 3u64)
         assert(mt.last_metrics.jobs_executed > 0u64)
-        assert(mt.last_extract_visible == 1u32 + pora_cli.count_active_arpg_enemies(g_mt.arpg))
+        assert(mt.last_extract_visible == 1u32 + pora_rpg.count_active_enemies(g_mt.arpg))
 
         // 2. 100% BIT-EXACT BoneMatGpu palettes:
         //    - Full active palette (Hero 0 inertialized cache + all foot-IK enemies) matches `g_ser` bit-for-bit (`fnv_mt == fnv_ser`).
@@ -495,13 +496,13 @@ test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_ke
             }
         }
 
-        // 5. Fractured boulder debris burst via `mt.step_debris_only_mt` stays finite & bounded
+        // 5. Fractured boulder debris burst stays finite & bounded
         let mut_cfg = pora_scene.ashen_highlands_default_mutation()
         mut_cfg.blast_cover_mask = 1u32
         let spawned = g_mt.set_mutation(mut_cfg)
         assert(spawned >= 8u32)
         for _ in 0..10u64 {
-            mt.step_debris_only_mt(rt, mut g_mt, 1.0f32 / 60.0f32)
+            g_mt.destruction.step(1.0f32 / 60.0f32)
         }
         let active_chunks: u32 = 0u32
         for di in 0..g_mt.destruction.chunks.len() {
@@ -518,7 +519,7 @@ test "live_mt_arena_session_matches_serial_arena_bit_for_bit_across_all_three_ke
 }
 
 test "wave9_cli_location_weapon_flags_and_mcp_arpg_tools" {
-    let pc = pora_cli.parse_play_args(["1920", "1080", "5", "beauty", "--location", "sunken_mire", "--weapon", "staff"])
+    let pc = pora_cli.parse_play_args(["1920", "1080", "5", "beauty", "--location", "sunken_mire", "--weapon", "staff"])?
     assert(pc.biome == "sunken_mire" && pc.weapon == "staff")
     assert(pora_cli.parse_location_any(pc.biome) == .Some(pora_math.BIOME_SUNKEN_MIRE))
     assert(pora_cli.parse_weapon_any(pc.weapon) == .Some(pora_rpg.WEAPON_ARCANE_STAFF))
@@ -556,8 +557,8 @@ test "wave9_mt_vs_serial_bone_palette_parity_exact_fnv64" {
         }
         defer pora_jobs.JobRuntime.shutdown(move rt)
 
-        let g_ser = pora_game_survivors.ArenaGame.new(2026u64, 64u32)
-        let g_mt = pora_game_survivors.ArenaGame.new(2026u64, 64u32)
+        let g_ser = pora_game_survivors.ArenaGame.new(2026u64)
+        let g_mt = pora_game_survivors.ArenaGame.new(2026u64)
         let mt = pora_cli.MtArenaSession.new(g_mt.mm_db)
 
         for t in 0..12u64 {
@@ -671,4 +672,555 @@ test "wave9_cook_web_assets_ppak_roundtrip_all_11_entries" {
     assert(pora_io.read_u32_le(nb_wt.view_of(), 1028u64) == 128u32)
     assert(pora_io.read_u32_le(nb_wt.view_of(), 1032u64) == 16u32)
     assert(pora_io.read_u32_le(nb_wt.view_of(), 1036u64) == 1u32)
+}
+
+priv fn call(tool: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{$args}}}"
+}
+
+priv fn mcp_replies(requests: [str]) -> str needs { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
+    provide { std.sys.Stdio.Capture } {
+        for i in 0u64..requests.len() { std.sys.Stdio.Capture.feed_text("${requests[i]}\n") }
+        pora_cli.run_mcp_stdio()
+        (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+    }
+}
+
+test "mcp tools refuse paths outside the project folder" {
+    provide {
+        std.sys.Host,
+        pora_metal.NativeMetal,
+        pora_vulkan.NativeVulkan,
+        pora_dx12.NativeDx12,
+        pora_hot.NativeHotHost,
+        pora_io_native.NativeNvme,
+        pora_jobs.NativeJobs,
+    } {
+        // The runner deletes its per-test temp root, so the path can outlive the handle
+        let tmp = std.r#test.TempDir.with_prefix("pora_guard")?
+        let outside = std.r#test.TempDir.keep(move tmp)
+        let victim = std.path.join(outside, "victim.json")
+        let frame = std.path.join(outside, "frame_0001.png")
+        std.sys.write_text(frame, "keep me")?
+        std.sys.Fs.make_dir_all("out")?
+        let link = "out/.guard_link"
+        let dangling = "out/.guard_dangling.json"
+        let _ = (try std.sys.Fs.remove(link)).is_ok()
+        let _ = (try std.sys.Fs.remove(dangling)).is_ok()
+        std.sys.Fs.symlink(outside, link)?
+        std.sys.Fs.symlink(victim, dangling)?
+
+        let reqs = [
+            call("pora_export_scene", "\"out_path\":\"$victim\""),
+            call("pora_export_scene", "\"out_path\":\"out/../../pora_guard_escape.json\""),
+            call("pora_export_scene", "\"out_path\":\"$link/victim.json\""),
+            call("pora_export_scene", "\"out_path\":\"$dangling\""),
+            call("pora_export_scene", "\"out_path\":\".git/config.json\""),
+            call("pora_export_scene", "\"out_path\":\"AGENTS.md\""),
+            call("pora_load_level", "\"level_path\":\"$frame\""),
+            call("pora_zoom_audit", "\"out_dir\":\"$outside\""),
+            call("pora_shader_check", "\"shader\":\"-o/tmp/x\""),
+        ]
+        let lines = mcp_replies(reqs).trim().lines()
+        assert lines.len() == reqs.len()
+        for i in 0u64..lines.len() {
+            assert lines[i].contains("\"ok\":false")
+            assert lines[i].contains("refused ")
+        }
+        assert !std.sys.Fs.exists(victim)?
+        assert std.sys.Fs.read_text(frame)? == "keep me"
+
+        // Normal project paths still work
+        let good = [call("pora_export_scene", "\"out_path\":\"out/guard_ok/scene.json\"")]
+        assert mcp_replies(good).contains("\"ok\":true")
+        assert std.sys.Fs.exists("out/guard_ok/scene.json")?
+        std.sys.Fs.remove_tree("out/guard_ok")?
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.remove(dangling)?
+    }
+}
+
+test "play command queue keeps a click made between two simulation steps" {
+    // A 120 Hz display polls twice per 60 Hz step; the click is seen on the poll that has no step
+    let q = pora_cli.PlayCommandQueue.new()
+    let clock = pora_ecs.FixedClock.new(60.0f32)
+    let got: u32 = 0u32
+    for poll in 0..12u32 {
+        let op: u32 = if poll % 2u32 == 0u32 { 7u32 } else { 0u32 }
+        q.push(op, poll)
+        for _ in 0..clock.advance(1.0f32 / 120.0f32).to_u64() {
+            let (o, _) = q.take()
+            if o != 0u8 {
+                assert o == 7u8
+                got += 1u32
+            }
+        }
+    }
+    while q.count > 0u32 {
+        let (o, _) = q.take()
+        assert o == 7u8
+        got += 1u32
+    }
+    assert got == 6u32
+
+    // Order is kept, and each command is delivered once
+    q.push(3u32, 11u32)
+    q.push(4u32, 300u32)
+    assert q.take() == (3u8, 11u8)
+    assert q.take() == (4u8, 44u8)
+    assert q.take() == (0u8, 0u8)
+}
+
+test "arpg audio events do not play the hero hurt sound" {
+    for kind in 1..20u32 {
+        let sfx = pora_cli.sfx_for_audio_event(kind)
+        assert sfx is .Some(_)
+        assert (sfx == .Some(.HeroDamage)) == (kind == 6u32)
+    }
+    assert pora_cli.sfx_for_audio_event(0u32) is .None
+    assert pora_cli.sfx_for_audio_event(20u32) is .None
+}
+
+test "native lobby addresses with wss are refused instead of downgraded" {
+    for url in ["wss://play.example.test/ws", " WSS://127.0.0.1:8787/ws", "https://play.example.test", "http://127.0.0.1:8787"] {
+        assert pora_cli.resolve_lobby_url(url) is .Err(_)
+    }
+    match pora_cli.resolve_lobby_url("ws://127.0.0.1:9001/ws") {
+        .Ok((h, p, path)) => { assert h == "127.0.0.1" && p == 9001u16 && path == "/ws" }
+        .Err(_) => { assert false }
+    }
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_audio.NativeAudio, pora_hot.NativeHotHost, pora_net_native.NativeSocket, pora_jobs.NativeJobs } {
+        let cfg = pora_cli.parse_play_args(["--room", "ABCD-EF23", "--lobby", "wss://127.0.0.1:1/ws", "--frames=1"])?
+        let live = pora_cli.run_play_with_config(cfg)
+        assert live.contains("\"ok\":false") && live.contains("wss://")
+        cfg.coop_ticks = 10u32
+        let soak = pora_cli.run_play_with_config(cfg)
+        assert soak.contains("\"ok\":false") && soak.contains("wss://")
+        // A pack that is not there is an error, not a silently ignored flag
+        let missing = pora_cli.run_play_with_config(pora_cli.parse_play_args(["--asset-pack", "out/no_such_pack.ppak", "--frames=1"])?)
+        assert missing.contains("asset pack not found: out/no_such_pack.ppak")
+    }
+}
+
+test "native co-op follows the slot, seed and location the lobby assigns" {
+    let room = pora_net.RoomCode.parse("ABCD-EF23") ?? pora_net.RoomCode.generate(1u64)
+    let c = pora_cli.CoopPlay.new(room, 0x1_0000_0063u64, 0u32, 2u8)
+    assert c.seed == 0x63u64
+    // The lobby's room already runs with another seed and location, and this player is the third to join
+    let _ = c.on_lobby_event(pora_net.ws_parse_lobby_event("{\"type\":\"room_joined\",\"slot\":2,\"seed\":777,\"biome\":2,\"peers\":3,\"hostSlot\":0}"))
+    assert c.joined && !c.in_match && c.slot == 2u8 && c.seed == 777u64 && c.biome == 2u32
+    let _ = c.on_lobby_event(pora_net.ws_parse_lobby_event("{\"type\":\"start_match\",\"slot\":2,\"seed\":778,\"biome\":1,\"peers\":3,\"hostSlot\":0,\"epoch\":4}"))
+    assert c.in_match && c.match_count == 1u32 && c.epoch == 4u8
+    assert c.peer.local_player == 2u8 && c.peer.player_count == 3u8
+    assert c.peer.state.world_seed == 778u64 && c.peer.state.active_biome == 1u32
+
+    // Slot 1 is empty: every player counts four heroes, and the host role moves on when the host leaves
+    let _ = c.on_lobby_event(pora_net.ws_parse_lobby_event("{\"type\":\"start_match\",\"epoch\":5,\"hostSlot\":0,\"seed\":778,\"biome\":1,\"peers\":3,\"peerSlots\":[0,2,3]}"))
+    assert c.peer.player_count == 4u8 && !c.peer.present[1] && c.peer.present[3]
+    let _ = c.on_lobby_event(pora_net.ws_parse_lobby_event("{\"type\":\"peer_left\",\"slot\":0,\"hostSlot\":2,\"peers\":2}"))
+    assert c.host_slot == 2u8 && !c.peer.present[0]
+
+    // Only the host starts the match, once enough players are there
+    let h = pora_cli.CoopPlay.new(room, 5u64, 0u32, 2u8)
+    assert !h.on_lobby_event(pora_net.ws_parse_lobby_event("{\"type\":\"room_joined\",\"slot\":0,\"seed\":5,\"biome\":0,\"peers\":1,\"hostSlot\":0}"))
+    assert h.on_lobby_event(pora_net.ws_parse_lobby_event("{\"type\":\"peer_joined\",\"peers\":2}"))
+}
+
+test "native co-op draws the shared match instead of a private one" {
+    let g = pora_game_survivors.ArenaGame.new_sim_only_for_biome(.AshenHighlands, 2026u64)
+    let peer = pora_rpg.ArpgRollbackPeer.new_seeded(1u8, 2u8, 778u64, 1u32)
+    let dyn_tick: u32 = 0u32
+    for t in 0..20u32 {
+        let _ = peer.advance_local_tick(pora_net.NetInputFrame.from_arpg(t, 1.0f32, 0.0f32, 0.0f32, 4.0f32, 0u16, 0u8, 0u8))
+        let pkt = pora_net.RedundantInputPacket.empty(0u8)
+        pkt.frames[0] = pora_net.NetInputFrame.zero(t)
+        pkt.count = 1u8
+        peer.receive_remote_packet(pkt)
+        pora_cli.show_coop_state(mut g, peer.state, 1u8, mut dyn_tick)
+    }
+    assert g.arpg.checksum_u64() == peer.state.checksum_u64()
+    assert g.seed == 778u64 && g.active_biome == .SunkenMire
+    g.extract_frame(640u32, 360u32, .Beauty)
+    for hi in 0..2u64 {
+        let h = peer.state.heroes[hi]
+        let found = false
+        for i in 0..g.instances.len() {
+            let p = std.simd.f32x4.to_array(g.instances[i].pos_yaw)
+            if std.f32.abs(p[0] - h.x) < 0.01f32 && std.f32.abs(p[2] - h.z) < 0.01f32 { found = true }
+        }
+        assert found
+    }
+}
+
+// --- Tools must not report success for something that did not happen -------------------------------------------------
+
+/// Integer after `"name":` in `json`; fails the test when the field is missing.
+priv fn json_count(json: str, name: str) -> u64 {
+    let v = match try std.json.Value.parse(json) {
+        .Ok(x) => x
+        .Err(_) => { assert(false); std.json.Value.Null }
+    }
+    match v.get_view(name) {
+        .Some(n) => n.as_u64() ?? std.u64.MAX
+        .None => { assert(false); 0u64 }
+    }
+}
+
+test "playtest honours the enemy count and says when the cap cut it" {
+    let five = pora_cli.run_playtest_json(20u64, 5u32, 2026u64)
+    assert five.starts_with("{\"ok\":true")
+    assert json_count(five, "arpg_enemies") == 5u64
+    let capped = pora_cli.run_playtest_json(20u64, 260u32, 2026u64)
+    assert capped.contains("\"enemies_requested\":260,\"enemies_spawned\":48,\"enemies_cap\":48,\"enemies_capped\":true")
+}
+
+test "level tools put props on the seeded ground, not on the default seed's" {
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+        let x = 14.0f32
+        let z = -9.0f32
+        let ground = pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, 777u64, x, z)
+        assert std.f32.abs(ground - pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, x, z)) > 0.1f32
+
+        let sess = pora_cli.McpLevelSession.new()
+        let hist = pora_scene.SceneMutationHistory.new()
+        let lreq = pora_cli.LoadLevelRequest.empty()
+        lreq.level_json_str = "{\"name\":\"t\",\"biome\":\"ashen_highlands\",\"seed\":777,\"placements\":[{\"kind\":\"runic_obelisk\",\"x\":14,\"z\":-9}]}"
+        let lj = pora_cli.run_load_level_json(mut sess, mut hist, lreq)
+        // A prop snapped to the ground does not float
+        assert lj.contains("\"lint_passed\":true")
+
+        let sr = pora_cli.SpawnPrefabRequest.empty()
+        sr.kind_str = "crypt_lantern"
+        sr.has_x = true; sr.has_z = true; sr.x = -15.0f32; sr.z = 14.0f32
+        let sj = pora_cli.run_spawn_prefab_json(mut sess, hist, sr)
+        let v = std.json.Value.parse(sj)?
+        let wy = match v.get_view("world_y") { .Some(n) => (n.as_f64() ?? 0.0f64).to_f32(), .None => 0.0f32 }
+        let g2 = pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, 777u64, -15.0f32, 14.0f32)
+        assert std.f32.abs(wy - g2) < 1.5f32 && wy > g2
+
+        let g = pora_game_survivors.ArenaGame.new_for_biome(.AshenHighlands, 777u64)
+        let _ = pora_cli.apply_level_to_arena_game(mut g, sess.spec, hist.current, .UltraAAA, 640u32, 360u32, .Beauty)
+        let found = false
+        for i in 0..g.instances.len() {
+            let p = std.simd.f32x4.to_array(g.instances[i].pos_yaw)
+            let s = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
+            if p[0] == x && p[2] == z && std.f32.abs(p[1] - s[1] * 0.5f32 - ground) < 0.001f32 { found = true }
+        }
+        assert found
+    }
+}
+
+test "unknown level keys are errors that name the key" {
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+        let bad = [
+            ("{\"name\":\"t\",\"sede\":7}", "'sede'; did you mean 'seed'?"),
+            ("{\"placements\":[{\"kind\":\"runic_obelisk\",\"x\":1,\"zz\":2}]}", "'zz'; did you mean 'z'?"),
+            ("{\"placements\":[{\"kind\":\"runic_obelisk\",\"x\":1,\"z\":2,\"light\":{\"radios\":2}}]}", "'radios'; did you mean 'radius'?"),
+            ("{\"seed\":\"many\"}", "level.seed"),
+        ]
+        for i in 0..bad.len() {
+            let (text, want) = bad[i]
+            match pora_scene.parse_level_spec_str(text) {
+                .Ok(_) => { assert(false) }
+                .Err(e) => { assert(e.contains(want)) }
+            }
+        }
+        // The live level is untouched by a refused one
+        let sess = pora_cli.McpLevelSession.new()
+        let hist = pora_scene.SceneMutationHistory.new()
+        let lreq = pora_cli.LoadLevelRequest.empty()
+        lreq.level_json_str = "{\"name\":\"t\",\"sede\":7}"
+        assert pora_cli.run_load_level_json(mut sess, mut hist, lreq).starts_with("{\"ok\":false")
+        assert sess.switch_count == 0u32
+    }
+}
+
+test "streaming stats compare the job system with a serial run" {
+    provide { std.sys.Host, pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
+        let j = pora_cli.run_streaming_stats_json(30u64)
+        assert j.contains("\"jobs_deterministic\":true")
+    }
+}
+
+priv fn cli(cmd: str, args: [str]) -> str needs { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, pora_io_native.NativeNvme, pora_jobs.NativeJobs, pora_net_native.NativeSocket, pora_audio.NativeAudio } {
+    match try pora_cli.run_command(cmd, args) {
+        .Ok(j) => j
+        .Err(e) => pora_args.err_json(e.message)
+    }
+}
+
+test "commands refuse unknown options, modes, bad counts and missing packs before doing any work" {
+    provide {
+        std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12,
+        pora_hot.NativeHotHost, pora_io_native.NativeNvme, pora_jobs.NativeJobs, pora_net_native.NativeSocket, pora_audio.NativeAudio,
+    } {
+        let cases: [(str, [str], str)] = [
+            ("render", ["out/x.png", "--locaton", "x"], "did you mean '--location'?"),
+            ("render", ["out/x.png", "640", "360", "beuty"], "did you mean 'beauty'?"),
+            ("render", ["out/x.png", "64o"], "must be a whole number"),
+            ("render", ["out/x.png", "640", "360", "beauty", "3", "metal", "--asset-pack", "/nope.ppak"], "asset pack not found: /nope.ppak"),
+            ("perf", ["2", "640", "360", "beauty", "metal", "--asset-pack", "/nope.ppak"], "asset pack not found: /nope.ppak"),
+            ("perf", ["5000"], "frames must be 1..1000, got 5000"),
+            ("perf", ["0"], "frames must be 1..1000, got 0"),
+            ("zoom-audit", ["out/zoom_none", "8", "320", "180", "metal", "beuty"], "did you mean 'beauty'?"),
+            ("zoom-audit", ["out/zoom_none", "8", "320", "180", "metal", "beauty", "--asset-pack", "/nope.ppak"], "asset pack not found: /nope.ppak"),
+            ("playtest", ["0"], "ticks must be 1.."),
+            ("playtest", ["60", "5", "7"], "unexpected argument '7'"),
+            ("query-spatial", ["radius", "18", "al"], "did you mean 'all'?"),
+            ("lint", ["--sed", "4"], "did you mean '--seed'?"),
+            ("lint", ["/nope.json"], "/nope.json"),
+            ("rendr", [], "did you mean 'render'?"),
+        ]
+        for i in 0..cases.len() {
+            let (cmd, args, want) = cases[i]
+            let j = cli(cmd, args)
+            assert j.starts_with("{\"ok\":false")
+            assert j.contains(want)
+        }
+    }
+}
+
+test "lint checks the level it is given" {
+    let clean = pora_cli.run_lint_level_json(pora_scene.LevelSpec.default_for_biome(.AshenHighlands, 777u64))
+    assert clean.contains("\"ok\":true") && clean.contains("\"placement_count\":0")
+    for b in [pora_scene.BiomeKind.AshenHighlands, pora_scene.BiomeKind.SunkenMire, pora_scene.BiomeKind.ObsidianCatacombs] {
+        assert pora_cli.run_lint_level_json(pora_scene.LevelSpec.default_for_biome(b, 2026u64)).starts_with("{\"ok\":true")
+    }
+    let cases = [
+        ("{\"kind\":\"runic_obelisk\",\"x\":14,\"z\":-9},{\"kind\":\"runic_obelisk\",\"x\":14.2,\"z\":-9}", "LintKind.Overlap"),
+        ("{\"kind\":\"runic_obelisk\",\"x\":14,\"y\":40,\"z\":-9,\"exact_y\":true}", "LintKind.Floating"),
+        ("{\"kind\":\"runic_obelisk\",\"x\":0,\"z\":2.8,\"scale\":[9,4,9]}", "LintKind.Unreachable"),
+    ]
+    for i in 0..cases.len() {
+        let (placements, want) = cases[i]
+        match pora_scene.parse_level_spec_str("{\"biome\":\"ashen_highlands\",\"seed\":777,\"placements\":[$placements]}") {
+            .Err(_) => { assert(false) }
+            .Ok(pl) => {
+                let j = pora_cli.run_lint_level_json(pl.spec)
+                assert(j.starts_with("{\"ok\":false") && j.contains(want))
+            }
+        }
+    }
+}
+
+test "a playtest in which nothing happened fails" {
+    let idle = pora_cli.PlaytestActivity {
+        ticks: 300u64, enemies_spawned: 5u32, hero_path_m: 0.0f32, enemies_moved: 0u32, hits_landed: 0u32,
+        damage_dealt: 0.0f32, damage_taken: 0.0f32, kills: 0u32, xp_gained: 0u32,
+    }
+    assert pora_cli.playtest_failure(idle).contains("nothing happened in 300 ticks")
+    let stuck = idle
+    stuck.enemies_moved = 3u32
+    assert pora_cli.playtest_failure(stuck).contains("hero never moved")
+    let walked = idle
+    walked.hero_path_m = 12.0f32
+    assert pora_cli.playtest_failure(walked) == ""
+    walked.ticks = 0u64
+    assert pora_cli.playtest_failure(walked) != ""
+
+    let real = pora_cli.run_playtest_json(300u64, 48u32, 2026u64)
+    assert real.starts_with("{\"ok\":true")
+    assert json_count(real, "enemies_moved") > 0u64
+    assert json_count(real, "hits_landed") > 0u64
+    assert json_count(real, "kills") > 0u64
+}
+
+test "a small zoom audit reports only measured telemetry" {
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs } {
+        let cfg = pora_cli.ZoomAuditConfig.default_cfg()
+        cfg.out_dir = "out/zoom_audit_test"
+        cfg.frames = 4u64
+        cfg.width = 320u32
+        cfg.height = 180u32
+        let j = pora_cli.run_zoom_audit_json(cfg)
+        // Without a Metal device the audit is an error, never a report
+        if !j.starts_with("{\"ok\":false") { assert j.contains("\"mesh_count\":27") }
+        for gone in ["crack_pixels", "svt_residency_ratio", "svt_dma_budget_ratio"] {
+            assert !j.contains(gone)
+        }
+    }
+}
+
+test "a change whose requested preview fails is not a success" {
+    provide { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
+        let sess = pora_cli.McpLevelSession.new()
+        let hist = pora_scene.SceneMutationHistory.new()
+        let lreq = pora_cli.LoadLevelRequest.empty()
+        lreq.has_biome = true
+        lreq.render_preview = true
+        lreq.ticks = 1u64
+        lreq.width = 320u32
+        lreq.height = 180u32
+        // A folder cannot be made under a file
+        lreq.out_path = "README.md/preview.png"
+        let j = pora_cli.run_load_level_json(mut sess, mut hist, lreq)
+        assert j.starts_with("{\"ok\":false,\"applied\":true")
+        lreq.width = 8u32
+        assert pora_cli.run_load_level_json(mut sess, mut hist, lreq).contains("size 8x180")
+        assert sess.switch_count == 1u32
+    }
+}
+
+priv fn play_args_error(arg: str) -> str {
+    try { let _ = pora_cli.parse_play_args([arg.clone()])?; "" } catch { pora_args.CliError { message } => message.clone() }
+}
+
+test "play refuses unknown options and malformed numbers" {
+    let bad: [str; 6] = ["--sede=5", "--seed=abc", "--players=9", "--mode=beuaty", "--room", "--frames=-1"]
+    for i in 0..6u64 { assert play_args_error(bad[i]) != "" }
+    assert play_args_error("--sede=5").contains("did you mean '--seed'?")
+    assert play_args_error("--seed=5") == ""
+}
+
+test "mcp calls with unknown or mistyped arguments are refused" {
+    provide {
+        std.sys.Host,
+        pora_metal.NativeMetal,
+        pora_vulkan.NativeVulkan,
+        pora_dx12.NativeDx12,
+        pora_hot.NativeHotHost,
+        pora_io_native.NativeNvme,
+        pora_jobs.NativeJobs,
+    } {
+        let reqs = [
+            call("pora_load_level", "\"level_spec\":{}"),
+            call("pora_playtest", "\"ticks\":\"many\""),
+            call("pora_playtest", "\"enemies\":-3"),
+            call("pora_playtest", "\"enemies\":4294967296"),
+            call("pora_arpg_action", "\"ticks\":1"),
+            call("pora_load_level", "\"biome\":\"sunken_mier\""),
+            call("pora_spawn_prefab", "\"kind\":\"crypt_lantern\",\"x\":5.4,\"z\":-2.2,\"light\":{\"colour\":[1,0,0]}"),
+        ]
+        let named: [str; 7] = ["level_spec", "ticks", "enemies", "enemies", "action", "sunken_mire", "colour"]
+        let lines = mcp_replies(reqs).trim().lines()
+        assert lines.len() == 7u64
+        for i in 0..7u64 {
+            assert lines[i].contains("\"ok\":false")
+            assert lines[i].contains(named[i])
+        }
+        assert mcp_replies([call("pora_playtest", "\"ticks\":30,\"enemies\":5")]).contains("\"enemies_spawned\":5")
+    }
+}
+
+test "native and browser games match on a non-default seed, and debris lands on the ground" {
+    provide { pora_jobs.NativeJobs } {
+        let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
+            .Ok(r) => move r
+            .Err(_) => { assert(false); return }
+        }
+        defer pora_jobs.JobRuntime.shutdown(move rt)
+        // `step` is what the browser runs; `step_mt` is what the native game runs
+        let web = pora_game_survivors.ArenaGame.new(9001u64)
+        let native = pora_game_survivors.ArenaGame.new(9001u64)
+        let mt = pora_cli.MtArenaSession.new(native.mm_db)
+        let blast = pora_scene.ashen_highlands_default_mutation()
+        blast.blast_cover_mask = 7u32
+        assert web.set_mutation(blast) >= 8u32
+        assert native.set_mutation(blast) >= 8u32
+        for t in 0..180u64 {
+            let (sn, cs) = std.f32.sin_cos(t.to_f32() * 0.055f32)
+            let inp = pora_game_survivors.PlayerInput { move_x: cs, move_z: sn }
+            web.step(1.0f32 / 60.0f32, inp)
+            mt.step_mt(rt, mut native, 1.0f32 / 60.0f32, inp)
+        }
+        let worst_apart = 0.0f32
+        let worst_sunk = 0.0f32
+        let worst_float = 0.0f32
+        for i in 0..web.destruction.chunks.len() {
+            let a = web.destruction.chunks[i]
+            let b = native.destruction.chunks[i]
+            assert a.active == b.active
+            if !a.active { continue }
+            worst_apart = std.f32.max(worst_apart, a.pos.sub(b.pos).len_sq())
+            let ground = pora_math.terrain_height_seeded(web.arpg.active_biome, 9001u64, a.pos.x, a.pos.z)
+            worst_sunk = std.f32.max(worst_sunk, ground - a.pos.y)
+            worst_float = std.f32.max(worst_float, a.pos.y - ground)
+        }
+        assert worst_apart == 0.0f32
+        assert worst_sunk <= 0.01f32
+        assert worst_float < 3.0f32
+
+        web.extract_frame(1280u32, 720u32, .Beauty)
+        mt.extract_frame_mt(rt, mut native, 1280u32, 720u32, .Beauty)
+        assert pora_anim.fnv1a_w9_actor_bones_bits(mt.anim_inputs.view_of(), web.active_bone_palettes())
+            == pora_anim.fnv1a_w9_actor_bones_bits(mt.anim_inputs.view_of(), native.active_bone_palettes())
+    }
+}
+
+test "level keys decide where the hero starts, who is there to fight and what is lit" {
+    let text = "{\"version\":1,\"biome\":\"sunken_mire\",\"seed\":77,\"hero_spawn\":[20.0,-14.0],\"initial_enemies\":3,\"placements\":[{\"kind\":\"magma_brute\",\"x\":26.0,\"z\":-20.0}],\"lights\":[{\"pos\":[21.0,2.5,-15.0],\"color\":[0.2,0.4,1.0],\"intensity\":30.0,\"radius\":9.0}]}"
+    let spec = match pora_scene.parse_level_spec_str(text) {
+        .Ok(p) => p.spec
+        .Err(e) => { assert e == ""; return }
+    }
+    let g = pora_game_survivors.ArenaGame.new_sim_only_for_biome(spec.biome, spec.seed)
+    g.start_level(spec)
+    let (hx, hz) = pora_rpg.find_walkable_near_seeded(g.arpg.active_biome, 77u64, 20.0f32, -14.0f32)
+    assert g.arpg.heroes[0].x == hx && g.arpg.heroes[0].z == hz
+    assert g.hero_x == hx && std.f32.abs(g.cam_x - hx) < 1.0f32
+    assert pora_rpg.count_active_enemies(g.arpg) == 4u32
+    let brutes: u32 = 0u32
+    for i in 0..48u64 {
+        let e = g.arpg.enemies[i]
+        if e.active && e.archetype == pora_rpg.ENEMY_DREAD_RAVAGER && std.f32.abs(e.x - 26.0f32) < 6.0f32 && std.f32.abs(e.z + 20.0f32) < 6.0f32 { brutes += 1u32 }
+    }
+    assert brutes == 1u32
+
+    // dying brings the hero back to the level's own start, not the demo camp
+    g.arpg.heroes[0].x = 0.0f32
+    pora_rpg.instant_camp_respawn(mut g.arpg)
+    assert g.arpg.heroes[0].x == hx && g.arpg.heroes[0].z == hz
+
+    // the placed light reaches the frame, once, however many frames are drawn
+    let cfg = pora_scene.SceneMutationConfig.from_weather(spec.weather)
+    let _ = pora_cli.apply_level_to_arena_game(mut g, spec, cfg, .UltraAAA, 320u32, 180u32, .Beauty)
+    let _ = pora_cli.apply_level_to_arena_game(mut g, spec, cfg, .UltraAAA, 320u32, 180u32, .Beauty)
+    let lit: u32 = 0u32
+    for i in 0..g.lights.len() {
+        let p = std.simd.f32x4.to_array(g.lights[i].pos_radius)
+        let c = std.simd.f32x4.to_array(g.lights[i].color_intensity)
+        if p[0] == 21.0f32 && p[2] == -15.0f32 && p[3] == 9.0f32 && c[3] == 30.0f32 { lit += 1u32 }
+    }
+    assert lit == 1u32
+
+    // saving and loading again gives the same level
+    let saved = pora_scene.serialize_level_spec_json(spec, .UltraAAA, 0u32, [], false)
+    match pora_scene.parse_level_spec_str(saved) {
+        .Ok(p) => {
+            assert p.spec.initial_enemies == .Some(3u32) && p.spec.hero_spawn_x == 20.0f32
+            assert p.spec.lights.len() == 1u64 && p.spec.lights[0] == spec.lights[0]
+        }
+        .Err(e) => { assert e == "" }
+    }
+}
+
+test "a level that says nothing about hero, enemies or lights plays the location as built" {
+    let a = pora_game_survivors.ArenaGame.new_sim_only_for_biome(.AshenHighlands, 2026u64)
+    let b = pora_game_survivors.ArenaGame.new_sim_only_for_biome(.AshenHighlands, 2026u64)
+    b.start_level(pora_scene.LevelSpec.default_for_biome(.AshenHighlands, 2026u64))
+    assert a.arpg.checksum_u64() == b.arpg.checksum_u64()
+    assert pora_rpg.count_active_enemies(a.arpg) == pora_scene.LOCATION_ENEMY_COUNT
+}
+
+test "a level asking for more enemies than a fight can hold is an error, not a silent cut" {
+    let bad = [
+        ("{\"initial_enemies\":49}", "at most 48"),
+        ("{\"initial_enemies\":48,\"placements\":[{\"kind\":\"magma_brute\",\"x\":9,\"z\":9}]}", "at most 48"),
+        ("{\"lights\":[{\"pos\":[1,2],\"color\":[1,1,1],\"intensity\":5,\"radius\":5}]}", "pos"),
+        ("{\"lights\":[{\"pos\":[1,2,3],\"colour\":[1,1,1]}]}", "'colour'; did you mean 'color'?"),
+    ]
+    for i in 0..bad.len() {
+        let (text, want) = bad[i]
+        match pora_scene.parse_level_spec_str(text) {
+            .Ok(_) => { assert(false) }
+            .Err(e) => { assert(e.contains(want)) }
+        }
+    }
+}
+
+test "play --present takes on or off, and nothing else" {
+    assert pora_cli.parse_play_args([])?.present
+    assert pora_cli.parse_play_args(["--present", "on"])?.present
+    assert !pora_cli.parse_play_args(["--present=off"])?.present
+    assert (try pora_cli.parse_play_args(["--present", "maybe"])).is_err()
 }

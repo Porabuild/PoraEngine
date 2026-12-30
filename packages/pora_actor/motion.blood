@@ -1,0 +1,165 @@
+/// Recorded motion, packed as text inside the program so that games need no files. `pora cook-motion` writes
+/// `motion_data.blood` from the recordings listed in `MOTION_CREDITS.md`.
+namespace pora_actor
+
+/// Recordings are stored at this many frames a second.
+pub const MOTION_FPS: f32 = 30.0f32
+/// Letters of one stored frame
+pub const FRAME_LETTERS: u64 = 186u64
+/// The matcher looks this many frames ahead: a third of a second, two thirds and one second
+pub const AHEAD: [u64; 3] = [10u64, 20u64, 30u64]
+
+/// What a recording is for. The matcher searches among all movement recordings of one style; the others are actions
+/// that play from start to end.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Style { Free, Armed, Crouched, Zombie, Heavy, Action }
+
+pub struct Clip {
+    pub name: str
+    pub style: Style
+    /// First frame in the shared list, and how many
+    pub first: u32
+    pub count: u32
+    /// Goes on from its last frame to its first
+    pub loops: bool
+    /// Moves the character by itself, like a roll
+    pub travels: bool
+    /// Frame in which a strike lands
+    pub hit: u32
+    /// From this frame on, the next action or moving away may cut it short
+    pub free: u32
+}
+
+/// What the matcher compares. Everything is in the character's own space.
+pub struct Feature {
+    /// Balls of the left and right foot and how fast they move over the ground
+    pub foot: [pora_math.Vec3; 2]
+    pub foot_vel: [pora_math.Vec3; 2]
+    /// Where the character will stand after each of `AHEAD`, as x and z
+    pub path: [pora_math.Vec2; 3]
+    /// How far it will have turned by then, in radians
+    pub facing: [f32; 3]
+}
+
+pub struct MotionFrame {
+    pub pose: Pose
+    /// Movement over the ground in metres a second, as x and z, and turning in radians a second
+    pub vel: pora_math.Vec2
+    pub spin: f32
+    pub feature: Feature
+}
+
+const HIPS_AT: u64 = 132u64
+const VEL_AT: u64 = 138u64
+const FEET_AT: u64 = 144u64
+const PATH_AT: u64 = 168u64
+
+const HIPS_RANGE: f32 = 2.0f32
+const VEL_RANGE: f32 = 12.0f32
+const SPIN_RANGE: f32 = 14.0f32
+const PATH_RANGE: f32 = 9.0f32
+const FACING_RANGE: f32 = 3.2f32
+const HALF_ROOT: f32 = 0.70710678f32
+
+/// 64 letters that need no escape in a Blood string: `%` to `e` without the backslash
+priv fn letter(v: u32) -> u8 { if v < 55u32 { (v + 37u32).to_u8() } else { (v + 38u32).to_u8() } }
+
+@inline priv fn value(c: u8) -> u32 { if c < 92u8 { c.to_u32() - 37u32 } else { c.to_u32() - 38u32 } }
+
+/// Two letters hold a number between -`range` and `range`.
+priv fn put(mut out: Vec<u8>, v: f32, range: f32) {
+    let k = std.f32.round((std.f32.clamp(v / range, -1.0f32, 1.0f32) + 1.0f32) * 2047.0f32).to_u32()
+    out.push(letter(k >> 6u32))
+    out.push(letter(k & 63u32))
+}
+
+@inline priv fn get(d: [u8], at: u64, range: f32) -> f32 {
+    ((value(d[at]) << 6u32 | value(d[at + 1u64])).to_f32() / 2047.0f32 - 1.0f32) * range
+}
+
+/// A turn in six letters: the largest of its four numbers is left out and follows from the others.
+priv fn put_turn(mut out: Vec<u8>, q_in: pora_math.Quat) {
+    let q = q_in.normalized()
+    let v = [q.x, q.y, q.z, q.w]
+    let big: u64 = 0u64
+    for i in 1u64..4u64 { if std.f32.abs(v[i]) > std.f32.abs(v[big]) { big = i } }
+    let sign = if v[big] < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let bits = big
+    for i in 0u64..4u64 {
+        if i == big { continue }
+        let k = std.f32.round((std.f32.clamp(v[i] * sign / HALF_ROOT, -1.0f32, 1.0f32) + 1.0f32) * 1023.0f32)
+        bits = bits << 11u64 | k.to_u64()
+    }
+    for i in 0u64..6u64 { out.push(letter((bits >> (30u64 - i * 6u64) & 63u64).to_u32())) }
+}
+
+priv fn get_turn(d: [u8], at: u64) -> pora_math.Quat {
+    let bits: u64 = 0u64
+    for i in 0u64..6u64 { bits = bits << 6u64 | value(d[at + i]).to_u64() }
+    let big = bits >> 33u64 & 3u64
+    let v: [f32; 4] = [0.0f32; 4]
+    let left = 1.0f32
+    let shift: u64 = 22u64
+    for i in 0u64..4u64 {
+        if i == big { continue }
+        let f = ((bits >> shift & 2047u64).to_f32() / 1023.0f32 - 1.0f32) * HALF_ROOT
+        v[i] = f
+        left -= f * f
+        if shift >= 11u64 { shift -= 11u64 }
+    }
+    v[big] = std.f32.sqrt(std.f32.max(left, 0.0f32))
+    pora_math.Quat { x: v[0], y: v[1], z: v[2], w: v[3] }
+}
+
+/// Adds one frame to the text; used by `pora cook-motion`.
+pub fn encode_frame(mut out: Vec<u8>, f: MotionFrame) {
+    for j in 0u64..JOINTS { put_turn(mut out, f.pose.turn[j]) }
+    put(mut out, f.pose.hips.x, HIPS_RANGE)
+    put(mut out, f.pose.hips.y, HIPS_RANGE)
+    put(mut out, f.pose.hips.z, HIPS_RANGE)
+    put(mut out, f.vel.x, VEL_RANGE)
+    put(mut out, f.vel.y, VEL_RANGE)
+    put(mut out, f.spin, SPIN_RANGE)
+    for s in 0u64..2u64 {
+        for v in [f.feature.foot[s].x, f.feature.foot[s].y, f.feature.foot[s].z] { put(mut out, v, HIPS_RANGE) }
+        for v in [f.feature.foot_vel[s].x, f.feature.foot_vel[s].y, f.feature.foot_vel[s].z] { put(mut out, v, VEL_RANGE) }
+    }
+    for i in 0u64..3u64 {
+        put(mut out, f.feature.path[i].x, PATH_RANGE)
+        put(mut out, f.feature.path[i].y, PATH_RANGE)
+        put(mut out, f.feature.facing[i], FACING_RANGE)
+    }
+}
+
+pub fn decode_pose(d: [u8], frame: u64) -> Pose {
+    let at = frame * FRAME_LETTERS
+    let turn: [pora_math.Quat; 22] = [pora_math.QUAT_IDENTITY; 22]
+    for j in 0u64..JOINTS { turn[j] = get_turn(d, at + j * 6u64) }
+    Pose { hips: get3(d, at + HIPS_AT, HIPS_RANGE), turn }
+}
+
+priv fn get3(d: [u8], at: u64, range: f32) -> pora_math.Vec3 {
+    pora_math.Vec3.new(get(d, at, range), get(d, at + 2u64, range), get(d, at + 4u64, range))
+}
+
+/// Movement over the ground (x and z) and turning of one frame.
+pub fn decode_travel(d: [u8], frame: u64) -> (pora_math.Vec2, f32) {
+    let at = frame * FRAME_LETTERS + VEL_AT
+    (pora_math.Vec2.new(get(d, at, VEL_RANGE), get(d, at + 2u64, VEL_RANGE)), get(d, at + 4u64, SPIN_RANGE))
+}
+
+pub fn decode_feature(d: [u8], frame: u64) -> Feature {
+    let at = frame * FRAME_LETTERS
+    let f = Feature {
+        foot: [get3(d, at + FEET_AT, HIPS_RANGE), get3(d, at + FEET_AT + 12u64, HIPS_RANGE)],
+        foot_vel: [get3(d, at + FEET_AT + 6u64, VEL_RANGE), get3(d, at + FEET_AT + 18u64, VEL_RANGE)],
+        path: [pora_math.Vec2.new(0.0f32, 0.0f32); 3],
+        facing: [0.0f32; 3],
+    }
+    for i in 0u64..3u64 {
+        let p = at + PATH_AT + i * 6u64
+        f.path[i] = pora_math.Vec2.new(get(d, p, PATH_RANGE), get(d, p + 2u64, PATH_RANGE))
+        f.facing[i] = get(d, p + 4u64, FACING_RANGE)
+    }
+    f
+}

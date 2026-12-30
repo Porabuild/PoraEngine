@@ -150,14 +150,13 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
     gtao = max(gtao, 0.12);
 
     // 2. Radiance Cascades 0..3 Analytical + Emitter-Seeded Multi-Bounce Colored GI
-    uint light_count = min((uint)u.viewport_counts.z, 1024u);
-    uint sample_stride = max(1u, light_count / 12u);
+    uint light_count = min((uint)u.viewport_counts.z, SHADED_LIGHTS_MAX);
     float3 emitter_gi = float3(0.0, 0.0, 0.0);
-    for (uint li = 0u; li < light_count; li += sample_stride) {
+    for (uint li = 0u; li < light_count; li++) {
         PointLightGpu l = lights[li];
         float3 toL = l.pos_radius.xyz - P;
         float dist2 = dot(toL, toL);
-        float rad = max(l.pos_radius.w * 1.45, 2.5);
+        float rad = max(light_radius(l) * 1.45, 2.5);
         if (dist2 < rad * rad) {
             float dist = sqrt(max(dist2, 0.25));
             float3 L = toL / dist;
@@ -166,7 +165,7 @@ void rc_gtao_cs(uint3 tid : SV_DispatchThreadID) {
             float win = pow(saturate(1.0 - dist2 / (rad * rad)), 1.65);
             // Ground bounce boost on vertical walls/columns near glowing lights
             float bounce_gain = (abs(N.y) < 0.6) ? 1.45 : 0.90;
-            emitter_gi += l.color_intensity.rgb * (l.color_intensity.w * win * wrap * bounce_gain * (float)sample_stride) / (dist2 + 3.0);
+            emitter_gi += l.color_intensity.rgb * (l.color_intensity.w * win * wrap * bounce_gain) / (dist2 + 3.0);
         }
     }
 

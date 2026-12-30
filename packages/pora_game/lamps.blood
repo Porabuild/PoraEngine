@@ -1,0 +1,109 @@
+/// Shadows of lamps. Each lamp looks at the world through the six sides of a cube, and every side draws only what it can
+/// see into its own tile of the shadow picture. The renderers just carry out this list.
+namespace pora_game
+
+/// How a 3D picture is lit
+@derive(Copy, Eq)
+pub enum Quality {
+    /// Lamps cast shadows, corners are darker, and bright things shine over their edges
+    Rich
+    /// Only the sun casts shadows. For slow machines and very fast games.
+    Fast
+}
+
+/// The most lamps that cast shadows at once; the others light through walls. The same number is in `shaders/pora_common.slang`.
+pub const SHADOW_LAMPS: u32 = 4u32
+pub const LAMP_TILES: u32 = SHADOW_LAMPS * 6u32
+/// Most things drawn into the tiles together
+pub const MAX_LAMP_INSTANCES: u64 = 16384u64
+
+/// How much a lamp matters for what the camera looks at
+priv fn weight(l: pora_rhi.PointLightGpu, focus: pora_math.Vec3) -> f32 {
+    let p = std.simd.f32x4.to_array(l.pos_radius)
+    let d = pora_math.Vec3.new(p[0], p[1], p[2]).sub(focus)
+    p[3] * p[3] / (1.0f32 + d.dot(d))
+}
+
+/// Puts the lamps that matter most first, and gives every light its final values: color times strength, and in the last
+/// one how dark its shadow is. The last shadows fade before another lamp takes their place, so none of them jumps.
+fn Scene.pick_lamps(mut s: Scene, focus: pora_math.Vec3, rich: bool) -> u32 {
+    let n = s.lights.len()
+    let shadowed = if rich { std.num.min(n, SHADOW_LAMPS.to_u64()) } else { 0u64 }
+    for i in 0u64..shadowed {
+        let best = i
+        for k in i + 1u64..n { if weight(s.lights[k], focus) > weight(s.lights[best], focus) { best = k } }
+        let l = s.lights[best]
+        s.lights[best] = s.lights[i]
+        s.lights[i] = l
+    }
+    let next = 0.0f32
+    for i in shadowed..n { next = std.f32.max(next, weight(s.lights[i], focus)) }
+    for i in 0u64..n {
+        let c = std.simd.f32x4.to_array(s.lights[i].color_intensity)
+        let dark = if i >= shadowed { 0.0f32 } else if next <= 0.0f32 { 1.0f32 } else { std.f32.clamp((weight(s.lights[i], focus) / next - 1.0f32) * 3.0f32, 0.0f32, 1.0f32) }
+        s.lights[i].color_intensity = std.simd.f32x4.from_array([c[0] * c[3], c[1] * c[3], c[2] * c[3], dark])
+    }
+    shadowed.to_u32()
+}
+
+/// Whether a ball around `d` (seen from the lamp) reaches into side `side`: +X, -X, +Y, -Y, +Z, -Z
+fn side_sees(d: pora_math.Vec3, radius: f32, side: u32) -> bool {
+    let v = [d.x, d.y, d.z]
+    let axis = (side / 2u32).to_u64()
+    let ahead = if side % 2u32 == 0u32 { v[axis] } else { -v[axis] }
+    // The walls between the sides stand at 45 degrees
+    let r = radius * 1.4142136f32
+    ahead > -radius && std.f32.abs(v[(axis + 1u64) % 3u64]) - ahead < r && std.f32.abs(v[(axis + 2u64) % 3u64]) - ahead < r
+}
+
+/// Middle and radius of a ball around an instance
+priv fn around(s: Scene, v: pora_rhi.DrawInstance, is_built: bool) -> (pora_math.Vec3, f32) {
+    let p = std.simd.f32x4.to_array(v.pos_yaw)
+    let size = std.simd.f32x4.to_array(v.scale_mesh)
+    let at = pora_math.Vec3.new(p[0], p[1], p[2])
+    // Joints carry the weapon of a character beyond the mesh
+    if is_built {
+        let painted = std.simd.f32x4.to_array(v.albedo_rough)[3] >= 15.0f32
+        return if painted { (at, s.reach_of(size[3].to_u32()) * size[1]) } else { (at.add(pora_math.VEC3_UP.scale(0.9f32 * size[1])), 2.0f32 * size[1]) }
+    }
+    if size[3].to_u32() == s.ball_mesh { return (at, size[0] * 0.5f32) }
+    (at, 0.5f32 * pora_math.Vec3.new(size[0], size[1], size[2]).len())
+}
+
+/// Lists what each side of each lamp sees: `lamp_instances` in the order of `lamp_draws`.
+fn Scene.finish_lamps(mut s: Scene, lamps: u32) {
+    s.lamp_draws.clear()
+    s.lamp_instances.clear()
+    s.lamp_order.clear()
+    if lamps == 0u32 { return }
+    // Instances with the same mesh follow each other
+    for i in 0u64..s.instances.len() {
+        // Something that shines by itself is a lamp, not a wall in front of one
+        let mesh = std.simd.f32x4.to_array(s.instances[i].scale_mesh)[3].to_u32()
+        let own = mesh == s.box_mesh || mesh == s.ball_mesh || mesh == s.tube_mesh
+        if own && std.simd.f32x4.to_array(s.instances[i].metal_emit_flash)[1] > 0.0f32 { continue }
+        s.lamp_order.push(mesh.to_u64() << 32u64 | i)
+    }
+    s.lamp_order.sort()
+    for tile in 0u32..lamps * 6u32 {
+        let l = std.simd.f32x4.to_array(s.lights[(tile / 6u32).to_u64()].pos_radius)
+        let lamp = pora_math.Vec3.new(l[0], l[1], l[2])
+        for k in 0u64..s.lamp_order.len() {
+            let mesh = (s.lamp_order[k] >> 32u64).to_u32()
+            let v = s.instances[s.lamp_order[k] & 0xffffffffu64]
+            let (mid, radius) = around(s, v, mesh > s.tube_mesh)
+            let d = mid.sub(lamp)
+            if d.len() - radius > l[3] || !side_sees(d, radius, tile % 6u32) { continue }
+            if s.lamp_instances.len() >= MAX_LAMP_INSTANCES { s.dropped += 1u32; return }
+            let size = std.simd.f32x4.to_array(v.scale_mesh)
+            // The shadow shader reads the tile where the others read the mesh
+            v.scale_mesh = std.simd.f32x4.from_array([size[0], size[1], size[2], tile.to_f32()])
+            let first = s.lamp_instances.len().to_u32()
+            s.lamp_instances.push(v)
+            let last = s.lamp_draws.len()
+            if last > 0u64 && s.lamp_draws[last - 1u64].tile == tile && s.lamp_draws[last - 1u64].mesh == mesh {
+                s.lamp_draws[last - 1u64].count += 1u32
+            } else { s.lamp_draws.push(pora_rhi.LampDrawGpu { tile, mesh, first, count: 1u32 }) }
+        }
+    }
+}

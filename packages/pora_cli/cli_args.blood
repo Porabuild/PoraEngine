@@ -1,0 +1,47 @@
+/// Checks on argument values that only the `pora` commands need. Parsing itself is in `pora_args`.
+namespace pora_cli
+
+pub const RENDER_MODE_NAMES: [str; 14] = [
+    "beauty", "albedo", "normals", "depth", "lights", "clusters", "vsm", "gi", "ao", "svt", "rt", "tris", "nanite_rast", "motion",
+]
+
+/// Strict form of `parse_diag_mode_any`: names, aliases and `0..13` only.
+pub fn parse_diag_mode(s: str) -> Result<pora_rhi.DiagnosticMode, str> {
+    let t = s.trim()
+    let n: Option<u64> = try std.num.parse_u64(t)
+    if n is .Some(id) {
+        return if id <= 13u64 { .Ok(pora_rhi.DiagnosticMode.from_u32(id.to_u32())) } else { .Err("unknown render mode id $id (valid: 0..13)") }
+    }
+    let m = pora_rhi.DiagnosticMode.from_name(t)
+    if m == .Beauty && t != "beauty" { return .Err(pora_args.unknown_token_text("render mode", t, RENDER_MODE_NAMES)) }
+    .Ok(m)
+}
+
+/// "" when a render of this size can be made; otherwise why not.
+pub fn size_problem(width: u32, height: u32, min_w: u32, min_h: u32) -> str {
+    if width < min_w || height < min_h || width > 16384u32 || height > 16384u32 {
+        return "size ${width}x${height} is outside ${min_w}x${min_h}..16384x16384"
+    }
+    ""
+}
+
+/// Reads an asset pack; "" means none was asked for and gives an empty buffer.
+pub fn read_asset_pack(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let p = path.trim()
+    if p.is_empty() { return .Ok(Vec.new<u8>()) }
+    match move (try std.sys.Fs.read(p)) {
+        .Err(_) => .Err("asset pack not found: $p")
+        .Ok(b) => if b.len() == 0u64 { .Err("asset pack is empty: $p") } else { .Ok(move b) }
+    }
+}
+
+/// Splices pack bytes read by `read_asset_pack` into the game; "" on success.
+pub fn load_asset_pack_into(mut g: pora_game_survivors.ArenaGame, path: str, bytes: [u8]) -> str {
+    if bytes.len() == 0u64 {
+        return if path.trim().is_empty() { "" } else { "asset pack was not read: $path" }
+    }
+    match g.load_asset_pack_bytes(bytes) {
+        .Ok(_) => ""
+        .Err(e) => "asset pack load failed: $path: $e"
+    }
+}

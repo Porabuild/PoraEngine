@@ -1,0 +1,222 @@
+/// Runs any `pora_game.Game` in a browser. `web/pora_game.js` calls these through the few exports in a game's `web.blood`.
+namespace pora_game_web
+
+pub struct Host<G: Discard + std.Storable> {
+    session: pora_game.Session<G>
+    scene: pora_game.Scene
+    feed: pora_game.InputFeed
+}
+
+/// Returns the handle for all other calls.
+pub fn create<G: pora_game.Game + std.Storable>(seed: u32) -> u64 {
+    std.hot.box_new<Host<G>>(Host<G> {
+        session: pora_game.start_session<G>(seed.to_u64()),
+        scene: pora_game.Scene.new(),
+        feed: pora_game.InputFeed.new(),
+    })
+}
+
+/// Takes one display frame of input, runs `steps` steps and describes the picture. `input` holds: keys held (two u32),
+/// then as f32 bits mouse dx, dy, pointer x, y, left stick x, y and right stick x, y. Returns 1 when the game wants the pointer captured, else 0.
+pub fn frame<G: pora_game.Game + std.Storable>(handle: u64, steps: u32, input: [u32], width: u32, height: u32) -> u32 {
+    if input.len() < 10u64 { return 0u32 }
+    std.hot.try_with_box_mut<Host<G>, u32>(handle, |mut h| {
+        h.feed.frame(pora_game.Input {
+            down: input[0].to_u64() | (input[1].to_u64() << 32u64), mouse_dx: std.f32.from_bits(input[2]), mouse_dy: std.f32.from_bits(input[3]), pointer_x: std.f32.from_bits(input[4]), pointer_y: std.f32.from_bits(input[5]),
+            stick_x: std.f32.from_bits(input[6]), stick_y: std.f32.from_bits(input[7]), look_x: std.f32.from_bits(input[8]), look_y: std.f32.from_bits(input[9]), screen_w: pora_game.screen_width(width, height),
+        })
+        for _ in 0u32..steps { pora_game.advance<G>(mut h.session, h.feed.take()) }
+        h.scene.begin(width, height)
+        h.session.game.draw(mut h.scene)
+        h.scene.finish(width, height)
+        if h.scene.capture_pointer { 1u32 } else { 0u32 }
+    }) ?? 0u32
+}
+
+pub const READ_UNIFORMS: u32 = 0u32
+pub const READ_INSTANCES: u32 = 1u32
+pub const READ_LIGHTS: u32 = 2u32
+pub const READ_VERTICES: u32 = 3u32
+pub const READ_INDICES: u32 = 4u32
+pub const READ_MESHES: u32 = 5u32
+pub const READ_SKIN_WEIGHTS: u32 = 6u32
+pub const READ_FLAT: u32 = 7u32
+pub const READ_ART: u32 = 8u32
+/// Clips made so far, the tune (0xffffffff for none) and its volume, then clip, volume and pan of each sound to start now
+pub const READ_HEARD: u32 = 9u32
+/// Number of samples of each clip
+pub const READ_CLIP_LENGTHS: u32 = 10u32
+/// Joints of all characters in this frame, 12 words each
+pub const READ_BONES: u32 = 11u32
+/// Number that goes up when the meshes change, then how many words vertices, indices, meshes, skin weights and bones have
+pub const READ_MESH_SIZES: u32 = 12u32
+/// What lamps see: tile, mesh, first instance and count of each draw, then the instances, 16 words each
+pub const READ_LAMP_DRAWS: u32 = 13u32
+pub const READ_LAMP_INSTANCES: u32 = 14u32
+/// This plus the number of a clip reads its samples
+pub const READ_CLIP: u32 = 1024u32
+
+priv fn put4(mut out: [u32], at: u64, v: simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(v)
+    for i in 0u64..4u64 { out[at + i] = std.f32.to_bits(a[i]) }
+}
+
+priv fn put_instances(mut out: [u32], list: [pora_rhi.DrawInstance]) {
+    for i in 0..list.len() {
+        let v = list[i]
+        put4(mut out, i * 16u64, v.pos_yaw)
+        put4(mut out, i * 16u64 + 4u64, v.scale_mesh)
+        put4(mut out, i * 16u64 + 8u64, v.albedo_rough)
+        put4(mut out, i * 16u64 + 12u64, v.metal_emit_flash)
+    }
+}
+
+/// Copies one list as the 32-bit words the GPU reads; returns how many words it holds, or 0 when `out` is too small.
+pub fn read<G: pora_game.Game + std.Storable>(handle: u64, what: u32, mut out: [u32]) -> u32 {
+    match std.hot.try_box_take<Host<G>>(handle) {
+        .None => 0u32
+        .Some(h) => {
+            let n = read_scene(h.scene, what, mut out)
+            std.hot.box_put<Host<G>>(handle, move h)
+            n
+        }
+    }
+}
+
+priv fn read_scene(s: pora_game.Scene, what: u32, mut out: [u32]) -> u32 {
+    let words = if what == READ_UNIFORMS { 100u64 }
+        else if what == READ_INSTANCES { s.instances.len() * 16u64 }
+        else if what == READ_LIGHTS { s.lights.len() * 8u64 }
+        else if what == READ_VERTICES { s.pool.vertices.len() * 8u64 }
+        else if what == READ_INDICES { s.pool.indices.len() }
+        else if what == READ_MESHES { s.pool.meshes.len() * 8u64 }
+        else if what == READ_SKIN_WEIGHTS { s.pool.skin_weights.len() * 8u64 }
+        else if what == READ_BONES { s.bones.len() * 12u64 }
+        else if what == READ_LAMP_DRAWS { s.lamp_draws.len() * 4u64 }
+        else if what == READ_LAMP_INSTANCES { s.lamp_instances.len() * 16u64 }
+        else if what == READ_MESH_SIZES { 6u64 }
+        else if what == READ_FLAT { s.flat.len() * 16u64 }
+        else if what == READ_ART { s.art_pixels().len() }
+        else if what == READ_HEARD { 3u64 + s.heard.len() * 3u64 }
+        else if what == READ_CLIP_LENGTHS { s.clip_count().to_u64() }
+        else if what >= READ_CLIP && what - READ_CLIP < s.clip_count() { s.clip(what - READ_CLIP).len() }
+        else { 0u64 }
+    if out.len() < words { return 0u32 }
+    if what == READ_UNIFORMS {
+        let u = s.uniforms
+        let rows = [
+            u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, u.sun_vp_col0, u.sun_vp_col1, u.sun_vp_col2, u.sun_vp_col3,
+            u.camera_pos_time, u.sun_dir_intensity, u.sun_color_ambient, u.sky_zenith_fog, u.sky_horizon_exp, u.ground_color_mode,
+            u.viewport_counts, u.player_pos_aura, u.post_params, u.gi_vsm_params, u.svt_params, u.reserved0,
+            u.prev_vp_col0, u.prev_vp_col1, u.prev_vp_col2, u.prev_vp_col3, u.jitter_prev_jitter,
+        ]
+        for i in 0u64..25u64 { put4(mut out, i * 4u64, rows[i]) }
+    } else if what == READ_INSTANCES {
+        put_instances(mut out, s.instances.view_of())
+    } else if what == READ_LAMP_INSTANCES {
+        put_instances(mut out, s.lamp_instances.view_of())
+    } else if what == READ_LAMP_DRAWS {
+        for i in 0..s.lamp_draws.len() {
+            let d = s.lamp_draws[i]
+            let w = [d.tile, d.mesh, d.first, d.count]
+            for k in 0u64..4u64 { out[i * 4u64 + k] = w[k] }
+        }
+    } else if what == READ_LIGHTS {
+        for i in 0..s.lights.len() {
+            put4(mut out, i * 8u64, s.lights[i].pos_radius)
+            put4(mut out, i * 8u64 + 4u64, s.lights[i].color_intensity)
+        }
+    } else if what == READ_VERTICES {
+        for i in 0..s.pool.vertices.len() {
+            put4(mut out, i * 8u64, s.pool.vertices[i].pos_u)
+            put4(mut out, i * 8u64 + 4u64, s.pool.vertices[i].norm_v)
+        }
+    } else if what == READ_INDICES {
+        for i in 0..s.pool.indices.len() { out[i] = s.pool.indices[i] }
+    } else if what == READ_MESHES {
+        for i in 0..s.pool.meshes.len() {
+            let m = s.pool.meshes[i]
+            let w = [m.first_vertex, m.vertex_count, m.first_index, m.index_count, m.first_cluster, m.cluster_count, m.material_flags, m.pad0]
+            for k in 0u64..8u64 { out[i * 8u64 + k] = w[k] }
+        }
+    } else if what == READ_FLAT {
+        for i in 0..s.flat.len() {
+            let q = s.flat[i]
+            put4(mut out, i * 16u64, q.center_half)
+            put4(mut out, i * 16u64 + 4u64, q.turn_round)
+            put4(mut out, i * 16u64 + 8u64, q.color)
+            let w = [q.art_first, q.art_w, q.art_h, q.mirrored]
+            for k in 0u64..4u64 { out[i * 16u64 + 12u64 + k] = w[k] }
+        }
+    } else if what == READ_ART {
+        let art = s.art_pixels()
+        for i in 0..art.len() { out[i] = art[i] }
+    } else if what == READ_HEARD {
+        out[0] = s.clip_count()
+        out[1] = s.music_clip ?? 0xffffffffu32
+        out[2] = std.f32.to_bits(s.music_volume)
+        for i in 0..s.heard.len() {
+            out[3u64 + i * 3u64] = s.heard[i].clip
+            out[4u64 + i * 3u64] = std.f32.to_bits(s.heard[i].volume)
+            out[5u64 + i * 3u64] = std.f32.to_bits(s.heard[i].pan)
+        }
+    } else if what == READ_BONES {
+        for i in 0..s.bones.len() {
+            put4(mut out, i * 12u64, s.bones[i].row0)
+            put4(mut out, i * 12u64 + 4u64, s.bones[i].row1)
+            put4(mut out, i * 12u64 + 8u64, s.bones[i].row2)
+        }
+    } else if what == READ_MESH_SIZES {
+        let w = [s.meshes_version, s.pool.vertices.len() * 8u64, s.pool.indices.len(), s.pool.meshes.len() * 8u64, s.pool.skin_weights.len() * 8u64, s.bones.len() * 12u64]
+        for k in 0u64..6u64 { out[k] = w[k].to_u32() }
+    } else if what == READ_CLIP_LENGTHS {
+        for i in 0u32..s.clip_count() { out[i.to_u64()] = s.clip(i).len().to_u32() }
+    } else if what >= READ_CLIP {
+        let pcm = s.clip(what - READ_CLIP)
+        for i in 0u64..words { out[i] = std.f32.to_bits(pcm[i]) }
+    } else if what == READ_SKIN_WEIGHTS {
+        for i in 0..s.pool.skin_weights.len() {
+            let v = s.pool.skin_weights[i]
+            let joints = [v.j0, v.j1, v.j2, v.j3]
+            for k in 0u64..4u64 { out[i * 8u64 + k] = joints[k] }
+            put4(mut out, i * 8u64 + 4u64, v.weights)
+        }
+    }
+    words.to_u32()
+}
+
+/// Text commands, UTF-8 in and out: `play` runs scripted steps, `save` returns a save, `load` goes on from one, `keys`
+/// lists the key names in bit order, `problem` says what is wrong with the last picture. The answer starts with `ok ` or `error `. Returns its length, or 0 when it does not
+/// fit in `out`.
+pub fn command<G: pora_game.Game + std.Json + std.Storable>(handle: u64, name: [u8], argument: [u8], mut out: [u8]) -> u32 {
+    let cmd = (try std.text.from_utf8_slice(name)).ok() ?? ""
+    let arg = (try std.text.from_utf8_slice(argument)).ok() ?? ""
+    let answer = std.hot.try_with_box_mut<Host<G>, str>(handle, |mut h| {
+        if cmd == "play" {
+            match move pora_game.parse_script(arg) {
+                .Ok(inputs) => {
+                    for i in 0..inputs.len() { pora_game.advance<G>(mut h.session, inputs[i]) }
+                    "ok "
+                }
+                .Err(e) => "error $e"
+            }
+        } else if cmd == "save" {
+            "ok ${pora_game.save_text<G>(h.session)}"
+        } else if cmd == "load" {
+            match move pora_game.load_text<G>(arg) {
+                .Ok(s) => { h.session = move s; h.scene.forget_sounds(); "ok " }
+                .Err(e) => "error $e"
+            }
+        } else if cmd == "problem" {
+            "ok ${h.scene.problem}"
+        } else if cmd == "keys" {
+            let list = "ok"
+            for i in 0..pora_game.ALL_KEYS.len() { list = "$list ${pora_game.ALL_KEYS[i].name()}" }
+            list
+        } else { "error unknown command '$cmd'" }
+    }) ?? "error the game is gone"
+    let bytes: [u8] = answer
+    if bytes.len() > out.len() { return 0u32 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}

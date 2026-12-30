@@ -488,3 +488,15 @@ test "glb_pbr_to_nbsvt_ppak_hydrate_roundtrip_psnr_and_compression" {
     assert pora_rhi.unpack_nb_shade_flags(bw3) == pora_rhi.MAT_SHADE_ANISO_STEEL
     assert hyd.pool.skin_weights.len() == hyd.pool.vertices.len()
 }
+
+test "cooking a pool that lost a Nanite range is an error, not a pack with missing geometry" {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let v = pora_rhi.VertexGpu { pos_u: zero, norm_v: zero }
+    let pool = pora_rhi.GpuMeshPool.new(8u64, 8u64, 0u64)
+    let _ = pool.register_mesh([v, v, v], [0u32, 1u32, 2u32], [], 0u32)
+    pool.rejected_range = pora_rhi.NaniteRangeReject { mesh_id: 0u32, first_cluster: 0u64, cluster_count: 70_000u64 }
+    match pora_cook.pack_pool_and_nb_svt_to_ppak(pool, pora_assets.build_wave9_organic_nb_svt_atlas()) {
+        .Ok(_) => { assert(false) }
+        .Err(e) => { assert e.contains("70000") && e.contains("16-bit") }
+    }
+}

@@ -212,6 +212,7 @@ pub extern service NativeVulkan {
         mut out_stats: VulkanRenderStats,
     ) -> i32 = "pora_vulkan_render_png"
     fn device_name(mut dst: [u8]) -> u64 = "pora_vulkan_device_name"
+    fn last_error(mut dst: [u8]) -> u64 = "pora_vulkan_last_error"
     fn win_open(
         width: u32,
         height: u32,
@@ -382,6 +383,13 @@ pub fn render_frame_png(
         if rc != 0i32 { fail .RenderFailed { code: rc } }
         stats
     }
+}
+
+/// Why the last call failed, naming the shader file when one is missing or does not compile ("" when nothing failed).
+pub fn last_error() -> str needs { NativeVulkan } {
+    let buf = Vec.filled<u8>(2048u64, 0u8)
+    let n = std.num.min(NativeVulkan.last_error(mut buf.slice_mut(0u64, 2048u64)), 2048u64)
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => "GPU error text is not valid UTF-8" }
 }
 
 pub fn gpu_device_name() -> str needs { NativeVulkan } {

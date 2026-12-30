@@ -1,0 +1,305 @@
+/// Online co-op for interactive `pora play --room`: follows the lobby's messages, runs the rollback peer in the
+/// slot the lobby assigned, and shows that peer's state in the live `ArenaGame`.
+namespace pora_cli
+
+/// Validates a lobby address and splits it into `(host, port, path)`.
+/// The native client has no TLS, so secure addresses are refused instead of being sent in the clear.
+pub fn resolve_lobby_url(url: str) -> Result<(str, u16, str), str> {
+    let t = url.trim()
+    let lower = t.lower()
+    if lower.starts_with("wss://") || lower.starts_with("https://") {
+        return .Err("secure lobby addresses (wss://) are not supported by the native client yet; it will not fall back to an unencrypted connection. Use ws:// only on a network you trust")
+    }
+    if !lower.starts_with("ws://") && t.contains("://") {
+        return .Err("lobby address must start with ws://: $t")
+    }
+    .Ok(parse_ws_url(if lower.starts_with("ws://") { "ws://${t[5u64..t.len()]}" } else { t }))
+}
+
+priv const COOP_TX_BYTES: u64 = 512u64
+
+pub struct CoopPlay {
+    pub room: pora_net.RoomCode
+    pub min_players: u8
+    pub joined: bool
+    pub in_match: bool
+    /// Matches started so far; it changes when the lobby (re)starts the match
+    pub match_count: u32
+    pub slot: u8
+    pub host_slot: u8
+    pub peers: u8
+    pub seed: u64
+    pub biome: u32
+    pub epoch: u8
+    /// Slots taken when the match started, one bit each (0: unknown, assume no gaps)
+    pub slots: u8
+    pub lobby_error: bool
+    pub peer: pora_rpg.ArpgRollbackPeer
+    pub lobby: pora_net.LobbySession
+    pub tx_packets: u64
+    pub rx_packets: u64
+    priv last_ping_ms: u64
+    priv last_audit_tick: u32
+    priv tx_buf: Vec<u8>
+    priv rx_buf: Vec<u8>
+}
+
+/// `seed` and `biome` are what this player asks for; the lobby's answer replaces them.
+pub fn CoopPlay.new(room: pora_net.RoomCode, seed: u64, biome: u32, min_players: u8) -> CoopPlay {
+    let s = pora_net.room_seed_u32(seed)
+    CoopPlay {
+        room,
+        min_players: std.num.clamp(min_players.to_u64(), 2u64, 4u64).to_u8(),
+        joined: false,
+        in_match: false,
+        match_count: 0u32,
+        slot: 0u8,
+        host_slot: 0u8,
+        peers: 1u8,
+        seed: s,
+        biome,
+        epoch: 0u8,
+        slots: 0u8,
+        lobby_error: false,
+        peer: pora_rpg.ArpgRollbackPeer.new_seeded(0u8, 1u8, s, biome),
+        lobby: pora_net.LobbySession.new_joiner(room, 0u8, .WebSocketRelay),
+        tx_packets: 0u64,
+        rx_packets: 0u64,
+        last_ping_ms: 0u64,
+        last_audit_tick: 0u32,
+        tx_buf: Vec.filled<u8>(COOP_TX_BYTES, 0u8),
+        rx_buf: Vec.filled<u8>(pora_net.WS_MAX_FRAME_PAYLOAD, 0u8),
+    }
+}
+
+priv fn begin_coop_match(mut c: CoopPlay) {
+    // Everybody must count the same heroes, so an empty slot between taken ones still has one, who stands still
+    let slots = (if c.slots != 0u8 { c.slots } else { (1u8 << std.num.min(c.peers, 4u8)) - 1u8 }) | (1u8 << c.slot)
+    let players: u8 = if slots >= 8u8 { 4u8 } else if slots >= 4u8 { 3u8 } else if slots >= 2u8 { 2u8 } else { 1u8 }
+    c.peer = pora_rpg.ArpgRollbackPeer.new_seeded(c.slot, players, c.seed, c.biome)
+    c.peer.set_present_slots(slots)
+    c.lobby = if c.slot == c.host_slot {
+        pora_net.LobbySession.new_host(c.room, .WebSocketRelay)
+    } else {
+        pora_net.LobbySession.new_joiner(c.room, c.slot, .WebSocketRelay)
+    }
+    c.lobby.room_seed = c.seed
+    c.lobby.room_biome = c.biome.to_u8()
+    c.lobby.connected_peers = players.to_u32()
+    c.lobby.phase = .Connected
+    c.last_ping_ms = 0u64
+    c.last_audit_tick = 0u32
+    c.in_match = true
+    c.match_count += 1u32
+}
+
+/// Applies one lobby message. Returns true when this player is the host and should start the match now.
+pub fn CoopPlay.on_lobby_event(mut c: CoopPlay, ev: pora_net.LobbyWireEvent) -> bool {
+    match ev.kind {
+        .RoomJoined => {
+            c.joined = true
+            c.in_match = false
+            c.slot = ev.slot & 3u8
+            c.host_slot = ev.host_slot
+            c.peers = ev.peers
+            c.seed = pora_net.room_seed_u32(ev.seed)
+            c.biome = std.num.min(ev.biome.to_u32(), 2u32)
+            c.slot == c.host_slot && c.peers >= c.min_players
+        }
+        .PeerJoined => {
+            c.peers = ev.peers
+            c.slot == c.host_slot && c.peers >= c.min_players
+        }
+        .PeerLeft => {
+            c.peers = ev.peers
+            c.host_slot = ev.host_slot
+            if c.in_match { c.peer.player_left(ev.slot) }
+            false
+        }
+        .WorldUpdated => {
+            if !c.in_match {
+                c.seed = pora_net.room_seed_u32(ev.seed)
+                c.biome = std.num.min(ev.biome.to_u32(), 2u32)
+            }
+            false
+        }
+        .StartMatch => {
+            c.host_slot = ev.host_slot
+            c.peers = ev.peers
+            c.seed = pora_net.room_seed_u32(ev.seed)
+            c.biome = std.num.min(ev.biome.to_u32(), 2u32)
+            c.epoch = ev.epoch
+            c.slots = ev.slots
+            begin_coop_match(mut c)
+            false
+        }
+        .Error => {
+            c.lobby_error = true
+            false
+        }
+        .Unknown => false
+    }
+}
+
+priv fn send_coop_buf(mut c: CoopPlay, mut ws: pora_net_native.NativeWsClient, n: u32) needs { pora_net_native.NativeSocket } {
+    if n > 0u32 && ws.send_binary(c.tx_buf.view_of()[0u64..n.to_u64()]) { c.tx_packets += 1u64 }
+}
+
+priv fn send_coop_inputs(mut c: CoopPlay, mut ws: pora_net_native.NativeWsClient) needs { pora_net_native.NativeSocket } {
+    let n = pora_net.encode_redundant_packet(c.peer.pack_latest_packet(), c.peer.confirmed_tick, mut c.tx_buf.slice_mut(0u64, COOP_TX_BYTES))
+    pora_net.stamp_match_epoch(mut c.tx_buf.slice_mut(0u64, n.to_u64()), c.epoch)
+    send_coop_buf(mut c, mut ws, n)
+}
+
+priv fn on_coop_packet(mut c: CoopPlay, mut ws: pora_net_native.NativeWsClient, len: u64) needs { pora_net_native.NativeSocket } {
+    c.rx_packets += 1u64
+    if len == 0u64 || !c.in_match || !pora_net.is_current_match(c.rx_buf.view_of()[0u64..len], c.epoch) { return }
+    let now_ms = (pora_net_native.monotonic_now_ms() & 0xFFFF_FFFFu64).to_u32()
+    let kind = c.rx_buf[0]
+    if kind == pora_net.WIRE_MSG_INPUT_BUNDLE {
+        if pora_net.decode_redundant_packet(c.rx_buf.view_of()[0u64..len]) is .Some((pkt, ack)) {
+            c.peer.receive_remote_packet_with_ack(pkt, ack)
+            if ack < c.peer.current_tick && c.peer.confirmed_tick >= c.peer.current_tick { send_coop_inputs(mut c, mut ws) }
+        }
+    } else if kind == pora_net.WIRE_MSG_LEAVE_REPORT {
+        c.peer.receive_leave_report(c.rx_buf.view_of()[0u64..len])
+    } else if kind == pora_net.WIRE_MSG_PING {
+        if pora_net.decode_ping(c.rx_buf.view_of()[0u64..len]) is .Some(ping) {
+            let pong = c.lobby.on_ping(ping, now_ms, c.peer.current_tick)
+            let n = pora_net.encode_pong(pong, mut c.tx_buf.slice_mut(0u64, COOP_TX_BYTES))
+            send_coop_buf(mut c, mut ws, n)
+        }
+    } else if kind == pora_net.WIRE_MSG_PONG {
+        if pora_net.decode_pong(c.rx_buf.view_of()[0u64..len]) is .Some(pong) {
+            let _ = c.lobby.on_pong(pong, now_ms, c.peer.current_tick)
+        }
+    } else if kind == pora_net.WIRE_MSG_CHECKSUM_AUDIT {
+        if pora_net.decode_checksum_audit(c.rx_buf.view_of()[0u64..len]) is .Some((sender, audit)) {
+            if c.peer.audit_state_for(sender, audit.tick) is .Some(st) {
+                let _ = c.lobby.verify_raw_checksum(
+                    st.tick, st.checksum_u64(),
+                    st.heroes[0].x, st.heroes[0].z, st.heroes[1].x, st.heroes[1].z,
+                    st.total_kills, audit,
+                )
+            }
+        }
+    }
+}
+
+/// Reads everything the lobby has sent, waiting up to `wait_ms` for the first message.
+pub fn CoopPlay.pump(mut c: CoopPlay, mut ws: pora_net_native.NativeWsClient, wait_ms: u32) needs { pora_net_native.NativeSocket } {
+    for i in 0..64u32 {
+        match ws.poll_frame(if i == 0u32 { wait_ms } else { 0u32 }, mut c.rx_buf.slice_mut(0u64, pora_net.WS_MAX_FRAME_PAYLOAD)) {
+            .Text { len } => {
+                let ev = pora_net.ws_parse_lobby_event(c.rx_buf.view_of()[0u64..len.to_u64()])
+                if c.on_lobby_event(ev) { let _ = send_start_match_v10(mut ws, c.seed, c.biome.to_u8()) }
+                if ev.kind == .PeerLeft && c.in_match {
+                    let n = c.peer.leave_report(ev.slot, c.epoch, mut c.tx_buf.slice_mut(0u64, COOP_TX_BYTES))
+                    send_coop_buf(mut c, mut ws, n)
+                }
+            }
+            .Binary { len } => on_coop_packet(mut c, mut ws, len.to_u64())
+            .None | .Closed => return
+        }
+    }
+}
+
+/// Joins the room and waits until the lobby has assigned a slot, seed and location.
+pub fn CoopPlay.join(mut c: CoopPlay, mut ws: pora_net_native.NativeWsClient, timeout_ms: u64) -> Result<(), str> needs { pora_net_native.NativeSocket } {
+    let code = c.room.to_str()
+    if !send_join_room_v10(mut ws, code, c.seed, c.biome.to_u8()) { return .Err("could not send join_room for $code") }
+    let start = pora_net_native.monotonic_now_ms()
+    while !c.joined {
+        c.pump(mut ws, 50u32)
+        if c.lobby_error { return .Err("the lobby refused to join room $code (it may be full)") }
+        if !ws.open { return .Err("the lobby closed the connection while joining room $code") }
+        if pora_net_native.monotonic_now_ms() > start + timeout_ms { return .Err("the lobby did not answer the request to join room $code") }
+    }
+    .Ok(())
+}
+
+/// True when the next tick may run. False means the other players are too far behind; their inputs are asked for
+/// again, and the caller keeps its queued commands.
+pub fn CoopPlay.ready(mut c: CoopPlay, mut ws: pora_net_native.NativeWsClient) -> bool needs { pora_net_native.NativeSocket } {
+    if !c.in_match { return false }
+    if !ws.open { c.peer.play_on_alone() }
+    if c.peer.can_predict() { return true }
+    send_coop_inputs(mut c, mut ws)
+    false
+}
+
+/// Runs one 60 Hz tick with the local player's input and sends it to the other players.
+pub fn CoopPlay.step(mut c: CoopPlay, mut ws: pora_net_native.NativeWsClient, inp: pora_game_survivors.PlayerInput) needs { pora_net_native.NativeSocket } {
+    let btns = inp.buttons | (if inp.dash { pora_net.BTN_SKILL_1 } else { 0u16 })
+    let _ = c.peer.advance_local_tick(pora_net.NetInputFrame.from_arpg(
+        c.peer.current_tick, inp.move_x, inp.move_z, inp.aim_yaw, inp.aim_dist, btns, inp.rpg_cmd_op, inp.rpg_cmd_arg,
+    ))
+    send_coop_inputs(mut c, mut ws)
+
+    let now = pora_net_native.monotonic_now_ms()
+    if now >= c.last_ping_ms + 250u64 {
+        c.last_ping_ms = now
+        let ping = c.lobby.make_ping((now & 0xFFFF_FFFFu64).to_u32(), c.peer.current_tick)
+        let n = pora_net.encode_ping(ping, mut c.tx_buf.slice_mut(0u64, COOP_TX_BYTES))
+        send_coop_buf(mut c, mut ws, n)
+    }
+    if c.peer.confirmed_tick >= c.last_audit_tick + 30u32 {
+        c.last_audit_tick = c.peer.confirmed_tick
+        let n = pora_net.encode_checksum_audit(c.peer.checksum_audit_packet(), c.slot, mut c.tx_buf.slice_mut(0u64, COOP_TX_BYTES))
+        pora_net.stamp_match_epoch(mut c.tx_buf.slice_mut(0u64, n.to_u64()), c.epoch)
+        send_coop_buf(mut c, mut ws, n)
+    }
+}
+
+/// Emits sound cues for what changed between two co-op states, from the local player's point of view.
+priv fn emit_coop_audio(mut events: Vec<pora_game_survivors.AudioEvent>, old: pora_rpg.CoopArpgState, now: pora_rpg.CoopArpgState, slot: u64) {
+    events.clear()
+    if now.tick <= old.tick || now.world_seed != old.world_seed || now.active_biome != old.active_biome { return }
+    let a = old.heroes[slot]
+    let b = now.heroes[slot]
+    let cues: [(bool, u32); 7] = [
+        (b.cd_lmb > a.cd_lmb + 0.05f32 || b.cd_rmb > a.cd_rmb + 0.05f32, 10u32 + pora_weapon_cue(b.weapon_kind())),
+        (b.action_tag != a.action_tag && b.action_tag == pora_rpg.ACTION_TAG_SKILL_DASH, 5u32),
+        (b.action_tag != a.action_tag && b.action_tag == pora_rpg.ACTION_TAG_SKILL_WARCRY, 16u32),
+        (now.total_kills > old.total_kills, 3u32),
+        (b.hp < a.hp - 0.5f32, 6u32),
+        (b.flask_charges < a.flask_charges, 17u32),
+        (b.level > a.level, 18u32),
+    ]
+    for i in 0..7u64 {
+        if cues[i].0 { events.push(pora_game_survivors.AudioEvent { kind: cues[i].1, x: b.x, z: b.z, pitch: 1.0f32 }) }
+    }
+    for i in 0..32u64 {
+        let h = now.hazards[i]
+        if !h.active || old.hazards[i].active || events.len() >= 16u64 { continue }
+        let kind: u32 = if h.kind == pora_rpg.HAZARD_FROST_NOVA { 14u32 } else { 15u32 }
+        events.push(pora_game_survivors.AudioEvent { kind, x: h.x, z: h.z, pitch: 1.0f32 })
+    }
+}
+
+/// Offset of a weapon's swing sound in the 10..13 cue range
+priv fn pora_weapon_cue(weapon: u8) -> u32 {
+    if weapon == pora_rpg.WEAPON_TWIN_DAGGERS { 1u32 }
+    else if weapon == pora_rpg.WEAPON_ARCANE_STAFF { 2u32 }
+    else if weapon == pora_rpg.WEAPON_WAR_HAMMER { 3u32 }
+    else { 0u32 }
+}
+
+/// Makes the live game show `state` (all heroes, enemies, loot), and rebuilds the world when a match start or an
+/// in-game command changed its seed or location. `dyn_tick` tracks how far cloth and foliage have been simulated.
+pub fn show_coop_state(mut g: pora_game_survivors.ArenaGame, state: pora_rpg.CoopArpgState, slot: u8, mut dyn_tick: u32) {
+    let ls = (slot & 3u8).to_u64()
+    emit_coop_audio(mut g.audio_events, g.arpg, state, ls)
+    g.arpg = state.duplicate()
+    if g.seed != state.world_seed {
+        g.seed = state.world_seed
+        g.locations.reseed_zero_alloc(g.seed)
+        // A different current location makes `set_location_zero_alloc` rebuild terrain and props for the new seed
+        g.active_biome = pora_scene.BiomeKind.from_u32((state.active_biome + 1u32) % 3u32)
+    }
+    let _ = g.set_location_zero_alloc(state.active_biome)
+    // Solo motion matching does not run in co-op, so its cached hero 0 pose must never match
+    g.hero_x = state.heroes[0].x + 1.0f32
+    if state.tick < dyn_tick { dyn_tick = state.tick }
+    g.step_dynamic_meshes_to_tick(state.tick, mut dyn_tick, 64u32)
+}

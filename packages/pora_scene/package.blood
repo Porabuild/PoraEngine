@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [
+        Dep { name: "pora_args" }
         Dep { name: "pora_math" }
         Dep { name: "pora_rhi" }
         Dep { name: "pora_assets" }

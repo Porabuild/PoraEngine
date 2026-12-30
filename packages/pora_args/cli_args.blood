@@ -1,0 +1,160 @@
+/// Strict command-line parsing shared by every `pora` command and every game: an unknown option, a missing value, a
+/// malformed number or an extra argument is an error that names the token, never a silent default.
+namespace pora_args
+
+pub struct CliError {
+    pub message: str
+}
+
+pub struct CliArgs {
+    pub cmd: str
+    pub pos: Vec<str>
+    pub names: Vec<str>
+    pub values: Vec<str>
+}
+
+pub fn err_json(message: str) -> str {
+    "{\"ok\":false,\"error\":\"${json_escape(message)}\"}"
+}
+
+priv fn starts_like_option(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.len() < 2u64 || b[0] != 45u8 { return false }
+    // `-25.0` is a number, not an option
+    !((b[1] >= 48u8 && b[1] <= 57u8) || b[1] == 46u8)
+}
+
+/// Splits `args` into positionals and `--name value` / `--name=value` options from the `options` list.
+pub fn parse_cli_args(cmd: str, args: [str], options: [str], max_pos: u64) -> CliArgs fails { CliError } {
+    let out = CliArgs { cmd: cmd.clone(), pos: Vec.new<str>(), names: Vec.new<str>(), values: Vec.new<str>() }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        i += 1u64
+        if !starts_like_option(tok) {
+            if out.pos.len() >= max_pos {
+                fail CliError { message: "$cmd: unexpected argument '$tok' (takes at most $max_pos)" }
+            }
+            out.pos.push(tok.clone())
+            continue
+        }
+        let tb: [u8] = tok
+        let eq = tb.len()
+        for k in 0..tb.len() {
+            if tb[k] == 61u8 { eq = k; break }
+        }
+        let name = (try std.text.from_utf8_slice(tb[0u64..eq])).ok() ?? tok.clone()
+        let known = false
+        for k in 0..options.len() {
+            if options[k] == name { known = true }
+        }
+        if !known {
+            if options.len() == 0u64 { fail CliError { message: "$cmd: unknown option '$name' ($cmd takes no options)" } }
+            fail CliError { message: "$cmd: ${unknown_token_text("option", name, options)}" }
+        }
+        let value = ""
+        if eq < tb.len() {
+            value = (try std.text.from_utf8_slice(tb[(eq + 1u64)..tb.len()])).ok() ?? ""
+        } else if i < args.len() && !starts_like_option(args[i]) {
+            value = args[i].clone()
+            i += 1u64
+        }
+        if value.trim().is_empty() { fail CliError { message: "$cmd: option '$name' needs a value" } }
+        out.names.push(name)
+        out.values.push(value)
+    }
+    out
+}
+
+/// Value of the last of the given spellings of an option (`a` and its alias `b`; pass the same name twice for no alias).
+pub fn CliArgs.opt(c: CliArgs, a: str, b: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..c.names.len() {
+        if c.names[i] == a || c.names[i] == b { found = .Some(c.values[i].clone()) }
+    }
+    found
+}
+
+/// Positional `i`, else the option `name`, else `.None`.
+pub fn CliArgs.arg(c: CliArgs, i: u64, name: str) -> Option<str> {
+    match c.opt(name, name) {
+        .Some(v) => .Some(v)
+        .None => if i < c.pos.len() { .Some(c.pos[i].clone()) } else { .None }
+    }
+}
+
+pub fn CliArgs.text(c: CliArgs, i: u64, name: str, default: str) -> str {
+    c.arg(i, name) ?? default.clone()
+}
+
+pub fn CliArgs.count(c: CliArgs, i: u64, name: str, default: u64) -> u64 fails { CliError } {
+    match c.arg(i, name) {
+        .None => default
+        .Some(s) => {
+            let n: Option<u64> = try std.num.parse_u64(s.trim())
+            match n {
+                .Some(v) => v
+                .None => fail CliError { message: "${c.cmd}: $name must be a whole number, got '$s'" }
+            }
+        }
+    }
+}
+
+/// `count` limited to `lo..=hi`; a value outside the range is an error, not a clamp.
+pub fn CliArgs.count_in(c: CliArgs, i: u64, name: str, default: u64, lo: u64, hi: u64) -> u64 fails { CliError } {
+    let v = c.count(i, name, default)?
+    if v < lo || v > hi { fail CliError { message: "${c.cmd}: $name must be $lo..$hi, got $v" } }
+    v
+}
+
+pub fn CliArgs.number(c: CliArgs, name: str) -> Option<f32> fails { CliError } {
+    match c.opt(name, name) {
+        .None => .None
+        .Some(s) => match parse_f32_signed(s) {
+            .Some(v) => .Some(v)
+            .None => fail CliError { message: "${c.cmd}: $name must be a number, got '$s'" }
+        }
+    }
+}
+
+/// `s` ready to go between JSON quotes.
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_f32_signed(s: str) -> Option<f32> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let tb: [u8] = t
+    let neg = tb[0] == 45u8
+    let start: u64 = if neg || tb[0] == 43u8 { 1u64 } else { 0u64 }
+    if start >= tb.len() { return .None }
+    let int_part: f64 = 0.0f64
+    let frac_part: f64 = 0.0f64
+    let frac_scale: f64 = 1.0f64
+    let seen_dot = false
+    let digits: u32 = 0u32
+    for i in start..tb.len() {
+        let ch = tb[i]
+        if ch == 46u8 && !seen_dot { seen_dot = true; continue }
+        if ch < 48u8 || ch > 57u8 { return .None }
+        let d = (ch - 48u8).to_f64()
+        if !seen_dot { int_part = int_part * 10.0f64 + d }
+        else { frac_scale *= 0.1f64; frac_part += d * frac_scale }
+        digits += 1u32
+    }
+    if digits == 0u32 { return .None }
+    let v = (int_part + frac_part).to_f32()
+    .Some(if neg { -v } else { v })
+}

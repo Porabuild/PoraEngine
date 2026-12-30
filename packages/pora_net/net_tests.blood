@@ -73,9 +73,9 @@ priv fn lobby_ping_pong_audit_zero_alloc(
         .None => return false
     }
     let audit = ChecksumAuditPacket.from_state(peer_host.confirmed_state())
-    let an = encode_checksum_audit(audit, mut buf)
+    let an = encode_checksum_audit(audit, 1u8, mut buf)
     let ok = match decode_checksum_audit(buf[0..an.to_u64()]) {
-        .Some(a) => host.verify_remote_checksum(peer_host, a) is .Match { .. }
+        .Some((from, a)) => from == 1u8 && host.verify_remote_checksum(peer_host, a) is .Match { .. }
         .None => false
     }
     ok && scale >= 0.98f32 && scale <= 1.02f32
@@ -566,4 +566,74 @@ test "rpg_cmd_op_never_hold_predicted_across_unconfirmed_rollback_ticks_and_4p_l
         .Mismatch { diag } => assert(diag.p0_delta_m > 1.9f32 && diag.p0_delta_m < 2.1f32)
         _ => assert(false)
     }
+}
+
+test "RollbackPeer keeps confirmed inputs when a peer sends different ones later" {
+    let p0 = RollbackPeer.new(0u8)
+    let p1 = RollbackPeer.new(1u8)
+    for t in 0..20u32 {
+        let k0 = p0.advance_local_tick(NetInputFrame.from_analog(t, 0.8f32, -0.2f32, BTN_LMB_ATTACK, 0.0f32))
+        let k1 = p1.advance_local_tick(NetInputFrame.from_analog(t, -0.5f32, 0.7f32, 0u16, 0.0f32))
+        p0.receive_remote_packet_with_ack(k1, p1.confirmed_tick)
+        p1.receive_remote_packet_with_ack(k0, p0.confirmed_tick)
+    }
+    assert(p0.confirmed_tick == 20u32 && p0.state.checksum() == p1.state.checksum())
+    let forged = RedundantInputPacket.empty(1u8)
+    for i in 0..8u32 {
+        forged.frames[i.to_u64()] = NetInputFrame.from_analog(12u32 + i, 1.0f32, -1.0f32, BTN_LMB_ATTACK, 0.0f32)
+    }
+    forged.count = 8u8
+    let honest = p0.state.checksum()
+    p0.receive_remote_packet_with_ack(forged, 20u32)
+    assert(p0.state.checksum() == honest)
+}
+
+test "room seeds are the 32-bit value the lobby and browser use" {
+    // Expected values come from `roomCodeSeed` in web/lobby_server.mjs
+    assert(RoomCode.parse("PRAB-2345") is .Some(a) && a.seed() == 1352400431u64)
+    assert(RoomCode.parse("24ND-GPM9") is .Some(b) && b.seed() == 1922130281u64)
+    assert(room_seed_u32(9876543210u64) == 1286608618u64)
+    assert(room_seed_u32(0x1_0000_0000u64) == 2026u64 && room_seed_u32(0u64) == 2026u64)
+    assert(room_seed_u32(2026u64) == 2026u64)
+}
+
+test "lobby events carry the host slot and match number" {
+    let joined = ws_parse_lobby_event("{\"type\":\"room_joined\",\"room\":\"PRAB-2345\",\"slot\":2,\"hostSlot\":1,\"seed\":77,\"seed64\":\"77\",\"biome\":2,\"maxPlayers\":4,\"peers\":3,\"peerSlots\":[0,1,2]}")
+    assert(joined.kind == .RoomJoined && joined.slot == 2u8 && joined.host_slot == 1u8 && joined.peers == 3u8 && joined.seed == 77u64 && joined.epoch == 0u8)
+    let start = ws_parse_lobby_event("{\"type\":\"start_match\",\"room\":\"PRAB-2345\",\"epoch\":5,\"hostSlot\":0,\"seed\":77,\"peers\":2}")
+    assert(start.kind == .StartMatch && start.epoch == 5u8)
+    let world = ws_parse_lobby_event("{\"type\":\"world_updated\",\"room\":\"PRAB-2345\",\"seed\":9,\"biome\":1}")
+    assert(world.kind == .WorldUpdated && world.seed == 9u64 && world.biome == 1u8)
+    // A player's relayed signal cannot pass for a lobby message
+    let forged = ws_parse_lobby_event("{\"type\":\"signal\",\"from\":1,\"payload\":{\"type\":\"start_match\",\"seed\":666}}")
+    assert(forged.kind == .Unknown)
+}
+
+test "input bundles are tagged with the match number" {
+    let buf = Vec.filled<u8>(96u64, 0u8)
+    let n = encode_redundant_packet(RedundantInputPacket.empty(1u8), 0u32, mut buf.slice_mut(0u64, 96u64)).to_u64()
+    stamp_match_epoch(mut buf.slice_mut(0u64, n), 7u8)
+    assert(is_current_match(buf.view_of()[0u64..n], 7u8))
+    assert(!is_current_match(buf.view_of()[0u64..n], 8u8))
+    // Other packet types are not tied to a match
+    let pn = encode_ping(PingPacket { seq: 1u32, send_time_ms: 2u32, local_tick: 3u32 }, mut buf.slice_mut(0u64, 96u64)).to_u64()
+    let before = buf[3]
+    stamp_match_epoch(mut buf.slice_mut(0u64, pn), 7u8)
+    assert(buf[3] == before && is_current_match(buf.view_of()[0u64..pn], 7u8))
+}
+
+test "a player who starts a quarter of a second behind catches up within four seconds" {
+    // Two clocks that only know the gap between them, corrected as by `LobbySession.on_pong`
+    let ahead = AdaptiveJitterPacer.new()
+    let behind = AdaptiveJitterPacer.new()
+    let gap_ms = 250.0f32
+    for _ in 0u32..240u32 {
+        ahead.on_packet(120.0f32, 0.0f32, ahead.target_buffer_ms - gap_ms)
+        behind.on_packet(120.0f32, 0.0f32, behind.target_buffer_ms + gap_ms)
+        gap_ms += (ahead.clock_rate_scale - behind.clock_rate_scale) * 16.66667f32
+    }
+    assert std.f32.abs(gap_ms) < 40.0f32
+    // Small gaps are closed too gently to see
+    ahead.on_packet(120.0f32, 0.0f32, ahead.target_buffer_ms - 40.0f32)
+    assert ahead.clock_rate_scale >= 0.98f32
 }

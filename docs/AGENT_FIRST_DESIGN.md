@@ -27,7 +27,7 @@ Before any AI architect, researcher, or coder freezes a wave (`Phase X.0`) or pr
 
 ## 3. Declarative Scene IR, `LevelSpec v1` & Dual Asset Authoring
 
-- **Zero Opaque State:** Every arena, biome (`eday_courtyard`, `sunken_crypt`, open-world sectors), prefab, OpenPBR material, and GPU POD lives in strongly typed Blood or validated declarative **`LevelSpec v1` JSON** (`packages/pora_scene/level_api.blood`, `level_loader.blood`).
+- **Zero Opaque State:** Every arena, biome (`eday_courtyard`, `sunken_crypt`, open-world sectors), prefab, OpenPBR material, and GPU POD lives in strongly typed Blood or validated declarative **`LevelSpec v1` JSON** (`packages/pora_scene/level_api.blood`, `level_json.blood`).
 - **Dual Asset Pipeline:**
   1. **Deterministic Shape-as-Code (`pora_assets/mesh_cooker.blood`):** Multi-part procedural `.glb` sculpting with outward-CCW guarantees, analytical UVs, vertex AO, and skeletal weights.
   2. **glTF 2.0 `.glb` + KTX2 / 8:1 Neural-Block SVT + Nanite `.ppak` Cooker (`pora_geometry/nanite_dag.blood`, `pora_assets/neural_block_svt.blood`, `pora_io/nanite_ppak.blood`):** Automatic boundary-locked QEM Cluster Group DAG construction with mathematical 0-crack verification + 4096B NVMe `.ppak` packaging.

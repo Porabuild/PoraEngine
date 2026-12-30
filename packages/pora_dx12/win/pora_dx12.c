@@ -19,6 +19,8 @@
 #include <string.h>
 #include "pora_abi_gen.h"
 #include "pora_png_geom.h"
+#include "pora_shader_dir.h"
+#include "pora_turn.h"
 
 _Static_assert(sizeof(FrameUniforms) == 400, "DX12 FrameUniforms v8 ABI mismatch");
 _Static_assert(sizeof(DrawInstance) == 64, "DX12 DrawInstance ABI mismatch");
@@ -963,9 +965,15 @@ static void dx12_uav_tex2d(
 }
 
 static uint8_t *dx12_load_dxil(const char *shader_dir, const char *name, size_t *out_len) {
-    char p[512];
+    char p[PORA_SHADER_PATH_CAP + 64];
     snprintf(p, sizeof(p), "%s/%s", shader_dir, name);
-    return dx12_read_file(p, out_len);
+    uint8_t *bytes = dx12_read_file(p, out_len);
+    if (!bytes || *out_len == 0u) {
+        free(bytes);
+        pora_gpu_error_set("shader missing or empty: %s", p);
+        return NULL;
+    }
+    return bytes;
 }
 
 static void dx12_end_ts(ID3D12GraphicsCommandList *cl, ID3D12QueryHeap *qh, UINT idx) {
@@ -1014,8 +1022,7 @@ static uint32_t dx12_build_world_clusters(
         if ((size_t)(fc + cc) > pool_cluster_count) cc = (uint32_t)(pool_cluster_count - fc);
 
         int skinned = dx12_inst_is_skinned(&instances[i]);
-        float yaw = instances[i].pos_yaw[3];
-        float sy = sinf(yaw), cy = cosf(yaw);
+        PoraTurn turn = pora_turn(instances[i].pos_yaw[3], instances[i].metal_emit_flash[3]);
         float sx = instances[i].scale_mesh[0], sy_s = instances[i].scale_mesh[1], sz = instances[i].scale_mesh[2];
         float max_s = fmaxf(fabsf(sx), fmaxf(fabsf(sy_s), fabsf(sz)));
         if (max_s < 1e-3f) max_s = 1.0f;
@@ -1026,24 +1033,25 @@ static uint32_t dx12_build_world_clusters(
         for (uint32_t ci = 0; ci < cc && w_cnt < cap; ci++) {
             MeshletClusterGpu lc = pool_clusters[fc + ci];
             float bx = lc.bound_sphere[0] * sx, by = lc.bound_sphere[1] * sy_s, bz = lc.bound_sphere[2] * sz;
-            float wx = bx * cy + bz * sy + instances[i].pos_yaw[0];
-            float wy = by + instances[i].pos_yaw[1];
-            float wz = -bx * sy + bz * cy + instances[i].pos_yaw[2];
+            float wx = pora_turned(&turn, 0, bx, by, bz) + instances[i].pos_yaw[0];
+            float wy = pora_turned(&turn, 1, bx, by, bz) + instances[i].pos_yaw[1];
+            float wz = pora_turned(&turn, 2, bx, by, bz) + instances[i].pos_yaw[2];
             float wr = fmaxf(lc.bound_sphere[3] * max_s, 0.05f);
             if (skinned) wr *= 1.35f;
 
             float px = lc.lod_parent_sphere[0] * sx, py = lc.lod_parent_sphere[1] * sy_s, pz = lc.lod_parent_sphere[2] * sz;
-            float wpx = px * cy + pz * sy + instances[i].pos_yaw[0];
-            float wpy = py + instances[i].pos_yaw[1];
-            float wpz = -px * sy + pz * cy + instances[i].pos_yaw[2];
+            float wpx = pora_turned(&turn, 0, px, py, pz) + instances[i].pos_yaw[0];
+            float wpy = pora_turned(&turn, 1, px, py, pz) + instances[i].pos_yaw[1];
+            float wpz = pora_turned(&turn, 2, px, py, pz) + instances[i].pos_yaw[2];
 
             float ax = lc.cone_axis_cutoff[0] / fmaxf(fabsf(sx), 1e-3f);
             float ay = lc.cone_axis_cutoff[1] / fmaxf(fabsf(sy_s), 1e-3f);
             float az = lc.cone_axis_cutoff[2] / fmaxf(fabsf(sz), 1e-3f);
             float alen = sqrtf(ax * ax + ay * ay + az * az);
             if (alen > 1e-4f) { ax /= alen; ay /= alen; az /= alen; }
-            float wax = ax * cy + az * sy;
-            float waz = -ax * sy + az * cy;
+            float wax = pora_turned(&turn, 0, ax, ay, az);
+            float way = pora_turned(&turn, 1, ax, ay, az);
+            float waz = pora_turned(&turn, 2, ax, ay, az);
             float c_cutoff = (skinned || extreme_aniso) ? 1.0f : fminf(1.0f, lc.cone_axis_cutoff[3] + aniso_pad);
 
             uint32_t packed = (uint32_t)fmaxf(0.0f, floorf(lc.index_lod_err[2] + 0.5f));
@@ -1054,7 +1062,7 @@ static uint32_t dx12_build_world_clusters(
 
             out_world[w_cnt++] = (MeshletClusterGpu){
                 .bound_sphere = {wx, wy, wz, wr},
-                .cone_axis_cutoff = {wax, ay, waz, c_cutoff},
+                .cone_axis_cutoff = {wax, way, waz, c_cutoff},
                 .lod_parent_sphere = {wpx, wpy, wpz, lc.lod_parent_sphere[3] * max_s},
                 .index_lod_err = {lc.index_lod_err[0], lc.index_lod_err[1], new_packed, lc.index_lod_err[3] * max_s},
             };
@@ -1218,9 +1226,12 @@ static void dx12_runtime_destroy(PoraDx12Runtime *rt) {
     memset(rt, 0, sizeof(*rt));
 }
 
-static int dx12_runtime_init(PoraDx12Runtime *rt, const char *shader_dir) {
+static int dx12_runtime_init(PoraDx12Runtime *rt, const char *requested_shader_dir) {
     memset(rt, 0, sizeof(*rt));
     int rc = -1;
+    pora_gpu_error_clear();
+    char shader_dir[PORA_SHADER_PATH_CAP];
+    if (!pora_resolve_shader_dir(requested_shader_dir, shader_dir, sizeof(shader_dir))) return -10;
 
     size_t l_svs = 0, l_sfs = 0, l_avs = 0, l_afs = 0, l_vsm = 0, l_vsm_fb = 0, l_hiz = 0;
     size_t l_mega = 0, l_restir = 0, l_cloth = 0, l_rc_gtao = 0, l_rc_merge = 0, l_rt_sdf = 0, l_rt_hw = 0;
@@ -1270,12 +1281,19 @@ static int dx12_runtime_init(PoraDx12Runtime *rt, const char *shader_dir) {
     b_nshd     = dx12_load_dxil(shader_dir, "nanite_material_shade_cs.dxil", &l_nshd);
     b_ntsr     = dx12_load_dxil(shader_dir, "nanite_tsr_resolve_cs.dxil", &l_ntsr);
 
-    rt->full_wave4 = (b_vsm && b_vsm_fb && b_hiz && b_mega && b_restir && b_rc_gtao && b_rc_merge && b_bdown && b_bup && b_pvs && b_pfs) ? 1 : 0;
-    rt->has_ssr = (rt->full_wave4 && b_ssr != NULL) ? 1 : 0;
-    rt->full_wave5 = (rt->full_wave4 && b_psim && b_pvs_pt && b_pfs_pt) ? 1 : 0;
-    rt->full_wave6 = (rt->full_wave5 && b_rt_sdf != NULL) ? 1 : 0;
-    rt->full_wave8 = (rt->full_wave5 && b_ncull && b_pcg && b_nskin && b_nhwvs && b_nhwfs
-                   && b_nswclr && b_nswdep && b_nswvis && b_nmrg && b_nshd && b_ntsr) ? 1 : 0;
+    // Every DXIL blob is required; `pora_dx12_last_error` names the first one that is missing.
+    if (!b_vsm || !b_vsm_fb || !b_hiz || !b_mega || !b_restir || !b_cloth || !b_rc_gtao || !b_rc_merge
+        || !b_rt_sdf || !b_psim || !b_pvs_pt || !b_pfs_pt || !b_ssr || !b_bdown || !b_bup || !b_pvs || !b_pfs
+        || !b_ncull || !b_pcg || !b_nskin || !b_nhwvs || !b_nhwfs || !b_nswclr || !b_nswdep || !b_nswvis
+        || !b_nmrg || !b_nshd || !b_ntsr) {
+        rc = -10;
+        goto fail;
+    }
+    rt->full_wave4 = 1;
+    rt->has_ssr = 1;
+    rt->full_wave5 = 1;
+    rt->full_wave6 = 1;
+    rt->full_wave8 = 1;
 
     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory6, (void **)&rt->factory)) || !rt->factory) { rc = -11; goto fail; }
     {
@@ -1319,9 +1337,8 @@ static int dx12_runtime_init(PoraDx12Runtime *rt, const char *shader_dir) {
          && opt5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1) {
             if (SUCCEEDED(ID3D12Device_QueryInterface(dev, &IID_ID3D12Device5, (void **)&rt->dev5)) && rt->dev5) {
                 b_rt_hw = dx12_load_dxil(shader_dir, "rt_hw_query_cs.dxil", &l_rt_hw);
-                if (b_rt_hw && l_rt_hw > 0u) {
-                    rt->has_dxr_inline = 1;
-                }
+                if (!b_rt_hw) { rc = -10; goto fail; }
+                rt->has_dxr_inline = 1;
             }
         }
     }
@@ -2348,6 +2365,7 @@ static int32_t dx12_render_frame_core(
                 for (size_t i = cn; i < active_inst_count; i++) {
                     pdst[i].prev_pos_yaw = instances[i].pos_yaw;
                     pdst[i].prev_scale_pad = instances[i].scale_mesh;
+                    pdst[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
                 }
             } else if (g_dx_auto_prev_count == active_inst_count && active_inst_count <= 4096u) {
                 memcpy(pdst, g_dx_auto_prev_insts, active_inst_count * sizeof(NanitePrevInstanceGpu));
@@ -2355,12 +2373,14 @@ static int32_t dx12_render_frame_core(
                 for (size_t i = 0; i < active_inst_count; i++) {
                     pdst[i].prev_pos_yaw = instances[i].pos_yaw;
                     pdst[i].prev_scale_pad = instances[i].scale_mesh;
+                    pdst[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
                 }
             }
             size_t snap_n = active_inst_count > 4096u ? 4096u : active_inst_count;
             for (size_t i = 0; i < snap_n; i++) {
                 g_dx_auto_prev_insts[i].prev_pos_yaw = instances[i].pos_yaw;
                 g_dx_auto_prev_insts[i].prev_scale_pad = instances[i].scale_mesh;
+                g_dx_auto_prev_insts[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
             }
             g_dx_auto_prev_count = snap_n;
         }
@@ -2420,16 +2440,15 @@ static int32_t dx12_render_frame_core(
             int mk = (int)lroundf(instances[i].scale_mesh[3]);
             if (mk < 0 || (uint32_t)mk >= mesh_count) mk = 0;
             if (!rt_blas_buf[mk]) continue;
-            float yaw = instances[i].pos_yaw[3];
-            float sy = sinf(yaw), cy = cosf(yaw);
+            PoraTurn turn = pora_turn(instances[i].pos_yaw[3], instances[i].metal_emit_flash[3]);
             float sx = instances[i].scale_mesh[0], sy_s = instances[i].scale_mesh[1], sz = instances[i].scale_mesh[2];
             uint32_t ti = rt_tlas_instances;
             map_cpu[ti] = (uint32_t)i;
             D3D12_RAYTRACING_INSTANCE_DESC d;
             memset(&d, 0, sizeof(d));
-            d.Transform[0][0] = sx * cy;  d.Transform[0][1] = 0.0f; d.Transform[0][2] = sz * sy; d.Transform[0][3] = instances[i].pos_yaw[0];
-            d.Transform[1][0] = 0.0f;     d.Transform[1][1] = sy_s; d.Transform[1][2] = 0.0f;    d.Transform[1][3] = instances[i].pos_yaw[1];
-            d.Transform[2][0] = -sx * sy; d.Transform[2][1] = 0.0f; d.Transform[2][2] = sz * cy; d.Transform[2][3] = instances[i].pos_yaw[2];
+            for (int r = 0; r < 3; r++) {
+                d.Transform[r][0] = sx * turn.x[r]; d.Transform[r][1] = sy_s * turn.y[r]; d.Transform[r][2] = sz * turn.z[r]; d.Transform[r][3] = instances[i].pos_yaw[r];
+            }
             d.InstanceID = ti & 0xFFFFFFu;
             d.InstanceMask = (mk == 3 || mk == 11 || mk == 25 || mk == 26) ? 0x01u : 0x03u;
             d.InstanceContributionToHitGroupIndex = 0u;
@@ -3573,6 +3592,7 @@ static int32_t dx12_render_frame_core(
             ID3D12Resource_Unmap(readback, 0, NULL);
         }
         rc = pora_write_rgba_png(tight, width, height, out_path);
+        if (rc != 0) { pora_gpu_error_clear(); pora_gpu_error_set("cannot write image: %s", out_path); }
     } else {
         rc = 0;
     }
@@ -3977,8 +3997,7 @@ uint64_t pora_dx12_win_open(
     return 0;
 #else
     if (width == 0u || height == 0u || width > 8192u || height > 8192u) return 0;
-    const char *sdir = (shader_dir && shader_dir[0] != '\0') ? shader_dir : getenv("PORA_SHADER_DIR");
-    if (!sdir || sdir[0] == '\0') sdir = "out/shaders";
+    const char *sdir = (shader_dir && shader_dir[0] != '\0') ? shader_dir : "out/shaders";
 
     PoraDx12Window *w = (PoraDx12Window *)calloc(1, sizeof(PoraDx12Window));
     if (!w) return 0;
@@ -4125,4 +4144,9 @@ uint32_t pora_dx12_win_backend_kind(uint64_t win_handle) {
     PoraDx12Window *w = (PoraDx12Window *)(uintptr_t)win_handle;
     return w->backend_kind;
 #endif
+}
+
+// Text of the failure behind the last failed render/window open (e.g. the missing shader file); empty when none.
+uint64_t pora_dx12_last_error(uint8_t *dst, size_t dst_len) {
+    return pora_gpu_error_copy(dst, dst_len);
 }

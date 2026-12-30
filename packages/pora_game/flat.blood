@@ -1,0 +1,251 @@
+/// Sprites, panels and text: flat shapes drawn over the 3D picture, each one over those before it.
+namespace pora_game
+
+/// Where a flat shape is and what its sizes mean.
+@derive(Copy)
+pub enum Place {
+    /// A point in the world, sizes in metres. In a 3D view it is drawn over everything, for names and health bars.
+    World { at: pora_math.Vec3 }
+    /// A point on the screen: (0, 0) is the top left corner, `y` grows downwards. The screen is 720 high whatever the
+    /// window, and `Scene.screen_w` wide.
+    Screen { x: f32, y: f32 }
+}
+
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+/// Changes to a picture; start from `AS_DRAWN`. `turn` is counterclockwise in radians, `tint` multiplies the colors.
+@derive(Copy)
+pub struct Look { pub mirrored: bool, pub turn: f32, pub tint: [f32; 3], pub opacity: f32 }
+
+pub const AS_DRAWN: Look = Look { mirrored: false, turn: 0.0f32, tint: [1.0f32, 1.0f32, 1.0f32], opacity: 1.0f32 }
+
+pub const SCREEN_H: f32 = 720.0f32
+pub const WHITE: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+/// Most flat shapes in one picture; every character of a text is one.
+pub const MAX_FLAT: u64 = 16384u64
+/// Most pixels all art of a game can have together
+pub const MAX_ART_PIXELS: u64 = 1048576u64
+
+const GLYPH_W: u64 = 5u64
+const GLYPH_H: u64 = 7u64
+/// What a drawing with a mistake looks like
+const WRONG_PIXEL: u32 = 0xffff00ffu32
+
+/// Linear color from a web color, `rgb(0xd82020)`.
+pub fn rgb(hex: u32) -> [f32; 3] {
+    let c = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u32..3u32 {
+        let v = ((hex >> (16u32 - i * 8u32)) & 255u32).to_f32() / 255.0f32
+        c[i.to_u64()] = if v <= 0.04045f32 { v / 12.92f32 } else { std.f32.pow((v + 0.055f32) / 1.055f32, 2.4f32) }
+    }
+    c
+}
+
+fn to_srgb(v: f32) -> f32 {
+    let c = std.f32.clamp(v, 0.0f32, 1.0f32)
+    if c <= 0.0031308f32 { c * 12.92f32 } else { 1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32 }
+}
+
+/// One shape as the game asked for it; `Scene.finish` turns it into screen pixels.
+struct FlatItem {
+    place: Place
+    /// From the place to the centre of the shape, in the units of the place, `y` up
+    off_x: f32
+    off_y: f32
+    half_w: f32
+    half_h: f32
+    round: f32
+    look: Look
+    art: ArtSlot
+}
+
+@derive(Copy)
+struct ArtSlot { key: u64, first: u32, w: u32, h: u32 }
+
+const NO_ART: ArtSlot = ArtSlot { key: 0u64, first: 0u32, w: 0u32, h: 0u32 }
+
+/// All art of a game as one list of pixels. It only grows, so a new length means new content.
+struct ArtStore {
+    pixels: Vec<u32>
+    slots: Vec<ArtSlot>
+    /// What is wrong with each slot
+    mistakes: Vec<str>
+    glyph_widths: Vec<u32>
+}
+
+fn ArtStore.new() -> ArtStore {
+    let a = ArtStore { pixels: Vec.new<u32>(), slots: Vec.new<ArtSlot>(), mistakes: Vec.new<str>(), glyph_widths: Vec.new<u32>() }
+    for c in 0u64..FONT_5X7.len() {
+        let width: u32 = 0u32
+        for i in 0u64..GLYPH_W * GLYPH_H {
+            let on = (FONT_5X7[c] >> (GLYPH_W * GLYPH_H - 1u64 - i)) & 1u64 == 1u64
+            a.pixels.push(if on { 0xffffffffu32 } else { 0u32 })
+            if on { width = std.num.max((i % GLYPH_W).to_u32() + 1u32, width) }
+        }
+        a.glyph_widths.push(if width == 0u32 { 3u32 } else { width })
+    }
+    a
+}
+
+/// `colors` is `LETTER=rrggbb` parts joined by spaces.
+priv fn color_of(colors: str, letter: u8) -> Option<u32> {
+    let i = 0u64
+    while i + 8u64 <= colors.len() {
+        if colors.byte(i) == ' ' { i += 1u64; continue }
+        if colors.byte(i + 1u64) != '=' { return .None }
+        if colors.byte(i) == letter {
+            let v = 0xff000000u32
+            for k in 0u64..6u64 {
+                let ch = colors.byte(i + 2u64 + k)
+                let digit = if ch >= '0' && ch <= '9' { ch - '0' }
+                    else if ch >= 'a' && ch <= 'f' { ch - 'a' + 10u8 }
+                    else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10u8 }
+                    else { return .None }
+                // rrggbb to red in the lowest byte
+                v = v | (digit.to_u32() << ((k / 2u64) * 8u64 + (1u64 - k % 2u64) * 4u64).to_u32())
+            }
+            return .Some(v)
+        }
+        i += 8u64
+    }
+    .None
+}
+
+fn hash_bytes(h0: u64, text: str) -> u64 {
+    let h = h0
+    for i in 0u64..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(1099511628211u64) }
+    // Ends the row, so moving a letter to the next row changes the result
+    (h ^ 256u64).wrapping_mul(1099511628211u64)
+}
+
+/// Finds the art or adds it. The second value says what is wrong with it, "" when nothing.
+priv fn ArtStore.find(mut a: ArtStore, art: [str], colors: str) -> (ArtSlot, str) {
+    let key = hash_bytes(14695981039346656037u64, colors)
+    for r in 0u64..art.len() { key = hash_bytes(key, art[r]) }
+    for i in 0u64..a.slots.len() { if a.slots[i].key == key { return (a.slots[i], a.mistakes[i].clone()) } }
+
+    let w = if art.len() == 0u64 { 0u64 } else { art[0].len() }
+    if w == 0u64 { return (NO_ART, "a picture has no pixels") }
+    if a.pixels.len() + w * art.len() > MAX_ART_PIXELS { return (NO_ART, "the art of this game is larger than $MAX_ART_PIXELS pixels") }
+    let wrong = ""
+    let slot = ArtSlot { key, first: a.pixels.len().to_u32(), w: w.to_u32(), h: art.len().to_u32() }
+    for r in 0u64..art.len() {
+        if art[r].len() != w && wrong.is_empty() { wrong = "row $r of a picture has ${art[r].len()} letters, the first row has $w" }
+        for c in 0u64..w {
+            let ch = if c < art[r].len() { art[r].byte(c) } else { '.' }
+            a.pixels.push(if ch == '.' || ch == ' ' { 0u32 } else {
+                match color_of(colors, ch) {
+                    .Some(v) => v
+                    .None => {
+                        if wrong.is_empty() { wrong = "row $r of a picture uses '${letter_text(ch)}', but its colors are '$colors'" }
+                        WRONG_PIXEL
+                    }
+                }
+            })
+        }
+    }
+    a.slots.push(slot)
+    a.mistakes.push(wrong.clone())
+    (slot, wrong)
+}
+
+priv fn letter_text(ch: u8) -> str {
+    let one = [ch]
+    (try std.text.from_utf8_slice(one)).ok() ?? "?"
+}
+
+/// The pixels of all pictures and letters so far. A new length means new content.
+pub fn Scene.art_pixels(s: Scene) -> [u32] { s.art.pixels.view_of() }
+
+priv fn Scene.add_flat(mut s: Scene, move item: FlatItem) {
+    if s.effects.len() + s.flat_items.len() >= MAX_FLAT { s.dropped += 1u32; return }
+    s.flat_items.push(move item)
+}
+
+/// Draws pixel art centred on `place`, `height` high. Each letter of `art` is one pixel, '.' is empty, `colors` names
+/// the rest: `"R=d82020 K=101010"`. Keep both in constants. A mistake is drawn in magenta and reported in `problem`.
+pub fn Scene.picture(mut s: Scene, art: [str], colors: str, place: Place, height: f32, look: Look) {
+    let (slot, wrong) = s.art.find(art, colors)
+    if !wrong.is_empty() && s.problem.is_empty() { s.problem = wrong }
+    if slot.h == 0u32 { return }
+    s.add_flat(FlatItem {
+        place, off_x: 0.0f32, off_y: 0.0f32, half_w: height * 0.5f32 * slot.w.to_f32() / slot.h.to_f32(), half_h: height * 0.5f32,
+        round: 0.0f32, look, art: slot,
+    })
+}
+
+/// Draws a rectangle centred on `place`; `round` is the radius of its corners.
+pub fn Scene.panel(mut s: Scene, place: Place, width: f32, height: f32, round: f32, color: [f32; 3], opacity: f32) {
+    let look = AS_DRAWN
+    look.tint = color
+    look.opacity = opacity
+    s.add_flat(FlatItem {
+        place, off_x: 0.0f32, off_y: 0.0f32, half_w: width * 0.5f32, half_h: height * 0.5f32,
+        round: std.f32.clamp(round, 0.0f32, std.f32.min(width, height) * 0.5f32), look, art: NO_ART,
+    })
+}
+
+/// Width of one line of text when capitals are `height` high.
+pub fn Scene.text_width(s: Scene, text: str, height: f32) -> f32 {
+    let w: u32 = 0u32
+    for i in 0u64..text.len() { w += s.art.glyph_widths[glyph_of(text.byte(i))] + 1u32 }
+    if w == 0u32 { 0.0f32 } else { (w - 1u32).to_f32() * height / GLYPH_H.to_f32() }
+}
+
+/// Index in the font, that of '?' (31) for what the font lacks
+priv fn glyph_of(ch: u8) -> u64 { if ch >= 32u8 && ch < 127u8 { (ch - 32u8).to_u64() } else { 31u64 } }
+
+/// Writes one line in the built-in pixel font, letters `height` high, with `place` in the middle of that height. The
+/// font has printable ASCII; anything else shows as '?'.
+pub fn Scene.text(mut s: Scene, text: str, place: Place, height: f32, align: Align, color: [f32; 3]) {
+    let px = height / GLYPH_H.to_f32()
+    let width = s.text_width(text, height)
+    let look = AS_DRAWN
+    look.tint = color
+    let x = match align { .Left => 0.0f32, .Center => -width * 0.5f32, .Right => -width }
+    for i in 0u64..text.len() {
+        let g = glyph_of(text.byte(i))
+        let w = s.art.glyph_widths[g].to_f32()
+        if g != 0u64 {
+            // The whole cell, so all letters share one pixel grid
+            let cell = ArtSlot { key: 0u64, first: (g * GLYPH_W * GLYPH_H).to_u32(), w: GLYPH_W.to_u32(), h: GLYPH_H.to_u32() }
+            s.add_flat(FlatItem {
+                place, off_x: x + GLYPH_W.to_f32() * 0.5f32 * px, off_y: 0.0f32, half_w: GLYPH_W.to_f32() * 0.5f32 * px,
+                half_h: height * 0.5f32, round: 0.0f32, look, art: cell,
+            })
+        }
+        x += (w + 1.0f32) * px
+    }
+}
+
+/// Places every flat shape on a screen of `width` by `height` pixels seen through `vp`, over the effects.
+fn Scene.finish_flat(mut s: Scene, vp: pora_math.Mat4, width: f32, height: f32) {
+    for i in 0u64..s.flat_items.len() {
+        let .Some(it) = s.flat_items.get_view(i) else { break }
+        // Centre in pixels and pixels per unit
+        let (px, py, k) = match it.place {
+            .Screen { x, y } => { let k = height / SCREEN_H; (x * k, y * k, k) }
+            .World { at } => {
+                let p = vp.mul_vec4(pora_math.Vec4.new(at.x, at.y, at.z, 1.0f32))
+                if p.w < 0.01f32 { continue }
+                let k = match s.camera {
+                    .Flat { height: h, .. } => height / h
+                    .Look { fov_deg, .. } => height * 0.5f32 / (std.f32.tan(fov_deg * 0.5f32 * 0.017453293f32) * p.w)
+                }
+                ((p.x / p.w * 0.5f32 + 0.5f32) * width, (0.5f32 - p.y / p.w * 0.5f32) * height, k)
+            }
+        }
+        let l = it.look
+        s.flat.push(pora_rhi.FlatQuadGpu {
+            center_half: std.simd.f32x4.from_array([px + it.off_x * k, py - it.off_y * k, it.half_w * k, it.half_h * k]),
+            turn_round: std.simd.f32x4.from_array([
+                if l.turn == 0.0f32 { 1.0f32 } else { std.f32.cos(l.turn) }, if l.turn == 0.0f32 { 0.0f32 } else { -std.f32.sin(l.turn) },
+                it.round * k, 0.0f32,
+            ]),
+            color: std.simd.f32x4.from_array([to_srgb(l.tint[0]), to_srgb(l.tint[1]), to_srgb(l.tint[2]), std.f32.clamp(l.opacity, 0.0f32, 1.0f32)]),
+            art_first: it.art.first, art_w: it.art.w, art_h: it.art.h, mirrored: if l.mirrored { 1u32 } else { 0u32 },
+        })
+    }
+}

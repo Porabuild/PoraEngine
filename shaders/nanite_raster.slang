@@ -28,11 +28,9 @@ struct NaniteHwVSOut {
 };
 
 float4 transform_nanite_vertex_clip(float3 local_pos, DrawInstance inst) {
-    float yaw = inst.pos_yaw.w;
-    float s = sin(yaw);
-    float c = cos(yaw);
+    InstanceTurn turn = instance_turn(inst.pos_yaw.w, inst.metal_emit_flash.w);
     float3 scaled = local_pos * inst.scale_mesh.xyz;
-    float3 wpos = float3(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c) + inst.pos_yaw.xyz;
+    float3 wpos = turned(turn, scaled) + inst.pos_yaw.xyz;
     float4 clip_pos = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(wpos, 1.0));
 
     // Apply Halton sub-pixel TSR jitter identically across HW raster, SW raster, and Deferred Shade
@@ -114,10 +112,10 @@ bool sw_is_top_left(float2 a, float2 b) {
 }
 
 float4 transform_nanite_vertex_clip_fast(
-    float3 local_pos, float3 scale, float3 inst_pos, float s, float c, float2 jitter_ndc
+    float3 local_pos, float3 scale, float3 inst_pos, InstanceTurn turn, float2 jitter_ndc
 ) {
     float3 scaled = local_pos * scale;
-    float3 wpos = float3(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c) + inst_pos;
+    float3 wpos = turned(turn, scaled) + inst_pos;
     float4 clip_pos = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(wpos, 1.0));
     clip_pos.x += jitter_ndc.x * clip_pos.w;
     clip_pos.y += jitter_ndc.y * clip_pos.w;
@@ -157,9 +155,7 @@ void nanite_sw_depth_cs(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
     uint vp_h = max((uint)u.viewport_counts.y, 1u);
     float vp_wf = (float)vp_w;
     float vp_hf = (float)vp_h;
-    float yaw = inst.pos_yaw.w;
-    float s = sin(yaw);
-    float c = cos(yaw);
+    InstanceTurn turn = instance_turn(inst.pos_yaw.w, inst.metal_emit_flash.w);
     float3 inst_sc = inst.scale_mesh.xyz;
     float3 inst_pos = inst.pos_yaw.xyz;
     float2 jitter_ndc = get_nanite_jitter_ndc(float2(vp_wf, vp_hf));
@@ -168,9 +164,9 @@ void nanite_sw_depth_cs(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
 
     for (uint tri_id = lid.x; tri_id < tri_count; tri_id += 64u) {
         uint3 tv = unpack_nanite_tri(nanite_packed_tris[cl.first_tri + tri_id]);
-        float4 c0 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.x].pos_u.xyz, inst_sc, inst_pos, s, c, jitter_ndc);
-        float4 c1 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.y].pos_u.xyz, inst_sc, inst_pos, s, c, jitter_ndc);
-        float4 c2 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.z].pos_u.xyz, inst_sc, inst_pos, s, c, jitter_ndc);
+        float4 c0 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.x].pos_u.xyz, inst_sc, inst_pos, turn, jitter_ndc);
+        float4 c1 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.y].pos_u.xyz, inst_sc, inst_pos, turn, jitter_ndc);
+        float4 c2 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.z].pos_u.xyz, inst_sc, inst_pos, turn, jitter_ndc);
         if (c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4) continue;
 
         float iw0 = 1.0 / c0.w;
@@ -250,9 +246,7 @@ void nanite_sw_vis_cs(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
     uint vp_h = max((uint)u.viewport_counts.y, 1u);
     float vp_wf = (float)vp_w;
     float vp_hf = (float)vp_h;
-    float yaw = inst.pos_yaw.w;
-    float s = sin(yaw);
-    float c = cos(yaw);
+    InstanceTurn turn = instance_turn(inst.pos_yaw.w, inst.metal_emit_flash.w);
     float3 inst_sc = inst.scale_mesh.xyz;
     float3 inst_pos = inst.pos_yaw.xyz;
     float2 jitter_ndc = get_nanite_jitter_ndc(float2(vp_wf, vp_hf));
@@ -261,9 +255,9 @@ void nanite_sw_vis_cs(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
 
     for (uint tri_id = lid.x; tri_id < tri_count; tri_id += 64u) {
         uint3 tv = unpack_nanite_tri(nanite_packed_tris[cl.first_tri + tri_id]);
-        float4 c0 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.x].pos_u.xyz, inst_sc, inst_pos, s, c, jitter_ndc);
-        float4 c1 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.y].pos_u.xyz, inst_sc, inst_pos, s, c, jitter_ndc);
-        float4 c2 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.z].pos_u.xyz, inst_sc, inst_pos, s, c, jitter_ndc);
+        float4 c0 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.x].pos_u.xyz, inst_sc, inst_pos, turn, jitter_ndc);
+        float4 c1 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.y].pos_u.xyz, inst_sc, inst_pos, turn, jitter_ndc);
+        float4 c2 = transform_nanite_vertex_clip_fast(vertices[base_vert + tv.z].pos_u.xyz, inst_sc, inst_pos, turn, jitter_ndc);
         if (c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4) continue;
 
         float iw0 = 1.0 / c0.w;

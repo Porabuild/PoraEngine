@@ -1,0 +1,70 @@
+/// Confines every file path an MCP client sends to the project folder (the server's working directory).
+/// An agent can be steered by text it reads, so tool arguments are untrusted input.
+namespace pora_cli
+
+/// Every argument that names a file or folder, by naming convention, so a new tool is covered automatically.
+priv fn is_path_arg(key: str) -> bool {
+    key == "path" || key == "shader" || key.ends_with("_path") || key.ends_with("_dir")
+}
+
+/// Returns why `p` is refused, or `.None` when it is a safe path inside the project folder.
+pub fn project_path_error(p: str, is_output: bool) -> Option<str> needs { std.sys.Fs } {
+    let raw = p.trim()
+    if raw.is_empty() { return .None }
+    // `-` would be read as an option by the command-line tools some of these paths are passed to
+    if raw.starts_with("-") { return .Some("path must not start with '-'") }
+    if raw.starts_with("/") || raw.contains("\\") || raw.contains(":") {
+        return .Some("path must be relative to the project folder")
+    }
+    let parts = raw.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." { return .Some("path must not contain '..'") }
+    }
+    if is_output && !raw.ends_with(".png") && !raw.ends_with(".json") && !raw.ends_with(".ppak") {
+        return .Some("output files must end in .png, .json or .ppak")
+    }
+    let rel = std.path.normalize(raw)
+    if rel.starts_with(".") && rel != "." { return .Some("hidden project files are off limits") }
+
+    // Follow symlinks: the deepest part that exists must still be inside the project folder
+    let root = match move (try std.sys.Fs.resolve(".")) {
+        .Ok(r) => move r
+        .Err(_) => return .Some("project folder is not accessible")
+    }
+    let cur = rel.clone()
+    while true {
+        match move (try std.sys.Fs.resolve(cur)) {
+            .Ok(real) => {
+                if real == root { return .None }
+                let inside = if root == "/" { "/" } else { "$root/" }
+                if !real.starts_with(inside) { return .Some("path leads outside the project folder") }
+                if real.starts_with("${inside}.") { return .Some("hidden project files are off limits") }
+                return .None
+            }
+            .Err(_) => {
+                // A link that points nowhere yet would let a write create its target
+                if (try std.sys.Fs.read_link(cur)).is_ok() { return .Some("path goes through a broken link") }
+                cur = match move (try std.path.parent(cur)) {
+                    .Ok(up) => if up.is_empty() || up == cur { "." } else { move up }
+                    .Err(_) => "."
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Checks all path arguments of one MCP tool call; returns the error message for the first unsafe one.
+pub fn mcp_path_args_error(args: std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if !is_path_arg(keys[i]) { continue }
+            if values[i].as_str() is .Some(p) {
+                if project_path_error(p, keys[i] == "out_path") is .Some(why) {
+                    return .Some("refused ${keys[i]}: $why")
+                }
+            }
+        }
+    }
+    .None
+}

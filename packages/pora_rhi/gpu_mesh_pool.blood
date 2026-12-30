@@ -13,6 +13,32 @@ pub struct GpuMeshPool {
     pub nanite_clusters: Vec<NaniteClusterGpu>
     pub nanite_packed_tris: Vec<u32>
     pub version: u64
+    /// First Nanite range that did not fit `MeshDescriptorGpu.pad0`; `cluster_count == 0` means none.
+    pub rejected_range: NaniteRangeReject
+}
+
+@derive(Copy)
+pub struct NaniteRangeReject {
+    pub mesh_id: u32
+    pub first_cluster: u64
+    pub cluster_count: u64
+}
+
+/// Keeps the first range that cannot be stored so cook and upload can refuse the whole pool.
+priv fn GpuMeshPool.accepts_nanite_range(mut pool: GpuMeshPool, mesh_id: u32, cluster_count: u64) -> bool {
+    let first = pool.nanite_clusters.len()
+    if nanite_mesh_range_fits(first, cluster_count) { return true }
+    if pool.rejected_range.cluster_count == 0u64 {
+        pool.rejected_range = NaniteRangeReject { mesh_id, first_cluster: first, cluster_count }
+    }
+    false
+}
+
+/// "" when every mesh kept its Nanite clusters; otherwise why one lost them. Cookers and GPU uploads must check it.
+pub fn GpuMeshPool.nanite_range_error(pool: GpuMeshPool) -> str {
+    let r = pool.rejected_range
+    if r.cluster_count == 0u64 { return "" }
+    "mesh ${r.mesh_id}: Nanite clusters ${r.first_cluster}+${r.cluster_count} do not fit the 16-bit range (max $NANITE_MESH_RANGE_MAX); split the pool or simplify the mesh"
 }
 
 pub fn GpuMeshPool.new(vert_cap: u64, idx_cap: u64, cluster_cap: u64) -> GpuMeshPool {
@@ -25,6 +51,7 @@ pub fn GpuMeshPool.new(vert_cap: u64, idx_cap: u64, cluster_cap: u64) -> GpuMesh
         nanite_clusters: Vec.with_capacity<NaniteClusterGpu>(0u64),
         nanite_packed_tris: Vec.with_capacity<u32>(0u64),
         version: 1u64,
+        rejected_range: NaniteRangeReject { mesh_id: 0u32, first_cluster: 0u64, cluster_count: 0u64 },
     }
 }
 
@@ -36,6 +63,7 @@ pub fn GpuMeshPool.clear(mut pool: GpuMeshPool) {
     pool.meshes.clear()
     pool.nanite_clusters.clear()
     pool.nanite_packed_tris.clear()
+    pool.rejected_range = NaniteRangeReject { mesh_id: 0u32, first_cluster: 0u64, cluster_count: 0u64 }
     pool.version += 1u64
 }
 
@@ -151,6 +179,7 @@ pub fn GpuMeshPool.set_mesh_nanite_dag_skinned(
     dag_clusters: [NaniteClusterGpu],
 ) {
     if mesh_id.to_u64() >= pool.meshes.len() || dag_clusters.len() == 0u64 { return }
+    if !pool.accepts_nanite_range(mesh_id, dag_clusters.len()) { return }
     let vert_base = pool.vertices.len().to_u32()
     let tri_base = pool.nanite_packed_tris.len().to_u32()
     let cl_base = pool.nanite_clusters.len().to_u32()
@@ -225,6 +254,7 @@ pub fn GpuMeshPool.set_mesh_nanite_dag_inplace(
     dag_clusters: [NaniteClusterGpu],
 ) {
     if mesh_id.to_u64() >= pool.meshes.len() || dag_clusters.len() == 0u64 { return }
+    if !pool.accepts_nanite_range(mesh_id, dag_clusters.len()) { return }
     let old = pool.meshes[mesh_id.to_u64()]
     let vert_base = old.first_vertex
     let tri_base = pool.nanite_packed_tris.len().to_u32()
@@ -277,6 +307,9 @@ pub fn GpuMeshPool.replace_mesh_from_pool(
     }
     let n_sv = src.vertices.len()
     if n_sv == 0u64 {
+        return false
+    }
+    if !dst.accepts_nanite_range(dst_mesh_id, unpack_nanite_cluster_count(src.meshes[src_mesh_id.to_u64()].pad0).to_u64()) {
         return false
     }
 

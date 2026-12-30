@@ -38,7 +38,7 @@ priv fn copy_dyn_verts_zero_alloc(mut g: pora_game_survivors.ArenaGame, mut out:
 }
 
 test "Wave 9 ArenaGame live-wires all 27 organic meshes, 16-mat NB-SVT, ARPG, MM, FootIK, Cape, Foliage & WorldBank zero-alloc" {
-    let g = pora_game_survivors.ArenaGame.new(2026u64, 48u32)
+    let g = pora_game_survivors.ArenaGame.new(2026u64)
     assert g.catalog.pool.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT
     assert g.nb_svt_vram_bytes > 500_000u64 && g.nb_svt_vram_bytes <= 514u64 * 1024u64
     assert g.foliage.tufts.len() == pora_rhi.W9_FOLIAGE_TUFT_COUNT.to_u64()
@@ -82,8 +82,8 @@ test "Wave 9 ArenaGame live-wires all 27 organic meshes, 16-mat NB-SVT, ARPG, MM
 }
 
 test "Wave 9 ArenaGame is bit-exact deterministic and new/new_sim_only match identically" {
-    let g1 = pora_game_survivors.ArenaGame.new(777u64, 48u32)
-    let g2 = pora_game_survivors.ArenaGame.new_sim_only(777u64, 48u32)
+    let g1 = pora_game_survivors.ArenaGame.new(777u64)
+    let g2 = pora_game_survivors.ArenaGame.new_sim_only(777u64)
     for t in 0..90 {
         let ang = t.to_f32() * 0.08f32
         let (sn, cs) = std.f32.sin_cos(ang)
@@ -100,7 +100,7 @@ test "Wave 9 ArenaGame is bit-exact deterministic and new/new_sim_only match ide
 }
 
 test "Wave 9 AshenHighlands <-> SunkenMire zero-alloc swap, boulder shatter, weapon swap & instant respawn" {
-    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 48u32)
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64)
     g.extract_frame(1920u32, 1080u32, .Beauty)
     assert g.active_biome == .AshenHighlands
 
@@ -151,7 +151,7 @@ test "Wave 9 AshenHighlands <-> SunkenMire zero-alloc swap, boulder shatter, wea
 }
 
 test "Wave 9 MT hooks pack valid W9ActorAnimInput and ActorCullInput matching serial counts" {
-    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64, 48u32)
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64)
     let anim_in = Vec.with_capacity<pora_anim.W9ActorAnimInput>(64u64)
     let bone_cnt = g.pack_mt_actor_anim_inputs(mut anim_in)
     assert anim_in.len() == 36u64 // 1 hero + 34 pack enemies + 1 Brimstone Colossus boss
@@ -177,4 +177,110 @@ test "Wave 9 MT hooks pack valid W9ActorAnimInput and ActorCullInput matching se
         else if mid == pora_rhi.W9_MESH_ID_WEAPON_ARCANE_STAFF { saw_staff = true }
     }
     assert saw_sword && saw_staff
+}
+
+/// Isolates one enemy `gap_m` in front of hero 0 and disables every other actor.
+priv fn isolate_enemy(mut g: pora_game_survivors.ArenaGame, archetype: u8, gap_m: f32) {
+    for ei in 0..48u64 { g.arpg.enemies[ei].active = false }
+    g.arpg.enemies[0].active = true
+    g.arpg.enemies[0].archetype = archetype
+    g.arpg.enemies[0].is_boss = false
+    g.arpg.enemies[0].hp = 5000.0f32
+    g.arpg.enemies[0].max_hp = 5000.0f32
+    g.arpg.enemies[0].x = g.arpg.heroes[0].x
+    g.arpg.enemies[0].z = g.arpg.heroes[0].z - gap_m
+    g.arpg.enemies[0].attack_cd = 0.0f32
+    g.arpg.heroes[0].hp = 100000.0f32
+    g.arpg.heroes[0].max_hp = 100000.0f32
+}
+
+test "walking enemy is animated at the speed it actually moves" {
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64)
+    let z = pora_net.NetInputFrame.zero(0u32)
+    let anim_in = Vec.with_capacity<pora_anim.W9ActorAnimInput>(64u64)
+    isolate_enemy(mut g, pora_rpg.ENEMY_ASH_STALKER, 9.0f32)
+    let x0 = g.arpg.enemies[0].x
+    let z0 = g.arpg.enemies[0].z
+    let worst = 0.0f32
+    let cycles = 0.0f32
+    let prev_ph = 0.0f32
+    for ti in 0..40u32 {
+        let px = g.arpg.enemies[0].x
+        let pz = g.arpg.enemies[0].z
+        g.arpg.step_tick([z, z, z, z])
+        let _ = g.pack_mt_actor_anim_inputs(mut anim_in)
+        let ex = g.arpg.enemies[0].x - px
+        let ez = g.arpg.enemies[0].z - pz
+        let ground = std.f32.sqrt(ex * ex + ez * ez) * 60.0f32
+        // Speed eases in over the first few ticks; after that the legs must match the ground
+        if ti >= 20u32 { worst = std.f32.max(worst, std.f32.abs(anim_in[1].speed_mps - ground)) }
+        let d_ph = anim_in[1].stride_phase - prev_ph
+        cycles += if d_ph < 0.0f32 { d_ph + 1.0f32 } else { d_ph }
+        prev_ph = anim_in[1].stride_phase
+    }
+    let dx = g.arpg.enemies[0].x - x0
+    let dz = g.arpg.enemies[0].z - z0
+    let moved = std.f32.sqrt(dx * dx + dz * dz)
+    assert moved > 2.0f32
+    assert worst < 0.25f32
+    // One gait cycle per ~1.86 m walked: no foot skating
+    assert std.f32.abs(cycles - moved / 1.86f32) < 0.12f32
+}
+
+test "co-op partner hero strides while running and swings forward" {
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64)
+    let z = pora_net.NetInputFrame.zero(0u32)
+    let anim_in = Vec.with_capacity<pora_anim.W9ActorAnimInput>(64u64)
+    isolate_enemy(mut g, pora_rpg.ENEMY_ASH_STALKER, 9.0f32)
+    g.arpg.enemies[0].active = false
+    g.arpg.heroes[1].active = true
+    g.arpg.heroes[1].alive = true
+    let run = pora_net.NetInputFrame.from_arpg(0u32, 1.0f32, 0.0f32, 0.0f32, 4.0f32, 0u16, 0u8, 0u8)
+    let changed = 0u32
+    let prev_ph = -1.0f32
+    for _ in 0..30u32 {
+        g.arpg.step_tick([z, run, z, z])
+        let _ = g.pack_mt_actor_anim_inputs(mut anim_in)
+        if anim_in[1].stride_phase != prev_ph { changed += 1u32 }
+        prev_ph = anim_in[1].stride_phase
+    }
+    assert changed >= 29u32
+    let lmb = pora_net.NetInputFrame.from_arpg(0u32, 0.0f32, 0.0f32, 0.0f32, 4.0f32, pora_net.BTN_LMB_ATTACK, 0u8, 0u8)
+    g.arpg.step_tick([z, lmb, z, z])
+    let prev_t = -1.0f32
+    let swing = 0u32
+    for _ in 0..12u32 {
+        let _ = g.pack_mt_actor_anim_inputs(mut anim_in)
+        assert anim_in[1].action_tag != pora_rhi.ACTION_TAG_LOCOMOTION
+        assert anim_in[1].action_time > prev_t
+        prev_t = anim_in[1].action_time
+        swing += 1u32
+        g.arpg.step_tick([z, z, z, z])
+    }
+    assert swing == 12u32
+}
+
+test "enemy attack plays forward once and then returns to locomotion" {
+    let g = pora_game_survivors.ArenaGame.new_sim_only(2026u64)
+    let z = pora_net.NetInputFrame.zero(0u32)
+    let anim_in = Vec.with_capacity<pora_anim.W9ActorAnimInput>(64u64)
+    isolate_enemy(mut g, pora_rpg.ENEMY_ASH_STALKER, 1.5f32)
+    let attack_ticks = 0u32
+    let returned = false
+    let prev = -1.0f32
+    let forward = true
+    for _ in 0..50u32 {
+        g.arpg.step_tick([z, z, z, z])
+        let _ = g.pack_mt_actor_anim_inputs(mut anim_in)
+        if anim_in[1].action_tag != pora_rhi.ACTION_TAG_LOCOMOTION {
+            attack_ticks += 1u32
+            if anim_in[1].action_time <= prev { forward = false }
+            prev = anim_in[1].action_time
+        } else if attack_ticks > 0u32 {
+            returned = true
+        }
+    }
+    assert attack_ticks >= 10u32
+    assert forward
+    assert returned
 }

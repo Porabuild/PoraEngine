@@ -1,6 +1,6 @@
 // Pora Engine — Wave 5 Native macOS Metal 4 GPU-Driven Renderer (`packages/pora_metal/mac/pora_metal.m`)
 // Architecture:
-//   - Unified GpuMeshPool (up to 64 meshes, 32B VertexGpu + MeshletClusterGpu) + SVT Albedo (`t6`) & Normal (`t9`)
+//   - Unified GpuMeshPool (up to 256 meshes, 32B VertexGpu + MeshletClusterGpu) + SVT Albedo (`t6`) & Normal (`t9`)
 //   - Pass 0: World-Space GPU Mega Geometry Culling (`mega_cull_cs`, `clusters_culled > 0`) + GPU `xpbd_cloth_cs` +
 //             Per-Cluster Indirect Draw Builder (`build_indirect_args_cs`, `PORA_FLAG_CLUSTER_INDIRECT`)
 //   - Pass 1: Static-vs-Dynamic Cached 2048x2048 D32F VSM Atlas (`vsm_static_depth_tex` -> `vsm_depth_tex`)
@@ -23,6 +23,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <GameController/GameController.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -31,9 +32,11 @@
 #include <string.h>
 #include "pora_metal.h"
 #include "arena_shader_msl.h"
+#include "pora_shader_dir.h"
+#include "pora_turn.h"
 
 #define PORA_BUILTIN_MESH_COUNT  6u
-#define PORA_MAX_MESH_SLOTS      64u
+#define PORA_MAX_MESH_SLOTS      256u
 #define PORA_MAX_POOL_CLUSTERS   8192u
 #define PORA_MAX_INSTANCES       4096u
 #define PORA_MAX_LIGHTS          1024u
@@ -46,6 +49,11 @@
 #define PORA_FRAME_RING_SLOTS    2u
 #define PORA_VSM_DIM             2048u
 #define PORA_VSM_ESPORTS_DIM     1024u
+// Shadows of lamps, the numbers of `shaders/pora_common.slang`
+#define PORA_LAMP_TILES          24u
+#define PORA_LAMP_TILE_PX        512u
+#define PORA_LAMP_COLS           4u
+#define PORA_LAMP_ROWS           6u
 #define PORA_VSM_PAGES           256u
 #define PORA_RESTIR_COLS         120u
 #define PORA_RESTIR_ROWS         68u
@@ -555,6 +563,8 @@ typedef struct {
     id<MTLBuffer> particle_alive_buf;
     id<MTLBuffer> bone_palettes_buf;
     id<MTLBuffer> sdf_occluders_buf;
+    id<MTLBuffer> flat_quads_buf; // grows on demand
+    id<MTLBuffer> lamp_inst_buf;  // grows on demand
     id<MTLBuffer> tlas_inst_desc_buf;
     id<MTLBuffer> tlas_inst_map_buf;
     id<MTLAccelerationStructure> tlas;
@@ -592,6 +602,7 @@ typedef struct {
     id<MTLTexture> depth_1x_tex;       // 1x D32F memoryless (CompetitiveEsports zero-store-bandwidth depth)
     id<MTLTexture> hdr_msaa_tex;       // 4x MSAA RGBA16F (memoryless on TBDR)
     id<MTLTexture> depth_msaa_tex;     // 4x MSAA D32F (memoryless on TBDR)
+    id<MTLTexture> smooth_msaa_tex;    // 4x MSAA in the format of the picture, made on first use (memoryless on TBDR)
     id<MTLTexture> hdr_tex[2];         // 1x RGBA16F ping-pong (TSR resolved HDR history)
     id<MTLTexture> gi_ao_raw_tex;      // 1/2-res RGBA16F
     id<MTLTexture> gi_ao_merged_tex;   // 1/2-res RGBA16F
@@ -620,8 +631,8 @@ typedef struct {
     id<MTLCommandQueue> queue;
     id<MTLBinaryArchive> bin_archive;
     NSString *archive_path;
-    bool full_pipeline_ready;
-    bool nanite_pipeline_ready;
+    bool archive_loaded; // read from the file: Metal crashes when more pipelines are added to it and it is saved again
+    bool archive_misses; // the file lacks a pipeline this engine needs, for example after an engine update
     bool hw_rt_supported;
     bool has_gpu_timestamps;
     uint32_t init_pso_compiles;
@@ -636,11 +647,15 @@ typedef struct {
     id<MTLRenderPipelineState> mesh_esports_rgba_pso;
     id<MTLRenderPipelineState> sky_esports_bgra_pso;
     id<MTLRenderPipelineState> mesh_esports_bgra_pso;
+    // The same with 4 samples a pixel, for games made with `pora new`: [0] RGBA, [1] BGRA
+    id<MTLRenderPipelineState> sky_smooth_pso[2];
+    id<MTLRenderPipelineState> mesh_smooth_pso[2];
+    // Rich lighting of new games: into the HDR picture
+    id<MTLRenderPipelineState> mesh_rich_pso, flat_hdr_pso, lamp_pso;
+    id<MTLComputePipelineState> occlusion_pso, occlusion_blur_pso;
     id<MTLRenderPipelineState> particle_hdr_pso;
     id<MTLRenderPipelineState> post_rgba_pso;
     id<MTLRenderPipelineState> post_bgra_pso;
-    id<MTLRenderPipelineState> fallback_sky_pso;
-    id<MTLRenderPipelineState> fallback_mesh_pso;
     id<MTLRenderPipelineState> nanite_hw_vis_pso;
 
     // Compute PSOs
@@ -694,7 +709,7 @@ typedef struct {
     uint32_t builtin_cluster_count;
     uint32_t builtin_vertex_count;
 
-    // Uploaded GpuMeshPool (up to 64 meshes, 3-slot zero-realloc vertex ring — zero CPU/GPU overlap!)
+    // Uploaded GpuMeshPool (up to 256 meshes, 3-slot zero-realloc vertex ring — zero CPU/GPU overlap!)
     id<MTLBuffer> pool_vbuf;
     id<MTLBuffer> pool_vbuf_ring[3];
     size_t pool_vbuf_ring_cap[3];
@@ -739,6 +754,19 @@ typedef struct {
     PoraSdfOccluderGpu sdf_occluders[PORA_MAX_SDF_OCCLUDERS];
     uint32_t sdf_occluder_count;
     id<MTLBuffer> dummy_sdf_occluders_buf;
+
+    // Sprites, panels and text (`pora_metal_set_flat_layer`)
+    PoraFlatQuadGpu *flat_quads;
+    size_t flat_quad_count, flat_quad_cap;
+    size_t flat_effect_count; // they come first, are in the world and need its depth
+    // What lamps see (`pora_metal_set_lamp_shadows`)
+    PoraLampDrawGpu *lamp_draws;
+    PoraDrawInstance *lamp_insts;
+    size_t lamp_draw_count, lamp_draw_cap, lamp_inst_count, lamp_inst_cap;
+    id<MTLTexture> rich_shadow_tex; // the sun's shadows and below them those of lamps, made on first use
+    id<MTLBuffer> flat_art_buf;
+    size_t flat_art_count;
+    id<MTLRenderPipelineState> flat_rgba_pso, flat_bgra_pso;
 
     // Wave 8 Nanite Cluster DAG & Open MIT 8:1 Neural-Block SVT (`NB-SVT`) Staged GPU Buffers
     id<MTLBuffer> nanite_clusters_buf;
@@ -816,46 +844,79 @@ static void init_cloth_particles(PoraClothParticleGpu *dst, uint32_t count) {
     }
 }
 
-static id<MTLLibrary> load_slang_metal_library(id<MTLDevice> dev, const char *stem, uint32_t *compile_counter) {
+// Loads one required Slang module from `dir` (precompiled `.metallib` when present, else the `.slang.metal` source).
+// Every failure names the file: a missing module must stop the frame, never thin it out.
+static id<MTLLibrary> load_slang_metal_library(id<MTLDevice> dev, NSString *dir, const char *stem, uint32_t *compile_counter) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray<NSString *> *prefixes = @[@"out/shaders", @"../out/shaders", @"../../out/shaders"];
     NSError *err = nil;
+    NSString *mlib = [NSString stringWithFormat:@"%@/%s.metallib", dir, stem];
+    if ([fm fileExistsAtPath:mlib]) {
+        id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:mlib] error:&err];
+        if (!lib) {
+            pora_gpu_error_set("shader failed to load: %s: %s", mlib.UTF8String,
+                               err ? err.localizedDescription.UTF8String : "unknown error");
+        }
+        return lib;
+    }
+    NSString *msl = [NSString stringWithFormat:@"%@/%s.slang.metal", dir, stem];
+    if (![fm fileExistsAtPath:msl]) {
+        pora_gpu_error_set("shader missing: %s", msl.UTF8String);
+        return nil;
+    }
+    NSString *src = [NSString stringWithContentsOfFile:msl encoding:NSUTF8StringEncoding error:&err];
+    if (!src) {
+        pora_gpu_error_set("shader unreadable: %s: %s", msl.UTF8String,
+                           err ? err.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        pora_gpu_error_set("shader failed to compile: %s: %.900s", msl.UTF8String,
+                           err ? err.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    if (compile_counter) (*compile_counter)++;
+    return lib;
+}
 
-    for (NSString *dir in prefixes) {
-        NSString *mlib = [NSString stringWithFormat:@"%@/%s.metallib", dir, stem];
-        if ([fm fileExistsAtPath:mlib]) {
-            NSURL *url = [NSURL fileURLWithPath:mlib];
-            id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
-            if (lib) return lib;
-        }
+#define PORA_SHADER_LIB_COUNT 15
+static const char *const kPoraShaderStems[PORA_SHADER_LIB_COUNT] = {
+    "mega_geometry", "vsm_shadow", "hiz_downsample", "arena_pbr", "radiance_cascades_gi", "rt_sdf_trace",
+    "gpu_particles", "post_agx_bloom", "nanite_cull", "nanite_raster", "nanite_shade", "nanite_tsr", "pcg_scatter",
+    "flat_layer", "scene_rich"
+};
+
+static bool load_required_shader_libraries(
+    id<MTLDevice> dev, NSString *dir, id<MTLLibrary> __strong libs[PORA_SHADER_LIB_COUNT], uint32_t *compile_counter
+) {
+    for (int i = 0; i < PORA_SHADER_LIB_COUNT; i++) {
+        libs[i] = load_slang_metal_library(dev, dir, kPoraShaderStems[i], compile_counter);
+        if (!libs[i]) return false;
     }
-    for (NSString *dir in prefixes) {
-        NSString *msl = [NSString stringWithFormat:@"%@/%s.slang.metal", dir, stem];
-        if ([fm fileExistsAtPath:msl]) {
-            NSString *src = [NSString stringWithContentsOfFile:msl encoding:NSUTF8StringEncoding error:&err];
-            if (src) {
-                id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
-                if (lib) {
-                    if (compile_counter) (*compile_counter)++;
-                    return lib;
-                }
-                fprintf(stderr, "pora_metal: failed compiling %s: %s\n",
-                        msl.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
-            }
-        }
-    }
-    return nil;
+    return true;
 }
 
 static id<MTLRenderPipelineState> build_render_pso(PoraMetalCtx *ctx, MTLRenderPipelineDescriptor *desc, bool *archive_dirty) {
     NSError *err = nil;
-    if (ctx->bin_archive) desc.binaryArchives = @[ctx->bin_archive];
-    id<MTLRenderPipelineState> pso = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
-    if (!pso) {
-        fprintf(stderr, "pora_metal: render PSO failed: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
+    if (!desc.vertexFunction) {
+        pora_gpu_error_set("render pipeline failed: a shader library lacks its vertex function");
         return nil;
     }
-    if (ctx->bin_archive && archive_dirty) {
+    desc.binaryArchives = ctx->bin_archive ? @[ctx->bin_archive] : nil;
+    if (ctx->archive_loaded && archive_dirty) {
+        id<MTLRenderPipelineState> cached = [ctx->device newRenderPipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+        if (cached) return cached;
+        ctx->archive_misses = true;
+    }
+    id<MTLRenderPipelineState> pso = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
+    if (!pso) {
+        pora_gpu_error_set("render pipeline %s/%s failed: %.900s",
+                           desc.vertexFunction ? desc.vertexFunction.name.UTF8String : "(missing vertex function)",
+                           desc.fragmentFunction ? desc.fragmentFunction.name.UTF8String : "(no fragment function)",
+                           err ? err.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    if (ctx->bin_archive && !ctx->archive_loaded && archive_dirty) {
         if ([ctx->bin_archive addRenderPipelineFunctionsWithDescriptor:desc error:nil]) *archive_dirty = true;
     }
     return pso;
@@ -864,19 +925,24 @@ static id<MTLRenderPipelineState> build_render_pso(PoraMetalCtx *ctx, MTLRenderP
 static id<MTLComputePipelineState> build_compute_pso(PoraMetalCtx *ctx, id<MTLLibrary> lib, NSString *fn_name, bool *archive_dirty) {
     id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
     if (!fn) {
-        fprintf(stderr, "pora_metal: missing compute function %s\n", fn_name.UTF8String);
+        pora_gpu_error_set("shader function missing: %s", fn_name.UTF8String);
         return nil;
     }
     MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
     desc.computeFunction = fn;
-    if (ctx->bin_archive) desc.binaryArchives = @[ctx->bin_archive];
+    desc.binaryArchives = ctx->bin_archive ? @[ctx->bin_archive] : nil;
+    if (ctx->archive_loaded && archive_dirty) {
+        id<MTLComputePipelineState> cached = [ctx->device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+        if (cached) return cached;
+        ctx->archive_misses = true;
+    }
     NSError *err = nil;
     id<MTLComputePipelineState> pso = [ctx->device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
     if (!pso) {
-        fprintf(stderr, "pora_metal: compute PSO %s failed: %s\n", fn_name.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+        pora_gpu_error_set("compute pipeline %s failed: %.900s", fn_name.UTF8String, err ? err.localizedDescription.UTF8String : "unknown error");
         return nil;
     }
-    if (ctx->bin_archive && archive_dirty) {
+    if (ctx->bin_archive && !ctx->archive_loaded && archive_dirty) {
         if ([ctx->bin_archive addComputePipelineFunctionsWithDescriptor:desc error:nil]) *archive_dirty = true;
     }
     return pso;
@@ -980,6 +1046,7 @@ static void ensure_target_set(PoraMetalCtx *ctx, PoraTargetSet *ts, uint32_t w, 
     hm.storageMode = MTLStorageModeMemoryless;
     hm.usage = MTLTextureUsageRenderTarget;
     ts->hdr_msaa_tex = [ctx->device newTextureWithDescriptor:hm];
+    ts->smooth_msaa_tex = nil;
 
     MTLTextureDescriptor *dm = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
     dm.textureType = MTLTextureType2DMultisample;
@@ -1063,34 +1130,29 @@ static void ensure_target_set(PoraMetalCtx *ctx, PoraTargetSet *ts, uint32_t w, 
 static PoraMetalCtx *get_ctx(void) {
     static PoraMetalCtx ctx;
     if (ctx.ready) return &ctx;
+    pora_gpu_error_clear();
 
     ctx.device = MTLCreateSystemDefaultDevice();
-    if (!ctx.device) return NULL;
+    if (!ctx.device) { pora_gpu_error_set("no Metal device on this machine"); return NULL; }
     ctx.queue = [ctx.device newCommandQueue];
-    if (!ctx.queue) return NULL;
+    if (!ctx.queue) { pora_gpu_error_set("Metal command queue creation failed"); return NULL; }
+    char shader_dir_c[PORA_SHADER_PATH_CAP];
+    if (!pora_resolve_shader_dir("out/shaders", shader_dir_c, sizeof(shader_dir_c))) return NULL;
+    NSString *shader_dir = [NSString stringWithUTF8String:shader_dir_c];
 
-    // 1. Persistent MTLBinaryArchive PSO cache (auto-invalidates if any of the 7 Slang modules is newer)
+    // 1. Persistent MTLBinaryArchive PSO cache next to the shaders (auto-invalidates if any Slang module is newer)
     NSFileManager *fm = [NSFileManager defaultManager];
-    if ([fm fileExistsAtPath:@"out/shaders"]) {
-        ctx.archive_path = @"out/shaders/pora_metal_pso_cache.bin";
-    } else {
-        ctx.archive_path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pora_metal_pso_cache.bin"];
-    }
+    ctx.archive_path = [shader_dir stringByAppendingPathComponent:@"pora_metal_pso_cache.bin"];
     MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
     bool archive_existed = [fm fileExistsAtPath:ctx.archive_path];
     if (archive_existed) {
         NSDate *cache_mtime = [[fm attributesOfItemAtPath:ctx.archive_path error:nil] fileModificationDate];
-        const char *stems[13] = {
-            "mega_geometry", "vsm_shadow", "hiz_downsample",
-            "arena_pbr", "radiance_cascades_gi", "rt_sdf_trace", "gpu_particles", "post_agx_bloom",
-            "nanite_cull", "nanite_raster", "nanite_shade", "nanite_tsr", "pcg_scatter"
-        };
         bool stale = (cache_mtime == nil);
-        for (int si = 0; si < 13 && !stale; si++) {
-            NSString *mp = [NSString stringWithFormat:@"out/shaders/%s.slang.metal", stems[si]];
+        for (int si = 0; si < PORA_SHADER_LIB_COUNT && !stale; si++) {
+            NSString *mp = [NSString stringWithFormat:@"%@/%s.slang.metal", shader_dir, kPoraShaderStems[si]];
             NSDate *sm = [[fm attributesOfItemAtPath:mp error:nil] fileModificationDate];
             if (sm && [sm compare:cache_mtime] == NSOrderedDescending) stale = true;
-            NSString *lp = [NSString stringWithFormat:@"out/shaders/%s.metallib", stems[si]];
+            NSString *lp = [NSString stringWithFormat:@"%@/%s.metallib", shader_dir, kPoraShaderStems[si]];
             NSDate *lm = [[fm attributesOfItemAtPath:lp error:nil] fileModificationDate];
             if (lm && [lm compare:cache_mtime] == NSOrderedDescending) stale = true;
         }
@@ -1107,29 +1169,22 @@ static PoraMetalCtx *get_ctx(void) {
         ctx.bin_archive = [ctx.device newBinaryArchiveWithDescriptor:bad error:nil];
         archive_existed = false;
     }
+    ctx.archive_loaded = (ctx.bin_archive != nil && archive_existed);
 
-    // 2. Load all 12 Slang-compiled Metal shader libraries + util library (+ optional Apple Silicon HW RT ray_query)
+    // 2. Load all required Slang-compiled Metal shader libraries + util library (+ optional Apple Silicon HW RT ray_query)
     uint32_t lib_compiles = 0u;
-    id<MTLLibrary> lib_mega = load_slang_metal_library(ctx.device, "mega_geometry", &lib_compiles);
-    id<MTLLibrary> lib_vsm  = load_slang_metal_library(ctx.device, "vsm_shadow", &lib_compiles);
-    id<MTLLibrary> lib_hiz  = load_slang_metal_library(ctx.device, "hiz_downsample", &lib_compiles);
-    id<MTLLibrary> lib_pbr  = load_slang_metal_library(ctx.device, "arena_pbr", &lib_compiles);
-    id<MTLLibrary> lib_gi   = load_slang_metal_library(ctx.device, "radiance_cascades_gi", &lib_compiles);
-    id<MTLLibrary> lib_rt   = load_slang_metal_library(ctx.device, "rt_sdf_trace", &lib_compiles);
-    id<MTLLibrary> lib_part = load_slang_metal_library(ctx.device, "gpu_particles", &lib_compiles);
-    id<MTLLibrary> lib_post = load_slang_metal_library(ctx.device, "post_agx_bloom", &lib_compiles);
-    id<MTLLibrary> lib_ncull = load_slang_metal_library(ctx.device, "nanite_cull", &lib_compiles);
-    id<MTLLibrary> lib_nrast = load_slang_metal_library(ctx.device, "nanite_raster", &lib_compiles);
-    id<MTLLibrary> lib_nshd  = load_slang_metal_library(ctx.device, "nanite_shade", &lib_compiles);
-    id<MTLLibrary> lib_ntsr  = load_slang_metal_library(ctx.device, "nanite_tsr", &lib_compiles);
-    id<MTLLibrary> lib_pcg   = load_slang_metal_library(ctx.device, "pcg_scatter", &lib_compiles);
+    id<MTLLibrary> libs[PORA_SHADER_LIB_COUNT];
+    if (!load_required_shader_libraries(ctx.device, shader_dir, libs, &lib_compiles)) return NULL;
+    id<MTLLibrary> lib_mega = libs[0], lib_vsm = libs[1], lib_hiz = libs[2], lib_pbr = libs[3], lib_gi = libs[4];
+    id<MTLLibrary> lib_rt = libs[5], lib_part = libs[6], lib_post = libs[7], lib_ncull = libs[8], lib_nrast = libs[9];
+    id<MTLLibrary> lib_nshd = libs[10], lib_ntsr = libs[11], lib_pcg = libs[12], lib_flat = libs[13], lib_rich = libs[14];
 
     NSError *err = nil;
     id<MTLLibrary> lib_util = [ctx.device newLibraryWithSource:[NSString stringWithUTF8String:kPoraMetalUtilShaderCStr]
                                                        options:nil
                                                          error:&err];
     if (!lib_util) {
-        fprintf(stderr, "pora_metal: util shader error: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
+        pora_gpu_error_set("embedded utility shader failed to compile: %.900s", err ? err.localizedDescription.UTF8String : "unknown error");
         return NULL;
     }
 
@@ -1139,13 +1194,14 @@ static PoraMetalCtx *get_ctx(void) {
         id<MTLLibrary> lib_hw_rt = [ctx.device newLibraryWithSource:[NSString stringWithUTF8String:kPoraMetalHwRtShaderCStr]
                                                             options:rt_opt
                                                               error:&err];
-        if (lib_hw_rt) {
-            ctx.rt_hw_pso = build_compute_pso(&ctx, lib_hw_rt, @"rt_hw_trace_cs", NULL);
-            ctx.hw_rt_supported = (ctx.rt_hw_pso != nil);
-        } else {
-            fprintf(stderr, "pora_metal: HW RT shader compile fallback to SW SDF: %s\n",
-                    err ? err.localizedDescription.UTF8String : "unknown");
+        if (!lib_hw_rt) {
+            pora_gpu_error_set("embedded hardware ray tracing shader failed to compile: %.900s",
+                               err ? err.localizedDescription.UTF8String : "unknown error");
+            return NULL;
         }
+        ctx.rt_hw_pso = build_compute_pso(&ctx, lib_hw_rt, @"rt_hw_trace_cs", NULL);
+        if (!ctx.rt_hw_pso) return NULL;
+        ctx.hw_rt_supported = true;
     }
 
     MTLVertexDescriptor *vd = [[MTLVertexDescriptor alloc] init];
@@ -1159,149 +1215,168 @@ static PoraMetalCtx *get_ctx(void) {
     vd.layouts[10].stepFunction = MTLVertexStepFunctionPerVertex;
 
     bool archive_dirty = false;
-    if (lib_mega && lib_vsm && lib_pbr && lib_gi && lib_part && lib_post) {
-        MTLRenderPipelineDescriptor *vsmDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        vsmDesc.vertexFunction = [lib_vsm newFunctionWithName:@"vsm_depth_vs"];
-        vsmDesc.vertexDescriptor = vd;
-        vsmDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        ctx.vsm_pso = build_render_pso(&ctx, vsmDesc, &archive_dirty);
+    MTLRenderPipelineDescriptor *vsmDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    vsmDesc.vertexFunction = [lib_vsm newFunctionWithName:@"vsm_depth_vs"];
+    vsmDesc.vertexDescriptor = vd;
+    vsmDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    ctx.vsm_pso = build_render_pso(&ctx, vsmDesc, &archive_dirty);
 
-        // Wave 6: Position-only skinned `depth_prepass_vs` (16B vs 112B VSOut = 7x lower Apple TBDR tiler traffic,
-        // exact `apply_skin_4bones` lockstep with Slang `vsm_depth_vs` & `arena_vs`!)
-        MTLRenderPipelineDescriptor *dpDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        dpDesc.vertexFunction = [lib_util newFunctionWithName:@"depth_prepass_vs"];
-        if (!dpDesc.vertexFunction) dpDesc.vertexFunction = [lib_pbr newFunctionWithName:@"arena_vs"];
-        dpDesc.vertexDescriptor = vd;
-        dpDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        ctx.depth_prepass_pso = build_render_pso(&ctx, dpDesc, &archive_dirty);
+    // Wave 6: Position-only skinned `depth_prepass_vs` (16B vs 112B VSOut = 7x lower Apple TBDR tiler traffic,
+    // exact `apply_skin_4bones` lockstep with Slang `vsm_depth_vs` & `arena_vs`!)
+    MTLRenderPipelineDescriptor *dpDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    dpDesc.vertexFunction = [lib_util newFunctionWithName:@"depth_prepass_vs"];
+    dpDesc.vertexDescriptor = vd;
+    dpDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    ctx.depth_prepass_pso = build_render_pso(&ctx, dpDesc, &archive_dirty);
 
-        MTLRenderPipelineDescriptor *skyDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        skyDesc.vertexFunction = [lib_pbr newFunctionWithName:@"sky_vs"];
-        skyDesc.fragmentFunction = [lib_pbr newFunctionWithName:@"sky_fs"];
-        skyDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        skyDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        skyDesc.rasterSampleCount = 4;
-        ctx.sky_hdr_pso = build_render_pso(&ctx, skyDesc, &archive_dirty);
-        skyDesc.rasterSampleCount = 1;
-        skyDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        ctx.sky_esports_rgba_pso = build_render_pso(&ctx, skyDesc, &archive_dirty);
-        skyDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        ctx.sky_esports_bgra_pso = build_render_pso(&ctx, skyDesc, &archive_dirty);
+    MTLRenderPipelineDescriptor *skyDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    skyDesc.vertexFunction = [lib_pbr newFunctionWithName:@"sky_vs"];
+    skyDesc.fragmentFunction = [lib_pbr newFunctionWithName:@"sky_fs"];
+    skyDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    skyDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    skyDesc.rasterSampleCount = 4;
+    ctx.sky_hdr_pso = build_render_pso(&ctx, skyDesc, &archive_dirty);
+    skyDesc.rasterSampleCount = 1;
+    skyDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    ctx.sky_esports_rgba_pso = build_render_pso(&ctx, skyDesc, &archive_dirty);
+    skyDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    ctx.sky_esports_bgra_pso = build_render_pso(&ctx, skyDesc, &archive_dirty);
+    skyDesc.rasterSampleCount = 4;
+    ctx.sky_smooth_pso[1] = build_render_pso(&ctx, skyDesc, &archive_dirty);
+    skyDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    ctx.sky_smooth_pso[0] = build_render_pso(&ctx, skyDesc, &archive_dirty);
 
-        MTLRenderPipelineDescriptor *meshDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        meshDesc.vertexFunction = [lib_pbr newFunctionWithName:@"arena_vs"];
-        meshDesc.fragmentFunction = [lib_pbr newFunctionWithName:@"arena_fs"];
-        meshDesc.vertexDescriptor = vd;
-        meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        meshDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        meshDesc.rasterSampleCount = 4;
-        ctx.mesh_hdr_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
-        id<MTLFunction> esp_fs_fn = [lib_pbr newFunctionWithName:@"arena_esports_fs"];
-        if (esp_fs_fn) meshDesc.fragmentFunction = esp_fs_fn;
-        meshDesc.rasterSampleCount = 1;
-        meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        ctx.mesh_esports_rgba_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
-        meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        ctx.mesh_esports_bgra_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
-
-        // Pass 5B Additive HDR Emissive Billboards (preserves hdr_scene.a SSR mask!)
-        MTLRenderPipelineDescriptor *partDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        partDesc.vertexFunction = [lib_part newFunctionWithName:@"particle_vs"];
-        partDesc.fragmentFunction = [lib_part newFunctionWithName:@"particle_fs"];
-        partDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        partDesc.colorAttachments[0].blendingEnabled = YES;
-        partDesc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-        partDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-        partDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
-        partDesc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-        partDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
-        partDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
-        ctx.particle_hdr_pso = build_render_pso(&ctx, partDesc, &archive_dirty);
-
-        MTLRenderPipelineDescriptor *postDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        postDesc.vertexFunction = [lib_post newFunctionWithName:@"post_agx_vs"];
-        postDesc.fragmentFunction = [lib_post newFunctionWithName:@"post_agx_fs"];
-        postDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        ctx.post_rgba_pso = build_render_pso(&ctx, postDesc, &archive_dirty);
-
-        postDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        ctx.post_bgra_pso = build_render_pso(&ctx, postDesc, &archive_dirty);
-
-        ctx.mega_cull_pso         = build_compute_pso(&ctx, lib_mega, @"mega_cull_cs", &archive_dirty);
-        ctx.megalights_restir_pso = build_compute_pso(&ctx, lib_mega, @"megalights_restir_cs", &archive_dirty);
-        ctx.xpbd_cloth_pso        = build_compute_pso(&ctx, lib_mega, @"xpbd_cloth_cs", &archive_dirty);
-        ctx.vsm_feedback_pso      = build_compute_pso(&ctx, lib_vsm,  @"vsm_feedback_cs", &archive_dirty);
-        ctx.rc_gtao_pso           = build_compute_pso(&ctx, lib_gi,   @"rc_gtao_cs", &archive_dirty);
-        ctx.rc_merge_pso          = build_compute_pso(&ctx, lib_gi,   @"rc_cascade_merge_cs", &archive_dirty);
-        ctx.rt_sdf_pso            = lib_rt ? build_compute_pso(&ctx, lib_rt, @"rt_sdf_trace_cs", &archive_dirty) : nil;
-        ctx.particle_sim_pso      = build_compute_pso(&ctx, lib_part, @"particle_sim_cs", &archive_dirty);
-        ctx.ssr_trace_pso         = build_compute_pso(&ctx, lib_post, @"ssr_trace_cs", &archive_dirty);
-        ctx.bloom_down_pso        = build_compute_pso(&ctx, lib_post, @"bloom_downsample_cs", &archive_dirty);
-        ctx.bloom_up_pso          = build_compute_pso(&ctx, lib_post, @"bloom_upsample_cs", &archive_dirty);
-        ctx.hiz_down_pso          = build_compute_pso(&ctx, lib_hiz ? lib_hiz : lib_util, @"hiz_downsample_cs", &archive_dirty);
-        ctx.build_indirect_pso    = build_compute_pso(&ctx, lib_util, @"build_indirect_args_cs", &archive_dirty);
-
-        ctx.full_pipeline_ready = (ctx.vsm_pso && ctx.depth_prepass_pso && ctx.sky_hdr_pso && ctx.mesh_hdr_pso
-            && ctx.sky_esports_rgba_pso && ctx.mesh_esports_rgba_pso
-            && ctx.sky_esports_bgra_pso && ctx.mesh_esports_bgra_pso
-            && ctx.particle_hdr_pso && ctx.post_rgba_pso && ctx.post_bgra_pso
-            && ctx.mega_cull_pso && ctx.megalights_restir_pso && ctx.xpbd_cloth_pso
-            && ctx.vsm_feedback_pso && ctx.rc_gtao_pso && ctx.rc_merge_pso
-            && ctx.particle_sim_pso && ctx.ssr_trace_pso
-            && ctx.bloom_down_pso && ctx.bloom_up_pso && ctx.hiz_down_pso && ctx.build_indirect_pso);
-
-        if (lib_ncull && lib_nrast && lib_nshd && lib_ntsr && lib_pcg) {
-            ctx.nanite_cull_pso      = build_compute_pso(&ctx, lib_ncull, @"nanite_cull_cs", &archive_dirty);
-            ctx.pcg_scatter_pso      = build_compute_pso(&ctx, lib_pcg,   @"pcg_scatter_cs", &archive_dirty);
-            ctx.nanite_skin_pso      = build_compute_pso(&ctx, lib_ncull, @"nanite_skin_verts_cs", &archive_dirty);
-            ctx.nanite_sw_clear_pso  = build_compute_pso(&ctx, lib_nrast, @"nanite_sw_clear_cs", &archive_dirty);
-            ctx.nanite_sw_depth_pso  = build_compute_pso(&ctx, lib_nrast, @"nanite_sw_depth_cs", &archive_dirty);
-            ctx.nanite_sw_vis_pso    = build_compute_pso(&ctx, lib_nrast, @"nanite_sw_vis_cs", &archive_dirty);
-            ctx.nanite_vis_merge_pso = build_compute_pso(&ctx, lib_nrast, @"nanite_vis_merge_cs", &archive_dirty);
-            ctx.nanite_shade_pso     = build_compute_pso(&ctx, lib_nshd,  @"nanite_material_shade_cs", &archive_dirty);
-            ctx.nanite_tsr_pso       = build_compute_pso(&ctx, lib_ntsr,  @"nanite_tsr_resolve_cs", &archive_dirty);
-
-            // Non-indexed vertex-pull HW VisBuffer PSO (ZERO vertexDescriptor -> ZERO buffer(10) collision!)
-            MTLRenderPipelineDescriptor *hwVisDesc = [[MTLRenderPipelineDescriptor alloc] init];
-            hwVisDesc.vertexFunction = [lib_nrast newFunctionWithName:@"nanite_hw_vis_vs"];
-            hwVisDesc.fragmentFunction = [lib_nrast newFunctionWithName:@"nanite_hw_vis_fs"];
-            hwVisDesc.colorAttachments[0].pixelFormat = MTLPixelFormatR32Uint;
-            hwVisDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-            hwVisDesc.rasterSampleCount = 1;
-            ctx.nanite_hw_vis_pso = build_render_pso(&ctx, hwVisDesc, &archive_dirty);
-
-            ctx.nanite_pipeline_ready = (ctx.nanite_cull_pso && ctx.pcg_scatter_pso && ctx.nanite_skin_pso
-                && ctx.nanite_hw_vis_pso && ctx.nanite_sw_clear_pso
-                && ctx.nanite_sw_depth_pso && ctx.nanite_sw_vis_pso && ctx.nanite_vis_merge_pso
-                && ctx.nanite_shade_pso && ctx.nanite_tsr_pso);
-        }
+    MTLRenderPipelineDescriptor *meshDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    meshDesc.vertexFunction = [lib_pbr newFunctionWithName:@"arena_vs"];
+    meshDesc.fragmentFunction = [lib_pbr newFunctionWithName:@"arena_fs"];
+    meshDesc.vertexDescriptor = vd;
+    meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    meshDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    meshDesc.rasterSampleCount = 4;
+    ctx.mesh_hdr_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
+    meshDesc.fragmentFunction = [lib_pbr newFunctionWithName:@"arena_esports_fs"];
+    if (!meshDesc.fragmentFunction) {
+        pora_gpu_error_set("shader function missing: arena_esports_fs (%s/arena_pbr)", shader_dir_c);
+        return NULL;
     }
+    meshDesc.rasterSampleCount = 1;
+    meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    ctx.mesh_esports_rgba_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
+    meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    ctx.mesh_esports_bgra_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
+    meshDesc.rasterSampleCount = 4;
+    ctx.mesh_smooth_pso[1] = build_render_pso(&ctx, meshDesc, &archive_dirty);
+    meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    ctx.mesh_smooth_pso[0] = build_render_pso(&ctx, meshDesc, &archive_dirty);
 
-    if (!ctx.full_pipeline_ready) {
-        id<MTLLibrary> fb_lib = [ctx.device newLibraryWithSource:[NSString stringWithUTF8String:kPoraFallbackArenaMetalCStr]
-                                                         options:nil
-                                                           error:&err];
-        if (!fb_lib) return NULL;
-        lib_compiles++;
-        MTLRenderPipelineDescriptor *sd = [[MTLRenderPipelineDescriptor alloc] init];
-        sd.vertexFunction = [fb_lib newFunctionWithName:@"sky_vs"];
-        sd.fragmentFunction = [fb_lib newFunctionWithName:@"sky_fs"];
-        sd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        sd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        ctx.fallback_sky_pso = [ctx.device newRenderPipelineStateWithDescriptor:sd error:&err];
-        MTLRenderPipelineDescriptor *md = [[MTLRenderPipelineDescriptor alloc] init];
-        md.vertexFunction = [fb_lib newFunctionWithName:@"arena_vs"];
-        md.fragmentFunction = [fb_lib newFunctionWithName:@"arena_fs"];
-        md.vertexDescriptor = vd;
-        md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        md.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        ctx.fallback_mesh_pso = [ctx.device newRenderPipelineStateWithDescriptor:md error:&err];
-        if (!ctx.fallback_sky_pso || !ctx.fallback_mesh_pso) return NULL;
+    meshDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    ctx.mesh_rich_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
+
+    // Pass 5B Additive HDR Emissive Billboards (preserves hdr_scene.a SSR mask!)
+    MTLRenderPipelineDescriptor *partDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    partDesc.vertexFunction = [lib_part newFunctionWithName:@"particle_vs"];
+    partDesc.fragmentFunction = [lib_part newFunctionWithName:@"particle_fs"];
+    partDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    partDesc.colorAttachments[0].blendingEnabled = YES;
+    partDesc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    partDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    partDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+    partDesc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    partDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+    partDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    ctx.particle_hdr_pso = build_render_pso(&ctx, partDesc, &archive_dirty);
+
+    MTLRenderPipelineDescriptor *postDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    postDesc.vertexFunction = [lib_post newFunctionWithName:@"post_agx_vs"];
+    postDesc.fragmentFunction = [lib_post newFunctionWithName:@"post_agx_fs"];
+    postDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    ctx.post_rgba_pso = build_render_pso(&ctx, postDesc, &archive_dirty);
+
+    postDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    ctx.post_bgra_pso = build_render_pso(&ctx, postDesc, &archive_dirty);
+
+    MTLRenderPipelineDescriptor *flatDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    flatDesc.vertexFunction = [lib_flat newFunctionWithName:@"flat_vs"];
+    flatDesc.fragmentFunction = [lib_flat newFunctionWithName:@"flat_fs"];
+    flatDesc.colorAttachments[0].blendingEnabled = YES;
+    flatDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    flatDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    flatDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    flatDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    flatDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    ctx.flat_rgba_pso = build_render_pso(&ctx, flatDesc, &archive_dirty);
+    flatDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    ctx.flat_bgra_pso = build_render_pso(&ctx, flatDesc, &archive_dirty);
+    flatDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    ctx.flat_hdr_pso = build_render_pso(&ctx, flatDesc, &archive_dirty);
+
+    MTLRenderPipelineDescriptor *lampDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    lampDesc.vertexFunction = [lib_rich newFunctionWithName:@"lamp_vs"];
+    lampDesc.vertexDescriptor = vd;
+    lampDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    ctx.lamp_pso = build_render_pso(&ctx, lampDesc, &archive_dirty);
+    ctx.occlusion_pso = build_compute_pso(&ctx, lib_rich, @"occlusion_cs", &archive_dirty);
+    ctx.occlusion_blur_pso = build_compute_pso(&ctx, lib_rich, @"occlusion_blur_cs", &archive_dirty);
+
+    ctx.mega_cull_pso         = build_compute_pso(&ctx, lib_mega, @"mega_cull_cs", &archive_dirty);
+    ctx.megalights_restir_pso = build_compute_pso(&ctx, lib_mega, @"megalights_restir_cs", &archive_dirty);
+    ctx.xpbd_cloth_pso        = build_compute_pso(&ctx, lib_mega, @"xpbd_cloth_cs", &archive_dirty);
+    ctx.vsm_feedback_pso      = build_compute_pso(&ctx, lib_vsm,  @"vsm_feedback_cs", &archive_dirty);
+    ctx.rc_gtao_pso           = build_compute_pso(&ctx, lib_gi,   @"rc_gtao_cs", &archive_dirty);
+    ctx.rc_merge_pso          = build_compute_pso(&ctx, lib_gi,   @"rc_cascade_merge_cs", &archive_dirty);
+    ctx.rt_sdf_pso            = build_compute_pso(&ctx, lib_rt, @"rt_sdf_trace_cs", &archive_dirty);
+    ctx.particle_sim_pso      = build_compute_pso(&ctx, lib_part, @"particle_sim_cs", &archive_dirty);
+    ctx.ssr_trace_pso         = build_compute_pso(&ctx, lib_post, @"ssr_trace_cs", &archive_dirty);
+    ctx.bloom_down_pso        = build_compute_pso(&ctx, lib_post, @"bloom_downsample_cs", &archive_dirty);
+    ctx.bloom_up_pso          = build_compute_pso(&ctx, lib_post, @"bloom_upsample_cs", &archive_dirty);
+    ctx.hiz_down_pso          = build_compute_pso(&ctx, lib_hiz, @"hiz_downsample_cs", &archive_dirty);
+    ctx.build_indirect_pso    = build_compute_pso(&ctx, lib_util, @"build_indirect_args_cs", &archive_dirty);
+
+    ctx.nanite_cull_pso      = build_compute_pso(&ctx, lib_ncull, @"nanite_cull_cs", &archive_dirty);
+    ctx.pcg_scatter_pso      = build_compute_pso(&ctx, lib_pcg,   @"pcg_scatter_cs", &archive_dirty);
+    ctx.nanite_skin_pso      = build_compute_pso(&ctx, lib_ncull, @"nanite_skin_verts_cs", &archive_dirty);
+    ctx.nanite_sw_clear_pso  = build_compute_pso(&ctx, lib_nrast, @"nanite_sw_clear_cs", &archive_dirty);
+    ctx.nanite_sw_depth_pso  = build_compute_pso(&ctx, lib_nrast, @"nanite_sw_depth_cs", &archive_dirty);
+    ctx.nanite_sw_vis_pso    = build_compute_pso(&ctx, lib_nrast, @"nanite_sw_vis_cs", &archive_dirty);
+    ctx.nanite_vis_merge_pso = build_compute_pso(&ctx, lib_nrast, @"nanite_vis_merge_cs", &archive_dirty);
+    ctx.nanite_shade_pso     = build_compute_pso(&ctx, lib_nshd,  @"nanite_material_shade_cs", &archive_dirty);
+    ctx.nanite_tsr_pso       = build_compute_pso(&ctx, lib_ntsr,  @"nanite_tsr_resolve_cs", &archive_dirty);
+
+    // Non-indexed vertex-pull HW VisBuffer PSO (ZERO vertexDescriptor -> ZERO buffer(10) collision!)
+    MTLRenderPipelineDescriptor *hwVisDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    hwVisDesc.vertexFunction = [lib_nrast newFunctionWithName:@"nanite_hw_vis_vs"];
+    hwVisDesc.fragmentFunction = [lib_nrast newFunctionWithName:@"nanite_hw_vis_fs"];
+    hwVisDesc.colorAttachments[0].pixelFormat = MTLPixelFormatR32Uint;
+    hwVisDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    hwVisDesc.rasterSampleCount = 1;
+    ctx.nanite_hw_vis_pso = build_render_pso(&ctx, hwVisDesc, &archive_dirty);
+
+    const bool all_pipelines_ready = ctx.vsm_pso && ctx.depth_prepass_pso && ctx.sky_hdr_pso && ctx.mesh_hdr_pso
+        && ctx.sky_esports_rgba_pso && ctx.mesh_esports_rgba_pso
+        && ctx.sky_esports_bgra_pso && ctx.mesh_esports_bgra_pso
+        && ctx.sky_smooth_pso[0] && ctx.sky_smooth_pso[1] && ctx.mesh_smooth_pso[0] && ctx.mesh_smooth_pso[1]
+        && ctx.particle_hdr_pso && ctx.post_rgba_pso && ctx.post_bgra_pso
+        && ctx.mega_cull_pso && ctx.megalights_restir_pso && ctx.xpbd_cloth_pso
+        && ctx.vsm_feedback_pso && ctx.rc_gtao_pso && ctx.rc_merge_pso && ctx.rt_sdf_pso
+        && ctx.particle_sim_pso && ctx.ssr_trace_pso
+        && ctx.bloom_down_pso && ctx.bloom_up_pso && ctx.hiz_down_pso && ctx.build_indirect_pso
+        && ctx.nanite_cull_pso && ctx.pcg_scatter_pso && ctx.nanite_skin_pso
+        && ctx.nanite_hw_vis_pso && ctx.nanite_sw_clear_pso
+        && ctx.nanite_sw_depth_pso && ctx.nanite_sw_vis_pso && ctx.nanite_vis_merge_pso
+        && ctx.nanite_shade_pso && ctx.nanite_tsr_pso
+        && ctx.mesh_rich_pso && ctx.flat_hdr_pso && ctx.lamp_pso && ctx.occlusion_pso && ctx.occlusion_blur_pso;
+    if (!all_pipelines_ready) {
+        pora_gpu_error_set("a GPU pipeline from %s failed to build", shader_dir_c);
+        return NULL;
     }
 
     if (ctx.bin_archive && archive_dirty) {
-        [ctx.bin_archive serializeToURL:[NSURL fileURLWithPath:ctx.archive_path] error:nil];
+        // Written aside and moved into place, because another process of the same game may be reading the old file
+        NSString *fresh = [NSString stringWithFormat:@"%@.%d", ctx.archive_path, getpid()];
+        if ([ctx.bin_archive serializeToURL:[NSURL fileURLWithPath:fresh] error:nil]) rename(fresh.UTF8String, ctx.archive_path.UTF8String);
+        else unlink(fresh.UTF8String);
     }
+    if (ctx.archive_misses) unlink(ctx.archive_path.UTF8String); // the next start writes a complete one
     ctx.init_pso_compiles = (lib_compiles == 0u && archive_existed) ? 0u : lib_compiles;
 
     // 3. Depth stencil states + Linear clamp sampler + Hardware GPU timestamp counter set
@@ -1658,6 +1733,34 @@ static inline bool inst_is_skinned(const PoraDrawInstance *inst) {
 // =============================================================================
 // Full Wave 6 9-Pass GPU-Driven Frame Encoder (Zero Per-Frame Allocations!)
 // =============================================================================
+// Draws the flat shapes from `first` up to `end` over a picture. False when the GPU has no memory for them.
+static bool draw_flat_quads(PoraMetalCtx *ctx, id<MTLCommandBuffer> cb, PoraFrameRingSlot *slot, id<MTLTexture> target,
+                            id<MTLRenderPipelineState> pso, id<MTLTexture> depth, size_t first, size_t end) {
+    if (first >= end) return true;
+    size_t bytes = ctx->flat_quad_count * sizeof(PoraFlatQuadGpu);
+    if (!slot->flat_quads_buf || slot->flat_quads_buf.length < bytes) {
+        slot->flat_quads_buf = [ctx->device newBufferWithLength:bytes * 2u options:MTLResourceStorageModeShared];
+    }
+    if (!slot->flat_quads_buf || !ctx->flat_art_buf) return false;
+    memcpy(slot->flat_quads_buf.contents, ctx->flat_quads, bytes);
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    [enc setRenderPipelineState:pso];
+    [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
+    [enc setVertexBuffer:slot->flat_quads_buf offset:first * sizeof(PoraFlatQuadGpu) atIndex:1];
+    [enc setVertexBuffer:ctx->flat_art_buf offset:0 atIndex:2];
+    [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
+    [enc setFragmentBuffer:slot->flat_quads_buf offset:first * sizeof(PoraFlatQuadGpu) atIndex:1];
+    [enc setFragmentBuffer:ctx->flat_art_buf offset:0 atIndex:2];
+    [enc setFragmentTexture:depth atIndex:3];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:end - first];
+    [enc endEncoding];
+    return true;
+}
+
 static int encode_wave5_frame(
     PoraMetalCtx *ctx,
     id<MTLCommandBuffer> cb,
@@ -1688,7 +1791,7 @@ static int encode_wave5_frame(
     id<MTLBuffer> active_mbuf = use_uploaded_pool ? ctx->pool_mbuf : ctx->builtin_mbuf;
     const uint32_t active_v_count = use_uploaded_pool ? ctx->pool_vertex_count : ctx->builtin_vertex_count;
 
-    // 1. Zero-alloc stack bucketing of DrawInstances directly into FrameRing instance_buf (up to 64 meshes)
+    // 1. Zero-alloc stack bucketing of DrawInstances directly into FrameRing instance_buf (up to 256 meshes)
     size_t clamped_insts = (instances && instance_count > 0u)
         ? (instance_count > PORA_MAX_INSTANCES ? PORA_MAX_INSTANCES : instance_count) : 0u;
     uint32_t counts[PORA_MAX_MESH_SLOTS] = {0};
@@ -1748,6 +1851,11 @@ static int encode_wave5_frame(
         }
     }
     const bool is_esports = (quality_preset != 0u);
+    const bool is_smooth = (is_esports && (z_int & 8u) != 0u);
+    // The demo's fast preset has a small shadow map with only its hero and brutes; new games have the full one
+    const bool small_shadows = is_esports && !is_smooth;
+    // Rich lighting of new games: lamp shadows, dark corners and shine
+    const bool is_rich = is_smooth && (z_int & 16u) != 0u;
     if (rt_policy == PORA_RT_POLICY_AUTO && !is_esports) {
         const char *env_pol = getenv("PORA_RT_POLICY");
         if (env_pol && env_pol[0] != '\0') {
@@ -1808,7 +1916,7 @@ static int encode_wave5_frame(
     uint32_t rt_mode = PORA_RT_MODE_OFF;
     uint32_t active_blas_count = 0u;
     uint32_t active_tlas_instances = 0u;
-    if (ctx->full_pipeline_ready && !is_esports && rt_policy != PORA_RT_POLICY_OFF) {
+    if (!is_esports && rt_policy != PORA_RT_POLICY_OFF) {
         bool want_hw = (rt_policy == PORA_RT_POLICY_AUTO || rt_policy == PORA_RT_POLICY_FORCE_HW_RT);
         if (want_hw && ctx->hw_rt_supported && clamped_insts > 0u) {
             uint32_t bcnt = ensure_metal_rt_blas(ctx, cb, use_uploaded_pool, active_vbuf, active_ibuf, mesh_descs, mesh_count);
@@ -1825,14 +1933,13 @@ static int encode_wave5_frame(
                     for (uint32_t k = 0; k < counts[m] && ti < PORA_MAX_INSTANCES; k++) {
                         uint32_t inst_idx = offsets[m] + k;
                         const PoraDrawInstance *inst = &dst_insts[inst_idx];
-                        float yaw = inst->pos_yaw[3];
-                        float sy = sinf(yaw), cy = cosf(yaw);
+                        PoraTurn turn = pora_turn(inst->pos_yaw[3], inst->metal_emit_flash[3]);
                         float sx = inst->scale_mesh[0], sy_s = inst->scale_mesh[1], sz = inst->scale_mesh[2];
                         MTLAccelerationStructureInstanceDescriptor d;
                         memset(&d, 0, sizeof(d));
-                        d.transformationMatrix.columns[0] = MTLPackedFloat3Make(sx * cy, 0.0f, -sx * sy);
-                        d.transformationMatrix.columns[1] = MTLPackedFloat3Make(0.0f, sy_s, 0.0f);
-                        d.transformationMatrix.columns[2] = MTLPackedFloat3Make(sz * sy, 0.0f, sz * cy);
+                        d.transformationMatrix.columns[0] = MTLPackedFloat3Make(sx * turn.x[0], sx * turn.x[1], sx * turn.x[2]);
+                        d.transformationMatrix.columns[1] = MTLPackedFloat3Make(sy_s * turn.y[0], sy_s * turn.y[1], sy_s * turn.y[2]);
+                        d.transformationMatrix.columns[2] = MTLPackedFloat3Make(sz * turn.z[0], sz * turn.z[1], sz * turn.z[2]);
                         d.transformationMatrix.columns[3] = MTLPackedFloat3Make(inst->pos_yaw[0], inst->pos_yaw[1], inst->pos_yaw[2]);
                         d.options = MTLAccelerationStructureInstanceOptionOpaque;
                         d.mask = mask;
@@ -1868,7 +1975,7 @@ static int encode_wave5_frame(
         }
     }
 
-    const bool use_nanite = (ctx->full_pipeline_ready && ctx->nanite_pipeline_ready && !is_esports
+    const bool use_nanite = (!is_esports
         && ctx->nanite_cluster_count > 0u && ctx->nanite_tri_count > 0u
         && ctx->nanite_clusters_buf && ctx->nanite_packed_tris_buf);
     const bool use_pcg = (use_nanite && !is_esports && ctx->pcg_scatter_pso != nil);
@@ -1876,18 +1983,17 @@ static int encode_wave5_frame(
         && ctx->nb_svt_blocks_w > 0u && ctx->nb_svt_blocks_h > 0u && ctx->nb_svt_blocks_buf);
 
     uint32_t active_flags = 0u;
-    if (ctx->full_pipeline_ready) {
-        if (is_esports) {
-            // Single-pass in-tile AgX Direct PBR (PORA_FLAG_HDR_POST = 0 eliminates FP16 HDR store + fullscreen post pass!)
-            active_flags = PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM
-                         | PORA_FLAG_CLUSTER_INDIRECT | PORA_FLAG_GPU_SKINNING
-                         | PORA_FLAG_COMPETITIVE_ESPORTS;
-        } else {
-            active_flags = PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR
-                         | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST
-                         | PORA_FLAG_GPU_PARTICLES | PORA_FLAG_SSR
-                         | PORA_FLAG_CLUSTER_INDIRECT | PORA_FLAG_GPU_SKINNING;
-        }
+    if (is_esports) {
+        // Single-pass in-tile AgX Direct PBR (PORA_FLAG_HDR_POST = 0 eliminates FP16 HDR store + fullscreen post pass!)
+        active_flags = PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM
+                     | PORA_FLAG_CLUSTER_INDIRECT | PORA_FLAG_GPU_SKINNING
+                     | PORA_FLAG_COMPETITIVE_ESPORTS;
+        if (is_rich) active_flags |= PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST;
+    } else {
+        active_flags = PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR
+                     | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST
+                     | PORA_FLAG_GPU_PARTICLES | PORA_FLAG_SSR
+                     | PORA_FLAG_CLUSTER_INDIRECT | PORA_FLAG_GPU_SKINNING;
     }
     if (ctx->svt_uploaded) active_flags |= PORA_FLAG_SVT_ATLAS;
     if (!is_esports && ctx->svt_normal_uploaded) active_flags |= PORA_FLAG_SVT_NORMAL;
@@ -1903,7 +2009,7 @@ static int encode_wave5_frame(
     u_gpu.svt_params[3] = (float)active_flags;
     u_gpu.viewport_counts[0] = (float)ts->width;
     u_gpu.viewport_counts[1] = (float)ts->height;
-    if (is_esports) u_gpu.gi_vsm_params[0] = (float)PORA_VSM_ESPORTS_DIM;
+    if (small_shadows) u_gpu.gi_vsm_params[0] = (float)PORA_VSM_ESPORTS_DIM;
     u_gpu.reserved0[3] = (float)((mesh_count & 0xFFu) | ((eff_sdf_cnt & 0xFFu) << 8u) | ((refl_q_in & 0xFFu) << 16u));
     if (out_active_flags) *out_active_flags = active_flags;
     slot->last_rt_mode = rt_mode;
@@ -1940,39 +2046,6 @@ static int encode_wave5_frame(
         };
     }
 
-    if (!ctx->full_pipeline_ready) {
-        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = final_out_tex;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.04, 0.05, 0.09, 1.0);
-        rpd.depthAttachment.texture = ts->scene_depth_tex;
-        rpd.depthAttachment.loadAction = MTLLoadActionClear;
-        rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
-        rpd.depthAttachment.clearDepth = 1.0;
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-        [enc setRenderPipelineState:ctx->fallback_sky_pso];
-        [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [enc setRenderPipelineState:ctx->fallback_mesh_pso];
-        [enc setDepthStencilState:ctx->depth_write_state];
-        [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
-        [enc setVertexBuffer:active_vbuf offset:0 atIndex:10];
-        [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
-        for (uint32_t m = 0; m < mesh_count; m++) {
-            if (counts[m] == 0u) continue;
-            [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                            indexCount:mesh_descs[m].index_count
-                             indexType:MTLIndexTypeUInt32
-                           indexBuffer:active_ibuf
-                     indexBufferOffset:(NSUInteger)mesh_descs[m].first_index * sizeof(uint32_t)
-                         instanceCount:counts[m]];
-        }
-        [enc endEncoding];
-        return 0;
-    }
-
     // 4. Static VSM hash + Pass 0 (Wave 8 GPU Nanite Continuous Cut + Pre-Skin OR Legacy MegaCull)
     uint64_t static_vsm_hash = 14695981039346656037ull;
     static_vsm_hash = fnv1a_bytes(static_vsm_hash, &u_gpu.sun_vp_col0, sizeof(pora_f32x4) * 4u);
@@ -1984,7 +2057,10 @@ static int encode_wave5_frame(
         static_vsm_hash = fnv1a_bytes(static_vsm_hash, &m, sizeof(m));
         static_vsm_hash = fnv1a_bytes(static_vsm_hash, &counts[m], sizeof(counts[m]));
         for (uint32_t k = 0; k < counts[m]; k++) {
-            static_vsm_hash = fnv1a_bytes(static_vsm_hash, &dst_insts[offsets[m] + k].pos_yaw, sizeof(pora_f32x4) * 2u);
+            const PoraDrawInstance *inst = &dst_insts[offsets[m] + k];
+            float tilt = fminf(inst->metal_emit_flash[3], 0.0f);
+            static_vsm_hash = fnv1a_bytes(static_vsm_hash, &inst->pos_yaw, sizeof(pora_f32x4) * 2u);
+            static_vsm_hash = fnv1a_bytes(static_vsm_hash, &tilt, sizeof(tilt));
         }
     }
 
@@ -2022,6 +2098,7 @@ static int encode_wave5_frame(
                 for (size_t i = copy_n; i < clamped_insts; i++) {
                     n_prev_dst[i].prev_pos_yaw = instances[i].pos_yaw;
                     n_prev_dst[i].prev_scale_pad = instances[i].scale_mesh;
+                    n_prev_dst[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
                 }
             } else if (ctx->has_auto_prev && ctx->auto_prev_inst_count == (uint32_t)clamped_insts) {
                 memcpy(n_prev_dst, ctx->auto_prev_insts, clamped_insts * sizeof(PoraNanitePrevInstanceGpu));
@@ -2029,11 +2106,13 @@ static int encode_wave5_frame(
                 for (size_t i = 0; i < clamped_insts; i++) {
                     n_prev_dst[i].prev_pos_yaw = instances[i].pos_yaw;
                     n_prev_dst[i].prev_scale_pad = instances[i].scale_mesh;
+                    n_prev_dst[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
                 }
             }
             for (size_t i = 0; i < clamped_insts; i++) {
                 ctx->auto_prev_insts[i].prev_pos_yaw = instances[i].pos_yaw;
                 ctx->auto_prev_insts[i].prev_scale_pad = instances[i].scale_mesh;
+                ctx->auto_prev_insts[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
             }
             ctx->auto_prev_inst_count = (uint32_t)clamped_insts;
             ctx->has_auto_prev = true;
@@ -2186,8 +2265,7 @@ static int encode_wave5_frame(
             for (uint32_t k = 0; k < counts[m]; k++) {
                 const PoraDrawInstance *inst = &dst_insts[offsets[m] + k];
                 const bool skinned = inst_is_skinned(inst);
-                float yaw = inst->pos_yaw[3];
-                float sy = sinf(yaw), cy = cosf(yaw);
+                PoraTurn turn = pora_turn(inst->pos_yaw[3], inst->metal_emit_flash[3]);
                 float sx = inst->scale_mesh[0], sy_s = inst->scale_mesh[1], sz = inst->scale_mesh[2];
                 float max_s = fmaxf(fabsf(sx), fmaxf(fabsf(sy_s), fabsf(sz)));
                 if (max_s < 1e-3f) max_s = 1.0f;
@@ -2200,24 +2278,25 @@ static int encode_wave5_frame(
                     if (w_cnt < PORA_MAX_INDIRECT_CMDS) {
                         PoraMeshletClusterGpu lc = pool_clusters[pcid];
                         float bx = lc.bound_sphere[0] * sx, by = lc.bound_sphere[1] * sy_s, bz = lc.bound_sphere[2] * sz;
-                        float wx = bx * cy + bz * sy + inst->pos_yaw[0];
-                        float wy = by + inst->pos_yaw[1];
-                        float wz = -bx * sy + bz * cy + inst->pos_yaw[2];
+                        float wx = pora_turned(&turn, 0, bx, by, bz) + inst->pos_yaw[0];
+                        float wy = pora_turned(&turn, 1, bx, by, bz) + inst->pos_yaw[1];
+                        float wz = pora_turned(&turn, 2, bx, by, bz) + inst->pos_yaw[2];
                         float wr = fmaxf(lc.bound_sphere[3] * max_s, 0.05f);
                         if (skinned) wr *= 1.35f;
 
                         float px = lc.lod_parent_sphere[0] * sx, py = lc.lod_parent_sphere[1] * sy_s, pz = lc.lod_parent_sphere[2] * sz;
-                        float wpx = px * cy + pz * sy + inst->pos_yaw[0];
-                        float wpy = py + inst->pos_yaw[1];
-                        float wpz = -px * sy + pz * cy + inst->pos_yaw[2];
+                        float wpx = pora_turned(&turn, 0, px, py, pz) + inst->pos_yaw[0];
+                        float wpy = pora_turned(&turn, 1, px, py, pz) + inst->pos_yaw[1];
+                        float wpz = pora_turned(&turn, 2, px, py, pz) + inst->pos_yaw[2];
 
                         float ax = lc.cone_axis_cutoff[0] / fmaxf(fabsf(sx), 1e-3f);
                         float ay = lc.cone_axis_cutoff[1] / fmaxf(fabsf(sy_s), 1e-3f);
                         float az = lc.cone_axis_cutoff[2] / fmaxf(fabsf(sz), 1e-3f);
                         float alen = sqrtf(ax * ax + ay * ay + az * az);
                         if (alen > 1e-4f) { ax /= alen; ay /= alen; az /= alen; }
-                        float wax = ax * cy + az * sy;
-                        float waz = -ax * sy + az * cy;
+                        float wax = pora_turned(&turn, 0, ax, ay, az);
+                        float way = pora_turned(&turn, 1, ax, ay, az);
+                        float waz = pora_turned(&turn, 2, ax, ay, az);
                         float c_cutoff = (skinned || extreme_aniso) ? 1.0f : fminf(1.0f, lc.cone_axis_cutoff[3] + aniso_pad);
 
                         uint32_t packed = (uint32_t)fmaxf(0.0f, floorf(lc.index_lod_err[2] + 0.5f));
@@ -2228,7 +2307,7 @@ static int encode_wave5_frame(
 
                         w_clusters[w_cnt] = (PoraMeshletClusterGpu){
                             .bound_sphere = {wx, wy, wz, wr},
-                            .cone_axis_cutoff = {wax, ay, waz, c_cutoff},
+                            .cone_axis_cutoff = {wax, way, waz, c_cutoff},
                             .lod_parent_sphere = {wpx, wpy, wpz, lc.lod_parent_sphere[3] * max_s},
                             .index_lod_err = {lc.index_lod_err[0], lc.index_lod_err[1], new_packed, lc.index_lod_err[3] * max_s},
                         };
@@ -2319,17 +2398,61 @@ static int encode_wave5_frame(
     // =========================================================================
     // PASS 1: Static-vs-Dynamic Cached VSM (2048x2048 UltraAAA; lean 1024x1024 static+hero/brute in CompetitiveEsports!)
     // =========================================================================
-    id<MTLTexture> active_vsm_tex = is_esports ? ctx->vsm_esports_depth_tex : ctx->vsm_depth_tex;
+    id<MTLTexture> active_vsm_tex = small_shadows ? ctx->vsm_esports_depth_tex : ctx->vsm_depth_tex;
+    if (is_rich) {
+        if (!ctx->rich_shadow_tex) {
+            MTLTextureDescriptor *rs = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                width:PORA_VSM_DIM height:PORA_VSM_DIM + PORA_LAMP_ROWS * PORA_LAMP_TILE_PX mipmapped:NO];
+            rs.storageMode = MTLStorageModePrivate;
+            rs.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            ctx->rich_shadow_tex = [ctx->device newTextureWithDescriptor:rs];
+            if (!ctx->rich_shadow_tex) return -8;
+        }
+        active_vsm_tex = ctx->rich_shadow_tex;
+        size_t bytes = ctx->lamp_inst_count * sizeof(PoraDrawInstance);
+        if (bytes > 0u && (!slot->lamp_inst_buf || slot->lamp_inst_buf.length < bytes)) {
+            slot->lamp_inst_buf = [ctx->device newBufferWithLength:bytes * 2u options:MTLResourceStorageModeShared];
+            if (!slot->lamp_inst_buf) return -8;
+        }
+        if (bytes > 0u) memcpy(slot->lamp_inst_buf.contents, ctx->lamp_insts, bytes);
+
+        MTLRenderPassDescriptor *lamp_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        lamp_rpd.depthAttachment.texture = active_vsm_tex;
+        lamp_rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        lamp_rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        lamp_rpd.depthAttachment.clearDepth = 1.0;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:lamp_rpd];
+        [enc setRenderPipelineState:ctx->lamp_pso];
+        [enc setDepthStencilState:ctx->depth_write_state];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [enc setVertexBuffer:slot->light_buf offset:0 atIndex:2];
+        [enc setVertexBuffer:active_vbuf offset:0 atIndex:10];
+        [enc setVertexBuffer:skin_w_buf offset:0 atIndex:11];
+        [enc setVertexBuffer:bone_p_buf offset:0 atIndex:12];
+        for (size_t i = 0; i < ctx->lamp_draw_count; i++) {
+            PoraLampDrawGpu d = ctx->lamp_draws[i];
+            if (d.mesh >= mesh_count) continue;
+            if (i == 0u || ctx->lamp_draws[i - 1u].tile != d.tile) {
+                [enc setViewport:(MTLViewport){(double)(d.tile % PORA_LAMP_COLS) * PORA_LAMP_TILE_PX, PORA_VSM_DIM + (double)(d.tile / PORA_LAMP_COLS) * PORA_LAMP_TILE_PX,
+                                               PORA_LAMP_TILE_PX, PORA_LAMP_TILE_PX, 0.0, 1.0}];
+            }
+            [enc setVertexBuffer:slot->lamp_inst_buf offset:(NSUInteger)d.first * sizeof(PoraDrawInstance) atIndex:1];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:mesh_descs[d.mesh].index_count indexType:MTLIndexTypeUInt32
+                           indexBuffer:active_ibuf indexBufferOffset:(NSUInteger)mesh_descs[d.mesh].first_index * sizeof(uint32_t) instanceCount:d.count];
+        }
+        [enc endEncoding];
+    }
     {
-        id<MTLTexture> vsm_static_tex = is_esports ? ctx->vsm_esports_static_tex : ctx->vsm_static_depth_tex;
-        uint32_t vsm_dim = is_esports ? PORA_VSM_ESPORTS_DIM : PORA_VSM_DIM;
-        bool static_dirty = is_esports
+        id<MTLTexture> vsm_static_tex = small_shadows ? ctx->vsm_esports_static_tex : ctx->vsm_static_depth_tex;
+        uint32_t vsm_dim = small_shadows ? PORA_VSM_ESPORTS_DIM : PORA_VSM_DIM;
+        bool static_dirty = small_shadows
             ? (!ctx->has_cached_esports_vsm || static_vsm_hash != ctx->cached_esports_vsm_hash)
             : (!ctx->has_cached_vsm || static_vsm_hash != ctx->cached_vsm_hash);
         slot->vsm_was_cached = !static_dirty;
         slot->sampled_pass_mask |= (1u << 1u);
         bool has_dynamic = false;
-        if (!is_esports) {
+        if (!small_shadows) {
             for (uint32_t m = 0; m < mesh_count; m++) {
                 if (counts[m] > 0u && !is_vsm_skip_mesh_id(m) && (is_dynamic_mesh_id(m) || mesh_has_skinned[m])) {
                     has_dynamic = true; break;
@@ -2368,7 +2491,7 @@ static int encode_wave5_frame(
                       indirectBufferOffset:(NSUInteger)m * sizeof(MTLDrawIndexedPrimitivesIndirectArguments)];
             }
             [enc endEncoding];
-            if (is_esports) {
+            if (small_shadows) {
                 ctx->cached_esports_vsm_hash = static_vsm_hash;
                 ctx->has_cached_esports_vsm = true;
             } else {
@@ -2377,7 +2500,7 @@ static int encode_wave5_frame(
             }
         }
 
-        if (is_esports && !has_dynamic) {
+        if (small_shadows && !has_dynamic) {
             active_vsm_tex = vsm_static_tex;
             if (!static_dirty) slot->sampled_pass_mask &= ~(1u << 1u);
         } else {
@@ -2399,6 +2522,8 @@ static int encode_wave5_frame(
                 attach_render_ts(ctx, dv_rpd, slot, static_dirty ? MTLCounterDontSample : 2, 3);
 
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:dv_rpd];
+                // Below it are the lamps
+                [enc setViewport:(MTLViewport){0.0, 0.0, vsm_dim, vsm_dim, 0.0, 1.0}];
                 if (has_dynamic) {
                     [enc setRenderPipelineState:ctx->vsm_pso];
                     [enc setDepthStencilState:ctx->depth_write_state];
@@ -2413,7 +2538,7 @@ static int encode_wave5_frame(
                     [enc setVertexBuffer:slot->vsm_page_flags_buf offset:0 atIndex:4];
                     for (uint32_t m = 0; m < mesh_count; m++) {
                         if (counts[m] == 0u || is_vsm_skip_mesh_id(m)) continue;
-                        if (is_esports) {
+                        if (small_shadows) {
                             if (m != 4u && m != 5u && (m < 12u || m > 15u)) continue;
                         } else if (!is_dynamic_mesh_id(m) && !mesh_has_skinned[m]) {
                             continue;
@@ -2540,7 +2665,7 @@ static int encode_wave5_frame(
             [ce dispatchThreadgroups:MTLSizeMake(fb_x, fb_y, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce endEncoding];
         }
-    } else if (!is_esports) {
+    } else if (!is_esports || is_rich) {
         slot->sampled_pass_mask |= (1u << 2u);
         MTLRenderPassDescriptor *dp_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         dp_rpd.depthAttachment.texture = ts->scene_depth_tex;
@@ -2586,6 +2711,19 @@ static int encode_wave5_frame(
         MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
         attach_compute_ts(ctx, cpd, slot, MTLCounterDontSample, 5);
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
+        if (is_rich) {
+            // How open the surroundings of each point are, then without its 4x4 pattern
+            id<MTLTexture> steps[2][2] = {{ts->gi_ao_raw_tex, ctx->fallback_black_tex}, {ts->gi_ao_merged_tex, ts->gi_ao_raw_tex}};
+            for (uint32_t k = 0; k < 2u; k++) {
+                [ce setComputePipelineState:(k == 0u ? ctx->occlusion_pso : ctx->occlusion_blur_pso)];
+                [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+                [ce setTexture:steps[k][0] atIndex:0];
+                [ce setTexture:active_depth_tex atIndex:3];
+                [ce setTexture:steps[k][1] atIndex:4];
+                [ce dispatchThreadgroups:MTLSizeMake((ts->gi_ao_raw_tex.width + 7u) / 8u, (ts->gi_ao_raw_tex.height + 7u) / 8u, 1)
+                   threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            }
+        } else {
         [ce setComputePipelineState:ctx->hiz_down_pso];
         [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
         [ce setTexture:active_depth_tex atIndex:1];
@@ -2604,6 +2742,7 @@ static int encode_wave5_frame(
         NSUInteger fb_x = (((ts->width + 3u) / 4u) + 7u) / 8u;
         NSUInteger fb_y = (((ts->height + 3u) / 4u) + 7u) / 8u;
         [ce dispatchThreadgroups:MTLSizeMake(fb_x, fb_y, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        }
         [ce endEncoding];
     }
 
@@ -2771,7 +2910,28 @@ static int encode_wave5_frame(
     } else {
         slot->sampled_pass_mask |= (1u << 5u);
         MTLRenderPassDescriptor *hdr_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        if (is_esports) {
+        if (is_smooth && !is_rich) {
+            if (!ts->smooth_msaa_tex || ts->smooth_msaa_tex.pixelFormat != final_out_tex.pixelFormat) {
+                MTLTextureDescriptor *sm = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:final_out_tex.pixelFormat width:ts->width height:ts->height mipmapped:NO];
+                sm.textureType = MTLTextureType2DMultisample;
+                sm.sampleCount = 4;
+                sm.storageMode = MTLStorageModeMemoryless;
+                sm.usage = MTLTextureUsageRenderTarget;
+                ts->smooth_msaa_tex = [ctx->device newTextureWithDescriptor:sm];
+            }
+            hdr_rpd.colorAttachments[0].texture = ts->smooth_msaa_tex;
+            hdr_rpd.colorAttachments[0].resolveTexture = final_out_tex;
+            hdr_rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            hdr_rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+            hdr_rpd.depthAttachment.texture = ts->depth_msaa_tex;
+            hdr_rpd.depthAttachment.loadAction = MTLLoadActionClear;
+            hdr_rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+            if (ctx->flat_effect_count > 0u) {
+                hdr_rpd.depthAttachment.resolveTexture = ts->scene_depth_tex;
+                hdr_rpd.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+            }
+            hdr_rpd.depthAttachment.clearDepth = 1.0;
+        } else if (is_esports && !is_rich) {
             hdr_rpd.colorAttachments[0].texture = final_out_tex;
             hdr_rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             hdr_rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2802,7 +2962,7 @@ static int encode_wave5_frame(
         [enc setVertexBuffer:bone_p_buf offset:0 atIndex:12];
         [enc setVertexTexture:active_vsm_tex atIndex:3];
         [enc setVertexSamplerState:ctx->linear_clamp_sampler atIndex:4];
-        [enc setVertexTexture:(!is_esports ? ts->gi_ao_merged_tex : ctx->fallback_black_tex) atIndex:5];
+        [enc setVertexTexture:(!is_esports || is_rich ? ts->gi_ao_merged_tex : ctx->fallback_black_tex) atIndex:5];
         [enc setVertexTexture:ctx->svt_atlas_tex atIndex:6];
         [enc setVertexTexture:ctx->svt_indirection_tex atIndex:7];
         [enc setVertexTexture:ctx->svt_normal_tex atIndex:9];
@@ -2816,16 +2976,16 @@ static int encode_wave5_frame(
         [enc setFragmentBuffer:bone_p_buf offset:0 atIndex:12];
         [enc setFragmentTexture:active_vsm_tex atIndex:3];
         [enc setFragmentSamplerState:ctx->linear_clamp_sampler atIndex:4];
-        [enc setFragmentTexture:(!is_esports ? ts->gi_ao_merged_tex : ctx->fallback_black_tex) atIndex:5];
+        [enc setFragmentTexture:(!is_esports || is_rich ? ts->gi_ao_merged_tex : ctx->fallback_black_tex) atIndex:5];
         [enc setFragmentTexture:ctx->svt_atlas_tex atIndex:6];
         [enc setFragmentTexture:ctx->svt_indirection_tex atIndex:7];
         [enc setFragmentTexture:ctx->svt_normal_tex atIndex:9];
         [enc setFragmentTexture:rt_bind_tex atIndex:10];
 
-        id<MTLRenderPipelineState> sky_pso_cur = is_esports
+        id<MTLRenderPipelineState> sky_pso_cur = is_rich ? ctx->sky_hdr_pso : is_smooth ? ctx->sky_smooth_pso[is_bgra ? 1 : 0] : is_esports
             ? (is_bgra ? ctx->sky_esports_bgra_pso : ctx->sky_esports_rgba_pso)
             : ctx->sky_hdr_pso;
-        id<MTLRenderPipelineState> mesh_pso_cur = is_esports
+        id<MTLRenderPipelineState> mesh_pso_cur = is_rich ? ctx->mesh_rich_pso : is_smooth ? ctx->mesh_smooth_pso[is_bgra ? 1 : 0] : is_esports
             ? (is_bgra ? ctx->mesh_esports_bgra_pso : ctx->mesh_esports_rgba_pso)
             : ctx->mesh_hdr_pso;
 
@@ -2957,13 +3117,16 @@ static int encode_wave5_frame(
     // =========================================================================
     // PASS 6: Half-Res Hi-Z SSR + 5-Mip Dual-Kawase Bloom (Skipped in CompetitiveEsports!) + AgX + RCAS
     // =========================================================================
-    const bool run_post_compute = (!is_esports && diag_mode <= 0.5f);
+    // The effects of rich lighting go into the bright picture, so flames shine over their edges
+    if (is_rich && !draw_flat_quads(ctx, cb, slot, cur_hdr_tex, ctx->flat_hdr_pso, active_depth_tex, 0u, ctx->flat_effect_count)) return -8;
+    const bool run_post_compute = ((!is_esports || is_rich) && diag_mode <= 0.5f);
     if (run_post_compute) {
         MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
         attach_compute_ts(ctx, cpd, slot, 14, MTLCounterDontSample);
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
 
         // 6.0: Half-Res Hi-Z SSR puddle & ceramite reflections -> ts->ssr_tex
+        if (!is_rich) {
         [ce setComputePipelineState:ctx->ssr_trace_pso];
         [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
         [ce setTexture:cur_hdr_tex atIndex:1];
@@ -2975,6 +3138,7 @@ static int encode_wave5_frame(
         [ce setTexture:ts->ssr_tex atIndex:0];
         [ce dispatchThreadgroups:MTLSizeMake((ts->ssr_tex.width + 7u) / 8u, (ts->ssr_tex.height + 7u) / 8u, 1)
            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        }
 
         // 6A: 5-Mip Dual-Kawase Downsample (Karis firefly filter on Mip 0)
         [ce setComputePipelineState:ctx->bloom_down_pso];
@@ -3014,7 +3178,7 @@ static int encode_wave5_frame(
     }
 
     // 6C: Final Fullscreen Composite (UltraAAA + Nanite CompetitiveEsports RCAS+AgX; Legacy CompetitiveEsports writes AgX directly in Pass 5!)
-    if (!is_esports || use_nanite) {
+    if (!is_esports || use_nanite || is_rich) {
         slot->sampled_pass_mask |= (1u << 7u);
         MTLRenderPassDescriptor *post_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         post_rpd.colorAttachments[0].texture = final_out_tex;
@@ -3024,7 +3188,7 @@ static int encode_wave5_frame(
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:post_rpd];
         [enc setRenderPipelineState:(is_bgra ? ctx->post_bgra_pso : ctx->post_rgba_pso)];
-        id<MTLTexture> ssr_bind = run_post_compute ? ts->ssr_tex : ctx->fallback_black_tex;
+        id<MTLTexture> ssr_bind = (run_post_compute && !is_rich) ? ts->ssr_tex : ctx->fallback_black_tex;
         id<MTLTexture> bloom_bind = run_post_compute ? ts->bloom_up[0] : ctx->fallback_black_tex;
         id<MTLTexture> post_hdr_src = (use_nanite && is_esports) ? ts->nanite_hdr_raw_tex : cur_hdr_tex;
 
@@ -3048,6 +3212,10 @@ static int encode_wave5_frame(
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
     }
+
+    // 7: Sprites, panels and text; without rich lighting also the effects
+    size_t effects_done = is_rich ? ctx->flat_effect_count : 0u;
+    if (!draw_flat_quads(ctx, cb, slot, final_out_tex, is_bgra ? ctx->flat_bgra_pso : ctx->flat_rgba_pso, active_depth_tex, effects_done, ctx->flat_quad_count)) return -8;
 
     ts->hdr_slot = 1u - ts->hdr_slot;
     ts->has_prev_frame = true;
@@ -3413,6 +3581,70 @@ int32_t pora_metal_upload_sdf_occluders(
     }
 }
 
+int32_t pora_metal_set_flat_layer(const PoraFlatQuadGpu *quads, size_t quad_count, const uint32_t *art, size_t art_count) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if ((quad_count > 0u && !quads) || (art_count > 0u && !art)) return -1;
+        size_t effects = 0u;
+        // The shader reads the art without checks of its own
+        for (size_t i = 0; i < quad_count; i++) {
+            if ((quads[i].mirrored & 2u) != 0u) { // no art, see `flat_layer.slang`
+                if (effects != i) return -4; // they must come first
+                effects++;
+                continue;
+            }
+            if ((uint64_t)quads[i].art_first + (uint64_t)quads[i].art_w * quads[i].art_h > art_count) return -2;
+        }
+        if (quad_count > ctx->flat_quad_cap) {
+            PoraFlatQuadGpu *grown = realloc(ctx->flat_quads, quad_count * 2u * sizeof(PoraFlatQuadGpu));
+            if (!grown) return -3;
+            ctx->flat_quads = grown;
+            ctx->flat_quad_cap = quad_count * 2u;
+        }
+        if (quad_count > 0u) memcpy(ctx->flat_quads, quads, quad_count * sizeof(PoraFlatQuadGpu));
+        ctx->flat_quad_count = quad_count;
+        ctx->flat_effect_count = effects;
+        // Frames in flight keep the buffer they were given
+        if (art_count != ctx->flat_art_count || !ctx->flat_art_buf) {
+            size_t bytes = art_count * sizeof(uint32_t);
+            ctx->flat_art_buf = [ctx->device newBufferWithLength:(bytes > 0u ? bytes : 16u) options:MTLResourceStorageModeShared];
+            if (!ctx->flat_art_buf) return -3;
+            if (bytes > 0u) memcpy(ctx->flat_art_buf.contents, art, bytes);
+            ctx->flat_art_count = art_count;
+        }
+        return 0;
+    }
+}
+
+int32_t pora_metal_set_lamp_shadows(const PoraLampDrawGpu *draws, size_t draw_count, const PoraDrawInstance *instances, size_t instance_count) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if ((draw_count > 0u && !draws) || (instance_count > 0u && !instances)) return -1;
+        for (size_t i = 0; i < draw_count; i++) {
+            if (draws[i].tile >= PORA_LAMP_TILES || (uint64_t)draws[i].first + draws[i].count > instance_count) return -2;
+        }
+        if (draw_count > ctx->lamp_draw_cap) {
+            PoraLampDrawGpu *grown = realloc(ctx->lamp_draws, draw_count * 2u * sizeof(*grown));
+            if (!grown) return -3;
+            ctx->lamp_draws = grown;
+            ctx->lamp_draw_cap = draw_count * 2u;
+        }
+        if (instance_count > ctx->lamp_inst_cap) {
+            PoraDrawInstance *grown = realloc(ctx->lamp_insts, instance_count * 2u * sizeof(*grown));
+            if (!grown) return -3;
+            ctx->lamp_insts = grown;
+            ctx->lamp_inst_cap = instance_count * 2u;
+        }
+        if (draw_count > 0u) memcpy(ctx->lamp_draws, draws, draw_count * sizeof(*draws));
+        if (instance_count > 0u) memcpy(ctx->lamp_insts, instances, instance_count * sizeof(*instances));
+        ctx->lamp_draw_count = draw_count;
+        ctx->lamp_inst_count = instance_count;
+        return 0;
+    }
+}
+
 int32_t pora_metal_upload_nanite_dag(
     const PoraNaniteClusterGpu *clusters,
     size_t cluster_count,
@@ -3539,7 +3771,6 @@ int32_t pora_metal_verify_gpu_cloth(uint32_t steps) {
     @autoreleasepool {
         PoraMetalCtx *ctx = get_ctx();
         if (!ctx) return -99;
-        if (!ctx->full_pipeline_ready || !ctx->xpbd_cloth_pso) return -2;
         uint32_t n_steps = steps > 0u ? (steps > 60u ? 60u : steps) : 6u;
 
         id<MTLBuffer> test_cloth = [ctx->device newBufferWithLength:PORA_GPU_CLOTH_VERTS * sizeof(PoraClothParticleGpu) options:MTLResourceStorageModeShared];
@@ -3641,6 +3872,7 @@ int32_t pora_metal_render_png(
                                             mipmapLevel:0];
 
             png_rc = save_rgba_png(pixels, width, height, out_path);
+            if (png_rc != 0) { pora_gpu_error_clear(); pora_gpu_error_set("cannot write image: %s", out_path); }
             free(pixels);
         }
 
@@ -3723,14 +3955,23 @@ int32_t pora_metal_render_png(
 @implementation PoraMetalWindowBox {
 @public
     bool keys[256];
+    bool tapped[256]; // pressed since the last poll, even if already released
     bool mouseDownL;
     bool mouseDownR;
+    bool mouseTappedL;
+    bool mouseTappedR;
+    bool wantsPointer; // the game asked for mouse look
+    bool hasPointer;   // the pointer is hidden and held right now
     uint32_t pendingRpgCmdOp;
     uint32_t pendingRpgCmdArg;
     uint32_t activeLocationToggle;
     PoraTargetSet targets;
     dispatch_semaphore_t in_flight_sem;
     _Atomic uint64_t last_gpu_us;
+    CFTimeInterval gpu_busy_until; // touched only by completion handlers, which run one at a time in commit order
+    bool present;
+    bool paced;
+    id<MTLTexture> unshown; // the frame's target when it is not presented
 }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
@@ -3738,7 +3979,7 @@ int32_t pora_metal_render_png(
 }
 @end
 
-uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app) {
+uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app, uint32_t present) {
     @autoreleasepool {
         PoraMetalCtx *ctx = get_ctx();
         if (!ctx) return 0;
@@ -3775,8 +4016,12 @@ uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title,
         box.view = view;
         box->in_flight_sem = dispatch_semaphore_create(PORA_FRAME_RING_SLOTS);
         atomic_init(&box->last_gpu_us, 0ull);
+        box->gpu_busy_until = 0.0;
+        box->present = present != 0u;
+        box->paced = present == 2u; // `FrameOutput` in metal.blood
         [win setDelegate:box];
         [win setContentView:view];
+        [win setAcceptsMouseMovedEvents:YES];
         [win center];
         if (activate_app) {
             [win makeKeyAndOrderFront:nil];
@@ -3789,6 +4034,36 @@ uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title,
     }
 }
 
+static void update_pointer_capture(PoraMetalWindowBox *box) {
+    bool hold = box->wantsPointer && box.window.isKeyWindow && NSApp.isActive;
+    if (hold == box->hasPointer) return;
+    box->hasPointer = hold;
+    CGAssociateMouseAndMouseCursorPosition(!hold);
+    if (hold) [NSCursor hide]; else [NSCursor unhide];
+}
+
+void pora_metal_win_capture_pointer(uint64_t win_handle, uint32_t capture) {
+    if (win_handle == 0) return;
+    PoraMetalWindowBox *box = (__bridge PoraMetalWindowBox *)(void *)(uintptr_t)win_handle;
+    box->wantsPointer = capture != 0u;
+    update_pointer_capture(box);
+}
+
+static void read_gamepad(PoraWindowInput *out) {
+    GCExtendedGamepad *pad = nil;
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad) { pad = c.extendedGamepad; break; }
+    if (!pad) return;
+    GCControllerButtonInput *buttons[13] = {
+        pad.buttonA, pad.buttonB, pad.buttonX, pad.buttonY, pad.dpad.up, pad.dpad.down, pad.dpad.left, pad.dpad.right,
+        pad.leftShoulder, pad.rightShoulder, pad.leftTrigger, pad.rightTrigger, pad.buttonMenu,
+    };
+    for (uint32_t i = 0; i < 13u; i++) if (buttons[i].isPressed) out->pad_buttons |= 1u << i;
+    out->pad_sticks[0] = pad.leftThumbstick.xAxis.value;
+    out->pad_sticks[1] = pad.leftThumbstick.yAxis.value;
+    out->pad_sticks[2] = pad.rightThumbstick.xAxis.value;
+    out->pad_sticks[3] = pad.rightThumbstick.yAxis.value;
+}
+
 int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
     @autoreleasepool {
         if (!out_input) return -1;
@@ -3799,6 +4074,7 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
         }
         PoraMetalWindowBox *box = (__bridge PoraMetalWindowBox *)(void *)(uintptr_t)win_handle;
 
+        float mouse_dx = 0.0f, mouse_dy = 0.0f;
         NSEvent *ev = nil;
         while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                         untilDate:[NSDate distantPast]
@@ -3806,7 +4082,7 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
                                           dequeue:YES]) != nil) {
             if (ev.type == NSEventTypeKeyDown) {
                 uint16_t kc = ev.keyCode;
-                if (kc < 256) box->keys[kc] = true;
+                if (kc < 256) { box->keys[kc] = true; box->tapped[kc] = true; }
                 if (kc == 53) box.quitRequested = YES;
                 else if (kc == 18) box.diagMode = 0;
                 else if (kc == 19) box.diagMode = 1;
@@ -3835,18 +4111,36 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
                 if (kc < 256) box->keys[kc] = false;
                 continue;
             }
+            if (ev.type == NSEventTypeFlagsChanged) { // Shift and Control send no key events
+                box->keys[56] = (ev.modifierFlags & NSEventModifierFlagShift) != 0;
+                box->keys[59] = (ev.modifierFlags & NSEventModifierFlagControl) != 0;
+                box->tapped[56] |= box->keys[56];
+                box->tapped[59] |= box->keys[59];
+            }
+            if (ev.type == NSEventTypeMouseMoved || ev.type == NSEventTypeLeftMouseDragged || ev.type == NSEventTypeRightMouseDragged) {
+                mouse_dx += (float)ev.deltaX;
+                mouse_dy += (float)ev.deltaY;
+            }
             if (ev.type == NSEventTypeLeftMouseDown) {
                 box->mouseDownL = true;
+                box->mouseTappedL = true;
             } else if (ev.type == NSEventTypeLeftMouseUp) {
                 box->mouseDownL = false;
             } else if (ev.type == NSEventTypeRightMouseDown) {
                 box->mouseDownR = true;
+                box->mouseTappedR = true;
             } else if (ev.type == NSEventTypeRightMouseUp) {
                 box->mouseDownR = false;
             }
             [NSApp sendEvent:ev];
         }
         [NSApp updateWindows];
+        // A key held while the window loses focus never reports its release
+        if (!box.window.isKeyWindow) {
+            memset(box->keys, 0, sizeof(box->keys));
+            box->mouseDownL = box->mouseDownR = false;
+        }
+        update_pointer_capture(box);
 
         float mx = ((box->keys[2] || box->keys[124]) ? 1.0f : 0.0f) - ((box->keys[0] || box->keys[123]) ? 1.0f : 0.0f);
         float mz = ((box->keys[1] || box->keys[125]) ? 1.0f : 0.0f) - ((box->keys[13] || box->keys[126]) ? 1.0f : 0.0f);
@@ -3858,8 +4152,9 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
         float cur_ndc_y = (bounds.size.height > 1.0)
             ? (float)fmax(-1.0, fmin(1.0, (curPt.y / bounds.size.height) * 2.0 - 1.0)) : 0.0f;
         uint32_t btns = 0u;
-        if (box->mouseDownL) btns |= 1u;
-        if (box->mouseDownR) btns |= 2u;
+        if (box->mouseDownL || box->mouseTappedL) btns |= 1u;
+        if (box->mouseDownR || box->mouseTappedR) btns |= 2u;
+        box->mouseTappedL = box->mouseTappedR = false;
         if (box->keys[12]) btns |= 4u;
         if (box->keys[6]) btns |= 8u;
         if (box->keys[14]) btns |= 16u;
@@ -3892,6 +4187,13 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
         out_input->rpg_cmd_arg = box->pendingRpgCmdArg;
         box->pendingRpgCmdOp = 0u;
         box->pendingRpgCmdArg = 0u;
+        for (uint32_t k = 0; k < 128u; k++) {
+            if (box->keys[k] || box->tapped[k]) out_input->key_codes[k / 32u] |= 1u << (k % 32u);
+        }
+        memset(box->tapped, 0, sizeof(box->tapped));
+        out_input->mouse_dx = mouse_dx;
+        out_input->mouse_dy = mouse_dy;
+        read_gamepad(out_input);
         return 0;
     }
 }
@@ -3925,7 +4227,7 @@ int32_t pora_metal_win_present(
                     want_esports = true;
                 }
             }
-            BOOL want_sync = want_esports ? NO : YES;
+            BOOL want_sync = box->present && (box->paced || !want_esports);
             if (layer.displaySyncEnabled != want_sync) {
                 layer.displaySyncEnabled = want_sync;
             }
@@ -3933,14 +4235,31 @@ int32_t pora_metal_win_present(
 
         dispatch_semaphore_wait(box->in_flight_sem, DISPATCH_TIME_FOREVER);
 
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        if (!drawable) {
+        // The window hands out its images at the display's pace, even if they are never shown. That leaves the GPU idle
+        // between frames, so it lowers its clock and every frame reads slower. Unshown frames use an image of their own.
+        id<CAMetalDrawable> drawable = nil;
+        id<MTLTexture> target = nil;
+        if (box->present) {
+            drawable = [layer nextDrawable];
+            target = drawable.texture;
+        } else {
+            NSUInteger tw = (NSUInteger)layer.drawableSize.width, th = (NSUInteger)layer.drawableSize.height;
+            if (!box->unshown || box->unshown.width != tw || box->unshown.height != th) {
+                MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:layer.pixelFormat
+                                                                                             width:tw height:th mipmapped:NO];
+                d.usage = MTLTextureUsageRenderTarget;
+                d.storageMode = MTLStorageModePrivate;
+                box->unshown = [ctx->device newTextureWithDescriptor:d];
+            }
+            target = box->unshown;
+        }
+        if (!target) {
             dispatch_semaphore_signal(box->in_flight_sem);
             return -4;
         }
 
-        uint32_t w = (uint32_t)drawable.texture.width;
-        uint32_t h = (uint32_t)drawable.texture.height;
+        uint32_t w = (uint32_t)target.width;
+        uint32_t h = (uint32_t)target.height;
         ensure_target_set(ctx, &box->targets, w, h, false);
 
         uint32_t ring_idx = (uint32_t)(ctx->frame_seq % PORA_FRAME_RING_SLOTS);
@@ -3952,7 +4271,7 @@ int32_t pora_metal_win_present(
         uint32_t active_flags = 0u;
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         int enc_rc = encode_wave5_frame(
-            ctx, cb, &box->targets, drawable.texture, true, ring_idx,
+            ctx, cb, &box->targets, target, true, ring_idx,
             uniforms, instances, instance_count, lights, light_count, &active_flags
         );
         if (enc_rc != 0) {
@@ -3965,13 +4284,15 @@ int32_t pora_metal_win_present(
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             PoraMetalWindowBox *strongBox = weakBox;
             if (strongBox && done.GPUEndTime > done.GPUStartTime) {
-                uint64_t us = (uint64_t)((done.GPUEndTime - done.GPUStartTime) * 1e6);
-                atomic_store(&strongBox->last_gpu_us, us);
+                // Two frames are in flight, so this one may start while the last is still running. Count only its own time.
+                CFTimeInterval from = MAX(done.GPUStartTime, strongBox->gpu_busy_until);
+                strongBox->gpu_busy_until = MAX(done.GPUEndTime, strongBox->gpu_busy_until);
+                atomic_store(&strongBox->last_gpu_us, (uint64_t)(MAX(done.GPUEndTime - from, 0.0) * 1e6));
             }
             dispatch_semaphore_signal(sem);
         }];
 
-        [cb presentDrawable:drawable];
+        if (box->present) [cb presentDrawable:drawable];
         [cb commit];
 
         uint64_t cpu_us = now_us() - t_cpu_start;
@@ -4021,6 +4342,8 @@ void pora_metal_win_close(uint64_t win_handle) {
         for (uint32_t i = 0; i < PORA_FRAME_RING_SLOTS; i++) {
             dispatch_semaphore_signal(box->in_flight_sem);
         }
+        box->wantsPointer = false;
+        update_pointer_capture(box);
         [box.window setDelegate:nil];
         [box.window orderOut:nil];
         [box.window close];
@@ -4028,6 +4351,7 @@ void pora_metal_win_close(uint64_t win_handle) {
         box->targets.depth_1x_tex = nil;
         box->targets.hdr_msaa_tex = nil;
         box->targets.depth_msaa_tex = nil;
+        box->targets.smooth_msaa_tex = nil;
         box->targets.hdr_tex[0] = nil;
         box->targets.hdr_tex[1] = nil;
         box->targets.gi_ao_raw_tex = nil;
@@ -4060,5 +4384,28 @@ uint64_t pora_metal_device_name(uint8_t *dst, size_t dst_len) {
         if (len > dst_len) len = dst_len;
         if (dst && len > 0) memcpy(dst, name, len);
         return (uint64_t)len;
+    }
+}
+
+// Text of the failure behind the last `-99` (e.g. the missing shader file); empty when nothing failed.
+uint64_t pora_metal_last_error(uint8_t *dst, size_t dst_len) {
+    return pora_gpu_error_copy(dst, dst_len);
+}
+
+// Loads all required shader libraries from `shader_dir` (`NULL`/"" = the normal lookup) without touching the renderer.
+// 0 = every module present and valid; otherwise `pora_metal_last_error` names the first bad file.
+int32_t pora_metal_validate_shader_dir(const char *shader_dir) {
+    @autoreleasepool {
+        pora_gpu_error_clear();
+        char dir[PORA_SHADER_PATH_CAP];
+        if (shader_dir && shader_dir[0] != '\0') {
+            snprintf(dir, sizeof(dir), "%s", shader_dir);
+        } else if (!pora_resolve_shader_dir("out/shaders", dir, sizeof(dir))) {
+            return -1;
+        }
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { pora_gpu_error_set("no Metal device on this machine"); return -99; }
+        id<MTLLibrary> libs[PORA_SHADER_LIB_COUNT];
+        return load_required_shader_libraries(dev, [NSString stringWithUTF8String:dir], libs, NULL) ? 0 : -1;
     }
 }

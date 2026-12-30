@@ -248,15 +248,15 @@ float eval_nanite_vsm(
 }
 
 void transform_nanite_vert_world_fast(
-    VertexGpu v, float3 sc, float3 inv_s, float3 inst_pos, float s, float c,
+    VertexGpu v, float3 sc, float3 inv_s, float3 inst_pos, InstanceTurn turn,
     out float3 wpos, out float3 wnorm
 ) {
     float3 scaled = v.pos_u.xyz * sc;
-    wpos = float3(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c) + inst_pos;
+    wpos = turned(turn, scaled) + inst_pos;
     float3 sn_raw = v.norm_v.xyz * inv_s;
     float sn_len = length(sn_raw);
     float3 sn = (sn_len > 1e-5) ? (sn_raw / sn_len) : float3(0.0, 1.0, 0.0);
-    wnorm = normalize(float3(sn.x * c + sn.z * s, sn.y, -sn.x * s + sn.z * c));
+    wnorm = normalize(turned(turn, sn));
 }
 
 float4 shade_sky_pixel(float2 screen_uv, float mode, uint flags, float2 sky_mv) {
@@ -349,17 +349,15 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
     VertexGpu v1 = vertices[base_vert + tv.y];
     VertexGpu v2 = vertices[base_vert + tv.z];
 
-    float yaw = inst.pos_yaw.w;
-    float s = sin(yaw);
-    float c = cos(yaw);
+    InstanceTurn turn = instance_turn(inst.pos_yaw.w, inst.metal_emit_flash.w);
     float3 sc = inst.scale_mesh.xyz;
     float3 inv_s = float3(1.0, 1.0, 1.0) / max(abs(sc), float3(1e-4, 1e-4, 1e-4));
     float3 inst_pos = inst.pos_yaw.xyz;
 
     float3 wp0, wn0, wp1, wn1, wp2, wn2;
-    transform_nanite_vert_world_fast(v0, sc, inv_s, inst_pos, s, c, wp0, wn0);
-    transform_nanite_vert_world_fast(v1, sc, inv_s, inst_pos, s, c, wp1, wn1);
-    transform_nanite_vert_world_fast(v2, sc, inv_s, inst_pos, s, c, wp2, wn2);
+    transform_nanite_vert_world_fast(v0, sc, inv_s, inst_pos, turn, wp0, wn0);
+    transform_nanite_vert_world_fast(v1, sc, inv_s, inst_pos, turn, wp1, wn1);
+    transform_nanite_vert_world_fast(v2, sc, inv_s, inst_pos, turn, wp2, wn2);
 
     // 2. Analytic Perspective-Correct Screen-Space Barycentrics (reuse unjittered clip -> saves 4th mat4 mul!)
     float4 u0 = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(wp0, 1.0));
@@ -432,15 +430,14 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
         float3 psc = pinst.prev_scale_pad.xyz;
         float3 prev_wpos = world_pos;
         float pose_delta = abs(pinst.prev_pos_yaw.x - inst_pos.x) + abs(pinst.prev_pos_yaw.y - inst_pos.y)
-                         + abs(pinst.prev_pos_yaw.z - inst_pos.z) + abs(pinst.prev_pos_yaw.w - yaw)
+                         + abs(pinst.prev_pos_yaw.z - inst_pos.z) + abs(pinst.prev_pos_yaw.w - inst.pos_yaw.w)
                          + abs(psc.x - sc.x) + abs(psc.y - sc.y) + abs(psc.z - sc.z);
+        // The previous tilt sits where a skinned instance has its previous bones
+        if (min(pinst.prev_scale_pad.w, 0.0) != min(inst.metal_emit_flash.w, 0.0)) pose_delta = 1.0;
         if (pose_delta > 1e-5 && dot(psc, psc) > 1e-6) {
             float3 local_pos = v0.pos_u.xyz * bary.x + v1.pos_u.xyz * bary.y + v2.pos_u.xyz * bary.z;
-            float pyaw = pinst.prev_pos_yaw.w;
-            float psy = sin(pyaw);
-            float pcy = cos(pyaw);
             float3 pscaled = local_pos * psc;
-            prev_wpos = float3(pscaled.x * pcy + pscaled.z * psy, pscaled.y, -pscaled.x * psy + pscaled.z * pcy) + pinst.prev_pos_yaw.xyz;
+            prev_wpos = turned(instance_turn(pinst.prev_pos_yaw.w, pinst.prev_scale_pad.w), pscaled) + pinst.prev_pos_yaw.xyz;
         }
         float4 prev_clip = mul_cols(u.prev_vp_col0, u.prev_vp_col1, u.prev_vp_col2, u.prev_vp_col3, float4(prev_wpos, 1.0));
         float disocc = 0.0;
@@ -1211,15 +1208,12 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
     ambient += spec_ibl + lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * fresnel_rim * 0.14 * gtao;
 
     // Local point lights (early distance + normal cull before sqrt/GGX; bounded budget!)
-    uint light_count = min((uint)u.viewport_counts.z, 1024u);
+    uint light_count = min((uint)u.viewport_counts.z, is_esports ? SHADED_LIGHTS_ESPORTS : SHADED_LIGHTS_MAX);
     float3 pt_total = float3(0.0, 0.0, 0.0);
     float heat = 0.0;
-    uint max_eval = min(light_count, is_esports ? 4u : 12u);
-    uint l_stride = max(1u, light_count / max(max_eval, 1u));
-    float l_scale = (float)l_stride;
-    for (uint li = 0u; li < light_count; li += l_stride) {
+    for (uint li = 0u; li < light_count; li++) {
         PointLightGpu l = lights[li];
-        if (is_terrain_mesh && l.color_intensity.r > 0.92 && l.color_intensity.g < 0.38 && l.color_intensity.b < 0.12 && l.color_intensity.w > 22.0) {
+        if (is_terrain_mesh && light_cracks_ground(l)) {
             float2 d_vec = world_pos.xz - l.pos_radius.xz;
             float d_xz = length(d_vec);
             if (d_xz < 7.5) {
@@ -1243,7 +1237,7 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
         }
         float3 toL = l.pos_radius.xyz - world_pos;
         float dist2 = dot(toL, toL);
-        float radius = max(l.pos_radius.w, 0.1);
+        float radius = max(light_radius(l), 0.1);
         float r2 = radius * radius;
         if (dist2 < r2) {
             float ndl_raw = dot(N, toL);
@@ -1252,7 +1246,7 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
                 float inv_d = rsqrt(max(dist2, 1e-4));
                 float win_t = saturate(1.0 - ratio * ratio);
                 float win = win_t * win_t;
-                float atten = (l.color_intensity.w * win * l_scale) / (dist2 + 0.55);
+                float atten = (l.color_intensity.w * win) / (dist2 + 0.55);
                 pt_total += eval_nanite_ggx_pre(N, V, toL * inv_d, ndl_raw * inv_d, albedo, F0, NdotV, a2, k_smith, metallic)
                           * (l.color_intensity.rgb * atten);
                 heat += win;

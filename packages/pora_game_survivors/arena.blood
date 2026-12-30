@@ -333,7 +333,8 @@ priv fn rebuild_location_props_and_destruction_in_place(
     destruction.props.clear()
     destruction.static_aabbs.clear()
     destruction.next_prop_id = 1u32
-    destruction.floor_y = pora_math.terrain_height(biome_id, 0.0f32, 0.0f32)
+    destruction.floor_y = pora_math.terrain_height_seeded(biome_id, seed, 0.0f32, 0.0f32)
+    destruction.terrain = .Some((biome_id, seed))
     destruction.reset_all()
     let dest_seed_idx: u64 = 0u64
 
@@ -568,6 +569,8 @@ pub fn ArenaGame.set_location_zero_alloc(mut g: ArenaGame, biome_id: u32) -> (u3
     let bm = normalize_biome_id(biome_id)
     if g.arpg.active_biome != bm {
         g.arpg.active_biome = bm
+        g.arpg.camp_x = 0.0f32
+        g.arpg.camp_z = 0.0f32
         for hi in 0..4u64 {
             if !g.arpg.heroes[hi].active { continue }
             let (ox, oz) = pora_rpg.hero_spawn_offset(hi.to_u8())
@@ -589,6 +592,31 @@ pub fn ArenaGame.set_location_zero_alloc(mut g: ArenaGame, biome_id: u32) -> (u3
 
 pub fn ArenaGame.set_biome_zero_alloc(mut g: ArenaGame, next_biome: pora_scene.BiomeKind) -> (u32, u32) {
     g.set_location_zero_alloc(next_biome.to_u32())
+}
+
+/// Puts a freshly created game into the state `spec` describes: where the party starts, how many enemies roam, and one
+/// real enemy per enemy placement. Call once when the level starts; a spec that sets none of these changes nothing.
+pub fn ArenaGame.start_level(mut g: ArenaGame, spec: pora_scene.LevelSpec) {
+    let _ = g.set_biome_zero_alloc(spec.biome)
+    if spec.initial_enemies is .Some(n) {
+        let _ = pora_rpg.set_enemy_count(mut g.arpg, n)
+    }
+    for i in 0..spec.placements.len() {
+        let p = spec.placements[i]
+        if !p.kind.is_enemy() { continue }
+        let arch = if p.kind == .MagmaBrute { pora_rpg.ENEMY_DREAD_RAVAGER } else { pora_rpg.ENEMY_ASH_STALKER }
+        let _ = pora_rpg.place_enemy(mut g.arpg, arch, p.x, p.z, p.yaw_rad())
+    }
+    let (ox, oz) = pora_rpg.hero_spawn_offset(0u8)
+    let camp_x = spec.hero_spawn_x - ox
+    let camp_z = spec.hero_spawn_z - oz
+    if camp_x != g.arpg.camp_x || camp_z != g.arpg.camp_z {
+        g.arpg.camp_x = camp_x
+        g.arpg.camp_z = camp_z
+        pora_rpg.instant_camp_respawn(mut g.arpg)
+        let bm = g.arpg.active_biome
+        let _ = sync_location_world_in_place(mut g, bm)
+    }
 }
 
 pub fn ArenaGame.set_weapon_zero_alloc(mut g: ArenaGame, weapon_kind: u8) {
@@ -614,8 +642,7 @@ pub fn ArenaGame.hud_snapshot(g: ArenaGame, player_id: u8) -> pora_rpg.ArpgHudSn
 
 /// Lightweight simulation-only Wave 9 constructor (skips cooking the 27-mesh organic pool and
 /// `513 KiB` NB-SVT atlas so WASM32 `pora_web_create` and Blood VM fuzz tests stay ultra-fast!).
-pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame {
-    let _ = initial_enemies
+pub fn ArenaGame.new_sim_only(seed: u64) -> ArenaGame {
     let s64 = if seed == 0u64 { pora_scene.W9_LOCATION_DEFAULT_SEED } else { seed }
     let bm = pora_math.BIOME_ASHEN_HIGHLANDS
     let locations = pora_scene.LocationSwapBank.new(s64)
@@ -664,8 +691,8 @@ pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame {
     ]
     let anim_pose_scratch = pora_anim.SkeletonPose.new(skels[0])
     let hero_pose_cache = pora_anim.SkeletonPose.new(skels[0])
-    let ik_rep = pora_anim.solve_terrain_foot_ik(
-        skels[0], mut hero_pose_cache, bm,
+    let ik_rep = pora_anim.solve_terrain_foot_ik_seeded(
+        skels[0], mut hero_pose_cache, bm, s64,
         h0.x, h0.z, h0.yaw, h0.aim_yaw, 0.0f32, 0.0f32,
     )
 
@@ -776,9 +803,8 @@ pub fn ArenaGame.new_sim_only(seed: u64, initial_enemies: u32) -> ArenaGame {
 pub fn ArenaGame.new_sim_only_for_biome(
     biome: pora_scene.BiomeKind,
     seed: u64,
-    initial_enemies: u32,
 ) -> ArenaGame {
-    let g = ArenaGame.new_sim_only(seed, initial_enemies)
+    let g = ArenaGame.new_sim_only(seed)
     if biome != .AshenHighlands {
         let _ = g.set_biome_zero_alloc(biome)
     }
@@ -788,8 +814,8 @@ pub fn ArenaGame.new_sim_only_for_biome(
 /// Full Wave 9 dark-fantasy Action-RPG constructor: hydrates all 27 organic sculpted meshes
 /// (`cook_wave9_organic_pool`) + 16-material compressed `NbSvtAtlas` (`513 KiB`), and syncs
 /// live XPBD hero cape & terrain-grounded foliage straight into the GPU mesh pool!
-pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame {
-    let g = ArenaGame.new_sim_only(seed, initial_enemies)
+pub fn ArenaGame.new(seed: u64) -> ArenaGame {
+    let g = ArenaGame.new_sim_only(seed)
     let catalog = pora_assets.cook_wave9_organic_pool()
     let cape_off = if catalog.pool.meshes.len() > pora_rhi.W9_MESH_ID_HERO_CAPE_XPBD.to_u64() {
         catalog.pool.meshes[pora_rhi.W9_MESH_ID_HERO_CAPE_XPBD.to_u64()].first_vertex
@@ -835,9 +861,8 @@ pub fn ArenaGame.new(seed: u64, initial_enemies: u32) -> ArenaGame {
 pub fn ArenaGame.new_for_biome(
     biome: pora_scene.BiomeKind,
     seed: u64,
-    initial_enemies: u32,
 ) -> ArenaGame {
-    let g = ArenaGame.new(seed, initial_enemies)
+    let g = ArenaGame.new(seed)
     if biome != .AshenHighlands {
         let _ = g.set_biome_zero_alloc(biome)
     }
@@ -856,8 +881,8 @@ pub fn ArenaGame.respawn_instant_zero_alloc(mut g: ArenaGame) {
     let bm = g.arpg.active_biome
     let h0 = g.arpg.heroes[0]
     g.hero_mm[0] = pora_anim.MotionMatcherState.new()
-    let _ = pora_anim.solve_terrain_foot_ik(
-        g.skels[0], mut g.hero_pose_cache, bm,
+    let _ = pora_anim.solve_terrain_foot_ik_seeded(
+        g.skels[0], mut g.hero_pose_cache, bm, g.arpg.world_seed,
         h0.x, h0.z, h0.yaw, h0.aim_yaw, 0.0f32, 0.0f32,
     )
     let (l_sh, r_sh, _, _) = hero_shoulder_capsule_world(g.hero_pose_cache, h0.x, h0.y, h0.z, h0.yaw)
@@ -866,7 +891,7 @@ pub fn ArenaGame.respawn_instant_zero_alloc(mut g: ArenaGame) {
     sync_dynamic_pool_verts_in_place(mut g)
     sync_hero_mirrors(mut g)
     let cam_cz = h0.z + 14.0f32
-    let cam_floor = std.f32.max(pora_math.terrain_height(bm, h0.x, cam_cz), pora_math.terrain_water_level(bm))
+    let cam_floor = std.f32.max(pora_math.terrain_height_seeded(bm, g.arpg.world_seed, h0.x, cam_cz), pora_math.terrain_water_level(bm))
     g.cam_x = h0.x
     g.cam_y = std.f32.max(h0.y + 11.2f32, cam_floor + 3.0f32)
     g.cam_z = cam_cz
@@ -983,9 +1008,9 @@ pub fn ArenaGame.step(mut g: ArenaGame, dt: f32, input: PlayerInput) {
     step_arena_core(mut g, dt, input, true)
 }
 
-/// Shared core Wave 9 simulation tick (`step_debris_and_foliage == false` delegates debris+foliage
+/// Shared core Wave 9 simulation tick (`step_foliage == false` delegates foliage
 /// stepping to native multi-threaded `pora_jobs.JobRuntime.parallel_step_destruction_and_foliage`).
-pub fn step_arena_core(mut g: ArenaGame, dt_in: f32, input: PlayerInput, step_debris_and_foliage: bool) {
+pub fn step_arena_core(mut g: ArenaGame, dt_in: f32, input: PlayerInput, step_foliage: bool) {
     let dt = if std.f32.is_finite(dt_in) { std.f32.clamp(dt_in, 0.0005f32, 0.05f32) } else { 1.0f32 / 60.0f32 }
     g.elapsed_s = g.elapsed_s + dt
     g.tick += 1u64
@@ -1145,13 +1170,11 @@ pub fn step_arena_core(mut g: ArenaGame, dt_in: f32, input: PlayerInput, step_de
     if w_stats.rebased_this_tick { g.world_origin_rebased = true }
 
     // Destruction debris, ragdolls, CombatVfx, and terrain-grounded wind/trample foliage
-    if step_debris_and_foliage {
-        g.destruction.step(dt)
-    }
+    g.destruction.step(dt)
     g.ragdolls.step(dt)
     g.combat_vfx.step(dt)
     g.foliage.apply_actor_trample(pora_math.Vec3.new(h0.x, h0.y, h0.z), hero_vel3, 1.55f32, 6.5f32)
-    if step_debris_and_foliage {
+    if step_foliage {
         g.foliage.step(dt)
     } else if dt > 0.0f32 {
         g.foliage.time_s = g.foliage.time_s + std.f32.clamp(dt, 0.0005f32, 0.033f32)
@@ -1523,6 +1546,7 @@ priv fn finalize_frame_uniforms(
     if g.quality_preset != .UltraAAA {
         pora_scene.apply_quality_to_uniforms(mut g.uniforms, g.quality_preset)
     }
+    g.order_lights()
 }
 
 priv fn collect_active_sdf(mut g: ArenaGame) {
@@ -1574,14 +1598,14 @@ pub fn ArenaGame.extract_coop_arpg_frame(
     g.anim_packer.reset()
     g.sdf_actors_scratch.clear()
 
-    // 0. Emit boss molten ground-fissure light at g.lights[0] so strided shading always hits it
+    // 0. The World Boss cracks the ground open
     for ei in 0u64..48u64 {
         let e = state.enemies[ei]
         if e.active && e.is_boss && g.lights.len() < max_lights {
             g.lights.push(pora_rhi.PointLightGpu {
                 pos_radius: std.simd.f32x4.from_array([e.x, e.y + 0.45f32, e.z, 12.5f32]),
                 color_intensity: std.simd.f32x4.from_array([1.0f32, 0.28f32, 0.04f32, 38.0f32]),
-            })
+            }.cracks_ground())
         }
     }
 
@@ -1605,8 +1629,9 @@ pub fn ArenaGame.extract_coop_arpg_frame(
         active_h_cnt += 1u32
 
         let spd = std.f32.sqrt(h.vx * h.vx + h.vz * h.vz)
+        let stride = if hi == 0u64 { g.hero_mm[0].stride_phase } else { h.stride_phase }
         let f_idx = g.mm_db.best_frame_for_action_time(
-            h.action_tag.to_u32(), h.weapon_kind().to_u32(), spd, h.action_timer, g.hero_mm[hi].stride_phase,
+            h.action_tag.to_u32(), h.weapon_kind().to_u32(), spd, h.anim_time(t_s), stride,
         )
         let use_cached_h0 = hi == 0u64 && h.x == g.hero_x && h.z == g.hero_z && h.yaw == g.hero_yaw
         let bone_off = if use_cached_h0 {
@@ -1616,9 +1641,9 @@ pub fn ArenaGame.extract_coop_arpg_frame(
             )
         } else {
             g.mm_db.copy_frame_pose(f_idx, mut g.anim_pose_scratch)
-            let _ = pora_anim.solve_terrain_foot_ik(
-                g.skels[0], mut g.anim_pose_scratch, bm,
-                h.x, h.z, h.yaw, h.aim_yaw, spd, g.hero_mm[hi].stride_phase,
+            let _ = pora_anim.solve_terrain_foot_ik_seeded(
+                g.skels[0], mut g.anim_pose_scratch, bm, state.world_seed,
+                h.x, h.z, h.yaw, h.aim_yaw, spd, stride,
             )
             g.anim_packer.pack_pose(
                 g.skels[0], g.anim_pose_scratch, true,
@@ -1665,20 +1690,20 @@ pub fn ArenaGame.extract_coop_arpg_frame(
         if !e.active || g.instances.len() >= max_inst - 16u64 { continue }
         let (mid, nb_slot, skel_idx, emat, fb_sc, fb_ct) = enemy_mesh_mat_skel(e.archetype)
         let (esc, ect) = catalog_scale_center(g.catalog, mid, fb_sc, fb_ct)
-        let spd = std.f32.sqrt(e.vx * e.vx + e.vz * e.vz)
+        let spd = e.gait_speed
         let inp = pora_anim.W9ActorAnimInput {
             world_x: e.x, world_y: e.y, world_z: e.z, world_yaw: e.yaw, aim_yaw: e.yaw,
             speed_mps: spd,
-            stride_phase: (t_s * 1.35f32) + ei.to_f32() * 0.27f32,
-            action_time: if e.action_timer > 0.0f32 { e.action_timer } else { t_s },
+            stride_phase: e.stride_phase() + ei.to_f32() * 0.27f32,
+            action_time: e.anim_time(t_s),
             blend_alpha: 1.0f32, recoil_impulse: 0.0f32,
             archetype: pora_anim.ARCHETYPE_ASH_STALKER + e.archetype.to_u32(),
             action_tag: e.action_tag.to_u32(),
             weapon_kind: 0u32, biome_id: bm, bone_offset: 0u32, flags: pora_anim.ACTOR_ANIM_FLAGS_DEFAULT,
         }
         pora_anim.eval_enemy_procedural_pose(g.skels[skel_idx], inp, mut g.anim_pose_scratch)
-        let _ = pora_anim.solve_terrain_foot_ik(
-            g.skels[skel_idx], mut g.anim_pose_scratch, bm,
+        let _ = pora_anim.solve_terrain_foot_ik_seeded(
+            g.skels[skel_idx], mut g.anim_pose_scratch, bm, state.world_seed,
             e.x, e.z, e.yaw, e.yaw, spd, inp.stride_phase,
         )
         let e_bone_off = g.anim_packer.pack_pose(
@@ -1770,6 +1795,21 @@ pub fn ArenaGame.extract_coop_arpg_frame(
         pora_math.Vec3.new(g.cam_x, g.cam_y, g.cam_z)
     }
     finalize_frame_uniforms(mut g, fx, fy, fz, eye_base, width, height, diag)
+}
+
+/// Keeps the lights the camera can see something of, most important first. Call again after adding lights to a frame.
+pub fn ArenaGame.order_lights(mut g: ArenaGame) {
+    let vp: [[f32; 4]; 4] = [
+        std.simd.f32x4.to_array(g.uniforms.vp_col0),
+        std.simd.f32x4.to_array(g.uniforms.vp_col1),
+        std.simd.f32x4.to_array(g.uniforms.vp_col2),
+        std.simd.f32x4.to_array(g.uniforms.vp_col3),
+    ]
+    pora_rhi.drop_lights_out_of_view(mut g.lights, vp)
+    let f = std.simd.f32x4.to_array(g.uniforms.player_pos_aura)
+    pora_rhi.order_lights_by_reach(mut g.lights, f[0], f[1], f[2])
+    let vc = std.simd.f32x4.to_array(g.uniforms.viewport_counts)
+    g.uniforms.viewport_counts = std.simd.f32x4.from_array([vc[0], vc[1], g.lights.len().to_f32(), vc[3]])
 }
 
 /// Extracts a complete solo/live Wave 9 GPU frame into reused zero-alloc POD buffers.

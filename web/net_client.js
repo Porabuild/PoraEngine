@@ -1,7 +1,7 @@
 // Pora Engine — Browser Play-With-Friends 4-Player WebRTC Mesh Net Client (`web/net_client.js`)
 // Supports direct P2P 4-player WebRTC `RTCDataChannel` mesh (`slot 0..3`, `ordered: false, maxRetransmits: 0`)
 // via targeted SDP/ICE signaling over `web/lobby_server.mjs` with automatic zero-config WebSocket
-// binary relay fallback. Host-authoritative locked 64-bit `seed` + `biome` propagated across all peers.
+// binary relay fallback. Host-authoritative locked u32 `seed` + `biome` propagated across all peers.
 // All wire input/ping/pong/audit framing executes in compiled Blood WASM32 (`pora_web.wasm`).
 
 export const TRANSPORT_LOCAL = 0;
@@ -9,6 +9,15 @@ export const TRANSPORT_WEBRTC = 1;
 export const TRANSPORT_WEBTRANSPORT = 2;
 export const TRANSPORT_WS_RELAY = 3;
 export const MAX_PLAYERS = 4;
+
+// These packets carry the sender's slot in byte 1 and the match number from `start_match` in byte 3.
+const WIRE_INPUT_BUNDLE = 1;
+const WIRE_HELLO = 2;
+const WIRE_CHECKSUM_AUDIT = 6;
+const WIRE_LEAVE = 7;
+const WIRE_LEAVE_REPORT = 8;
+
+const isMatchPacket = (b) => b[0] === WIRE_INPUT_BUNDLE || b[0] === WIRE_LEAVE_REPORT || b[0] === WIRE_CHECKSUM_AUDIT;
 
 export class PoraNetClient {
   constructor(opts = {}) {
@@ -19,6 +28,8 @@ export class PoraNetClient {
     this.onBinaryPacket = opts.onBinaryPacket || (() => {});
     this.onMatchStart = opts.onMatchStart || (() => {});
     this.onWorldUpdate = opts.onWorldUpdate || (() => {});
+    this.onPeerLeft = opts.onPeerLeft || (() => {});
+    this.onDisconnected = opts.onDisconnected || (() => {});
     this.onError = opts.onError || (() => {});
 
     this.ws = null;
@@ -32,6 +43,7 @@ export class PoraNetClient {
     this.seed = 2026;
     this.seed64 = "2026";
     this.biome = 0;
+    this.matchEpoch = 0;
     this.peers = 0;
     this.peerSlots = [];
     this.connected = false;
@@ -115,15 +127,13 @@ export class PoraNetClient {
           this.disconnectCount++;
         }
         this._emitState();
+        if (wasConnected && !this.leaving) this.onDisconnected();
       });
       ws.addEventListener("message", (ev) => {
         if (typeof ev.data === "string") {
           this._handleSignalMessage(ev.data);
         } else if (ev.data instanceof ArrayBuffer) {
-          const bytes = new Uint8Array(ev.data);
-          this.packetsReceived++;
-          this.bytesReceived += bytes.byteLength;
-          this.onBinaryPacket(bytes, TRANSPORT_WS_RELAY);
+          this._receiveBinary(new Uint8Array(ev.data), TRANSPORT_WS_RELAY);
         }
       });
     });
@@ -191,8 +201,17 @@ export class PoraNetClient {
     this._emitState();
   }
 
+  _receiveBinary(bytes, transport) {
+    if (this.matchEpoch > 0 && isMatchPacket(bytes) && bytes[3] !== this.matchEpoch) return;
+    this.packetsReceived++;
+    this.bytesReceived += bytes.byteLength;
+    this.onBinaryPacket(bytes, transport);
+  }
+
+  // Writes the match number into match packets, so `uint8View` must be the caller's own copy.
   sendBinary(uint8View) {
     if (!this.roomCode || !uint8View || uint8View.byteLength === 0) return false;
+    if (this.matchEpoch > 0 && isMatchPacket(uint8View)) uint8View[3] = this.matchEpoch;
     let sent = false;
     let dcDelivered = 0;
     for (const entry of this.mesh.values()) {
@@ -217,6 +236,11 @@ export class PoraNetClient {
       this.bytesSent += uint8View.byteLength;
     }
     return sent;
+  }
+
+  // Through the lobby only: it delivers these to everybody in one order, which a direct channel cannot promise.
+  sendLeaveReport(bytes) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(bytes);
   }
 
   _sendJson(obj) {
@@ -244,6 +268,7 @@ export class PoraNetClient {
       return;
     }
     if (msg.type === "room_joined") {
+      this.matchEpoch = 0;
       this.roomCode = msg.room;
       this.slot = msg.slot | 0;
       this.hostSlot = msg.hostSlot ?? 0;
@@ -277,11 +302,14 @@ export class PoraNetClient {
       this.peers = msg.peers || 1;
       const leftSlot = msg.slot | 0;
       this.peerSlots = this.peerSlots.filter((s) => s !== leftSlot);
+      this.hostSlot = msg.hostSlot ?? this.hostSlot;
       this._teardownPeer(leftSlot);
       this._emitState();
+      this.onPeerLeft(leftSlot);
       return;
     }
     if (msg.type === "start_match") {
+      this.matchEpoch = msg.epoch | 0;
       this.hostSlot = msg.hostSlot ?? this.hostSlot;
       this.seed = msg.seed || this.seed;
       this.seed64 = msg.seed64 ? String(msg.seed64) : String(this.seed);
@@ -296,6 +324,7 @@ export class PoraNetClient {
         seed64: this.seed64,
         biome: this.biome,
         peers: this.peers,
+        peerSlots: [...this.peerSlots],
       });
       return;
     }
@@ -366,9 +395,9 @@ export class PoraNetClient {
     dc.addEventListener("message", (ev) => {
       if (ev.data instanceof ArrayBuffer) {
         const bytes = new Uint8Array(ev.data);
-        this.packetsReceived++;
-        this.bytesReceived += bytes.byteLength;
-        this.onBinaryPacket(bytes, TRANSPORT_WEBRTC);
+        // The lobby checks slots on the relay path; on a direct channel this client has to.
+        const claimed = bytes[0] === WIRE_HELLO ? bytes[3] : isMatchPacket(bytes) || bytes[0] === WIRE_LEAVE ? bytes[1] : remoteSlot;
+        if (claimed === remoteSlot && bytes[0] !== WIRE_LEAVE_REPORT) this._receiveBinary(bytes, TRANSPORT_WEBRTC);
       }
     });
   }

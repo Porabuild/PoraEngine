@@ -419,6 +419,7 @@ pub fn perform_lmb_attack(mut s: CoopArpgState, hi: u64, aim_yaw: f32) {
         let mult = if step == 2u8 { 1.55f32 } else { 1.05f32 }
         s.heroes[hi].cd_lmb = if step == 2u8 { 0.46f32 } else { 0.36f32 }
         s.heroes[hi].action_timer = 0.34f32
+        s.heroes[hi].action_dur = 0.34f32
         let _ = melee_cone_hit(mut s, hi, dx, dz, 3.8f32, 0.34f32, mult, if step == 2u8 { 9.0f32 } else { 4.0f32 })
         if step == 2u8 {
             let shock_x = s.heroes[hi].x + dx * 2.2f32
@@ -435,6 +436,7 @@ pub fn perform_lmb_attack(mut s: CoopArpgState, hi: u64, aim_yaw: f32) {
         let mult = if step == 2u8 { 1.15f32 } else { 0.72f32 }
         s.heroes[hi].cd_lmb = 0.19f32
         s.heroes[hi].action_timer = 0.18f32
+        s.heroes[hi].action_dur = 0.18f32
         let _ = melee_cone_hit(mut s, hi, dx, dz, 2.75f32, 0.45f32, mult, 2.0f32)
         let _ = melee_cone_hit(mut s, hi, dx, dz, 2.75f32, 0.45f32, mult * 0.70f32, 1.5f32)
     } else if wk == WEAPON_WAR_HAMMER {
@@ -442,12 +444,14 @@ pub fn perform_lmb_attack(mut s: CoopArpgState, hi: u64, aim_yaw: f32) {
         let mult = if step == 2u8 { 1.75f32 } else { 1.25f32 }
         s.heroes[hi].cd_lmb = 0.48f32
         s.heroes[hi].action_timer = 0.42f32
+        s.heroes[hi].action_dur = 0.42f32
         let _ = melee_cone_hit(mut s, hi, dx, dz, 3.4f32, 0.25f32, mult, 11.5f32)
     } else {
         // Arcane Staff: homing `HAZARD_ARCANE_BOLT` toward aim_yaw / aim_dist
         let dmg = hero_spell_power(s.heroes[hi]) * (if step == 2u8 { 1.38f32 } else { 0.92f32 })
         s.heroes[hi].cd_lmb = 0.28f32
         s.heroes[hi].action_timer = 0.24f32
+        s.heroes[hi].action_dur = 0.24f32
         let bx = s.heroes[hi].x + dx * 0.9f32
         let bz = s.heroes[hi].z + dz * 0.9f32
         spawn_hazard(mut s, SpellHazardState {
@@ -468,6 +472,7 @@ pub fn perform_rmb_heavy(mut s: CoopArpgState, hi: u64, aim_yaw: f32) -> bool {
     s.heroes[hi].yaw = aim_yaw
     s.heroes[hi].action_tag = ACTION_TAG_HEAVY_RMB
     s.heroes[hi].action_timer = 0.48f32
+    s.heroes[hi].action_dur = 0.48f32
     let (dx, dz) = std.f32.sin_cos(aim_yaw)
     let wk = s.heroes[hi].weapon_kind()
 
@@ -511,6 +516,7 @@ pub fn cast_skill_1_dash(mut s: CoopArpgState, hi: u64, dir_x: f32, dir_z: f32) 
     s.heroes[hi].cd_skill[0] = cd
     s.heroes[hi].action_tag = ACTION_TAG_SKILL_DASH
     s.heroes[hi].action_timer = 0.28f32
+    s.heroes[hi].action_dur = 0.28f32
 
     let ox = s.heroes[hi].x
     let oz = s.heroes[hi].z
@@ -550,6 +556,7 @@ pub fn cast_skill_2_frost_nova(mut s: CoopArpgState, hi: u64) -> bool {
     s.heroes[hi].cd_skill[1] = 4.5f32
     s.heroes[hi].action_tag = ACTION_TAG_SKILL_FROST_NOVA
     s.heroes[hi].action_timer = 0.40f32
+    s.heroes[hi].action_dur = 0.40f32
 
     let rad = if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_ARC_GLACIAL) { 8.45f32 } else { 6.5f32 }
     let dmg = hero_spell_power(s.heroes[hi]) * 1.45f32
@@ -572,6 +579,7 @@ pub fn cast_skill_3_meteor(mut s: CoopArpgState, hi: u64, aim_yaw: f32, aim_dist
     s.heroes[hi].cd_skill[2] = cd
     s.heroes[hi].action_tag = ACTION_TAG_SKILL_METEOR
     s.heroes[hi].action_timer = 0.42f32
+    s.heroes[hi].action_dur = 0.42f32
     s.heroes[hi].yaw = aim_yaw
 
     let d = std.f32.clamp(aim_dist, 1.5f32, 16.0f32)
@@ -595,6 +603,7 @@ pub fn cast_skill_4_warcry(mut s: CoopArpgState, hi: u64) -> bool {
     s.heroes[hi].cd_skill[3] = 9.0f32
     s.heroes[hi].action_tag = ACTION_TAG_SKILL_WARCRY
     s.heroes[hi].action_timer = 0.45f32
+    s.heroes[hi].action_dur = 0.45f32
 
     let mult = 1.0f32
     if has_skill_node(s.heroes[hi].skill_nodes_mask, NODE_VAN_FLASK) { mult = mult * 1.15f32 }

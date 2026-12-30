@@ -1,0 +1,364 @@
+/// `./out/game mcp`: one live game that an agent plays, looks at and changes while it goes on.
+///
+/// The session is a save file, and every action is a short run of the game program on it. So a crash or an endless loop
+/// in the game is an answer, never the end of the session, and new code takes over simply because the next run uses it.
+namespace pora_game_native
+
+const LIVE_DIR: str = "out/live"
+const NOW: str = "out/live/now.json"
+/// Written first and then renamed, so a failed action leaves the session as it was
+const NEXT: str = "out/live/next.json"
+/// Held by whoever is changing the live game, so a window and an agent never lose each other's changes
+const LOCK: str = "out/live/lock"
+const PICTURE: str = "out/live/look.png"
+const WAV: str = "out/live/listen.wav"
+const SAVES_DIR: str = "out/saves"
+
+const SECOND_NS: u64 = 1_000_000_000u64
+const RUN_LIMIT_NS: u64 = 30u64 * SECOND_NS
+const BUILD_LIMIT_NS: u64 = 600u64 * SECOND_NS
+/// Compiler and test output is cut to its end, where the summary is
+const MAX_OUTPUT: u64 = 6000u64
+
+const NO_ARGS: str = "{\"type\":\"object\",\"properties\":{}}"
+const SCRIPT_HELP: str = "Input as `what*steps` parts joined by spaces, 60 steps are one second: `wait*30 D*28 D+Space D*45`, `W+mouse:4,0*30`, `MouseLeft`, `stick:1,0+PadA`."
+
+priv fn tool(name: str, help: str, schema: str) -> str { "{\"name\":\"$name\",\"description\":\"$help\",\"inputSchema\":$schema}" }
+
+priv fn one_arg(name: str, kind: str, help: str) -> str {
+    "{\"type\":\"object\",\"properties\":{\"$name\":{\"type\":\"$kind\",\"description\":\"$help\"}},\"required\":[\"$name\"]}"
+}
+
+fn tools_json() -> str {
+    let list = [
+        tool("game_state", "The whole state of the live game as JSON. Read this first; it is cheaper and more exact than a picture.", NO_ARGS),
+        tool("game_play", "Plays the live game on with scripted input and returns the new state.", one_arg("script", "string", SCRIPT_HELP)),
+        tool("game_look", "Draws the live game as it is now and returns the picture.", "{\"type\":\"object\",\"properties\":{\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"}}}"),
+        tool("game_listen", "Plays a script from the live state and lists every sound with its step, loudness and side, the tune, and the peak level (above 0.9 is crowded, 0 is silent). Leaves the live game alone. The user can open the file.", one_arg("script", "string", SCRIPT_HELP)),
+        tool("game_set_state", "Overwrites fields of the live state, to test a situation without playing up to it. Fields you leave out stay.", one_arg("state", "object", "Top-level fields of the state with their new values")),
+        tool("game_reload", "Builds the changed code and goes on with the live state. New state fields start as in a new game. Returns the compiler's errors when the build fails; the old program then stays.", NO_ARGS),
+        tool("game_restart", "Starts a new game.", "{\"type\":\"object\",\"properties\":{\"seed\":{\"type\":\"integer\"}}}"),
+        tool("game_save", "Keeps the live state under a name, to come back to it.", one_arg("name", "string", "Letters, digits, - and _")),
+        tool("game_load", "Goes back to a named state.", one_arg("name", "string", "A name given to game_save")),
+        tool("game_check", "Plays a script on a new game and checks that the same input gives the same game, that a save holds everything, and that drawing works. Leaves the live game alone.", one_arg("script", "string", SCRIPT_HELP)),
+        tool("game_test", "Runs the tests in the game's code.", NO_ARGS),
+    ]
+    let all = ""
+    for i in 0..list.len() { all = if i == 0u64 { list[i].clone() } else { "$all,${list[i]}" } }
+    "[$all]"
+}
+
+/// Runs a program and returns whether it succeeded and what it wrote.
+priv fn run_program(argv: Vec<str>, limit_ns: u64) -> (bool, str) needs { std.sys.Process } {
+    let name = argv[0].clone()
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    // 0 is no limit
+    cmd.timeout_ns = limit_ns
+    match move (try std.sys.Process.run_status(cmd)) {
+        .Err(e) => (false, if e.kind == .TimedOut { "it did not finish in ${limit_ns / SECOND_NS} seconds; look for a loop that never ends" } else { "cannot run '$name': $e" })
+        .Ok(out) => {
+            let text = if out.stdout.trim().is_empty() || !out.stderr.trim().is_empty() { "${out.stdout.trim()}\n${out.stderr.trim()}".trim() } else { out.stdout.trim() }
+            match out.status {
+                .Code { code } => (code == 0u8, text)
+                .Signal { .. } => (false, "the program crashed (${out.status}). $text")
+                .Unknown => (false, text)
+            }
+        }
+    }
+}
+
+/// Runs one of the game's own commands. The answer is always a JSON object with `ok`.
+priv fn game(exe: str, args: [str]) -> str needs { std.sys.Process } {
+    let argv = Vec.new<str>()
+    argv.push(exe.clone())
+    for i in 0..args.len() { argv.push(args[i].clone()) }
+    let (_, text) = run_program(argv, RUN_LIMIT_NS)
+    if text.starts_with("{\"ok\":") && (try std.json.Value.parse(text)).is_ok() { text } else { pora_args.err_json("the game failed: $text") }
+}
+
+fn succeeded(answer: str) -> bool { answer.starts_with("{\"ok\":true") }
+
+priv fn move_file(from: str, to: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.rename(from, to)).is_ok() }
+
+/// Takes the live game for a change. `.None` when someone else has it and `wait` is false, or it cannot be taken.
+priv fn take_live(wait: bool) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let .Some(fd) = (try std.sys.Fs.open(LOCK, .Append)).ok() else { return .None }
+    if (try std.sys.Fs.lock(fd, if wait { .Exclusive } else { .ExclusiveNonBlocking })).is_ok() { return .Some(move fd) }
+    release_live(move fd)
+    .None
+}
+
+priv fn release_live(move fd: std.os.Fd) needs { std.sys.Fs } {
+    // Closing the file gives the lock back, whatever close reports
+    let _ = (try std.sys.Fs.close(move fd)).is_ok()
+}
+
+/// Runs a command that writes the next session and makes it the live one when it worked.
+priv fn act(exe: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process } {
+    let all = Vec.new<str>()
+    for i in 0..args.len() { all.push(args[i].clone()) }
+    all.push("--save")
+    all.push(NEXT.clone())
+    let answer = game(exe, all.view_of())
+    if succeeded(answer) && !move_file(NEXT, NOW) { return pora_args.err_json("cannot write '$NOW'") }
+    answer
+}
+
+/// `base` with the fields of `over` that it has. The second value lists the fields of `over` it does not have.
+fn overlay(base: view std.json.Value, over: view std.json.Value) -> (str, Vec<str>) {
+    let out = ""
+    let unknown = Vec.new<str>()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = match over.get_view(keys[i]) { .Some(n) => n.encode(), .None => values[i].encode() }
+            let comma = if i == 0u64 { "" } else { "," }
+            out = "$out$comma\"${pora_args.json_escape(keys[i])}\":$v"
+        }
+    }
+    if over is .Object { keys, .. } {
+        for i in 0..keys.len() { if base.get_view(keys[i]).is_none() { unknown.push(keys[i].clone()) } }
+    }
+    ("{$out}", unknown)
+}
+
+priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    (try std.json.Value.parse(text)).ok()
+}
+
+/// Writes a session made of `state` and the title and step count of `save`.
+priv fn write_session(save: view std.json.Value, state: str) -> bool needs { std.sys.Fs } {
+    let title = match save.get_view("game") { .Some(v) => v.encode(), .None => "\"\"" }
+    let step = match save.get_view("step") { .Some(v) => v.encode(), .None => "0" }
+    (try std.sys.Fs.write(NEXT, std.bytes.of_str("{\"game\":$title,\"step\":$step,\"state\":$state}"))).is_ok()
+}
+
+priv fn joined(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() { out = if i == 0u64 { "\"${pora_args.json_escape(names[i])}\"" } else { "$out,\"${pora_args.json_escape(names[i])}\"" } }
+    "[$out]"
+}
+
+priv fn set_state(exe: str, call: pora_mcp.Call) -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Some(now) = read_json(NOW) else { return pora_args.err_json("cannot read '$NOW'; call game_restart") }
+    let .Some(old) = now.get_view("state") else { return pora_args.err_json("'$NOW' holds no state; call game_restart") }
+    let (state, unknown) = match call.args {
+        .Some(a) => match a.get_view("state") { .Some(wanted) => overlay(old, wanted), .None => ("", Vec.new<str>()) }
+        .None => ("", Vec.new<str>())
+    }
+    if unknown.len() > 0u64 { return pora_args.err_json("the state has no field ${joined(unknown.view_of())}") }
+    if !write_session(now, state) { return pora_args.err_json("cannot write '$NEXT'") }
+    act(exe, ["run", "--load", NEXT])
+}
+
+/// Builds the program and carries the live state over, also when fields were added or removed.
+priv fn reload(exe: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let t0 = std.perf.now_ns()
+    let fresh_exe = "$LIVE_DIR/game_new"
+    let (built, text) = run_program(["blood", "build", "game.main", "--dev", "-o", fresh_exe.clone()], BUILD_LIMIT_NS)
+    if !built { return pora_args.err_json("the build failed, the old program stays:\n${end_of(text)}") }
+    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    let fresh = game(fresh_exe, ["run"])
+    if !succeeded(fresh) { return pora_args.err_json("the new program does not start, the old one stays: $fresh") }
+    let .Some(lock) = take_live(true) else { return pora_args.err_json("cannot take '$LOCK'") }
+    let answer = if move_file(fresh_exe, exe) { carry_over(exe, fresh, ms) } else { pora_args.err_json("cannot replace '$exe'") }
+    release_live(move lock)
+    answer
+}
+
+/// Goes on with the live state in the new program. `fresh` is its answer for a new game.
+priv fn carry_over(exe: str, fresh: str, ms: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    let same = act(exe, ["run", "--load", NOW])
+    if succeeded(same) { return with_note(same, "\"build_ms\":$ms,\"kept\":\"the whole state\"") }
+    // The state has other fields now: take a new game and fill in what the old one had
+    let started = (try std.json.Value.parse(fresh)).ok()
+    let before = read_json(NOW)
+    if started is .Some(st) {
+        if before is .Some(b) {
+            if st.get_view("state") is .Some(base) {
+                if b.get_view("state") is .Some(old) {
+                    let (state, gone) = overlay(base, old)
+                    let (_, added) = overlay(old, base)
+                    if write_session(b, state) {
+                        let merged = act(exe, ["run", "--load", NEXT])
+                        if succeeded(merged) {
+                            return with_note(merged, "\"build_ms\":$ms,\"kept\":\"all fields that still exist\",\"new_fields\":${joined(added.view_of())},\"removed_fields\":${joined(gone.view_of())}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "{\"ok\":true,\"build_ms\":$ms,\"kept\":\"nothing: the old state does not fit the new code. Call game_restart\",\"why\":$same}"
+}
+
+/// Adds fields right after `"ok":true`.
+priv fn with_note(answer: str, fields: str) -> str {
+    let head: u64 = 10u64
+    "{\"ok\":true,$fields${answer[head..answer.len()]}"
+}
+
+priv fn end_of(text: str) -> str {
+    if text.len() <= MAX_OUTPUT { return text.clone() }
+    let from = text.len() - MAX_OUTPUT
+    while !text.is_char_boundary(from) { from += 1u64 }
+    "...${text[from..text.len()]}"
+}
+
+/// "" when `name` is safe as a file name.
+fn save_name_error(name: str) -> str {
+    let good = name.len() >= 1u64 && name.len() <= 64u64
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { good = false }
+    }
+    if good { "" } else { "'$name' is not a name: use 1 to 64 letters, digits, - and _" }
+}
+
+/// Changes the live game while nobody else does.
+priv fn change(exe: str, call: pora_mcp.Call) -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Some(lock) = take_live(true) else { return pora_args.err_json("cannot take '$LOCK'") }
+    let t = call.tool
+    let answer = if t == "game_play" { act(exe, ["run", "--load", NOW, "--script", call.text("script", "")]) }
+        else if t == "game_set_state" { set_state(exe, call) }
+        else if t == "game_restart" { act(exe, ["run", "--seed", "${call.number("seed", 1u64)}"]) }
+        else { act(exe, ["run", "--load", "$SAVES_DIR/${call.text("name", "")}.json"]) }
+    release_live(move lock)
+    answer
+}
+
+priv fn run_tool(exe: str, call: pora_mcp.Call) -> str needs { std.sys.Fs, std.sys.Process } {
+    let t = call.tool
+    if t == "game_state" { return game(exe, ["run", "--load", NOW]) }
+    if t == "game_play" || t == "game_set_state" || t == "game_restart" { return change(exe, call) }
+    if t == "game_look" { return game(exe, ["render", PICTURE, "--load", NOW, "--size", "${call.number("width", 960u64)}x${call.number("height", 540u64)}"]) }
+    if t == "game_listen" { return game(exe, ["sound", WAV, "--load", NOW, "--script", call.text("script", "")]) }
+    if t == "game_reload" { return reload(exe) }
+    if t == "game_check" { return game(exe, ["check", "--script", call.text("script", "")]) }
+    if t == "game_test" {
+        let (passed, text) = run_program(["blood", "test", "game", "--guard"], BUILD_LIMIT_NS)
+        return if passed { "{\"ok\":true,\"output\":\"${pora_args.json_escape(end_of(text))}\"}" } else { pora_args.err_json(end_of(text)) }
+    }
+    if t == "game_save" || t == "game_load" {
+        let name = call.text("name", "")
+        let bad = save_name_error(name)
+        if !bad.is_empty() { return pora_args.err_json(bad) }
+        return if t == "game_save" { game(exe, ["run", "--load", NOW, "--save", "$SAVES_DIR/$name.json"]) } else { change(exe, call) }
+    }
+    ""
+}
+
+priv fn picture_base64() -> str needs { std.sys.Fs } {
+    match move (try std.sys.Fs.read(PICTURE)) {
+        .Err(_) => ""
+        .Ok(png) => {
+            let out = Vec.filled<u8>(std.enc.base64_encoded_len(png.len(), .Standard), 0u8)
+            let _ = std.enc.base64_encode_into(png.view_of(), .Standard, mut out)
+            (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+        }
+    }
+}
+
+/// Finds the program and makes sure there is a live game.
+priv fn open_live() -> str needs { std.sys.Fs, std.sys.Process } fails { pora_args.CliError } {
+    let exe = match move (try std.sys.Process.self_path()) {
+        .Ok(p) => move p
+        .Err(_) => fail pora_args.CliError { message: "cannot find the game program" }
+    }
+    if !((try std.sys.Fs.exists("game/package.blood")).ok() ?? false) { fail pora_args.CliError { message: "start it in the project folder, the one that holds `game`" } }
+    if (try std.sys.Fs.make_dir_all(LIVE_DIR)).is_err() || (try std.sys.Fs.make_dir_all(SAVES_DIR)).is_err() { fail pora_args.CliError { message: "cannot create '$LIVE_DIR'" } }
+    if !succeeded(game(exe, ["run", "--load", NOW])) {
+        let started = act(exe, ["run"])
+        if !succeeded(started) { fail pora_args.CliError { message: "the game does not start: $started" } }
+    }
+    exe
+}
+
+/// `./out/game live`: a window on the live game. New code opens a new window that goes on from the same state.
+fn run_live(options: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let exe = match move (try open_live()) {
+        .Ok(p) => move p
+        .Err(e) => return print_answer(pora_args.err_json(e.message), 1u8)
+    }
+    while true {
+        let argv: Vec<str> = [exe.clone(), "play", "--session", NOW.clone()]
+        for i in 0..options.len() { argv.push(options[i].clone()) }
+        let (worked, text) = run_program(argv, 0u64)
+        if !text.starts_with("{\"ok\":true,\"reload\":true") { return print_answer(text, if worked { 0u8 } else { 1u8 }) }
+    }
+    0u8
+}
+
+/// How often a window looks for changes made by others and tells them its own state.
+const SHARE_EVERY_FRAMES: u64 = 15u64
+
+/// One window's side of the live game: the last person to change the file wins.
+struct SharedSession { path: str, exe: str, exe_seen: i64, file_seen: i64 }
+
+/// When the file was last changed, in nanoseconds; 0 when it is not there.
+priv fn changed_at(path: str) -> i64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) { .Ok(st) => st.modified.ns, .Err(_) => 0i64 }
+}
+
+fn SharedSession.new(path: str) -> SharedSession needs { std.sys.Fs, std.sys.Process } {
+    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+    let (exe_seen, file_seen) = if path.is_empty() { (0i64, 0i64) } else { (changed_at(exe), changed_at(path)) }
+    SharedSession { path: path.clone(), exe, exe_seen, file_seen }
+}
+
+fn SharedSession.write<G: pora_game.Game + std.Json>(mut l: SharedSession, s: pora_game.Session<G>) needs { std.sys.Fs } {
+    if l.path.is_empty() { return }
+    let .Some(lock) = take_live(true) else { return }
+    if changed_at(l.exe) == l.exe_seen && changed_at(l.path) == l.file_seen { l.put<G>(s) }
+    release_live(move lock)
+}
+
+priv fn SharedSession.put<G: pora_game.Game + std.Json>(mut l: SharedSession, s: pora_game.Session<G>) needs { std.sys.Fs } {
+    let part = "${l.path}.window"
+    if (try std.sys.Fs.write(part, std.bytes.of_str(pora_game.save_text<G>(s)))).is_ok() && move_file(part, l.path) { l.file_seen = changed_at(l.path) }
+}
+
+/// What a window learns when it looks at the shared session.
+@derive(Copy, Eq)
+enum Shared { Same, OtherState, NewProgram }
+
+/// Takes over changes made by others, or tells them this window's state.
+fn SharedSession.sync<G: pora_game.Game + std.Json>(mut l: SharedSession, mut s: pora_game.Session<G>) -> Shared needs { std.sys.Fs } {
+    if l.path.is_empty() { return .Same }
+    let .Some(lock) = take_live(false) else { return .Same }
+    // First of all: an old program must not write over a state that was fitted to the new one
+    let found: Shared = if changed_at(l.exe) != l.exe_seen { .NewProgram } else { .Same }
+    let at = changed_at(l.path)
+    if found == .Same && at == l.file_seen { l.put<G>(s) }
+    else if found == .Same { if read_session<G>(l.path) is .Ok(theirs) { s = move theirs; l.file_seen = at; found = .OtherState } }
+    release_live(move lock)
+    found
+}
+
+/// Right after new code arrived the state may still be on its way, so this waits for one that fits.
+fn open_shared<G: pora_game.Game + std.Json>(path: str) -> pora_game.Session<G> needs { std.sys.Clock, std.sys.Fs } fails { pora_args.CliError } {
+    let t0 = std.perf.now_ns()
+    while true {
+        match move read_session<G>(path) {
+            .Ok(s) => return move s
+            .Err(e) => if std.perf.now_ns() - t0 > 10u64 * SECOND_NS { fail pora_args.CliError { message: "live: $e" } }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    fail pora_args.CliError { message: "live: no session" }
+}
+
+/// Serves MCP until the client leaves. The session outlives the server: the next one goes on with it.
+fn serve_mcp(title: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pora_args.CliError } {
+    let exe = open_live()?
+    let tools = tools_json()
+    let reader = pora_mcp.stdin_reader()
+    while pora_mcp.next_call(mut reader, title, tools) is .Some(call) {
+        let payload = run_tool(exe, call)
+        let png = if call.tool == "game_look" && succeeded(payload) { picture_base64() } else { "" }
+        let line = if payload.is_empty() { pora_mcp.unknown_tool(call) } else { pora_mcp.tool_result_with_picture(call.id_json, payload, png) }
+        if !pora_mcp.send(line) { break }
+    }
+}

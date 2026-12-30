@@ -2,7 +2,7 @@
 /// Pure Blood (`caps: []`), zero C FFI, zero JSON parser dependency — safe for compact `wasm32`
 /// (`<= 256 KB`) and deterministic Blood VM tape fuzzing (`--engine vm --fuzz 40`).
 ///
-/// Frozen in Phase 7.0 so WS-7B (`level_loader.blood`, `sunken_crypt.blood`) and WS-7C
+/// Frozen in Phase 7.0 so WS-7B (`level_json.blood`, `sunken_crypt.blood`) and WS-7C
 /// (`pora_load_level`, `pora_spawn_prefab`, `pora_export_scene`, `--biome`, browser biome switch)
 /// build against one exact, collision-free API. See `docs/WAVE7_ABI_CONTRACT.md`.
 namespace pora_scene
@@ -534,7 +534,26 @@ pub fn PrefabPlacement.resolved_light(p: PrefabPlacement) -> (f32, f32, f32, f32
     p.kind.default_light()
 }
 
-/// Declarative LevelSpec v1 in-memory IR shared by `level_loader.blood` (WS-7B) and MCP tools (WS-7C).
+/// Enemies every built-in location starts with when a level does not say (`initial_enemies` is `.None`).
+pub const LOCATION_ENEMY_COUNT: u32 = 35u32
+/// Most enemies one fight can hold, roaming and placed together.
+pub const LEVEL_ENEMY_CAP: u32 = 48u32
+pub const MAX_LEVEL_LIGHTS: u64 = 64u64
+
+/// A point light that belongs to no prop. `y` is metres above the ground below it.
+@derive(Copy, Eq, Show)
+pub struct LevelLight {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub intensity: f32
+    pub radius: f32
+}
+
+/// A level as data: what `pora_load_level` reads, the tools edit and `ArenaGame.start_level` turns into a running game.
 pub struct LevelSpec {
     pub version: u32
     pub name: str
@@ -544,8 +563,18 @@ pub struct LevelSpec {
     pub arena_half_m: f32
     pub hero_spawn_x: f32
     pub hero_spawn_z: f32
-    pub initial_enemies: u32
+    pub initial_enemies: Option<u32>
     pub placements: Vec<PrefabPlacement>
+    pub lights: Vec<LevelLight>
+}
+
+/// Roaming plus placed enemies this level starts with.
+pub fn LevelSpec.enemy_count(s: LevelSpec) -> u32 {
+    let n = s.initial_enemies ?? LOCATION_ENEMY_COUNT
+    for i in 0..s.placements.len() {
+        if s.placements[i].kind.is_enemy() { n += 1u32 }
+    }
+    n
 }
 
 pub fn LevelSpec.default_for_biome(biome: BiomeKind, seed: u64) -> LevelSpec {
@@ -556,10 +585,11 @@ pub fn LevelSpec.default_for_biome(biome: BiomeKind, seed: u64) -> LevelSpec {
         weather: biome.default_weather(),
         seed,
         arena_half_m: biome.default_arena_half_m(),
-        hero_spawn_x: 0.0f32,
-        hero_spawn_z: 5.4f32,
-        initial_enemies: 260u32,
+        hero_spawn_x: -2.5f32,
+        hero_spawn_z: 3.5f32,
+        initial_enemies: .None,
         placements: Vec.new(),
+        lights: Vec.new(),
     }
 }
 

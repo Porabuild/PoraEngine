@@ -50,6 +50,8 @@ pub struct DestructionWorld {
     pub props: Vec<DestructibleProp>
     pub chunks: Vec<DebrisChunk>
     pub static_aabbs: Vec<pora_math.Aabb>
+    /// Biome and world seed of the terrain debris lands on; `.None` uses the flat `floor_y`.
+    pub terrain: Option<(u32, u64)>
 }
 
 priv fn inactive_chunk() -> DebrisChunk {
@@ -93,6 +95,14 @@ pub fn DestructionWorld.new(
         props: Vec.with_capacity<DestructibleProp>(std.num.max(max_props, 8u64)),
         chunks,
         static_aabbs: Vec.with_capacity<pora_math.Aabb>(32u64),
+        terrain: .None,
+    }
+}
+
+priv fn ground_y(w: DestructionWorld, pos: pora_math.Vec3) -> f32 {
+    match w.terrain {
+        .Some((biome_id, seed)) => pora_math.terrain_height_seeded(biome_id, seed, pos.x, pos.z)
+        .None => w.floor_y
     }
 }
 
@@ -422,12 +432,13 @@ pub fn DestructionWorld.step(mut w: DestructionWorld, dt: f32) {
             w.chunks[i].pos = w.chunks[i].pos.add(w.chunks[i].vel.scale(sub_dt))
             w.chunks[i].rot = integrate_quat(w.chunks[i].rot, w.chunks[i].ang_vel, sub_dt)
 
-            // Exact rotated box bottom against floor_y
+            // Exact rotated box bottom against the ground
             let eff_hy = rotated_box_half_y(w.chunks[i].rot, w.chunks[i].half_extents)
+            let floor_y = ground_y(w, w.chunks[i].pos)
             let on_floor = false
-            if w.chunks[i].pos.y - eff_hy <= w.floor_y + 0.005f32 {
-                if w.chunks[i].pos.y - eff_hy < w.floor_y {
-                    w.chunks[i].pos.y = w.floor_y + eff_hy
+            if w.chunks[i].pos.y - eff_hy <= floor_y + 0.005f32 {
+                if w.chunks[i].pos.y - eff_hy < floor_y {
+                    w.chunks[i].pos.y = floor_y + eff_hy
                 }
                 on_floor = true
                 if w.chunks[i].vel.y < 0.0f32 {
@@ -474,8 +485,9 @@ pub fn DestructionWorld.step(mut w: DestructionWorld, dt: f32) {
             }
 
             // Re-enforce floor clamp after AABB projection
-            if w.chunks[i].pos.y - eff_hy < w.floor_y {
-                w.chunks[i].pos.y = w.floor_y + eff_hy
+            let end_floor_y = ground_y(w, w.chunks[i].pos)
+            if w.chunks[i].pos.y - eff_hy < end_floor_y {
+                w.chunks[i].pos.y = end_floor_y + eff_hy
                 if w.chunks[i].vel.y < 0.0f32 { w.chunks[i].vel.y = 0.0f32 }
                 on_floor = true
             }

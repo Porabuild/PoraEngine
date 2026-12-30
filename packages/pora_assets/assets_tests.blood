@@ -914,3 +914,69 @@ test "wave10_nb_svt_imported_pbr_tile_zero_synthetic_offset_psnr" {
     let psnr = (-10.0f64 * std.f64.log10(mse / n_px.to_f64())).to_f32()
     assert(psnr >= 28.0f32)
 }
+
+priv fn raw_glb(json: str, bin: [u8]) -> Vec<u8> {
+    let js: [u8] = json
+    let jpad = (4u64 - js.len() % 4u64) % 4u64
+    let out = Vec.with_capacity<u8>(28u64 + js.len() + jpad + bin.len())
+    push_u32_le(mut out, 0x4654_6C67u32)
+    push_u32_le(mut out, 2u32)
+    push_u32_le(mut out, (28u64 + js.len() + jpad + bin.len()).to_u32())
+    push_u32_le(mut out, (js.len() + jpad).to_u32())
+    push_u32_le(mut out, 0x4E4F_534Au32)
+    for i in 0u64..js.len() { out.push(js[i]) }
+    for _ in 0u64..jpad { out.push(32u8) }
+    push_u32_le(mut out, bin.len().to_u32())
+    push_u32_le(mut out, 0x004E_4942u32)
+    for i in 0u64..bin.len() { out.push(bin[i]) }
+    out
+}
+
+/// One triangle whose accessor, bufferView and primitive JSON come from the caller.
+priv fn tri_glb(accessor: str, view_json: str, extra_prim: str, extra_root: str) -> Vec<u8> {
+    let bin = Vec.with_capacity<u8>(48u64)
+    let coords: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    for i in 0u64..9u64 { push_f32_le(mut bin, coords[i]) }
+    for i in 0u32..3u32 { push_u32_le(mut bin, i) }
+    raw_glb("{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}$extra_prim}]}],\"accessors\":[$accessor],\"bufferViews\":[$view_json]$extra_root}", bin.view_of())
+}
+
+priv fn glb_error(bytes: [u8]) -> str {
+    match try parse_glb_scene(bytes) {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+}
+
+test "malformed glb sizes and offsets are errors, never overflow traps" {
+    let acc = "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}"
+    let bv = "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}"
+    assert glb_error(tri_glb(acc, bv, "", "").view_of()) == ""
+
+    let max = "18446744073709551615"
+    let bad_acc = [
+        "{\"bufferView\":0,\"byteOffset\":$max,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}",
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":$max,\"type\":\"VEC3\"}",
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":1537228672809129303,\"type\":\"VEC3\"}",
+        "{\"bufferView\":0,\"byteOffset\":-4,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}",
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}",
+        "{\"bufferView\":$max,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}",
+    ]
+    for i in 0u64..bad_acc.len() {
+        assert glb_error(tri_glb(bad_acc[i], bv, "", "").view_of()).contains("glTF")
+    }
+    let bad_bv = [
+        "{\"buffer\":0,\"byteOffset\":$max,\"byteLength\":36}",
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":$max}",
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"byteStride\":$max}",
+        "{\"buffer\":0,\"byteOffset\":-1,\"byteLength\":36}",
+        "{\"buffer\":1,\"byteOffset\":0,\"byteLength\":36}",
+    ]
+    for i in 0u64..bad_bv.len() {
+        assert glb_error(tri_glb(acc, bad_bv[i], "", "").view_of()).contains("glTF")
+    }
+    // Indices that do not fit 32 bits must not wrap around to a valid entry
+    assert glb_error(tri_glb(acc, bv, ",\"material\":4294967296", "").view_of()).contains("material")
+    assert glb_error(tri_glb(acc, bv, "", ",\"textures\":[{\"source\":4294967296}]").view_of()).contains("source")
+    assert glb_error(tri_glb(acc, bv, "", ",\"skins\":[{\"joints\":[4294967296]}]").view_of()).contains("joint")
+}

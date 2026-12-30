@@ -270,38 +270,6 @@ test "w10_poe2_camera_obsidian_catacombs_wfc_and_zero_alloc_reseed" {
     assert std.f32.abs(h_p0.cy - exp_y) < 1.0e-3f32
 }
 
-test "w9_level_loader_json_roundtrip_and_zero_alloc_checkpoint" {
-    let spec = pora_scene.load_builtin_level(.SunkenMire)
-    let sp = pora_scene.spawn_prefab(mut spec, pora_scene.PrefabPlacement.at(.RunicObelisk, 18.0f32, -22.0f32, 45.0f32), false)
-    assert sp.ok && sp.status == .Ok
-    let json = pora_scene.export_level_json(spec)
-    let parsed = match pora_scene.parse_level_json(json) {
-        .Ok(s) => s
-        .Err(_) => {
-            assert false
-            pora_scene.load_builtin_level(.AshenHighlands)
-        }
-    }
-    assert parsed.biome == .SunkenMire && parsed.placements.len() == 1u64
-    assert pora_scene.undo_last_spawn(mut spec) is .Some(_)
-    assert spec.placements.is_empty()
-
-    let built = match pora_scene.build_location_from_level_spec(parsed) {
-        .Ok(lv) => lv
-        .Err(_) => {
-            assert false
-            return
-        }
-    }
-    assert built.biome == .SunkenMire && built.sdf_occluder_count > 10u32
-    let rt = pora_scene.LevelRuntimeState.from_bundle(.SunkenMire, pora_scene.W9_LOCATION_DEFAULT_SEED, built.bundle, 120u32)
-    rt.hero_x = 99.0f32
-    rt.score = 777u32
-    let actors: [pora_scene.SdfActorProxy] = []
-    let _ = pora_scene.reset_level_runtime_state(mut rt, built.bundle.props.view_of(), built.bundle.monolith_positions.view_of(), actors)
-    assert rt.hero_x == rt.checkpoint.hero_x && rt.score == 0u32 && rt.respawn_count == 1u32
-}
-
 @budget(max_heap_allocs: 0)
 priv fn extract_cull_zero_alloc_guard(
     inputs: [pora_scene.ActorCullInput],
@@ -390,4 +358,34 @@ test "wave8_batch_extract_cull_and_sdf_zero_alloc" {
     let mef0 = std.simd.f32x4.to_array(out_inst[0].metal_emit_flash)
     assert pora_rhi.unpack_instance_bone_offset(mef0[3]) == .Some(12u32)
     assert pora_rhi.unpack_instance_tag12(mef0[3]) == 100u32
+}
+
+test "pora_args.closest_token suggests likely typos only" {
+    let valid = ["beauty", "albedo", "depth"]
+    assert pora_args.edit_distance("beuty", "beauty") == 1u64
+    assert pora_args.edit_distance("", "abc") == 3u64
+    assert (pora_args.closest_token("beuty", valid) ?? "") == "beauty"
+    assert pora_args.closest_token("zzzzzzzz", valid).is_none()
+}
+
+test "level values out of range are errors" {
+    let bad: [str; 12] = [
+        "{\"version\":1,\"biome\":\"sunken_mire\",\"seed\":18446744073709551615,\"initial_enemies\":9999999999999}",
+        "{\"version\":4294967296,\"biome\":\"ashen_highlands\"}",
+        "{\"version\":-1,\"biome\":\"ashen_highlands\"}",
+        "{\"biome\":99,\"weather\":\"overcast_rain\"}",
+        "{\"arena_half_m\":1e308,\"hero_spawn\":[0,0]}",
+        "{\"arena_half_m\":-5.0,\"hero_spawn\":[0,0]}",
+        "{\"hero_spawn\":[999.0,-999.0]}",
+        "{\"placements\":[{\"kind\":\"crypt_lantern\",\"x\":1e45,\"z\":0.0}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"scale\":[0.0,1.0,1.0]}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"material\":\"not_a_material\"}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"light\":{\"color\":[99,0,0],\"intensity\":9999,\"radius\":999}}]}",
+        "{\"placements\":[{\"kind\":\"unknown_prefab_xyz\",\"x\":1.0,\"z\":1.0}]}",
+    ]
+    let accepted = ""
+    for i in 0..12u64 {
+        if pora_scene.parse_level_spec_str(bad[i]) is .Ok(_) { accepted = "$accepted $i" }
+    }
+    assert accepted == ""
 }

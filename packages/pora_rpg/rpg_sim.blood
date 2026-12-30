@@ -8,6 +8,8 @@ namespace pora_rpg
 pub const ENEMY_CHILL_SLOW_FACTOR: f32 = 0.55f32 // 45% slow from Frost Nova
 pub const REVIVE_RADIUS_M: f32 = 3.0f32
 pub const REVIVE_DURATION_S: f32 = 2.0f32
+/// Only this player slot may switch the location or reroll the seed, because both reset the world for everyone.
+pub const WORLD_OWNER_SLOT: u64 = 0u64
 
 @inline priv fn normalize_biome_id(biome_id: u32) -> u32 {
     if biome_id == pora_math.BIOME_SUNKEN_MIRE {
@@ -41,7 +43,7 @@ pub fn hero_spawn_offset(player_id: u8) -> (f32, f32) {
     else { (2.5f32, -3.5f32) }
 }
 
-priv fn make_enemy(biome_id: u32, world_seed: u64, archetype: u8, is_boss: bool, pack_id: u8, raw_x: f32, raw_z: f32, yaw: f32) -> EnemyArpgState {
+pub fn make_enemy(biome_id: u32, world_seed: u64, archetype: u8, is_boss: bool, pack_id: u8, raw_x: f32, raw_z: f32, yaw: f32) -> EnemyArpgState {
     let (wx, wz) = find_walkable_near_seeded(biome_id, world_seed, raw_x, raw_z)
     let wy = pora_math.terrain_height_seeded(biome_id, world_seed, wx, wz)
     let max_hp = if is_boss { 1200.0f32 }
@@ -63,6 +65,9 @@ priv fn make_enemy(biome_id: u32, world_seed: u64, archetype: u8, is_boss: bool,
         action_tag: ACTION_TAG_LOCOMOTION,
         action_timer: 0.0f32,
         attack_cd: 0.4f32,
+        action_dur_cs: 0u8,
+        stride_q16: 0u16,
+        gait_speed: 0.0f32,
     }
 }
 
@@ -204,6 +209,8 @@ pub fn CoopArpgState.initial_seeded(seed: u64, biome_id: u32, player_count_in: u
         total_kills: 0u32,
         boss_kills: 0u32,
         survival_s: 0.0f32,
+        camp_x: 0.0f32,
+        camp_z: 0.0f32,
         heroes: [h0, h1, h2, h3],
         enemies: [ee; 48],
         hazards: [eh; 32],
@@ -228,7 +235,7 @@ pub fn instant_camp_respawn(mut s: CoopArpgState) {
     for hi in 0..4u64 {
         if !s.heroes[hi].active { continue }
         let (ox, oz) = hero_spawn_offset(hi.to_u8())
-        let (wx, wz) = find_walkable_near_seeded(bm, ws, ox, oz)
+        let (wx, wz) = find_walkable_near_seeded(bm, ws, s.camp_x + ox, s.camp_z + oz)
         s.heroes[hi].alive = true
         s.heroes[hi].downed = false
         s.heroes[hi].revive_progress = 0.0f32
@@ -282,9 +289,11 @@ pub fn damage_hero(mut s: CoopArpgState, hi: u64, raw_dmg: f32) {
         s.heroes[hi].revive_progress = 0.0f32
         s.heroes[hi].action_tag = ACTION_TAG_DEATH
         s.heroes[hi].action_timer = 0.6f32
+        s.heroes[hi].action_dur = 0.6f32
     } else if s.heroes[hi].action_timer <= 0.0f32 {
         s.heroes[hi].action_tag = ACTION_TAG_HIT_FLINCH
         s.heroes[hi].action_timer = 0.16f32
+        s.heroes[hi].action_dur = 0.16f32
     }
 }
 
@@ -522,6 +531,31 @@ priv fn step_hazards(mut s: CoopArpgState, dt: f32) {
     }
 }
 
+/// Eases the view-only gait speed toward `speed` and advances the stride by distance walked, so feet don't skate.
+priv fn advance_enemy_gait(mut s: CoopArpgState, ei: u64, speed: f32, dt: f32) {
+    let arch = s.enemies[ei].archetype
+    let stride_m = if arch == ENEMY_MIRE_WRAITH { 1.60f32 }
+        else if arch == ENEMY_DREAD_RAVAGER { 1.50f32 }
+        else if s.enemies[ei].is_boss { 2.00f32 }
+        else { 1.86f32 }
+    s.enemies[ei].gait_speed = std.f32.lerp(s.enemies[ei].gait_speed, speed, std.f32.min(1.0f32, dt * 14.0f32))
+    let ph = s.enemies[ei].stride_phase() + speed * dt / stride_m
+    s.enemies[ei].stride_q16 = ((ph - std.f32.floor(ph)) * 65536.0f32).to_u32().to_u16()
+}
+
+/// Advances the hero's view-only gait cycle at the cadence of the idle/walk/jog/sprint clip its speed selects.
+priv fn advance_hero_gait(mut s: CoopArpgState, hi: u64, dt: f32) {
+    let vx = s.heroes[hi].vx
+    let vz = s.heroes[hi].vz
+    let speed = std.f32.sqrt(vx * vx + vz * vz)
+    let cadence = if speed < 0.35f32 { 0.5f32 }
+        else if speed < 3.9f32 { speed / 2.6f32 * 3.0f32 }
+        else if speed < 6.6f32 { speed / 5.4f32 * 3.0f32 }
+        else { speed / 7.8f32 * 3.0f32 }
+    let ph = s.heroes[hi].stride_phase + cadence * dt
+    s.heroes[hi].stride_phase = ph - std.f32.floor(ph)
+}
+
 priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
     let bm = s.active_biome
     let ws = s.world_seed
@@ -530,6 +564,7 @@ priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
 
         s.enemies[ei].flash = std.f32.max(0.0f32, s.enemies[ei].flash - dt * 4.5f32)
         s.enemies[ei].action_timer = std.f32.max(0.0f32, s.enemies[ei].action_timer - dt)
+        if s.enemies[ei].action_timer <= 0.0f32 { s.enemies[ei].action_tag = ACTION_TAG_LOCOMOTION }
         s.enemies[ei].chill_timer = std.f32.max(0.0f32, s.enemies[ei].chill_timer - dt)
         if s.enemies[ei].burn_timer > 0.0f32 {
             s.enemies[ei].burn_timer = std.f32.max(0.0f32, s.enemies[ei].burn_timer - dt)
@@ -551,7 +586,10 @@ priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
             let d2 = dx * dx + dz * dz
             if d2 < best_d2 { best_d2 = d2; tgt_hi = hi }
         }
-        if tgt_hi >= 4u64 { continue }
+        if tgt_hi >= 4u64 {
+            advance_enemy_gait(mut s, ei, 0.0f32, dt)
+            continue
+        }
 
         let dx = s.heroes[tgt_hi].x - s.enemies[ei].x
         let dz = s.heroes[tgt_hi].z - s.enemies[ei].z
@@ -587,6 +625,7 @@ priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
                     s.enemies[ei].attack_cd = 2.3f32
                     s.enemies[ei].action_tag = ACTION_TAG_COMBO_1
                     s.enemies[ei].action_timer = 0.35f32
+                    s.enemies[ei].action_dur_cs = 35u8
                     let bx = s.enemies[ei].x + dir_x * 0.9f32
                     let bz = s.enemies[ei].z + dir_z * 0.9f32
                     spawn_hazard(mut s, SpellHazardState {
@@ -621,6 +660,7 @@ priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
                         s.enemies[ei].attack_cd = if boss_phase >= 3u32 { 0.82f32 } else if boss_phase == 2u32 { 1.05f32 } else { 1.55f32 }
                         s.enemies[ei].action_tag = ACTION_TAG_COMBO_1
                         s.enemies[ei].action_timer = 0.55f32
+                        s.enemies[ei].action_dur_cs = 55u8
                         damage_hero(mut s, tgt_hi, if boss_phase >= 3u32 { 34.0f32 } else if boss_phase == 2u32 { 28.0f32 } else { 20.0f32 })
                     } else if dist < 24.0f32 {
                         let tx = s.heroes[tgt_hi].x
@@ -628,6 +668,7 @@ priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
                         let ty = pora_math.terrain_height_seeded(bm, ws, tx, tz)
                         s.enemies[ei].action_tag = ACTION_TAG_HEAVY_RMB
                         s.enemies[ei].action_timer = 0.75f32
+                        s.enemies[ei].action_dur_cs = 75u8
 
                         if boss_phase == 1u32 {
                             s.enemies[ei].attack_cd = 3.5f32
@@ -711,6 +752,7 @@ priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
                     s.enemies[ei].attack_cd = 1.45f32
                     s.enemies[ei].action_tag = ACTION_TAG_COMBO_1
                     s.enemies[ei].action_timer = 0.42f32
+                    s.enemies[ei].action_dur_cs = 42u8
                     damage_hero(mut s, tgt_hi, 18.0f32)
                 }
             } else {
@@ -727,12 +769,15 @@ priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
                     s.enemies[ei].attack_cd = 1.15f32
                     s.enemies[ei].action_tag = ACTION_TAG_COMBO_1
                     s.enemies[ei].action_timer = 0.30f32
+                    s.enemies[ei].action_dur_cs = 30u8
                     damage_hero(mut s, tgt_hi, 11.0f32)
                 }
             }
         }
 
         // Apply knockback damping + chilled velocity
+        let from_x = s.enemies[ei].x
+        let from_z = s.enemies[ei].z
         let damp = std.f32.max(0.0f32, 1.0f32 - dt * 8.0f32)
         s.enemies[ei].vx = s.enemies[ei].vx * damp
         s.enemies[ei].vz = s.enemies[ei].vz * damp
@@ -754,6 +799,12 @@ priv fn step_enemies(mut s: CoopArpgState, dt: f32) {
                 s.enemies[ei].y = pora_math.terrain_height_seeded(bm, ws, s.enemies[ei].x, nz)
             }
         }
+        // Legs follow ground actually covered under the enemy's own power: a blocked enemy stops, a shoved one doesn't run.
+        let gx = s.enemies[ei].x - from_x
+        let gz = s.enemies[ei].z - from_z
+        let covered = std.f32.sqrt(gx * gx + gz * gz) / dt
+        let intent = std.f32.sqrt(move_x * move_x + move_z * move_z) * slow_mul
+        advance_enemy_gait(mut s, ei, std.f32.min(covered, intent), dt)
     }
 }
 
@@ -812,11 +863,11 @@ pub fn CoopArpgState.step_tick(mut s: CoopArpgState, inputs: [pora_net.NetInputF
                 s.heroes[hi].equip[0].weapon_kind = arg
             }
             recalc_hero_stats(mut s, hi)
-        } else if op == pora_net.RPG_CMD_SWITCH_LOCATION {
+        } else if op == pora_net.RPG_CMD_SWITCH_LOCATION && hi == WORLD_OWNER_SLOT {
             let nb = normalize_biome_id(arg.to_u32())
             s.active_biome = nb
             switched_biome = true
-        } else if op == pora_net.RPG_CMD_REROLL_SEED {
+        } else if op == pora_net.RPG_CMD_REROLL_SEED && hi == WORLD_OWNER_SLOT {
             if arg <= 2u8 {
                 s.active_biome = arg.to_u32()
             }
@@ -860,6 +911,7 @@ pub fn CoopArpgState.step_tick(mut s: CoopArpgState, inputs: [pora_net.NetInputF
                     s.heroes[ai].revive_progress = s.heroes[ai].revive_progress + dt / REVIVE_DURATION_S
                     s.heroes[hi].action_tag = ACTION_TAG_REVIVE
                     s.heroes[hi].action_timer = 0.15f32
+                    s.heroes[hi].action_dur = 0.30f32
                     reviving = true
                     if s.heroes[ai].revive_progress >= 1.0f32 {
                         s.heroes[ai].downed = false
@@ -881,6 +933,7 @@ pub fn CoopArpgState.step_tick(mut s: CoopArpgState, inputs: [pora_net.NetInputF
         // Movement (reduced while channeling revive)
         let move_scale = if reviving { 0.25f32 } else { 1.0f32 }
         move_hero_terrain(mut s, hi, mx * move_scale, mz * move_scale, dt)
+        advance_hero_gait(mut s, hi, dt)
         if s.heroes[hi].vx * s.heroes[hi].vx + s.heroes[hi].vz * s.heroes[hi].vz > 0.04f32 && s.heroes[hi].action_timer <= 0.0f32 {
             s.heroes[hi].yaw = std.f32.atan2(s.heroes[hi].vx, s.heroes[hi].vz)
         }
@@ -921,6 +974,8 @@ pub fn CoopArpgState.step_tick(mut s: CoopArpgState, inputs: [pora_net.NetInputF
 
     // Location switch / seed reroll: re-ground ALL active heroes, clear hazards/loot, reseed biome packs + Boss
     if switched_biome {
+        s.camp_x = 0.0f32
+        s.camp_z = 0.0f32
         for hi in 0..4u64 {
             if !s.heroes[hi].active { continue }
             let (ox, oz) = hero_spawn_offset(hi.to_u8())

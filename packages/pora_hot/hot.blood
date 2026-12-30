@@ -10,7 +10,19 @@ pub struct HotError {
 
 pub extern service NativeHotHost {
     fn load(dylib_path: std.ffi.CStr, symbol_name: std.ffi.CStr, generation: u32) -> u64 = "pora_hot_host_load"
-    fn step(handle: u64, state_box: u64, dt: f32, move_x: f32, move_z: f32, dash: u32) -> u64 = "pora_hot_host_step"
+    fn step(
+        handle: u64,
+        state_box: u64,
+        dt: f32,
+        move_x: f32,
+        move_z: f32,
+        dash: u32,
+        aim_yaw: f32,
+        aim_dist: f32,
+        buttons: u32,
+        rpg_cmd_op: u32,
+        rpg_cmd_arg: u32,
+    ) -> u64 = "pora_hot_host_step"
     fn unload(handle: u64) = "pora_hot_host_unload"
     fn last_error(mut dst: [u8]) -> u64 = "pora_hot_host_last_error"
 }
@@ -60,8 +72,11 @@ pub fn HotModule.reload(mut m: HotModule, dylib_path: str, symbol_name: str) -> 
     }
 }
 
-pub fn HotModule.step(m: HotModule, state_box: u64, dt: f32, move_x: f32, move_z: f32, dash: bool) -> u64 needs { NativeHotHost } {
-    NativeHotHost.step(m.handle, state_box, dt, move_x, move_z, if dash { 1u32 } else { 0u32 })
+pub fn HotModule.step(m: HotModule, state_box: u64, dt: f32, inp: pora_game_survivors.PlayerInput) -> u64 needs { NativeHotHost } {
+    NativeHotHost.step(
+        m.handle, state_box, dt, inp.move_x, inp.move_z, if inp.dash { 1u32 } else { 0u32 },
+        inp.aim_yaw, inp.aim_dist, inp.buttons.to_u32(), inp.rpg_cmd_op.to_u32(), inp.rpg_cmd_arg.to_u32(),
+    )
 }
 
 pub fn HotModule.unload(move m: HotModule) needs { NativeHotHost } {

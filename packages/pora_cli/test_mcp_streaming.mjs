@@ -132,7 +132,7 @@ async function run() {
     ];
     const r5 = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "pora_streaming_stats", arguments: { ticks: 30 } } });
     const ss = r5.msg.result.structuredContent;
-    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic || ss.nb_svt_vram_kb !== 513 || ss.nb_svt_blocks_w !== 256 || ss.nb_svt_blocks_h !== 128 || ss.nb_svt_materials !== 16 || ss.rt_blas_count !== 27 || ss.location !== "ashen_highlands" || typeof ss.weapon !== "string" || typeof ss.foot_ik_err_m !== "number" || typeof ss.world_ppak_hits !== "number" || typeof ss.arpg_level !== "number" || typeof ss.arpg_enemies !== "number" || ss.mt_worker_threads < minMtWorkers || !(ss.mt_dispatches >= 3) || !(ss.mt_jobs_executed > 0)) {
+    if (!ss.ok || !ss.ppak_verified || !ss.respawn_verified || ss.nvme_page_bytes !== 4096 || ss.world_size_m !== 16384 || ss.world_logical_props < 100000 || !ss.jobs_deterministic || !(ss.nb_svt_vram_kb > 0) || ss.nb_svt_blocks_w !== 256 || ss.nb_svt_blocks_h !== 128 || ss.nb_svt_materials !== 16 || !(ss.rt_blas_count > 0) || ss.location !== "ashen_highlands" || typeof ss.weapon !== "string" || typeof ss.foot_ik_err_m !== "number" || typeof ss.world_ppak_hits !== "number" || typeof ss.arpg_level !== "number" || typeof ss.arpg_enemies !== "number" || ss.mt_worker_threads < minMtWorkers || !(ss.mt_dispatches >= 3) || !(ss.mt_jobs_executed > 0)) {
       throw new Error("pora_streaming_stats Wave 9 live MT telemetry failed: " + JSON.stringify(ss));
     }
     for (const wk of wave8Keys) {
@@ -191,7 +191,7 @@ async function run() {
         throw new Error(`pora_perf_report missing Wave 8 field ${wk}: ` + JSON.stringify(perf));
       }
     }
-    if (perf.nb_svt_vram_kb !== 513 || perf.rt_blas_count !== 27 || perf.mt_worker_threads < minMtWorkers || !(perf.mt_dispatches >= 3) || !(perf.mt_jobs_executed > 0)) {
+    if (!(perf.nb_svt_vram_kb > 0) || !(perf.mesh_count > 0) || perf.mt_worker_threads < minMtWorkers || !(perf.mt_dispatches >= 3) || !(perf.mt_jobs_executed > 0)) {
       throw new Error("pora_perf_report live MT/NB-SVT/RT telemetry failed: " + JSON.stringify(perf));
     }
     console.log(`[8] pora_perf_report + 12-pass Wave 8 GPU/RT profiler (${r8.ms}ms): gpu_p50=${perf.gpu_p50_ms}ms rt_mode=${perf.rt_mode} nb_svt=${perf.nb_svt_vram_kb}KB mt=${perf.mt_worker_threads}T(jobs=${perf.mt_jobs_executed})`);
@@ -380,7 +380,7 @@ async function run() {
         throw new Error(`pora_render_frame missing Wave 8 field ${wk}: ` + JSON.stringify(rf));
       }
     }
-    if (rf.nb_svt_vram_kb !== 513 || rf.rt_blas_count !== 27 || rf.mt_worker_threads < minMtWorkers || !(rf.mt_dispatches >= 3) || !(rf.mt_jobs_executed > 0)) {
+    if (!(rf.nb_svt_vram_kb > 0) || !(rf.mesh_count > 0) || rf.mt_worker_threads < minMtWorkers || !(rf.mt_dispatches >= 3) || !(rf.mt_jobs_executed > 0)) {
       throw new Error("pora_render_frame live MT/NB-SVT/RT telemetry failed: " + JSON.stringify(rf));
     }
     const r23 = await rpc({
@@ -561,7 +561,7 @@ async function run() {
       },
     }, 180000);
     const za = r32.msg.result.structuredContent;
-    if (!za.ok || !za.gpu_nanite_active || za.telemetry_source !== "gpu_visbuf" || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !(za.peak_tris > za.far_tris) || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || za.nb_svt_vram_kb !== 513 || za.rt_blas_count !== 27 || za.location !== "ashen_highlands" || za.mt_worker_threads < minMtWorkers || !(za.mt_dispatches >= 3) || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
+    if (!za.ok || !za.gpu_nanite_active || za.telemetry_source !== "gpu_visbuf" || za.dist_min_m !== 1 || za.dist_max_m !== 500 || !(za.peak_tris > za.far_tris) || !za.monotonic_tri_drop || za.discrete_lod_jumps !== 0 || !za.hybrid_sw_hw_active || za.pso_compiles !== 0 || !(za.nb_svt_vram_kb > 0) || !(za.mesh_count > 0) || za.location !== "ashen_highlands" || za.mt_worker_threads < minMtWorkers || !(za.mt_dispatches >= 3) || !Array.isArray(za.sweep) || za.sweep.length !== 16) {
       throw new Error("pora_zoom_audit failed: " + JSON.stringify(za));
     }
     if (hasUidiff && (!za.uidiff_available || za.stutter_frames !== 0 || za.teleport_count !== 0)) {

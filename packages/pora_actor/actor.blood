@@ -1,0 +1,506 @@
+/// A character that moves by motion matching: several times a second it looks through the recordings for the frame that
+/// fits best to where its feet are and where it is about to go, and goes on from there. There are no transitions to set up.
+/// An `Actor` is plain data, so it belongs into the game's state and is saved and replayed with it.
+namespace pora_actor
+
+const STEP: f32 = 1.0f32 / 60.0f32
+/// Steps between two searches
+const SEARCH_EVERY: u32 = 6u32
+/// Seconds after which half of the jump between two recordings is gone
+const BLEND_HALF_S: f32 = 0.09f32
+const BLENDS_MAX: u64 = 5u64
+/// Recordings may play this much slower or faster to fit the character's speed
+const RATE_MIN: f32 = 0.8f32
+const RATE_MAX: f32 = 1.3f32
+/// Loops may also take shorter or longer steps, so together they reach from half to one and a half times their speed
+const STRIDE_MIN: f32 = 0.55f32
+const STRIDE_MAX: f32 = 1.2f32
+/// How hard a foot is pulled back to the recording
+const CATCH_UP: f32 = 14.0f32
+/// A foot stays where it stands until the body has moved this far away from it, in metres
+const HOLD_REACH: f32 = 0.22f32
+
+/// A jump from one frame of the recordings to another that is still being smoothed out. Both recordings play on
+/// meanwhile, so nothing stops or starts suddenly.
+@derive(Copy, std.Json)
+pub struct Blend { from: Playing, to: Playing, age_s: f32 }
+
+/// A place in a recording: the frame inside the clip, with a fraction, and how fast it plays (backwards below zero).
+/// Clip and frame stay apart, because a sum of both would round up into the next clip.
+@derive(Copy, std.Json)
+pub struct Playing { clip: u32, at: f32, rate: f32 }
+
+/// A foot and how far it is away from where the recording has it.
+@derive(Copy, std.Json)
+pub struct Foot { held: bool, seen: pora_math.Vec3, at: pora_math.Vec3, off: pora_math.Vec3, off_vel: pora_math.Vec3 }
+
+/// What the arms and the upper body do on their own while the legs walk.
+@derive(Copy, std.Json)
+pub struct UpperBody { clip: u32, at: f32, weight: f32, ending: bool }
+
+@derive(std.Json)
+pub struct Actor {
+    /// The point on the ground it stands on. Change it freely, for example to keep it out of walls.
+    pub pos: pora_math.Vec3
+    /// Where it looks, in radians; 0 is along -Z
+    pub yaw: f32
+    pub vel: pora_math.Vec3
+    /// Body height in metres
+    pub height: f32
+    /// Which recordings it stands and walks with
+    pub style: Style
+    /// True in the one step in which a strike lands or a spell leaves the hand
+    pub landed: bool
+    clip: u32
+    /// Frame inside the clip, with a fraction
+    at: f32
+    /// Plays the recording backwards, for walking back faster than anyone was recorded
+    backwards: bool
+    rate: f32
+    /// Length of its steps against the recording
+    stride: f32
+    /// How far the legs are turned away from the body for running sideways
+    legs_yaw: f32
+    legs_spin: f32
+    until_search: u32
+    blends: Vec<Blend>
+    left: Foot
+    right: Foot
+    upper: Option<UpperBody>
+}
+
+@derive(Copy)
+priv struct Search { clip: u32, at: f32, backwards: bool, cost: f32 }
+
+pub fn Actor.new(pos: pora_math.Vec3) -> Actor {
+    let foot = Foot { held: false, seen: pos, at: pora_math.VEC3_ZERO, off: pora_math.VEC3_ZERO, off_vel: pora_math.VEC3_ZERO }
+    Actor {
+        pos, yaw: 0.0f32, vel: pora_math.VEC3_ZERO, height: 1.8f32, style: .Free, landed: false,
+        clip: Move.index(.Idle), at: 0.0f32, backwards: false, rate: 1.0f32, stride: 1.0f32, legs_yaw: 0.0f32, legs_spin: 0.0f32, until_search: 0u32,
+        blends: Vec.new<Blend>(), left: foot, right: foot, upper: .None,
+    }
+}
+
+priv fn wrap_angle(a: f32) -> f32 { a - TWO_PI * std.f32.round(a / TWO_PI) }
+const TWO_PI: f32 = 6.2831853f32
+
+/// The angle that looks along `dir`.
+pub fn yaw_of(dir: pora_math.Vec3) -> f32 { std.f32.atan2(-dir.x, -dir.z) }
+
+/// The way the character looks.
+pub fn Actor.forward(a: Actor) -> pora_math.Vec3 { pora_math.Quat.from_yaw(a.yaw).turn(pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)) }
+
+priv fn acting(a: Actor) -> bool { CLIPS[a.clip.to_u64()].style == .Action }
+
+/// True while an action plays that must not be cut short yet.
+pub fn Actor.busy(a: Actor) -> bool {
+    let c = CLIPS[a.clip.to_u64()]
+    c.style == .Action && (c.loops || a.clip == Move.index(.Die) || a.at < c.free.to_f32())
+}
+
+pub fn Actor.doing(a: Actor, m: Move) -> bool {
+    let up = match a.upper { .Some(u) => !u.ending && u.clip == Move.index(m), .None => false }
+    up || a.clip == Move.index(m)
+}
+
+/// Starts an action with the whole body, whatever it did before. Moves that loop go on until `stop`.
+pub fn Actor.play(mut a: Actor, m: Move) {
+    a.jump_to(Move.index(m), 0.0f32, false)
+    a.rate = 1.0f32
+    a.blends[a.blends.len() - 1u64].to.rate = 1.0f32
+}
+
+/// Plays an action with the upper body only, so the character can walk on. Moves that loop go on until `stop`.
+pub fn Actor.play_upper(mut a: Actor, m: Move) {
+    let weight = match a.upper { .Some(u) => u.weight, .None => 0.0f32 }
+    a.upper = .Some(UpperBody { clip: Move.index(m), at: 0.0f32, weight, ending: false })
+}
+
+/// Ends the action and goes back to standing and walking.
+pub fn Actor.stop(mut a: Actor) {
+    if a.upper is .Some(u) { a.upper = .Some(UpperBody { clip: u.clip, at: u.at, weight: u.weight, ending: true }) }
+    if acting(a) { a.search(pora_math.VEC3_ZERO, a.yaw, true) }
+}
+
+priv fn Actor.jump_to(mut a: Actor, clip: u32, at: f32, backwards: bool) {
+    if a.blends.len() == BLENDS_MAX { for i in 1u64..BLENDS_MAX { a.blends[i - 1u64] = a.blends[i] }; a.blends.truncate(BLENDS_MAX - 1u64) }
+    a.blends.push(Blend {
+        from: Playing { clip: a.clip, at: a.at, rate: if a.backwards { -a.rate } else { a.rate } },
+        to: Playing { clip, at, rate: if backwards { -a.rate } else { a.rate } }, age_s: 0.0f32,
+    })
+    a.clip = clip
+    a.at = at
+    a.backwards = backwards
+}
+
+/// Moves on by one step of the game. `want` is the velocity it should reach, in metres a second; `look` is where it
+/// should look (see `yaw_of`), otherwise it looks where it goes. Changes `pos` and `yaw`.
+pub fn Actor.step(mut a: Actor, want_in: pora_math.Vec3, look: Option<f32>) {
+    let data: [u8] = FRAMES
+    let want = pora_math.Vec3.new(want_in.x, 0.0f32, want_in.z)
+    a.landed = false
+    for i in 0..a.blends.len() { a.blends[i].age_s += STEP }
+    // Old jumps come first; half a second later nothing is left of them
+    while a.blends.len() > 0u64 && a.blends[0].age_s > BLEND_HALF_S * 7.0f32 {
+        for i in 1u64..a.blends.len() { a.blends[i - 1u64] = a.blends[i] }
+        a.blends.truncate(a.blends.len() - 1u64)
+    }
+    let cut_short = acting(a) && !a.busy() && want.len() > 0.5f32
+    let c = CLIPS[a.clip.to_u64()]
+    if acting(a) && !cut_short {
+        let before = a.at
+        a.at += a.rate * MOTION_FPS * STEP
+        a.landed = !c.loops && before <= c.hit.to_f32() && a.at > c.hit.to_f32() && c.hit > 0u32
+        if c.loops { while a.at >= c.count.to_f32() { a.at -= c.count.to_f32() } }
+        let last = c.count.to_f32() - 1.0f32
+        let over = !c.loops && a.at >= last
+        a.at = if c.loops { a.at } else { std.f32.min(a.at, last) }
+        if c.travels {
+            let (v, _) = decode_travel(data, c.first.to_u64() + a.at.to_u64())
+            a.vel = pora_math.Quat.from_yaw(a.yaw).turn(pora_math.Vec3.new(v.x, 0.0f32, v.y)).scale(a.height / 1.8f32)
+        } else { a.vel = approach(a.vel, pora_math.VEC3_ZERO, 22.0f32 * STEP) }
+        if look is .Some(y) { if a.at < c.hit.to_f32() { a.yaw = turn_towards(a.yaw, y, 12.0f32) } }
+        if over && a.clip != Move.index(.Die) { a.search(want, look ?? a.yaw, true) }
+        a.stride += (1.0f32 - a.stride) * 0.2f32
+        a.legs_spin = 0.0f32
+        a.legs_yaw *= 0.88f32
+    } else {
+        let toward = look ?? (if want.len() > 0.2f32 { yaw_of(want) } else { a.yaw })
+        // Nobody walks off at full speed, but running is pushed harder
+        let push = 4.0f32 + 1.6f32 * std.f32.max(want.len(), a.vel.len())
+        a.vel = approach(a.vel, want, push * STEP)
+        a.yaw = turn_towards(a.yaw, toward, 9.0f32)
+        a.go_on(data)
+        if a.until_search > 0u32 { a.until_search -= 1u32 }
+        if cut_short { a.search(want, toward, true) } else if a.until_search == 0u32 { a.search(want, toward, false) }
+        a.keep_pace(data)
+    }
+    a.step_upper()
+    a.pos = a.pos.add(a.vel.scale(STEP))
+    a.step_feet(data)
+}
+
+priv fn approach(v: pora_math.Vec3, to: pora_math.Vec3, most: f32) -> pora_math.Vec3 {
+    let d = to.sub(v)
+    let n = d.len()
+    if n <= most { to } else { v.add(d.scale(most / n)) }
+}
+
+/// Fast for large angles and soft at the end.
+priv fn turn_towards(yaw: f32, to: f32, most: f32) -> f32 {
+    let d = wrap_angle(to - yaw)
+    wrap_angle(yaw + std.f32.clamp(d * 0.16f32, -most * STEP, most * STEP))
+}
+
+/// Plays the current recording on, and searches at once when it ends.
+priv fn Actor.go_on(mut a: Actor, data: [u8]) {
+    let c = CLIPS[a.clip.to_u64()]
+    let n = c.count.to_f32()
+    a.at += (if a.backwards { -a.rate } else { a.rate }) * MOTION_FPS * STEP
+    if c.loops {
+        if a.at >= n { a.at -= n }
+        if a.at < 0.0f32 { a.at += n }
+    } else if a.at >= n - 2.0f32 {
+        a.at = n - 2.0f32
+        a.until_search = 0u32
+    }
+}
+
+/// Fits the speed of the recording to the speed of the character.
+priv fn Actor.keep_pace(mut a: Actor, data: [u8]) {
+    let c = CLIPS[a.clip.to_u64()]
+    let (v, _) = decode_travel(data, c.first.to_u64() + a.at.to_u64())
+    let speed = a.vel.len() * 1.8f32 / a.height
+    let pace = if v.len() > 0.3f32 { speed / v.len() } else { 1.0f32 }
+    // Half of the difference goes into quicker steps, the rest into longer ones
+    let rate = std.f32.clamp(if c.loops { std.f32.sqrt(pace) } else { pace }, RATE_MIN, RATE_MAX)
+    let stride = if c.loops && v.len() > 0.3f32 { std.f32.clamp(pace / rate, STRIDE_MIN, STRIDE_MAX) } else { 1.0f32 }
+    a.rate += (rate - a.rate) * 0.2f32
+    a.stride += (stride - a.stride) * 0.2f32
+    // Only running has too few recordings to the side, so there the legs turn instead
+    let want = if speed > 1.2f32 && c.loops && v.len() > 2.0f32 { std.f32.clamp(wrap_angle(yaw_of(a.vel) - a.yaw + (if a.backwards { 3.1415927f32 } else { 0.0f32 })), -1.75f32, 1.75f32) } else { 0.0f32 }
+    let spin = std.f32.clamp((want - a.legs_yaw) * 9.0f32, -5.0f32, 5.0f32)
+    a.legs_spin += std.f32.clamp(spin - a.legs_spin, -0.7f32, 0.7f32)
+    a.legs_yaw += a.legs_spin * STEP
+}
+
+/// Whether the legs should run backwards to get along `vel`. They keep to what they do when both would fit.
+priv fn Actor.runs_back(a: Actor, vel: pora_math.Vec3) -> bool {
+    std.f32.abs(wrap_angle(yaw_of(vel) - a.yaw)) > (if a.backwards { 1.4f32 } else { 1.8f32 })
+}
+
+/// Finds the frame that fits best to the feet, the path and the turn ahead. Everything is compared in the size of the
+/// recorded person.
+priv fn Actor.search(mut a: Actor, want: pora_math.Vec3, look: f32, must: bool) {
+    let data: [u8] = FRAMES
+    a.until_search = SEARCH_EVERY
+    let size = 1.8f32 / a.height
+    let back = pora_math.Quat.from_yaw(-a.yaw)
+    let (vel, goal) = (back.turn(a.vel).scale(size), back.turn(want).scale(size))
+    let running = std.f32.max(vel.len(), goal.len()) > 2.1f32
+    let reverse = a.runs_back(if want.len() > 0.5f32 { want } else { a.vel })
+    // Only loops can turn the legs away from the body, so everything else has to go straight ahead when running
+    let ahead = std.f32.abs(wrap_angle(yaw_of(if want.len() > 0.5f32 { want } else { a.vel }) - a.yaw)) < 0.5f32
+    // The path the character is about to take: it reaches the wanted velocity with a soft curve
+    let path: [pora_math.Vec2; 3] = [pora_math.Vec2.new(0.0f32, 0.0f32); 3]
+    let facing: [f32; 3] = [0.0f32; 3]
+    let turn_left = wrap_angle(look - a.yaw)
+    for i in 0u64..3u64 {
+        let t = AHEAD[i].to_f32() / MOTION_FPS
+        let soft = SOFT[i]
+        let p = goal.scale(t).add(vel.sub(goal).scale((1.0f32 - soft) / SOFT_RATE))
+        path[i] = pora_math.Vec2.new(p.x, p.z)
+        facing[i] = turn_left * (1.0f32 - soft)
+        if running {
+            // Legs that turn towards the path run straight ahead or straight back
+            path[i] = pora_math.Vec2.new(0.0f32, if reverse { path[i].len() } else { -path[i].len() })
+            facing[i] = 0.0f32
+        }
+    }
+    let now = CLIPS[a.clip.to_u64()].first.to_u64() + a.at.to_u64()
+    let here = decode_feature(data, now)
+    if a.backwards { here = reversed(here) }
+    let best = Search { clip: a.clip, at: a.at, backwards: a.backwards, cost: 1.0e30f32 }
+    // What it plays now gets a small bonus, so it does not hop between equal frames
+    let keep = if must || acting(a) { 1.0e30f32 } else { 0.92f32 * cost_of(here, here, path, facing, CLIPS[a.clip.to_u64()].loops) - 0.02f32 }
+    for i in 0u64..CLIPS.len() {
+        let c = CLIPS[i]
+        if !fits(c, i, a.style, running) || running && !c.loops && !ahead { continue }
+        // The last second of a take has no path ahead any more
+        let usable = if c.loops { c.count.to_u64() } else { c.count.to_u64() - 6u64 }
+        for f in 0u64..usable {
+            let feature = decode_feature(data, c.first.to_u64() + f)
+            let cost = if reverse && running && c.loops { 1.0e30f32 } else { cost_of(feature, here, path, facing, c.loops) }
+            if cost < best.cost { best = Search { clip: i.to_u32(), at: f.to_f32(), backwards: false, cost } }
+            if reverse && running && c.loops {
+                let r = cost_of(reversed(feature), here, path, facing, c.loops)
+                if r < best.cost { best = Search { clip: i.to_u32(), at: f.to_f32(), backwards: true, cost: r } }
+            }
+        }
+    }
+    if best.cost >= keep || best.cost >= 1.0e30f32 { return }
+    // Close to where it is anyway: going on is smoother than jumping
+    if !must && best.clip == a.clip && best.backwards == a.backwards && std.f32.abs(best.at - a.at) < 4.0f32 { return }
+    a.jump_to(best.clip, best.at, best.backwards)
+}
+
+/// e^(-6t) at a third, two thirds and one second
+const SOFT: [f32; 3] = [0.13533528f32, 0.01831564f32, 0.00247875f32]
+const SOFT_RATE: f32 = 6.0f32
+
+priv fn reversed(f: Feature) -> Feature {
+    let r = f
+    for i in 0u64..2u64 { r.foot_vel[i] = f.foot_vel[i].neg() }
+    for i in 0u64..3u64 { r.path[i] = f.path[i].scale(-1.0f32); r.facing[i] = -f.facing[i] }
+    r
+}
+
+/// Which recordings a style moves with. Styles without their own running borrow the free one.
+priv fn fits(c: Clip, index: u64, style: Style, running: bool) -> bool {
+    if c.style == .Action { return false }
+    let armed_idle = Move.index(.ArmedIdle).to_u64()
+    if running { return c.style == .Free && c.loops || c.style == style && c.style != .Armed }
+    if style == .Armed { return c.style == .Free && index != Move.index(.Idle).to_u64() || index == armed_idle }
+    c.style == style
+}
+
+/// How badly a frame fits. Recordings are stretched in time first, as far as `keep_pace` can do it.
+priv fn cost_of(f: Feature, here: Feature, path: [pora_math.Vec2; 3], facing: [f32; 3], loops: bool) -> f32 {
+    let (along, own) = (0.0f32, 0.0001f32)
+    for i in 0u64..3u64 { along += f.path[i].x * path[i].x + f.path[i].y * path[i].y; own += f.path[i].len_sq() }
+    let rate = if loops { std.f32.clamp(along / own, RATE_MIN * STRIDE_MIN, RATE_MAX * STRIDE_MAX) } else { std.f32.clamp(along / own, RATE_MIN, RATE_MAX) }
+    let cost = std.f32.abs(rate - 1.0f32) * 0.15f32
+    for i in 0u64..3u64 {
+        cost += f.path[i].scale(rate).sub(path[i]).len_sq() * PATH_WEIGHT[i]
+        let d = f.facing[i] - facing[i]
+        cost += d * d * 0.35f32
+    }
+    for i in 0u64..2u64 {
+        cost += f.foot[i].sub(here.foot[i]).len_sq() * 5.0f32
+        cost += f.foot_vel[i].sub(here.foot_vel[i]).len_sq() * 0.035f32
+    }
+    cost
+}
+
+const PATH_WEIGHT: [f32; 3] = [4.0f32, 1.6f32, 0.8f32]
+
+priv fn Actor.step_upper(mut a: Actor) {
+    let .Some(u) = a.upper else { return }
+    let c = CLIPS[u.clip.to_u64()]
+    let n = u
+    let before = n.at
+    n.at += MOTION_FPS * STEP
+    if c.loops { while n.at >= c.count.to_f32() { n.at -= c.count.to_f32() } }
+    else {
+        if before <= c.hit.to_f32() && n.at > c.hit.to_f32() && c.hit > 0u32 { a.landed = true }
+        if n.at >= c.count.to_f32() - 6.0f32 { n.ending = true }
+        n.at = std.f32.min(n.at, c.count.to_f32() - 1.0f32)
+    }
+    n.weight = std.f32.clamp(n.weight + (if n.ending { -7.0f32 } else { 9.0f32 }) * STEP, 0.0f32, 1.0f32)
+    a.upper = if n.ending && n.weight <= 0.0f32 { .None } else { .Some(n) }
+}
+
+/// The recorded pose at a frame of a clip, with a fraction. Loops go on at their start.
+priv fn pose_at(data: [u8], clip: u32, at: f32) -> Pose {
+    let c = CLIPS[clip.to_u64()]
+    let i = std.num.min(at.to_u32(), c.count - 1u32)
+    let k = std.f32.min(at - i.to_f32(), 1.0f32)
+    let p = decode_pose(data, (c.first + i).to_u64())
+    if k < 0.001f32 { return p }
+    let next = if i + 1u32 < c.count { i + 1u32 } else if c.loops { 0u32 } else { i }
+    mix_pose(p, decode_pose(data, (c.first + next).to_u64()), k)
+}
+
+/// The pose `after_s` seconds later: loops go around, other recordings stop at their ends.
+priv fn Playing.pose(p: Playing, data: [u8], after_s: f32) -> Pose {
+    let c = CLIPS[p.clip.to_u64()]
+    let n = c.count.to_f32()
+    let at = p.at + after_s * MOTION_FPS * p.rate
+    pose_at(data, p.clip, if c.loops { std.f32.max(at - n * std.f32.floor(at / n), 0.0f32) } else { std.f32.clamp(at, 0.0f32, n - 1.0f32) })
+}
+
+priv fn mix_pose(a: Pose, b: Pose, k: f32) -> Pose {
+    let out = a
+    out.hips = a.hips.lerp(b.hips, k)
+    for j in 0u64..JOINTS { out.turn[j] = mix_turn(a.turn[j], b.turn[j], k) }
+    out
+}
+
+/// How much of a jump is left after `age_s`: starts at 1 without a kink and dies out.
+priv fn blend_left(age_s: f32) -> f32 {
+    let x = std.f32.clamp(age_s / (BLEND_HALF_S * 4.5f32), 0.0f32, 1.0f32)
+    1.0f32 - x * x * x * (x * (x * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+/// How the body stands now, before the feet are held to the ground.
+priv fn Actor.body(a: Actor, data: [u8]) -> Placed {
+    let p = a.bent(data).place()
+    if std.f32.abs(a.stride - 1.0f32) > 0.01f32 {
+        // Along the way it runs, each ankle comes closer to the hips or goes farther away
+        let way = pora_math.Quat.from_yaw(a.legs_yaw).turn(pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+        for s in 0u64..2u64 {
+            let ankle = p.pos[16u64 + s * 4u64]
+            let ahead = ankle.sub(p.pos[0]).dot(way)
+            p.reach(14u64 + s * 4u64, ankle.add(way.scale(ahead * (a.stride - 1.0f32))))
+        }
+    }
+    p
+}
+
+priv fn Actor.bent(a: Actor, data: [u8]) -> Pose {
+    let p = pose_at(data, a.clip, a.at)
+    // The newest jump first: each one starts from what the jumps before it had made of the body
+    for i in 0..a.blends.len() {
+        let b = a.blends[a.blends.len() - 1u64 - i]
+        let left = blend_left(b.age_s)
+        if left <= 0.0f32 { continue }
+        let (from, to) = (b.from.pose(data, b.age_s), b.to.pose(data, b.age_s))
+        p.hips = p.hips.add(from.hips.sub(to.hips).scale(left))
+        for j in 0u64..JOINTS {
+            let gap = from.turn[j].mul(to.turn[j].back())
+            p.turn[j] = mix_turn(pora_math.QUAT_IDENTITY, gap, left).mul(p.turn[j]).normalized()
+        }
+    }
+    if a.upper is .Some(u) {
+        let up = pose_at(data, u.clip, u.at)
+        let w = u.weight * u.weight * (3.0f32 - 2.0f32 * u.weight)
+        for j in 1u64..14u64 { p.turn[j] = mix_turn(p.turn[j], up.turn[j], w) }
+    }
+    if std.f32.abs(a.legs_yaw) > 0.001f32 {
+        // The hips follow the legs; the spine turns back, a third in each part
+        let hips = p.turn[0]
+        p.turn[0] = pora_math.Quat.from_yaw(a.legs_yaw).mul(hips).normalized()
+        p.hips = pora_math.Quat.from_yaw(a.legs_yaw).turn(pora_math.Vec3.new(p.hips.x, 0.0f32, p.hips.z)).add(pora_math.Vec3.new(0.0f32, p.hips.y, 0.0f32))
+        for j in 1u64..4u64 { p.turn[j] = pora_math.Quat.from_yaw(-a.legs_yaw * 0.3f32).mul(p.turn[j]).normalized() }
+    }
+    p
+}
+
+/// From the space of `placed` into the world.
+pub fn Actor.to_world(a: Actor, p: pora_math.Vec3) -> pora_math.Vec3 { a.pos.add(pora_math.Quat.from_yaw(a.yaw).turn(p.scale(a.height / 1.8f32))) }
+
+/// Holds a foot in place while the recording has it on the ground, and lets it catch up softly afterwards.
+priv fn Actor.step_feet(mut a: Actor, data: [u8]) {
+    let placed = a.body(data)
+    let f = decode_feature(data, CLIPS[a.clip.to_u64()].first.to_u64() + a.at.to_u64())
+    for s in 0u64..2u64 {
+        let foot = if s == 0u64 { a.left } else { a.right }
+        let there = a.to_world(placed.pos[17u64 + s * 4u64])
+        let stands = f.foot[s].y < 0.075f32 && f.foot_vel[s].len() < (if a.vel.len() > 2.0f32 { 1.1f32 } else { 0.4f32 })
+        // The body may move faster than the recording, for example while it brakes: then the foot slides, and holding it
+        // would tear at the leg
+        let slow = there.dist_xz(foot.seen) < 1.0f32 * STEP
+        foot.seen = there
+        let gap = pora_math.Vec3.new(foot.at.x - there.x, 0.0f32, foot.at.z - there.z)
+        if foot.held && stands && gap.len() < HOLD_REACH {
+            let v = gap.sub(foot.off).scale(1.0f32 / STEP)
+            foot.off_vel = v.scale(std.f32.min(1.0f32, 2.0f32 / std.f32.max(v.len(), 0.001f32)))
+            foot.off = gap
+        } else {
+            // A spring without swinging brings it back to the recording, starting with the speed it has
+            let pull = foot.off_vel.add(foot.off.scale(CATCH_UP))
+            let left = 1.0f32 / (1.0f32 + CATCH_UP * STEP + 0.5f32 * CATCH_UP * CATCH_UP * STEP * STEP)
+            foot.off = foot.off.add(pull.scale(STEP)).scale(left)
+            foot.off_vel = foot.off_vel.sub(pull.scale(CATCH_UP * STEP)).scale(left)
+            // It only takes hold again once it is nearly back
+            foot.held = stands && slow && foot.off.len() < HOLD_REACH * 0.45f32
+            foot.at = there.add(foot.off)
+        }
+        if s == 0u64 { a.left = foot } else { a.right = foot }
+    }
+}
+
+/// Where every joint is now, in the character's own space and for a body 1.8 m tall.
+pub fn Actor.placed(a: Actor) -> Placed {
+    let data: [u8] = FRAMES
+    let p = a.body(data)
+    let back = pora_math.Quat.from_yaw(-a.yaw)
+    for s in 0u64..2u64 {
+        let off = back.turn((if s == 0u64 { a.left } else { a.right }).off).scale(1.8f32 / a.height)
+        if off.len_sq() > 0.000001f32 { p.reach(14u64 + s * 4u64, p.pos[16u64 + s * 4u64].add(off)) }
+    }
+    p
+}
+
+/// Bends a leg so that its ankle gets to `goal`. `thigh` is the first of its four joints.
+pub fn Placed.reach(mut p: Placed, thigh: u64, goal: pora_math.Vec3) {
+    let (hip, knee, ankle) = (p.pos[thigh], p.pos[thigh + 1u64], p.pos[thigh + 2u64])
+    let (upper, lower) = (hip.dist(knee), knee.dist(ankle))
+    let way = goal.sub(hip)
+    // The leg may get longer than it was, but slower and slower towards its full length, or the knee would snap
+    let was = std.f32.min(hip.dist(ankle), upper + lower - 0.002f32)
+    let room = upper + lower - 0.001f32 - was
+    let wanted = std.f32.max(way.len(), std.f32.abs(upper - lower) + 0.01f32)
+    let far = if wanted <= was { wanted } else { was + room * (wanted - was) / (wanted - was + room) }
+    let dir = way.normalize_or_zero()
+    let end = hip.add(dir.scale(far))
+    // The knee points where it did, turned along with the leg
+    let bend = knee.sub(hip)
+    let old = ankle.sub(hip).normalize_or_zero()
+    let side = bend.sub(old.scale(bend.dot(old)))
+    if side.len_sq() < 0.0004f32 {
+        // A straight leg bends to the front of the thigh
+        let front = p.turn[thigh].turn(pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+        side = side.add(front.sub(old.scale(front.dot(old))).scale(0.02f32 - side.len()))
+    }
+    side = turn_between(old, dir).turn(side)
+    side = side.sub(dir.scale(side.dot(dir))).normalize_or_zero()
+    let along = (upper * upper - lower * lower + far * far) / (2.0f32 * far)
+    let out = std.f32.sqrt(std.f32.max(upper * upper - along * along, 0.0f32))
+    let new_knee = hip.add(dir.scale(along)).add(side.scale(out))
+    p.turn[thigh] = turn_between(bend.normalize_or_zero(), new_knee.sub(hip).normalize_or_zero()).mul(p.turn[thigh]).normalized()
+    p.turn[thigh + 1u64] = turn_between(ankle.sub(knee).normalize_or_zero(), end.sub(new_knee).normalize_or_zero()).mul(p.turn[thigh + 1u64]).normalized()
+    p.pos[thigh + 3u64] = p.pos[thigh + 3u64].add(end.sub(ankle))
+    p.pos[thigh + 1u64] = new_knee
+    p.pos[thigh + 2u64] = end
+}
+
+/// Position of a joint in the world, for example the hand that holds a sword.
+pub fn Actor.joint(a: Actor, j: Joint) -> pora_math.Vec3 { a.to_world(a.placed().pos[j.index()]) }
+
+/// A place on a joint in the world: `off` is measured in the T-pose, like the shapes of a `Figure`. The tip of a sword
+/// 0.9 m long is `a.on(.RHand, Vec3.new(0.08, -0.02, -0.98))`.
+pub fn Actor.on(a: Actor, j: Joint, off: pora_math.Vec3) -> pora_math.Vec3 {
+    let p = a.placed()
+    a.to_world(p.pos[j.index()].add(p.turn[j.index()].turn(off)))
+}

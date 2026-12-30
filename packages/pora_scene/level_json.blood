@@ -1,0 +1,626 @@
+/// Levels as JSON: the one reader and writer of `LevelSpec`, shared by the CLI, the MCP tools and the fuzz tests.
+/// Unknown keys, wrong types and out-of-range values are errors that name the field.
+namespace pora_scene
+
+pub fn parse_weather_preset_any(s: str) -> Option<WeatherPreset> {
+    if WeatherPreset.from_name(s) is .Some(w) {
+        return .Some(w)
+    }
+    let t = s.trim()
+    if t == "StormDusk" { .Some(.StormDusk) }
+    else if t == "BloodEclipse" { .Some(.BloodEclipse) }
+    else if t == "OvercastRain" { .Some(.OvercastRain) }
+    else if t == "AshDawn" { .Some(.AshDawn) }
+    else { .None }
+}
+
+/// Canonical snake_case name for every frozen `OpenPbrMaterialClass` (`0..=18`).
+pub fn openpbr_class_name(c: OpenPbrMaterialClass) -> str {
+    match c {
+        .WetBasaltCobblestone => "wet_basalt_cobblestone"
+        .WeatheredLimestone => "weathered_limestone"
+        .TarnishedBronze => "tarnished_bronze"
+        .ForgedIron => "forged_iron"
+        .CeramiteArmor => "ceramite_armor"
+        .VanguardVisorArc => "vanguard_visor_arc"
+        .BlightChitin => "blight_chitin"
+        .MoltenMagma => "molten_magma"
+        .ObsidianMonolith => "obsidian_monolith"
+        .TatteredCrimsonCloth => "tattered_crimson_cloth"
+        .RoyalAzureCloth => "royal_azure_cloth"
+        .BrazierEmber => "brazier_ember"
+        .AetherShard => "aether_shard"
+        .SentinelCeramiteArmor => "sentinel_ceramite_armor"
+        .SentinelVisorGold => "sentinel_visor_gold"
+        .MuzzleFlashCyan => "muzzle_flash_cyan"
+        .MuzzleFlashGold => "muzzle_flash_gold"
+        .PlasmaTrail => "plasma_trail"
+        .ScorchDecal => "scorch_decal"
+    }
+}
+
+pub fn parse_openpbr_class_name(s: str) -> Option<OpenPbrMaterialClass> {
+    let t = s.trim()
+    if t == "wet_basalt_cobblestone" || t == "WetBasaltCobblestone" || t == "basalt" { .Some(.WetBasaltCobblestone) }
+    else if t == "weathered_limestone" || t == "WeatheredLimestone" || t == "limestone" { .Some(.WeatheredLimestone) }
+    else if t == "tarnished_bronze" || t == "TarnishedBronze" || t == "bronze" { .Some(.TarnishedBronze) }
+    else if t == "forged_iron" || t == "ForgedIron" || t == "iron" { .Some(.ForgedIron) }
+    else if t == "ceramite_armor" || t == "CeramiteArmor" || t == "ceramite" { .Some(.CeramiteArmor) }
+    else if t == "vanguard_visor_arc" || t == "VanguardVisorArc" || t == "visor_arc" { .Some(.VanguardVisorArc) }
+    else if t == "blight_chitin" || t == "BlightChitin" || t == "chitin" { .Some(.BlightChitin) }
+    else if t == "molten_magma" || t == "MoltenMagma" || t == "magma" { .Some(.MoltenMagma) }
+    else if t == "obsidian_monolith" || t == "ObsidianMonolith" || t == "obsidian" { .Some(.ObsidianMonolith) }
+    else if t == "tattered_crimson_cloth" || t == "TatteredCrimsonCloth" || t == "crimson_cloth" { .Some(.TatteredCrimsonCloth) }
+    else if t == "royal_azure_cloth" || t == "RoyalAzureCloth" || t == "royal_cloth" { .Some(.RoyalAzureCloth) }
+    else if t == "brazier_ember" || t == "BrazierEmber" || t == "ember" { .Some(.BrazierEmber) }
+    else if t == "aether_shard" || t == "AetherShard" || t == "jade" || t == "aether" { .Some(.AetherShard) }
+    else if t == "sentinel_ceramite_armor" || t == "SentinelCeramiteArmor" { .Some(.SentinelCeramiteArmor) }
+    else if t == "sentinel_visor_gold" || t == "SentinelVisorGold" { .Some(.SentinelVisorGold) }
+    else if t == "muzzle_flash_cyan" || t == "MuzzleFlashCyan" { .Some(.MuzzleFlashCyan) }
+    else if t == "muzzle_flash_gold" || t == "MuzzleFlashGold" { .Some(.MuzzleFlashGold) }
+    else if t == "plasma_trail" || t == "PlasmaTrail" { .Some(.PlasmaTrail) }
+    else if t == "scorch_decal" || t == "ScorchDecal" { .Some(.ScorchDecal) }
+    else {
+        let num_opt: Option<u64> = try std.num.parse_u64(t)
+        match num_opt {
+            .Some(n) => {
+                if n <= 18u64 {
+                    match openpbr_material_from_u8(n.to_u8()) {
+                        .Some(m) => .Some(m.class_id)
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Parses `RenderQualityPreset` accepting both Wave 7 ABI names (`ultra_aaa`, `competitive_esports`)
+/// and short CLI/MCP names (`ultra`, `competitive`, `esports`, `0`, `1`).
+pub fn parse_quality_preset_any(s: str) -> Option<RenderQualityPreset> {
+    if RenderQualityPreset.from_name(s) is .Some(q) {
+        return .Some(q)
+    }
+    let t = s.trim()
+    if t == "UltraAAA" || t == "Ultra" { .Some(.UltraAAA) }
+    else if t == "CompetitiveEsports" || t == "Competitive" || t == "Esports" { .Some(.CompetitiveEsports) }
+    else { .None }
+}
+
+/// Parses Wave 9 `BiomeKind` (`ashen_highlands` | `sunken_mire`).
+pub fn parse_biome_any(s: str) -> Option<BiomeKind> {
+    if BiomeKind.from_name(s) is .Some(b) {
+        return .Some(b)
+    }
+    let t = s.trim()
+    if t == "AshenHighlands" || t == "highlands" || t == "ashen" || t == "0" { .Some(.AshenHighlands) }
+    else if t == "SunkenMire" || t == "Sunken Obsidian Mire" || t == "mire" || t == "obsidian_mire" || t == "sunken_obsidian_mire" || t == "1" { .Some(.SunkenMire) }
+    else { .None }
+}
+
+pub struct ParsedLevelPayload {
+    pub spec: LevelSpec
+    pub has_preset: bool
+    pub preset: RenderQualityPreset
+    pub has_cover_mask: bool
+    pub cover_mask: u32
+}
+
+priv fn val_as_f32(v: view std.json.Value) -> Option<f32> {
+    match v.as_f64() {
+        .Some(f) => {
+            let fv = f.to_f32()
+            if std.f32.is_finite(fv) { .Some(fv) } else { .None }
+        }
+        .None => match v.as_i64() {
+            .Some(i) => .Some(i.to_f32())
+            .None => .None
+        }
+    }
+}
+
+priv fn val_field_f32(obj: view std.json.Value, key: str) -> Option<f32> {
+    match obj.get_view(key) {
+        .Some(v) => val_as_f32(v)
+        .None => .None
+    }
+}
+
+/// Every member a level file may contain with the JSON type it must have.
+const LEVEL_FIELDS: [(str, str); 14] = [
+    ("version", "integer"), ("name", "string"), ("biome", "string"), ("seed", "integer"), ("weather", "string"),
+    ("preset", "string"), ("quality", "string"), ("arena_half_m", "number"), ("hero_spawn", "array"),
+    ("initial_enemies", "integer"), ("cover_mask", "integer"), ("blast_cover_mask", "integer"),
+    ("placements", "array"), ("lights", "array"),
+]
+const PLACEMENT_FIELDS: [(str, str); 15] = [
+    ("kind", "string"), ("x", "number"), ("y", "number"), ("z", "number"), ("yaw_deg", "number"), ("yaw", "number"),
+    ("scale", "number or array"), ("material", "string or integer"), ("solid", "boolean"), ("destructible", "boolean"),
+    ("skyline", "boolean"), ("snap_ground", "boolean"), ("exact_y", "boolean"), ("tag_id", "integer"), ("light", "false or object"),
+]
+const LEVEL_LIGHT_FIELDS: [(str, str); 4] = [("pos", "array"), ("color", "array"), ("intensity", "number"), ("radius", "number")]
+const LIGHT_FIELDS: [(str, str); 3] = [("color", "array"), ("intensity", "number"), ("radius", "number")]
+
+priv fn json_has_type(v: view std.json.Value, ty: str) -> bool {
+    if ty == "string" { v.as_str().is_some() }
+    else if ty == "integer" { v.as_u64().is_some() }
+    else if ty == "number" { val_as_f32(v).is_some() }
+    else if ty == "boolean" { v.as_bool().is_some() }
+    else if ty == "array" { v.is_array() }
+    else if ty == "number or array" { v.is_array() || val_as_f32(v).is_some() }
+    else if ty == "string or integer" { v.as_str().is_some() || v.as_u64().is_some() }
+    else { v.is_object() || v.as_bool() == .Some(false) }
+}
+
+/// "" when `obj` holds only known members of the right type; otherwise an error naming the first bad one.
+priv fn check_fields(obj: view std.json.Value, path: str, fields: [(str, str)]) -> str {
+    let names = Vec.with_capacity<str>(fields.len())
+    for i in 0..fields.len() { names.push(fields[i].0.clone()) }
+    let key_err = pora_args.check_object_keys(obj, path, names.view_of())
+    if key_err != "" { return key_err }
+    for i in 0..fields.len() {
+        let (name, ty) = fields[i]
+        if obj.get_view(name) is .Some(v) {
+            if !json_has_type(v, ty) { return "$path.$name must be: $ty" }
+        }
+    }
+    ""
+}
+
+/// Array `name` of exactly `n` finite numbers ("" when absent or fine).
+priv fn check_number_array(obj: view std.json.Value, path: str, name: str, n: u64) -> str {
+    if obj.get_view(name) is .Some(a) {
+        if a.is_array() {
+            let good = a.len() == n
+            for i in 0..a.len() {
+                if a.at_view(i) is .Some(e) {
+                    if val_as_f32(e) is .None { good = false }
+                }
+            }
+            if !good { return "$path.$name must be an array of $n numbers" }
+        }
+    }
+    ""
+}
+
+priv fn check_placement_fields(pv: view std.json.Value, path: str) -> str {
+    let e = check_fields(pv, path, PLACEMENT_FIELDS)
+    if e != "" { return e }
+    let se = check_number_array(pv, path, "scale", 3u64)
+    if se != "" { return se }
+    if pv.get_view("light") is .Some(lv) {
+        if lv.is_object() {
+            let le = check_fields(lv, "$path.light", LIGHT_FIELDS)
+            if le != "" { return le }
+            return check_number_array(lv, "$path.light", "color", 3u64)
+        }
+    }
+    ""
+}
+
+priv fn parse_placement_value(
+    pv: view std.json.Value,
+    idx: u64,
+    arena_half_m: f32,
+) -> Result<PrefabPlacement, str> {
+    let field_err = check_placement_fields(pv, "placements[$idx]")
+    if field_err != "" { return .Err(field_err) }
+    let kind_s = match pv.get_view("kind") {
+        .Some(kv) => match kv.as_str() {
+            .Some(s) => s
+            .None => return .Err("placements[$idx].kind must be a string")
+        }
+        .None => return .Err("placements[$idx].kind is required")
+    }
+    let kind = match PrefabKind.from_name(kind_s) {
+        .Some(k) => k
+        .None => return .Err("placements[$idx]: unknown prefab kind '${kind_s}'")
+    }
+    let x = match val_field_f32(pv, "x") {
+        .Some(v) => v
+        .None => return .Err("placements[$idx].x must be a finite number")
+    }
+    let z = match val_field_f32(pv, "z") {
+        .Some(v) => v
+        .None => return .Err("placements[$idx].z must be a finite number")
+    }
+    let yaw_deg = match val_field_f32(pv, "yaw_deg") {
+        .Some(v) => v
+        .None => match val_field_f32(pv, "yaw") {
+            .Some(v2) => v2
+            .None => 0.0f32
+        }
+    }
+
+    let bound = if kind.is_skyline() { arena_half_m + 36.0f32 } else { arena_half_m + 2.0f32 }
+    if std.f32.abs(x) > bound || std.f32.abs(z) > bound {
+        return .Err("placements[$idx] ($kind_s) at ($x, $z) exceeds arena bounds +/-$bound m")
+    }
+
+    let p = PrefabPlacement.at(kind, x, z, yaw_deg)
+    let explicit_snap: Option<bool> = match pv.get_view("snap_ground") {
+        .Some(sv) => sv.as_bool()
+        .None => match pv.get_view("exact_y") {
+            .Some(ev) => match ev.as_bool() { .Some(b) => .Some(!b), .None => .None }
+            .None => .None
+        }
+    }
+    if val_field_f32(pv, "y") is .Some(yv) {
+        if yv < -2.0f32 || yv > 40.0f32 {
+            return .Err("placements[$idx].y ($yv) out of valid height range [-2, 40]")
+        }
+        p.y = yv
+        if explicit_snap is .Some(false) {
+            p.flags = (p.flags & (~PREFAB_FLAG_SNAP_GROUND)) | PREFAB_FLAG_EXACT_Y
+        } else if explicit_snap is .None && std.f32.abs(yv) > 1.0e-4f32 {
+            p.flags = (p.flags & (~PREFAB_FLAG_SNAP_GROUND)) | PREFAB_FLAG_EXACT_Y
+        }
+    } else if explicit_snap is .Some(false) {
+        p.flags = (p.flags & (~PREFAB_FLAG_SNAP_GROUND)) | PREFAB_FLAG_EXACT_Y
+    }
+
+    if pv.get_view("scale") is .Some(scv) {
+        if scv.is_array() {
+            let sx = match scv.at_view(0u64) { .Some(v) => val_as_f32(v) ?? -1.0f32, .None => -1.0f32 }
+            let sy = match scv.at_view(1u64) { .Some(v) => val_as_f32(v) ?? -1.0f32, .None => -1.0f32 }
+            let sz = match scv.at_view(2u64) { .Some(v) => val_as_f32(v) ?? -1.0f32, .None => -1.0f32 }
+            if sx <= 0.05f32 || sy <= 0.05f32 || sz <= 0.05f32 || sx > 40.0f32 || sy > 40.0f32 || sz > 40.0f32 {
+                return .Err("placements[$idx].scale entries must be finite in (0.05, 40.0]")
+            }
+            p = p.with_scale(sx, sy, sz)
+        } else if val_as_f32(scv) is .Some(uni) {
+            if uni <= 0.05f32 || uni > 40.0f32 {
+                return .Err("placements[$idx].scale must be finite in (0.05, 40.0]")
+            }
+            let d = kind.default_scale()
+            p = p.with_scale(d.x * uni, d.y * uni, d.z * uni)
+        }
+    }
+
+    if pv.get_view("material") is .Some(mv) {
+        if mv.as_str() is .Some(ms) {
+            if !ms.trim().is_empty() {
+                match parse_openpbr_class_name(ms) {
+                    .Some(mc) => p = p.with_material(mc)
+                    .None => return .Err("placements[$idx]: unknown material '$ms'")
+                }
+            }
+        } else if mv.as_u64() is .Some(mn) {
+            if mn <= 18u64 {
+                if openpbr_material_from_u8(mn.to_u8()) is .Some(om) {
+                    p = p.with_material(om.class_id)
+                }
+            } else {
+                return .Err("placements[$idx]: material id $mn out of range 0..18")
+            }
+        }
+    }
+
+    if pv.get_view("solid") is .Some(sv) {
+        if sv.as_bool() is .Some(b) {
+            p.flags = if b { p.flags | PREFAB_FLAG_SOLID } else { p.flags & (~PREFAB_FLAG_SOLID) }
+        }
+    }
+    if pv.get_view("destructible") is .Some(dv) {
+        if dv.as_bool() is .Some(b) {
+            p.flags = if b { p.flags | PREFAB_FLAG_DESTRUCTIBLE } else { p.flags & (~PREFAB_FLAG_DESTRUCTIBLE) }
+        }
+    }
+    if pv.get_view("skyline") is .Some(skv) {
+        if skv.as_bool() is .Some(b) {
+            p.flags = if b { p.flags | PREFAB_FLAG_SKYLINE } else { p.flags & (~PREFAB_FLAG_SKYLINE) }
+        }
+    }
+    if pv.get_view("tag_id") is .Some(tv) {
+        if tv.as_u64() is .Some(tid) {
+            p = p.with_tag(tid.to_u32())
+        }
+    }
+
+    if pv.get_view("light") is .Some(lv) {
+        if lv.as_bool() is .Some(lb) {
+            if !lb {
+                p = p.without_light()
+            }
+        } else {
+            let lr = 1.0f32
+            let lg = 0.8f32
+            let lb_c = 0.6f32
+            if lv.get_view("color") is .Some(cv) {
+                if cv.is_array() {
+                    lr = match cv.at_view(0u64) { .Some(v) => val_as_f32(v) ?? 1.0f32, .None => 1.0f32 }
+                    lg = match cv.at_view(1u64) { .Some(v) => val_as_f32(v) ?? 0.8f32, .None => 0.8f32 }
+                    lb_c = match cv.at_view(2u64) { .Some(v) => val_as_f32(v) ?? 0.6f32, .None => 0.6f32 }
+                }
+            }
+            let li = val_field_f32(lv, "intensity") ?? 12.0f32
+            let lrad = val_field_f32(lv, "radius") ?? 12.0f32
+            let range_err = light_range_error("placements[$idx].light", li, lrad)
+            if range_err != "" { return .Err(range_err) }
+            if li <= 0.0f32 {
+                p = p.without_light()
+            } else {
+                p = p.with_light(lr, lg, lb_c, li, lrad)
+            }
+        }
+    }
+
+    .Ok(p)
+}
+
+/// "" when the level's enemies fit in one fight.
+pub fn level_enemy_error(spec: LevelSpec) -> str {
+    let n = spec.enemy_count()
+    if n <= LEVEL_ENEMY_CAP { return "" }
+    let roaming = spec.initial_enemies ?? LOCATION_ENEMY_COUNT
+    "a level holds at most ${LEVEL_ENEMY_CAP} enemies: $roaming roaming (initial_enemies) + ${n - roaming} placed; lower initial_enemies"
+}
+
+priv fn number_at(obj: view std.json.Value, key: str, i: u64) -> f32 {
+    match obj.get_view(key) {
+        .Some(a) => match a.at_view(i) { .Some(v) => val_as_f32(v) ?? 0.0f32, .None => 0.0f32 }
+        .None => 0.0f32
+    }
+}
+
+/// "" when a light is within what the renderer can show.
+pub fn light_range_error(path: str, intensity: f32, radius: f32) -> str {
+    if intensity < 0.0f32 || intensity > 250.0f32 { return "$path.intensity ($intensity) must be 0 to 250" }
+    if radius <= 0.0f32 || radius > 64.0f32 { return "$path.radius ($radius) must be above 0 and at most 64" }
+    ""
+}
+
+priv fn parse_level_light(v: view std.json.Value, path: str, arena_half_m: f32) -> Result<LevelLight, str> {
+    let e = check_fields(v, path, LEVEL_LIGHT_FIELDS)
+    if e != "" { return .Err(e) }
+    for i in 0..LEVEL_LIGHT_FIELDS.len() {
+        let (name, _) = LEVEL_LIGHT_FIELDS[i]
+        if v.get_view(name) is .None { return .Err("$path.$name is required") }
+    }
+    let pe = check_number_array(v, path, "pos", 3u64)
+    if pe != "" { return .Err(pe) }
+    let ce = check_number_array(v, path, "color", 3u64)
+    if ce != "" { return .Err(ce) }
+    let l = LevelLight {
+        x: number_at(v, "pos", 0u64), y: number_at(v, "pos", 1u64), z: number_at(v, "pos", 2u64),
+        r: number_at(v, "color", 0u64), g: number_at(v, "color", 1u64), b: number_at(v, "color", 2u64),
+        intensity: val_field_f32(v, "intensity") ?? 0.0f32,
+        radius: val_field_f32(v, "radius") ?? 0.0f32,
+    }
+    if std.f32.abs(l.x) > arena_half_m || std.f32.abs(l.z) > arena_half_m { return .Err("$path.pos is outside the arena") }
+    if l.intensity == 0.0f32 { return .Err("$path.intensity must be above 0") }
+    let range_err = light_range_error(path, l.intensity, l.radius)
+    if range_err != "" { return .Err(range_err) }
+    if l.r < 0.0f32 || l.g < 0.0f32 || l.b < 0.0f32 { return .Err("$path.color values must be 0 or more") }
+    .Ok(l)
+}
+
+pub fn parse_level_spec_value(val: view std.json.Value) -> Result<ParsedLevelPayload, str> {
+    if !val.is_object() {
+        return .Err("LevelSpec root must be a JSON object")
+    }
+    let field_err = check_fields(val, "level", LEVEL_FIELDS)
+    if field_err != "" { return .Err(field_err) }
+    let spawn_err = check_number_array(val, "level", "hero_spawn", 2u64)
+    if spawn_err != "" { return .Err(spawn_err) }
+    if val.get_view("version") is .Some(vv) {
+        let ver = vv.as_u64() ?? 0u64
+        if ver != LEVEL_SPEC_VERSION.to_u64() {
+            return .Err("unsupported LevelSpec version $ver (expected ${LEVEL_SPEC_VERSION})")
+        }
+    }
+
+    let biome = BiomeKind.AshenHighlands
+    if val.get_view("biome") is .Some(bv) {
+        let bs = match bv.as_str() {
+            .Some(s) => s
+            .None => return .Err("LevelSpec.biome must be a string")
+        }
+        match parse_biome_any(bs) {
+            .Some(bk) => biome = bk
+            .None => return .Err("unknown biome '$bs' (expected ashen_highlands|sunken_mire|obsidian_catacombs)")
+        }
+    }
+
+    let seed = W9_LOCATION_DEFAULT_SEED
+    if val.get_view("seed") is .Some(sv) {
+        match sv.as_u64() {
+            .Some(n) => seed = n
+            .None => return .Err("LevelSpec.seed must be a non-negative integer")
+        }
+    }
+
+    let spec = LevelSpec.default_for_biome(biome, seed)
+    if val.get_view("name") is .Some(nv) {
+        if nv.as_str() is .Some(ns) {
+            if !ns.trim().is_empty() { spec.name = ns.trim() }
+        }
+    }
+    if val.get_view("weather") is .Some(wv) {
+        if wv.as_str() is .Some(ws) {
+            match parse_weather_preset_any(ws) {
+                .Some(wp) => spec.weather = wp
+                .None => return .Err("unknown weather preset '$ws'")
+            }
+        }
+    }
+
+    let has_preset = false
+    let preset = RenderQualityPreset.UltraAAA
+    let preset_v = match val.get_view("preset") {
+        .Some(v) => Option<view std.json.Value>.Some(v)
+        .None => val.get_view("quality")
+    }
+    if preset_v is .Some(qv) {
+        if qv.as_str() is .Some(qs) {
+            match parse_quality_preset_any(qs) {
+                .Some(qp) => { has_preset = true; preset = qp }
+                .None => return .Err("unknown quality preset '$qs' (expected ultra|competitive)")
+            }
+        }
+    }
+
+    if val_field_f32(val, "arena_half_m") is .Some(ah) {
+        if ah < 6.0f32 || ah > pora_math.PLAYABLE_BASIN_HALF_M {
+            return .Err("LevelSpec.arena_half_m ($ah) must be in [6.0, ${pora_math.PLAYABLE_BASIN_HALF_M}]")
+        }
+        spec.arena_half_m = ah
+    }
+
+    if val.get_view("hero_spawn") is .Some(hsv) {
+        if hsv.is_array() {
+            let hx = match hsv.at_view(0u64) { .Some(v) => val_as_f32(v) ?? 0.0f32, .None => 0.0f32 }
+            let hz = match hsv.at_view(1u64) { .Some(v) => val_as_f32(v) ?? 5.4f32, .None => 5.4f32 }
+            if std.f32.abs(hx) > spec.arena_half_m || std.f32.abs(hz) > spec.arena_half_m {
+                return .Err("LevelSpec.hero_spawn [$hx, $hz] exceeds arena bounds")
+            }
+            spec.hero_spawn_x = hx
+            spec.hero_spawn_z = hz
+        }
+    }
+
+    if val.get_view("initial_enemies") is .Some(ev) {
+        let ec = ev.as_u64() ?? 0u64
+        spec.initial_enemies = .Some(std.num.min(ec, 100_000u64).to_u32())
+    }
+
+    let has_cover_mask = false
+    let cover_mask: u32 = 0u32
+    let cm_v = match val.get_view("cover_mask") {
+        .Some(v) => Option<view std.json.Value>.Some(v)
+        .None => val.get_view("blast_cover_mask")
+    }
+    if cm_v is .Some(cv) {
+        if cv.as_u64() is .Some(cm) {
+            has_cover_mask = true
+            cover_mask = cm.to_u32()
+        }
+    }
+
+    if val.get_view("placements") is .Some(plv) {
+        if !plv.is_array() {
+            return .Err("LevelSpec.placements must be a JSON array")
+        }
+        let cnt = plv.len()
+        if cnt > MAX_LEVEL_PREFABS.to_u64() {
+            return .Err("LevelSpec.placements count ($cnt) exceeds MAX_LEVEL_PREFABS (${MAX_LEVEL_PREFABS})")
+        }
+        for i in 0..cnt {
+            if plv.at_view(i) is .Some(item) {
+                match parse_placement_value(item, i, spec.arena_half_m) {
+                    .Ok(pl) => spec.placements.push(pl)
+                    .Err(err) => return .Err(err)
+                }
+            }
+        }
+    }
+
+    if val.get_view("lights") is .Some(lsv) {
+        if lsv.len() > MAX_LEVEL_LIGHTS { return .Err("level.lights holds at most ${MAX_LEVEL_LIGHTS} lights") }
+        for i in 0..lsv.len() {
+            if lsv.at_view(i) is .Some(item) {
+                match parse_level_light(item, "level.lights[$i]", spec.arena_half_m) {
+                    .Ok(l) => spec.lights.push(l)
+                    .Err(err) => return .Err(err)
+                }
+            }
+        }
+    }
+    let enemy_err = level_enemy_error(spec)
+    if enemy_err != "" { return .Err(enemy_err) }
+
+    .Ok(ParsedLevelPayload { spec, has_preset, preset, has_cover_mask, cover_mask })
+}
+
+pub fn parse_level_spec_str(raw: str) -> Result<ParsedLevelPayload, str> {
+    let parsed = try std.json.Value.parse(raw.trim())
+    match move parsed {
+        .Err(_) => .Err("failed to parse LevelSpec JSON")
+        .Ok(val) => parse_level_spec_value(val)
+    }
+}
+
+/// Writes only what the level sets: a prop without its own size, material or light keeps following the location's.
+priv fn push_placement_json(mut out: std.bytes.Bytes, p: PrefabPlacement) {
+    let yes_no = ["false", "true"]
+    let solid_s = yes_no[if p.has_flag(PREFAB_FLAG_SOLID) { 1u64 } else { 0u64 }]
+    let dest_s = yes_no[if p.has_flag(PREFAB_FLAG_DESTRUCTIBLE) { 1u64 } else { 0u64 }]
+    let sky_s = yes_no[if p.has_flag(PREFAB_FLAG_SKYLINE) { 1u64 } else { 0u64 }]
+    let snap_s = yes_no[if p.has_flag(PREFAB_FLAG_SNAP_GROUND) { 1u64 } else { 0u64 }]
+    out.push_str("{\"kind\":\"${p.kind.name()}\",\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"yaw_deg\":${p.yaw_deg},\"solid\":$solid_s,\"destructible\":$dest_s,\"skyline\":$sky_s,\"snap_ground\":$snap_s,\"tag_id\":${p.tag_id}")
+    if p.scale_x > 0.01f32 || p.scale_y > 0.01f32 || p.scale_z > 0.01f32 {
+        let sc = p.resolved_scale()
+        out.push_str(",\"scale\":[${sc.x},${sc.y},${sc.z}]")
+    }
+    if p.has_flag(PREFAB_FLAG_MATERIAL_OVERRIDE) {
+        out.push_str(",\"material\":\"${openpbr_class_name(p.resolved_material().class_id)}\"")
+    }
+    if p.has_flag(PREFAB_FLAG_NO_LIGHT) {
+        out.push_str(",\"light\":false")
+    } else if p.has_flag(PREFAB_FLAG_LIGHT_OVERRIDE) {
+        out.push_str(",\"light\":{\"color\":[${p.light_r},${p.light_g},${p.light_b}],\"intensity\":${p.light_intensity},\"radius\":${p.light_radius}}")
+    }
+    out.push_byte(125u8) // '}'
+}
+
+priv fn mesh_id_to_prefab_kind(mesh_id: u32, is_cover: bool, is_skyline: bool) -> Option<PrefabKind> {
+    if is_skyline || mesh_id == pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE { return .Some(.SkylineSpire) }
+    if is_cover || mesh_id == pora_rhi.W9_MESH_ID_BOULDER_CLUSTER {
+        return .Some(.CoverWall)
+    }
+    if mesh_id == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR { .Some(.FlutedColumn) }
+    else if mesh_id == pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH { .Some(.GothicArch) }
+    else if mesh_id == pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH { .Some(.OrnateBrazier) }
+    else if mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH { .Some(.RunicObelisk) }
+    else { .None }
+}
+
+/// Canonical `LevelSpec v1` JSON serializer — round-trips deterministically back into `pora_load_level`.
+pub fn serialize_level_spec_json(
+    spec: LevelSpec,
+    preset: RenderQualityPreset,
+    cover_mask: u32,
+    base_props: [LocationPropPlacement],
+    include_base_props: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let enemies_j = if spec.initial_enemies is .Some(n) { "\"initial_enemies\":$n," } else { "" }
+    out.push_str("{\"version\":${LEVEL_SPEC_VERSION},\"name\":\"${pora_args.json_escape(spec.name)}\",\"biome\":\"${spec.biome.name()}\",\"preset\":\"${preset.name()}\",\"weather\":\"${spec.weather.to_name()}\",\"seed\":${spec.seed},\"arena_half_m\":${spec.arena_half_m},\"hero_spawn\":[${spec.hero_spawn_x},${spec.hero_spawn_z}],$enemies_j\"cover_mask\":$cover_mask,\"placements\":[")
+
+    let wrote: u64 = 0u64
+    if include_base_props {
+        for i in 0..base_props.len() {
+            let bp = base_props[i]
+            if mesh_id_to_prefab_kind(bp.mesh_id, bp.is_destructible_cover, bp.is_skyline) is .Some(pk) {
+                let yaw_deg = bp.yaw * 57.2957795f32
+                let p = PrefabPlacement.at(pk, bp.cx, bp.cz, yaw_deg)
+                    .with_scale(bp.sx, bp.sy, bp.sz)
+                    .with_material(bp.mat.class_id)
+                if bp.light_intensity > 0.0f32 {
+                    p = p.with_light(bp.light_r, bp.light_g, bp.light_b, bp.light_intensity, bp.light_radius)
+                } else {
+                    p = p.without_light()
+                }
+                if wrote > 0u64 { out.push_byte(44u8) }
+                push_placement_json(mut out, p)
+                wrote += 1u64
+            }
+        }
+    }
+    for i in 0..spec.placements.len() {
+        if wrote > 0u64 { out.push_byte(44u8) }
+        push_placement_json(mut out, spec.placements[i])
+        wrote += 1u64
+    }
+    out.push_str("],\"lights\":[")
+    for i in 0..spec.lights.len() {
+        let l = spec.lights[i]
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"pos\":[${l.x},${l.y},${l.z}],\"color\":[${l.r},${l.g},${l.b}],\"intensity\":${l.intensity},\"radius\":${l.radius}}")
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}

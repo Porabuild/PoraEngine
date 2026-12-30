@@ -39,6 +39,9 @@ pub struct ZoomAuditConfig {
     pub preset: str
     pub seed: u64
     pub asset_pack: str
+    pub weapon: str
+    /// Why the command line was rejected; "" when it is valid. The audit refuses to run while it is set.
+    pub error: str
 }
 
 pub fn ZoomAuditConfig.default_cfg() -> ZoomAuditConfig {
@@ -53,112 +56,40 @@ pub fn ZoomAuditConfig.default_cfg() -> ZoomAuditConfig {
         preset: "ultra_aaa",
         seed: 2026u64,
         asset_pack: "",
+        weapon: "greatsword",
+        error: "",
     }
 }
 
-pub fn parse_zoom_audit_args(args: [str]) -> ZoomAuditConfig {
+priv fn parse_zoom_audit_args_strict(args: [str]) -> ZoomAuditConfig fails { pora_args.CliError } {
+    let a = pora_args.parse_cli_args("zoom-audit", args, [
+        "--out-dir", "--out", "--frames", "--width", "--height", "--backend", "--mode", "--location", "--biome",
+        "--weapon", "--preset", "--quality", "--seed", "--asset-pack",
+    ], 6u64)?
     let cfg = ZoomAuditConfig.default_cfg()
-    let pos: u64 = 0u64
-    let i: u64 = 0u64
-    while i < args.len() {
-        let tok = args[i]
-        if (tok == "--out-dir" || tok == "--out") && i + 1u64 < args.len() {
-            cfg.out_dir = args[i + 1u64].clone(); i += 2u64; continue
-        }
-        if tok.starts_with("--out-dir=") {
-            let tb: [u8] = tok
-            cfg.out_dir = (try std.text.from_utf8_slice(tb[10u64..tb.len()])).ok() ?? cfg.out_dir
-            i += 1u64; continue
-        }
-        if tok == "--frames" && i + 1u64 < args.len() {
-            cfg.frames = (try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.frames
-            i += 2u64; continue
-        }
-        if tok.starts_with("--frames=") {
-            let tb: [u8] = tok
-            let s = (try std.text.from_utf8_slice(tb[9u64..tb.len()])).ok() ?? ""
-            cfg.frames = (try std.num.parse_u64(s)).ok() ?? cfg.frames
-            i += 1u64; continue
-        }
-        if tok == "--width" && i + 1u64 < args.len() {
-            cfg.width = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.width.to_u64()).to_u32()
-            i += 2u64; continue
-        }
-        if tok == "--height" && i + 1u64 < args.len() {
-            cfg.height = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.height.to_u64()).to_u32()
-            i += 2u64; continue
-        }
-        if tok == "--backend" && i + 1u64 < args.len() {
-            cfg.backend = args[i + 1u64].clone(); i += 2u64; continue
-        }
-        if tok.starts_with("--backend=") {
-            let tb: [u8] = tok
-            cfg.backend = (try std.text.from_utf8_slice(tb[10u64..tb.len()])).ok() ?? cfg.backend
-            i += 1u64; continue
-        }
-        if tok == "--mode" && i + 1u64 < args.len() {
-            cfg.mode = args[i + 1u64].clone(); i += 2u64; continue
-        }
-        if tok.starts_with("--mode=") {
-            let tb: [u8] = tok
-            cfg.mode = (try std.text.from_utf8_slice(tb[7u64..tb.len()])).ok() ?? cfg.mode
-            i += 1u64; continue
-        }
-        if (tok == "--biome" || tok == "--location") && i + 1u64 < args.len() {
-            cfg.biome = args[i + 1u64].clone(); i += 2u64; continue
-        }
-        if tok.starts_with("--biome=") {
-            let tb: [u8] = tok
-            cfg.biome = (try std.text.from_utf8_slice(tb[8u64..tb.len()])).ok() ?? cfg.biome
-            i += 1u64; continue
-        }
-        if tok.starts_with("--location=") {
-            let tb: [u8] = tok
-            cfg.biome = (try std.text.from_utf8_slice(tb[11u64..tb.len()])).ok() ?? cfg.biome
-            i += 1u64; continue
-        }
-        if tok == "--weapon" && i + 1u64 < args.len() {
-            i += 2u64; continue
-        }
-        if tok.starts_with("--weapon=") {
-            i += 1u64; continue
-        }
-        if (tok == "--preset" || tok == "--quality") && i + 1u64 < args.len() {
-            cfg.preset = args[i + 1u64].clone(); i += 2u64; continue
-        }
-        if tok.starts_with("--preset=") {
-            let tb: [u8] = tok
-            cfg.preset = (try std.text.from_utf8_slice(tb[9u64..tb.len()])).ok() ?? cfg.preset
-            i += 1u64; continue
-        }
-        if tok == "--seed" && i + 1u64 < args.len() {
-            cfg.seed = (try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.seed; i += 2u64; continue
-        }
-        if tok.starts_with("--seed=") {
-            let tb: [u8] = tok
-            let s = (try std.text.from_utf8_slice(tb[7u64..tb.len()])).ok() ?? ""
-            cfg.seed = (try std.num.parse_u64(s)).ok() ?? cfg.seed; i += 1u64; continue
-        }
-        if tok == "--asset-pack" && i + 1u64 < args.len() {
-            cfg.asset_pack = args[i + 1u64].clone(); i += 2u64; continue
-        }
-        if tok.starts_with("--asset-pack=") {
-            let tb: [u8] = tok
-            cfg.asset_pack = (try std.text.from_utf8_slice(tb[13u64..tb.len()])).ok() ?? cfg.asset_pack
-            i += 1u64; continue
-        }
-        if !tok.starts_with("--") {
-            if pos == 0u64 { cfg.out_dir = tok.clone() }
-            else if pos == 1u64 { cfg.frames = (try std.num.parse_u64(tok)).ok() ?? 32u64 }
-            else if pos == 2u64 { cfg.width = ((try std.num.parse_u64(tok)).ok() ?? 1280u64).to_u32() }
-            else if pos == 3u64 { cfg.height = ((try std.num.parse_u64(tok)).ok() ?? 720u64).to_u32() }
-            else if pos == 4u64 { cfg.backend = tok.clone() }
-            else if pos == 5u64 { cfg.mode = tok.clone() }
-            pos += 1u64
-        }
-        i += 1u64
-    }
+    cfg.out_dir = a.opt("--out-dir", "--out") ?? a.text(0u64, "--out-dir", cfg.out_dir)
+    cfg.frames = a.count(1u64, "--frames", cfg.frames)?
+    cfg.width = a.count_in(2u64, "--width", cfg.width.to_u64(), 160u64, 16384u64)?.to_u32()
+    cfg.height = a.count_in(3u64, "--height", cfg.height.to_u64(), 90u64, 16384u64)?.to_u32()
+    cfg.backend = a.text(4u64, "--backend", cfg.backend)
+    cfg.mode = a.text(5u64, "--mode", cfg.mode)
+    cfg.biome = a.opt("--location", "--biome") ?? cfg.biome
+    cfg.weapon = a.opt("--weapon", "--weapon") ?? cfg.weapon
+    cfg.preset = a.opt("--preset", "--quality") ?? cfg.preset
+    cfg.seed = a.count(std.u64.MAX, "--seed", cfg.seed)?
+    cfg.asset_pack = a.opt("--asset-pack", "--asset-pack") ?? ""
     cfg
+}
+
+pub fn parse_zoom_audit_args(args: [str]) -> ZoomAuditConfig {
+    match try parse_zoom_audit_args_strict(args) {
+        .Ok(cfg) => cfg
+        .Err(e) => {
+            let bad = ZoomAuditConfig.default_cfg()
+            bad.error = e.message
+            bad
+        }
+    }
 }
 
 priv fn eval_proj_err_px(world_c: pora_math.Vec3, world_r: f32, err_m: f32, eye: pora_math.Vec3, proj_y: f32) -> f32 {
@@ -230,6 +161,19 @@ priv fn evaluate_zoom_dag_cut(
     (sw_cnt, hw_cnt, tri_cnt)
 }
 
+priv fn zoom_motion_count(v: view std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) { .Some(n) => n.as_u64(), .None => .None }
+}
+
+priv fn has_zoom_frames(out_dir: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(out_dir)) is .Ok(ents) {
+        for i in 0..ents.len() {
+            if ents[i].name.starts_with("frame_") && ents[i].name.ends_with(".png") { return true }
+        }
+    }
+    false
+}
+
 priv fn clear_stale_zoom_frames(out_dir: str) needs { std.sys.Fs } {
     if (try std.sys.Fs.list(out_dir)) is .Ok(ents) {
         for i in 0..ents.len() {
@@ -248,33 +192,56 @@ priv fn clear_stale_zoom_frames(out_dir: str) needs { std.sys.Fs } {
 pub fn run_zoom_audit_json(
     cfg: ZoomAuditConfig,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs, std.sys.Fs, std.sys.Process } {
-    let frames = std.num.clamp(cfg.frames, 4u64, 64u64)
-    let w = if cfg.width < 160u32 { 1280u32 } else { cfg.width }
-    let h = if cfg.height < 90u32 { 720u32 } else { cfg.height }
+    if cfg.error != "" { return pora_args.err_json(cfg.error) }
+    if cfg.frames < 4u64 || cfg.frames > 64u64 { return pora_args.err_json("frames must be 4..64, got ${cfg.frames}") }
+    let size_err = size_problem(cfg.width, cfg.height, 160u32, 90u32)
+    if size_err != "" { return pora_args.err_json(size_err) }
+    let frames = cfg.frames
+    let w = cfg.width
+    let h = cfg.height
     let out_dir = if cfg.out_dir.trim().is_empty() { "out/zoom_audit" } else { cfg.out_dir.trim() }
-    let mode = parse_diag_mode_any(cfg.mode)
+    let mode = match parse_diag_mode(cfg.mode) {
+        .Ok(m) => m
+        .Err(e) => return pora_args.err_json(e)
+    }
+    let weapon_kind = match parse_weapon_any(cfg.weapon) {
+        .Some(k) => k
+        .None => return pora_args.err_json(pora_args.unknown_token_text("weapon", cfg.weapon, ["greatsword", "daggers", "staff", "hammer"]))
+    }
+    let pack_bytes = match move read_asset_pack(cfg.asset_pack) {
+        .Ok(b) => move b
+        .Err(e) => return pora_args.err_json(e)
+    }
     let canon_mode = diag_mode_canonical_name(mode)
 
     let z_loc_id = match parse_location_any(cfg.biome) {
         .Some(id) => id
-        .None => return "{\"ok\":false,\"error\":\"unknown biome: ${json_escape(cfg.biome)} (expected ashen_highlands|sunken_mire|obsidian_catacombs)\"}"
+        .None => return "{\"ok\":false,\"error\":\"unknown biome: ${pora_args.json_escape(cfg.biome)} (expected ashen_highlands|sunken_mire|obsidian_catacombs)\"}"
     }
     let biome = location_to_biome_kind(z_loc_id)
     let use_seed = if cfg.seed == 0u64 { 2026u64 } else { cfg.seed }
-    let quality = match parse_quality_preset_any(cfg.preset) {
+    let quality = match pora_scene.parse_quality_preset_any(cfg.preset) {
         .Some(q) => q
-        .None => return "{\"ok\":false,\"error\":\"unknown preset: ${json_escape(cfg.preset)}\"}"
+        .None => return "{\"ok\":false,\"error\":\"unknown preset: ${pora_args.json_escape(cfg.preset)}\"}"
     }
 
     if (try std.sys.Fs.make_dir_all(out_dir)).is_err() {
-        return "{\"ok\":false,\"error\":\"failed to create out_dir: ${json_escape(out_dir)}\"}"
+        return "{\"ok\":false,\"error\":\"failed to create out_dir: ${pora_args.json_escape(out_dir)}\"}"
     }
-    clear_stale_zoom_frames(out_dir)
+    // Only the build output folder may be cleared: `frame_*.png` elsewhere can be someone's own work
+    if std.path.normalize(out_dir).starts_with("out/") {
+        clear_stale_zoom_frames(out_dir)
+    } else if has_zoom_frames(out_dir) {
+        return "{\"ok\":false,\"error\":\"out_dir already contains frame_*.png files; use a folder under out/ or an empty one\"}"
+    }
 
-    let g = pora_game_survivors.ArenaGame.new_for_biome(biome, use_seed, 240u32)
+    let g = pora_game_survivors.ArenaGame.new_for_biome(biome, use_seed)
+    let pack_err = load_asset_pack_into(mut g, cfg.asset_pack, pack_bytes.view_of())
+    if pack_err != "" { return pora_args.err_json(pack_err) }
+    g.set_weapon_zero_alloc(weapon_kind)
     let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
         .Ok(r) => move r
-        .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+        .Err(je) => return "{\"ok\":false,\"error\":\"${pora_args.json_escape(je.message)}\"}"
     }
     defer pora_jobs.JobRuntime.shutdown(move rt)
     let mt = MtArenaSession.new(g.mm_db)
@@ -302,21 +269,18 @@ pub fn run_zoom_audit_json(
     let proj = pora_math.Mat4.perspective_rh_zo(fov_y, aspect, 0.25f32, 1400.0f32)
     let proj_y = (0.5f32 * h.to_f32()) / std.f32.tan(fov_y * 0.5f32)
 
-    let nb_est_kb = ((g.nb_svt_vram_bytes + 1023u64) / 1024u64).to_u32()
     let workers = rt.threads
 
     let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(g.instances.len())
     snapshot_prev_instances(g.instances.view_of(), mut prev_insts)
 
     let init_eye = target.add(ray_dir)
-    let init_floor = std.f32.max(pora_math.terrain_height(biome_id, init_eye.x, init_eye.z), pora_math.terrain_water_level(biome_id))
+    let init_floor = std.f32.max(pora_math.terrain_height_seeded(biome_id, use_seed, init_eye.x, init_eye.z), pora_math.terrain_water_level(biome_id))
     init_eye.y = std.f32.max(init_eye.y, init_floor + 1.5f32)
     let prev_vp = proj.mul(pora_math.Mat4.look_at_rh(init_eye, target, pora_math.VEC3_UP))
     let used_backend = cfg.backend.clone()
-    let gpu_name = "CPU-Sim"
-    let gpu_available = true
+    let gpu_name = ""
     let total_gpu_us: u64 = 0u64
-    let gpu_frames: u64 = 0u64
     let init_pso_compiles: u32 = 0u32
     let total_pso_compiles: u32 = 0u32
     let reported_nb_kb: u32 = 0u32
@@ -360,18 +324,13 @@ pub fn run_zoom_audit_json(
             if (wres.stats.render_flags & pora_rhi.PORA_FLAG_NANITE_VISBUF) != 0u32 {
                 gpu_nanite_active = true
             }
-            if wres.stats.nb_svt_vram_kb > 0u32 { reported_nb_kb = wres.stats.nb_svt_vram_kb }
-            if wres.stats.rt_blas_count > 0u32 { reported_blas_cnt = wres.stats.rt_blas_count }
             if wres.stats.mt_worker_threads > 0u32 { reported_mt = wres.stats.mt_worker_threads }
             let _ = (try std.sys.Fs.remove(warm_path)).is_ok()
         }
-        .Err(_) => {
-            gpu_available = false
-            used_backend = "sim_only"
-        }
+        .Err(e) => return pora_args.err_json("warm-up frame: $e")
     }
 
-    let center_y = pora_math.terrain_height(biome_id, 0.0f32, 0.0f32)
+    let center_y = pora_math.terrain_height_seeded(biome_id, use_seed, 0.0f32, 0.0f32)
     let center_target = pora_math.Vec3.new(0.0f32, center_y + 1.15f32, 0.0f32)
     for fi in 0..frames {
         let t = if frames > 1u64 { fi.to_f32() / (frames - 1u64).to_f32() } else { 0.0f32 }
@@ -379,7 +338,7 @@ pub fn run_zoom_audit_json(
         let center_blend = std.f32.clamp((dist_m - 1.0f32) / 14.0f32, 0.0f32, 1.0f32)
         let cur_target = target.scale(1.0f32 - center_blend).add(center_target.scale(center_blend))
         let eye = cur_target.add(ray_dir.scale(dist_m))
-        let eye_floor = std.f32.max(pora_math.terrain_height(biome_id, eye.x, eye.z), pora_math.terrain_water_level(biome_id))
+        let eye_floor = std.f32.max(pora_math.terrain_height_seeded(biome_id, use_seed, eye.x, eye.z), pora_math.terrain_water_level(biome_id))
         eye.y = std.f32.max(eye.y, eye_floor + 1.5f32)
         let vp = proj.mul(pora_math.Mat4.look_at_rh(eye, cur_target, pora_math.VEC3_UP))
 
@@ -404,29 +363,23 @@ pub fn run_zoom_audit_json(
         let st_tris: u32 = 0u32
         let frame_gpu_nanite = false
 
-        if gpu_available {
-            match render_extracted_frame_ex(g, w, h, fp, cfg.backend, false, prev_insts.view_of()) {
-                .Ok(res) => {
-                    used_backend = res.backend
-                    gpu_name = res.gpu
-                    frame_gpu_us = res.stats.gpu_time_us
-                    total_gpu_us += frame_gpu_us
-                    gpu_frames += 1u64
-                    total_pso_compiles += res.stats.pso_compiles
-                    frame_gpu_nanite = (res.stats.render_flags & pora_rhi.PORA_FLAG_NANITE_VISBUF) != 0u32
-                    if frame_gpu_nanite { gpu_nanite_active = true }
-                    st_sw = res.stats.nanite_sw_clusters
-                    st_hw = res.stats.nanite_hw_clusters
-                    st_tris = res.stats.nanite_tris_drawn
-                    if res.stats.nb_svt_vram_kb > 0u32 { reported_nb_kb = res.stats.nb_svt_vram_kb }
-                    if res.stats.rt_blas_count > 0u32 { reported_blas_cnt = res.stats.rt_blas_count }
-                    if res.stats.mt_worker_threads > 0u32 { reported_mt = res.stats.mt_worker_threads }
-                }
-                .Err(_) => {
-                    gpu_available = false
-                    used_backend = "sim_only"
-                }
+        match render_extracted_frame_ex(g, w, h, fp, cfg.backend, false, prev_insts.view_of()) {
+            .Ok(res) => {
+                used_backend = res.backend
+                gpu_name = res.gpu
+                frame_gpu_us = res.stats.gpu_time_us
+                total_gpu_us += frame_gpu_us
+                total_pso_compiles += res.stats.pso_compiles
+                frame_gpu_nanite = (res.stats.render_flags & pora_rhi.PORA_FLAG_NANITE_VISBUF) != 0u32
+                if frame_gpu_nanite { gpu_nanite_active = true }
+                st_sw = res.stats.nanite_sw_clusters
+                st_hw = res.stats.nanite_hw_clusters
+                st_tris = res.stats.nanite_tris_drawn
+                reported_nb_kb = res.stats.nb_svt_vram_kb
+                reported_blas_cnt = res.stats.rt_blas_count
+                reported_mt = res.stats.mt_worker_threads
             }
+            .Err(e) => return pora_args.err_json("frame $fi of $frames: $e")
         }
 
         // Law #0: NEVER substitute CPU analytic DAG counts when GPU Nanite VisBuffer is active!
@@ -471,45 +424,44 @@ pub fn run_zoom_audit_json(
         monotonic_tri_drop = false
     }
     let hybrid_sw_hw_active = sw_clusters_peak > 0u32 && hw_clusters_peak > 0u32
-    let avg_gpu_us = if gpu_frames > 0u64 { total_gpu_us / gpu_frames } else { 0u64 }
+    let avg_gpu_us = total_gpu_us / frames
     let avg_gpu_ms = avg_gpu_us.to_f64() / 1000.0f64
-    let final_nb_kb = if reported_nb_kb > 0u32 { reported_nb_kb } else { nb_est_kb }
-    let final_blas = if reported_blas_cnt > 0u32 { reported_blas_cnt } else { g.catalog.pool.mesh_count() }
     let final_mt = effective_mt_threads(reported_mt, workers)
     let mt_m = mt.last_metrics
     let ppak_hits = g.world_bank.highlands.ppak_live_hits + g.world_bank.mire.ppak_live_hits
-    let arpg_enemies = count_active_arpg_enemies(g.arpg)
+    let arpg_enemies = pora_rpg.count_active_enemies(g.arpg)
     let wk_name = weapon_canonical_name(g.arpg.heroes[0].weapon_kind())
 
     // Run `uidiff motion <out_dir>` to verify stutter=0 and teleports=0 across the rendered pullback
     let uidiff_avail = false
-    let motion_ok = true
+    let motion_ok = false
     let motion_status = "SKIPPED"
     let stutter_frames: u64 = 0u64
     let teleport_count: u64 = 0u64
     let moving_frames: u64 = 0u64
-    if gpu_frames == frames {
-        let max_jump_px = std.num.max(45u64, (w.to_u64() * 7u64 + 99u64) / 100u64)
-        let cmd = std.sys.argv_command([
-            "uidiff", "motion", out_dir.clone(),
-            "--fps", "60", "--fg-thresh", "1", "--max-jump", "$max_jump_px", "--no-images", "--format", "json",
-        ])
-        cmd.stdout = .Capture
-        cmd.stderr = .Capture
-        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
-            let txt = out.stdout.trim()
-            if !txt.is_empty() {
-                if (try std.json.Value.parse(txt)) is .Ok(val) {
-                    uidiff_avail = true
-                    motion_status = match val.get_view("status") { .Some(s) => s.as_str() ?? "FAIL", .None => "FAIL" }
-                    stutter_frames = match val.get_view("stutter_frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-                    teleport_count = match val.get_view("teleport_count") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-                    moving_frames = match val.get_view("moving_frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-                    motion_ok = stutter_frames == 0u64 && teleport_count == 0u64
-                }
-            }
+    let max_jump_px = std.num.max(45u64, (w.to_u64() * 7u64 + 99u64) / 100u64)
+    let cmd = std.sys.argv_command([
+        "uidiff", "motion", out_dir.clone(),
+        "--fps", "60", "--fg-thresh", "1", "--max-jump", "$max_jump_px", "--no-images", "--format", "json",
+    ])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+        uidiff_avail = true
+        motion_status = "FAIL"
+        if (try std.json.Value.parse(out.stdout.trim())) is .Ok(val) {
+            if val.get_view("status") is .Some(st) { motion_status = st.as_str() ?? "FAIL" }
+            let stutter = zoom_motion_count(val, "stutter_frames")
+            let teleport = zoom_motion_count(val, "teleport_count")
+            stutter_frames = stutter ?? 0u64
+            teleport_count = teleport ?? 0u64
+            moving_frames = zoom_motion_count(val, "moving_frames") ?? 0u64
+            // A report without the two counters proves nothing, so it does not pass
+            motion_ok = stutter == .Some(0u64) && teleport == .Some(0u64)
         }
     }
+    // `null`: uidiff is not installed, so smoothness was not checked
+    let motion_ok_s = if !uidiff_avail { "null" } else if motion_ok { "true" } else { "false" }
 
     let sweep_s = sweep_json.into_str_lossy()
     let telemetry_source = if gpu_nanite_active { "gpu_visbuf" } else { "cpu_dag_analytic" }
@@ -519,9 +471,9 @@ pub fn run_zoom_audit_json(
         && discrete_lod_jumps == 0u32
         && total_pso_compiles == 0u32
         && hybrid_sw_hw_active
-        && motion_ok
+        && (motion_ok || !uidiff_avail)
 
-    "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"location\":\"${biome.name()}\",\"seed\":$use_seed,\"asset_pack\":\"${json_escape(cfg.asset_pack)}\",\"weapon\":\"$wk_name\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"peak_tris\":$peak_tris,\"peak_dist_m\":$peak_dist_m,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"crack_pixels\":0,\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$final_nb_kb,\"rt_blas_count\":$final_blas,\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mt_worker_threads\":$final_mt,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":${if motion_ok { "true" } else { "false" }},\"motion_status\":\"${json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
+    "{\"ok\":${if all_ok { "true" } else { "false" }},\"backend\":\"${pora_args.json_escape(used_backend)}\",\"gpu\":\"${pora_args.json_escape(gpu_name)}\",\"gpu_nanite_active\":${if gpu_nanite_active { "true" } else { "false" }},\"telemetry_source\":\"$telemetry_source\",\"biome\":\"${biome.name()}\",\"location\":\"${biome.name()}\",\"seed\":$use_seed,\"asset_pack\":\"${pora_args.json_escape(cfg.asset_pack)}\",\"weapon\":\"$wk_name\",\"preset\":\"${quality.name()}\",\"mode\":\"$canon_mode\",\"out_dir\":\"${pora_args.json_escape(out_dir)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"dist_min_m\":1.0,\"dist_max_m\":500.0,\"near_tris\":$near_tris,\"peak_tris\":$peak_tris,\"peak_dist_m\":$peak_dist_m,\"far_tris\":$far_tris,\"monotonic_tri_drop\":${if monotonic_tri_drop { "true" } else { "false" }},\"discrete_lod_jumps\":$discrete_lod_jumps,\"sw_clusters_peak\":$sw_clusters_peak,\"hw_clusters_peak\":$hw_clusters_peak,\"hybrid_sw_hw_active\":${if hybrid_sw_hw_active { "true" } else { "false" }},\"init_pso_compiles\":$init_pso_compiles,\"pso_compiles\":$total_pso_compiles,\"nb_svt_vram_kb\":$reported_nb_kb,\"rt_blas_count\":$reported_blas_cnt,\"mesh_count\":${g.catalog.pool.mesh_count()},\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mt_worker_threads\":$final_mt,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"avg_gpu_ms\":$avg_gpu_ms,\"avg_gpu_us\":$avg_gpu_us,\"uidiff_available\":${if uidiff_avail { "true" } else { "false" }},\"motion_ok\":$motion_ok_s,\"motion_status\":\"${pora_args.json_escape(motion_status)}\",\"stutter_frames\":$stutter_frames,\"teleport_count\":$teleport_count,\"moving_frames\":$moving_frames,\"sweep\":[$sweep_s]}"
 }
 
 // =============================================================================
@@ -648,10 +600,10 @@ pub fn run_capture_v1_json(
     backend: str,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, std.sys.Fs } {
     let t0 = std.perf.now_ns()
-    let raw_w = if width_in < 320u32 { 1920u32 } else { width_in }
-    let raw_h = if height_in < 180u32 { 1080u32 } else { height_in }
-    let tile_w = raw_w / 2u32
-    let tile_h = raw_h / 2u32
+    let size_err = size_problem(width_in, height_in, 320u32, 180u32)
+    if size_err != "" { return pora_args.err_json(size_err) }
+    let tile_w = width_in / 2u32
+    let tile_h = height_in / 2u32
     let full_w = tile_w * 2u32
     let full_h = tile_h * 2u32
 
@@ -665,9 +617,9 @@ pub fn run_capture_v1_json(
         }
     }
 
-    let g = pora_game_survivors.ArenaGame.new_for_biome(.AshenHighlands, 2026u64, 0u32)
+    let g = pora_game_survivors.ArenaGame.new_for_biome(.AshenHighlands, 2026u64)
     let bm = pora_math.BIOME_ASHEN_HIGHLANDS
-    let gy = pora_math.terrain_height(bm, 0.0f32, 0.0f32)
+    let gy = pora_math.terrain_height_seeded(bm, g.arpg.world_seed, 0.0f32, 0.0f32)
     let prev_insts = Vec.with_capacity<pora_rhi.NanitePrevInstanceGpu>(32u64)
     let tile_paths = [
         "out/.v1_tile_0.png",
@@ -751,7 +703,7 @@ pub fn run_capture_v1_json(
     for wi in 0..4u64 {
         let wx = w_xs[wi]
         let wz = w_zs[wi]
-        let pgy = pora_math.terrain_height(bm, wx, wz)
+        let pgy = pora_math.terrain_height_seeded(bm, g.arpg.world_seed, wx, wz)
         g.instances.push(pora_rhi.DrawInstance {
             pos_yaw: std.simd.f32x4.from_array([wx, pgy + 0.22f32, wz, 0.0f32]),
             scale_mesh: std.simd.f32x4.from_array([0.46f32, 0.44f32, 0.46f32, pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR.to_f32()]),
@@ -795,7 +747,7 @@ pub fn run_capture_v1_json(
         gy, tile_w, tile_h, g.anim_packer.bone_count(), mut prev_insts,
     )
     match render_extracted_frame_ex(g, tile_w, tile_h, tile_paths[0], backend, true, prev_insts.view_of()) {
-        .Err(err) => return "{\"ok\":false,\"error\":\"v1 TL hero showcase failed: ${json_escape(err)}\"}"
+        .Err(err) => return "{\"ok\":false,\"error\":\"v1 TL hero showcase failed: ${pora_args.json_escape(err)}\"}"
         .Ok(res) => {
             used_backend = res.backend; gpu_name = res.gpu
             tile_gpu_us[0] = res.stats.gpu_time_us
@@ -869,12 +821,11 @@ pub fn run_capture_v1_json(
         match render_extracted_frame_ex(g, tile_w, tile_h, tp, backend, false, prev_insts.view_of()) {
             .Err(err) => {
                 for cj in 0..(si + 1u64) { let _ = try_remove_temp(tile_paths[cj]) }
-                return "{\"ok\":false,\"error\":\"v1 tile ${si + 1u64} failed: ${json_escape(err)}\"}"
+                return "{\"ok\":false,\"error\":\"v1 tile ${si + 1u64} failed: ${pora_args.json_escape(err)}\"}"
             }
             .Ok(res) => {
                 tile_gpu_us[si + 1u64] = res.stats.gpu_time_us
-                if res.stats.rt_blas_count > 0u32 { last_blas = res.stats.rt_blas_count }
-                if res.stats.nb_svt_vram_kb > 0u32 { last_nb_kb = res.stats.nb_svt_vram_kb }
+                last_blas = res.stats.rt_blas_count; last_nb_kb = res.stats.nb_svt_vram_kb
             }
         }
     }
@@ -884,10 +835,10 @@ pub fn run_capture_v1_json(
         let raw_res = try std.sys.Fs.read(tile_paths[qi])
         let _ = try_remove_temp(tile_paths[qi])
         match move raw_res {
-            .Err(e) => return "{\"ok\":false,\"error\":\"failed to read v1 tile $qi: ${json_escape("$e")}\"}"
+            .Err(e) => return "{\"ok\":false,\"error\":\"failed to read v1 tile $qi: ${pora_args.json_escape("$e")}\"}"
             .Ok(png_bytes) => {
                 match png_decode_rgba(png_bytes.view_of()) {
-                    .Err(err) => return "{\"ok\":false,\"error\":\"failed to decode v1 tile $qi: ${json_escape(err)}\"}"
+                    .Err(err) => return "{\"ok\":false,\"error\":\"failed to decode v1 tile $qi: ${pora_args.json_escape(err)}\"}"
                     .Ok(img) => decoded.push(img)
                 }
             }
@@ -905,12 +856,10 @@ pub fn run_capture_v1_json(
     let encoded = png_encode_rgba(sheet)
     let png_bytes_len = encoded.len()
     if move (try std.sys.Fs.write_atomic(out_path, encoded.view_of())) is .Err(e) {
-        return "{\"ok\":false,\"error\":\"failed to write v1 showcase PNG: ${json_escape("$e")}\"}"
+        return "{\"ok\":false,\"error\":\"failed to write v1 showcase PNG: ${pora_args.json_escape("$e")}\"}"
     }
     let total_ms = (std.perf.now_ns() - t0) / 1_000_000u64
-    let final_nb = if last_nb_kb > 0u32 { last_nb_kb } else { ((g.nb_svt_vram_bytes + 1023u64) / 1024u64).to_u32() }
-    let final_blas = if last_blas > 0u32 { last_blas } else { g.catalog.pool.mesh_count() }
-    "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"out_path\":\"${json_escape(out_path)}\",\"width\":$full_w,\"height\":$full_h,\"tile_width\":$tile_w,\"tile_height\":$tile_h,\"png_bytes\":$png_bytes_len,\"total_ms\":$total_ms,\"location\":\"ashen_highlands\",\"weapon\":\"all_4\",\"foot_ik_err_m\":${ik_rep.max_foot_ground_err_m},\"nb_svt_vram_kb\":$final_nb,\"rt_blas_count\":$final_blas,\"panels\":[\"hero_weapons\",\"ash_stalker\",\"dread_ravager\",\"brimstone_colossus\"],\"gpu_time_us\":[${tile_gpu_us[0]},${tile_gpu_us[1]},${tile_gpu_us[2]},${tile_gpu_us[3]}]}"
+    "{\"ok\":true,\"backend\":\"${pora_args.json_escape(used_backend)}\",\"gpu\":\"${pora_args.json_escape(gpu_name)}\",\"out_path\":\"${pora_args.json_escape(out_path)}\",\"width\":$full_w,\"height\":$full_h,\"tile_width\":$tile_w,\"tile_height\":$tile_h,\"png_bytes\":$png_bytes_len,\"total_ms\":$total_ms,\"location\":\"ashen_highlands\",\"weapon\":\"all_4\",\"foot_ik_err_m\":${ik_rep.max_foot_ground_err_m},\"nb_svt_vram_kb\":$last_nb_kb,\"rt_blas_count\":$last_blas,\"mesh_count\":${g.catalog.pool.mesh_count()},\"panels\":[\"hero_weapons\",\"ash_stalker\",\"dread_ravager\",\"brimstone_colossus\"],\"gpu_time_us\":[${tile_gpu_us[0]},${tile_gpu_us[1]},${tile_gpu_us[2]},${tile_gpu_us[3]}]}"
 }
 
 // =============================================================================
@@ -1121,16 +1070,16 @@ pub fn run_cook_web_assets_json(out_path_in: str) -> str needs { std.sys.Fs } {
     let pdir_opt: Option<str> = try std.path.parent(out_path)
     if pdir_opt is .Some(pdir) {
         if !pdir.is_empty() && (try std.sys.Fs.make_dir_all(pdir)).is_err() {
-            return "{\"ok\":false,\"error\":\"failed to create output parent dir: ${json_escape(pdir)}\"}"
+            return "{\"ok\":false,\"error\":\"failed to create output parent dir: ${pora_args.json_escape(pdir)}\"}"
         }
     }
     match move build_web_assets_ppak_bytes() {
-        .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+        .Err(err) => "{\"ok\":false,\"error\":\"${pora_args.json_escape(err)}\"}"
         .Ok((pack_bytes, s)) => {
             if move (try std.sys.Fs.write_atomic(out_path, pack_bytes.view_of())) is .Err(e) {
-                return "{\"ok\":false,\"error\":\"failed to write web assets ppak: ${json_escape("$e")}\"}"
+                return "{\"ok\":false,\"error\":\"failed to write web assets ppak: ${pora_args.json_escape("$e")}\"}"
             }
-            "{\"ok\":true,\"out_path\":\"${json_escape(out_path)}\",\"bytes\":${s.bytes},\"meshes\":${s.meshes},\"verts\":${s.verts},\"indices\":${s.indices},\"clusters\":${s.clusters},\"nanite_clusters\":${s.nanite_clusters},\"nanite_tris\":${s.nanite_tris},\"nb_svt_blocks\":${s.nb_svt_blocks},\"nb_svt_vram_kb\":${s.nb_svt_vram_kb}}"
+            "{\"ok\":true,\"out_path\":\"${pora_args.json_escape(out_path)}\",\"bytes\":${s.bytes},\"meshes\":${s.meshes},\"verts\":${s.verts},\"indices\":${s.indices},\"clusters\":${s.clusters},\"nanite_clusters\":${s.nanite_clusters},\"nanite_tris\":${s.nanite_tris},\"nb_svt_blocks\":${s.nb_svt_blocks},\"nb_svt_vram_kb\":${s.nb_svt_vram_kb}}"
         }
     }
 }

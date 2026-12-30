@@ -1,5 +1,7 @@
 # Pora Engine — Ruthless 2026–2030 Bleeding-Edge Frontier Audit & Wave 8–10 Blueprint
 
+> **SUPERSEDED (2026-12-30):** a code audit found that several items marked shipped here are absent, disabled or misnamed. Use [`TRAJECTORY.md`](TRAJECTORY.md) for current findings and the plan. This file is kept as history.
+
 > **Mandate (Law #0):** Pora Engine has **ZERO legacy** and **DOES NOT keep backwards compatibility**. Every discrete shortcut, un-wired probe package, uncompressed texture hack, and fallback shim is **slated for immediate deletion**, replaced with 100% open-license (MIT / Apache-2.0), Pure-Blood-First, 2026–2030 SIGGRAPH-frontier implementations that compile cleanly across **Apple Metal 4**, **Vulkan 1.4 (incl. Lavapipe CI)**, **DirectX 12 / DXR 1.2 (incl. WARP CI)**, and **Core Browser WebGPU + WASM32 SIMD128 (`<= 256 KB`)**.
 
 ---

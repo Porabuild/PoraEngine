@@ -149,9 +149,7 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
             float3 sn = ln * inv_s;
             float sl = length(sn);
             sn = (sl > 1e-5) ? (sn / sl) : float3(0.0, 1.0, 0.0);
-            float sy = sin(hinst.pos_yaw.w);
-            float cy = cos(hinst.pos_yaw.w);
-            hit_n = normalize(float3(sn.x * cy + sn.z * sy, sn.y, -sn.x * sy + sn.z * cy));
+            hit_n = normalize(turned(instance_turn(hinst.pos_yaw.w, hinst.metal_emit_flash.w), sn));
         }
         if (dot(hit_n, -R) < 0.0) hit_n = -hit_n;
 
@@ -181,13 +179,11 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
             * (0.35 + u.sun_color_ambient.w);
         float3 hit_rad = hit_albedo * (u.sun_color_ambient.rgb * (u.sun_dir_intensity.w * ndl * 0.85) + hit_amb) + hit_emit;
 
-        uint lcap = min(light_count, 4u);
-        uint lstride = max(1u, light_count / max(lcap, 1u));
-        for (uint li = 0u; li < light_count; li += lstride) {
+        for (uint li = 0u; li < min(light_count, REFLECTED_LIGHTS_MAX); li++) {
             PointLightGpu l = lights[li];
             float3 toL = l.pos_radius.xyz - hit_p;
             float d2 = dot(toL, toL);
-            float lr = max(l.pos_radius.w, 0.5);
+            float lr = max(light_radius(l), 0.5);
             if (d2 < lr * lr) {
                 float win = 1.0 - d2 / (lr * lr);
                 float dist = sqrt(max(d2, 0.1));
@@ -216,15 +212,13 @@ void rt_hw_query_cs(uint3 tid : SV_DispatchThreadID) {
     }
 
     if (hit_t > 1.5 && light_count > 0u) {
-        uint gcap = min(light_count, 4u);
-        uint gstride = max(1u, light_count / max(gcap, 1u));
-        for (uint li = 0u; li < light_count; li += gstride) {
+        for (uint li = 0u; li < min(light_count, REFLECTED_LIGHTS_MAX); li++) {
             PointLightGpu l = lights[li];
             float3 toL = l.pos_radius.xyz - r_ray.Origin;
             float proj = dot(toL, R);
             if (proj > 0.15 && proj < hit_t) {
                 float3 perp = toL - R * proj;
-                float r = max(l.pos_radius.w * 0.28, 0.35);
+                float r = max(light_radius(l) * 0.28, 0.35);
                 float glow = exp(-dot(perp, perp) / max(r * r * 0.45, 0.08)) / (1.0 + proj * 0.12);
                 rt_refl += l.color_intensity.rgb * (l.color_intensity.w * glow * 0.18);
             }

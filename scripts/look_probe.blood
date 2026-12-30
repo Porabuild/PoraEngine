@@ -1,0 +1,68 @@
+/// Takes the place of a starter's game in `test_new_game.mjs`: Space draws the same boxes in another way, F a character and
+/// see-through shapes, R a lamp at night, E a statue and grass in the rain under the moon.
+namespace game
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Courtyard { pub turned: bool, pub people: bool, pub night: bool, pub rain: bool }
+
+priv fn at(x: f32, y: f32, z: f32) -> pora_math.Vec3 { pora_math.Vec3.new(x, y, z) }
+
+impl pora_game.Game for Courtyard {
+    fn title() -> str { "Look probe" }
+    fn start(seed: u64) -> Courtyard { Courtyard { turned: false, people: false, night: false, rain: false } }
+    fn step(mut g: Courtyard, inp: pora_game.Input) { g.turned = inp.held(.Space); g.people = inp.held(.F); g.night = inp.held(.R); g.rain = inp.held(.E) }
+    fn draw(g: Courtyard, mut s: pora_game.Scene) {
+        s.camera = .Look { eye: at(0.0f32, 5.0f32, 7.0f32), target: at(0.0f32, 0.5f32, 0.0f32), fov_deg: 50.0f32 }
+        if g.rain {
+            s.camera = .Look { eye: at(0.0f32, 1.6f32, 7.0f32), target: at(0.0f32, 1.6f32, 0.0f32), fov_deg: 50.0f32 }
+            s.sky = [0.01f32, 0.014f32, 0.028f32]
+            s.clouds = true
+            s.sun = at(0.0f32, 0.25f32, -1.0f32)
+            s.ambient = 0.1f32
+            s.wet = 1.0f32
+            s.surface = .Stone
+            s.cube(at(0.0f32, -0.5f32, 0.0f32), at(12.0f32, 1.0f32, 12.0f32), [0.2f32; 3])
+            // A wall with hairline cracks between it and the place where the water mirrors the moon
+            for i in 0i32..5i32 {
+                s.cube_turned(at(0.35f32, 0.10f32 + i.to_f32() * 0.256f32, -1.0f32), at(1.6f32, 0.25f32, 0.02f32), pora_math.Quat.from_axis_angle(pora_math.VEC3_FORWARD, 0.05f32), [0.1f32; 3], 0.0f32)
+            }
+            s.light(at(-1.2f32, 1.6f32, -3.0f32), 14.0f32, [1.0f32, 0.5f32, 0.2f32], 40.0f32)
+            s.prop("statue", pora_actor.statue, at(1.6f32, 0.0f32, 1.0f32), pora_math.Quat.from_yaw(2.6f32), 1.0f32, [1.0f32; 3])
+            for i in 0i32..60i32 { s.grass(at(-3.4f32 + (i % 10i32).to_f32() * 0.17f32, 0.0f32, (i / 10i32).to_f32() * 0.4f32), 0.4f32, [0.2f32, 0.25f32, 0.08f32], 1.0f32) }
+            return
+        }
+        if g.night {
+            s.sky = [0.01f32; 3]
+            s.sun_strength = 0.0f32
+            s.ambient = 0.1f32
+            s.cube(at(0.0f32, -0.5f32, 0.0f32), at(12.0f32, 1.0f32, 12.0f32), [0.5f32; 3])
+            s.cube(at(0.0f32, 0.75f32, 0.0f32), at(0.8f32, 1.5f32, 1.6f32), [0.5f32; 3])
+            s.light(at(-2.0f32, 2.0f32, 0.0f32), 9.0f32, [1.0f32, 0.8f32, 0.6f32], 30.0f32)
+            s.ball(at(3.4f32, 0.6f32, 2.6f32), 0.4f32, [0.05f32, 0.2f32, 1.0f32], 8.0f32)
+            return
+        }
+        s.cube(at(0.0f32, -0.5f32, 0.0f32), at(12.0f32, 1.0f32, 12.0f32), [0.05f32, 0.3f32, 0.1f32])
+        if g.people {
+            s.actor(pora_actor.Actor.new(at(0.0f32, 0.0f32, 0.0f32)), "ghoul", pora_actor.ghoul, 0.0f32)
+            // One shine in front of a box and one behind it
+            for x in [-3.0f32, 3.0f32] { s.cube(at(x, 0.75f32, 0.0f32), at(1.6f32, 1.5f32, 0.4f32), [0.02f32; 3]) }
+            s.glow(at(-3.0f32, 0.75f32, 1.0f32), 0.5f32, [0.1f32, 0.3f32, 1.0f32], 1.0f32)
+            s.glow(at(3.0f32, 0.75f32, -1.0f32), 0.5f32, [0.1f32, 0.3f32, 1.0f32], 1.0f32)
+            return
+        }
+        let red = [0.6f32, 0.1f32, 0.05f32]
+        let quarter = 1.57079633f32
+        if g.turned {
+            // Lying down around each axis, and around two of them
+            s.cube_turned(at(-2.0f32, 0.8f32, 0.0f32), at(0.5f32, 1.5f32, 1.0f32), pora_math.Quat.from_axis_angle(pora_math.VEC3_FORWARD, quarter), red, 0.0f32)
+            s.cube_turned(at(0.0f32, 0.8f32, 0.0f32), at(0.5f32, 1.5f32, 1.0f32), pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, quarter), red, 0.0f32)
+            s.cube_turned(at(2.0f32, 0.8f32, 0.0f32), at(0.5f32, 1.5f32, 1.0f32),
+                pora_math.Quat.from_yaw(quarter).mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, quarter)), red, 0.0f32)
+        } else {
+            s.cube(at(-2.0f32, 0.8f32, 0.0f32), at(1.5f32, 0.5f32, 1.0f32), red)
+            s.cube(at(0.0f32, 0.8f32, 0.0f32), at(0.5f32, 1.0f32, 1.5f32), red)
+            s.cube(at(2.0f32, 0.8f32, 0.0f32), at(1.5f32, 1.0f32, 0.5f32), red)
+        }
+    }
+}

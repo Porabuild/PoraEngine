@@ -1877,12 +1877,12 @@ static inline uint32_t det_best_frame_for_action_time(
     if (tag >= ACTION_TAG_COMBO_1 && tag <= ACTION_TAG_HEAVY_RMB) {
         uint32_t wk = weapon_kind & 3u;
         uint32_t w_start = start + wk * 7u;
-        uint32_t idx = (uint32_t)(det_clamp(action_time / 0.42f, 0.0f, 0.999f) * 7.0f);
+        uint32_t idx = (uint32_t)(det_clamp(action_time, 0.0f, 0.999f) * 7.0f);
         if (idx > 6u) idx = 6u;
         return w_start + idx;
     }
     if (cnt == 0u) return 0u;
-    uint32_t idx = (uint32_t)(det_clamp(action_time / 0.55f, 0.0f, 0.999f) * (float)cnt);
+    uint32_t idx = (uint32_t)(det_clamp(action_time, 0.0f, 0.999f) * (float)cnt);
     if (idx >= cnt) idx = cnt - 1u;
     return start + idx;
 }
@@ -1946,21 +1946,23 @@ static void det_eval_enemy_procedural_pose(
 
     uint32_t tag = inp.action_tag;
     if (tag == ACTION_TAG_COMBO_1 || tag == ACTION_TAG_COMBO_2 || tag == ACTION_TAG_COMBO_3 || tag == ACTION_TAG_HEAVY_RMB) {
-        float u = det_clamp(t * 1.8f, 0.0f, 1.0f);
+        float u = det_clamp(t, 0.0f, 1.0f);
         float sw = 0.0f, cw = 1.0f;
         det_sin_cos(u * DET_PI, &sw, &cw);
-        float slam = u < 0.45f ? (u / 0.45f) : (1.0f - ((u - 0.45f) / 0.55f) * 1.85f);
+        float slam = u < 0.45f ? (u / 0.45f)
+            : (u < 0.70f ? (1.0f - ((u - 0.45f) / 0.25f) * 1.85f)
+                         : (-0.85f + ((u - 0.70f) / 0.30f) * 0.85f));
         pose->local[W9_EJOINT_SPINE].rot = q_from_euler_xyz(-0.32f * slam, 0.18f * sw, 0.0f);
         pose->local[W9_EJOINT_L_UPPER_ARM].rot = q_from_euler_xyz(1.35f * slam, 0.0f, -0.25f);
         pose->local[W9_EJOINT_R_UPPER_ARM].rot = q_from_euler_xyz(1.35f * slam, 0.0f, 0.25f);
         pose->local[W9_EJOINT_JAW_TAIL].rot = q_from_euler_xyz(-0.55f * det_max(0.0f, sw), 0.0f, 0.0f);
     } else if (tag == ACTION_TAG_HIT_FLINCH) {
         float fl = 0.0f, cf = 1.0f;
-        det_sin_cos(det_clamp(t * 3.5f, 0.0f, 1.0f) * DET_PI, &fl, &cf);
+        det_sin_cos(det_clamp(t, 0.0f, 1.0f) * DET_PI, &fl, &cf);
         pose->local[W9_EJOINT_SPINE].rot = q_from_euler_xyz(-0.38f * fl, 0.22f * fl, 0.10f * fl);
         pose->local[W9_EJOINT_HEAD].rot = q_from_euler_xyz(-0.28f * fl, -0.18f * fl, 0.0f);
     } else if (tag == ACTION_TAG_DEATH) {
-        float d = det_clamp(t * 1.4f, 0.0f, 1.0f);
+        float d = det_clamp(t, 0.0f, 1.0f);
         float fall = d * d;
         pose->local[W9_EJOINT_PELVIS].trans.y = det_lerp(sk->joints[0].rest_local_pos.y, 0.24f, fall);
         pose->local[W9_EJOINT_PELVIS].rot = q_from_euler_xyz(-1.42f * fall, 0.0f, 0.15f * fall);

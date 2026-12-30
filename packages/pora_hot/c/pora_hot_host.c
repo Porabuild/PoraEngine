@@ -14,7 +14,18 @@
 #  include <unistd.h>
 #endif
 
-typedef uint64_t (*PoraHotStepFn)(uint64_t state_box, float dt, float move_x, float move_z, uint32_t dash);
+typedef uint64_t (*PoraHotStepFn)(
+    uint64_t state_box,
+    float dt,
+    float move_x,
+    float move_z,
+    uint32_t dash,
+    float aim_yaw,
+    float aim_dist,
+    uint32_t buttons,
+    uint32_t rpg_cmd_op,
+    uint32_t rpg_cmd_arg
+);
 
 typedef struct {
 #if defined(_WIN32)
@@ -129,12 +140,19 @@ uint64_t pora_hot_host_step(
     float dt,
     float move_x,
     float move_z,
-    uint32_t dash
+    uint32_t dash,
+    float aim_yaw,
+    float aim_dist,
+    uint32_t buttons,
+    uint32_t rpg_cmd_op,
+    uint32_t rpg_cmd_arg
 ) {
     if (handle == 0 || state_box == 0) return 0;
     PoraHotHandle *h = (PoraHotHandle *)(uintptr_t)handle;
     if (!h->step_fn) return 0;
-    return h->step_fn(state_box, dt, move_x, move_z, dash);
+    return h->step_fn(
+        state_box, dt, move_x, move_z, dash, aim_yaw, aim_dist, buttons, rpg_cmd_op, rpg_cmd_arg
+    );
 }
 
 void pora_hot_host_unload(uint64_t handle) {

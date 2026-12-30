@@ -3,7 +3,7 @@
 // Pure Node.js / Bun built-ins only (0 npm dependencies):
 //   - HTTP static host with COOP/COEP headers for WebGPU + AudioWorklet + WASM32
 //   - Pure RFC-6455 WebSocket signaling & binary relay endpoint (`/ws`)
-//   - Deterministic XXXX-XXXX room codes + WebRTC SDP/ICE signaling + automatic binary relay fallback
+//   - Unguessable XXXX-XXXX room codes (repeatable only with `--seed`) + WebRTC SDP/ICE signaling + automatic binary relay fallback
 //   - Built-in deterministic network impairment proxy (`--rtt-ms`, `--jitter-ms`, `--loss-pct`, `--reorder-pct`)
 
 import http from "node:http";
@@ -19,32 +19,38 @@ const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PLAYERS = 4;
 
+// Per-client limits. Normal play sends about 70 packets/s of up to 96 bytes; WebRTC signaling is a few KB.
+const MAX_MESSAGE_BYTES = 64 * 1024; // whole message, all fragments together
+const MAX_BINARY_BYTES = 1024;
+const MAX_FRAGMENTS = 64;
+const MAX_BACKLOG_BYTES = 256 * 1024; // unsent data queued for a client that reads too slowly
+const MSG_RATE = { perSec: 600, burst: 1200 };
+const BYTE_RATE = { perSec: 256 * 1024, burst: 512 * 1024 };
+const DEFAULT_MAX_CLIENTS = 256;
+
+// `pora_net` binary message types
+const WIRE_INPUT_BUNDLE = 1;
+const WIRE_HELLO = 2;
+const WIRE_HELLO_ACK = 3;
+const WIRE_PING = 4;
+const WIRE_PONG = 5;
+const WIRE_CHECKSUM_AUDIT = 6;
+const WIRE_LEAVE = 7;
+const WIRE_LEAVE_REPORT = 8; // see packages/pora_net/net_leave.blood
+
 function normalizeBiome(raw) {
   const n = Number(raw);
   if (Number.isInteger(n) && n >= 0 && n <= 2) return n;
   return 0;
 }
 
+// Room seeds are u32 because the browser simulation takes a u32. Larger values keep their low 32 bits,
+// so native and browser players always build the same world.
 function normalizeSeed(raw, fallback) {
-  if (typeof raw === "bigint" && raw > 0n) return raw.toString();
-  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
-    const v = BigInt(raw.trim());
-    if (v > 0n) return v.toString();
-  }
-  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
-    return String(Math.floor(raw) >>> 0);
-  }
-  return String(fallback >>> 0);
-}
-
-function seedNumberForWire(seedStr) {
-  try {
-    const bi = BigInt(seedStr);
-    if (bi <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(bi);
-    return Number(bi & 0xFFFFFFFFn) >>> 0;
-  } catch {
-    return 2026;
-  }
+  let v = 0n;
+  if (typeof raw === "string" && /^\d{1,20}$/.test(raw.trim())) v = BigInt(raw.trim());
+  else if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) v = BigInt(Math.floor(raw));
+  return Number(v & 0xffffffffn) || fallback;
 }
 
 const MIME = {
@@ -67,9 +73,11 @@ function parseArgs(argv) {
     jitterMs: 0,
     lossPct: 0,
     reorderPct: 0,
-    seed: 1337,
+    seed: null,
     forceRelay: false,
     quiet: false,
+    allowOrigins: [],
+    maxClients: DEFAULT_MAX_CLIENTS,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -81,6 +89,8 @@ function parseArgs(argv) {
     else if (a === "--loss-pct") opts.lossPct = Math.min(100, Math.max(0, Number(next())));
     else if (a === "--reorder-pct") opts.reorderPct = Math.min(100, Math.max(0, Number(next())));
     else if (a === "--seed") opts.seed = Number(next()) >>> 0;
+    else if (a === "--allow-origin") opts.allowOrigins.push(next());
+    else if (a === "--max-clients") opts.maxClients = Math.max(1, Number(next()) || DEFAULT_MAX_CLIENTS);
     else if (a === "--force-relay") opts.forceRelay = true;
     else if (a === "--quiet") opts.quiet = true;
   }
@@ -100,11 +110,12 @@ function makeRng(seed) {
   };
 }
 
-function generateRoomCode(rand) {
+// `randomIndex(n)` returns an integer in [0, n)
+function generateRoomCode(randomIndex) {
   let out = "";
   for (let i = 0; i < 8; i++) {
     if (i === 4) out += "-";
-    out += ROOM_ALPHABET[Math.floor(rand() * ROOM_ALPHABET.length) % ROOM_ALPHABET.length];
+    out += ROOM_ALPHABET[randomIndex(ROOM_ALPHABET.length)];
   }
   return out;
 }
@@ -120,6 +131,7 @@ function normalizeRoomCode(raw) {
   return clean;
 }
 
+// FNV-1a 32, identical to `pora_net.RoomCode.seed`
 function roomCodeSeed(code) {
   let h = 2166136261 >>> 0;
   for (let i = 0; i < code.length; i++) {
@@ -154,31 +166,61 @@ function encodeWsFrame(opcode, payloadBuf) {
   return Buffer.concat([header, payloadBuf]);
 }
 
-function wsSendText(client, obj) {
+// Destroying the socket runs the client's normal close path, which also leaves its room.
+function wsSendFrame(client, opcode, payload) {
   if (!client || client.closed || client.socket.destroyed || !client.socket.writable) return;
-  const payload = Buffer.from(JSON.stringify(obj), "utf8");
-  client.socket.write(encodeWsFrame(0x1, payload));
-}
-
-function wsSendBinary(client, buf) {
-  if (!client || client.closed || client.socket.destroyed || !client.socket.writable) return;
-  client.socket.write(encodeWsFrame(0x2, buf));
-}
-
-function wsSendControl(client, opcode, payload = Buffer.alloc(0)) {
-  if (!client || client.closed || client.socket.destroyed || !client.socket.writable) return;
+  if (client.socket.writableLength > MAX_BACKLOG_BYTES) {
+    client.socket.destroy();
+    return;
+  }
   client.socket.write(encodeWsFrame(opcode, payload));
+}
+
+function wsSendText(client, obj) {
+  wsSendFrame(client, 0x1, Buffer.from(JSON.stringify(obj), "utf8"));
+}
+
+function makeRateLimit({ perSec, burst }) {
+  let tokens = burst;
+  let last = performance.now();
+  return (cost) => {
+    const now = performance.now();
+    tokens = Math.min(burst, tokens + ((now - last) / 1000) * perSec);
+    last = now;
+    tokens -= cost;
+    return tokens >= 0;
+  };
 }
 
 function attachWsParser(client, onMessage, onClose) {
   let acc = Buffer.alloc(0);
   let fragOpcode = 0;
   let fragChunks = [];
+  let fragBytes = 0;
+  const allowMessage = makeRateLimit(MSG_RATE);
+  const allowBytes = makeRateLimit(BYTE_RATE);
+
+  const finish = () => {
+    if (client.closed) return;
+    client.closed = true;
+    acc = Buffer.alloc(0);
+    fragChunks = [];
+    onClose();
+  };
+  const reject = (code) => {
+    const payload = Buffer.allocUnsafe(2);
+    payload.writeUInt16BE(code);
+    wsSendFrame(client, 0x8, payload);
+    client.socket.destroySoon();
+    finish();
+  };
 
   client.socket.on("data", (chunk) => {
+    if (client.closed) return;
+    if (!allowBytes(chunk.length)) return reject(1008);
     acc = acc.length === 0 ? chunk : Buffer.concat([acc, chunk]);
 
-    while (acc.length >= 2) {
+    while (!client.closed && acc.length >= 2) {
       const b0 = acc[0];
       const b1 = acc[1];
       const fin = (b0 & 0x80) !== 0;
@@ -193,85 +235,80 @@ function attachWsParser(client, onMessage, onClose) {
         offset = 4;
       } else if (payloadLen === 127) {
         if (acc.length < 10) return;
-        const hi = acc.readUInt32BE(2);
-        const lo = acc.readUInt32BE(6);
-        payloadLen = hi * 0x100000000 + lo;
+        payloadLen = acc.readUInt32BE(2) * 0x100000000 + acc.readUInt32BE(6);
         offset = 10;
       }
-
-      if (payloadLen > 1024 * 1024) {
-        client.closed = true;
-        client.socket.destroy();
-        onClose();
-        return;
-      }
+      const isControl = opcode >= 0x8;
+      if (isControl && (payloadLen > 125 || !fin)) return reject(1002);
+      if (!isControl && fragBytes + payloadLen > MAX_MESSAGE_BYTES) return reject(1009);
 
       const maskBytes = masked ? 4 : 0;
       if (acc.length < offset + maskBytes + payloadLen) return;
+      if (!allowMessage(1)) return reject(1008);
 
-      const payload = Buffer.allocUnsafe(payloadLen);
+      const start = offset + maskBytes;
+      const payload = Buffer.from(acc.subarray(start, start + payloadLen));
       if (masked) {
-        const m0 = acc[offset];
-        const m1 = acc[offset + 1];
-        const m2 = acc[offset + 2];
-        const m3 = acc[offset + 3];
-        const start = offset + 4;
-        for (let i = 0; i < payloadLen; i++) {
-          const m = (i & 3) === 0 ? m0 : (i & 3) === 1 ? m1 : (i & 3) === 2 ? m2 : m3;
-          payload[i] = acc[start + i] ^ m;
-        }
-      } else {
-        acc.copy(payload, 0, offset, offset + payloadLen);
+        for (let i = 0; i < payloadLen; i++) payload[i] ^= acc[offset + (i & 3)];
       }
-
-      acc = acc.subarray(offset + maskBytes + payloadLen);
+      acc = acc.subarray(start + payloadLen);
 
       if (opcode === 0x8) {
-        wsSendControl(client, 0x8);
-        client.closed = true;
+        wsSendFrame(client, 0x8, Buffer.alloc(0));
         client.socket.end();
-        onClose();
+        finish();
         return;
       }
       if (opcode === 0x9) {
-        wsSendControl(client, 0xa, payload);
+        wsSendFrame(client, 0xa, payload);
         continue;
       }
-      if (opcode === 0xa) continue;
-
       if (opcode === 0x0) {
-        if (fragOpcode === 0) continue;
-        fragChunks.push(payload);
-        if (fin) {
-          const full = Buffer.concat(fragChunks);
-          const op = fragOpcode;
-          fragOpcode = 0;
-          fragChunks = [];
-          onMessage(op, full);
-        }
+        if (fragOpcode === 0) return reject(1002);
       } else if (opcode === 0x1 || opcode === 0x2) {
-        if (fin) {
-          onMessage(opcode, payload);
-        } else {
-          fragOpcode = opcode;
-          fragChunks = [payload];
-        }
+        if (fragOpcode !== 0) return reject(1002);
+        fragOpcode = opcode;
+      } else {
+        continue;
+      }
+
+      fragChunks.push(payload);
+      fragBytes += payloadLen;
+      if (fragChunks.length > MAX_FRAGMENTS) return reject(1009);
+      if (fin) {
+        const full = fragChunks.length === 1 ? payload : Buffer.concat(fragChunks);
+        const op = fragOpcode;
+        fragOpcode = 0;
+        fragChunks = [];
+        fragBytes = 0;
+        if (op === 0x2 && full.length > MAX_BINARY_BYTES) return reject(1009);
+        onMessage(op, full);
       }
     }
   });
 
-  client.socket.on("close", () => {
-    if (!client.closed) {
-      client.closed = true;
-      onClose();
-    }
-  });
-  client.socket.on("error", () => {
-    if (!client.closed) {
-      client.closed = true;
-      onClose();
-    }
-  });
+  // HTTP server sockets stay half-open after the peer hangs up, so "end" must close them.
+  client.socket.on("end", () => client.socket.destroy());
+  client.socket.on("close", finish);
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+// Browsers always send Origin; native clients do not. A loopback server also checks the Host name, so a
+// website cannot reach it through a DNS name that points to 127.0.0.1.
+function isOriginAllowed(req, allowOrigins, bindHost) {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  if (allowOrigins.has(origin)) return true;
+  try {
+    const from = new URL(origin);
+    const self = new URL(`${from.protocol}//${req.headers.host}`);
+    if (from.host !== self.host) return false;
+    const loopbackBind = LOOPBACK_HOSTS.has(bindHost) || bindHost === "::1";
+    return !loopbackBind || LOOPBACK_HOSTS.has(self.hostname);
+  } catch {
+    return false;
+  }
 }
 
 // =============================================================================
@@ -285,17 +322,21 @@ export function createLobbyServer(options = {}) {
     jitterMs: options.jitterMs ?? 0,
     lossPct: options.lossPct ?? 0,
     reorderPct: options.reorderPct ?? 0,
-    seed: options.seed ?? 1337,
+    seed: options.seed ?? null,
     forceRelay: Boolean(options.forceRelay),
     quiet: Boolean(options.quiet),
+    maxClients: options.maxClients ?? DEFAULT_MAX_CLIENTS,
   };
+  const allowOrigins = new Set(options.allowOrigins ?? []);
 
-  const rand = makeRng(opts.seed);
-  const codeRand = makeRng((opts.seed ^ 0x9e3779b9) >>> 0);
-  const rooms = new Map(); // code -> { code, seed, slots: Map<number, client> }
+  // An explicit seed makes packet loss and room codes repeatable for tests; otherwise codes are unguessable.
+  const rand = makeRng(opts.seed ?? 1337);
+  const seededCode = opts.seed === null ? null : makeRng((opts.seed ^ 0x9e3779b9) >>> 0);
+  const randomIndex = seededCode ? (n) => Math.floor(seededCode() * n) : (n) => crypto.randomInt(n);
+  const rooms = new Map(); // code -> { code, seed, biome, epoch, hostSlot, slots: Map<number, client> }
   const clients = new Set();
   const pendingTimers = new Set();
-  const netStats = { forwarded: 0, dropped: 0, reordered: 0, signals: 0 };
+  const netStats = { forwarded: 0, dropped: 0, reordered: 0, signals: 0, rejected: 0 };
   let nextClientId = 1;
 
   const impairmentInfo = () => ({
@@ -305,6 +346,13 @@ export function createLobbyServer(options = {}) {
     reorderPct: opts.reorderPct,
     forceRelay: opts.forceRelay,
   });
+
+  function unusedRoomCode() {
+    for (;;) {
+      const code = generateRoomCode(randomIndex);
+      if (!rooms.has(code)) return code;
+    }
+  }
 
   function leaveCurrentRoom(client) {
     if (!client.roomCode) return;
@@ -317,11 +365,14 @@ export function createLobbyServer(options = {}) {
       room.slots.delete(oldSlot);
     }
     const peerCount = room.slots.size;
+    // Somebody has to be able to start the next match
+    if (oldSlot === room.hostSlot && peerCount > 0) room.hostSlot = Math.min(...room.slots.keys());
     for (const peer of room.slots.values()) {
       wsSendText(peer, {
         type: "peer_left",
         room: room.code,
         slot: oldSlot,
+        hostSlot: room.hostSlot,
         peers: peerCount,
       });
     }
@@ -332,30 +383,21 @@ export function createLobbyServer(options = {}) {
 
   function joinOrCreateRoom(client, requestedCode, preferredSeed, preferredBiome) {
     leaveCurrentRoom(client);
-    let code = normalizeRoomCode(requestedCode);
-    if (!code) {
-      for (let attempt = 0; attempt < 32; attempt++) {
-        const candidate = generateRoomCode(codeRand);
-        if (!rooms.has(candidate)) {
-          code = candidate;
-          break;
-        }
-      }
-      if (!code) code = generateRoomCode(codeRand);
-    }
+    const code = normalizeRoomCode(requestedCode) ?? unusedRoomCode();
 
     let room = rooms.get(code);
     if (!room) {
       room = {
         code,
-        seedStr: normalizeSeed(preferredSeed, roomCodeSeed(code)),
+        seed: normalizeSeed(preferredSeed, roomCodeSeed(code)),
         biome: normalizeBiome(preferredBiome),
+        epoch: 0, // match number (1..255) carried in byte 3 of input bundles; 0 = no match started yet
         hostSlot: 0,
         slots: new Map(),
       };
       rooms.set(code, room);
     }
-    // Host-authoritative invariant: non-host joiners NEVER overwrite existing room.seedStr or room.biome!
+    // Host-authoritative invariant: non-host joiners NEVER overwrite existing room.seed or room.biome!
 
     let slot = -1;
     for (let s = 0; s < MAX_PLAYERS; s++) {
@@ -380,8 +422,8 @@ export function createLobbyServer(options = {}) {
       room: code,
       slot,
       hostSlot: room.hostSlot,
-      seed: seedNumberForWire(room.seedStr),
-      seed64: room.seedStr,
+      seed: room.seed,
+      seed64: String(room.seed),
       biome: room.biome,
       maxPlayers: MAX_PLAYERS,
       peers: room.slots.size,
@@ -396,8 +438,8 @@ export function createLobbyServer(options = {}) {
         room: code,
         slot,
         hostSlot: room.hostSlot,
-        seed: seedNumberForWire(room.seedStr),
-        seed64: room.seedStr,
+        seed: room.seed,
+        seed64: String(room.seed),
         biome: room.biome,
         maxPlayers: MAX_PLAYERS,
         peers: room.slots.size,
@@ -406,10 +448,45 @@ export function createLobbyServer(options = {}) {
     }
   }
 
+  // Players may only speak for their own slot, and only in the match that is running now.
+  function acceptWirePacket(client, room, buf) {
+    switch (buf[0]) {
+      case WIRE_INPUT_BUNDLE:
+        return buf.length >= 12 && buf[1] === client.slot && (room.epoch === 0 || buf[3] === room.epoch);
+      case WIRE_CHECKSUM_AUDIT:
+        return buf.length === 32 && buf[1] === client.slot && (room.epoch === 0 || buf[3] === room.epoch);
+      case WIRE_LEAVE_REPORT:
+        return buf.length >= 12 && buf.length <= 396 && buf[1] === client.slot && buf[3] === room.epoch;
+      case WIRE_HELLO:
+        if (buf.length < 18) return false;
+        buf[3] = client.slot;
+        return true;
+      case WIRE_HELLO_ACK:
+        return client.slot === room.hostSlot;
+      case WIRE_LEAVE:
+        return buf[1] === client.slot;
+      case WIRE_PING:
+      case WIRE_PONG:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   function forwardBinaryWithImpairment(sender, payloadBuf) {
     if (!sender.roomCode) return;
     const room = rooms.get(sender.roomCode);
     if (!room) return;
+    if (!acceptWirePacket(sender, room, payloadBuf)) {
+      netStats.rejected++;
+      return;
+    }
+
+    // Everybody, the sender too, gets leave reports in the same order as `peer_left`: that is how they agree.
+    if (payloadBuf[0] === WIRE_LEAVE_REPORT) {
+      for (const peer of room.slots.values()) wsSendFrame(peer, 0x2, payloadBuf);
+      return;
+    }
 
     for (const peer of room.slots.values()) {
       if (peer === sender || peer.closed) continue;
@@ -431,12 +508,11 @@ export function createLobbyServer(options = {}) {
       netStats.forwarded++;
 
       if (delayMs <= 0) {
-        wsSendBinary(peer, payloadBuf);
+        wsSendFrame(peer, 0x2, payloadBuf);
       } else {
-        const copy = Buffer.from(payloadBuf);
         const timer = setTimeout(() => {
           pendingTimers.delete(timer);
-          wsSendBinary(peer, copy);
+          wsSendFrame(peer, 0x2, payloadBuf);
         }, delayMs);
         pendingTimers.add(timer);
       }
@@ -480,19 +556,21 @@ export function createLobbyServer(options = {}) {
         return;
       }
       if (msg.seed64 !== undefined || msg.seed !== undefined) {
-        room.seedStr = normalizeSeed(msg.seed64 ?? msg.seed, seedNumberForWire(room.seedStr));
+        room.seed = normalizeSeed(msg.seed64 ?? msg.seed, room.seed);
       }
       if (msg.biome !== undefined) {
         room.biome = normalizeBiome(msg.biome);
       }
+      room.epoch = (room.epoch % 255) + 1;
       const peerSlots = Array.from(room.slots.keys()).sort((a, b) => a - b);
       for (const peer of room.slots.values()) {
         wsSendText(peer, {
           type: "start_match",
           room: room.code,
+          epoch: room.epoch,
           hostSlot: room.hostSlot,
-          seed: seedNumberForWire(room.seedStr),
-          seed64: room.seedStr,
+          seed: room.seed,
+          seed64: String(room.seed),
           biome: room.biome,
           maxPlayers: MAX_PLAYERS,
           peers: room.slots.size,
@@ -508,7 +586,7 @@ export function createLobbyServer(options = {}) {
         return;
       }
       if (msg.seed64 !== undefined || msg.seed !== undefined) {
-        room.seedStr = normalizeSeed(msg.seed64 ?? msg.seed, seedNumberForWire(room.seedStr));
+        room.seed = normalizeSeed(msg.seed64 ?? msg.seed, room.seed);
       }
       if (msg.biome !== undefined) {
         room.biome = normalizeBiome(msg.biome);
@@ -517,8 +595,8 @@ export function createLobbyServer(options = {}) {
         wsSendText(peer, {
           type: "world_updated",
           room: room.code,
-          seed: seedNumberForWire(room.seedStr),
-          seed64: room.seedStr,
+          seed: room.seed,
+          seed64: String(room.seed),
           biome: room.biome,
         });
       }
@@ -526,10 +604,9 @@ export function createLobbyServer(options = {}) {
   }
 
   const server = http.createServer((req, res) => {
-    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
     let pathname;
     try {
-      pathname = decodeURIComponent(reqUrl.pathname);
+      pathname = decodeURIComponent(new URL(req.url || "/", "http://127.0.0.1").pathname);
     } catch {
       res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Bad Request");
@@ -549,7 +626,7 @@ export function createLobbyServer(options = {}) {
     }
 
     if (pathname === "/api/new-room") {
-      const code = generateRoomCode(codeRand);
+      const code = unusedRoomCode();
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       res.end(JSON.stringify({ room: code, seed: roomCodeSeed(code) }));
       return;
@@ -629,9 +706,9 @@ export function createLobbyServer(options = {}) {
     fs.createReadStream(abs).pipe(res);
   });
 
-  server.on("upgrade", (req, socket) => {
-    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-    if (reqUrl.pathname !== "/ws") {
+  server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => socket.destroy());
+    if ((req.url || "").split("?")[0] !== "/ws") {
       socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
       socket.destroy();
       return;
@@ -640,6 +717,15 @@ export function createLobbyServer(options = {}) {
     if (!key || typeof key !== "string") {
       socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
       socket.destroy();
+      return;
+    }
+
+    if (!isOriginAllowed(req, allowOrigins, opts.host)) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    if (clients.size >= opts.maxClients) {
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
       return;
     }
 
@@ -679,6 +765,7 @@ export function createLobbyServer(options = {}) {
         clients.delete(client);
       }
     );
+    if (head.length > 0) socket.unshift(head);
   });
 
   function close() {

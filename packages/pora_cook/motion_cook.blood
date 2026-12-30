@@ -1,0 +1,391 @@
+/// Turns recordings into `pora_actor/motion_data.blood`: puts them on the engine's skeleton, separates walking from the
+/// body's own movement, and works out what the motion matcher compares.
+namespace pora_cook
+
+/// How the character gets around in a recording.
+@derive(Copy, Eq)
+priv enum Travel {
+    /// Walks on the spot; how fast it should move follows from the foot on the ground
+    Treadmill
+    /// Stays where it is
+    Stays
+    /// Moves without turning, like a roll
+    Moves
+    /// Walks and turns freely
+    Roams
+}
+
+/// One entry of the recipe. `parts` are clips played one after the other, joined by +, or the first and last frame of a BVH take.
+priv struct Wanted {
+    name: str
+    style: pora_actor.Style
+    file: str
+    parts: str
+    travel: Travel
+    loops: bool
+    /// Frame of the strike and the first free frame, where the hands do not show them
+    moments: Option<(u64, u64)>
+}
+
+priv const UAL1: str = "ual1.glb"
+priv const UAL2: str = "ual2.glb"
+
+priv const RECIPE: [Wanted; 42] = [
+    Wanted { name: "Idle", style: .Free, file: UAL1, parts: "Idle_Loop", travel: .Stays, loops: true, moments: .None },
+    Wanted { name: "Roam", style: .Free, file: "Neutral_TR1.bvh", parts: "200 3560", travel: .Roams, loops: false, moments: .None },
+    Wanted { name: "Jog", style: .Free, file: UAL1, parts: "Jog_Fwd_Loop", travel: .Treadmill, loops: true, moments: .None },
+    Wanted { name: "Sprint", style: .Free, file: UAL1, parts: "Sprint_Loop", travel: .Treadmill, loops: true, moments: .None },
+    Wanted { name: "ArmedIdle", style: .Armed, file: UAL1, parts: "Sword_Idle", travel: .Stays, loops: true, moments: .None },
+    Wanted { name: "CrouchIdle", style: .Crouched, file: UAL1, parts: "Crouch_Idle_Loop", travel: .Stays, loops: true, moments: .None },
+    Wanted { name: "CrouchWalk", style: .Crouched, file: UAL1, parts: "Crouch_Fwd_Loop", travel: .Treadmill, loops: true, moments: .None },
+    Wanted { name: "ZombieIdle", style: .Zombie, file: UAL2, parts: "Zombie_Idle_Loop", travel: .Stays, loops: true, moments: .None },
+    Wanted { name: "ZombieWalk", style: .Zombie, file: UAL2, parts: "Zombie_Walk_Fwd_Loop", travel: .Treadmill, loops: true, moments: .None },
+    Wanted { name: "ZombieRoam", style: .Zombie, file: "Zombie_TR1.bvh", parts: "380 1100", travel: .Roams, loops: false, moments: .None },
+    Wanted { name: "HeavyIdle", style: .Heavy, file: "Heavyset_ID.bvh", parts: "700 940", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "HeavyRoam", style: .Heavy, file: "Heavyset_TR1.bvh", parts: "820 1960", travel: .Roams, loops: false, moments: .None },
+    Wanted { name: "Slash", style: .Action, file: UAL2, parts: "Sword_Regular_A+Sword_Regular_A_Rec", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Backslash", style: .Action, file: UAL2, parts: "Sword_Regular_B+Sword_Regular_B_Rec", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Overhead", style: .Action, file: UAL2, parts: "Sword_Regular_C", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Lunge", style: .Action, file: UAL2, parts: "Sword_Dash_RM", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "HeavySlash", style: .Action, file: UAL1, parts: "Sword_Attack_RM", travel: .Moves, loops: false, moments: .None },
+    Wanted { name: "Block", style: .Action, file: UAL2, parts: "Sword_Block", travel: .Stays, loops: false, moments: .Some((4u64, 20u64)) },
+    Wanted { name: "ShieldBash", style: .Action, file: UAL2, parts: "Shield_OneShot", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Jab", style: .Action, file: UAL1, parts: "Punch_Jab", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Punch", style: .Action, file: UAL1, parts: "Punch_Cross", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Hook", style: .Action, file: UAL2, parts: "Melee_Hook+Melee_Hook_Rec", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Claw", style: .Action, file: UAL2, parts: "Zombie_Scratch", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Throw", style: .Action, file: UAL2, parts: "OverhandThrow", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Cast", style: .Action, file: UAL1, parts: "Spell_Simple_Enter+Spell_Simple_Shoot+Spell_Simple_Exit", travel: .Stays, loops: false, moments: .Some((20u64, 32u64)) },
+    Wanted { name: "Roll", style: .Action, file: UAL1, parts: "Roll_RM", travel: .Moves, loops: false, moments: .Some((0u64, 27u64)) },
+    Wanted { name: "Flinch", style: .Action, file: UAL1, parts: "Hit_Chest", travel: .Stays, loops: false, moments: .Some((0u64, 7u64)) },
+    Wanted { name: "FlinchHead", style: .Action, file: UAL1, parts: "Hit_Head", travel: .Stays, loops: false, moments: .Some((0u64, 9u64)) },
+    Wanted { name: "Knockback", style: .Action, file: UAL2, parts: "Hit_Knockback_RM", travel: .Moves, loops: false, moments: .Some((0u64, 20u64)) },
+    Wanted { name: "GetUp", style: .Action, file: UAL2, parts: "LayToIdle", travel: .Stays, loops: false, moments: .Some((0u64, 40u64)) },
+    Wanted { name: "Die", style: .Action, file: UAL1, parts: "Death01", travel: .Stays, loops: false, moments: .Some((0u64, 72u64)) },
+    Wanted { name: "Jump", style: .Action, file: UAL1, parts: "Jump_Start", travel: .Stays, loops: false, moments: .None },
+    Wanted { name: "Fall", style: .Action, file: UAL1, parts: "Jump_Loop", travel: .Stays, loops: true, moments: .None },
+    Wanted { name: "Land", style: .Action, file: UAL1, parts: "Jump_Land", travel: .Stays, loops: false, moments: .Some((0u64, 12u64)) },
+    Wanted { name: "Aim", style: .Action, file: UAL1, parts: "Pistol_Idle_Loop", travel: .Stays, loops: true, moments: .None },
+    Wanted { name: "Shoot", style: .Action, file: UAL1, parts: "Pistol_Shoot", travel: .Stays, loops: false, moments: .Some((1u64, 8u64)) },
+    Wanted { name: "Reload", style: .Action, file: UAL1, parts: "Pistol_Reload", travel: .Stays, loops: false, moments: .Some((30u64, 48u64)) },
+    Wanted { name: "Use", style: .Action, file: UAL1, parts: "Interact", travel: .Stays, loops: false, moments: .Some((20u64, 45u64)) },
+    Wanted { name: "PickUp", style: .Action, file: UAL1, parts: "PickUp_Table", travel: .Stays, loops: false, moments: .Some((13u64, 22u64)) },
+    Wanted { name: "Drink", style: .Action, file: UAL2, parts: "Consume", travel: .Stays, loops: false, moments: .Some((20u64, 36u64)) },
+    Wanted { name: "Talk", style: .Action, file: UAL1, parts: "Idle_Talking_Loop", travel: .Stays, loops: true, moments: .None },
+    Wanted { name: "Sit", style: .Action, file: UAL1, parts: "Sitting_Idle_Loop", travel: .Stays, loops: true, moments: .None },
+]
+
+pub struct MotionError { pub message: str }
+
+/// Names of the files the recipe reads.
+pub fn motion_sources() -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..RECIPE.len() { if !out.contains(RECIPE[i].file) { out.push(RECIPE[i].file.clone()) } }
+    out
+}
+
+/// A recording on the engine's skeleton, in the world: hips, and how far each joint is turned from the T-pose.
+priv struct Take {
+    hips: Vec<pora_math.Vec3>
+    turn: Vec<pora_math.Quat>
+}
+
+priv fn Take.len(t: Take) -> u64 { t.hips.len() }
+
+/// Joint names of both kinds of recordings for each of ours. The two libraries name the same skeleton differently.
+priv const SOURCE_NAMES: [[str; 3]; 22] = [
+    ["DEF-hips", "pelvis", "Hips"], ["DEF-spine.001", "spine_01", "Chest"], ["DEF-spine.002", "spine_02", "Chest3"], ["DEF-spine.003", "spine_03", "Chest4"],
+    ["DEF-neck", "neck_01", "Neck"], ["DEF-head", "Head", "Head"],
+    ["DEF-shoulder.L", "clavicle_l", "LeftCollar"], ["DEF-upper_arm.L", "upperarm_l", "LeftShoulder"], ["DEF-forearm.L", "lowerarm_l", "LeftElbow"], ["DEF-hand.L", "hand_l", "LeftWrist"],
+    ["DEF-shoulder.R", "clavicle_r", "RightCollar"], ["DEF-upper_arm.R", "upperarm_r", "RightShoulder"], ["DEF-forearm.R", "lowerarm_r", "RightElbow"], ["DEF-hand.R", "hand_r", "RightWrist"],
+    ["DEF-thigh.L", "thigh_l", "LeftHip"], ["DEF-shin.L", "calf_l", "LeftKnee"], ["DEF-foot.L", "foot_l", "LeftAnkle"], ["DEF-toe.L", "ball_l", "LeftToe"],
+    ["DEF-thigh.R", "thigh_r", "RightHip"], ["DEF-shin.R", "calf_r", "RightKnee"], ["DEF-foot.R", "foot_r", "RightAnkle"], ["DEF-toe.R", "ball_r", "RightToe"],
+]
+
+/// The recordings look along +Z, the engine along -Z.
+priv fn face_us_pos(p: pora_math.Vec3) -> pora_math.Vec3 { pora_math.Vec3.new(-p.x, p.y, -p.z) }
+priv fn face_us(q: pora_math.Quat) -> pora_math.Quat { pora_math.Quat { x: -q.x, y: q.y, z: -q.z, w: q.w } }
+
+priv fn find_joints(names: Vec<str>, column: u64, file: str) -> [u64; 22] fails { MotionError } {
+    let out: [u64; 22] = [0u64; 22]
+    for j in 0u64..pora_actor.JOINTS {
+        let found: Option<u64> = .None
+        for i in 0..names.len() { if names[i] == SOURCE_NAMES[j][column] { found = .Some(i) } }
+        let .Some(at) = found else { fail MotionError { message: "$file has no joint '${SOURCE_NAMES[j][column]}'" } }
+        out[j] = at
+    }
+    out
+}
+
+/// Adds places in the world to `t`, given the same joints at rest and the size of the recorded person against ours.
+priv fn Take.add(mut t: Take, places: Vec<pora_assets.NodePlace>, rest: Vec<pora_assets.NodePlace>, joints: [u64; 22], scale: f32) {
+    let ours = pora_actor.rest_pos(0u64)
+    let hip = places[joints[0]]
+    t.hips.push(ours.add(face_us_pos(hip.pos.sub(rest[joints[0]].pos)).scale(scale)))
+    for j in 0u64..pora_actor.JOINTS { t.turn.push(face_us(places[joints[j]].turn.mul(rest[joints[j]].turn.back())).normalized()) }
+}
+
+priv fn take_glb(m: pora_assets.GlbMotion, file: str, parts: [str]) -> Take fails { MotionError } {
+    let names = Vec.new<str>()
+    let rest = Vec.new<pora_assets.NodePlace>()
+    for i in 0..m.nodes.len() {
+        names.push(m.nodes[i].name.clone())
+        rest.push(under(rest, m.nodes[i].parent, m.nodes[i].rest))
+    }
+    let joints = find_joints(names, if names.contains("pelvis") { 1u64 } else { 0u64 }, file)?
+    let t = Take { hips: Vec.new<pora_math.Vec3>(), turn: Vec.new<pora_math.Quat>() }
+    let places = Vec.new<pora_assets.NodePlace>()
+    for p in 0..parts.len() {
+        let clip = match move (try m.clip(parts[p], pora_actor.MOTION_FPS)) {
+            .Ok(c) => move c
+            .Err(e) => fail MotionError { message: "$file: ${e.message}" }
+        }
+        let n = m.nodes.len()
+        // A following part starts with the pose the one before ended in
+        for f in (if p == 0u64 { 0u64 } else { 1u64 })..clip.len() / n {
+            places.clear()
+            for i in 0u64..n { places.push(under(places, m.nodes[i].parent, clip[f * n + i])) }
+            t.add(places, rest, joints, 1.0f32)
+        }
+    }
+    t
+}
+
+priv fn under(done: Vec<pora_assets.NodePlace>, parent: Option<u64>, p: pora_assets.NodePlace) -> pora_assets.NodePlace {
+    match parent {
+        .Some(up) => pora_assets.NodePlace { pos: done[up].pos.add(done[up].turn.turn(p.pos)), turn: done[up].turn.mul(p.turn).normalized() }
+        .None => p
+    }
+}
+
+priv fn take_bvh(b: Bvh, file: str) -> Take fails { MotionError } {
+    let names = Vec.new<str>()
+    let rest = Vec.new<pora_assets.NodePlace>()
+    for i in 0..b.joints.len() {
+        names.push(b.joints[i].name.clone())
+        rest.push(under(rest, b.joints[i].parent, pora_assets.NodePlace { pos: b.joints[i].offset, turn: pora_math.QUAT_IDENTITY }))
+    }
+    let joints = find_joints(names, 2u64, file)?
+    let leg = rest[joints[14]].pos.dist(rest[joints[15]].pos) + rest[joints[15]].pos.dist(rest[joints[16]].pos)
+    if leg <= 0.0f32 { fail MotionError { message: "$file: the legs have no length" } }
+    let scale = pora_actor.leg_length() / leg
+    // The hips of a T-pose hang in the origin; put its toes on the ground
+    let floor = rest[joints[17]].pos.y - pora_actor.rest_pos(17u64).y / scale
+    for i in 0..rest.len() { rest[i].pos.y -= floor }
+    let t = Take { hips: Vec.new<pora_math.Vec3>(), turn: Vec.new<pora_math.Quat>() }
+    let places = Vec.new<pora_assets.NodePlace>()
+    let n = (b.frames.to_f32() * b.frame_s * pora_actor.MOTION_FPS).to_u64()
+    for f in 0u64..n {
+        b.place(std.f32.round(f.to_f32() / pora_actor.MOTION_FPS / b.frame_s).to_u64(), mut places)
+        t.add(places, rest, joints, scale)
+    }
+    t
+}
+
+/// The point on the ground a character stands on, and where it looks.
+@derive(Copy)
+priv struct Ground { x: f32, z: f32, yaw: f32 }
+
+/// Average around frame `i` with a soft window of `reach` frames to each side.
+priv fn smooth(v: Vec<f32>, i: u64, reach: u64) -> f32 {
+    let (sum, weight) = (0.0f32, 0.0f32)
+    for k in 0u64..=reach * 2u64 {
+        let at = std.num.min((i + k).saturating_sub(reach), v.len() - 1u64)
+        let d = (k.to_f32() - reach.to_f32()) / (reach.to_f32() + 1.0f32)
+        let w = (1.0f32 - d * d) * (1.0f32 - d * d)
+        sum += v[at] * w
+        weight += w
+    }
+    sum / weight
+}
+
+const TAU: f32 = 6.2831853f32
+
+priv fn wrap(a: f32) -> f32 { a - TAU * std.f32.round(a / TAU) }
+
+priv fn ground_path(t: Take, travel: Travel) -> Vec<Ground> {
+    let (x, z, yaw) = (Vec.new<f32>(), Vec.new<f32>(), Vec.new<f32>())
+    for i in 0u64..t.len() {
+        x.push(t.hips[i].x)
+        z.push(t.hips[i].z)
+        // Hips and chest swing against each other while walking, so together they show the direction better
+        let look = t.turn[i * pora_actor.JOINTS].turn(pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)).add(t.turn[i * pora_actor.JOINTS + 3u64].turn(pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)))
+        let a = std.f32.atan2(-look.x, -look.z)
+        yaw.push(if i == 0u64 { a } else { yaw[i - 1u64] + wrap(a - yaw[i - 1u64]) })
+    }
+    let out = Vec.new<Ground>()
+    for i in 0u64..t.len() {
+        out.push(match travel {
+            .Treadmill | .Stays => Ground { x: 0.0f32, z: 0.0f32, yaw: 0.0f32 }
+            .Moves => Ground { x: smooth(x, i, 6u64) - x[0], z: smooth(z, i, 6u64) - z[0], yaw: 0.0f32 }
+            .Roams => Ground { x: smooth(x, i, 9u64), z: smooth(z, i, 9u64), yaw: smooth(yaw, i, 9u64) }
+        })
+    }
+    // A standing recording may look anywhere; turn it to the front
+    if travel == .Stays && t.len() > 0u64 && std.f32.abs(yaw[0]) > 1.0f32 {
+        for i in 0u64..out.len() { out[i] = Ground { x: x[0], z: z[0], yaw: yaw[0] } }
+    }
+    out
+}
+
+/// `t` relative to its path on the ground.
+priv fn local_pose(t: Take, i: u64, g: Ground) -> pora_actor.Pose {
+    let back = pora_math.Quat.from_yaw(-g.yaw)
+    let p = pora_actor.Pose.rest()
+    p.hips = back.turn(t.hips[i].sub(pora_math.Vec3.new(g.x, 0.0f32, g.z)))
+    let world: [pora_math.Quat; 22] = [pora_math.QUAT_IDENTITY; 22]
+    for j in 0u64..pora_actor.JOINTS { world[j] = back.mul(t.turn[i * pora_actor.JOINTS + j]) }
+    p.turn[0] = world[0].normalized()
+    for j in 1u64..pora_actor.JOINTS { p.turn[j] = world[pora_actor.PARENT[j]].back().mul(world[j]).normalized() }
+    p
+}
+
+const BALLS: [u64; 2] = [17u64, 21u64]
+
+/// Movement of `b` seen from `a`, as x and z.
+priv fn step_between(a: Ground, b: Ground) -> pora_math.Vec2 {
+    let v = pora_math.Quat.from_yaw(-a.yaw).turn(pora_math.Vec3.new(b.x - a.x, 0.0f32, b.z - a.z))
+    pora_math.Vec2.new(v.x, v.z)
+}
+
+/// Speed of the ground under a character that walks on the spot: how fast the lower foot slides back.
+priv fn treadmill_speed(placed: Vec<pora_actor.Placed>) -> f32 {
+    let speeds = Vec.new<f32>()
+    let n = placed.len()
+    let low = 10.0f32
+    for i in 0u64..n { for s in 0u64..2u64 { low = std.f32.min(low, placed[i].pos[BALLS[s]].y) } }
+    for i in 0u64..n {
+        let next = (i + 1u64) % n
+        for s in 0u64..2u64 {
+            let (a, b) = (placed[i].pos[BALLS[s]], placed[next].pos[BALLS[s]])
+            if a.y < low + 0.025f32 && b.y < low + 0.025f32 && b.z > a.z { speeds.push((b.z - a.z) * pora_actor.MOTION_FPS) }
+        }
+    }
+    if speeds.is_empty() { return 0.0f32 }
+    speeds.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    speeds[speeds.len() / 2u64]
+}
+
+@derive(Copy)
+priv struct Moments { hit: u64, free: u64 }
+
+/// A strike lands when a hand or foot is fastest; the character is free once that limb has calmed down.
+priv fn strike_moments(placed: Vec<pora_actor.Placed>) -> Moments {
+    let n = placed.len()
+    let best = 0.0f32
+    let (hit, limb) = (0u64, 13u64)
+    for j in [9u64, 13u64] {
+        for i in 1u64..n - 1u64 {
+            let v = placed[i + 1u64].pos[j].sub(placed[i - 1u64].pos[j]).len()
+            if v > best { best = v; hit = i; limb = j }
+        }
+    }
+    let free = hit
+    while free + 2u64 < n && placed[free + 1u64].pos[limb].sub(placed[free - 1u64].pos[limb]).len() > best * 0.3f32 { free += 1u64 }
+    Moments { hit, free: std.num.min(free + 3u64, n - 1u64) }
+}
+
+/// Reads everything in the recipe from `files` (name and content) and returns the source of `motion_data.blood`.
+pub fn cook_motion(files: Vec<(str, Vec<u8>)>) -> str fails { MotionError } {
+    let data = Vec.new<u8>()
+    let (table, moves, numbers) = ("", "", "")
+    let first: u64 = 0u64
+    let open_name = ""
+    let glb: Option<pora_assets.GlbMotion> = .None
+    for r in 0..RECIPE.len() {
+        let w = RECIPE[r]
+        let at: Option<u64> = .None
+        for i in 0..files.len() { if files[i].0 == w.file { at = .Some(i) } }
+        let .Some(fi) = at else { fail MotionError { message: "missing recording ${w.file}" } }
+        let whole: Take = if w.file.ends_with(".glb") {
+            if open_name != w.file {
+                glb = match move (try pora_assets.GlbMotion.read(files[fi].1.view_of())) {
+                    .Ok(m) => .Some(move m)
+                    .Err(e) => fail MotionError { message: "${w.file}: ${e.message}" }
+                }
+                open_name = w.file.clone()
+            }
+            match glb { .Some(m) => take_glb(m, w.file, w.parts.split("+").view_of())?, .None => fail MotionError { message: "${w.file}: not read" } }
+        } else {
+            let text = (try std.text.from_utf8_slice(files[fi].1.view_of())).ok() ?? ""
+            match move (try parse_bvh(text)) {
+                .Ok(b) => take_bvh(b, w.file)?
+                .Err(e) => fail MotionError { message: "${w.file}: line ${e.line} is not what a BVH file has there" }
+            }
+        }
+        // Recordings of a whole take are cut after their path is known, so the path near the cut is still smooth
+        let (from, to) = (0u64, whole.len())
+        if w.file.ends_with(".bvh") {
+            let range = w.parts.split(" ")
+            from = ((try std.num.parse_u64(range[0])).ok() ?? 0u64) / 2u64
+            to = ((try std.num.parse_u64(range[1])).ok() ?? 0u64) / 2u64
+            if from >= to || to + 31u64 > whole.len() { fail MotionError { message: "${w.name}: the take ${w.file} is shorter than its part of the recipe" } }
+        }
+        if w.loops { to -= 1u64 } // the last key repeats the first
+        let path = ground_path(whole, w.travel)
+        let poses = Vec.new<pora_actor.Pose>()
+        let placed = Vec.new<pora_actor.Placed>()
+        for i in 0u64..whole.len() {
+            let p = local_pose(whole, i, path[i])
+            poses.push(p.clone())
+            placed.push(p.place())
+        }
+        let speed = 0.0f32
+        if w.travel == .Treadmill {
+            let ring = Vec.new<pora_actor.Placed>()
+            for i in from..to { ring.push(placed[i].clone()) }
+            speed = treadmill_speed(ring)
+        }
+        let fps = pora_actor.MOTION_FPS
+        for i in from..to {
+            // Loops go on at their start, everything else stops at the end of the recording
+            let (a, b) = if w.loops { (if i == from { to - 1u64 } else { i - 1u64 }, if i + 1u64 == to { from } else { i + 1u64 }) } else { (i.saturating_sub(1u64), std.num.min(i + 1u64, whole.len() - 1u64)) }
+            let span = if w.loops { 2.0f32 } else { (b - a).to_f32() }
+            let vel = if w.travel == .Treadmill { pora_math.Vec2.new(0.0f32, -speed) } else if w.travel == .Stays { pora_math.Vec2.new(0.0f32, 0.0f32) } else { step_between(path[a], path[b]).scale(fps / span) }
+            let spin = if w.travel == .Roams { (path[b].yaw - path[a].yaw) * fps / span } else { 0.0f32 }
+            let f = pora_actor.MotionFrame {
+                pose: poses[i], vel, spin,
+                feature: pora_actor.Feature {
+                    foot: [placed[i].pos[BALLS[0]], placed[i].pos[BALLS[1]]], foot_vel: [pora_math.VEC3_ZERO; 2],
+                    path: [pora_math.Vec2.new(0.0f32, 0.0f32); 3], facing: [0.0f32; 3],
+                },
+            }
+            for s in 0u64..2u64 {
+                let (pa, pb) = (over_ground(placed[a], path[a], path[i], BALLS[s]), over_ground(placed[b], path[b], path[i], BALLS[s]))
+                f.feature.foot_vel[s] = pb.sub(pa).scale(fps / span).add(if w.travel == .Treadmill { pora_math.Vec3.new(0.0f32, 0.0f32, -speed) } else { pora_math.VEC3_ZERO })
+            }
+            for k in 0u64..3u64 {
+                if w.travel == .Treadmill {
+                    f.feature.path[k] = vel.scale(pora_actor.AHEAD[k].to_f32() / fps)
+                } else if !w.loops {
+                    let later = std.num.min(i + pora_actor.AHEAD[k], whole.len() - 1u64)
+                    f.feature.path[k] = step_between(path[i], path[later])
+                    f.feature.facing[k] = wrap(path[later].yaw - path[i].yaw)
+                }
+            }
+            pora_actor.encode_frame(mut data, f)
+        }
+        let cut = Vec.new<pora_actor.Placed>()
+        for i in from..to { cut.push(placed[i].clone()) }
+        let m = match w.moments {
+            .Some((hit, free)) => Moments { hit, free }
+            .None => if w.style == .Action && !w.loops { strike_moments(cut) } else { Moments { hit: 0u64, free: 0u64 } }
+        }
+        table = "$table    Clip { name: \"${w.name}\", style: .${style_name(w.style)}, first: ${first}u32, count: ${to - from}u32, loops: ${w.loops}, travels: ${w.travel == .Moves}, hit: ${m.hit}u32, free: ${m.free}u32 },\n"
+        moves = if r == 0u64 { w.name.clone() } else { "$moves, ${w.name}" }
+        numbers = "$numbers        .${w.name} => ${r}u32\n"
+        first += to - from
+    }
+    let text = (try data.to_str()).ok() ?? ""
+    "/// Made by `pora cook-motion`; do not edit. Sources and licences: `MOTION_CREDITS.md`.\nnamespace pora_actor\n\npub const FRAME_COUNT: u64 = ${first}u64\n\n/// Every recording a character can play.\n@derive(Copy, Eq, Show)\npub enum Move { $moves }\n\npub fn Move.index(m: Move) -> u32 {\n    match m {\n$numbers    }\n}\n\npub const CLIPS: [Clip; ${RECIPE.len()}] = [\n$table]\n\npub const FRAMES: str = \"$text\"\n"
+}
+
+/// A joint seen from the ground point `from`, when the character stands on `g`.
+priv fn over_ground(p: pora_actor.Placed, g: Ground, from: Ground, joint: u64) -> pora_math.Vec3 {
+    let d = step_between(from, g)
+    pora_math.Quat.from_yaw(g.yaw - from.yaw).turn(p.pos[joint]).add(pora_math.Vec3.new(d.x, 0.0f32, d.y))
+}
+
+priv fn style_name(s: pora_actor.Style) -> str {
+    match s { .Free => "Free", .Armed => "Armed", .Crouched => "Crouched", .Zombie => "Zombie", .Heavy => "Heavy", .Action => "Action" }
+}

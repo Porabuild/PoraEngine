@@ -1,0 +1,68 @@
+/// Who there is to fight: counting, trimming and placing enemies in a `CoopArpgState`.
+namespace pora_rpg
+
+/// Counts live active enemies/bosses in Wave 9 `CoopArpgState`.
+pub fn count_active_enemies(s: CoopArpgState) -> u32 {
+    let cnt: u32 = 0u32
+    for i in 0u64..48u64 {
+        if s.enemies[i].active { cnt += 1u32 }
+    }
+    cnt
+}
+
+/// Enemy slots in `CoopArpgState`: the most enemies one fight can hold.
+pub const ARPG_ENEMY_CAP: u32 = 48u32
+
+/// Leaves exactly `min(want, 48)` live enemies: extras are removed (World Boss first, then the highest slots) and
+/// missing ones are copies of the seeded regular enemies on fresh walkable ground. Returns how many are live.
+pub fn set_enemy_count(mut s: CoopArpgState, want: u32) -> u32 {
+    let goal = std.num.min(want, ARPG_ENEMY_CAP)
+    let live = count_active_enemies(s)
+    if live > goal {
+        for i in 0..48u64 {
+            if live > goal && s.enemies[i].active && s.enemies[i].is_boss {
+                s.enemies[i].active = false
+                live -= 1u32
+            }
+        }
+        for k in 0..48u64 {
+            let i = 47u64 - k
+            if live > goal && s.enemies[i].active {
+                s.enemies[i].active = false
+                live -= 1u32
+            }
+        }
+    }
+    let src: u64 = 0u64
+    for i in 0..48u64 {
+        if live >= goal { break }
+        if s.enemies[i].active { continue }
+        let tries: u64 = 0u64
+        while tries < 48u64 && (!s.enemies[src].active || s.enemies[src].is_boss) {
+            src = (src + 1u64) % 48u64
+            tries += 1u64
+        }
+        if !s.enemies[src].active { break }
+        let e = s.enemies[src]
+        let ang = i.to_f32() * 2.399963f32
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let (x, z) = find_walkable_near_seeded(s.active_biome, s.world_seed, e.x + cs * 3.0f32, e.z + sn * 3.0f32)
+        e.x = x
+        e.z = z
+        e.y = pora_math.terrain_height_seeded(s.active_biome, s.world_seed, x, z)
+        s.enemies[i] = e
+        live += 1u32
+        src = (src + 1u64) % 48u64
+    }
+    live
+}
+
+/// Puts one enemy of `archetype` on the nearest walkable ground to (x, z). False when all 48 slots are taken.
+pub fn place_enemy(mut s: CoopArpgState, archetype: u8, x: f32, z: f32, yaw: f32) -> bool {
+    for i in 0..48u64 {
+        if s.enemies[i].active { continue }
+        s.enemies[i] = make_enemy(s.active_biome, s.world_seed, archetype, false, 13u8, x, z, yaw)
+        return true
+    }
+    false
+}

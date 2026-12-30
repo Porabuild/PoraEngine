@@ -1,0 +1,175 @@
+/// Input for any game: named keys, mouse movement and a text form for tests and agents.
+namespace pora_game
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
+    Up, Down, Left, Right, Space, Enter, Tab, Shift, Ctrl, MouseLeft, MouseRight,
+    PadA, PadB, PadX, PadY, PadUp, PadDown, PadLeft, PadRight, PadL1, PadR1, PadL2, PadR2, PadStart,
+}
+
+/// Every key; a key's place here is its bit in `Input`.
+pub const ALL_KEYS: [Key; 60] = [
+    .A, .B, .C, .D, .E, .F, .G, .H, .I, .J, .K, .L, .M, .N, .O, .P, .Q, .R, .S, .T, .U, .V, .W, .X, .Y, .Z,
+    .Num0, .Num1, .Num2, .Num3, .Num4, .Num5, .Num6, .Num7, .Num8, .Num9,
+    .Up, .Down, .Left, .Right, .Space, .Enter, .Tab, .Shift, .Ctrl, .MouseLeft, .MouseRight,
+    .PadA, .PadB, .PadX, .PadY, .PadUp, .PadDown, .PadLeft, .PadRight, .PadL1, .PadR1, .PadL2, .PadR2, .PadStart,
+]
+
+pub fn Key.mask(k: Key) -> u64 {
+    for i in 0..ALL_KEYS.len() { if ALL_KEYS[i] == k { return 1u64 << i } }
+    0u64
+}
+
+/// The name scripts use.
+pub fn Key.name(k: Key) -> str { "$k".replace("Key.", "") }
+
+/// What the player does during one step.
+@derive(Copy, Eq)
+pub struct Input {
+    /// Keys held, as a set of `Key.mask`
+    pub down: u64 = 0u64
+    /// Keys that went down in this very step
+    pub hit: u64 = 0u64
+    /// Mouse movement in points, right and down positive
+    pub mouse_dx: f32 = 0.0f32
+    pub mouse_dy: f32 = 0.0f32
+    /// Pointer position, -1 to 1, right and up positive
+    pub pointer_x: f32 = 0.0f32
+    pub pointer_y: f32 = 0.0f32
+    /// Left stick of a gamepad, -1 to 1, right and up positive
+    pub stick_x: f32 = 0.0f32
+    pub stick_y: f32 = 0.0f32
+    /// Right stick
+    pub look_x: f32 = 0.0f32
+    pub look_y: f32 = 0.0f32
+    /// Width of the screen in the units of `Place.Screen`
+    pub screen_w: f32 = 1280.0f32
+}
+
+pub fn Input.held(i: Input, k: Key) -> bool { (i.down & k.mask()) != 0u64 }
+
+/// True only in the step the key goes down: use it for jumping, firing once and menus.
+pub fn Input.pressed(i: Input, k: Key) -> bool { (i.hit & k.mask()) != 0u64 }
+
+/// -1, 0 or 1, for example `inp.axis(.A, .D)`.
+pub fn Input.axis(i: Input, minus: Key, plus: Key) -> f32 {
+    (if i.held(plus) { 1.0f32 } else { 0.0f32 }) - (if i.held(minus) { 1.0f32 } else { 0.0f32 })
+}
+
+/// Where the player wants to go, right and up or ahead positive: W A S D, arrows, the pad and its left stick together.
+/// Never longer than 1, so walking diagonally is not faster.
+pub fn Input.go(i: Input) -> (f32, f32) {
+    let x = i.stick_x + i.axis(.A, .D) + i.axis(.Left, .Right) + i.axis(.PadLeft, .PadRight)
+    let y = i.stick_y + i.axis(.S, .W) + i.axis(.Down, .Up) + i.axis(.PadDown, .PadUp)
+    let len = std.f32.max(1.0f32, std.f32.sqrt(x * x + y * y))
+    (x / len, y / len)
+}
+
+/// Sticks at rest are never quite in the middle
+const STICK_REST: f32 = 0.15f32
+
+priv fn settle(x: f32, y: f32) -> (f32, f32) {
+    let len = std.f32.sqrt(x * x + y * y)
+    if !(len > STICK_REST) { return (0.0f32, 0.0f32) }
+    let k = std.f32.min(1.0f32, (len - STICK_REST) / (1.0f32 - STICK_REST)) / len
+    (x * k, y * k)
+}
+
+/// Turns window frames into steps. A frame may cover no step or several, and no press or mouse movement may be lost or
+/// counted twice.
+@derive(Copy)
+pub struct InputFeed {
+    priv last: u64 = 0u64
+    priv next: Input = Input {}
+}
+
+pub fn InputFeed.new() -> InputFeed { InputFeed {} }
+
+/// Takes what the window saw since the last frame: `down` holds the keys held or tapped, sticks are as the device gives
+/// them, `hit` is ignored.
+pub fn InputFeed.frame(mut f: InputFeed, seen: Input) {
+    let (stick_x, stick_y) = settle(seen.stick_x, seen.stick_y)
+    let (look_x, look_y) = settle(seen.look_x, seen.look_y)
+    f.next = Input {
+        hit: f.next.hit | (seen.down & ~f.last),
+        mouse_dx: f.next.mouse_dx + seen.mouse_dx,
+        mouse_dy: f.next.mouse_dy + seen.mouse_dy,
+        stick_x, stick_y, look_x, look_y,
+        ..seen
+    }
+    f.last = seen.down
+}
+
+pub fn InputFeed.take(mut f: InputFeed) -> Input {
+    let out = Input { down: f.next.down | f.next.hit, ..f.next }
+    f.next = Input { hit: 0u64, mouse_dx: 0.0f32, mouse_dy: 0.0f32, ..f.next }
+    out
+}
+
+/// Longest script: ten minutes of play
+pub const SCRIPT_MAX_STEPS: u64 = 36_000u64
+
+/// Reads scripted input. Parts are separated by spaces and each is `what*steps` (one step without `*`), where `what` joins
+/// with `+`: key names, `mouse:DX,DY` (movement every step), `at:X,Y` (pointer, -1 to 1),
+/// `stick:X,Y` and `look:X,Y` (gamepad sticks, -1 to 1), or `wait` for nothing.
+/// Example: `"wait*30 D*40 D+Space D*30 mouse:12,0*20 MouseLeft"`.
+pub fn parse_script(text: str) -> Result<Vec<Input>, str> {
+    let out = Vec.new<Input>()
+    let last: u64 = 0u64
+    for part in text.split(" ") {
+        if part.is_empty() { continue }
+        let what = part.clone()
+        let count: u64 = 1u64
+        let starred: Option<std.text.Pair> = try part.split_once("*")
+        if starred is .Some(p) {
+            let n = p.after
+            let parsed: Option<u64> = try std.num.parse_u64(n)
+            match parsed {
+                .Some(v) => if v == 0u64 || v > SCRIPT_MAX_STEPS { return .Err("'$part': steps must be 1..$SCRIPT_MAX_STEPS") } else { count = v }
+                .None => return .Err("'$part': '$n' is not a number of steps")
+            }
+            what = p.before.clone()
+        }
+        let inp = Input {}
+        for item in what.split("+") {
+            if item == "wait" { continue }
+            let named: Option<std.text.Pair> = try item.split_once(":")
+            if named is .Some(p) {
+                let kind = p.before
+                if kind != "mouse" && kind != "at" && kind != "stick" && kind != "look" { return .Err(pora_args.unknown_token_text("input", kind, ["mouse", "at", "stick", "look"])) }
+                let halves: Option<std.text.Pair> = try p.after.split_once(",")
+                let pair: Option<(f32, f32)> = match halves {
+                    .Some(h) => match (pora_args.parse_f32_signed(h.before), pora_args.parse_f32_signed(h.after)) {
+                        (.Some(a), .Some(b)) => .Some((a, b))
+                        _ => .None
+                    }
+                    .None => .None
+                }
+                let .Some((x, y)) = pair else { return .Err("'$item' needs two numbers, like mouse:12,-3 or at:0.5,0") }
+                if kind != "mouse" && (std.f32.abs(x) > 1.0f32 || std.f32.abs(y) > 1.0f32) { return .Err("'$item': both numbers must be from -1 to 1") }
+                if kind == "at" { inp.pointer_x = x; inp.pointer_y = y }
+                    else if kind == "mouse" { inp.mouse_dx = x; inp.mouse_dy = y }
+                    else if kind == "stick" { inp.stick_x = x; inp.stick_y = y }
+                    else { inp.look_x = x; inp.look_y = y }
+                continue
+            }
+            let mask: u64 = 0u64
+            for i in 0..ALL_KEYS.len() { if ALL_KEYS[i].name() == item { mask = 1u64 << i } }
+            if mask == 0u64 {
+                let names = Vec.new<str>()
+                for i in 0..ALL_KEYS.len() { names.push(ALL_KEYS[i].name()) }
+                names.push("wait")
+                return .Err(pora_args.unknown_token_text("key", item, names.view_of()))
+            }
+            inp.down |= mask
+        }
+        if out.len() + count > SCRIPT_MAX_STEPS { return .Err("the script is longer than $SCRIPT_MAX_STEPS steps") }
+        for _ in 0..count {
+            out.push(Input { hit: inp.down & ~last, ..inp })
+            last = inp.down
+        }
+    }
+    .Ok(move out)
+}
