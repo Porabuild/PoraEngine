@@ -1,0 +1,75 @@
+/// Every sound and tune, as text.
+namespace game
+
+const START_SOUND: str = "triangle 392 0.08 0.4 | triangle 587 0.08 0.4 | triangle 784 0.3 0.4"
+const JUMP_SOUND: str = "triangle 240-560 0.14 0.5 + square 240-560 0.1 0.1"
+const AIR_JUMP_SOUND: str = "triangle 420-900 0.16 0.45 + noise 6000-14000 0.12 0.12"
+const LAND_SOUND: str = "sine 130-60 0.09 0.6 + noise 1800 0.05 0.12"
+const ACORN_SOUND: str = "triangle 880 0.05 0.5 | triangle 1319 0.05 0.5 | triangle 1760 0.16 0.4"
+const STOMP_SOUND: str = "square 300-90 0.13 0.35 + noise 3000-700 0.12 0.3 + sine 180-50 0.18 0.6"
+const HURT_SOUND: str = "saw 520-110 0.4 0.35 + square 260-70 0.45 0.2"
+const LANTERN_SOUND: str = "sine 523 0.09 0.5 | sine 784 0.09 0.5 | sine 1047 0.45 0.5"
+const HOME_SOUND: str = "triangle 523 0.12 0.45 | triangle 659 0.12 0.45 | triangle 784 0.12 0.45 | triangle 1047 0.2 0.45 | triangle 880 0.12 0.45 | triangle 1047 0.6 0.45"
+const OVER_SOUND: str = "triangle 440 0.25 0.5 | triangle 415 0.25 0.5 | triangle 392 0.25 0.5 | triangle 294-277 1.1 0.5"
+const WIN_SOUND: str = "square 523 0.12 0.25 | square 659 0.12 0.25 | square 784 0.12 0.25 | square 1047 0.24 0.25 | square 988 0.12 0.25 | square 1175 0.12 0.25 | square 1319 0.8 0.25"
+
+const TITLE_TUNE: str = """
+bpm 84
+| triangle 0.3 A4 - E5 - D5 C5 B4 - C5 - A4 - G4 - - . F4 - C5 - B4 A4 G4 - A4 - - - - - . .
+| sine 0.32 A2 - - - E3 - - - F2 - - - C3 - - - D3 - - - G2 - - - A2 - - - E3 - - -
+| sine 0.12 C4 E4 A4 E4 C4 E4 A4 E4 A3 C4 F4 C4 A3 C4 E4 C4 F3 A3 D4 A3 G3 B3 D4 B3 A3 C4 E4 C4 A3 C4 E4 C4
+"""
+const MEADOW_TUNE: str = """
+bpm 118
+| triangle 0.34 D5 - . F5 A5 - G5 F5 E5 - C5 . . E5 F5 G5 A5 - . C6 Bb5 A5 G5 - F5 - E5 . D5 - . .
+| square 0.05 D4 . A4 . F4 . A4 . C4 . G4 . E4 . G4 . F4 . C5 . A4 . C5 . Bb3 . F4 . A3 . E4 .
+| triangle 0.4 D3 . . D3 A3 . D3 . C3 . . C3 G3 . C3 . F3 . . F3 C3 . F3 . Bb2 . Bb2 . A2 . A2 .
+| drums 0.26 k . h . s . h h k . h k s . h .
+"""
+const PINES_TUNE: str = """
+bpm 104
+| triangle 0.32 E5 - - B4 G5 - F#5 E5 D5 - - A4 F#5 - E5 D5 C5 - E5 - G5 - B5 - A5 - G5 F#5 D#5 - B4 .
+| sine 0.16 E4 G4 B4 G4 E4 G4 B4 G4 D4 F#4 A4 F#4 D4 F#4 A4 F#4 C4 E4 G4 E4 C4 E4 G4 E4 B3 D#4 F#4 D#4 B3 D#4 F#4 D#4
+| triangle 0.4 E3 - . E3 . . B2 . D3 - . D3 . . A2 . C3 - . C3 . . G2 . B2 - . B2 . . F#3 .
+| drums 0.24 k . . h s . h . k k . h s . h h
+"""
+const HOLLOW_TUNE: str = """
+bpm 138
+| square 0.13 C5 . Eb5 D5 C5 . G4 . Ab4 . C5 Bb4 Ab4 . Eb4 . F4 . Ab4 C5 F5 - Eb5 D5 B4 . D5 . G5 - F5 D5
+| triangle 0.42 C3 C3 . C3 G3 . C3 . Ab2 Ab2 . Ab2 Eb3 . Ab2 . F2 F2 . F2 C3 . F2 . G2 G2 . G2 D3 . B2 .
+| sine 0.12 C4 G4 Eb4 G4 C4 G4 Eb4 G4 C4 Ab4 Eb4 Ab4 C4 Ab4 Eb4 Ab4 C4 Ab4 F4 Ab4 C4 Ab4 F4 Ab4 B3 G4 D4 G4 B3 G4 D4 G4
+| drums 0.28 k . h k s . h . k h k . s . h s
+"""
+const WIN_TUNE: str = """
+bpm 126
+| triangle 0.34 G4 . C5 . E5 - D5 C5 D5 . G4 . B4 - - . A4 . C5 . F5 - E5 D5 E5 . D5 . C5 - - .
+| triangle 0.36 C3 . G3 . C3 . G3 . G2 . D3 . G2 . D3 . F2 . C3 . F2 . C3 . G2 . D3 . C3 . G2 .
+| sine 0.14 E4 G4 C5 G4 E4 G4 C5 G4 D4 G4 B4 G4 D4 G4 B4 G4 F4 A4 C5 A4 F4 A4 C5 A4 D4 G4 B4 G4 E4 G4 C5 G4
+| drums 0.22 k . h . s . h . k . h h s . h .
+"""
+
+/// Called in every frame, so no change of a count is missed.
+fn Platformer.play_sounds(g: Platformer, mut s: pora_game.Scene) {
+    let c = g.counts
+    s.sound(START_SOUND, c.starts, 0.7f32)
+    s.sound(JUMP_SOUND, c.jumps, 0.5f32)
+    s.sound(AIR_JUMP_SOUND, c.air_jumps, 0.5f32)
+    s.sound(LAND_SOUND, c.landings, 0.4f32)
+    s.sound(ACORN_SOUND, c.acorns, 0.5f32)
+    s.sound(STOMP_SOUND, c.stomps, 0.7f32)
+    s.sound(HURT_SOUND, c.deaths, 0.6f32)
+    s.sound(LANTERN_SOUND, c.lanterns, 0.6f32)
+    s.sound(HOME_SOUND, c.homes, 0.6f32)
+    s.sound(OVER_SOUND, c.overs, 0.7f32)
+    s.sound(WIN_SOUND, c.wins, 0.7f32)
+    let quiet = if g.paused { 0.12f32 } else { 0.36f32 }
+    match g.phase {
+        .Title => s.music(TITLE_TUNE, 0.45f32)
+        .Win => if g.time > 110u32 { s.music(WIN_TUNE, 0.4f32) }
+        .GameOver => {}
+        .Dying | .Cleared => {}
+        .Card | .Play => s.music(level_tune(g.level), quiet)
+    }
+}
+
+priv fn level_tune(level: u32) -> str { if level == 0u32 { MEADOW_TUNE } else if level == 1u32 { PINES_TUNE } else { HOLLOW_TUNE } }

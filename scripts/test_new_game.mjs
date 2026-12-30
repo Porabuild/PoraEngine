@@ -6,18 +6,16 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { meanDiff, readPng } from "./check_render.mjs";
+import { loadPlaywright } from "./playwright.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORA = path.join(ROOT, "out", "pora");
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const req = createRequire(import.meta.url);
-const { chromium } = req([process.env.PLAYWRIGHT_PATH, path.join(ROOT, "node_modules/playwright"),
-  "/Users/svecherenko/work/porabuild-website/node_modules/playwright"].find((p) => p && fs.existsSync(p)) || "playwright");
+const { chromium } = loadPlaywright();
 const env = { ...process.env };
 delete env.PORA_SHADER_DIR;
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pora-new-")));
@@ -62,6 +60,12 @@ const STARTERS = {
     liveDone: (s) => s.hero.pos.z < 3.5 && s.swings === 1,
     padDone: (a, b) => b.hero.pos.x < a.hero.pos.x - 0.5,
   },
+};
+
+// The finished games in `examples/`: `win.txt` plays each from start to end.
+const EXAMPLES = {
+  "acorn-moon": (s) => s.phase === "Win" && s.level === 2,
+  "dead-orbit": (s) => s.ending === "Won",
 };
 
 // Runs a program that prints one JSON object; `ok` is what the object must say.
@@ -148,6 +152,38 @@ async function browserPart(kind, dir, full, half, nativePicture, want) {
   assert.deepEqual(errors, []);
   await page.context().close();
   return off;
+}
+
+function allPass(kind, blood) {
+  const tests = /picked=(\d+) executed=(\d+) passed=(\d+) failed=(\d+) skipped=\d+ refused=(\d+)/.exec(blood(["test", "game", "--guard"]));
+  assert.ok(tests && +tests[1] >= 1 && tests[1] === tests[3] && tests[4] === "0" && tests[5] === "0", `${kind}: ${tests?.[0]}`);
+}
+
+/** A finished game made into a new project can be won, on the Mac and in the browser with the same end. */
+async function examplePart(kind, won) {
+  const dir = path.join(tmp, kind), game = path.join(dir, "out", "game");
+  json(PORA, ["new", dir, "--kind", kind], tmp);
+  const blood = (args) => execFileSync("blood", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  allPass(kind, blood);
+  blood(["build", "game.main", "--release", "-o", "out/game"]);
+  const script = fs.readFileSync(path.join(dir, "game", "win.txt"), "utf8").trim();
+  const full = json(game, ["run", "--script", script], tmp);
+  assert.ok(won(full.state), `${kind}: the recorded game is not won any more`);
+  if (browser) {
+    const file = path.join(process.argv[2] || tmp, `${kind}.png`);
+    assert.equal(json(game, ["render", file, "--script", script, "--size", "640x360"], tmp).dropped, 0);
+    blood(["build", "game", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "3", "--lto", "full", "-o", "out/game.wasm"]);
+    served = dir;
+    const page = await (await browser.newContext({ viewport: { width: 640, height: 360 } })).newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}/web/?w=640&h=360&script=wait`);
+    await page.waitForFunction(() => window.pora && (window.pora.status().frames > 5 || window.pora.status().error), null, { timeout: 30_000 });
+    // The page has already played "wait"
+    const there = await page.evaluate((s) => { window.pora.play(s); return JSON.parse(window.pora.save()); }, script);
+    const here = json(game, ["run", "--script", `wait ${script}`], tmp);
+    assert.deepEqual([there.step, there.state], [here.step, here.state], `${kind}: the browser plays the same game`);
+    await page.context().close();
+  }
+  console.log(`ok ${kind}: made, tested, won at step ${full.step}${browser ? ", same end in the browser" : ""}`);
 }
 
 // Color at a place in the world of `look_probe.blood`, seen by its camera.
@@ -247,8 +283,7 @@ try {
     const dir = path.join(tmp, kind);
     json(PORA, ["new", dir, "--kind", kind], tmp);
     const blood = (args) => execFileSync("blood", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-    const tests = /picked=(\d+) executed=(\d+) passed=(\d+) failed=(\d+) skipped=\d+ refused=(\d+)/.exec(blood(["test", "game", "--guard"]));
-    assert.ok(tests && +tests[1] >= 1 && tests[1] === tests[3] && tests[4] === "0" && tests[5] === "0", `${kind}: ${tests?.[0]}`);
+    allPass(kind, blood);
     blood(["build", "game.main", "--dev", "-o", "out/game"]);
 
     const game = path.join(dir, "out", "game");
@@ -290,6 +325,7 @@ try {
     assert.match(json(game, ["run", "--script", "Spce"], tmp, false).error, /did you mean 'Space'/);
     console.log(`ok ${kind}: made, tested, played to step ${full.step}, saved and loaded${match}`);
   }
+  for (const [kind, won] of Object.entries(EXAMPLES)) await examplePart(kind, won);
   if (browser) {
     const dir = path.join(tmp, "action");
     const blood = (args) => execFileSync("blood", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });

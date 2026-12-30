@@ -13,24 +13,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { loadPlaywright } from "./playwright.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-
-function loadPlaywright() {
-  const candidates = [
-    process.env.PLAYWRIGHT_PATH,
-    path.join(ROOT, "node_modules/playwright"),
-    "/Users/svecherenko/work/porabuild-website/node_modules/playwright",
-  ].filter(Boolean);
-  const req = createRequire(import.meta.url);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return req(c);
-  }
-  return req("playwright");
-}
 
 function spawnLobbyServer(extraArgs) {
   return new Promise((resolve, reject) => {

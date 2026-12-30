@@ -5,16 +5,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadPlaywright } from "./playwright.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORA = path.join(ROOT, "out", "pora");
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const req = createRequire(import.meta.url);
-const { chromium } = req([process.env.PLAYWRIGHT_PATH, path.join(ROOT, "node_modules/playwright"),
-  "/Users/svecherenko/work/porabuild-website/node_modules/playwright"].find((p) => p && fs.existsSync(p)) || "playwright");
+const { chromium } = loadPlaywright();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = new Set();
 let browser = null;

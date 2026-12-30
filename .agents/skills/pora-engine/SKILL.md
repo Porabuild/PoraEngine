@@ -33,6 +33,7 @@ Right-handed, Y up, **-Z forward**, 1 unit = 1 metre, angles in radians, 60 fixe
 
 ```bash
 out/pora new ../my_game --kind platformer   # or fps, or action (third person melee with a knight and three enemies)
+                                            # or a finished game to change: acorn-moon (pixel art platformer), dead-orbit (shooter)
 cd ../my_game
 blood test game --guard
 blood build game.main --dev -o out/game

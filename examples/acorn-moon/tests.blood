@@ -1,0 +1,204 @@
+namespace game
+
+/// A game in the middle of a level, with nothing pressed.
+priv fn playing(level: u32) -> Platformer {
+    let g = Platformer.new(0u64)
+    g.enter_level(level)
+    g.go(.Play)
+    g
+}
+
+priv fn put_fox(mut g: Platformer, x: f32, feet: f32) {
+    g.x = x; g.y = feet + HALF_H + 0.001f32
+    g.vx = 0.0f32; g.vy = 0.0f32; g.grounded = false; g.since_ground = 99u32
+}
+
+/// Plays a script. False when it cannot be read.
+priv fn run(mut g: Platformer, script: str) -> bool {
+    match pora_game.parse_script(script) {
+        .Ok(inputs) => { for i in 0u64..inputs.len() { g.advance(inputs[i]) }; true }
+        .Err(_) => false
+    }
+}
+
+/// Highest the feet get while a script plays
+priv fn peak(mut g: Platformer, script: str) -> f32 {
+    let top = -100.0f32
+    match pora_game.parse_script(script) {
+        .Ok(inputs) => { for i in 0u64..inputs.len() { g.advance(inputs[i]); top = std.f32.max(top, g.y - HALF_H) } }
+        .Err(_) => {}
+    }
+    top
+}
+
+test "every level is well formed" {
+    for level in 0u32..LEVEL_COUNT {
+        let starts: u32 = 0u32
+        let homes: u32 = 0u32
+        for ty in 0i64..LEVEL_H {
+            for tx in 0i64..level_width(level) {
+                let ch = level_tile(level, tx, ty)
+                assert "#=^ocPGbwh.".contains(std.text.from_utf8_slice([ch])?)
+                if ch == 'P' { starts += 1u32 }
+                if ch == 'G' { homes += 1u32 }
+                // What stands needs ground below
+                if ch == 'P' || ch == 'G' || ch == 'c' || ch == 'b' || ch == 'h' || ch == '^' { assert level_tile(level, tx, ty - 1i64) == '#' }
+            }
+        }
+        assert starts == 1u32 && homes == 1u32
+        assert acorns_in(level) >= 30u32
+    }
+}
+
+test "a held jump is higher than a tapped one, a second jump higher still, and there is no third" {
+    let tap = peak(mut playing(0u32), "wait*5 Space wait*50")
+    let held = peak(mut playing(0u32), "wait*5 Space*50")
+    let twice = peak(mut playing(0u32), "wait*5 Space*24 wait Space*50")
+    let thrice = peak(mut playing(0u32), "wait*5 Space*24 wait Space*20 wait Space*50")
+    assert tap > 3.5f32 && tap < held - 0.8f32
+    assert held > 6.0f32 && held < 6.7f32
+    assert twice > held + 1.5f32
+    assert thrice <= twice + 0.01f32
+}
+
+test "a jump works just after an edge and just before landing" {
+    let g = playing(0u32)
+    g.grounded = false
+    g.since_ground = 4u32
+    g.advance(pora_game.Input { down: pora_game.Key.Space.mask(), hit: pora_game.Key.Space.mask() })
+    assert g.counts.jumps == 1u32 && g.counts.air_jumps == 0u32
+    // Pressed about 0.4 m above the ground while falling fast
+    let h = playing(0u32)
+    put_fox(mut h, 6.0f32, 3.4f32)
+    h.vy = -9.0f32
+    assert run(mut h, "Space*8")
+    assert h.counts.jumps == 1u32 && h.counts.air_jumps == 0u32
+}
+
+test "the fox stands on logs and jumps through them from below" {
+    let g = playing(0u32)
+    put_fox(mut g, 35.5f32, 3.0f32)
+    assert run(mut g, "wait*5 Space*70")
+    assert g.grounded && std.f32.abs(g.y - HALF_H - 6.0f32) < 0.01f32
+}
+
+test "a raft carries the fox" {
+    let g = playing(0u32)
+    g.level_time = 20u32
+    let (x, y) = g.raft_at(0u64, 20u32)
+    put_fox(mut g, x, y + 0.2f32)
+    assert run(mut g, "wait*100")
+    let (now, _) = g.raft_at(0u64, g.level_time)
+    assert g.riding == 0i64 && now > x + 2.0f32
+    assert std.f32.abs(g.x - now) < 0.3f32
+    // Up and down too
+    let v = playing(1u32)
+    let (vx, vy) = v.raft_at(0u64, 0u32)
+    put_fox(mut v, vx, vy + 0.1f32)
+    for _ in 0u32..260u32 {
+        v.advance(pora_game.Input {})
+        if v.level_time > 20u32 { assert v.riding == 0i64 }
+    }
+}
+
+test "landing on a beetle squashes it, touching its side hurts" {
+    let g = playing(0u32)
+    let beetle = g.foes[0]
+    let found: bool = false
+    for i in 0u64..g.foes.len() { if g.foes[i].kind == .Beetle && !found { beetle = g.foes[i]; found = true } }
+    let foes = g.foes.len()
+    put_fox(mut g, beetle.x, beetle.y + 2.0f32)
+    assert run(mut g, "wait*20")
+    assert g.counts.stomps == 1u32 && g.phase == .Play && g.vy > 0.0f32
+    assert run(mut g, "wait*40")
+    assert g.foes.len() == foes - 1u64
+
+    let h = playing(0u32)
+    put_fox(mut h, beetle.x - 1.2f32, beetle.y - 0.34f32)
+    assert run(mut h, "D*20")
+    assert h.phase == .Dying && h.lives == 2u32
+}
+
+test "a hedgehog hurts from above" {
+    let g = playing(1u32)
+    let at_x: f32 = 0.0f32
+    let at_y: f32 = 0.0f32
+    for i in 0u64..g.foes.len() { if g.foes[i].kind == .Hedgehog { at_x = g.foes[i].x; at_y = g.foes[i].y } }
+    put_fox(mut g, at_x, at_y + 2.0f32)
+    assert run(mut g, "wait*25")
+    assert g.phase == .Dying && g.counts.stomps == 0u32
+}
+
+test "a lantern is where the fox comes back, and acorns stay collected" {
+    let g = playing(0u32)
+    put_fox(mut g, 74.6f32, 4.0f32)
+    g.found = 7u32
+    assert run(mut g, "D*8")
+    assert g.counts.lanterns == 1u32
+    put_fox(mut g, 70.0f32, -2.5f32)
+    assert run(mut g, "wait*${DYING_STEPS + 5u32}")
+    assert g.phase == .Play && g.lives == 2u32 && g.found == 7u32
+    assert std.f32.abs(g.x - 75.5f32) < 0.1f32
+}
+
+test "three lost lives end the game, and a new one starts fresh" {
+    let g = Platformer.new(0u64)
+    assert run(mut g, "wait*10 Space wait*${CARD_STEPS + 1u32}")
+    for left in 0u32..LIVES {
+        assert g.phase == .Play && g.lives == LIVES - left
+        put_fox(mut g, 29.5f32, -2.5f32)
+        assert run(mut g, "wait*${DYING_STEPS + 1u32}")
+    }
+    assert g.phase == .GameOver && g.counts.overs == 1u32
+    assert run(mut g, "wait*${END_WAIT} Space")
+    assert g.phase == .Title
+    assert run(mut g, "wait Space")
+    assert g.phase == .Card && g.lives == LIVES && g.found == 0u32
+}
+
+test "pause stops everything" {
+    let g = playing(0u32)
+    assert run(mut g, "P wait")
+    let time = g.level_time
+    assert run(mut g, "D*30")
+    assert g.paused && g.level_time == time && g.x == g.spawn_x
+    assert run(mut g, "P D*30")
+    assert g.x > g.spawn_x + 1.0f32
+}
+
+/// The route is searched anew each time, so this also fails when a change makes a level impossible.
+test "each level can be played from start to finish, up to the win screen" {
+    let script = game.route.whole_game(4.0f32)
+    let g = Platformer.new(0u64)
+    let highest: u32 = 0u32
+    match pora_game.parse_script(script) {
+        .Ok(inputs) => for i in 0u64..inputs.len() {
+            g.advance(inputs[i])
+            assert g.level == highest || g.level == highest + 1u32 || g.phase == .Win
+            if g.level > highest { highest = g.level }
+        }
+        .Err(_) => assert false
+    }
+    assert g.phase == .Win && highest == 2u32
+    assert g.lives == LIVES && g.counts.homes == 3u32
+    // Every acorn can be reached
+    assert g.banked == acorns_in(0u32) + acorns_in(1u32) + acorns_in(2u32)
+}
+
+test "every screen draws without a mistake in its art or sounds" {
+    let s = pora_game.Scene.new()
+    for level in 0u32..LEVEL_COUNT {
+        for p in 0u32..7u32 {
+            let g = playing(level)
+            let phases = [Phase.Title, .Card, .Play, .Dying, .Cleared, .GameOver, .Win]
+            g.go(phases[p.to_u64()])
+            g.lives = 2u32
+            for x in 0u32..(g.width() / 12.0f32).to_u32() {
+                g.time = 60u32
+                g.cam_x = x.to_f32() * 12.0f32 + 6.0f32
+                g.draw(mut s)
+                assert s.problem == ""
+            }
+        }
+    }
+}

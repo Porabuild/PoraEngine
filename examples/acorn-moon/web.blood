@@ -1,0 +1,18 @@
+/// What the browser page calls. Nothing here needs to change when the game does.
+namespace game
+
+@export("pora_game_create")
+pub fn pora_game_create(seed: u32) -> u64 { pora_game_web.create<Platformer>(seed) }
+
+@export("pora_game_frame")
+pub fn pora_game_frame(handle: u64, steps: u32, input: [u32], width: u32, height: u32) -> u32 {
+    pora_game_web.frame<Platformer>(handle, steps, input, width, height)
+}
+
+@export("pora_game_read")
+pub fn pora_game_read(handle: u64, what: u32, mut out: [u32]) -> u32 { pora_game_web.read<Platformer>(handle, what, mut out) }
+
+@export("pora_game_command")
+pub fn pora_game_command(handle: u64, name: [u8], argument: [u8], mut out: [u8]) -> u32 {
+    pora_game_web.command<Platformer>(handle, name, argument, mut out)
+}

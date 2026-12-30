@@ -1,0 +1,743 @@
+/// Everything visible and audible. Reads the state, changes nothing.
+namespace game
+
+// ---- Sounds ----
+
+const RIFLE_SOUND: str = "noise 6500-700 0.11 0.5 + square 210-60 0.08 0.35 + sine 130-45 0.12 0.6"
+const SCATTER_SOUND: str = "noise 5000-250 0.34 0.75 + sine 120-32 0.3 0.8 + square 90-40 0.12 0.3"
+const CLICK_SOUND: str = "square 1400 0.02 0.3 | square 900 0.03 0.25"
+const RELOAD_SOUND: str = "noise 2500-1500 0.05 0.4 | sine 20 0.35 0.01 | noise 1800-900 0.06 0.45 | sine 20 0.4 0.01 | square 700-400 0.05 0.3 | noise 4000-2000 0.06 0.4"
+const SWAP_SOUND: str = "noise 1500-3000 0.09 0.3 | square 500 0.03 0.2"
+const PUNCH_SOUND: str = "noise 700-300 0.12 0.5 + sine 110-60 0.12 0.5"
+const STEP_SOUND: str = "noise 420-180 0.06 0.5 + sine 95-60 0.06 0.4"
+const JUMP_SOUND: str = "noise 500-900 0.09 0.3"
+const PAIN_SOUND: str = "saw 190-90 0.16 0.4 + noise 900-300 0.12 0.5"
+const TAKE_SOUND: str = "square 660 0.05 0.25 | square 880 0.09 0.25"
+const HEAL_SOUND: str = "sine 523 0.09 0.4 | sine 659 0.09 0.4 | sine 784 0.2 0.4"
+const DENIED_SOUND: str = "square 160 0.12 0.3 | square 120 0.2 0.3"
+const BOLT_SOUND: str = "saw 1300-260 0.15 0.35 + sine 700-140 0.16 0.4"
+const ROBOT_HIT_SOUND: str = "triangle 1500-800 0.05 0.55 + noise 6000-2500 0.04 0.3"
+const ROBOT_DOWN_SOUND: str = "saw 420-45 0.5 0.4 + noise 3000-200 0.4 0.5"
+const ROBOT_WAKE_SOUND: str = "square 380 0.07 0.3 | square 570 0.07 0.3 | square 380-760 0.16 0.3"
+const BOOM_SOUND: str = "noise 2200-60 1.1 0.9 + sine 85-24 0.9 0.9 + noise 7000-900 0.15 0.5"
+const CLATTER_SOUND: str = "triangle 520-300 0.05 0.4 + noise 1600-700 0.06 0.4"
+const DOOR_SOUND: str = "noise 1800-500 0.3 0.35 + sine 70-140 0.3 0.4"
+const CLANG_SOUND: str = "triangle 900-850 0.12 0.35 + sine 1340-1300 0.16 0.25"
+const POWER_DOWN_SOUND: str = "saw 600-40 1.2 0.4 + sine 300-30 1.4 0.6 + noise 4000-300 0.3 0.5"
+const HEART_SOUND: str = "sine 60-45 0.1 0.8 | sine 20 0.08 0.01 | sine 55-40 0.12 0.6"
+const REACTOR_SOUND: str = "sine 55 1.0 0.5 + triangle 82-84 1.0 0.25"
+const LOST_SOUND: str = "saw 220-40 1.6 0.4 + sine 110-25 1.8 0.6"
+const WON_SOUND: str = "sine 262 0.3 0.4 | sine 330 0.3 0.4 | sine 392 0.3 0.4 | sine 523 1.2 0.5"
+
+const QUIET_TUNE: str = "bpm 72
+| sine 0.32 D2 - - - - - - - Bb1 - - - - - - - G1 - - - - - - - A1 - - - - - - -
+| triangle 0.1 D3 - - - F3 - - - . . . . D3 - C3 - Bb2 - - - G2 - - - . . A2 - C#3 - - -
+| sine 0.07 . . . A5 . . . . . . F5 . . . . . . . . D5 . . . E5 . . . . . . . ."
+const FIGHT_TUNE: str = "bpm 144
+| saw 0.13 D2 D2 . D2 D2 . F2 . D2 D2 . D2 G2 . F2 . Bb1 Bb1 . Bb1 Bb1 . D2 . A1 A1 . A1 C#2 . E2 .
+| square 0.05 . . D4 . . . A3 . . . D4 . F4 - E4 . . . D4 . . . Bb3 . . . C#4 . E4 - - .
+| drums 0.34 k h h h s h k h k h k h s h h k"
+
+fn Station.play_sounds(g: Station, mut s: pora_game.Scene) {
+    s.sound(RIFLE_SOUND, g.rifle, 0.4f32)
+    s.sound(SCATTER_SOUND, g.scatter, 0.42f32)
+    s.sound(CLICK_SOUND, g.clicks, 0.6f32)
+    s.sound(RELOAD_SOUND, g.reloads, 0.6f32)
+    s.sound(SWAP_SOUND, g.swaps, 0.5f32)
+    s.sound(PUNCH_SOUND, g.punches, 0.6f32)
+    s.sound(STEP_SOUND, g.steps, 0.3f32)
+    s.sound(JUMP_SOUND, g.jumps, 0.4f32)
+    s.sound(PAIN_SOUND, g.pains, 0.6f32)
+    s.sound(TAKE_SOUND, g.taken, 0.5f32)
+    s.sound(HEAL_SOUND, g.healed, 0.6f32)
+    s.sound(DENIED_SOUND, g.denied, 0.6f32)
+    s.sound_at(BOLT_SOUND, g.bolt_cue.n, 0.45f32, g.bolt_cue.at)
+    s.sound_at(ROBOT_HIT_SOUND, g.robot_hit.n, 0.4f32, g.robot_hit.at)
+    s.sound_at(ROBOT_DOWN_SOUND, g.robot_down.n, 0.65f32, g.robot_down.at)
+    s.sound_at(ROBOT_WAKE_SOUND, g.robot_wake.n, 0.8f32, g.robot_wake.at)
+    s.sound_at(BOOM_SOUND, g.boom.n, 0.42f32, g.boom.at)
+    s.sound_at(CLATTER_SOUND, g.clatter.n, 0.45f32, g.clatter.at)
+    s.sound_at(DOOR_SOUND, g.door_cue.n, 0.6f32, g.door_cue.at)
+    s.sound_at(CLANG_SOUND, g.clang.n, 0.4f32, g.clang.at)
+    s.sound_at(POWER_DOWN_SOUND, g.power_down.n, 0.7f32, g.power_down.at)
+    s.sound_at(REACTOR_SOUND, if g.core_hp > 0.0f32 { g.tick / 60u32 } else { 0u32 }, 0.4f32, CORE_AT)
+    s.sound(HEART_SOUND, if g.ending == .Playing && g.hp < 35.0f32 { g.tick / 50u32 } else { 0u32 }, 0.7f32)
+    s.sound(LOST_SOUND, if g.ending == .Lost { 1u32 } else { 0u32 }, 0.7f32)
+    s.sound(WON_SOUND, if g.ending == .Won && g.ending_s > 2.6f32 { 1u32 } else { 0u32 }, 0.6f32)
+    if g.ending == .Playing && g.calm_s < 6.0f32 { s.music(FIGHT_TUNE, 0.36f32) } else { s.music(QUIET_TUNE, 0.45f32) }
+}
+
+// ---- The station ----
+
+const CORE_AT: pora_math.Vec3 = pora_math.Vec3 { x: 24.0f32, y: 3.0f32, z: 10.0f32 }
+const NO_TURN: pora_math.Quat = pora_math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+const STEEL: [f32; 3] = [0.16f32, 0.17f32, 0.19f32]
+const DARK: [f32; 3] = [0.035f32, 0.038f32, 0.045f32]
+const AMBER: [f32; 3] = [1.0f32, 0.52f32, 0.16f32]
+const CYAN: [f32; 3] = [0.2f32, 0.8f32, 1.0f32]
+const RED: [f32; 3] = [1.0f32, 0.08f32, 0.04f32]
+const GREEN: [f32; 3] = [0.15f32, 1.0f32, 0.35f32]
+
+fn wall_color(room: u8) -> [f32; 3] {
+    if room == 'a' { [0.17f32, 0.2f32, 0.24f32] } else if room == 'q' { [0.27f32, 0.2f32, 0.14f32] } else if room == 's' { [0.24f32, 0.21f32, 0.13f32] }
+    else if room == 'o' { [0.12f32, 0.17f32, 0.24f32] } else if room == 'm' { [0.32f32, 0.37f32, 0.36f32] } else if room == 'r' { [0.17f32, 0.17f32, 0.2f32] }
+    else { [0.18f32, 0.2f32, 0.21f32] }
+}
+
+fn strip_color(room: u8) -> [f32; 3] {
+    if room == 'a' { AMBER } else if room == 'q' { [1.0f32, 0.7f32, 0.4f32] } else if room == 's' { AMBER } else if room == 'o' { CYAN }
+    else if room == 'm' { GREEN } else if room == 'r' { [0.3f32, 0.5f32, 1.0f32] } else { RED }
+}
+
+/// The same number for the same cell, 0 to 1, for small differences between panels
+fn speckle(col: u32, row: u32, salt: u32) -> f32 {
+    let n = (col * 73u32 + row * 151u32 + salt * 37u32) % 101u32
+    (n * n % 101u32).to_f32() / 101.0f32
+}
+
+fn dim(c: [f32; 3], k: f32) -> [f32; 3] { [c[0] * k, c[1] * k, c[2] * k] }
+fn blend(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Cells with no shut door between them and the player. Whatever is elsewhere cannot be seen, and leaving out its lamps
+/// also keeps them from shining through walls: lights have no shadows.
+fn Station.seen_cells(g: Station) -> Vec<bool> {
+    let seen = Vec.with_capacity<bool>(CELLS)
+    for _ in 0u64..CELLS { seen.push(false) }
+    let queue = Vec.with_capacity<Spot>(CELLS)
+    queue.push(spot_at(g.pos()))
+    let next: u64 = 0u64
+    while next < queue.len() {
+        let at = queue[next]
+        next += 1u64
+        let ch = letter(at.col, at.row)
+        let i = (at.row * COLS + at.col).to_u64()
+        if ch == '#' || seen[i] { continue }
+        seen[i] = true
+        // A shut door is seen itself and hides what is behind it, unless the player stands in it
+        if is_door(ch) && next > 1u64 && g.is_shut(at) { continue }
+        queue.push(Spot { col: at.col + 1u32, row: at.row })
+        queue.push(Spot { col: at.col - 1u32, row: at.row })
+        queue.push(Spot { col: at.col, row: at.row + 1u32 })
+        queue.push(Spot { col: at.col, row: at.row - 1u32 })
+    }
+    seen
+}
+
+fn Station.is_shut(g: Station, at: Spot) -> bool {
+    let c = mid(at.col, at.row, 0.0f32)
+    for i in 0u64..g.doors.len() {
+        if g.doors[i].pos.dist_xz(c) < 0.5f32 { return g.where_is(g.doors[i].body).y < g.doors[i].pos.y + 0.02f32 }
+    }
+    false
+}
+
+/// Whether to draw something at `at`: not behind the player, unless nearer than `reach`, and not in a closed room
+fn Station.in_view(g: Station, seen: Vec<bool>, at: pora_math.Vec3, reach: f32) -> bool {
+    let c = spot_at(at)
+    if c.col >= COLS || c.row >= ROWS || !seen[(c.row * COLS + c.col).to_u64()] { return false }
+    let d = at.sub(g.eye())
+    d.len() < reach || pora_math.Quat.from_yaw(g.yaw).turn(pora_math.VEC3_FORWARD).dot(d) > -reach
+}
+
+fn Station.show_rooms(g: Station, mut s: pora_game.Scene, seen: Vec<bool>) {
+    for row in 0u32..ROWS {
+        for col in 0u32..COLS {
+            let ch = letter(col, row)
+            if ch == '#' { continue }
+            let room = room_of(ch)
+            let h = height_of(room)
+            let c = mid(col, row, 0.0f32)
+            if !g.in_view(seen, c, 4.0f32) { continue }
+            let base = if is_door(ch) { STEEL } else { wall_color(room) }
+            let tone = 0.8f32 + speckle(col, row, 1u32) * 0.35f32
+            // Floor plates with dark gaps, the ceiling and a beam under it
+            s.cube(v3(c.x, -0.06f32, c.z), v3(CELL, 0.06f32, CELL), DARK)
+            if room == 'c' || room == 'r' {
+                for k in 0u32..4u32 { s.cube(v3(c.x, -0.015f32, c.z - 0.75f32 + k.to_f32() * 0.5f32), v3(1.95f32, 0.03f32, 0.4f32), dim(STEEL, 0.75f32 * tone)) }
+            } else { s.cube(v3(c.x, -0.015f32, c.z), v3(1.95f32, 0.03f32, 1.95f32), dim(blend(base, STEEL, 0.6f32), 0.8f32 * tone)) }
+            s.cube(v3(c.x, h + 0.05f32, c.z), v3(CELL, 0.1f32, CELL), dim(base, 0.45f32))
+            if row % 2u32 == 0u32 && !is_door(ch) { s.cube(v3(c.x, h - 0.08f32, c.z), v3(CELL, 0.16f32, 0.16f32), dim(STEEL, 0.6f32)) }
+            for side in 0u32..4u32 {
+                let (dx, dz): (f32, f32) = if side == 0u32 { (1.0f32, 0.0f32) } else if side == 1u32 { (-1.0f32, 0.0f32) } else if side == 2u32 { (0.0f32, 1.0f32) } else { (0.0f32, -1.0f32) }
+                let next = if side == 0u32 { letter(col + 1u32, row) } else if side == 1u32 { letter(col - 1u32, row) } else if side == 2u32 { letter(col, row + 1u32) } else { letter(col, row - 1u32) }
+                let low = height_of(room_of(next))
+                if low >= h { continue }
+                let edge = v3(c.x + dx, 0.0f32, c.z + dz)
+                let paint = dim(base, 0.75f32 + speckle(col, row, side + 3u32) * 0.4f32)
+                slab(mut s, edge, dx, dz, low, h, 1.96f32, 0.05f32, 0.0f32, paint, 0.0f32)
+                slab(mut s, edge, dx, dz, low, h, CELL, 0.02f32, 0.0f32, DARK, 0.0f32)
+                if low > 0.0f32 || is_door(ch) { continue }
+                // Skirting, a rail with a thin light, a rib at the end of the panel
+                slab(mut s, edge, dx, dz, 0.0f32, 0.28f32, CELL, 0.1f32, 0.0f32, dim(STEEL, 0.5f32), 0.0f32)
+                slab(mut s, edge, dx, dz, 1.12f32, 1.24f32, CELL, 0.09f32, 0.0f32, dim(STEEL, 0.8f32), 0.0f32)
+                if speckle(col, row, side) > 0.35f32 { slab(mut s, edge, dx, dz, 1.16f32, 1.2f32, 1.5f32, 0.1f32, 0.0f32, strip_color(room), 0.9f32) }
+                slab(mut s, edge, dx, dz, 0.0f32, h, 0.14f32, 0.12f32, 1.0f32, dim(base, 0.5f32), 0.0f32)
+                let kind = speckle(col, row, side + 9u32)
+                if kind > 0.72f32 {
+                    // Pipes
+                    slab(mut s, edge, dx, dz, h - 0.55f32, h - 0.43f32, CELL, 0.2f32, 0.0f32, [0.3f32, 0.14f32, 0.06f32], 0.0f32)
+                    slab(mut s, edge, dx, dz, h - 0.36f32, h - 0.28f32, CELL, 0.16f32, 0.0f32, dim(STEEL, 1.2f32), 0.0f32)
+                } else if kind < 0.24f32 {
+                    // A vent
+                    for k in 0u32..4u32 { slab(mut s, edge, dx, dz, 1.6f32 + k.to_f32() * 0.14f32, 1.67f32 + k.to_f32() * 0.14f32, 0.9f32, 0.08f32, 0.0f32, DARK, 0.0f32) }
+                }
+            }
+            if ch == 'Q' { bunk(mut s, c, col) } else if ch == 'S' { shelf(mut s, c, col, row) } else if ch == 'O' { console(mut s, c, col, g.tick) }
+            else if ch == 'M' { med_bed(mut s, c) } else if ch == 'A' { pod(mut s, c) }
+        }
+    }
+}
+
+/// A flat piece of wall between heights `y0` and `y1`. (dx, dz) points out of the room, `along` moves it sideways.
+fn slab(mut s: pora_game.Scene, edge: pora_math.Vec3, dx: f32, dz: f32, y0: f32, y1: f32, width: f32, thick: f32, along: f32, color: [f32; 3], glow: f32) {
+    let at = v3(edge.x - dx * thick * 0.5f32 + dz * along, (y0 + y1) * 0.5f32, edge.z - dz * thick * 0.5f32 + dx * along)
+    s.cube_with(at, if dx != 0.0f32 { v3(thick, y1 - y0, width) } else { v3(width, y1 - y0, thick) }, 0.0f32, color, glow)
+}
+
+fn bunk(mut s: pora_game.Scene, c: pora_math.Vec3, col: u32) {
+    for y in [0.45f32, 1.4f32] {
+        s.cube(c.add(v3(0.0f32, y, 0.0f32)), v3(1.05f32, 0.1f32, 1.9f32), STEEL)
+        s.cube(c.add(v3(0.0f32, y + 0.12f32, 0.0f32)), v3(0.95f32, 0.14f32, 1.8f32), if col % 4u32 == 0u32 { [0.25f32, 0.06f32, 0.04f32] } else { [0.08f32, 0.12f32, 0.2f32] })
+        s.cube(c.add(v3(0.0f32, y + 0.22f32, -0.7f32)), v3(0.7f32, 0.1f32, 0.35f32), [0.4f32, 0.38f32, 0.33f32])
+    }
+    for x in [-0.5f32, 0.5f32] { for z in [-0.92f32, 0.92f32] { s.cube(c.add(v3(x, 0.95f32, z)), v3(0.07f32, 1.9f32, 0.07f32), STEEL) } }
+}
+
+fn shelf(mut s: pora_game.Scene, c: pora_math.Vec3, col: u32, row: u32) {
+    for x in [-0.46f32, 0.46f32] { for z in [-0.9f32, 0.9f32] { s.cube(c.add(v3(x, 1.3f32, z)), v3(0.08f32, 2.6f32, 0.08f32), [0.35f32, 0.16f32, 0.03f32]) } }
+    for k in 0u32..3u32 {
+        let y = 0.15f32 + k.to_f32() * 0.85f32
+        s.cube(c.add(v3(0.0f32, y, 0.0f32)), v3(0.98f32, 0.06f32, 1.86f32), STEEL)
+        for n in 0u32..2u32 {
+            let t = speckle(col + n * 5u32, row + k * 3u32, 5u32)
+            let size = v3(0.6f32 + t * 0.25f32, 0.35f32 + t * 0.25f32, 0.62f32)
+            s.cube(c.add(v3(0.0f32, y + 0.03f32 + size.y * 0.5f32, n.to_f32() * 0.86f32 - 0.43f32)), size, blend([0.1f32, 0.14f32, 0.16f32], [0.36f32, 0.24f32, 0.1f32], t))
+        }
+    }
+}
+
+fn console(mut s: pora_game.Scene, c: pora_math.Vec3, col: u32, tick: u32) {
+    s.cube(c.add(v3(0.0f32, 0.45f32, 0.0f32)), v3(1.9f32, 0.9f32, 0.95f32), [0.07f32, 0.08f32, 0.1f32])
+    s.cube(c.add(v3(0.0f32, 0.95f32, 0.0f32)), v3(1.92f32, 0.06f32, 1.0f32), STEEL)
+    for k in 0u32..2u32 {
+        let x = k.to_f32() * 0.9f32 - 0.45f32
+        // Screens stand on the desk and lean back; one of them is failing
+        let on = (col + k) % 3u32 != 0u32 || (tick / 5u32 + col) % 7u32 > 2u32
+        let lean = pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, -0.2f32)
+        s.cube_turned(c.add(v3(x, 1.24f32, -0.1f32)), v3(0.8f32, 0.5f32, 0.06f32), lean, DARK, 0.0f32)
+        for face in [-0.036f32, 0.036f32] {
+            s.cube_turned(c.add(v3(x, 1.24f32, -0.1f32 + face)), v3(0.72f32, 0.42f32, 0.01f32), lean, if on { [0.05f32, 0.35f32, 0.5f32] } else { [0.02f32, 0.05f32, 0.07f32] }, if on { 0.7f32 } else { 0.0f32 })
+        }
+        for n in 0u32..3u32 { s.cube(c.add(v3(x - 0.2f32 + n.to_f32() * 0.2f32, 0.99f32, 0.32f32)), v3(0.1f32, 0.03f32, 0.1f32), if n == 1u32 { [0.5f32, 0.1f32, 0.05f32] } else { [0.3f32, 0.3f32, 0.32f32] }) }
+    }
+}
+
+fn med_bed(mut s: pora_game.Scene, c: pora_math.Vec3) {
+    s.cube(c.add(v3(0.0f32, 0.3f32, 0.0f32)), v3(0.5f32, 0.6f32, 1.2f32), STEEL)
+    s.cube(c.add(v3(0.0f32, 0.68f32, 0.0f32)), v3(0.95f32, 0.16f32, 1.9f32), [0.5f32, 0.55f32, 0.55f32])
+    s.cube(c.add(v3(0.0f32, 0.8f32, -0.7f32)), v3(0.6f32, 0.1f32, 0.35f32), [0.6f32, 0.62f32, 0.62f32])
+    s.cube(c.add(v3(0.42f32, 1.35f32, -0.85f32)), v3(0.05f32, 1.1f32, 0.05f32), STEEL)
+    s.cube_with(c.add(v3(0.42f32, 1.7f32, -0.85f32)), v3(0.4f32, 0.3f32, 0.06f32), 0.4f32, [0.05f32, 0.5f32, 0.2f32], 0.6f32)
+}
+
+/// The cargo pod in the dock
+fn pod(mut s: pora_game.Scene, c: pora_math.Vec3) {
+    s.cube(c.add(v3(0.0f32, 0.6f32, 0.0f32)), v3(1.6f32, 1.1f32, 1.6f32), [0.3f32, 0.13f32, 0.04f32])
+    s.cube(c.add(v3(0.0f32, 1.2f32, 0.0f32)), v3(1.7f32, 0.12f32, 1.7f32), STEEL)
+    s.cube(c.add(v3(0.0f32, 0.08f32, 0.0f32)), v3(1.7f32, 0.16f32, 1.7f32), DARK)
+    for y in [0.42f32, 0.86f32] { s.cube(c.add(v3(0.0f32, y, 0.0f32)), v3(1.66f32, 0.07f32, 1.66f32), dim(STEEL, 0.7f32)) }
+}
+
+fn Station.show_doors(g: Station, mut s: pora_game.Scene, seen: Vec<bool>) {
+    for k in 0u64..g.doors.len() {
+        let d = g.doors[k]
+        if !g.in_view(seen, d.pos, 4.0f32) { continue }
+        let turn = if d.along_x { 1.5707964f32 } else { 0.0f32 }
+        let q = pora_math.Quat.from_yaw(turn)
+        let at = g.where_is(d.body)
+        let shut = d.card && !g.has_card
+        let light = if shut { RED } else { GREEN }
+        let leaf = if d.card { [0.3f32, 0.06f32, 0.04f32] } else { [0.24f32, 0.25f32, 0.26f32] }
+        s.cube_with(at, v3(1.98f32, DOOR_H, 0.2f32), turn, leaf, 0.0f32)
+        s.cube_with(at, v3(0.05f32, DOOR_H, 0.22f32), turn, DARK, 0.0f32)
+        for y in [-0.85f32, 0.75f32] { s.cube_with(at.add(v3(0.0f32, y, 0.0f32)), v3(1.7f32, 0.3f32, 0.23f32), turn, dim(leaf, 0.6f32), 0.0f32) }
+        // Warning stripes across the middle
+        for n in 0u32..6u32 { s.cube_with(at.add(q.turn(v3(n.to_f32() * 0.32f32 - 0.8f32, -0.05f32, 0.0f32))), v3(0.16f32, 0.14f32, 0.24f32), turn, [0.55f32, 0.33f32, 0.02f32], 0.0f32) }
+        for side in [-1.0f32, 1.0f32] {
+            let front = side * 0.96f32
+            for x in [-0.92f32, 0.92f32] { s.cube_with(v3(d.pos.x, DOOR_H * 0.5f32, d.pos.z).add(q.turn(v3(x, 0.0f32, front))), v3(0.2f32, DOOR_H, 0.24f32), turn, dim(STEEL, 0.7f32), 0.0f32) }
+            s.cube_with(v3(d.pos.x, DOOR_H - 0.09f32, d.pos.z).add(q.turn(v3(0.0f32, 0.0f32, front))), v3(2.0f32, 0.18f32, 0.24f32), turn, dim(STEEL, 0.7f32), 0.0f32)
+            s.cube_with(v3(d.pos.x, DOOR_H - 0.09f32, d.pos.z).add(q.turn(v3(0.0f32, 0.0f32, front * 1.14f32))), v3(0.9f32, 0.07f32, 0.05f32), turn, light, 1.2f32)
+            s.light(v3(d.pos.x, DOOR_H - 0.3f32, d.pos.z).add(q.turn(v3(0.0f32, 0.0f32, side * 1.6f32))), 2.6f32, light, 1.6f32)
+        }
+    }
+}
+
+/// Lamps as (column, row, kind). Kinds: 0 steady, 1 flickering, 2 turning red alarm
+const LAMPS: [(u32, u32, u32); 23] = [
+    (18u32, 28u32, 0u32), (21u32, 25u32, 1u32),
+    (14u32, 28u32, 2u32), (12u32, 25u32, 0u32), (9u32, 26u32, 1u32),
+    (3u32, 26u32, 0u32), (6u32, 25u32, 1u32),
+    (9u32, 20u32, 0u32), (15u32, 20u32, 1u32), (12u32, 17u32, 0u32),
+    (4u32, 17u32, 2u32), (11u32, 13u32, 0u32), (14u32, 12u32, 1u32), (9u32, 12u32, 2u32), (11u32, 10u32, 2u32),
+    (3u32, 11u32, 0u32), (6u32, 13u32, 1u32),
+    (19u32, 11u32, 0u32), (20u32, 13u32, 1u32),
+    (8u32, 2u32, 0u32), (15u32, 2u32, 0u32), (8u32, 7u32, 0u32), (15u32, 7u32, 0u32),
+]
+
+/// How bright a broken lamp is now: mostly on, with short dark gaps
+fn flicker(tick: u32, salt: u32) -> f32 {
+    let n = speckle(tick / 4u32, salt, 11u32)
+    if n < 0.16f32 { 0.15f32 } else if n < 0.3f32 { 0.6f32 } else { 1.0f32 }
+}
+
+fn Station.show_lamps(g: Station, mut s: pora_game.Scene, seen: Vec<bool>) {
+    let out = g.ending == .Won
+    for i in 0u32..LAMPS.len().to_u32() {
+        let (col, row, kind) = LAMPS[i.to_u64()]
+        let room = room_of(letter(col, row))
+        let h = height_of(room)
+        let c = mid(col, row, h)
+        if !g.in_view(seen, c, 9.0f32) { continue }
+        let color: [f32; 3] = if out || kind == 2u32 { [1.0f32, 0.1f32, 0.05f32] } else if room == 'a' { [1.0f32, 0.74f32, 0.45f32] } else if room == 'q' { [1.0f32, 0.62f32, 0.3f32] }
+            else if room == 's' { [1.0f32, 0.68f32, 0.35f32] } else if room == 'o' { [0.35f32, 0.65f32, 1.0f32] } else if room == 'm' { [0.65f32, 1.0f32, 0.85f32] }
+            else if room == 'r' { [0.4f32, 0.55f32, 1.0f32] } else { [0.75f32, 0.85f32, 1.0f32] }
+        let level = if kind == 1u32 { flicker(g.tick, i) } else if kind == 2u32 || out { 0.45f32 + 0.55f32 * std.f32.sin(g.tick.to_f32() * 0.07f32 + i.to_f32()) } else { 1.0f32 }
+        level = std.f32.max(0.05f32, level)
+        s.cube(c.sub(v3(0.0f32, 0.1f32, 0.0f32)), v3(1.3f32, 0.12f32, 0.42f32), DARK)
+        s.cube_with(c.sub(v3(0.0f32, 0.17f32, 0.0f32)), v3(1.14f32, 0.05f32, 0.28f32), 0.0f32, color, 1.6f32 * level)
+        let power = if room == 'c' { 15.0f32 } else if room == 'r' { 70.0f32 } else if room == 's' { 42.0f32 } else { 27.0f32 }
+        s.light(c.sub(v3(0.0f32, 0.55f32, 0.0f32)), if room == 'r' { 12.0f32 } else if room == 'c' { 6.5f32 } else { 9.0f32 }, color, power * level)
+    }
+}
+
+fn Station.show_reactor(g: Station, mut s: pora_game.Scene, seen: Vec<bool>) {
+    let c = CORE_AT
+    if !g.in_view(seen, c, 12.0f32) { return }
+    let t = g.tick.to_f32() * DT
+    let shield = g.couplings_left() > 0u32
+    let alive = g.core_hp > 0.0f32
+    let heat = 1.0f32 - g.core_hp / CORE_HP
+    let color = if shield { [0.15f32, 0.5f32, 1.0f32] } else { blend([1.0f32, 0.6f32, 0.15f32], [1.0f32, 0.08f32, 0.03f32], heat) }
+    let beat = 0.75f32 + 0.25f32 * std.f32.sin(t * (2.0f32 + heat * 14.0f32))
+    for y in [0.35f32, 7.6f32] {
+        s.tube(v3(c.x, y, c.z), 1.7f32, 0.7f32, NO_TURN, dim(STEEL, 0.8f32), 0.0f32)
+        s.tube(v3(c.x, if y < 1.0f32 { 0.8f32 } else { 7.1f32 }, c.z), 1.25f32, 0.4f32, NO_TURN, DARK, 0.0f32)
+    }
+    for k in 0u32..4u32 {
+        // The cage
+        let a = k.to_f32() * 1.5707964f32 + 0.7853982f32
+        let (sn, cs) = std.f32.sin_cos(a)
+        s.tube(v3(c.x + sn * 1.45f32, 4.0f32, c.z + cs * 1.45f32), 0.11f32, 7.4f32, NO_TURN, STEEL, 0.0f32)
+    }
+    if alive {
+        let flash = if g.core_flash_s > 0.0f32 { 1.5f32 } else { 0.0f32 }
+        s.ball(c, 0.78f32 + 0.05f32 * beat, color, 1.3f32 * beat + flash)
+        s.tube(v3(c.x, 4.0f32, c.z), 0.2f32, 6.4f32, NO_TURN, color, 1.0f32 * beat)
+        s.light(c.add(v3(0.0f32, 0.0f32, 2.6f32)), 14.0f32, color, 46.0f32 * beat)
+        s.light(c.add(v3(0.0f32, 0.0f32, -2.6f32)), 11.0f32, color, 26.0f32 * beat)
+        for ring in 0u32..3u32 {
+            let y = 1.9f32 + ring.to_f32() * 1.1f32
+            for k in 0u32..10u32 {
+                let a = k.to_f32() * 0.6283185f32 + t * (if ring == 1u32 { -0.9f32 } else { 0.6f32 })
+                let (sn, cs) = std.f32.sin_cos(a)
+                let part = v3(c.x + sn * 1.24f32, y, c.z + cs * 1.24f32)
+                s.cube_with(part, v3(0.56f32, 0.13f32, 0.1f32), a, if shield { CYAN } else { dim(STEEL, 0.9f32) }, if shield { 0.9f32 } else { 0.0f32 })
+            }
+        }
+    } else {
+        // What is left of it
+        s.ball(c.sub(v3(0.0f32, 1.7f32, 0.0f32)), 0.6f32, [0.3f32, 0.05f32, 0.02f32], 0.6f32)
+        s.light(c, 14.0f32, [1.0f32, 0.25f32, 0.06f32], 40.0f32)
+    }
+    for i in 0u64..g.couplings.len() {
+        let k = g.couplings[i]
+        s.cube(v3(k.pos.x, 0.15f32, k.pos.z), v3(1.3f32, 0.3f32, 1.3f32), dim(STEEL, 0.7f32))
+        if k.hp <= 0.0f32 {
+            s.cube_with(v3(k.pos.x, 0.45f32, k.pos.z), v3(0.7f32, 0.35f32, 0.6f32), 0.5f32, DARK, 0.0f32)
+            s.cube_with(v3(k.pos.x, 0.62f32, k.pos.z), v3(0.3f32, 0.06f32, 0.3f32), 0.9f32, [1.0f32, 0.3f32, 0.05f32], 0.5f32 * beat)
+            continue
+        }
+        for y in [0.4f32, 1.65f32] { s.cube(v3(k.pos.x, y, k.pos.z), v3(1.05f32, 0.24f32, 1.05f32), STEEL) }
+        s.tube(v3(k.pos.x, 1.02f32, k.pos.z), 0.34f32, 1.1f32, NO_TURN, [1.0f32, 0.35f32, 0.08f32], 0.8f32 + 0.4f32 * beat)
+        for x in [-0.45f32, 0.45f32] { for z in [-0.45f32, 0.45f32] { s.cube(v3(k.pos.x + x, 1.02f32, k.pos.z + z), v3(0.12f32, 1.1f32, 0.12f32), dim(STEEL, 0.8f32)) } }
+        s.light(k.pos.lerp(v3(c.x, 1.4f32, c.z), 0.14f32), 5.0f32, [1.0f32, 0.42f32, 0.12f32], 9.0f32 * beat)
+        beam(mut s, k.pos.add(v3(0.0f32, 1.0f32, 0.0f32)), c, 0.05f32 + 0.02f32 * beat, [1.0f32, 0.45f32, 0.12f32], 1.2f32)
+    }
+}
+
+/// A straight glowing bar between two points
+fn beam(mut s: pora_game.Scene, from: pora_math.Vec3, to: pora_math.Vec3, thick: f32, color: [f32; 3], glow: f32) {
+    let d = to.sub(from)
+    let len = d.len()
+    if len < 0.01f32 { return }
+    s.cube_turned(from.lerp(to, 0.5f32), v3(thick, thick, len), look_along(d), color, glow)
+}
+
+fn look_along(d: pora_math.Vec3) -> pora_math.Quat {
+    let n = d.normalize_or_zero()
+    pora_math.Quat.from_yaw(yaw_to(n)).mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, std.f32.asin(std.f32.clamp(n.y, -1.0f32, 1.0f32))))
+}
+
+// ---- Things ----
+
+fn part(mut s: pora_game.Scene, at: pora_math.Vec3, q: pora_math.Quat, off: pora_math.Vec3, size: pora_math.Vec3, color: [f32; 3], glow: f32) {
+    s.cube_turned(at.add(q.turn(off)), size, q, color, glow)
+}
+
+fn Station.show_robots(g: Station, mut s: pora_game.Scene, seen: Vec<bool>) {
+    for i in 0u64..g.robots.len() {
+        let r = g.robots[i]
+        let at = g.where_is(r.body)
+        if !g.in_view(seen, at, 3.0f32) { continue }
+        robot(mut s, r, at, g.tick)
+    }
+}
+
+fn robot(mut s: pora_game.Scene, r: Robot, pos: pora_math.Vec3, tick: u32) {
+    let big = if r.kind == .Heavy { 1.3f32 } else { 1.0f32 }
+    let hit = r.flash_s > 0.0f32
+    let shell: [f32; 3] = if hit { [1.0f32, 0.9f32, 0.8f32] } else if r.kind == .Heavy { [0.32f32, 0.07f32, 0.04f32] } else { [0.36f32, 0.35f32, 0.3f32] }
+    let metal: [f32; 3] = if hit { [1.0f32, 0.9f32, 0.8f32] } else { [0.09f32, 0.095f32, 0.11f32] }
+    let q = pora_math.Quat.from_yaw(r.yaw)
+    if r.stagger_s > 0.0f32 { q = q.mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, std.f32.min(0.5f32, r.stagger_s))) }
+    let swing = std.f32.sin(r.stride * 3.6f32) * 0.55f32
+    let bob = std.f32.abs(std.f32.cos(r.stride * 3.6f32)) * 0.04f32
+    let hips = pos.add(v3(0.0f32, -0.08f32 + bob - 0.04f32, 0.0f32))
+    let eye: [f32; 3] = if !r.awake { [0.9f32, 0.55f32, 0.1f32] } else { [1.0f32, 0.1f32, 0.05f32] }
+    for side in [-1.0f32, 1.0f32] {
+        // Thigh and shin; the knee bends while the leg comes forward
+        let a = swing * side
+        let thigh = q.mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, a + 0.12f32))
+        let hip = hips.add(q.turn(v3(side * 0.17f32 * big, 0.0f32, 0.0f32)))
+        part(mut s, hip, thigh, v3(0.0f32, -0.2f32, 0.0f32), v3(0.15f32 * big, 0.42f32, 0.18f32 * big), metal, 0.0f32)
+        let knee = hip.add(thigh.turn(v3(0.0f32, -0.4f32, 0.0f32)))
+        let shin = q.mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, a - 0.22f32 - std.f32.max(0.0f32, a) * 0.7f32))
+        part(mut s, knee, shin, v3(0.0f32, -0.17f32, 0.0f32), v3(0.17f32 * big, 0.38f32, 0.2f32 * big), shell, 0.0f32)
+        part(mut s, knee, shin, v3(0.0f32, -0.36f32, -0.07f32), v3(0.18f32 * big, 0.08f32, 0.32f32), metal, 0.0f32)
+        // Shoulder, arm
+        part(mut s, hips, q, v3(side * 0.37f32 * big, 0.66f32, 0.0f32), v3(0.2f32 * big, 0.2f32 * big, 0.26f32 * big), shell, 0.0f32)
+        part(mut s, hips, q, v3(side * 0.36f32 * big, 0.45f32, -0.08f32), v3(0.12f32 * big, 0.32f32, 0.14f32 * big), metal, 0.0f32)
+    }
+    part(mut s, hips, q, v3(0.0f32, 0.08f32, 0.0f32), v3(0.36f32 * big, 0.2f32, 0.24f32 * big), metal, 0.0f32)
+    part(mut s, hips, q, v3(0.0f32, 0.47f32, 0.0f32), v3(0.54f32 * big, 0.54f32, 0.34f32 * big), shell, 0.0f32)
+    part(mut s, hips, q, v3(0.0f32, 0.47f32, -0.18f32 * big), v3(0.3f32 * big, 0.26f32, 0.04f32), metal, 0.0f32)
+    part(mut s, hips, q, v3(0.0f32, 0.5f32, 0.24f32 * big), v3(0.36f32 * big, 0.4f32, 0.16f32), metal, 0.0f32)
+    // The head looks from side to side while nothing happens
+    let look = if r.awake { q } else { q.mul(pora_math.Quat.from_yaw(std.f32.sin(tick.to_f32() * 0.02f32 + r.wait_s * 9.0f32) * 0.7f32)) }
+    let neck = hips.add(q.turn(v3(0.0f32, 0.9f32, 0.0f32)))
+    part(mut s, neck, look, pora_math.VEC3_ZERO, v3(0.3f32, 0.24f32, 0.3f32), shell, 0.0f32)
+    part(mut s, neck, look, v3(0.0f32, 0.02f32, -0.155f32), v3(0.24f32, 0.07f32, 0.02f32), eye, 1.6f32)
+    if r.kind == .Heavy { for x in [-0.42f32, 0.42f32] { part(mut s, hips, q, v3(x, 0.92f32, 0.1f32), v3(0.16f32, 0.34f32, 0.16f32), metal, 0.0f32) } }
+    // The gun; its mouth glows before a burst
+    let charge = if r.burst > 0u32 { 1.0f32 } else if r.windup_s > 0.0f32 { 1.0f32 - r.windup_s / WINDUP_S } else { 0.0f32 }
+    part(mut s, hips, q, v3(0.28f32, 0.42f32, -0.34f32), v3(0.11f32 * big, 0.14f32 * big, 0.56f32), metal, 0.0f32)
+    part(mut s, hips, q, v3(0.28f32, 0.42f32, -0.64f32), v3(0.08f32 + charge * 0.06f32, 0.08f32 + charge * 0.06f32, 0.06f32), [0.2f32 + charge * 0.1f32, 0.5f32, 1.0f32], 0.2f32 + charge * 2.0f32)
+    if charge > 0.0f32 { s.light(hips.add(q.turn(v3(0.28f32, 0.42f32, -0.9f32))), 3.5f32, [0.25f32, 0.55f32, 1.0f32], 5.0f32 * charge) }
+}
+
+fn Station.show_things(g: Station, mut s: pora_game.Scene, seen: Vec<bool>) {
+    let t = g.tick.to_f32() * DT
+    for i in 0u64..g.world.bodies.len() {
+        let tag = g.world.bodies[i].tag
+        if tag != BARREL && tag != CRATE && tag != SCRAP { continue }
+        let at = g.world.bodies[i].pos
+        if !g.in_view(seen, at, 2.0f32) { continue }
+        let q = g.world.bodies[i].turn
+        if tag == CRATE {
+            s.cube_turned(at, pora_math.Vec3.splat(0.78f32), q, [0.2f32, 0.2f32, 0.17f32], 0.0f32)
+            for y in [-0.36f32, 0.36f32] { part(mut s, at, q, v3(0.0f32, y, 0.0f32), v3(0.8f32, 0.09f32, 0.8f32), [0.1f32, 0.11f32, 0.11f32], 0.0f32) }
+            part(mut s, at, q, pora_math.VEC3_ZERO, v3(0.81f32, 0.12f32, 0.3f32), [0.4f32, 0.2f32, 0.03f32], 0.0f32)
+        } else if tag == BARREL {
+            s.tube(at, 0.29f32, 0.92f32, q, [0.5f32, 0.05f32, 0.025f32], 0.0f32)
+            for y in [-0.44f32, -0.15f32, 0.15f32, 0.44f32] { s.tube(at.add(q.turn(v3(0.0f32, y, 0.0f32))), 0.31f32, 0.05f32, q, DARK, 0.0f32) }
+            s.tube(at, 0.3f32, 0.16f32, q, [1.0f32, 0.55f32, 0.05f32], 0.35f32)
+        } else { s.body(g.world.bodies[i], if i % 3u64 == 0u64 { [0.36f32, 0.35f32, 0.3f32] } else if i % 3u64 == 1u64 { DARK } else { STEEL }) }
+    }
+    for i in 0u64..g.pickups.len() {
+        let p = g.pickups[i]
+        if p.taken || !g.in_view(seen, p.pos, 2.0f32) { continue }
+        let at = p.pos.add(v3(0.0f32, 0.12f32 + 0.05f32 * std.f32.sin(t * 2.2f32 + p.pos.x), 0.0f32))
+        let q = pora_math.Quat.from_yaw(t * 1.1f32 + p.pos.z)
+        let color: [f32; 3] = match p.item { .Medkit => GREEN, .Rivets => AMBER, .Shells => RED, .Scatter => CYAN, .Card => [1.0f32, 0.85f32, 0.1f32] }
+        match p.item {
+            .Medkit => {
+                s.cube_turned(at, v3(0.5f32, 0.36f32, 0.22f32), q, [0.75f32, 0.78f32, 0.75f32], 0.05f32)
+                part(mut s, at, q, pora_math.VEC3_ZERO, v3(0.24f32, 0.08f32, 0.24f32), GREEN, 0.8f32)
+                part(mut s, at, q, pora_math.VEC3_ZERO, v3(0.08f32, 0.24f32, 0.24f32), GREEN, 0.8f32)
+            }
+            .Rivets => {
+                s.cube_turned(at, v3(0.44f32, 0.28f32, 0.28f32), q, [0.14f32, 0.16f32, 0.12f32], 0.0f32)
+                part(mut s, at, q, v3(0.0f32, 0.03f32, 0.0f32), v3(0.45f32, 0.07f32, 0.29f32), AMBER, 0.8f32)
+            }
+            .Shells => { for k in 0u32..3u32 {
+                let x = k.to_f32() * 0.15f32 - 0.15f32
+                s.tube(at.add(q.turn(v3(x, 0.03f32, 0.0f32))), 0.06f32, 0.26f32, q, [0.7f32, 0.05f32, 0.03f32], 0.3f32)
+                s.tube(at.add(q.turn(v3(x, -0.12f32, 0.0f32))), 0.065f32, 0.07f32, q, [0.6f32, 0.4f32, 0.1f32], 0.0f32)
+            } }
+            .Scatter => {
+                part(mut s, at, q, v3(0.0f32, 0.1f32, -0.1f32), v3(0.1f32, 0.1f32, 0.9f32), [0.12f32, 0.13f32, 0.15f32], 0.0f32)
+                part(mut s, at, q, v3(0.0f32, 0.0f32, -0.1f32), v3(0.12f32, 0.1f32, 0.4f32), [0.4f32, 0.2f32, 0.05f32], 0.0f32)
+                part(mut s, at, q, v3(0.0f32, 0.0f32, 0.42f32), v3(0.08f32, 0.2f32, 0.3f32), [0.4f32, 0.2f32, 0.05f32], 0.0f32)
+                part(mut s, at, q, v3(0.0f32, 0.16f32, 0.0f32), v3(0.03f32, 0.02f32, 0.6f32), CYAN, 1.0f32)
+            }
+            .Card => {
+                s.cube_turned(at.add(v3(0.0f32, 0.25f32, 0.0f32)), v3(0.42f32, 0.28f32, 0.03f32), q, [1.0f32, 0.75f32, 0.08f32], 0.9f32)
+                part(mut s, at.add(v3(0.0f32, 0.25f32, 0.0f32)), q, v3(0.0f32, 0.05f32, 0.0f32), v3(0.44f32, 0.05f32, 0.04f32), DARK, 0.0f32)
+            }
+        }
+        s.tube(v3(p.pos.x, 0.02f32, p.pos.z), 0.26f32, 0.02f32, NO_TURN, dim(color, 0.6f32), 0.15f32)
+        s.light(at.add(v3(0.0f32, 0.35f32, 0.0f32)), 2.2f32, color, 1.4f32)
+    }
+}
+
+fn Station.show_effects(g: Station, mut s: pora_game.Scene) {
+    for i in 0u64..g.marks.len() { s.cube(g.marks[i], pora_math.Vec3.splat(0.065f32), [0.012f32, 0.01f32, 0.01f32]) }
+    for i in 0u64..g.bolts.len() {
+        let b = g.bolts[i]
+        s.cube_turned(b.pos, v3(0.08f32, 0.08f32, 0.5f32), look_along(b.vel), [0.12f32, 0.45f32, 1.0f32], 1.3f32)
+        s.light(b.pos, 3.5f32, [0.25f32, 0.55f32, 1.0f32], 6.0f32)
+    }
+    for i in 0u64..g.streaks.len() { let k = g.streaks[i]; beam(mut s, k.from.lerp(k.to, 0.25f32), k.to, 0.012f32, [1.0f32, 0.6f32, 0.25f32], 0.9f32) }
+    for i in 0u64..g.sparks.len() {
+        let k = g.sparks[i]
+        s.cube_turned(k.pos, v3(0.014f32, 0.014f32, 0.03f32 + k.vel.len() * 0.012f32), look_along(k.vel), if k.blue { [0.4f32, 0.75f32, 1.0f32] } else { [1.0f32, 0.6f32, 0.2f32] }, 2.5f32 * std.f32.min(1.0f32, k.left_s * 4.0f32))
+    }
+    for i in 0u64..g.blasts.len() {
+        let b = g.blasts[i]
+        let t = b.age_s / 0.9f32
+        // Fire that swells, turns to embers and shrinks away; the light goes first
+        let hot = std.f32.max(0.0f32, 1.0f32 - t * 2.2f32)
+        for k in 0u32..46u32 {
+            let a = k.to_f32() * 2.399963f32
+            let pick = speckle(k, 3u32, 2u32)
+            let up = (k.to_f32() + 0.5f32) / 46.0f32 * 1.7f32 - 0.7f32
+            let flat = std.f32.sqrt(std.f32.max(0.05f32, 1.0f32 - up * up))
+            let (sn, cs) = std.f32.sin_cos(a)
+            let grow = 1.0f32 - (1.0f32 - t) * (1.0f32 - t) * (1.0f32 - t)
+            let off = v3(sn * flat, up + t * 0.8f32, cs * flat).scale(b.size * (0.5f32 + pick * 2.0f32) * grow)
+            let size = b.size * (0.2f32 + 0.36f32 * (1.0f32 - pick)) * std.f32.min(1.0f32, grow * 3.0f32) * std.f32.max(0.0f32, 1.0f32 - t * (1.05f32 + pick * 0.7f32))
+            if size < 0.01f32 { continue }
+            // The middle stays bright longest
+            let warm = std.f32.clamp(hot * 1.5f32 - pick * 0.6f32, 0.0f32, 1.0f32)
+            let color = blend([0.5f32, 0.05f32, 0.01f32], [1.0f32, 0.42f32, 0.06f32], warm)
+            let at = b.at.add(off)
+            at.y = std.f32.max(size * 0.5f32, at.y)
+            let q = pora_math.Quat.from_yaw(a + t * 2.0f32).mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, a * 1.7f32 + t * 3.0f32))
+            s.cube_turned(at, pora_math.Vec3.splat(size), q, color, 0.3f32 + warm * 0.9f32)
+        }
+        if hot > 0.0f32 { s.light(b.at.add(v3(0.0f32, 0.8f32, 0.0f32)), 4.0f32 + 10.0f32 * b.size, [1.0f32, 0.5f32, 0.18f32], 90.0f32 * hot * b.size) }
+    }
+}
+
+/// A part of the weapon in the hands, which is drawn a little smaller than it is
+fn held(mut s: pora_game.Scene, at: pora_math.Vec3, q: pora_math.Quat, off: pora_math.Vec3, size: pora_math.Vec3, color: [f32; 3], glow: f32) {
+    part(mut s, at, q, off.scale(0.74f32), size.scale(0.74f32), color, glow)
+}
+
+/// The weapon in the hands: sways with the steps, kicks, dips for reloading and switching.
+fn Station.show_gun(g: Station, mut s: pora_game.Scene, eye: pora_math.Vec3, turn: pora_math.Quat) {
+    let w = g.stride * 3.3f32
+    let sway = v3(std.f32.sin(w) * 0.011f32, -std.f32.abs(std.f32.cos(w)) * 0.012f32, 0.0f32).scale(g.pace)
+    let total = reload_time(g.gun)
+    let down = if g.reload_s > 0.0f32 { std.f32.min(1.0f32, std.f32.min(g.reload_s, total - g.reload_s) * 5.0f32) } else { g.swap_s / SWAP_S }
+    let punch = std.f32.max(0.0f32, g.punch_s - 0.2f32) * 1.1f32
+    let back = if g.gun == 0u32 { std.f32.min(0.045f32, g.cool_s * 0.5f32) } else { std.f32.max(0.0f32, g.cool_s - 0.6f32) * 0.5f32 }
+    let hand = eye.add(turn.turn(v3(0.19f32, -0.18f32 - down * 0.16f32, -0.5f32 + back - punch).add(sway)))
+    let q = turn.mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, back * 1.6f32 - down * 0.7f32)).mul(pora_math.Quat.from_yaw(0.03f32 + punch))
+    let body: [f32; 3] = [0.085f32, 0.09f32, 0.1f32]
+    if g.gun == 0u32 {
+        held(mut s, hand, q, v3(0.0f32, 0.0f32, 0.0f32), v3(0.055f32, 0.075f32, 0.34f32), body, 0.0f32)
+        held(mut s, hand, q, v3(0.0f32, 0.012f32, -0.25f32), v3(0.03f32, 0.03f32, 0.2f32), dim(STEEL, 0.6f32), 0.0f32)
+        held(mut s, hand, q, v3(0.0f32, 0.048f32, 0.02f32), v3(0.026f32, 0.022f32, 0.24f32), STEEL, 0.0f32)
+        held(mut s, hand, q, v3(0.0f32, 0.07f32, -0.09f32), v3(0.006f32, 0.022f32, 0.006f32), AMBER, 0.8f32)
+        held(mut s, hand, q, v3(0.0f32, -0.09f32, -0.04f32), v3(0.036f32, 0.12f32, 0.07f32), [0.3f32, 0.15f32, 0.03f32], 0.0f32)
+        held(mut s, hand, q, v3(0.0f32, -0.08f32, 0.12f32), v3(0.036f32, 0.1f32, 0.045f32), [0.04f32, 0.035f32, 0.03f32], 0.0f32)
+        // Rounds left, as a bar on the side
+        let full = g.guns[0u64].mag.to_f32() / 30.0f32
+        held(mut s, hand, q, v3(-0.029f32, 0.02f32, 0.0f32), v3(0.004f32, 0.006f32, 0.12f32 * full + 0.002f32), AMBER, 0.8f32)
+    } else {
+        for x in [-0.021f32, 0.021f32] { held(mut s, hand, q, v3(x, 0.02f32, -0.2f32), v3(0.036f32, 0.036f32, 0.42f32), dim(STEEL, 0.6f32), 0.0f32) }
+        held(mut s, hand, q, v3(0.0f32, 0.0f32, 0.07f32), v3(0.08f32, 0.09f32, 0.22f32), body, 0.0f32)
+        let pump = if g.cool_s > 0.2f32 && g.cool_s < 0.55f32 { 0.07f32 } else { 0.0f32 }
+        held(mut s, hand, q, v3(0.0f32, -0.026f32, -0.2f32 + pump), v3(0.07f32, 0.05f32, 0.15f32), [0.3f32, 0.13f32, 0.03f32], 0.0f32)
+        held(mut s, hand, q, v3(0.0f32, -0.07f32, 0.15f32), v3(0.045f32, 0.11f32, 0.06f32), [0.3f32, 0.13f32, 0.03f32], 0.0f32)
+        for n in 0u32..g.guns[1u64].mag { held(mut s, hand, q, v3(-0.042f32, 0.02f32, 0.0f32 + n.to_f32() * 0.026f32), v3(0.004f32, 0.026f32, 0.014f32), [1.0f32, 0.15f32, 0.05f32], 1.0f32) }
+    }
+    let fresh = if g.gun == 0u32 { g.cool_s > 0.05f32 } else { g.cool_s > SCATTER_GAP - 0.06f32 }
+    if fresh && g.ending == .Playing {
+        let size = if g.gun == 0u32 { 0.022f32 } else { 0.045f32 }
+        let mouth = hand.add(q.turn(v3(0.0f32, 0.015f32, if g.gun == 0u32 { -0.29f32 } else { -0.35f32 })))
+        s.cube_turned(mouth, v3(size, size, size * 4.0f32), q.mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_FORWARD, g.fired.to_f32())), [1.0f32, 0.55f32, 0.15f32], 1.6f32)
+        s.light(eye.add(turn.turn(v3(0.1f32, 0.0f32, -1.0f32))), 8.0f32, [1.0f32, 0.62f32, 0.28f32], if g.gun == 0u32 { 8.0f32 } else { 26.0f32 })
+    }
+}
+
+// ---- Screen ----
+
+fn at_screen(x: f32, y: f32) -> pora_game.Place { .Screen { x, y } }
+/// Text size that is easy to read at the edge of the eye
+const BIG: f32 = 42.0f32
+const SMALL: f32 = 14.0f32
+const PALE: [f32; 3] = [0.62f32, 0.72f32, 0.78f32]
+
+fn Station.show_hud(g: Station, mut s: pora_game.Scene) {
+    let w = s.screen_w
+    let h = pora_game.SCREEN_H
+    let (cx, cy) = (w * 0.5f32, h * 0.5f32)
+    // Darker towards the edges
+    for k in 1u32..19u32 {
+        let d = 9.0f32 * k.to_f32()
+        for y in [d * 0.5f32, h - d * 0.5f32] { s.panel(at_screen(cx, y), w, d, 0.0f32, [0.0f32; 3], 0.022f32) }
+        for x in [d * 0.7f32, w - d * 0.7f32] { s.panel(at_screen(x, cy), d * 1.4f32, h, 0.0f32, [0.0f32; 3], 0.022f32) }
+    }
+    if g.ending != .Playing { return }
+    let weak = if g.hp < 35.0f32 { 0.12f32 + 0.08f32 * std.f32.sin(g.tick.to_f32() * 0.13f32) } else { 0.0f32 }
+    let red = std.f32.max(weak, g.hurt_s * 0.55f32)
+    if red > 0.0f32 {
+        for k in 1u32..13u32 {
+            let d = 9.0f32 * k.to_f32()
+            for y in [d * 0.5f32, h - d * 0.5f32] { s.panel(at_screen(cx, y), w, d, 0.0f32, [0.7f32, 0.02f32, 0.01f32], red * 0.11f32) }
+            for x in [d * 0.5f32, w - d * 0.5f32] { s.panel(at_screen(x, cy), d, h, 0.0f32, [0.7f32, 0.02f32, 0.01f32], red * 0.11f32) }
+        }
+    }
+    if g.hurt_s > 0.0f32 {
+        // A row of dots on the side the harm came from
+        let d = g.hurt_from.sub(g.eye())
+        let a = turn_between(g.yaw, yaw_to(d))
+        for k in 0u32..9u32 {
+            let (sn, cs) = std.f32.sin_cos(a + (k.to_f32() - 4.0f32) * 0.07f32)
+            s.panel(at_screen(cx - sn * 120.0f32, cy - cs * 120.0f32), 9.0f32, 9.0f32, 4.5f32, [1.0f32, 0.1f32, 0.05f32], g.hurt_s * 1.4f32)
+        }
+    }
+    // Crosshair
+    let gap = (if g.gun == 0u32 { 8.0f32 } else { 20.0f32 }) + g.kick * 260.0f32 + g.pace * 3.0f32
+    for side in [-1.0f32, 1.0f32] {
+        s.panel(at_screen(cx + side * gap, cy), 9.0f32, 2.0f32, 0.0f32, pora_game.WHITE, 0.85f32)
+        s.panel(at_screen(cx, cy + side * gap), 2.0f32, 9.0f32, 0.0f32, pora_game.WHITE, 0.85f32)
+    }
+    s.panel(at_screen(cx, cy), 2.0f32, 2.0f32, 0.0f32, pora_game.WHITE, 0.9f32)
+    if g.marker_s > 0.0f32 {
+        let color = if g.marker_kill { RED } else { pora_game.WHITE }
+        for x in [-1.0f32, 1.0f32] { for y in [-1.0f32, 1.0f32] { for k in 0u32..4u32 {
+            let d = 9.0f32 + k.to_f32() * 2.4f32 + (0.16f32 - g.marker_s) * 30.0f32
+            s.panel(at_screen(cx + x * d, cy + y * d), 3.0f32, 3.0f32, 0.0f32, color, 0.95f32)
+        } } }
+    }
+    // Health
+    let low = g.hp < 35.0f32
+    let tint = if low { [1.0f32, 0.14f32, 0.08f32] } else { [0.35f32, 1.0f32, 0.6f32] }
+    s.panel(at_screen(160.0f32, 662.0f32), 256.0f32, 72.0f32, 8.0f32, [0.0f32, 0.01f32, 0.015f32], 0.6f32)
+    s.panel(at_screen(62.0f32, 654.0f32), 24.0f32, 8.0f32, 0.0f32, tint, 1.0f32)
+    s.panel(at_screen(62.0f32, 654.0f32), 8.0f32, 24.0f32, 0.0f32, tint, 1.0f32)
+    s.text("${std.f32.ceil(g.hp).to_u32()}", at_screen(88.0f32, 654.0f32), BIG, .Left, if low { tint } else { pora_game.WHITE })
+    for k in 0u32..10u32 {
+        let part = std.f32.clamp(g.hp / 10.0f32 - k.to_f32(), 0.0f32, 1.0f32)
+        s.panel(at_screen(54.0f32 + k.to_f32() * 23.4f32, 686.0f32), 20.0f32, 7.0f32, 0.0f32, tint, 0.15f32 + 0.85f32 * part)
+    }
+    // Weapon
+    let gun = g.guns[g.gun.to_u64()]
+    let empty = gun.mag * 4u32 <= mag_size(g.gun)
+    s.panel(at_screen(w - 172.0f32, 662.0f32), 280.0f32, 72.0f32, 8.0f32, [0.0f32, 0.01f32, 0.015f32], 0.6f32)
+    s.text(if g.gun == 0u32 { "RIVET RIFLE" } else { "SCATTER GUN" }, at_screen(w - 48.0f32, 686.0f32), SMALL, .Right, PALE)
+    s.text("${gun.mag}", at_screen(w - 150.0f32, 654.0f32), BIG, .Right, if empty { [1.0f32, 0.3f32, 0.1f32] } else { pora_game.WHITE })
+    s.text("/ ${gun.spare}", at_screen(w - 138.0f32, 659.0f32), 24.0f32, .Left, PALE)
+    if g.has_scatter { for k in 0u32..2u32 {
+        let on = g.gun == k
+        s.panel(at_screen(w - 288.0f32 + k.to_f32() * 34.0f32, 654.0f32), 28.0f32, 28.0f32, 5.0f32, if on { AMBER } else { PALE }, if on { 0.9f32 } else { 0.18f32 })
+        s.text("${k + 1u32}", at_screen(w - 288.0f32 + k.to_f32() * 34.0f32, 654.0f32), 18.0f32, .Center, if on { [0.0f32; 3] } else { PALE })
+    } }
+    if g.has_card { s.panel(at_screen(314.0f32, 662.0f32), 34.0f32, 22.0f32, 3.0f32, [1.0f32, 0.72f32, 0.05f32], 0.95f32); s.panel(at_screen(314.0f32, 657.0f32), 34.0f32, 4.0f32, 0.0f32, [0.05f32, 0.04f32, 0.0f32], 1.0f32) }
+    // What to do, and a mark on the place
+    let (what, place) = g.goal()
+    s.text(what, at_screen(40.0f32, 44.0f32), 16.0f32, .Left, [1.0f32, 0.72f32, 0.3f32])
+    let far = g.eye().dist(place)
+    if far > 5.0f32 && g.view().turn(pora_math.VEC3_FORWARD).dot(place.sub(g.eye())) > 0.5f32 {
+        s.text("+", .World { at: place }, far * 0.03f32, .Center, AMBER)
+        s.text("${far.to_u32()} M", .World { at: place.sub(v3(0.0f32, far * 0.035f32, 0.0f32)) }, far * 0.019f32, .Center, AMBER)
+    }
+    if g.has_card && g.couplings_left() == 0u32 {
+        s.text("REACTOR", at_screen(cx, 60.0f32), SMALL, .Center, PALE)
+        s.panel(at_screen(cx, 82.0f32), 404.0f32, 14.0f32, 0.0f32, [0.0f32; 3], 0.7f32)
+        let full = 400.0f32 * g.core_hp / CORE_HP
+        s.panel(at_screen(cx - 200.0f32 + full * 0.5f32, 82.0f32), full, 10.0f32, 0.0f32, [1.0f32, 0.3f32, 0.06f32], 1.0f32)
+    }
+    if g.note_s > 0.0f32 { s.text(g.note, at_screen(cx, 520.0f32), 20.0f32, .Center, pora_game.WHITE) }
+    else if gun.mag == 0u32 && gun.spare > 0u32 && g.reload_s <= 0.0f32 { s.text("R - RELOAD", at_screen(cx, 520.0f32), 18.0f32, .Center, AMBER) }
+    if g.tick < 330u32 && g.fired == 0u32 {
+        // The title goes away by itself, so nothing stands between the player and the game
+        let v = std.f32.min(1.0f32, (330u32 - g.tick).to_f32() / 60.0f32)
+        s.panel(at_screen(cx, 208.0f32), 700.0f32, 170.0f32, 10.0f32, [0.0f32; 3], 0.6f32 * v)
+        s.text("DEAD ORBIT", at_screen(cx, 172.0f32), 64.0f32, .Center, dim(AMBER, v))
+        s.text("DESTROY THE REACTOR BEFORE THE STATION WAKES UP", at_screen(cx, 226.0f32), 16.0f32, .Center, dim(pora_game.WHITE, v))
+        s.text("WASD MOVE  SHIFT RUN  SPACE JUMP  MOUSE FIRE  R RELOAD  F PUNCH", at_screen(cx, 260.0f32), 12.0f32, .Center, dim(PALE, v))
+    }
+}
+
+fn Station.show_ending(g: Station, mut s: pora_game.Scene) {
+    if g.ending == .Playing { return }
+    let w = s.screen_w
+    let (cx, cy) = (w * 0.5f32, pora_game.SCREEN_H * 0.5f32)
+    let won = g.ending == .Won
+    let t = g.ending_s
+    if won {
+        // White light, then the dark
+        let white = if t < 2.6f32 { std.f32.max(0.0f32, t - 1.8f32) / 0.8f32 } else { std.f32.max(0.0f32, 1.0f32 - (t - 2.6f32) / 1.2f32) }
+        if t >= 2.6f32 { s.panel(at_screen(cx, cy), w, pora_game.SCREEN_H, 0.0f32, [0.004f32, 0.008f32, 0.016f32], 0.82f32) }
+        if white > 0.0f32 { s.panel(at_screen(cx, cy), w, pora_game.SCREEN_H, 0.0f32, [1.0f32, 0.9f32, 0.75f32], white) }
+    } else { s.panel(at_screen(cx, cy), w, pora_game.SCREEN_H, 0.0f32, [0.09f32, 0.004f32, 0.002f32], std.f32.min(0.72f32, t * 0.6f32)) }
+    if t < (if won { 3.0f32 } else { 0.9f32 }) { return }
+    let color = if won { AMBER } else { [1.0f32, 0.12f32, 0.06f32] }
+    s.text(if won { "REACTOR DESTROYED" } else { "SIGNAL LOST" }, at_screen(cx, 250.0f32), 68.0f32, .Center, color)
+    s.panel(at_screen(cx, 306.0f32), 520.0f32, 2.0f32, 0.0f32, color, 0.7f32)
+    s.text(if won { "THE STATION FALLS SILENT. YOU MADE IT OUT." } else { "THE STATION KEEPS ITS SECRETS." }, at_screen(cx, 336.0f32), 18.0f32, .Center, pora_game.WHITE)
+    let secs = (g.tick.to_f32() * DT - t).to_u32()
+    let two = if secs % 60u32 < 10u32 { "0" } else { "" }
+    let share = if g.fired == 0u32 { 0u32 } else { g.landed * 100u32 / g.fired }
+    let titles = ["TIME", "ROBOTS", "HITS"]
+    let values = ["${secs / 60u32}:$two${secs % 60u32}", "${g.kills}", "$share%"]
+    for k in 0u64..3u64 {
+        let x = cx + (k.to_f32() - 1.0f32) * 180.0f32
+        s.text(values[k], at_screen(x, 410.0f32), 36.0f32, .Center, pora_game.WHITE)
+        s.text(titles[k], at_screen(x, 446.0f32), SMALL, .Center, PALE)
+    }
+    if t > 1.5f32 && (t * 1.6f32).to_u32() % 2u32 == 0u32 { s.text("PRESS ENTER TO PLAY AGAIN", at_screen(cx, 540.0f32), 20.0f32, .Center, AMBER) }
+}
+
+fn Station.show(g: Station, mut s: pora_game.Scene) {
+    s.capture_pointer = true
+    s.sky = [0.0f32; 3]
+    s.sun_strength = 0.0f32
+    s.ambient = 0.13f32
+    g.play_sounds(mut s)
+    let t = g.tick.to_f32()
+    let w = g.stride * 3.3f32
+    let eye = g.eye().add(v3(0.0f32, -std.f32.abs(std.f32.sin(w * 0.5f32)) * 0.035f32 * g.pace, 0.0f32))
+    let shake = g.shake * g.shake
+    let turn = g.view()
+    if g.ending == .Lost {
+        // Falls to the floor
+        let k = std.f32.min(1.0f32, g.ending_s / 0.7f32)
+        eye.y -= 1.3f32 * k * k
+    } else {
+        turn = turn.mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, std.f32.sin(t * 1.9f32) * shake * 0.05f32)).mul(pora_math.Quat.from_yaw(std.f32.sin(t * 2.3f32) * shake * 0.05f32))
+    }
+    let dir = turn.turn(pora_math.VEC3_FORWARD)
+    s.camera = .Look { eye, target: eye.add(dir), fov_deg: 66.0f32 }
+    let seen = g.seen_cells()
+    g.show_rooms(mut s, seen)
+    g.show_doors(mut s, seen)
+    g.show_lamps(mut s, seen)
+    g.show_reactor(mut s, seen)
+    g.show_robots(mut s, seen)
+    g.show_things(mut s, seen)
+    g.show_effects(mut s)
+    if g.ending == .Playing { g.show_gun(mut s, eye, turn) }
+    // The lamp on the helmet: a soft light a bit in front of what is ahead
+    let far = if g.world.ray(eye, dir, 9.0f32, g.hero) is .Some(hit) { hit.distance } else { 9.0f32 }
+    s.light(eye.add(dir.scale(far * 0.55f32)).add(v3(0.0f32, 0.2f32, 0.0f32)), 6.5f32, [0.8f32, 0.9f32, 1.0f32], 2.5f32 + far * 0.45f32)
+    g.show_hud(mut s)
+    g.show_ending(mut s)
+}

@@ -1,0 +1,76 @@
+/// Finds a way through every level by playing it, and prints it as a script for `./out/game check --script`. Run it after
+/// changing a level or how the fox moves, then put the new scripts into `game/tests.blood`:
+/// `blood build game.route.main --release -o out/route && ./out/route`
+namespace game.route
+
+/// The search keeps this many games at a time and picks a new input every so many steps.
+const WIDTH: u64 = 200u64
+const HOLD: u32 = 6u32
+const ROUNDS: u32 = 900u32
+
+priv struct Try { g: game.Platformer, score: f32, last: u64, moves: str }
+
+priv fn press(what: u64) -> str { if what == 0u64 { "D" } else if what == 1u64 { "D+Space" } else if what == 2u64 { "wait" } else if what == 3u64 { "Space" } else { "A" } }
+
+priv fn input_of(what: u64, fresh: bool) -> pora_game.Input {
+    let down: u64 = 0u64
+    if what <= 1u64 { down = down | pora_game.Key.D.mask() }
+    if what == 1u64 || what == 3u64 { down = down | pora_game.Key.Space.mask() }
+    if what == 4u64 { down = down | pora_game.Key.A.mask() }
+    pora_game.Input { down, hit: if fresh { down & pora_game.Key.Space.mask() } else { 0u64 } }
+}
+
+/// Plays on from the start of a level until the fox is home. "" when no way was found. `greed` is how many metres of way
+/// one acorn is worth.
+pub fn find(level: u32, greed: f32) -> str {
+    let start = game.Platformer.new(0u64)
+    start.lives = 3u32
+    start.enter_level(level)
+    start.time = 99u32
+    start.advance(pora_game.Input {})
+    let beam = Vec.new<Try>()
+    beam.push(Try { g: move start, score: 0.0f32, last: 2u64, moves: "" })
+    for round in 0u32..ROUNDS {
+        let next = Vec.new<Try>()
+        let seen = std.Set.new<u64>()
+        for b in 0u64..beam.len() {
+            for what in 0u64..5u64 {
+                let g = beam[b].g.clone()
+                g.bits.clear()
+                let was_jump = beam[b].last == 1u64 || beam[b].last == 3u64
+                let jumps = what == 1u64 || what == 3u64
+                for k in 0u32..HOLD {
+                    g.advance(input_of(what, k == 0u32 && jumps && !was_jump))
+                    if g.phase == .Cleared { return "${beam[b].moves} ${press(what)}*${k + 1u32}" }
+                }
+                let moves = "${beam[b].moves} ${press(what)}*$HOLD"
+                if g.phase != .Play { continue }
+                // Games that are nearly the same count once
+                let key = ((g.x * 5.0f32).to_u64() * 1000003u64 + ((g.y + 5.0f32) * 4.0f32).to_u64()) * 64u64 + ((g.vy + 20.0f32) * 0.3f32).to_u64() * 4u64
+                    + (if g.can_air_jump { 1u64 } else { 0u64 }) + (if jumps { 2u64 } else { 0u64 })
+                if !seen.insert(key) { continue }
+                let score = g.x + g.found.to_f32() * greed + g.counts.stomps.to_f32() * 1.5f32 + (if g.grounded { 0.6f32 } else { 0.0f32 })
+                next.push(Try { g: move g, score, last: what, moves: move moves })
+            }
+        }
+        if next.len() == 0u64 { return "" }
+        next.sort_by { (a: Try, b: Try) -> std.Ordering => (b.score * 100.0f32).to_i64().cmp((a.score * 100.0f32).to_i64()) }
+        if next.len() > WIDTH { next.truncate(WIDTH) }
+        beam = move next
+    }
+    "stuck at ${beam[0].g.x} ${beam[0].g.y}"
+}
+
+/// The whole game, from the title to the win screen.
+pub fn whole_game(greed: f32) -> str {
+    let all = "wait*30 Space wait*${game.CARD_STEPS}"
+    for level in 0u32..game.LEVEL_COUNT {
+        all.push(find(level, greed))
+        all.push(" wait*${game.CLEARED_STEPS + (if level + 1u32 < game.LEVEL_COUNT { game.CARD_STEPS } else { 0u32 })}")
+    }
+    all
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } { std.sys.Stdio.write_out("${whole_game(4.0f32)}\n")? }
+}

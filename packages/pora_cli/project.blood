@@ -6,7 +6,9 @@ const PROJECT_PACKAGES: [str; 12] = [
     "pora_actor", "pora_args", "pora_audio", "pora_math", "pora_rhi", "pora_assets", "pora_ecs", "pora_game", "pora_game_native", "pora_game_web", "pora_mcp",
     "pora_metal",
 ]
-const PROJECT_STARTERS: [str; 3] = ["platformer", "fps", "action"]
+/// Small games to build on, then the finished ones in `examples/`
+const PROJECT_KINDS: [str; 5] = ["platformer", "fps", "action", "acorn-moon", "dead-orbit"]
+const PROJECT_STARTERS: u64 = 3u64
 const STARTERS_DIR: str = ".agents/skills/pora-engine/starters"
 
 /// Page files: name in the engine, name in the project
@@ -25,7 +27,7 @@ const PROJECT_AGENTS_MD: str = """
 Made with `pora new`. Read `.agents/skills/blood-language/SKILL.md` before writing code, then the game contract in
 `.agents/skills/pora-engine/SKILL.md`.
 
-- `game/`: the game. Rules, drawing and tests are in `game.blood`.
+- `game/`: the game. Rules are in `game.blood`; drawing and tests are there or beside it.
 - `web/`: the browser page. It works for any game, so it rarely needs a change.
 - `engine/`: this project's copy of the engine. Change it only when the game needs something it cannot do.
 
@@ -118,14 +120,14 @@ priv fn copy_starter(engine: str, kind: str, dest: str) needs { std.sys.Fs } fai
     }
 }
 
-/// `pora new DIR [--kind platformer|fps|action]`
+/// `pora new DIR [--kind platformer|fps|action|acorn-moon|dead-orbit]`
 pub fn cmd_new(args: [str]) -> str needs { std.sys.Fs, std.sys.Env } fails { pora_args.CliError } {
     let c = pora_args.parse_cli_args("new", args, ["--kind"], 1u64)?
     let .Some(dir) = c.arg(0u64, "DIR") else { fail pora_args.CliError { message: "new: which folder? Example: pora new ../my_game --kind platformer" } }
     let kind = c.opt("--kind", "--kind") ?? "platformer"
-    let known = false
-    for i in 0..PROJECT_STARTERS.len() { if PROJECT_STARTERS[i] == kind { known = true } }
-    if !known { fail pora_args.CliError { message: "new: ${pora_args.unknown_token_text("kind", kind, PROJECT_STARTERS)}" } }
+    let at = PROJECT_KINDS.len()
+    for i in 0..PROJECT_KINDS.len() { if PROJECT_KINDS[i] == kind { at = i } }
+    if at == PROJECT_KINDS.len() { fail pora_args.CliError { message: "new: ${pora_args.unknown_token_text("kind", kind, PROJECT_KINDS)}" } }
 
     let there: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
     let taken = match there { .Some(e) => e.len() > 0u64, .None => (try std.sys.Fs.exists(dir)).ok() ?? false }
@@ -151,7 +153,7 @@ pub fn cmd_new(args: [str]) -> str needs { std.sys.Fs, std.sys.Env } fails { por
     }
     files += copy_tree("$engine/.agents/skills/blood-language", "$dir/.agents/skills/blood-language", [""])?
     files += copy_tree("$engine/.agents/skills/pora-engine", "$dir/.agents/skills/pora-engine", ["SKILL.md"])?
-    copy_starter(engine, kind, "$dir/game")?
+    if at < PROJECT_STARTERS { copy_starter(engine, kind, "$dir/game")? } else { let _ = copy_tree("$engine/examples/$kind", "$dir/game", [""])? }
     for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
         copy_file("$engine/$name", "$dir/engine/$name")?
     }

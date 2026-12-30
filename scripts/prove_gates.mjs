@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { PLAYWRIGHT } from "./playwright.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bloodTest = (pkg, name) => ["blood", "test", pkg, "-k", name, "--guard"];
@@ -172,6 +173,12 @@ const BREAKS = [
   { name: "characters slide on their feet", file: "packages/pora_actor/actor.blood",
     find: "if foot.held && stands && gap.len() < HOLD_REACH {", put: "if false && gap.len() < HOLD_REACH {",
     check: bloodTest("pora_actor", "feet stay on the ground") },
+  { name: "the recorded run of an example does not win", file: "examples/acorn-moon/win.txt",
+    find: "wait*100 D*102 ", put: "wait*100 D*60 ",
+    check: ["node", "scripts/test_new_game.mjs"] },
+  { name: "the shooter example cannot be won", file: "examples/dead-orbit/game.blood",
+    find: "const CORE_HP: f32 = 650.0f32", put: "const CORE_HP: f32 = 65000.0f32",
+    check: ["node", "scripts/test_new_game.mjs"] },
   { name: "the camera loses the hero at a wall", file: ".agents/skills/pora-engine/starters/action/game.blood",
     find: "const RAISE_MOST: f32 = 1.2f32", put: "const RAISE_MOST: f32 = 0.0f32",
     check: ["node", "scripts/test_new_game.mjs"] },
@@ -217,8 +224,9 @@ const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pora-gates-"));
 const tmp = path.join(tmpRoot, "engine");
 fs.mkdirSync(tmp);
 const NOT_COPIED = new Set([".git", "out", "node_modules"]);
+const env = { ...process.env, PLAYWRIGHT_PATH: PLAYWRIGHT };
 function run(cmd) {
-  const r = spawnSync(cmd[0], cmd.slice(1), { cwd: tmp, encoding: "utf8", timeout: 600000 });
+  const r = spawnSync(cmd[0], cmd.slice(1), { cwd: tmp, env, encoding: "utf8", timeout: 600000 });
   const out = `${r.stdout || ""}${r.stderr || ""}`;
   // Tests that did not run prove nothing, in either direction
   const c = /picked=(\d+) executed=(\d+).*refused=(\d+)/.exec(out);

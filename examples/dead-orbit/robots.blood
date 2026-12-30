@@ -1,0 +1,219 @@
+/// The station's robots: they notice, hunt along the shortest way around corners, aim, fire in bursts and fall apart.
+namespace game
+
+@derive(Copy, Eq, Show, std.Json)
+enum RobotKind { Trooper, Heavy }
+
+@derive(Copy, std.Json)
+struct Robot {
+    body: u32
+    kind: RobotKind
+    hp: f32
+    /// Like the player's: 0 looks along -Z
+    yaw: f32
+    awake: bool
+    sees: bool
+    /// Where to walk to get closer to the player
+    way: pora_math.Vec3
+    /// Until the next burst
+    wait_s: f32
+    /// Aims and glows before it fires
+    windup_s: f32
+    burst: u32
+    stagger_s: f32
+    flash_s: f32
+    /// Metres walked, for the legs
+    stride: f32
+    side: f32
+}
+
+const ROBOT_H: f32 = 1.8f32
+const THINK_EVERY: u32 = 12u32
+const WINDUP_S: f32 = 0.38f32
+const BOLT_SPEED: f32 = 17.0f32
+
+fn RobotKind.full_hp(k: RobotKind) -> f32 { if k == .Heavy { 220.0f32 } else { 72.0f32 } }
+fn RobotKind.speed(k: RobotKind) -> f32 { if k == .Heavy { 2.1f32 } else { 3.5f32 } }
+
+fn Station.add_robot(mut g: Station, kind: RobotKind, floor: pora_math.Vec3) {
+    let r = if kind == .Heavy { 0.55f32 } else { 0.4f32 }
+    let body = g.place(pora_game.Body.walker(floor.add(v3(0.0f32, ROBOT_H * 0.5f32, 0.0f32)), r, ROBOT_H), ROBOT)
+    let yaw = g.roll() * 6.28f32
+    g.robots.push(Robot {
+        body, kind, hp: kind.full_hp(), yaw, awake: false, sees: false, way: floor, wait_s: 0.1f32 + g.roll() * 0.4f32, windup_s: 0.0f32,
+        burst: 0u32, stagger_s: 0.0f32, flash_s: 0.0f32, stride: 0.0f32, side: if g.roll() < 0.5f32 { -1.0f32 } else { 1.0f32 },
+    })
+}
+
+/// Two robots for a lost coupling, out of the hatches farthest from the player.
+fn Station.reinforce(mut g: Station, second: RobotKind) {
+    let p = g.pos()
+    let hatches: [pora_math.Vec3; 4] = [mid(8u32, 1u32, 0.0f32), mid(15u32, 1u32, 0.0f32), mid(8u32, 8u32, 0.0f32), mid(15u32, 8u32, 0.0f32)]
+    let used: u64 = 9u64
+    for kind in [RobotKind.Trooper, second] {
+        let best: u64 = 0u64
+        let far = -1.0f32
+        for i in 0u64..4u64 { if i != used && hatches[i].dist(p) > far { far = hatches[i].dist(p); best = i } }
+        used = best
+        g.add_robot(kind, hatches[best])
+        g.spark(hatches[best].add(v3(0.0f32, 1.0f32, 0.0f32)), 20u32, 4.0f32, true)
+        let n = g.robots.len() - 1u64
+        g.robots[n].awake = true
+        g.robots[n].wait_s = 1.2f32
+        g.robot_wake.ring(hatches[best])
+    }
+}
+
+fn Station.find_robot(g: Station, body: u32) -> Option<u64> {
+    for i in 0u64..g.robots.len() { if g.robots[i].body == body { return .Some(i) } }
+    .None
+}
+
+fn Station.awake(g: Station, body: u32) -> bool { if g.find_robot(body) is .Some(i) { g.robots[i].awake } else { false } }
+
+/// For a while it does not steer, so an explosion can throw it.
+fn Station.stagger(mut g: Station, body: u32, seconds: f32) {
+    if g.find_robot(body) is .Some(i) { g.robots[i].stagger_s = seconds; g.robots[i].windup_s = 0.0f32; g.robots[i].burst = 0u32 }
+}
+
+fn Station.wake_robot(mut g: Station, i: u64) {
+    if g.robots[i].awake { return }
+    g.robots[i].awake = true
+    g.robot_wake.ring(g.where_is(g.robots[i].body))
+}
+
+fn Station.hurt_robot(mut g: Station, body: u32, harm: f32, dir: pora_math.Vec3) {
+    let .Some(i) = g.find_robot(body) else { return }
+    let at = g.where_is(body)
+    g.robots[i].hp -= harm
+    g.robots[i].flash_s = 0.08f32
+    g.wake_robot(i)
+    g.robot_hit.ring(at)
+    if g.robots[i].hp > 0.0f32 { return }
+    let kind = g.robots[i].kind
+    let _ = drop_at(mut g.robots, i)
+    let _ = g.world.remove(body)
+    g.kills += 1u32
+    g.robot_down.ring(at)
+    g.scrap(at, if kind == .Heavy { 8u32 } else { 6u32 }, dir.scale(3.5f32))
+    g.spark(at, 16u32, 5.0f32, false)
+    g.blasts.push(Blast { at, age_s: 0.0f32, size: 0.35f32 })
+    // Every second robot leaves something useful
+    if kind == .Heavy || g.kills % 2u32 == 0u32 {
+        let item: Item = if kind == .Heavy { .Medkit } else if g.has_scatter && g.kills % 4u32 == 0u32 { .Shells } else { .Rivets }
+        g.pickups.push(Pickup { item, pos: v3(at.x, 0.45f32, at.z), again_s: 0.0f32, gone_s: 0.0f32, taken: false })
+    }
+}
+
+fn yaw_to(d: pora_math.Vec3) -> f32 { std.f32.atan2(-d.x, -d.z) }
+
+/// The short way round from angle `a` to `b`
+fn turn_between(a: f32, b: f32) -> f32 {
+    let d = b - a
+    d - std.f32.round(d / 6.2831855f32) * 6.2831855f32
+}
+
+/// What robots see and hear, and which way leads to the player. Five times a second is enough.
+fn Station.think(mut g: Station) {
+    let hero = g.pos()
+    let eye = g.eye()
+    let ways = ways_to(spot_at(hero), g.has_card)
+    for i in 0u64..g.robots.len() {
+        let r = g.robots[i]
+        let from = g.where_is(r.body).add(v3(0.0f32, 0.6f32, 0.0f32))
+        let to = eye.sub(from)
+        let far = to.len()
+        let sees = false
+        if far < 26.0f32 {
+            if g.world.ray(from, to, far + 1.0f32, r.body) is .Some(hit) { sees = hit.id == g.hero }
+        }
+        g.robots[i].sees = sees
+        let steps = way_length(ways, from)
+        if !r.awake {
+            let ahead = pora_math.Quat.from_yaw(r.yaw).turn(pora_math.VEC3_FORWARD).dot(to) / std.f32.max(0.1f32, far)
+            if (sees && (ahead > 0.0f32 || far < 6.0f32)) || (g.noise_s > 0.0f32 && steps < 8u16) { g.wake_robot(i) }
+        }
+        if sees && g.robots[i].awake { g.calm_s = 0.0f32 }
+        g.robots[i].way = if steps <= 1u16 { hero } else { next_way(ways, from, g.has_card) }
+        if g.roll() < 0.12f32 { g.robots[i].side = -r.side }
+    }
+}
+
+fn Station.move_robots(mut g: Station) {
+    if g.ending == .Playing && g.tick % THINK_EVERY == 0u32 { g.think() }
+    let eye = g.eye()
+    for i in 0u64..g.robots.len() {
+        let r = g.robots[i]
+        g.robots[i].flash_s = std.f32.max(0.0f32, r.flash_s - DT)
+        if r.stagger_s > 0.0f32 {
+            // Thrown: no steering, some drag
+            g.robots[i].stagger_s = r.stagger_s - DT
+            if g.world.find(r.body) is .Some(b) { let v = g.world.bodies[b].vel; g.world.bodies[b].vel = v3(v.x * 0.97f32, v.y, v.z * 0.97f32) }
+            continue
+        }
+        if !r.awake || g.ending != .Playing {
+            let _ = g.world.walk(r.body, pora_math.VEC3_ZERO, 0.0f32)
+            continue
+        }
+        let at = g.where_is(r.body)
+        let to = v3(eye.x - at.x, 0.0f32, eye.z - at.z)
+        let far = to.len()
+        let speed = r.kind.speed()
+        let aims = r.windup_s > 0.0f32 || r.burst > 0u32
+        let keep = if r.kind == .Heavy { 6.0f32 } else { 9.0f32 }
+        let want = if aims { pora_math.VEC3_ZERO }
+            else if r.sees && far < 3.0f32 { to.normalize_or_zero().scale(-speed * 0.6f32) }
+            else if r.sees && far < keep { v3(-to.z, 0.0f32, to.x).normalize_or_zero().scale(r.side * speed * 0.5f32) }
+            else { v3(r.way.x - at.x, 0.0f32, r.way.z - at.z).normalize_or_zero().scale(speed) }
+        let _ = g.world.walk(r.body, want, 0.0f32)
+        if g.world.find(r.body) is .Some(b) {
+            let v = g.world.bodies[b].vel
+            g.robots[i].stride = r.stride + std.f32.sqrt(v.x * v.x + v.z * v.z) * DT
+        }
+        let face = if r.sees || want.len_sq() < 0.01f32 { yaw_to(to) } else { yaw_to(want) }
+        let turn = turn_between(r.yaw, face)
+        g.robots[i].yaw = r.yaw + std.f32.clamp(turn, -7.0f32 * DT, 7.0f32 * DT)
+
+        if aims || r.sees { g.robots[i].wait_s = r.wait_s - DT }
+        if r.burst > 0u32 {
+            if g.robots[i].wait_s <= 0.0f32 {
+                g.shoot_bolt(i)
+                g.robots[i].burst = r.burst - 1u32
+                g.robots[i].wait_s = if r.burst > 1u32 { 0.16f32 } else { 1.1f32 + g.roll() * 0.9f32 }
+            }
+        } else if r.windup_s > 0.0f32 {
+            g.robots[i].windup_s = r.windup_s - DT
+            if g.robots[i].windup_s <= 0.0f32 { g.robots[i].windup_s = 0.0f32; g.robots[i].wait_s = 0.0f32; g.robots[i].burst = if r.kind == .Heavy { 4u32 } else { 3u32 } }
+        } else if r.sees && r.wait_s <= 0.0f32 && std.f32.abs(turn) < 0.3f32 { g.robots[i].windup_s = WINDUP_S }
+    }
+}
+
+fn Station.shoot_bolt(mut g: Station, i: u64) {
+    let r = g.robots[i]
+    let from = g.where_is(r.body).add(pora_math.Quat.from_yaw(r.yaw).turn(v3(0.3f32, 0.32f32, -0.5f32)))
+    let aim = g.pos().add(v3(0.0f32, 0.3f32, 0.0f32)).sub(from)
+    let off = aim.len() * 0.045f32
+    let to = aim.add(v3(g.wobble() * off, g.wobble() * off * 0.6f32, g.wobble() * off))
+    g.bolts.push(Bolt { pos: from, vel: to.normalize_or_zero().scale(BOLT_SPEED), owner: r.body, left_s: 3.0f32, harm: if r.kind == .Heavy { 8.0f32 } else { 6.0f32 } })
+    g.bolt_cue.ring(from)
+}
+
+fn Station.move_bolts(mut g: Station) {
+    let i: u64 = 0u64
+    while i < g.bolts.len() {
+        let b = g.bolts[i]
+        let hit = g.world.ray(b.pos, b.vel, BOLT_SPEED * DT, b.owner)
+        if hit is .Some(h) {
+            let _ = drop_at(mut g.bolts, i)
+            g.spark(h.at, 5u32, 3.0f32, true)
+            if h.id == g.hero { g.hurt(b.harm, b.pos.sub(b.vel)) } else if g.world.find(h.id) is .Some(k) {
+                if g.world.bodies[k].tag == BARREL { let _ = g.strike(h.id, b.vel.scale(1.0f32 / BOLT_SPEED), h.at, 10.0f32, 40.0f32) }
+            }
+            continue
+        }
+        g.bolts[i].pos = b.pos.add(b.vel.scale(DT))
+        g.bolts[i].left_s = b.left_s - DT
+        if b.left_s <= 0.0f32 { let _ = drop_at(mut g.bolts, i); continue }
+        i += 1u64
+    }
+}

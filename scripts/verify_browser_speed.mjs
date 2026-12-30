@@ -4,14 +4,11 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { loadPlaywright } from "./playwright.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const req = createRequire(import.meta.url);
-const pw = [process.env.PLAYWRIGHT_PATH, path.join(ROOT, "node_modules/playwright"), "/Users/svecherenko/work/porabuild-website/node_modules/playwright"]
-  .filter(Boolean).find((p) => fs.existsSync(p));
-const { chromium } = req(pw || "playwright");
+const { chromium } = loadPlaywright();
 const PORT = 18000 + (process.pid % 2000);
 const server = spawn("node", ["web/lobby_server.mjs", "--port", String(PORT), "--quiet"], { cwd: ROOT, stdio: "ignore" });
 let browser;

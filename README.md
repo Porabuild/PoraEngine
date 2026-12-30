@@ -52,6 +52,7 @@ Start with [`AGENTS.md`](AGENTS.md), then the skills. Their Blood examples are c
 
 - [`blood-language`](.agents/skills/blood-language/SKILL.md): how to write Blood.
 - [`pora-engine`](.agents/skills/pora-engine/SKILL.md): how to build, run and check a game, with [starter games](.agents/skills/pora-engine/starters) that `pora new` turns into a project of your own.
+- [`examples`](examples/README.md): two finished games, a pixel art platformer and a shooter. Start from one with `pora new FOLDER --kind acorn-moon` or `dead-orbit`.
 
 ## Documentation
 

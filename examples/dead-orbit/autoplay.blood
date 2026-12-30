@@ -1,0 +1,8 @@
+namespace game.autoplay
+
+/// Prints the script of a whole game: `blood build game.autoplay.main --dev -o out/autoplay && ./out/autoplay > out/win.txt`
+pub fn main() -> u8 {
+    let (g, inputs) = game.play_through(1u64, 20000u32)
+    provide { std.sys.Host } { if (try std.sys.Stdio.write_out(game.script_text(inputs))).is_err() { return 2u8 } }
+    if g.ending == .Won { 0u8 } else { 1u8 }
+}

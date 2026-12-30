@@ -1,0 +1,139 @@
+namespace game
+
+fn play(script: str) -> Station {
+    let g = Station.new(1u64)
+    match pora_game.parse_script(script) {
+        .Ok(inputs) => { for i in 0..inputs.len() { g.advance(inputs[i]) } }
+        .Err(_) => assert false
+    }
+    g
+}
+
+/// An empty station with the player at `at`: no robots, barrels or crates in the way
+fn quiet(at: pora_math.Vec3, yaw: f32) -> Station {
+    let g = Station.new(1u64)
+    while g.robots.len() > 0u64 { let _ = g.world.remove(g.robots[0u64].body); let _ = drop_at(mut g.robots, 0u64) }
+    g.barrels.clear()
+    let i: u64 = 0u64
+    while i < g.world.bodies.len() {
+        let tag = g.world.bodies[i].tag
+        if tag == BARREL || tag == CRATE { let id = g.world.bodies[i].id; let _ = g.world.remove(id) } else { i += 1u64 }
+    }
+    if g.world.find(g.hero) is .Some(h) { g.world.bodies[h].pos = at }
+    g.yaw = yaw
+    g
+}
+
+fn idle(mut g: Station, n: u32) { for _ in 0u32..n { g.advance(pora_game.Input {}) } }
+fn hold(mut g: Station, k: pora_game.Key, n: u32) {
+    for i in 0u32..n { g.advance(pora_game.Input { down: k.mask(), hit: if i == 0u32 { k.mask() } else { 0u64 } }) }
+}
+
+test "a computed player goes from the dock to the destroyed reactor" {
+    let (g, _) = play_through(1u64, 20000u32)
+    assert g.ending == .Won
+    assert g.has_card && g.has_scatter && g.couplings_left() == 0u32 && g.kills >= 10u32
+}
+
+test "a robot out of sight walks around the corner, finds the player and shoots" {
+    // The player waits in the control room; the robot stands in the corridor to the south, no line between them
+    let g = quiet(mid(3u32, 13u32, 0.9f32), 0.0f32)
+    g.add_robot(.Trooper, mid(4u32, 18u32, 0.0f32))
+    g.robots[0u64].awake = true
+    let start = g.where_is(g.robots[0u64].body)
+    assert !g.open_line(start, g.eye(), g.robots[0u64].body, g.hero)
+    let seen_at: u32 = 0u32
+    for t in 0u32..900u32 {
+        idle(mut g, 1u32)
+        if g.robots[0u64].sees && seen_at == 0u32 { seen_at = t }
+    }
+    assert seen_at > 60u32
+    assert g.where_is(g.robots[0u64].body).dist(start) > 6.0f32
+    assert g.bolt_cue.n > 0u32 && g.hp < FULL_HP
+}
+
+test "standing still among robots is deadly, and Enter starts again" {
+    let g = quiet(mid(12u32, 19u32, 0.9f32), 0.0f32)
+    g.add_robot(.Heavy, mid(12u32, 17u32, 0.0f32))
+    g.add_robot(.Trooper, mid(9u32, 19u32, 0.0f32))
+    let steps: u32 = 0u32
+    while g.ending == .Playing && steps < 3000u32 { idle(mut g, 1u32); steps += 1u32 }
+    assert g.ending == .Lost && g.hp == 0.0f32
+    // Not in the first seconds: there must be time to react
+    assert steps > 240u32
+    idle(mut g, 120u32)
+    assert g.ending == .Lost
+    hold(mut g, .Enter, 1u32)
+    assert g.ending == .Playing && g.hp == FULL_HP && g.kills == 0u32
+}
+
+test "doors open for the player, stop shots while shut, and the red one needs the card" {
+    let g = quiet(mid(22u32, 28u32, 0.9f32), 1.5707964f32)
+    let door = g.doors[g.doors.len() - 1u64]
+    let .Some(hit) = g.world.ray(g.eye(), v3(-1.0f32, 0.0f32, 0.0f32), 40.0f32, g.hero) else { assert false; return }
+    assert hit.id == door.body
+    hold(mut g, .W, 260u32)
+    assert g.pos().x < 30.0f32 && g.door_cue.n > 0u32
+    let locked = quiet(mid(11u32, 11u32, 0.9f32), 0.0f32)
+    hold(mut locked, .W, 180u32)
+    assert locked.pos().z > 18.0f32 && locked.denied > 0u32
+    locked.has_card = true
+    hold(mut locked, .W, 180u32)
+    assert locked.pos().z < 17.0f32
+}
+
+test "a barrel hurts what is near, not what is behind a wall, and throws crates and robots" {
+    let g = quiet(mid(9u32, 22u32, 0.9f32), 0.0f32)
+    let at = mid(12u32, 19u32, 0.48f32)
+    let body = g.place(pora_game.Body.crate(at, v3(0.6f32, 0.95f32, 0.6f32)), BARREL)
+    g.barrels.push(Barrel { body, hp: 20.0f32, fuse_s: -1.0f32 })
+    let crate = g.place(pora_game.Body.crate(at.add(v3(1.5f32, 0.0f32, 0.0f32)), pora_math.Vec3.splat(0.8f32)), CRATE)
+    g.add_robot(.Heavy, at.add(v3(-1.6f32, -0.48f32, 0.0f32)))
+    g.add_robot(.Heavy, mid(4u32, 18u32, 0.0f32))
+    idle(mut g, 5u32)
+    let _ = g.strike(body, v3(0.0f32, 0.0f32, -1.0f32), at, 25.0f32, 0.0f32)
+    idle(mut g, 60u32)
+    assert g.boom.n == 1u32 && g.barrels.len() == 0u64
+    assert g.where_is(crate).dist(at) > 3.0f32
+    assert g.robots[0u64].hp < 120.0f32 && g.where_is(g.robots[0u64].body).dist(at) > 2.6f32
+    assert g.robots[1u64].hp == RobotKind.Heavy.full_hp()
+}
+
+test "both guns use up and reload their ammunition, and pickups are taken only when useful" {
+    let g = quiet(mid(20u32, 28u32, 0.9f32), 1.5707964f32)
+    hold(mut g, .MouseLeft, 60u32)
+    assert g.guns[0u64].mag == 20u32
+    hold(mut g, .R, 1u32)
+    idle(mut g, 90u32)
+    assert g.guns[0u64].mag == 30u32 && g.guns[0u64].spare == 80u32
+    if g.world.find(g.hero) is .Some(h) { g.world.bodies[h].pos = mid(12u32, 26u32, 0.9f32) }
+    idle(mut g, 40u32)
+    assert g.has_scatter && g.gun == 1u32 && g.guns[1u64].mag == 6u32
+    hold(mut g, .MouseLeft, 2u32)
+    assert g.guns[1u64].mag == 5u32 && g.scatter == 1u32
+    if g.world.find(g.hero) is .Some(h) { g.world.bodies[h].pos = mid(1u32, 24u32, 0.9f32) }
+    idle(mut g, 5u32)
+    assert g.healed == 0u32
+    g.hp = 40.0f32
+    idle(mut g, 5u32)
+    assert g.healed == 1u32 && g.hp == 75.0f32
+}
+
+test "the reactor is safe behind its shield until the couplings are gone" {
+    let g = quiet(mid(11u32, 7u32, 0.9f32), 0.0f32)
+    let _ = g.strike(g.core, v3(0.0f32, 0.0f32, -1.0f32), g.eye(), 5000.0f32, 0.0f32)
+    assert g.core_hp == CORE_HP && g.ending == .Playing
+    for k in 0u64..3u64 { let _ = g.strike(g.couplings[k].body, v3(0.0f32, 0.0f32, -1.0f32), g.eye(), 5000.0f32, 0.0f32) }
+    assert g.couplings_left() == 0u32 && g.robots.len() == 6u64
+    let _ = g.strike(g.core, v3(0.0f32, 0.0f32, -1.0f32), g.eye(), 5000.0f32, 0.0f32)
+    assert g.ending == .Won
+}
+
+test "a script repeats the computed player exactly" {
+    let (g, inputs) = play_through(3u64, 900u32)
+    let again = Station.new(3u64)
+    let .Ok(parsed) = pora_game.parse_script(script_text(inputs)) else { assert false; return }
+    assert parsed.len() == inputs.len()
+    for i in 0u64..parsed.len() { again.advance(parsed[i]) }
+    assert std.json.encode<Station>(again) == std.json.encode<Station>(g)
+}

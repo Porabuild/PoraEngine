@@ -8,8 +8,8 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
 import { execFileSync, spawnSync } from "node:child_process";
+import { loadPlaywright } from "./playwright.mjs";
 
 // Feature bits every full-quality frame must report. Hardware ray tracing (4096) and later bits are optional.
 const REQUIRED_RENDER_FLAGS = 118687;
@@ -17,19 +17,6 @@ const hasRequiredFlags = (flags) => (flags & REQUIRED_RENDER_FLAGS) === REQUIRED
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-
-function loadPlaywright() {
-  const candidates = [
-    process.env.PLAYWRIGHT_PATH,
-    path.join(ROOT, "node_modules/playwright"),
-    "/Users/svecherenko/work/porabuild-website/node_modules/playwright",
-  ].filter(Boolean);
-  const req = createRequire(import.meta.url);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return req(c);
-  }
-  return req("playwright");
-}
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
