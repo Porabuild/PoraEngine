@@ -1,0 +1,2 @@
+# Strings over several lines and the shell scripts must be the same on Windows
+* text=auto eol=lf

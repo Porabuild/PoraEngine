@@ -155,7 +155,7 @@ pub fn make_tune(tune: str) -> Result<Vec<f32>, str> {
     for i in 0..split.len() {
         let words = Vec.new<str>()
         // Line breaks are spaces, so a tune can be laid out in lines
-        let raw = split[i].replace("\n", " ").split(" ")
+        let raw = split[i].replace("\r", " ").replace("\n", " ").split(" ")
         for k in 0..raw.len() { if !raw[k].is_empty() { words.push(raw[k].clone()) } }
         tracks.push(move words)
     }
