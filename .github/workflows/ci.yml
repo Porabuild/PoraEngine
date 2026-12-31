@@ -92,19 +92,22 @@ jobs:
             echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
             echo "$RENDER_OUT" | grep -q '"render_flags":249759'
             echo "$RENDER_OUT" | grep -q '"rt_mode":1'
-            echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
+            echo "$RENDER_OUT" | grep -q '"mesh_count":27'
+            echo "$RENDER_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
             echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
             MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave10_sunken_mire_metal.png 1280 720 beauty 60 metal --location sunken_mire)"
             echo "$MIRE_OUT"
             echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
             echo "$MIRE_OUT" | grep -q '"render_flags":249759'
-            echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
+            echo "$MIRE_OUT" | grep -q '"mesh_count":27'
+            echo "$MIRE_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
             echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
             CAT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave10_catacombs_metal.png 1280 720 beauty 60 metal --location obsidian_catacombs --seed 2026)"
             echo "$CAT_OUT"
             echo "$CAT_OUT" | grep -q '"biome":"obsidian_catacombs"'
             echo "$CAT_OUT" | grep -q '"render_flags":249759'
-            echo "$CAT_OUT" | grep -q '"rt_blas_count":27'
+            echo "$CAT_OUT" | grep -q '"mesh_count":27'
+            echo "$CAT_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
             echo "$CAT_OUT" | grep -q '"nb_svt_vram_kb":513'
             COMP_OUT="$(./out/pora render out/wave10_competitive_metal.png 1280 720 beauty 60 metal --preset competitive)"
             echo "$COMP_OUT"
@@ -121,19 +124,22 @@ jobs:
             echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
             echo "$RENDER_OUT" | grep -q '"render_flags":249759'
             echo "$RENDER_OUT" | grep -q '"rt_mode":1'
-            echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
+            echo "$RENDER_OUT" | grep -q '"mesh_count":27'
+            echo "$RENDER_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
             echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
             MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave10_sunken_mire_vulkan.png 1280 720 beauty 60 vulkan --location sunken_mire)"
             echo "$MIRE_OUT"
             echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
             echo "$MIRE_OUT" | grep -q '"render_flags":249759'
-            echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
+            echo "$MIRE_OUT" | grep -q '"mesh_count":27'
+            echo "$MIRE_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
             echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
             CAT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora render out/wave10_catacombs_vulkan.png 1280 720 beauty 60 vulkan --location obsidian_catacombs --seed 2026)"
             echo "$CAT_OUT"
             echo "$CAT_OUT" | grep -q '"biome":"obsidian_catacombs"'
             echo "$CAT_OUT" | grep -q '"render_flags":249759'
-            echo "$CAT_OUT" | grep -q '"rt_blas_count":27'
+            echo "$CAT_OUT" | grep -q '"mesh_count":27'
+            echo "$CAT_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
             echo "$CAT_OUT" | grep -q '"nb_svt_vram_kb":513'
             COMP_OUT="$(./out/pora render out/wave10_competitive_vulkan.png 1280 720 beauty 60 vulkan --preset competitive)"
             echo "$COMP_OUT"
@@ -201,19 +207,22 @@ jobs:
           echo "$RENDER_OUT" | grep -q '"location":"ashen_highlands"'
           echo "$RENDER_OUT" | grep -q '"render_flags":249759'
           echo "$RENDER_OUT" | grep -q '"rt_mode":1'
-          echo "$RENDER_OUT" | grep -q '"rt_blas_count":27'
+          echo "$RENDER_OUT" | grep -q '"mesh_count":27'
+          echo "$RENDER_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
           echo "$RENDER_OUT" | grep -q '"nb_svt_vram_kb":513'
           MIRE_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/wave10_sunken_mire_dx12.png 1280 720 beauty 60 dx12 --location sunken_mire)"
           echo "$MIRE_OUT"
           echo "$MIRE_OUT" | grep -q '"biome":"sunken_mire"'
           echo "$MIRE_OUT" | grep -q '"render_flags":249759'
-          echo "$MIRE_OUT" | grep -q '"rt_blas_count":27'
+          echo "$MIRE_OUT" | grep -q '"mesh_count":27'
+          echo "$MIRE_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
           echo "$MIRE_OUT" | grep -q '"nb_svt_vram_kb":513'
           CAT_OUT="$(PORA_RT_POLICY=sw_sdf ./out/pora.exe render out/wave10_catacombs_dx12.png 1280 720 beauty 60 dx12 --location obsidian_catacombs --seed 2026)"
           echo "$CAT_OUT"
           echo "$CAT_OUT" | grep -q '"biome":"obsidian_catacombs"'
           echo "$CAT_OUT" | grep -q '"render_flags":249759'
-          echo "$CAT_OUT" | grep -q '"rt_blas_count":27'
+          echo "$CAT_OUT" | grep -q '"mesh_count":27'
+          echo "$CAT_OUT" | grep -q '"rt_blas_count":0,' # software tracing builds no trees
           echo "$CAT_OUT" | grep -q '"nb_svt_vram_kb":513'
           COMP_OUT="$(./out/pora.exe render out/wave10_competitive_dx12.png 1280 720 beauty 60 dx12 --preset competitive)"
           echo "$COMP_OUT"
