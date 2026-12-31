@@ -439,8 +439,11 @@ static bool make_device(void) {
         ID3D12Debug_Release(layer);
     }
     if (!ok(CreateDXGIFactory1(&IID_IDXGIFactory6, (void **)&g.factory), "starting DXGI")) return false;
+    // For tests: the processor draws although there is a graphics card, as a picture to hold that of the card against
+    const char *warp = getenv("PORA_DX12_WARP");
+    bool by_processor = warp && warp[0] == '1';
     IDXGIAdapter1 *card = NULL;
-    for (uint32_t i = 0; !g.dev && SUCCEEDED(IDXGIFactory6_EnumAdapterByGpuPreference(g.factory, i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, &IID_IDXGIAdapter1, (void **)&card)); i++) {
+    for (uint32_t i = 0; !by_processor && !g.dev && SUCCEEDED(IDXGIFactory6_EnumAdapterByGpuPreference(g.factory, i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, &IID_IDXGIAdapter1, (void **)&card)); i++) {
         DXGI_ADAPTER_DESC1 d;
         IDXGIAdapter1_GetDesc1(card, &d);
         // Windows draws without a graphics card too, but slowly; `device_name` says so
@@ -452,7 +455,7 @@ static bool make_device(void) {
     if (!g.dev && SUCCEEDED(IDXGIFactory6_EnumWarpAdapter(g.factory, &IID_IDXGIAdapter1, (void **)&card))) {
         if (SUCCEEDED(D3D12CreateDevice((IUnknown *)card, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device5, (void **)&g.dev))) {
             g.software = true;
-            snprintf(g.name, sizeof(g.name), "WARP (no graphics card: drawn by the processor)");
+            snprintf(g.name, sizeof(g.name), "WARP (%s: drawn by the processor)", by_processor ? "PORA_DX12_WARP" : "no graphics card");
         }
         IDXGIAdapter1_Release(card);
     }
