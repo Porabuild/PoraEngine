@@ -1044,6 +1044,13 @@ priv fn run_slang_compile_step(
     }
 }
 
+/// Ray tracing shaders exist only for the GPUs `scripts/compile_shaders.sh` builds them for.
+priv fn shader_is_for(path: str, target: str) -> bool {
+    if path.ends_with("rt_hw_query.slang") { return target == "spirv" || target == "hlsl" }
+    if path.ends_with("_traced.slang") { return target == "metal" }
+    true
+}
+
 /// 2. `pora_shader_check`: Compiles & validates `.slang` shaders across SPIR-V 1.6, Metal MSL,
 /// WebGPU WGSL, and DX12 HLSL SM 6.6 and returns structured per-target error/warning JSON.
 pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -1142,10 +1149,7 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
 
         for ti in 0..targets.len() {
             let tgt = targets[ti]
-            // Wave 7 §2.1: Isolated HW RT inline RayQuery shader compiles for Vulkan SPIR-V & DX12 HLSL only.
-            if !explicit_shader && sp.ends_with("rt_hw_query.slang") && tgt != "spirv" && tgt != "hlsl" {
-                continue
-            }
+            if !explicit_shader && !shader_is_for(sp, tgt) { continue }
             let (ok, ms, diag) = run_slang_compile_step(slangc, sp, tgt, entries.view_of(), tmp_dir)
             let errs_j = std.bytes.Bytes.with_capacity(128u64)
             let warns_j = std.bytes.Bytes.with_capacity(128u64)
