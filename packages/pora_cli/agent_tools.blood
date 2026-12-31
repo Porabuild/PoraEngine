@@ -951,98 +951,29 @@ priv fn find_slangc() -> str needs { std.sys.Fs } {
     "slangc"
 }
 
-priv fn run_slang_compile_step(
-    slangc: str,
-    shader_path: str,
-    target: str,
-    entries: [str],
-    out_dir: str,
-) -> (bool, u64, str) needs { std.sys.Process } {
-    let t0 = std.perf.now_ns()
-    if target == "hlsl" {
-        // HLSL compiles one entry point per output file
-        let combined = std.bytes.Bytes.with_capacity(256u64)
-        let all_ok = true
-        for ei in 0..entries.len() {
-            let argv = Vec.with_capacity<str>(14u64)
-            argv.push(slangc.clone())
-            argv.push(shader_path.clone())
-            argv.push("-I")
-            argv.push("shaders")
-            argv.push("-target")
-            argv.push("hlsl")
-            argv.push("-profile")
-            argv.push("sm_6_6")
-            argv.push("-entry")
-            argv.push(entries[ei].clone())
-            argv.push("-o")
-            argv.push(std.path.join(out_dir, "${entries[ei]}.hlsl"))
-            let cmd = std.sys.argv_command(argv)
-            let res = try std.sys.Process.run_status(cmd)
-            match move res {
-                .Err(e) => {
-                    all_ok = false
-                    combined.push_str("error: failed to spawn slangc: $e\n")
-                }
-                .Ok(out) => {
-                    let code = match out.status { .Code { code } => code, .Signal { .. } | .Unknown => 1u8 }
-                    if code != 0u8 { all_ok = false }
-                    if !out.stderr.trim().is_empty() { combined.push_str(out.stderr); combined.push_byte(10u8) }
-                    if !out.stdout.trim().is_empty() { combined.push_str(out.stdout); combined.push_byte(10u8) }
-                }
-            }
+/// The compiler calls that check one shader for one target. HLSL compiles one entry point per call.
+priv fn slang_calls(slangc: str, shader_path: str, target: str, entries: [str], out_dir: str, name: str) -> Vec<Vec<str>> {
+    let calls = Vec.new<Vec<str>>()
+    let per_call = if target == "hlsl" { 1u64 } else { entries.len() }
+    let from = 0u64
+    while from < entries.len() {
+        let argv: Vec<str> = [slangc.clone(), shader_path.clone(), "-I", "shaders", "-target", target.clone()].to_vec()
+        if target == "spirv" {
+            for a in ["-profile", "spirv_1_6", "-emit-spirv-directly", "-fvk-use-entrypoint-name"] { argv.push(a.clone()) }
+            if shader_path.ends_with("rt_hw_query.slang") { argv.push("-capability"); argv.push("spvRayQueryKHR") }
         }
-        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
-        let msg = combined.into_str_lossy()
-        return (all_ok, ms, msg)
+        if target == "hlsl" { argv.push("-profile"); argv.push("sm_6_6") }
+        for i in from..from + per_call { argv.push("-entry"); argv.push(entries[i].clone()) }
+        argv.push("-o")
+        argv.push(std.path.join(out_dir, "${name}_$from.$target"))
+        calls.push(move argv)
+        from += per_call
     }
-
-    let argv = Vec.with_capacity<str>(26u64)
-    argv.push(slangc.clone())
-    argv.push(shader_path.clone())
-    argv.push("-I")
-    argv.push("shaders")
-    argv.push("-target")
-    let ext = if target == "spirv" {
-        argv.push("spirv")
-        argv.push("-profile")
-        argv.push("spirv_1_6")
-        if shader_path.ends_with("rt_hw_query.slang") {
-            argv.push("-capability")
-            argv.push("spvRayQueryKHR")
-        }
-        argv.push("-emit-spirv-directly")
-        argv.push("-fvk-use-entrypoint-name")
-        "spv"
-    } else if target == "metal" {
-        argv.push("metal")
-        "metal"
-    } else if target == "wgsl" {
-        argv.push("wgsl")
-        "wgsl"
-    } else {
-        argv.push(target.clone())
-        target.clone()
-    }
-    for ei in 0..entries.len() {
-        argv.push("-entry")
-        argv.push(entries[ei].clone())
-    }
-    argv.push("-o")
-    argv.push(std.path.join(out_dir, "check_out.$ext"))
-
-    let cmd = std.sys.argv_command(argv)
-    let res = try std.sys.Process.run_status(cmd)
-    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
-    match move res {
-        .Err(e) => (false, ms, "error: failed to spawn slangc: $e")
-        .Ok(out) => {
-            let code = match out.status { .Code { code } => code, .Signal { .. } | .Unknown => 1u8 }
-            let combined = "${out.stderr}\n${out.stdout}"
-            (code == 0u8, ms, combined)
-        }
-    }
+    calls
 }
+
+/// One shader checked for one target: which of all compiler calls belong to it
+struct ShaderCheck { shader: str, target: str, entries: u64, first: u64, count: u64 }
 
 /// Ray tracing shaders exist only for the GPUs `scripts/compile_shaders.sh` builds them for.
 priv fn shader_is_for(path: str, target: str) -> bool {
@@ -1121,6 +1052,8 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
     let total_errors: u32 = 0u32
     let total_warnings: u32 = 0u32
 
+    let checks = Vec.new<ShaderCheck>()
+    let calls = Vec.new<Vec<str>>()
     for si in 0..shaders.len() {
         let sp = shaders[si]
         let txt_opt: Option<str> = try std.sys.Fs.read_text(sp)
@@ -1150,26 +1083,44 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
         for ti in 0..targets.len() {
             let tgt = targets[ti]
             if !explicit_shader && !shader_is_for(sp, tgt) { continue }
-            let (ok, ms, diag) = run_slang_compile_step(slangc, sp, tgt, entries.view_of(), tmp_dir)
-            let errs_j = std.bytes.Bytes.with_capacity(128u64)
-            let warns_j = std.bytes.Bytes.with_capacity(128u64)
-            let ec: u32 = 0u32
-            let wc: u32 = 0u32
-            append_slang_diagnostics(diag, mut errs_j, mut warns_j, mut ec, mut wc)
-            if !ok && ec == 0u32 {
-                errs_j.push_str("{\"file\":\"${pora_args.json_escape(sp)}\",\"line\":0,\"message\":\"${pora_args.json_escape(diag.trim())}\"}")
-                ec = 1u32
-            }
-            let errs_s = errs_j.into_str_lossy()
-            let warns_s = warns_j.into_str_lossy()
-
-            if checked_count > 0u32 { results_buf.push_byte(44u8) }
-            results_buf.push_str("{\"shader\":\"${pora_args.json_escape(sp)}\",\"target\":\"${pora_args.json_escape(tgt)}\",\"entries\":${entries.len()},\"ok\":${if ok { "true" } else { "false" }},\"compile_ms\":$ms,\"errors\":[$errs_s],\"warnings\":[$warns_s]}")
-            checked_count += 1u32
-            if ok { passed_count += 1u32 }
-            total_errors += ec
-            total_warnings += wc
+            let more = slang_calls(slangc, sp, tgt, entries.view_of(), tmp_dir, "check_${checks.len()}")
+            checks.push(ShaderCheck { shader: sp.clone(), target: tgt.clone(), entries: entries.len(), first: calls.len(), count: more.len() })
+            for c in 0..more.len() { calls.push(more[c].clone()) }
         }
+    }
+
+    let ran = match move (try std.sys.run_argvs(calls, 4u64)) {
+        .Ok(r) => move r
+        .Err(e) => return pora_args.err_json("failed to run slangc: $e")
+    }
+    for ci in 0..checks.len() {
+        let c = checks[ci]
+        let ok = true
+        let ms = 0u64
+        let said = std.bytes.Bytes.with_capacity(256u64)
+        for k in c.first..c.first + c.count {
+            if !(ran[k].status is .Code { code } && code == 0u8) { ok = false }
+            ms += ran[k].elapsed_ms
+            said.push_str("${ran[k].stderr}\n${ran[k].stdout}\n")
+        }
+        let diag = said.into_str_lossy()
+        let errs_j = std.bytes.Bytes.with_capacity(128u64)
+        let warns_j = std.bytes.Bytes.with_capacity(128u64)
+        let ec: u32 = 0u32
+        let wc: u32 = 0u32
+        append_slang_diagnostics(diag, mut errs_j, mut warns_j, mut ec, mut wc)
+        if !ok && ec == 0u32 {
+            errs_j.push_str("{\"file\":\"${pora_args.json_escape(c.shader)}\",\"line\":0,\"message\":\"${pora_args.json_escape(diag.trim())}\"}")
+            ec = 1u32
+        }
+        let errs_s = errs_j.into_str_lossy()
+        let warns_s = warns_j.into_str_lossy()
+        if checked_count > 0u32 { results_buf.push_byte(44u8) }
+        results_buf.push_str("{\"shader\":\"${pora_args.json_escape(c.shader)}\",\"target\":\"${pora_args.json_escape(c.target)}\",\"entries\":${c.entries},\"ok\":${if ok { "true" } else { "false" }},\"compile_ms\":$ms,\"errors\":[$errs_s],\"warnings\":[$warns_s]}")
+        checked_count += 1u32
+        if ok { passed_count += 1u32 }
+        total_errors += ec
+        total_warnings += wc
     }
 
     let results_s = results_buf.into_str_lossy()
