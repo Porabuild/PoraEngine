@@ -294,7 +294,7 @@ jobs:
             rays*) node scripts/test_rays.mjs out/new_games "${part#rays }" ;;
             "broken look")
               node scripts/game_pictures.mjs draw out/new_games look
-              node scripts/prove_gates.mjs "(shadow|bounce) on Windows" ;;
+              node scripts/prove_gates.mjs "(shadow|bounce|corner) on Windows" ;;
             "broken window") node scripts/prove_gates.mjs "(key is lost|player|end the game) on Windows" ;;
             broken*) node scripts/prove_gates.mjs "${part#broken }.*on Windows" ;;
           esac

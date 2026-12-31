@@ -343,6 +343,27 @@ verify_spv_caps() {
 }
 verify_spv_caps
 
+# `sky_hash21` and `ns_hash21` are `precise`. A driver that may rearrange them gives cells that share a corner different
+# numbers for it, and noise breaks into facets. Only a real graphics card shows that, the compiled code shows it anywhere:
+# no multiplication by a factor of these hashes (127.1, 311.7, 123.34, 456.21) may be `fast`.
+verify_exact_hashes() {
+  local hlsl code factor='(0x405FC66660000000|0x40737B3340000000|0x405ED5C280000000|0x407C835C20000000)' seen=0
+  for hlsl in $(grep -l -E '(127\.09999|123\.33999)' "$OUT_DIR"/*.hlsl); do
+    code="$("$DXC_BIN" -dumpbin "${hlsl%.hlsl}.dxil")"
+    if grep -q -E "fmul fast .*$factor" <<< "$code"; then
+      echo "FATAL: ${hlsl%.hlsl}.dxil lets the driver rearrange a noise hash; it must stay \`precise\`" >&2
+      exit 1
+    fi
+    if grep -q -E "fmul float .*$factor" <<< "$code"; then seen=$((seen + 1)); fi
+  done
+  if [ "$seen" -lt 3 ]; then
+    echo "FATAL: the noise hashes were found in $seen programs instead of 3 or more; update verify_exact_hashes" >&2
+    exit 1
+  fi
+  echo "  -> noise hashes are exact in $seen programs"
+}
+if [ -n "$DXC_BIN" ]; then verify_exact_hashes; fi
+
 if [ "$HAS_METAL_CLI" -eq 1 ]; then
   echo "  -> offline .metallib binary archives built for all 15 core modules"
 else

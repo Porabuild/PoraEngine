@@ -15,7 +15,9 @@ const SIM = "packages/pora_rpg/rpg_sim.blood";
 // The shaders of the copy are broken, so they are compiled there
 const WINDOWS = process.platform === "win32", EXE = WINDOWS ? ".exe" : "";
 // On Windows plain `bash` may be the one of the Linux subsystem
-const RAYS = [WINDOWS ? "C:\\Program Files\\Git\\bin\\bash.exe" : "bash", "-c", "bash scripts/compile_shaders.sh > /dev/null && node scripts/test_rays.mjs"];
+const BASH = WINDOWS ? "C:\\Program Files\\Git\\bin\\bash.exe" : "bash";
+const SHADERS = [BASH, "-c", "bash scripts/compile_shaders.sh > /dev/null"];
+const RAYS = [BASH, "-c", "bash scripts/compile_shaders.sh > /dev/null && node scripts/test_rays.mjs"];
 // Needs pictures of the healthy build: node scripts/game_pictures.mjs draw out/new_games look
 const LOOK = ["node", "scripts/game_pictures.mjs", "against", path.join(ROOT, "out", "new_games"), "look"];
 const WINDOW = ["node", "scripts/test_window.mjs"];
@@ -321,6 +323,9 @@ const BREAKS = [
   { name: "light does not bounce on Windows", file: `${DX12}game.c`, only: "win32",
     find: "    run(C_BOUNCE, s, f->uniforms, 1u, BOUNCE_TILES, 1u);\n", put: "",
     check: LOOK },
+  { name: "cells disagree about a shared corner on Windows", file: "shaders/arena_pbr.slang", only: "win32",
+    find: "precise float2 q = frac(p * float2(127.1, 311.7));\n    q += dot(q, q + 34.23);\n    precise float h", put: "float2 q = frac(p * float2(127.1, 311.7));\n    q += dot(q, q + 34.23);\n    float h",
+    check: SHADERS },
   { name: "a short press of a key is lost on Windows", file: `${DX12}window.h`, only: "win32",
     find: "w->tapped[key] |= down;", put: "",
     check: WINDOW },
