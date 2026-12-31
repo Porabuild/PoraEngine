@@ -49,7 +49,7 @@ priv fn snapshot_state_box(state_box: u64) -> Option<BoxSnapshot> {
             score: g.score,
             kills: g.kills,
             wave: g.wave,
-            enemies: count_active_arpg_enemies(g.arpg).to_u64(),
+            enemies: pora_rpg.count_active_enemies(g.arpg).to_u64(),
             hero_x: g.hero_x,
             hero_z: g.hero_z,
         }
@@ -63,7 +63,7 @@ priv fn step_module_scripted(m: pora_hot.HotModule, state_box: u64, ticks: u64, 
         let angle = t.to_f32() * 0.055f32
         let (sn, cs) = std.f32.sin_cos(angle)
         let dash = (t % 75u64) == 30u64
-        let next_t = m.step(state_box, 1.0f32 / 60.0f32, cs, sn, dash)
+        let next_t = m.step(state_box, 1.0f32 / 60.0f32, pora_game_survivors.PlayerInput { move_x: cs, move_z: sn, dash })
         if next_t == 0u64 { return 0u64 }
         last_tick = next_t
     }
@@ -118,13 +118,13 @@ pub fn McpHotSession.reload_and_step(
     if rebuild || (s.hot_mod is .None) {
         match build_hot_dylib(s.dylib_path) {
             .Ok(ms) => compile_ms = ms
-            .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Err(err) => return "{\"ok\":false,\"error\":\"${pora_args.json_escape(err)}\"}"
         }
     }
 
     let created_fresh = false
     if s.state_box == 0u64 {
-        let g = pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+        let g = pora_game_survivors.ArenaGame.new(2026u64)
         s.state_box = std.hot.box_new<pora_game_survivors.ArenaGame>(move g)
         created_fresh = true
     }
@@ -144,7 +144,7 @@ pub fn McpHotSession.reload_and_step(
         .None => {
             let loaded = try pora_hot.HotModule.load(s.dylib_path, "pora_hot_step", 1u32)
             match move loaded {
-                .Err(e) => return "{\"ok\":false,\"error\":\"${json_escape(e.message)}\"}"
+                .Err(e) => return "{\"ok\":false,\"error\":\"${pora_args.json_escape(e.message)}\"}"
                 .Ok(m) => {
                     reload_us = (std.perf.now_ns() - t_reload0) / 1000u64
                     gen = m.generation
@@ -158,7 +158,7 @@ pub fn McpHotSession.reload_and_step(
             match r {
                 .Err(e) => {
                     replace_hot_mod(mut s.hot_mod, move .Some(move m))
-                    return "{\"ok\":false,\"error\":\"${json_escape(e.message)}\"}"
+                    return "{\"ok\":false,\"error\":\"${pora_args.json_escape(e.message)}\"}"
                 }
                 .Ok(new_gen) => {
                     reload_us = (std.perf.now_ns() - t_reload0) / 1000u64

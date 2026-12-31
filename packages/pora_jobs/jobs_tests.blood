@@ -638,3 +638,55 @@ test "jobs_pool_clean_shutdown_lifecycle_no_orphan_threads" {
         }
     }
 }
+
+test "wave10_seeded_3biome_terrain_and_ik_bit_exact_vs_pure_blood_serial" {
+    provide { pora_jobs.NativeJobs } {
+        let db = pora_anim.MotionDatabase.build()
+        let hero_cache = pora_jobs.HeroPoseCache.from_db(db)
+        let pool = pora_jobs.JobPool.create(4u32)?
+        defer pool.destroy()
+
+        let seeds: [u64; 3] = [
+            pora_math.W10_DEFAULT_WORLD_SEED,
+            9001u64,
+            0xDEAD_BEEF_CAFE_BABEu64,
+        ]
+        for si in 0u64..3u64 {
+            let ws = seeds[si]
+            let n_actors: u64 = 192u64
+            let rng = pora_math.Rng.new(ws ^ 0xCA7A_0010u64)
+            let actors = Vec.with_capacity<pora_anim.W9ActorAnimInput>(n_actors)
+            for i in 0u64..n_actors {
+                let biome = (i % 3u64).to_u32() // 0=Highlands, 1=Mire, 2=ObsidianCatacombs
+                let wx = rng.range_f32(-220.0f32, 220.0f32)
+                let wz = rng.range_f32(-220.0f32, 220.0f32)
+                let wy = pora_math.terrain_height_seeded(biome, ws, wx, wz)
+                actors.push(pora_anim.W9ActorAnimInput {
+                    world_x: wx, world_y: wy, world_z: wz,
+                    world_yaw: rng.range_f32(-std.f32.PI, std.f32.PI),
+                    aim_yaw: rng.range_f32(-std.f32.PI, std.f32.PI),
+                    speed_mps: rng.range_f32(0.0f32, 8.5f32),
+                    stride_phase: rng.range_f32(0.0f32, 4.0f32),
+                    action_time: rng.range_f32(0.0f32, 1.0f32),
+                    blend_alpha: 1.0f32, recoil_impulse: 0.0f32,
+                    archetype: (i % 5u64).to_u32(),
+                    action_tag: (i % 13u64).to_u32(),
+                    weapon_kind: (i % 4u64).to_u32(),
+                    biome_id: biome,
+                    bone_offset: 0u32,
+                    flags: pora_anim.ACTOR_ANIM_FLAGS_DEFAULT,
+                })
+            }
+            let bone_cap_u32 = pora_anim.assign_w9_actor_bone_offsets(mut actors.slice_mut(0u64, n_actors), (n_actors * 16u64).to_u32())
+            let bone_cap = bone_cap_u32.to_u64()
+            let bones_serial = Vec.filled<pora_rhi.BoneMatGpu>(bone_cap, pora_rhi.BoneMatGpu.identity())
+            let bones_mt = Vec.filled<pora_rhi.BoneMatGpu>(bone_cap, pora_rhi.BoneMatGpu.identity())
+
+            let ev_s = pora_anim.eval_w9_actor_poses_batch_serial_seeded(db, actors.view_of(), ws, mut bones_serial.slice_mut(0u64, bone_cap))
+            let (ev_m, st_m) = pool.parallel_eval_actor_poses_and_ik_seeded(actors.view_of(), hero_cache, ws, mut bones_mt.slice_mut(0u64, bone_cap), 16u32)
+            assert ev_s == n_actors.to_u32() && ev_m == n_actors.to_u32()
+            assert_bone_mats_bit_exact(bones_serial.view_of(), bones_mt.view_of(), bone_cap)
+            assert st_m.output_fnv64 == pora_anim.fnv1a_w9_actor_bones_bits(actors.view_of(), bones_serial.view_of())
+        }
+    }
+}

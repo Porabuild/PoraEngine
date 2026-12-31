@@ -6,24 +6,14 @@
 namespace pora_game_survivors
 
 /// Advances ARPG simulation, Motion Matching, Terrain Foot IK, XPBD Hero Cape, `.ppak` Nanite
-/// world streaming, ragdolls, VFX, and foliage trample while returning `(DebrisStepParams, FoliageStepParams)`
+/// world streaming, debris, ragdolls, VFX, and foliage trample while returning the `FoliageStepParams`
 /// for multi-threaded `JobRuntime.parallel_step_destruction_and_foliage`.
 pub fn ArenaGame.step_gameplay_for_mt(
     mut g: ArenaGame,
     dt: f32,
     input: PlayerInput,
-) -> (pora_physics.DebrisStepParams, pora_physics.FoliageStepParams) {
+) -> pora_physics.FoliageStepParams {
     step_arena_core(mut g, dt, input, false)
-    let debris_p = pora_physics.DebrisStepParams {
-        gravity_y: g.destruction.gravity_y,
-        floor_y: g.destruction.floor_y,
-        arena_half: g.destruction.arena_half,
-        dt,
-        substeps: g.destruction.substeps,
-        lin_damp_rate: 0.35f32,
-        ang_damp_rate: 1.25f32,
-        flags: 0u32,
-    }
     // `trample_radius = 0.0` because `g.foliage.apply_actor_trample(...)` already ran inside `step_arena_core`!
     let foliage_p = pora_physics.FoliageStepParams {
         wind_dir_x: g.foliage.wind.dir_x,
@@ -39,7 +29,7 @@ pub fn ArenaGame.step_gameplay_for_mt(
         trample_radius: 0.0f32,
         trample_strength: 0.0f32,
     }
-    (debris_p, foliage_p)
+    foliage_p
 }
 
 /// Packs all active ARPG Heroes (`16` joints) + active Enemies/Boss (`12` joints) into
@@ -64,8 +54,8 @@ pub fn ArenaGame.pack_mt_actor_anim_inputs(
             world_yaw: h.yaw,
             aim_yaw: h.aim_yaw,
             speed_mps: spd,
-            stride_phase: g.hero_mm[hi].stride_phase,
-            action_time: if h.action_timer > 0.0f32 { h.action_timer } else { t_s },
+            stride_phase: if hi == 0u64 { g.hero_mm[0].stride_phase } else { h.stride_phase },
+            action_time: h.anim_time(t_s),
             blend_alpha: 1.0f32,
             recoil_impulse: 0.0f32,
             archetype: pora_anim.ARCHETYPE_HERO,
@@ -80,7 +70,7 @@ pub fn ArenaGame.pack_mt_actor_anim_inputs(
     for ei in 0u64..48u64 {
         let e = g.arpg.enemies[ei]
         if !e.active { continue }
-        let spd = std.f32.sqrt(e.vx * e.vx + e.vz * e.vz)
+        let spd = e.gait_speed
         out_inputs.push(pora_anim.W9ActorAnimInput {
             world_x: e.x,
             world_y: e.y,
@@ -88,8 +78,8 @@ pub fn ArenaGame.pack_mt_actor_anim_inputs(
             world_yaw: e.yaw,
             aim_yaw: e.yaw,
             speed_mps: spd,
-            stride_phase: (t_s * 1.35f32) + ei.to_f32() * 0.27f32,
-            action_time: if e.action_timer > 0.0f32 { e.action_timer } else { t_s },
+            stride_phase: e.stride_phase() + ei.to_f32() * 0.27f32,
+            action_time: e.anim_time(t_s),
             blend_alpha: 1.0f32,
             recoil_impulse: 0.0f32,
             archetype: pora_anim.ARCHETYPE_ASH_STALKER + e.archetype.to_u32(),
@@ -243,14 +233,14 @@ pub fn ArenaGame.extract_frame_with_mt_batches(
     g.sdf_actors_scratch.clear()
     out_frame_prev_instances.clear()
 
-    // 0. Emit boss molten ground-fissure light at g.lights[0] so strided shading always hits it
+    // 0. The World Boss cracks the ground open
     for ei in 0u64..48u64 {
         let e = g.arpg.enemies[ei]
         if e.active && e.is_boss && g.lights.len() < max_lights {
             g.lights.push(pora_rhi.PointLightGpu {
                 pos_radius: std.simd.f32x4.from_array([e.x, e.y + 0.45f32, e.z, 12.5f32]),
                 color_intensity: std.simd.f32x4.from_array([1.0f32, 0.28f32, 0.04f32, 38.0f32]),
-            })
+            }.cracks_ground())
         }
     }
 
@@ -291,12 +281,12 @@ pub fn ArenaGame.extract_frame_with_mt_batches(
         } else {
             let spd = std.f32.sqrt(h.vx * h.vx + h.vz * h.vz)
             let f_idx = g.mm_db.best_frame_for_action_time(
-                h.action_tag.to_u32(), h.weapon_kind().to_u32(), spd, h.action_timer, g.hero_mm[hi].stride_phase,
+                h.action_tag.to_u32(), h.weapon_kind().to_u32(), spd, h.anim_time(t_s), h.stride_phase,
             )
             g.mm_db.copy_frame_pose(f_idx, mut g.anim_pose_scratch)
             let _ = pora_anim.solve_terrain_foot_ik(
                 g.skels[0], mut g.anim_pose_scratch, bm,
-                h.x, h.z, h.yaw, h.aim_yaw, spd, g.hero_mm[hi].stride_phase,
+                h.x, h.z, h.yaw, h.aim_yaw, spd, h.stride_phase,
             )
             emit_hero_attachments_and_light(mut g, h, g.anim_pose_scratch, hi, t_s, max_inst, max_lights)
         }

@@ -13,24 +13,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { loadPlaywright } from "./playwright.mjs";
+
+// Feature bits every full-quality frame must report. Hardware ray tracing (4096) and later bits are optional.
+const REQUIRED_RENDER_FLAGS = 118687;
+const hasRequiredFlags = (flags) => (flags & REQUIRED_RENDER_FLAGS) === REQUIRED_RENDER_FLAGS;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-
-function loadPlaywright() {
-  const candidates = [
-    process.env.PLAYWRIGHT_PATH,
-    path.join(ROOT, "node_modules/playwright"),
-    "/Users/svecherenko/work/porabuild-website/node_modules/playwright",
-  ].filter(Boolean);
-  const req = createRequire(import.meta.url);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return req(c);
-  }
-  return req("playwright");
-}
 
 function spawnLobbyServer(extraArgs) {
   return new Promise((resolve, reject) => {
@@ -332,11 +323,9 @@ async function main() {
       throw new Error(`Instance count mismatch: native=${nativeStats.instances}, browser=${browserSnap.instanceCount}`);
     }
     const expRtPolicy = process.env.PORA_RT_POLICY || "sw_sdf";
-    const flagsOk = expRtPolicy === "sw_sdf"
-      ? nativeStats.render_flags === 118687
-      : (nativeStats.render_flags === 122783 || nativeStats.render_flags === 118687);
-    if (!flagsOk || nativeStats.rt_blas_count !== 27 || nativeStats.nb_svt_vram_kb !== 513) {
-      throw new Error(`Wave 9 native cross-play metadata gate failed (expected flags=122783/118687, blas=27, nb_svt=513): ${JSON.stringify(nativeStats)}`);
+    const flagsOk = hasRequiredFlags(nativeStats.render_flags) && (expRtPolicy !== "sw_sdf" || (nativeStats.render_flags & 4096) === 0);
+    if (!flagsOk || (nativeStats.pcg_instances_emitted || 0) <= 0 || !(nativeStats.mesh_count > 0) || !(nativeStats.nb_svt_vram_kb > 0)) {
+      throw new Error(`Wave 10 native cross-play metadata gate failed (required feature bits, pcg, blas or nb_svt missing): ${JSON.stringify(nativeStats)}`);
     }
 
     // 5. 1920x1080 Native Metal PNG vs 1920x1080 Browser WebGPU PNG visual parity via `uidiff --profile render-tolerant` (`fg_iou >= 0.99`)

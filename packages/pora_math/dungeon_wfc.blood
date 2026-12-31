@@ -1,0 +1,472 @@
+/// Wave 10 Deterministic 16x16 Bitmask WFC Dungeon Solver (`packages/pora_math/dungeon_wfc.blood`).
+/// 100% Pure Blood (`caps: []`), zero `@derive(Show)`, zero heap allocations inside solver,
+/// WASM32 & VM-fuzz safe. Guarantees a connected Spawn -> Wing -> Boss Sanctum loop on every `u64` seed.
+namespace pora_math
+
+pub const WFC_GRID_DIM: u32 = 16u32
+pub const WFC_CELL_COUNT: u32 = 256u32
+pub const WFC_CELL_SIZE_M: f32 = 32.0f32
+
+// Cardinal doorway bits (-Z = North, +X = East, +Z = South, -X = West).
+pub const WFC_DOOR_N: u8 = 1u8
+pub const WFC_DOOR_E: u8 = 2u8
+pub const WFC_DOOR_S: u8 = 4u8
+pub const WFC_DOOR_W: u8 = 8u8
+
+// Semantic dungeon room types stored per cell.
+pub const WFC_TILE_SOLID: u8 = 0u8
+pub const WFC_TILE_CORRIDOR: u8 = 1u8
+pub const WFC_TILE_CHAMBER: u8 = 2u8
+pub const WFC_TILE_SPAWN: u8 = 3u8
+pub const WFC_TILE_BOSS_SANCTUM: u8 = 4u8
+pub const WFC_TILE_SHRINE_WING: u8 = 5u8
+
+@derive(Eq)
+pub struct DungeonWfcLayout {
+    pub world_seed: u64
+    pub spawn_gx: u8
+    pub spawn_gz: u8
+    pub boss_gx: u8
+    pub boss_gz: u8
+    pub wing_gx: u8
+    pub wing_gz: u8
+    pub door_masks: [u8; 256]
+    pub tile_kinds: [u8; 256]
+    pub open_cell_count: u32
+}
+
+@inline
+@overflow(wrap)
+priv fn wfc_mix64(x_in: u64) -> u64 {
+    let x = x_in + 0x9E37_79B9_7F4A_7C15u64
+    x = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    x = (x ^ (x >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    x ^ (x >> 31u64)
+}
+
+@inline priv fn cell_idx(gx: u32, gz: u32) -> u64 {
+    (gz * WFC_GRID_DIM + gx).to_u64()
+}
+
+@inline priv fn popcount16(v_in: u16) -> u32 {
+    let v = v_in
+    let c = 0u32
+    while v != 0u16 {
+        v = v & (v - 1u16)
+        c += 1u32
+    }
+    c
+}
+
+@overflow(wrap)
+priv fn lowest_bit_mask(domain: u16) -> u16 {
+    domain & (0u16 - domain)
+}
+
+/// Computes deterministic Spawn, Shrine Wing, and Boss Sanctum coordinates inside the 16x16 grid.
+/// Shared 1:1 with `terrain_field.blood` so O(1) heightfield evaluation agrees with WFC layout exactly.
+pub fn wfc_anchor_coords(world_seed: u64) -> (u32, u32, u32, u32, u32, u32) {
+    let h0 = wfc_mix64(world_seed ^ 0xCA7A_C00B_0000_0001u64)
+    let h1 = wfc_mix64(h0)
+    // Keep Spawn centered at (8, 8) == exact world origin (0.0, 0.0) for immediate hero framing.
+    let spawn_gx = 8u32
+    let spawn_gz = 8u32
+    // Place Boss Sanctum 1..2 cells away so the monumental crypt chamber frames near-camp vistas,
+    // varied deterministically per world seed across 8 distinct cardinal/diagonal orientations.
+    let boss_dx: i32 = match (h0 & 3u64) {
+        0u64 => 1i32
+        1u64 => -1i32
+        2u64 => 2i32
+        _ => -2i32
+    }
+    let boss_dz: i32 = match ((h0 >> 4u64) & 3u64) {
+        0u64 => -1i32
+        1u64 => -2i32
+        2u64 => 1i32
+        _ => -1i32
+    }
+    let boss_gx = (spawn_gx.to_i32() + boss_dx).to_u32()
+    let boss_gz = (spawn_gz.to_i32() + boss_dz).to_u32()
+
+    let wing_dx: i32 = if boss_dx > 0i32 { -2i32 - ((h1 & 1u64).to_i32()) } else { 2i32 + ((h1 & 1u64).to_i32()) }
+    let wing_dz: i32 = if boss_dz < 0i32 { 2i32 + (((h1 >> 2u64) & 1u64).to_i32()) } else { -2i32 - (((h1 >> 2u64) & 1u64).to_i32()) }
+    let wing_gx = std.num.clamp(spawn_gx.to_i32() + wing_dx, 2i32, 13i32).to_u32()
+    let wing_gz = std.num.clamp(spawn_gz.to_i32() + wing_dz, 2i32, 13i32).to_u32()
+    (spawn_gx, spawn_gz, boss_gx, boss_gz, wing_gx, wing_gz)
+}
+
+priv fn carve_door(mut doors: [u8; 256], ax: u32, az: u32, bx: u32, bz: u32) {
+    let ai = cell_idx(ax, az)
+    let bi = cell_idx(bx, bz)
+    if bx == ax + 1u32 && bz == az {
+        doors[ai] = doors[ai] | WFC_DOOR_E
+        doors[bi] = doors[bi] | WFC_DOOR_W
+    } else if ax == bx + 1u32 && bz == az {
+        doors[ai] = doors[ai] | WFC_DOOR_W
+        doors[bi] = doors[bi] | WFC_DOOR_E
+    } else if bz == az + 1u32 && bx == ax {
+        doors[ai] = doors[ai] | WFC_DOOR_S
+        doors[bi] = doors[bi] | WFC_DOOR_N
+    } else if az == bz + 1u32 && bx == ax {
+        doors[ai] = doors[ai] | WFC_DOOR_N
+        doors[bi] = doors[bi] | WFC_DOOR_S
+    }
+}
+
+priv fn carve_manhattan_path(
+    mut doors: [u8; 256],
+    mut kinds: [u8; 256],
+    ax: u32,
+    az: u32,
+    bx: u32,
+    bz: u32,
+    x_first: bool,
+) {
+    let cx = ax
+    let cz = az
+    if x_first {
+        while cx != bx {
+            let nx = if cx < bx { cx + 1u32 } else { cx - 1u32 }
+            carve_door(mut doors, cx, cz, nx, cz)
+            if kinds[cell_idx(nx, cz)] == WFC_TILE_SOLID { kinds[cell_idx(nx, cz)] = WFC_TILE_CORRIDOR }
+            cx = nx
+        }
+        while cz != bz {
+            let nz = if cz < bz { cz + 1u32 } else { cz - 1u32 }
+            carve_door(mut doors, cx, cz, cx, nz)
+            if kinds[cell_idx(cx, nz)] == WFC_TILE_SOLID { kinds[cell_idx(cx, nz)] = WFC_TILE_CORRIDOR }
+            cz = nz
+        }
+    } else {
+        while cz != bz {
+            let nz = if cz < bz { cz + 1u32 } else { cz - 1u32 }
+            carve_door(mut doors, cx, cz, cx, nz)
+            if kinds[cell_idx(cx, nz)] == WFC_TILE_SOLID { kinds[cell_idx(cx, nz)] = WFC_TILE_CORRIDOR }
+            cz = nz
+        }
+        while cx != bx {
+            let nx = if cx < bx { cx + 1u32 } else { cx - 1u32 }
+            carve_door(mut doors, cx, cz, nx, cz)
+            if kinds[cell_idx(nx, cz)] == WFC_TILE_SOLID { kinds[cell_idx(nx, cz)] = WFC_TILE_CORRIDOR }
+            cx = nx
+        }
+    }
+}
+
+@inline priv fn open_mask_for_dir(dir_bit: u8) -> u16 {
+    if dir_bit == WFC_DOOR_N { 0xAAAAu16 }
+    else if dir_bit == WFC_DOOR_E { 0xCCCCu16 }
+    else if dir_bit == WFC_DOOR_S { 0xF0F0u16 }
+    else { 0xFF00u16 }
+}
+
+@inline priv fn filter_domain_side(dom: u16, dir_bit: u8, must_open: bool, must_closed: bool) -> u16 {
+    if !must_open && !must_closed { return dom }
+    let om = open_mask_for_dir(dir_bit)
+    let out = if must_open && must_closed {
+        0u16
+    } else if must_open {
+        dom & om
+    } else {
+        dom & (om ^ 0xFFFFu16)
+    }
+    if out == 0u16 { dom } else { out }
+}
+
+@inline priv fn domain_allows_bit(dom: u16, dir_bit: u8) -> (bool, bool) {
+    let om = open_mask_for_dir(dir_bit)
+    ((dom & om) != 0u16, (dom & (om ^ 0xFFFFu16)) != 0u16)
+}
+
+priv fn pick_proto_from_domain(dom: u16, h: u64, prefer_open: bool) -> u8 {
+    let count = 0u32
+    let open_choices: [u8; 16] = [0u8; 16]
+    let any_choices: [u8; 16] = [0u8; 16]
+    let any_n = 0u64
+    let open_n = 0u64
+    for proto in 0u32..16u32 {
+        if (dom & (1u32 << proto).to_u16()) != 0u16 {
+            any_choices[any_n] = proto.to_u8()
+            any_n += 1u64
+            let deg = popcount16((proto & 0xFu32).to_u16())
+            if deg >= 2u32 || (proto == 0u32 && !prefer_open) {
+                open_choices[open_n] = proto.to_u8()
+                open_n += 1u64
+            }
+            count += 1u32
+        }
+    }
+    if count == 0u32 { return 0u8 }
+    if prefer_open && open_n > 0u64 {
+        open_choices[(h % open_n)]
+    } else if any_n > 0u64 {
+        any_choices[(h % any_n)]
+    } else {
+        0u8
+    }
+}
+
+/// Converts grid cell `(gx, gz)` into world-space `(center_x, center_z)` meters (`(8, 8) == (0.0, 0.0)`).
+pub fn wfc_cell_center_xz(gx: u32, gz: u32) -> (f32, f32) {
+    ((gx.to_i32() - 8i32).to_f32() * WFC_CELL_SIZE_M, (gz.to_i32() - 8i32).to_f32() * WFC_CELL_SIZE_M)
+}
+
+/// Converts world-space `(x, z)` meters into clamped grid cell `(gx, gz)` (`(0.0, 0.0) == (8, 8)`).
+pub fn wfc_world_to_cell(x: f32, z: f32) -> (u32, u32) {
+    let gx = std.num.clamp(std.f32.round(x / WFC_CELL_SIZE_M).to_i32() + 8i32, 0i32, (WFC_GRID_DIM - 1u32).to_i32()).to_u32()
+    let gz = std.num.clamp(std.f32.round(z / WFC_CELL_SIZE_M).to_i32() + 8i32, 0i32, (WFC_GRID_DIM - 1u32).to_i32()).to_u32()
+    (gx, gz)
+}
+
+/// Generates a 100% deterministic 16x16 Obsidian Catacombs dungeon layout via bitmask WFC
+/// constraint propagation over a guaranteed connected Spawn -> Wing -> Boss Sanctum loop.
+pub fn DungeonWfcLayout.generate(world_seed: u64) -> DungeonWfcLayout {
+    let seed = if world_seed == 0u64 { 2026u64 } else { world_seed }
+    let (sx, sz, bx, bz, wx, wz) = wfc_anchor_coords(seed)
+    let doors: [u8; 256] = [0u8; 256]
+    let kinds: [u8; 256] = [0u8; 256]
+
+    // 1. Stamp guaranteed backbone loop: Spawn -> Wing -> Boss Sanctum & Spawn -> Boss Sanctum
+    kinds[cell_idx(sx, sz)] = WFC_TILE_SPAWN
+    kinds[cell_idx(bx, bz)] = WFC_TILE_BOSS_SANCTUM
+    kinds[cell_idx(wx, wz)] = WFC_TILE_SHRINE_WING
+    carve_manhattan_path(mut doors, mut kinds, sx, sz, wx, wz, (seed & 1u64) == 0u64)
+    carve_manhattan_path(mut doors, mut kinds, wx, wz, bx, bz, (seed & 2u64) == 0u64)
+    carve_manhattan_path(mut doors, mut kinds, sx, sz, bx, bz, (seed & 1u64) != 0u64)
+
+    // 2. Initialize 16-prototype WFC bitmask domains; border edges must stay closed.
+    let domains: [u16; 256] = [0xFFFFu16; 256]
+    let locked: [bool; 256] = [false; 256]
+    for gz in 0u32..WFC_GRID_DIM {
+        for gx in 0u32..WFC_GRID_DIM {
+            let idx = cell_idx(gx, gz)
+            let d = domains[idx]
+            if gz == 0u32 { d = filter_domain_side(d, WFC_DOOR_N, false, true) }
+            if gz == WFC_GRID_DIM - 1u32 { d = filter_domain_side(d, WFC_DOOR_S, false, true) }
+            if gx == 0u32 { d = filter_domain_side(d, WFC_DOOR_W, false, true) }
+            if gx == WFC_GRID_DIM - 1u32 { d = filter_domain_side(d, WFC_DOOR_E, false, true) }
+            if kinds[idx] != WFC_TILE_SOLID {
+                // Constrain backbone rooms to include all carved doors (exact subset).
+                let req = doors[idx]
+                let nd: u16 = 0u16
+                for proto in 0u32..16u32 {
+                    if (proto.to_u8() & req) == req {
+                        let bit = (1u32 << proto).to_u16()
+                        if (d & bit) != 0u16 { nd = nd | bit }
+                    }
+                }
+                d = if nd != 0u16 { nd } else { (1u32 << req.to_u32()).to_u16() }
+                // Collapse backbone directly to its required mask plus optional side vaults inside basin.
+                let proto = if gx >= 3u32 && gx <= 12u32 && gz >= 3u32 && gz <= 12u32 {
+                    let h = wfc_mix64(seed ^ idx)
+                    pick_proto_from_domain(d, h, true) & (req | ((h >> 8u64).to_u8() & 0x0Fu8))
+                } else {
+                    req
+                }
+                let final_p = proto | req
+                domains[idx] = (1u32 << final_p.to_u32()).to_u16()
+                locked[idx] = true
+            } else if gx < 2u32 || gx > 13u32 || gz < 2u32 || gz > 13u32 {
+                domains[idx] = 1u16 // Solid obsidian outer rim rock
+                locked[idx] = true
+            } else {
+                domains[idx] = d
+            }
+        }
+    }
+
+    // 3. Incremental AC-3 constraint propagation queue (bounded fixed array, 0 heap allocs).
+    // Seed queue ONCE with initially locked cells; each subsequent wave enqueues only `best_ci`.
+    let q_cells: [u16; 512] = [0u16; 512]
+    let init_q_head = 0u64
+    let init_q_tail = 0u64
+    for ci in 0u32..256u32 {
+        if locked[ci.to_u64()] && init_q_tail < 512u64 {
+            q_cells[init_q_tail] = ci.to_u16()
+            init_q_tail += 1u64
+        }
+    }
+    let last_collapsed: u32 = 999u32
+    for iter in 0u32..256u32 {
+        let q_head = 0u64
+        let q_tail = 0u64
+        if iter == 0u32 {
+            q_head = init_q_head
+            q_tail = init_q_tail
+        } else if last_collapsed < 256u32 {
+            q_cells[0] = last_collapsed.to_u16()
+            q_tail = 1u64
+        }
+        while q_head < q_tail {
+            let cur = q_cells[q_head & 511u64].to_u32()
+            q_head += 1u64
+            let cx = cur & 15u32
+            let cz = cur >> 4u32
+            let cdom = domains[cur.to_u64()]
+            // 4 cardinal neighbors: (dx, dz, my_bit, opp_bit)
+            for dir in 0u32..4u32 {
+                let (nx_i, nz_i, my_bit, opp_bit) = if dir == 0u32 {
+                    (cx.to_i32(), cz.to_i32() - 1i32, WFC_DOOR_N, WFC_DOOR_S)
+                } else if dir == 1u32 {
+                    (cx.to_i32() + 1i32, cz.to_i32(), WFC_DOOR_E, WFC_DOOR_W)
+                } else if dir == 2u32 {
+                    (cx.to_i32(), cz.to_i32() + 1i32, WFC_DOOR_S, WFC_DOOR_N)
+                } else {
+                    (cx.to_i32() - 1i32, cz.to_i32(), WFC_DOOR_W, WFC_DOOR_E)
+                }
+                if nx_i < 0i32 || nx_i >= 16i32 || nz_i < 0i32 || nz_i >= 16i32 { continue }
+                let ni = cell_idx(nx_i.to_u32(), nz_i.to_u32())
+                let (can_open, can_close) = domain_allows_bit(cdom, my_bit)
+                let nd = filter_domain_side(domains[ni], opp_bit, can_open && !can_close, can_close && !can_open)
+                if nd != domains[ni] && !locked[ni] {
+                    domains[ni] = nd
+                    if q_tail - q_head < 512u64 {
+                        q_cells[q_tail & 511u64] = ni.to_u16()
+                        q_tail += 1u64
+                    }
+                }
+            }
+        }
+
+        // Minimum-entropy cell selection with deterministic seed hash tie-breaker.
+        let best_ci = 999u32
+        let best_ent = 99u32
+        let best_h = std.u64.MAX
+        for ci in 0u32..256u32 {
+            let idx = ci.to_u64()
+            if locked[idx] { continue }
+            let ent = popcount16(domains[idx])
+            let h = wfc_mix64(seed ^ (ci.to_u64() * 131u64 + iter.to_u64()))
+            if ent < best_ent || (ent == best_ent && h < best_h) {
+                best_ent = ent
+                best_h = h
+                best_ci = ci
+            }
+        }
+        if best_ci >= 256u32 { break }
+        let bidx = best_ci.to_u64()
+        let gx = best_ci & 15u32
+        let gz = best_ci >> 4u32
+        let near_core = gx >= 4u32 && gx <= 11u32 && gz >= 4u32 && gz <= 11u32
+        let chosen = pick_proto_from_domain(domains[bidx], best_h, near_core)
+        domains[bidx] = (1u32 << chosen.to_u32()).to_u16()
+        locked[bidx] = true
+        last_collapsed = best_ci
+    }
+
+    // 4. Finalize symmetric doorway masks & semantic tile kinds.
+    let open_count = 0u32
+    for gz in 0u32..WFC_GRID_DIM {
+        for gx in 0u32..WFC_GRID_DIM {
+            let idx = cell_idx(gx, gz)
+            let d = lowest_bit_mask(domains[idx])
+            let proto = 0u8
+            for p in 0u32..16u32 {
+                if (d & (1u32 << p).to_u16()) != 0u16 { proto = p.to_u8(); break }
+            }
+            doors[idx] = doors[idx] | proto
+        }
+    }
+    // Symmetrize opposite door bits bidirectionally and mask border exits so every doorway matches 1:1.
+    for gz in 0u32..WFC_GRID_DIM {
+        for gx in 0u32..WFC_GRID_DIM {
+            let idx = cell_idx(gx, gz)
+            let m = doors[idx] & 0x0Fu8
+            if gz == 0u32 { m = m & (WFC_DOOR_N ^ 0xFFu8) }
+            if gz == WFC_GRID_DIM - 1u32 { m = m & (WFC_DOOR_S ^ 0xFFu8) }
+            if gx == 0u32 { m = m & (WFC_DOOR_W ^ 0xFFu8) }
+            if gx == WFC_GRID_DIM - 1u32 { m = m & (WFC_DOOR_E ^ 0xFFu8) }
+            doors[idx] = m
+        }
+    }
+    for gz in 0u32..WFC_GRID_DIM {
+        for gx in 0u32..WFC_GRID_DIM {
+            let idx = cell_idx(gx, gz)
+            let m = doors[idx]
+            if gx + 1u32 < WFC_GRID_DIM && ((m & WFC_DOOR_E) != 0u8) {
+                doors[cell_idx(gx + 1u32, gz)] = doors[cell_idx(gx + 1u32, gz)] | WFC_DOOR_W
+            }
+            if gx > 0u32 && ((m & WFC_DOOR_W) != 0u8) {
+                doors[cell_idx(gx - 1u32, gz)] = doors[cell_idx(gx - 1u32, gz)] | WFC_DOOR_E
+            }
+            if gz + 1u32 < WFC_GRID_DIM && ((m & WFC_DOOR_S) != 0u8) {
+                doors[cell_idx(gx, gz + 1u32)] = doors[cell_idx(gx, gz + 1u32)] | WFC_DOOR_N
+            }
+            if gz > 0u32 && ((m & WFC_DOOR_N) != 0u8) {
+                doors[cell_idx(gx, gz - 1u32)] = doors[cell_idx(gx, gz - 1u32)] | WFC_DOOR_S
+            }
+        }
+    }
+    for gz in 0u32..WFC_GRID_DIM {
+        for gx in 0u32..WFC_GRID_DIM {
+            let idx = cell_idx(gx, gz)
+            if kinds[idx] == WFC_TILE_SOLID && doors[idx] != 0u8 {
+                let deg = popcount16((doors[idx] & 0xFu8).to_u16())
+                kinds[idx] = if deg >= 3u32 { WFC_TILE_CHAMBER } else { WFC_TILE_CORRIDOR }
+            }
+            if kinds[idx] != WFC_TILE_SOLID { open_count += 1u32 }
+        }
+    }
+
+    DungeonWfcLayout {
+        world_seed: seed,
+        spawn_gx: sx.to_u8(),
+        spawn_gz: sz.to_u8(),
+        boss_gx: bx.to_u8(),
+        boss_gz: bz.to_u8(),
+        wing_gx: wx.to_u8(),
+        wing_gz: wz.to_u8(),
+        door_masks: doors,
+        tile_kinds: kinds,
+        open_cell_count: open_count,
+    }
+}
+
+/// BFS connectivity verifier guaranteeing Spawn reaches BOTH Shrine Wing and Boss Sanctum.
+pub fn DungeonWfcLayout.is_connected(lay: DungeonWfcLayout) -> bool {
+    let seen: [bool; 256] = [false; 256]
+    let queue: [u16; 256] = [0u16; 256]
+    let start = cell_idx(lay.spawn_gx.to_u32(), lay.spawn_gz.to_u32())
+    seen[start] = true
+    queue[0] = start.to_u16()
+    let head = 0u64
+    let tail = 1u64
+    while head < tail {
+        let cur = queue[head].to_u32()
+        head += 1u64
+        let cx = cur & 15u32
+        let cz = cur >> 4u32
+        let dm = lay.door_masks[cur.to_u64()]
+        if ((dm & WFC_DOOR_N) != 0u8) && cz > 0u32 {
+            let ni = cell_idx(cx, cz - 1u32)
+            if !seen[ni] { seen[ni] = true; queue[tail] = ni.to_u16(); tail += 1u64 }
+        }
+        if ((dm & WFC_DOOR_E) != 0u8) && cx + 1u32 < WFC_GRID_DIM {
+            let ni = cell_idx(cx + 1u32, cz)
+            if !seen[ni] { seen[ni] = true; queue[tail] = ni.to_u16(); tail += 1u64 }
+        }
+        if ((dm & WFC_DOOR_S) != 0u8) && cz + 1u32 < WFC_GRID_DIM {
+            let ni = cell_idx(cx, cz + 1u32)
+            if !seen[ni] { seen[ni] = true; queue[tail] = ni.to_u16(); tail += 1u64 }
+        }
+        if ((dm & WFC_DOOR_W) != 0u8) && cx > 0u32 {
+            let ni = cell_idx(cx - 1u32, cz)
+            if !seen[ni] { seen[ni] = true; queue[tail] = ni.to_u16(); tail += 1u64 }
+        }
+    }
+    let boss_i = cell_idx(lay.boss_gx.to_u32(), lay.boss_gz.to_u32())
+    let wing_i = cell_idx(lay.wing_gx.to_u32(), lay.wing_gz.to_u32())
+    seen[boss_i] && seen[wing_i]
+}
+
+/// Returns a deterministic 64-bit FNV-1a signature of the generated WFC layout.
+@overflow(wrap)
+pub fn DungeonWfcLayout.signature_u64(lay: DungeonWfcLayout) -> u64 {
+    let h = 0xCBF2_9CE4_8422_2325u64
+    h = (h ^ lay.world_seed) * 0x0000_0100_0000_01B3u64
+    for i in 0u64..256u64 {
+        let v = lay.door_masks[i].to_u64() | (lay.tile_kinds[i].to_u64() << 8u64)
+        h = (h ^ v) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}

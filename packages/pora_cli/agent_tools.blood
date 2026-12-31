@@ -37,6 +37,7 @@ pub struct UnifiedRenderTelemetry {
     pub nanite_tris_drawn: u32
     pub nb_svt_vram_kb: u32
     pub mt_worker_threads: u32
+    pub pcg_instances_emitted: u32
 }
 
 pub fn UnifiedRenderTelemetry.zeroed(width: u32, height: u32) -> UnifiedRenderTelemetry {
@@ -53,7 +54,7 @@ pub fn UnifiedRenderTelemetry.zeroed(width: u32, height: u32) -> UnifiedRenderTe
         pass_rt_us: 0u32, rt_mode: 0u32, rt_blas_count: 0u32, rt_tlas_instances: 0u32,
         pass_nanite_sw_us: 0u32, pass_nanite_hw_us: 0u32, pass_tsr_us: 0u32,
         nanite_sw_clusters: 0u32, nanite_hw_clusters: 0u32, nanite_tris_drawn: 0u32,
-        nb_svt_vram_kb: 0u32, mt_worker_threads: 0u32,
+        nb_svt_vram_kb: 0u32, mt_worker_threads: 0u32, pcg_instances_emitted: 0u32,
     }
 }
 
@@ -74,6 +75,7 @@ pub fn telemetry_from_metal(st: pora_metal.RenderStats) -> UnifiedRenderTelemetr
         pass_tsr_us: st.pass_tsr_us, nanite_sw_clusters: st.nanite_sw_clusters,
         nanite_hw_clusters: st.nanite_hw_clusters, nanite_tris_drawn: st.nanite_tris_drawn,
         nb_svt_vram_kb: st.nb_svt_vram_kb, mt_worker_threads: st.mt_worker_threads,
+        pcg_instances_emitted: st.pcg_instances_emitted,
     }
 }
 
@@ -94,6 +96,7 @@ pub fn telemetry_from_vulkan(st: pora_vulkan.VulkanRenderStats) -> UnifiedRender
         pass_tsr_us: st.pass_tsr_us, nanite_sw_clusters: st.nanite_sw_clusters,
         nanite_hw_clusters: st.nanite_hw_clusters, nanite_tris_drawn: st.nanite_tris_drawn,
         nb_svt_vram_kb: st.nb_svt_vram_kb, mt_worker_threads: st.mt_worker_threads,
+        pcg_instances_emitted: st.pcg_instances_emitted,
     }
 }
 
@@ -114,6 +117,7 @@ pub fn telemetry_from_dx12(st: pora_dx12.Dx12RenderStats) -> UnifiedRenderTeleme
         pass_tsr_us: st.pass_tsr_us, nanite_sw_clusters: st.nanite_sw_clusters,
         nanite_hw_clusters: st.nanite_hw_clusters, nanite_tris_drawn: st.nanite_tris_drawn,
         nb_svt_vram_kb: st.nb_svt_vram_kb, mt_worker_threads: st.mt_worker_threads,
+        pcg_instances_emitted: st.pcg_instances_emitted,
     }
 }
 
@@ -152,20 +156,12 @@ pub fn parse_diag_mode_any(s: str) -> pora_rhi.DiagnosticMode {
     pora_rhi.DiagnosticMode.from_name(t)
 }
 
-/// Counts live active enemies/bosses in Wave 9 `CoopArpgState`.
-pub fn count_active_arpg_enemies(s: pora_rpg.CoopArpgState) -> u32 {
-    let cnt: u32 = 0u32
-    for i in 0u64..48u64 {
-        if s.enemies[i].active { cnt += 1u32 }
-    }
-    cnt
-}
-
 /// Uploads unified `GpuMeshPool`, Wave 9 `CombatVfxSystem` particle emitters, `SkinWeightGpu` (`t11`),
 /// live `BoneMatGpu` palettes (`t12`), deterministic `SdfOccluderGpu` (`t3`), Nanite Cluster DAG, and
 /// single-source 16-material `513 KiB` `g.nb_svt` atlas (`blocks_w=256, blocks_h=128`) to Metal.
 /// Returns bitmask: 1=mesh pool, 8=particles, 16=skin weights, 32=bones, 64=SDFs, 128=Nanite DAG, 256=NB-SVT atlas.
 pub fn sync_gpu_assets_metal(g: pora_game_survivors.ArenaGame, upload_static: bool) -> u32 needs { pora_metal.NativeMetal } {
+    pora_metal.set_world_seed(g.arpg.world_seed)
     let mesh_ok: u32 = try {
         pora_metal.upload_mesh_pool(g.catalog.pool)?
         1u32
@@ -263,6 +259,7 @@ pub fn sync_prev_instances_metal(prev_instances: [pora_rhi.NanitePrevInstanceGpu
 }
 
 pub fn sync_gpu_assets_vulkan(g: pora_game_survivors.ArenaGame, upload_static: bool) -> u32 needs { pora_vulkan.NativeVulkan } {
+    pora_vulkan.set_world_seed(g.arpg.world_seed)
     let mesh_ok: u32 = try {
         pora_vulkan.upload_mesh_pool(g.catalog.pool)?
         1u32
@@ -360,6 +357,7 @@ pub fn sync_prev_instances_vulkan(prev_instances: [pora_rhi.NanitePrevInstanceGp
 }
 
 pub fn sync_gpu_assets_dx12(g: pora_game_survivors.ArenaGame, upload_static: bool) -> u32 needs { pora_dx12.NativeDx12 } {
+    pora_dx12.set_world_seed(g.arpg.world_seed)
     let mesh_ok: u32 = try {
         pora_dx12.upload_mesh_pool(g.catalog.pool)?
         1u32
@@ -456,8 +454,119 @@ pub fn sync_prev_instances_dx12(prev_instances: [pora_rhi.NanitePrevInstanceGpu]
     }
 }
 
-/// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend),
-/// supporting selective static asset uploads and non-destructive `prev_instances` updates for TSR.
+/// Names the assets this frame needs whose upload bit is absent from `synced` ("" when every upload landed).
+priv fn missing_gpu_assets(g: pora_game_survivors.ArenaGame, upload_static: bool, synced: u32) -> str {
+    let pool = g.catalog.pool
+    let checks: [(u32, bool, str); 7] = [
+        (1u32, true, "mesh pool"),
+        (8u32, true, "particle emitters"),
+        (16u32, upload_static && pool.skin_weights.len() > 0u64, "skin weights"),
+        (32u32, true, "bone palettes"),
+        (64u32, g.sdf_occluder_count > 0u32, "SDF occluders"),
+        (128u32, upload_static && pool.nanite_clusters.len() > 0u64 && pool.nanite_packed_tris.len() > 0u64, "Nanite DAG"),
+        (256u32, upload_static && g.nb_svt.blocks.len() > 0u64, "NB-SVT atlas"),
+    ]
+    let out = ""
+    for i in 0..7u64 {
+        let (bit, needed, label) = checks[i]
+        if needed && (synced & bit) == 0u32 {
+            out = if out == "" { label.clone() } else { "$out, $label" }
+        }
+    }
+    out
+}
+
+/// One line that says which backend failed and why; `detail` carries the native reason (e.g. the missing shader file).
+priv fn gpu_failure_text(backend: str, what: str, detail: str) -> str {
+    if detail == "" { "$backend render failed: $what" } else { "$backend render failed: $detail" }
+}
+
+priv fn render_frame_metal(
+    g: pora_game_survivors.ArenaGame,
+    width: u32,
+    height: u32,
+    out_path: str,
+    upload_static: bool,
+    prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+) -> Result<BackendRenderResult, str> needs { pora_metal.NativeMetal } {
+    let missing = missing_gpu_assets(g, upload_static, sync_gpu_assets_metal(g, upload_static))
+    if missing != "" {
+        return .Err(gpu_failure_text("metal", "upload failed for $missing", pora_metal.last_error()))
+    }
+    if prev_instances.len() > 0u64 && !sync_prev_instances_metal(prev_instances) {
+        return .Err(gpu_failure_text("metal", "upload failed for previous-frame instances", pora_metal.last_error()))
+    }
+    match (try pora_metal.render_frame_png(
+        g.uniforms, g.instances.view_of(), g.lights.view_of(),
+        width, height, out_path,
+    )) {
+        .Ok(st) => .Ok(BackendRenderResult {
+            backend: "metal",
+            gpu: pora_metal.gpu_device_name(),
+            stats: telemetry_from_metal(st),
+        })
+        .Err(err) => .Err(gpu_failure_text("metal", "$err", pora_metal.last_error()))
+    }
+}
+
+priv fn render_frame_vulkan(
+    g: pora_game_survivors.ArenaGame,
+    width: u32,
+    height: u32,
+    out_path: str,
+    upload_static: bool,
+    prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+) -> Result<BackendRenderResult, str> needs { pora_vulkan.NativeVulkan } {
+    let missing = missing_gpu_assets(g, upload_static, sync_gpu_assets_vulkan(g, upload_static))
+    if missing != "" {
+        return .Err(gpu_failure_text("vulkan", "upload failed for $missing", pora_vulkan.last_error()))
+    }
+    if prev_instances.len() > 0u64 && !sync_prev_instances_vulkan(prev_instances) {
+        return .Err(gpu_failure_text("vulkan", "upload failed for previous-frame instances", pora_vulkan.last_error()))
+    }
+    match (try pora_vulkan.render_frame_png(
+        g.uniforms, g.instances.view_of(), g.lights.view_of(),
+        width, height, "out/shaders/arena_pbr.spv", out_path,
+    )) {
+        .Ok(st) => .Ok(BackendRenderResult {
+            backend: "vulkan",
+            gpu: pora_vulkan.gpu_device_name(),
+            stats: telemetry_from_vulkan(st),
+        })
+        .Err(err) => .Err(gpu_failure_text("vulkan", "$err", pora_vulkan.last_error()))
+    }
+}
+
+priv fn render_frame_dx12(
+    g: pora_game_survivors.ArenaGame,
+    width: u32,
+    height: u32,
+    out_path: str,
+    upload_static: bool,
+    prev_instances: [pora_rhi.NanitePrevInstanceGpu],
+) -> Result<BackendRenderResult, str> needs { pora_dx12.NativeDx12 } {
+    let missing = missing_gpu_assets(g, upload_static, sync_gpu_assets_dx12(g, upload_static))
+    if missing != "" {
+        return .Err(gpu_failure_text("dx12", "upload failed for $missing", pora_dx12.last_error()))
+    }
+    if prev_instances.len() > 0u64 && !sync_prev_instances_dx12(prev_instances) {
+        return .Err(gpu_failure_text("dx12", "upload failed for previous-frame instances", pora_dx12.last_error()))
+    }
+    match (try pora_dx12.render_frame_png(
+        g.uniforms, g.instances.view_of(), g.lights.view_of(),
+        width, height, "out/shaders", out_path,
+    )) {
+        .Ok(st) => .Ok(BackendRenderResult {
+            backend: "dx12",
+            gpu: pora_dx12.gpu_device_name(),
+            stats: telemetry_from_dx12(st),
+        })
+        .Err(err) => .Err(gpu_failure_text("dx12", "$err", pora_dx12.last_error()))
+    }
+}
+
+/// Renders one extracted `ArenaGame` frame on `backend`. `auto` (or "") tries Metal, Vulkan, then DX12 and, when all
+/// fail, reports every reason. A missing shader or a failed upload is an error, never a thinner picture.
 pub fn render_extracted_frame_ex(
     g: pora_game_survivors.ArenaGame,
     width: u32,
@@ -467,92 +576,27 @@ pub fn render_extracted_frame_ex(
     upload_static: bool,
     prev_instances: [pora_rhi.NanitePrevInstanceGpu],
 ) -> Result<BackendRenderResult, str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
-    if backend == "vulkan" {
-        let dev = pora_vulkan.gpu_device_name()
-        let _ = sync_gpu_assets_vulkan(g, upload_static)
-        if prev_instances.len() > 0u64 { let _ = sync_prev_instances_vulkan(prev_instances) }
-        let r = try pora_vulkan.render_frame_png(
-            g.uniforms, g.instances.view_of(), g.lights.view_of(),
-            width, height, "out/shaders/arena_pbr.spv", out_path,
-        )
-        return match r {
-            .Ok(st) => .Ok(BackendRenderResult {
-                backend: "vulkan",
-                gpu: dev,
-                stats: telemetry_from_vulkan(st),
-            })
-            .Err(err) => .Err("vulkan render failed: $err")
-        }
+    let range_err = g.catalog.pool.nanite_range_error()
+    if range_err != "" { return .Err(range_err) }
+    if backend == "metal" { return render_frame_metal(g, width, height, out_path, upload_static, prev_instances) }
+    if backend == "vulkan" { return render_frame_vulkan(g, width, height, out_path, upload_static, prev_instances) }
+    if backend == "dx12" { return render_frame_dx12(g, width, height, out_path, upload_static, prev_instances) }
+    if backend != "auto" && backend != "" {
+        return .Err("unknown backend '$backend' (valid: auto, metal, vulkan, dx12)")
     }
-    if backend == "dx12" {
-        let dev = pora_dx12.gpu_device_name()
-        let _ = sync_gpu_assets_dx12(g, upload_static)
-        if prev_instances.len() > 0u64 { let _ = sync_prev_instances_dx12(prev_instances) }
-        let r = try pora_dx12.render_frame_png(
-            g.uniforms, g.instances.view_of(), g.lights.view_of(),
-            width, height, "out/shaders", out_path,
-        )
-        return match r {
-            .Ok(st) => .Ok(BackendRenderResult {
-                backend: "dx12",
-                gpu: dev,
-                stats: telemetry_from_dx12(st),
-            })
-            .Err(err) => .Err("dx12 render failed: $err")
-        }
+    let em = match render_frame_metal(g, width, height, out_path, upload_static, prev_instances) {
+        .Ok(r) => return .Ok(r)
+        .Err(e) => e
     }
-
-    // Default ("auto" or "metal"): Metal -> Vulkan -> DX12
-    let dev_m = pora_metal.gpu_device_name()
-    let _ = sync_gpu_assets_metal(g, upload_static)
-    if prev_instances.len() > 0u64 { let _ = sync_prev_instances_metal(prev_instances) }
-    let r_m = try pora_metal.render_frame_png(
-        g.uniforms, g.instances.view_of(), g.lights.view_of(),
-        width, height, out_path,
-    )
-    match r_m {
-        .Ok(st) => .Ok(BackendRenderResult {
-            backend: "metal",
-            gpu: dev_m,
-            stats: telemetry_from_metal(st),
-        })
-        .Err(err) => {
-            if backend == "metal" {
-                return .Err("metal render failed: $err")
-            }
-            let dev_v = pora_vulkan.gpu_device_name()
-            let _ = sync_gpu_assets_vulkan(g, upload_static)
-            if prev_instances.len() > 0u64 { let _ = sync_prev_instances_vulkan(prev_instances) }
-            let r_v = try pora_vulkan.render_frame_png(
-                g.uniforms, g.instances.view_of(), g.lights.view_of(),
-                width, height, "out/shaders/arena_pbr.spv", out_path,
-            )
-            match r_v {
-                .Ok(st) => .Ok(BackendRenderResult {
-                    backend: "vulkan",
-                    gpu: dev_v,
-                    stats: telemetry_from_vulkan(st),
-                })
-                .Err(_) => {
-                    let dev_d = pora_dx12.gpu_device_name()
-                    let _ = sync_gpu_assets_dx12(g, upload_static)
-                    if prev_instances.len() > 0u64 { let _ = sync_prev_instances_dx12(prev_instances) }
-                    let r_d = try pora_dx12.render_frame_png(
-                        g.uniforms, g.instances.view_of(), g.lights.view_of(),
-                        width, height, "out/shaders", out_path,
-                    )
-                    match r_d {
-                        .Ok(st) => .Ok(BackendRenderResult {
-                            backend: "dx12",
-                            gpu: dev_d,
-                            stats: telemetry_from_dx12(st),
-                        })
-                        .Err(ed) => .Err("no GPU backend available (dx12: $ed)")
-                    }
-                }
-            }
-        }
+    let ev = match render_frame_vulkan(g, width, height, out_path, upload_static, prev_instances) {
+        .Ok(r) => return .Ok(r)
+        .Err(e) => e
     }
+    let ed = match render_frame_dx12(g, width, height, out_path, upload_static, prev_instances) {
+        .Ok(r) => return .Ok(r)
+        .Err(e) => e
+    }
+    .Err("no GPU backend rendered the frame: $em; $ev; $ed")
 }
 
 /// Renders one extracted `ArenaGame` frame via Metal -> Vulkan -> DX12 (or explicit backend).
@@ -616,23 +660,55 @@ pub fn run_perf_report_json_v7(
     biome: pora_scene.BiomeKind,
     quality: pora_scene.RenderQualityPreset,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs, std.sys.Fs } {
-    let frames = std.num.clamp(frames_in, 1u64, 30u64)
-    let w = if width == 0u32 { 1920u32 } else { width }
-    let h = if height == 0u32 { 1080u32 } else { height }
-    let mode = parse_diag_mode_any(mode_name)
+    run_perf_report_json_v10(frames_in, width, height, mode_name, backend, biome, quality, 2026u64, "", pora_rpg.WEAPON_GREATSWORD)
+}
+
+/// Most frames one perf report samples; more is an error, never a silent cut.
+pub const PERF_MAX_FRAMES: u64 = 1000u64
+
+pub fn run_perf_report_json_v10(
+    frames_in: u64,
+    width: u32,
+    height: u32,
+    mode_name: str,
+    backend: str,
+    biome: pora_scene.BiomeKind,
+    quality: pora_scene.RenderQualityPreset,
+    world_seed: u64,
+    asset_pack: str,
+    weapon_kind: u8,
+) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs, std.sys.Fs } {
+    let use_seed = if world_seed == 0u64 { 2026u64 } else { world_seed }
+    if frames_in == 0u64 || frames_in > PERF_MAX_FRAMES { return pora_args.err_json("frames must be 1..$PERF_MAX_FRAMES, got $frames_in") }
+    let frames = frames_in
+    let w = width
+    let h = height
+    let size_err = size_problem(w, h, 16u32, 16u32)
+    if size_err != "" { return pora_args.err_json(size_err) }
+    let mode = match parse_diag_mode(mode_name) {
+        .Ok(m) => m
+        .Err(e) => return pora_args.err_json(e)
+    }
+    let pack_bytes = match move read_asset_pack(asset_pack) {
+        .Ok(b) => move b
+        .Err(e) => return pora_args.err_json(e)
+    }
     if (try std.sys.Fs.make_dir_all("out")).is_err() {
         return "{\"ok\":false,\"error\":\"failed to create out dir\"}"
     }
 
-    let g = pora_game_survivors.ArenaGame.new_for_biome(biome, 2026u64, 260u32)
+    let g = pora_game_survivors.ArenaGame.new_for_biome(biome, use_seed)
+    let pack_err = load_asset_pack_into(mut g, asset_pack, pack_bytes.view_of())
+    if pack_err != "" { return pora_args.err_json(pack_err) }
+    g.set_weapon_zero_alloc(weapon_kind)
     let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
         .Ok(r) => move r
-        .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+        .Err(je) => return "{\"ok\":false,\"error\":\"${pora_args.json_escape(je.message)}\"}"
     }
     defer pora_jobs.JobRuntime.shutdown(move rt)
     let mt = MtArenaSession.new(g.mm_db)
 
-    let level_spec = pora_scene.LevelSpec.default_for_biome(biome, 2026u64)
+    let level_spec = pora_scene.LevelSpec.default_for_biome(biome, use_seed)
     let mut_cfg = pora_scene.default_mutation_for_biome(biome)
     g.set_quality_preset(quality)
     // Warm up 45 ticks via live MT `JobRuntime`
@@ -646,8 +722,7 @@ pub fn run_perf_report_json_v7(
     let gpu_samples = Vec.with_capacity<u64>(frames)
     let probe_path = "out/.pora_perf_probe.png"
     let used_backend = backend.clone()
-    let gpu_name = "CPU-Sim"
-    let gpu_available = true
+    let gpu_name = ""
     let last_stats = UnifiedRenderTelemetry.zeroed(w, h)
     let total_pso_compiles: u32 = 0u32
     let sum_cull_us: u64 = 0u64
@@ -662,7 +737,6 @@ pub fn run_perf_report_json_v7(
     let sum_nanite_sw_us: u64 = 0u64
     let sum_nanite_hw_us: u64 = 0u64
     let sum_tsr_us: u64 = 0u64
-    let gpu_frames_ok: u64 = 0u64
 
     for fi in 0..frames {
         let t_cpu0 = std.perf.now_ns()
@@ -677,39 +751,31 @@ pub fn run_perf_report_json_v7(
         }
         let sim_cpu_us = (std.perf.now_ns() - t_cpu0) / 1000u64
 
-        if gpu_available {
-            match render_extracted_frame_ex(g, w, h, probe_path, backend, fi == 0u64, mt.frame_prev_instances.view_of()) {
-                .Ok(res) => {
-                    used_backend = res.backend
-                    gpu_name = res.gpu
-                    total_pso_compiles += res.stats.pso_compiles
-                    cpu_samples.push(sim_cpu_us + res.stats.cpu_time_us)
-                    gpu_samples.push(res.stats.gpu_time_us)
-                    sum_cull_us += res.stats.pass_cull_us.to_u64()
-                    sum_vsm_us += res.stats.pass_vsm_us.to_u64()
-                    sum_hiz_us += res.stats.pass_hiz_us.to_u64()
-                    sum_restir_us += res.stats.pass_restir_us.to_u64()
-                    sum_gi_ao_us += res.stats.pass_gi_ao_us.to_u64()
-                    sum_pbr_us += res.stats.pass_pbr_us.to_u64()
-                    sum_particles_us += res.stats.pass_particles_us.to_u64()
-                    sum_post_us += res.stats.pass_post_us.to_u64()
-                    sum_rt_us += res.stats.pass_rt_us.to_u64()
-                    sum_nanite_sw_us += res.stats.pass_nanite_sw_us.to_u64()
-                    sum_nanite_hw_us += res.stats.pass_nanite_hw_us.to_u64()
-                    sum_tsr_us += res.stats.pass_tsr_us.to_u64()
-                    gpu_frames_ok += 1u64
-                    last_stats = res.stats
-                }
-                .Err(_) => {
-                    gpu_available = false
-                    used_backend = "sim_only"
-                    cpu_samples.push(sim_cpu_us)
-                    gpu_samples.push(0u64)
-                }
+        match render_extracted_frame_ex(g, w, h, probe_path, backend, fi == 0u64, mt.frame_prev_instances.view_of()) {
+            .Ok(res) => {
+                used_backend = res.backend
+                gpu_name = res.gpu
+                total_pso_compiles += res.stats.pso_compiles
+                cpu_samples.push(sim_cpu_us + res.stats.cpu_time_us)
+                gpu_samples.push(res.stats.gpu_time_us)
+                sum_cull_us += res.stats.pass_cull_us.to_u64()
+                sum_vsm_us += res.stats.pass_vsm_us.to_u64()
+                sum_hiz_us += res.stats.pass_hiz_us.to_u64()
+                sum_restir_us += res.stats.pass_restir_us.to_u64()
+                sum_gi_ao_us += res.stats.pass_gi_ao_us.to_u64()
+                sum_pbr_us += res.stats.pass_pbr_us.to_u64()
+                sum_particles_us += res.stats.pass_particles_us.to_u64()
+                sum_post_us += res.stats.pass_post_us.to_u64()
+                sum_rt_us += res.stats.pass_rt_us.to_u64()
+                sum_nanite_sw_us += res.stats.pass_nanite_sw_us.to_u64()
+                sum_nanite_hw_us += res.stats.pass_nanite_hw_us.to_u64()
+                sum_tsr_us += res.stats.pass_tsr_us.to_u64()
+                last_stats = res.stats
             }
-        } else {
-            cpu_samples.push(sim_cpu_us)
-            gpu_samples.push(0u64)
+            .Err(e) => {
+                let _ = try_remove_temp(probe_path)
+                return pora_args.err_json("frame $fi of $frames: $e")
+            }
         }
     }
     let _ = try_remove_temp(probe_path)
@@ -742,38 +808,26 @@ pub fn run_perf_report_json_v7(
     } else {
         1.0f64
     }
-    let clusters_drawn = if last_stats.clusters_drawn > 0u32 { last_stats.clusters_drawn } else { g.last_world_tick_stats.active_draw_instances }
-    let clusters_culled = last_stats.clusters_culled
-    let svt_pages = if last_stats.svt_resident_pages > 0u32 { last_stats.svt_resident_pages } else { g.last_world_tick_stats.resident_pages }
-    let rt_kb = (w.to_u64() * h.to_u64() * 8u64) / 1024u64
-    let nb_est_kb = ((g.nb_svt_vram_bytes + 1023u64) / 1024u64).to_u32()
-    let nb_svt_vram_kb = if last_stats.nb_svt_vram_kb > 0u32 { last_stats.nb_svt_vram_kb } else { nb_est_kb }
-    let vram_used_kb = if last_stats.vram_used_kb > 0u32 { last_stats.vram_used_kb } else { rt_kb.to_u32() + nb_svt_vram_kb }
-    let inst_drawn = if last_stats.instances_drawn > 0u32 { last_stats.instances_drawn } else { g.instances.len().to_u32() }
-    let lights_act = if last_stats.lights_active > 0u32 { last_stats.lights_active } else { g.lights.len().to_u32() }
-
-    let pass_div = if gpu_frames_ok > 0u64 { gpu_frames_ok } else { 1u64 }
-    let pass_cull_us = (sum_cull_us / pass_div).to_u32()
-    let pass_vsm_us = (sum_vsm_us / pass_div).to_u32()
-    let pass_hiz_us = (sum_hiz_us / pass_div).to_u32()
-    let pass_restir_us = (sum_restir_us / pass_div).to_u32()
-    let pass_gi_ao_us = (sum_gi_ao_us / pass_div).to_u32()
-    let pass_pbr_us = (sum_pbr_us / pass_div).to_u32()
-    let pass_particles_us = (sum_particles_us / pass_div).to_u32()
-    let pass_post_us = (sum_post_us / pass_div).to_u32()
-    let pass_rt_us = (sum_rt_us / pass_div).to_u32()
-    let pass_nanite_sw_us = (sum_nanite_sw_us / pass_div).to_u32()
-    let pass_nanite_hw_us = (sum_nanite_hw_us / pass_div).to_u32()
-    let pass_tsr_us = (sum_tsr_us / pass_div).to_u32()
+    let pass_cull_us = (sum_cull_us / frames).to_u32()
+    let pass_vsm_us = (sum_vsm_us / frames).to_u32()
+    let pass_hiz_us = (sum_hiz_us / frames).to_u32()
+    let pass_restir_us = (sum_restir_us / frames).to_u32()
+    let pass_gi_ao_us = (sum_gi_ao_us / frames).to_u32()
+    let pass_pbr_us = (sum_pbr_us / frames).to_u32()
+    let pass_particles_us = (sum_particles_us / frames).to_u32()
+    let pass_post_us = (sum_post_us / frames).to_u32()
+    let pass_rt_us = (sum_rt_us / frames).to_u32()
+    let pass_nanite_sw_us = (sum_nanite_sw_us / frames).to_u32()
+    let pass_nanite_hw_us = (sum_nanite_hw_us / frames).to_u32()
+    let pass_tsr_us = (sum_tsr_us / frames).to_u32()
     let passes_sum_us = pass_cull_us + pass_vsm_us + pass_hiz_us + pass_restir_us + pass_gi_ao_us + pass_pbr_us + pass_particles_us + pass_post_us + pass_rt_us + pass_nanite_sw_us + pass_nanite_hw_us + pass_tsr_us
     let mt_worker_threads = effective_mt_threads(last_stats.mt_worker_threads, rt.threads)
     let mt_m = mt.last_metrics
-    let final_blas = if last_stats.rt_blas_count > 0u32 { last_stats.rt_blas_count } else { g.catalog.pool.mesh_count() }
     let ppak_hits = g.world_bank.highlands.ppak_live_hits + g.world_bank.mire.ppak_live_hits
-    let arpg_enemies = count_active_arpg_enemies(g.arpg)
+    let arpg_enemies = pora_rpg.count_active_enemies(g.arpg)
     let wk_name = weapon_canonical_name(g.arpg.heroes[0].weapon_kind())
 
-    "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"biome\":\"${biome.name()}\",\"location\":\"${biome.name()}\",\"weapon\":\"$wk_name\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"quality_id\":${quality.to_u32()},\"target_gpu_budget_us\":${quality.target_gpu_budget_us()},\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":$clusters_drawn,\"clusters_culled\":$clusters_culled,\"vram_used_kb\":$vram_used_kb,\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":$inst_drawn,\"lights_active\":$lights_act,\"svt_resident_pages\":$svt_pages,\"svt_residency_ratio\":1.0,\"svt_compression_ratio\":$svt_compression_ratio,\"svt_dma_budget_ratio\":0.0,\"svt_mip_blend\":1.0,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"pass_rt_us\":$pass_rt_us,\"rt_mode\":${last_stats.rt_mode},\"rt_blas_count\":$final_blas,\"rt_tlas_instances\":${last_stats.rt_tlas_instances},\"pass_nanite_sw_us\":$pass_nanite_sw_us,\"pass_nanite_hw_us\":$pass_nanite_hw_us,\"pass_tsr_us\":$pass_tsr_us,\"nanite_sw_clusters\":${last_stats.nanite_sw_clusters},\"nanite_hw_clusters\":${last_stats.nanite_hw_clusters},\"nanite_tris_drawn\":${last_stats.nanite_tris_drawn},\"nb_svt_vram_kb\":$nb_svt_vram_kb,\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mt_worker_threads\":$mt_worker_threads,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_steals\":${mt_m.steals},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"rt\":$pass_rt_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us,\"nanite_sw\":$pass_nanite_sw_us,\"nanite_hw\":$pass_nanite_hw_us,\"tsr\":$pass_tsr_us}}"
+    "{\"ok\":true,\"backend\":\"${pora_args.json_escape(used_backend)}\",\"gpu\":\"${pora_args.json_escape(gpu_name)}\",\"biome\":\"${biome.name()}\",\"location\":\"${biome.name()}\",\"seed\":$use_seed,\"asset_pack\":\"${pora_args.json_escape(asset_pack)}\",\"weapon\":\"$wk_name\",\"preset\":\"${quality.name()}\",\"quality\":\"${quality.name()}\",\"quality_id\":${quality.to_u32()},\"target_gpu_budget_us\":${quality.target_gpu_budget_us()},\"mode\":\"${diag_mode_canonical_name(mode)}\",\"width\":$w,\"height\":$h,\"frames\":$frames,\"cpu_p50_ms\":$cpu_p50_ms,\"cpu_p99_ms\":$cpu_p99_ms,\"cpu_avg_ms\":$cpu_avg_ms,\"gpu_p50_ms\":$gpu_p50_ms,\"gpu_p99_ms\":$gpu_p99_ms,\"gpu_avg_ms\":$gpu_avg_ms,\"cpu_p50_us\":$cpu_p50_us,\"cpu_p99_us\":$cpu_p99_us,\"gpu_p50_us\":$gpu_p50_us,\"gpu_p99_us\":$gpu_p99_us,\"vsm_cache_hit_pct\":${last_stats.vsm_cache_hit_pct},\"clusters_drawn\":${last_stats.clusters_drawn},\"clusters_culled\":${last_stats.clusters_culled},\"vram_used_kb\":${last_stats.vram_used_kb},\"pso_compiles\":$total_pso_compiles,\"instances_drawn\":${last_stats.instances_drawn},\"lights_active\":${last_stats.lights_active},\"pcg_instances_emitted\":${last_stats.pcg_instances_emitted},\"svt_resident_pages\":${last_stats.svt_resident_pages},\"svt_compression_ratio\":$svt_compression_ratio,\"render_flags\":${last_stats.render_flags},\"pass_cull_us\":$pass_cull_us,\"pass_vsm_us\":$pass_vsm_us,\"pass_hiz_us\":$pass_hiz_us,\"pass_restir_us\":$pass_restir_us,\"pass_gi_ao_us\":$pass_gi_ao_us,\"pass_pbr_us\":$pass_pbr_us,\"pass_particles_us\":$pass_particles_us,\"pass_post_us\":$pass_post_us,\"pass_rt_us\":$pass_rt_us,\"rt_mode\":${last_stats.rt_mode},\"rt_blas_count\":${last_stats.rt_blas_count},\"mesh_count\":${g.catalog.pool.mesh_count()},\"rt_tlas_instances\":${last_stats.rt_tlas_instances},\"pass_nanite_sw_us\":$pass_nanite_sw_us,\"pass_nanite_hw_us\":$pass_nanite_hw_us,\"pass_tsr_us\":$pass_tsr_us,\"nanite_sw_clusters\":${last_stats.nanite_sw_clusters},\"nanite_hw_clusters\":${last_stats.nanite_hw_clusters},\"nanite_tris_drawn\":${last_stats.nanite_tris_drawn},\"nb_svt_vram_kb\":${last_stats.nb_svt_vram_kb},\"foot_ik_err_m\":${g.last_foot_ik_err_m},\"world_ppak_hits\":$ppak_hits,\"arpg_level\":${g.arpg.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mt_worker_threads\":$mt_worker_threads,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"mt_steals\":${mt_m.steals},\"mt_parallel_eval_us\":${mt_m.parallel_eval_us},\"passes_sum_us\":$passes_sum_us,\"passes_us\":{\"cull\":$pass_cull_us,\"vsm\":$pass_vsm_us,\"hiz\":$pass_hiz_us,\"restir\":$pass_restir_us,\"gi_ao\":$pass_gi_ao_us,\"rt\":$pass_rt_us,\"pbr\":$pass_pbr_us,\"particles\":$pass_particles_us,\"post\":$pass_post_us,\"nanite_sw\":$pass_nanite_sw_us,\"nanite_hw\":$pass_nanite_hw_us,\"tsr\":$pass_tsr_us}}"
 }
 
 /// Discovers `[shader("...")]` entry point function names in a Slang source file
@@ -872,7 +926,7 @@ priv fn append_slang_diagnostics(text: str, mut errs_json: std.bytes.Bytes, mut 
             }
         }
 
-        let item = "{\"file\":\"${json_escape(file_s)}\",\"line\":$line_no,\"message\":\"${json_escape(ln)}\"}"
+        let item = "{\"file\":\"${pora_args.json_escape(file_s)}\",\"line\":$line_no,\"message\":\"${pora_args.json_escape(ln)}\"}"
         if is_err {
             if err_cnt > 0u32 { errs_json.push_byte(44u8) }
             errs_json.push_str(item)
@@ -897,97 +951,35 @@ priv fn find_slangc() -> str needs { std.sys.Fs } {
     "slangc"
 }
 
-priv fn run_slang_compile_step(
-    slangc: str,
-    shader_path: str,
-    target: str,
-    entries: [str],
-    out_dir: str,
-) -> (bool, u64, str) needs { std.sys.Process } {
-    let t0 = std.perf.now_ns()
-    if target == "hlsl" {
-        // HLSL compiles one entry point per output file
-        let combined = std.bytes.Bytes.with_capacity(256u64)
-        let all_ok = true
-        for ei in 0..entries.len() {
-            let argv = Vec.with_capacity<str>(14u64)
-            argv.push(slangc.clone())
-            argv.push(shader_path.clone())
-            argv.push("-I")
-            argv.push("shaders")
-            argv.push("-target")
-            argv.push("hlsl")
-            argv.push("-profile")
-            argv.push("sm_6_6")
-            argv.push("-entry")
-            argv.push(entries[ei].clone())
-            argv.push("-o")
-            argv.push(std.path.join(out_dir, "${entries[ei]}.hlsl"))
-            let cmd = std.sys.argv_command(argv)
-            let res = try std.sys.Process.run_status(cmd)
-            match move res {
-                .Err(e) => {
-                    all_ok = false
-                    combined.push_str("error: failed to spawn slangc: $e\n")
-                }
-                .Ok(out) => {
-                    let code = match out.status { .Code { code } => code, .Signal { .. } | .Unknown => 1u8 }
-                    if code != 0u8 { all_ok = false }
-                    if !out.stderr.trim().is_empty() { combined.push_str(out.stderr); combined.push_byte(10u8) }
-                    if !out.stdout.trim().is_empty() { combined.push_str(out.stdout); combined.push_byte(10u8) }
-                }
-            }
+/// The compiler calls that check one shader for one target. HLSL compiles one entry point per call.
+priv fn slang_calls(slangc: str, shader_path: str, target: str, entries: [str], out_dir: str, name: str) -> Vec<Vec<str>> {
+    let calls = Vec.new<Vec<str>>()
+    let per_call = if target == "hlsl" { 1u64 } else { entries.len() }
+    let from = 0u64
+    while from < entries.len() {
+        let argv: Vec<str> = [slangc.clone(), shader_path.clone(), "-I", "shaders", "-target", target.clone()].to_vec()
+        if target == "spirv" {
+            for a in ["-profile", "spirv_1_6", "-emit-spirv-directly", "-fvk-use-entrypoint-name"] { argv.push(a.clone()) }
+            if shader_path.ends_with("rt_hw_query.slang") { argv.push("-capability"); argv.push("spvRayQueryKHR") }
         }
-        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
-        let msg = combined.into_str_lossy()
-        return (all_ok, ms, msg)
+        if target == "hlsl" { argv.push("-profile"); argv.push("sm_6_6") }
+        for i in from..from + per_call { argv.push("-entry"); argv.push(entries[i].clone()) }
+        argv.push("-o")
+        argv.push(std.path.join(out_dir, "${name}_$from.$target"))
+        calls.push(move argv)
+        from += per_call
     }
+    calls
+}
 
-    let argv = Vec.with_capacity<str>(26u64)
-    argv.push(slangc.clone())
-    argv.push(shader_path.clone())
-    argv.push("-I")
-    argv.push("shaders")
-    argv.push("-target")
-    let ext = if target == "spirv" {
-        argv.push("spirv")
-        argv.push("-profile")
-        argv.push("spirv_1_6")
-        if shader_path.ends_with("rt_hw_query.slang") {
-            argv.push("-capability")
-            argv.push("spvRayQueryKHR")
-        }
-        argv.push("-emit-spirv-directly")
-        argv.push("-fvk-use-entrypoint-name")
-        "spv"
-    } else if target == "metal" {
-        argv.push("metal")
-        "metal"
-    } else if target == "wgsl" {
-        argv.push("wgsl")
-        "wgsl"
-    } else {
-        argv.push(target.clone())
-        target.clone()
-    }
-    for ei in 0..entries.len() {
-        argv.push("-entry")
-        argv.push(entries[ei].clone())
-    }
-    argv.push("-o")
-    argv.push(std.path.join(out_dir, "check_out.$ext"))
+/// One shader checked for one target: which of all compiler calls belong to it
+struct ShaderCheck { shader: str, target: str, entries: u64, first: u64, count: u64 }
 
-    let cmd = std.sys.argv_command(argv)
-    let res = try std.sys.Process.run_status(cmd)
-    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
-    match move res {
-        .Err(e) => (false, ms, "error: failed to spawn slangc: $e")
-        .Ok(out) => {
-            let code = match out.status { .Code { code } => code, .Signal { .. } | .Unknown => 1u8 }
-            let combined = "${out.stderr}\n${out.stdout}"
-            (code == 0u8, ms, combined)
-        }
-    }
+/// Ray tracing shaders exist only for the GPUs `scripts/compile_shaders.sh` builds them for.
+priv fn shader_is_for(path: str, target: str) -> bool {
+    if path.ends_with("rt_hw_query.slang") { return target == "spirv" || target == "hlsl" }
+    if path.ends_with("_traced.slang") { return target == "metal" }
+    true
 }
 
 /// 2. `pora_shader_check`: Compiles & validates `.slang` shaders across SPIR-V 1.6, Metal MSL,
@@ -1000,7 +992,7 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
             let v = if !out.stdout.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
             v
         }
-        .Err(e) => return "{\"ok\":false,\"slangc\":\"${json_escape(slangc)}\",\"error\":\"slangc unavailable: ${json_escape("$e")}\"}"
+        .Err(e) => return "{\"ok\":false,\"slangc\":\"${pora_args.json_escape(slangc)}\",\"error\":\"slangc unavailable: ${pora_args.json_escape("$e")}\"}"
     }
 
     // Resolve shader file list
@@ -1038,6 +1030,12 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
             seg_start = i + 1u64
         }
     }
+    for i in 0..targets.len() {
+        let t = targets[i]
+        if t != "spirv" && t != "metal" && t != "wgsl" && t != "hlsl" {
+            return pora_args.err_json(pora_args.unknown_token_text("shader target", t, ["spirv", "metal", "wgsl", "hlsl"]))
+        }
+    }
     if targets.len() == 0u64 {
         targets.push("spirv"); targets.push("metal"); targets.push("wgsl"); targets.push("hlsl")
     }
@@ -1054,6 +1052,8 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
     let total_errors: u32 = 0u32
     let total_warnings: u32 = 0u32
 
+    let checks = Vec.new<ShaderCheck>()
+    let calls = Vec.new<Vec<str>>()
     for si in 0..shaders.len() {
         let sp = shaders[si]
         let txt_opt: Option<str> = try std.sys.Fs.read_text(sp)
@@ -1061,7 +1061,7 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
             .Some(src) => extract_slang_entries(src)
             .None => {
                 if checked_count > 0u32 { results_buf.push_byte(44u8) }
-                results_buf.push_str("{\"shader\":\"${json_escape(sp)}\",\"target\":\"read\",\"ok\":false,\"compile_ms\":0,\"errors\":[{\"file\":\"${json_escape(sp)}\",\"line\":0,\"message\":\"failed to read shader file\"}],\"warnings\":[]}")
+                results_buf.push_str("{\"shader\":\"${pora_args.json_escape(sp)}\",\"target\":\"read\",\"ok\":false,\"compile_ms\":0,\"errors\":[{\"file\":\"${pora_args.json_escape(sp)}\",\"line\":0,\"message\":\"failed to read shader file\"}],\"warnings\":[]}")
                 checked_count += 1u32
                 total_errors += 1u32
                 continue
@@ -1074,7 +1074,7 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
                 continue
             }
             if checked_count > 0u32 { results_buf.push_byte(44u8) }
-            results_buf.push_str("{\"shader\":\"${json_escape(sp)}\",\"target\":\"parse\",\"ok\":false,\"compile_ms\":0,\"errors\":[{\"file\":\"${json_escape(sp)}\",\"line\":0,\"message\":\"no [shader(...)] entry points found\"}],\"warnings\":[]}")
+            results_buf.push_str("{\"shader\":\"${pora_args.json_escape(sp)}\",\"target\":\"parse\",\"ok\":false,\"compile_ms\":0,\"errors\":[{\"file\":\"${pora_args.json_escape(sp)}\",\"line\":0,\"message\":\"no [shader(...)] entry points found\"}],\"warnings\":[]}")
             checked_count += 1u32
             total_errors += 1u32
             continue
@@ -1082,35 +1082,50 @@ pub fn run_shader_check_json(shader_opt: str, targets_csv: str) -> str needs { s
 
         for ti in 0..targets.len() {
             let tgt = targets[ti]
-            // Wave 7 §2.1: Isolated HW RT inline RayQuery shader compiles for Vulkan SPIR-V & DX12 HLSL only.
-            if !explicit_shader && sp.ends_with("rt_hw_query.slang") && tgt != "spirv" && tgt != "hlsl" {
-                continue
-            }
-            let (ok, ms, diag) = run_slang_compile_step(slangc, sp, tgt, entries.view_of(), tmp_dir)
-            let errs_j = std.bytes.Bytes.with_capacity(128u64)
-            let warns_j = std.bytes.Bytes.with_capacity(128u64)
-            let ec: u32 = 0u32
-            let wc: u32 = 0u32
-            append_slang_diagnostics(diag, mut errs_j, mut warns_j, mut ec, mut wc)
-            if !ok && ec == 0u32 {
-                errs_j.push_str("{\"file\":\"${json_escape(sp)}\",\"line\":0,\"message\":\"${json_escape(diag.trim())}\"}")
-                ec = 1u32
-            }
-            let errs_s = errs_j.into_str_lossy()
-            let warns_s = warns_j.into_str_lossy()
-
-            if checked_count > 0u32 { results_buf.push_byte(44u8) }
-            results_buf.push_str("{\"shader\":\"${json_escape(sp)}\",\"target\":\"${json_escape(tgt)}\",\"entries\":${entries.len()},\"ok\":${if ok { "true" } else { "false" }},\"compile_ms\":$ms,\"errors\":[$errs_s],\"warnings\":[$warns_s]}")
-            checked_count += 1u32
-            if ok { passed_count += 1u32 }
-            total_errors += ec
-            total_warnings += wc
+            if !explicit_shader && !shader_is_for(sp, tgt) { continue }
+            let more = slang_calls(slangc, sp, tgt, entries.view_of(), tmp_dir, "check_${checks.len()}")
+            checks.push(ShaderCheck { shader: sp.clone(), target: tgt.clone(), entries: entries.len(), first: calls.len(), count: more.len() })
+            for c in 0..more.len() { calls.push(more[c].clone()) }
         }
+    }
+
+    let ran = match move (try std.sys.run_argvs(calls, 4u64)) {
+        .Ok(r) => move r
+        .Err(e) => return pora_args.err_json("failed to run slangc: $e")
+    }
+    for ci in 0..checks.len() {
+        let c = checks[ci]
+        let ok = true
+        let ms = 0u64
+        let said = std.bytes.Bytes.with_capacity(256u64)
+        for k in c.first..c.first + c.count {
+            if !(ran[k].status is .Code { code } && code == 0u8) { ok = false }
+            ms += ran[k].elapsed_ms
+            said.push_str("${ran[k].stderr}\n${ran[k].stdout}\n")
+        }
+        let diag = said.into_str_lossy()
+        let errs_j = std.bytes.Bytes.with_capacity(128u64)
+        let warns_j = std.bytes.Bytes.with_capacity(128u64)
+        let ec: u32 = 0u32
+        let wc: u32 = 0u32
+        append_slang_diagnostics(diag, mut errs_j, mut warns_j, mut ec, mut wc)
+        if !ok && ec == 0u32 {
+            errs_j.push_str("{\"file\":\"${pora_args.json_escape(c.shader)}\",\"line\":0,\"message\":\"${pora_args.json_escape(diag.trim())}\"}")
+            ec = 1u32
+        }
+        let errs_s = errs_j.into_str_lossy()
+        let warns_s = warns_j.into_str_lossy()
+        if checked_count > 0u32 { results_buf.push_byte(44u8) }
+        results_buf.push_str("{\"shader\":\"${pora_args.json_escape(c.shader)}\",\"target\":\"${pora_args.json_escape(c.target)}\",\"entries\":${c.entries},\"ok\":${if ok { "true" } else { "false" }},\"compile_ms\":$ms,\"errors\":[$errs_s],\"warnings\":[$warns_s]}")
+        checked_count += 1u32
+        if ok { passed_count += 1u32 }
+        total_errors += ec
+        total_warnings += wc
     }
 
     let results_s = results_buf.into_str_lossy()
     let all_ok = checked_count > 0u32 && passed_count == checked_count && total_errors == 0u32
-    "{\"ok\":${if all_ok { "true" } else { "false" }},\"slangc\":\"${json_escape(slangc)}\",\"slang_version\":\"${json_escape(slang_ver)}\",\"checked_count\":$checked_count,\"passed_count\":$passed_count,\"skipped_headers\":$skipped_headers,\"error_count\":$total_errors,\"warning_count\":$total_warnings,\"results\":[$results_s]}"
+    "{\"ok\":${if all_ok { "true" } else { "false" }},\"slangc\":\"${pora_args.json_escape(slangc)}\",\"slang_version\":\"${pora_args.json_escape(slang_ver)}\",\"checked_count\":$checked_count,\"passed_count\":$passed_count,\"skipped_headers\":$skipped_headers,\"error_count\":$total_errors,\"warning_count\":$total_warnings,\"results\":[$results_s]}"
 }
 
 priv fn point_in_frustum(vp: pora_math.Mat4, p: pora_math.Vec3, pad_m: f32) -> bool {
@@ -1140,7 +1155,18 @@ pub fn run_query_spatial_json(
     ticks: u64,
     max_results_in: u64,
 ) -> str {
-    let g = pora_game_survivors.ArenaGame.new(2026u64, 240u32)
+    if query_kind != "radius" && query_kind != "frustum" {
+        return pora_args.err_json(pora_args.unknown_token_text("query", query_kind, ["radius", "frustum"]))
+    }
+    if !std.f32.is_finite(radius_m) || radius_m < 0.5f32 || radius_m > 256.0f32 { return pora_args.err_json("radius_m must be 0.5..256, got $radius_m") }
+    let filters = ["all", "entities", "hero", "enemies", "cover", "lights", "destructibles", "capes", "banners"]
+    let filt = if filter_in.trim().is_empty() { "all" } else { filter_in.trim() }
+    let filter_ok = false
+    for i in 0..filters.len() {
+        if filters[i] == filt { filter_ok = true }
+    }
+    if !filter_ok { return pora_args.err_json(pora_args.unknown_token_text("filter", filt, filters)) }
+    let g = pora_game_survivors.ArenaGame.new(2026u64)
     let scene_res = try pora_game_survivors.build_arena_scene()
     for t in 0..ticks {
         let angle = t.to_f32() * 0.055f32
@@ -1154,9 +1180,8 @@ pub fn run_query_spatial_json(
     } else {
         pora_math.Vec3.new(g.hero_x, g.hero_y + 1.0f32, g.hero_z)
     }
-    let rad = std.f32.clamp(radius_m, 0.5f32, 256.0f32)
+    let rad = radius_m
     let is_frustum = query_kind == "frustum"
-    let filt = if filter_in.trim().is_empty() { "all" } else { filter_in.trim() }
     let max_res = std.num.clamp(max_results_in, 1u64, 256u64)
 
     // Reconstruct exact camera VP used by ArenaGame
@@ -1199,7 +1224,7 @@ pub fn run_query_spatial_json(
                     let col_r = std.f32.max(n.scale.x, n.scale.z) * 0.55f32
                     items.push(SpatialHitItem {
                         dist_m: d,
-                        json: "{\"category\":\"cover\",\"name\":\"${json_escape(n.name)}\",\"pos\":[${n.center.x},${n.center.y},${n.center.z}],\"scale\":[${n.scale.x},${n.scale.y},${n.scale.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"solid\":true,\"collider_radius\":$col_r}}",
+                        json: "{\"category\":\"cover\",\"name\":\"${pora_args.json_escape(n.name)}\",\"pos\":[${n.center.x},${n.center.y},${n.center.z}],\"scale\":[${n.scale.x},${n.scale.y},${n.scale.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"solid\":true,\"collider_radius\":$col_r}}",
                     })
                 }
             }
@@ -1217,7 +1242,7 @@ pub fn run_query_spatial_json(
                 let k_s = "${p.kind}"
                 items.push(SpatialHitItem {
                     dist_m: d,
-                    json: "{\"category\":\"destructible\",\"name\":\"destructible_${p.id}\",\"kind\":\"${json_escape(k_s)}\",\"pos\":[${p.center.x},${p.center.y},${p.center.z}],\"half_extents\":[${p.half_extents.x},${p.half_extents.y},${p.half_extents.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"hp\":${p.hp},\"max_hp\":${p.max_hp},\"fractured\":${if p.fractured { "true" } else { "false" }}}}",
+                    json: "{\"category\":\"destructible\",\"name\":\"destructible_${p.id}\",\"kind\":\"${pora_args.json_escape(k_s)}\",\"pos\":[${p.center.x},${p.center.y},${p.center.z}],\"half_extents\":[${p.half_extents.x},${p.half_extents.y},${p.half_extents.z}],\"distance_m\":$d,\"in_frustum\":${if vis { "true" } else { "false" }},\"state\":{\"hp\":${p.hp},\"max_hp\":${p.max_hp},\"fractured\":${if p.fractured { "true" } else { "false" }}}}",
                 })
             }
         }
@@ -1319,7 +1344,7 @@ pub fn run_query_spatial_json(
     let arr_s = arr.into_str_lossy()
     let q_mode_s = if is_frustum { "frustum" } else { "radius" }
     let total_matches = n_items + extra_enemy_matches
-    "{\"ok\":true,\"query\":\"$q_mode_s\",\"location\":\"${g.active_biome.name()}\",\"filter\":\"${json_escape(filt)}\",\"origin\":[${origin.x},${origin.y},${origin.z}],\"radius_m\":$rad,\"total_matches\":$total_matches,\"returned\":$emitted,\"items\":[$arr_s]}"
+    "{\"ok\":true,\"query\":\"$q_mode_s\",\"location\":\"${g.active_biome.name()}\",\"filter\":\"${pora_args.json_escape(filt)}\",\"origin\":[${origin.x},${origin.y},${origin.z}],\"radius_m\":$rad,\"total_matches\":$total_matches,\"returned\":$emitted,\"items\":[$arr_s]}"
 }
 
 /// 4. `pora_capture_grid`: Renders 4 diagnostic passes (default: `beauty`, `vsm`, `gi`, `clusters`)
@@ -1334,23 +1359,26 @@ pub fn run_capture_grid_json(
     backend: str,
 ) -> str needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_jobs.NativeJobs, std.sys.Fs } {
     let t0 = std.perf.now_ns()
-    let raw_w = if width_in < 128u32 { 1920u32 } else { width_in }
-    let raw_h = if height_in < 128u32 { 1080u32 } else { height_in }
-    let tile_w = raw_w / 2u32
-    let tile_h = raw_h / 2u32
+    let size_err = size_problem(width_in, height_in, 128u32, 128u32)
+    if size_err != "" { return pora_args.err_json(size_err) }
+    let tile_w = width_in / 2u32
+    let tile_h = height_in / 2u32
     let full_w = tile_w * 2u32
     let full_h = tile_h * 2u32
 
-    let dm0 = parse_diag_mode_any(if grid_modes.top_left.trim().is_empty() { "beauty" } else { grid_modes.top_left })
-    let dm1 = parse_diag_mode_any(if grid_modes.top_right.trim().is_empty() { "vsm" } else { grid_modes.top_right })
-    let dm2 = parse_diag_mode_any(if grid_modes.bottom_left.trim().is_empty() { "gi" } else { grid_modes.bottom_left })
-    let dm3 = parse_diag_mode_any(if grid_modes.bottom_right.trim().is_empty() { "clusters" } else { grid_modes.bottom_right })
-    let modes = [dm0, dm1, dm2, dm3]
+    let labels = [grid_modes.top_left.clone(), grid_modes.top_right.clone(), grid_modes.bottom_left.clone(), grid_modes.bottom_right.clone()]
+    let modes: [pora_rhi.DiagnosticMode; 4] = [.Beauty, .Beauty, .Beauty, .Beauty]
+    for i in 0..4u64 {
+        match parse_diag_mode(labels[i]) {
+            .Ok(m) => modes[i] = m
+            .Err(e) => return pora_args.err_json(e)
+        }
+    }
     let names = [
-        diag_mode_canonical_name(dm0),
-        diag_mode_canonical_name(dm1),
-        diag_mode_canonical_name(dm2),
-        diag_mode_canonical_name(dm3),
+        diag_mode_canonical_name(modes[0]),
+        diag_mode_canonical_name(modes[1]),
+        diag_mode_canonical_name(modes[2]),
+        diag_mode_canonical_name(modes[3]),
     ]
 
     if (try std.sys.Fs.make_dir_all("out")).is_err() {
@@ -1362,10 +1390,10 @@ pub fn run_capture_grid_json(
             return "{\"ok\":false,\"error\":\"failed to create output parent dir\"}"
         }
     }
-    let g = pora_game_survivors.ArenaGame.new(2026u64, 260u32)
+    let g = pora_game_survivors.ArenaGame.new(2026u64)
     let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
         .Ok(r) => move r
-        .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+        .Err(je) => return "{\"ok\":false,\"error\":\"${pora_args.json_escape(je.message)}\"}"
     }
     defer pora_jobs.JobRuntime.shutdown(move rt)
     let mt = MtArenaSession.new(g.mm_db)
@@ -1384,6 +1412,7 @@ pub fn run_capture_grid_json(
     ]
     let tile_gpu_us = [0u64, 0u64, 0u64, 0u64]
     let tile_cpu_us = [0u64, 0u64, 0u64, 0u64]
+    let nb_kb: u32 = 0u32
     let used_backend = backend.clone()
     let gpu_name = ""
 
@@ -1392,11 +1421,12 @@ pub fn run_capture_grid_json(
         match render_extracted_frame_ex(g, tile_w, tile_h, tile_paths[qi], backend, qi == 0u64, mt.frame_prev_instances.view_of()) {
             .Err(err) => {
                 for cj in 0..qi { let _ = try_remove_temp(tile_paths[cj]) }
-                return "{\"ok\":false,\"error\":\"quadrant $qi (${names[qi]}) render failed: ${json_escape(err)}\"}"
+                return "{\"ok\":false,\"error\":\"quadrant $qi (${names[qi]}) render failed: ${pora_args.json_escape(err)}\"}"
             }
             .Ok(res) => {
                 used_backend = res.backend
                 gpu_name = res.gpu
+                nb_kb = res.stats.nb_svt_vram_kb
                 tile_gpu_us[qi] = res.stats.gpu_time_us
                 tile_cpu_us[qi] = res.stats.cpu_time_us
             }
@@ -1409,10 +1439,10 @@ pub fn run_capture_grid_json(
         let raw_res = try std.sys.Fs.read(tile_paths[qi])
         let _ = try_remove_temp(tile_paths[qi])
         match move raw_res {
-            .Err(e) => return "{\"ok\":false,\"error\":\"failed to read tile $qi: ${json_escape("$e")}\"}"
+            .Err(e) => return "{\"ok\":false,\"error\":\"failed to read tile $qi: ${pora_args.json_escape("$e")}\"}"
             .Ok(png_bytes) => {
                 match png_decode_rgba(png_bytes.view_of()) {
-                    .Err(err) => return "{\"ok\":false,\"error\":\"failed to decode tile $qi PNG: ${json_escape(err)}\"}"
+                    .Err(err) => return "{\"ok\":false,\"error\":\"failed to decode tile $qi PNG: ${pora_args.json_escape(err)}\"}"
                     .Ok(img) => decoded.push(img)
                 }
             }
@@ -1432,10 +1462,9 @@ pub fn run_capture_grid_json(
     let png_bytes_len = encoded.len()
     let w_res = try std.sys.Fs.write_atomic(out_path, encoded.view_of())
     if move w_res is .Err(e) {
-        return "{\"ok\":false,\"error\":\"failed to write contact sheet: ${json_escape("$e")}\"}"
+        return "{\"ok\":false,\"error\":\"failed to write contact sheet: ${pora_args.json_escape("$e")}\"}"
     }
 
     let total_ms = (std.perf.now_ns() - t0) / 1_000_000u64
-    let nb_kb = ((g.nb_svt_vram_bytes + 1023u64) / 1024u64).to_u32()
-    "{\"ok\":true,\"backend\":\"${json_escape(used_backend)}\",\"gpu\":\"${json_escape(gpu_name)}\",\"out_path\":\"${json_escape(out_path)}\",\"width\":$full_w,\"height\":$full_h,\"tile_width\":$tile_w,\"tile_height\":$tile_h,\"png_bytes\":$png_bytes_len,\"total_ms\":$total_ms,\"location\":\"${g.active_biome.name()}\",\"weapon\":\"${weapon_canonical_name(g.arpg.heroes[0].weapon_kind())}\",\"nb_svt_vram_kb\":$nb_kb,\"modes\":[\"${names[0]}\",\"${names[1]}\",\"${names[2]}\",\"${names[3]}\"],\"quadrants\":[{\"slot\":\"top_left\",\"mode\":\"${names[0]}\",\"gpu_time_us\":${tile_gpu_us[0]},\"cpu_time_us\":${tile_cpu_us[0]}},{\"slot\":\"top_right\",\"mode\":\"${names[1]}\",\"gpu_time_us\":${tile_gpu_us[1]},\"cpu_time_us\":${tile_cpu_us[1]}},{\"slot\":\"bottom_left\",\"mode\":\"${names[2]}\",\"gpu_time_us\":${tile_gpu_us[2]},\"cpu_time_us\":${tile_cpu_us[2]}},{\"slot\":\"bottom_right\",\"mode\":\"${names[3]}\",\"gpu_time_us\":${tile_gpu_us[3]},\"cpu_time_us\":${tile_cpu_us[3]}}]}"
+    "{\"ok\":true,\"backend\":\"${pora_args.json_escape(used_backend)}\",\"gpu\":\"${pora_args.json_escape(gpu_name)}\",\"out_path\":\"${pora_args.json_escape(out_path)}\",\"width\":$full_w,\"height\":$full_h,\"tile_width\":$tile_w,\"tile_height\":$tile_h,\"png_bytes\":$png_bytes_len,\"total_ms\":$total_ms,\"location\":\"${g.active_biome.name()}\",\"weapon\":\"${weapon_canonical_name(g.arpg.heroes[0].weapon_kind())}\",\"nb_svt_vram_kb\":$nb_kb,\"modes\":[\"${names[0]}\",\"${names[1]}\",\"${names[2]}\",\"${names[3]}\"],\"quadrants\":[{\"slot\":\"top_left\",\"mode\":\"${names[0]}\",\"gpu_time_us\":${tile_gpu_us[0]},\"cpu_time_us\":${tile_cpu_us[0]}},{\"slot\":\"top_right\",\"mode\":\"${names[1]}\",\"gpu_time_us\":${tile_gpu_us[1]},\"cpu_time_us\":${tile_cpu_us[1]}},{\"slot\":\"bottom_left\",\"mode\":\"${names[2]}\",\"gpu_time_us\":${tile_gpu_us[2]},\"cpu_time_us\":${tile_cpu_us[2]}},{\"slot\":\"bottom_right\",\"mode\":\"${names[3]}\",\"gpu_time_us\":${tile_gpu_us[3]},\"cpu_time_us\":${tile_cpu_us[3]}}]}"
 }

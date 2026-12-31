@@ -1,0 +1,498 @@
+/// Turns the shapes of a `Figure` into triangles that bend with the skeleton.
+namespace pora_actor
+
+pub struct FigureMesh {
+    pub vertices: Vec<pora_rhi.VertexGpu>
+    pub weights: Vec<pora_rhi.SkinWeightGpu>
+    pub indices: Vec<u32>
+}
+
+/// Corners of the grid are looked at in blocks of this many cells a side
+const BLOCK: u64 = 8u64
+const CELLS_MAX: u64 = 12_000_000u64
+const FAR: f32 = 1.0f32
+/// How far around a point other surfaces darken it
+const HOLLOW_REACH: f32 = 0.11f32
+
+priv fn soft_min(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(k - std.f32.abs(a - b), 0.0f32) / k
+    std.f32.min(a, b) - h * h * k * 0.25f32
+}
+
+/// Distance from `p` to a shape, negative inside.
+priv fn form_distance(f: Form, p: pora_math.Vec3) -> f32 {
+    match f.kind {
+        .Limb => {
+            // A cone with round ends (Inigo Quilez, "round cone")
+            let ba = f.b.sub(f.at)
+            let (r1, r2) = (f.size.x, f.size.y)
+            let l2 = std.f32.max(ba.len_sq(), 0.0000001f32)
+            let rr = r1 - r2
+            let a2 = l2 - rr * rr
+            let pa = p.sub(f.at)
+            let y = pa.dot(ba)
+            let z = y - l2
+            let x2 = pa.scale(l2).sub(ba.scale(y)).len_sq()
+            let y2 = y * y * l2
+            let z2 = z * z * l2
+            let k = (if rr < 0.0f32 { -1.0f32 } else { 1.0f32 }) * rr * rr * x2
+            if (if z < 0.0f32 { -a2 } else { a2 }) * z2 > k { return std.f32.sqrt(x2 + z2) / l2 - r2 }
+            if (if y < 0.0f32 { -a2 } else { a2 }) * y2 < k { return std.f32.sqrt(x2 + y2) / l2 - r1 }
+            (std.f32.sqrt(x2 * std.f32.max(a2, 0.0f32) / l2) + y * rr) / l2 - r1
+        }
+        .Ball => {
+            let q = f.turn.back().turn(p.sub(f.at))
+            let u = v3(q.x / f.size.x, q.y / f.size.y, q.z / f.size.z)
+            let k0 = u.len()
+            let k1 = v3(u.x / f.size.x, u.y / f.size.y, u.z / f.size.z).len()
+            if k1 < 0.0001f32 { -std.f32.min(f.size.x, std.f32.min(f.size.y, f.size.z)) } else { k0 * (k0 - 1.0f32) / k1 }
+        }
+        .Slab => {
+            let q = f.turn.back().turn(p.sub(f.at))
+            box_distance(std.f32.abs(q.x) - f.size.x + f.round, std.f32.abs(q.y) - f.size.y + f.round, std.f32.abs(q.z) - f.size.z + f.round) - f.round
+        }
+        .Blade => {
+            let q = f.turn.back().turn(p.sub(f.at))
+            let along = (q.z + f.size.z) / (f.size.z * 2.0f32)
+            let taper = std.f32.clamp(along * 3.0f32, 0.0f32, 1.0f32)
+            let k = 0.05f32 + 0.95f32 * (taper * 0.6f32 + 0.4f32 * std.f32.sqrt(taper * (2.0f32 - taper)))
+            let (w, t) = (std.f32.max(f.size.x * k - BLUNT, 0.0005f32), std.f32.max(f.size.y * (0.4f32 + 0.6f32 * k) - BLUNT, 0.0003f32))
+            let flat = (std.f32.abs(q.x) * t + std.f32.abs(q.y) * w - w * t) / std.f32.sqrt(w * w + t * t)
+            std.f32.max(flat, std.f32.abs(q.z) - f.size.z + BLUNT) - BLUNT
+        }
+        .Ring => {
+            let q = f.turn.back().turn(p.sub(f.at))
+            let (rx, rz) = (f.size.x - f.round, f.size.z - f.round)
+            let (ux, uz) = (q.x / rx, q.z / rz)
+            let k0 = std.f32.sqrt(ux * ux + uz * uz)
+            let k1 = std.f32.sqrt(ux * ux / (rx * rx) + uz * uz / (rz * rz))
+            let out = if k1 < 0.0001f32 { -std.f32.min(rx, rz) } else { k0 * (k0 - 1.0f32) / k1 }
+            let edge = std.f32.min(f.round, f.size.y) * 0.6f32
+            box_distance(std.f32.abs(out) - f.round + edge, std.f32.abs(q.y) - f.size.y + edge, -FAR) - edge
+        }
+    }
+}
+
+/// Blades keep this much of their edges in metres, or the triangles would miss them
+const BLUNT: f32 = 0.0022f32
+
+priv fn box_distance(x: f32, y: f32, z: f32) -> f32 {
+    v3(std.f32.max(x, 0.0f32), std.f32.max(y, 0.0f32), std.f32.max(z, 0.0f32)).len() + std.f32.min(std.f32.max(x, std.f32.max(y, z)), 0.0f32)
+}
+
+priv fn hash3(x: u32, y: u32, z: u32) -> f32 {
+    let h = x.wrapping_mul(374761393u32).wrapping_add(y.wrapping_mul(668265263u32)).wrapping_add(z.wrapping_mul(1274126177u32))
+    let g = (h ^ (h >> 13u32)).wrapping_mul(1274126177u32)
+    ((g ^ (g >> 16u32)) & 65535u32).to_f32() / 65535.0f32
+}
+
+/// Smooth random values from -1 to 1 that change over a distance of 1.
+priv fn noise(p: pora_math.Vec3) -> f32 {
+    let (fx, fy, fz) = (std.f32.floor(p.x), std.f32.floor(p.y), std.f32.floor(p.z))
+    let (ix, iy, iz) = ((fx + 4096.0f32).to_u32(), (fy + 4096.0f32).to_u32(), (fz + 4096.0f32).to_u32())
+    let (tx, ty, tz) = (p.x - fx, p.y - fy, p.z - fz)
+    let (sx, sy, sz) = (tx * tx * (3.0f32 - 2.0f32 * tx), ty * ty * (3.0f32 - 2.0f32 * ty), tz * tz * (3.0f32 - 2.0f32 * tz))
+    let sum = 0.0f32
+    for c in 0u32..8u32 {
+        let (dx, dy, dz) = (c & 1u32, c >> 1u32 & 1u32, c >> 2u32 & 1u32)
+        let w = (if dx == 1u32 { sx } else { 1.0f32 - sx }) * (if dy == 1u32 { sy } else { 1.0f32 - sy }) * (if dz == 1u32 { sz } else { 1.0f32 - sz })
+        sum += hash3(ix + dx, iy + dy, iz + dz) * w
+    }
+    sum * 2.0f32 - 1.0f32
+}
+
+/// Folds run down the cloth, so they change slowly from top to bottom.
+priv fn fold_depth(p: pora_math.Vec3) -> f32 {
+    let bend = noise(v3(p.x * 5.0f32, p.y * 6.0f32, p.z * 5.0f32)) * 1.4f32
+    let n = noise(v3(p.x * 26.0f32 + bend, p.y * 7.0f32 + bend, p.z * 26.0f32 - bend))
+    (1.0f32 - std.f32.abs(n) * 2.0f32) * 0.7f32 + noise(v3(p.x * 55.0f32, p.y * 38.0f32, p.z * 55.0f32)) * 0.3f32
+}
+
+/// Broken stone: flat faces with sharp ridges between them, and some fine crumbling.
+priv fn chip_depth(p: pora_math.Vec3, size: f32) -> f32 {
+    let q = p.scale(1.0f32 / size)
+    std.f32.abs(noise(q)) * 0.9f32 + std.f32.abs(noise(q.scale(2.3f32).add(v3(7.1f32, 3.3f32, 5.7f32)))) * 0.45f32 + noise(q.scale(6.1f32)) * 0.15f32 - 0.35f32
+}
+
+/// Half of the room between the legs. Melting fills a part of it, and a gap below one cell would join both sides.
+@inline priv fn leg_gap(l: Layer) -> f32 { 0.012f32 + l.melt * 0.4f32 + l.cell * 0.6f32 }
+
+/// Legs end at the middle of the body: thick ones would grow together and tear when they walk.
+@inline priv fn own_side(f: Form, p: pora_math.Vec3, d: f32, gap: f32) -> f32 {
+    if f.joint < 14u64 { d } else { std.f32.max(d, (if f.joint < 18u64 { p.x } else { -p.x }) + gap) }
+}
+
+/// Distance to the surface of a layer; `near` lists the shapes to look at, in their order.
+priv fn Figure.layer_distance(f: Figure, l: Layer, near: [u64], p: pora_math.Vec3) -> f32 {
+    // Each leg melts into the body, but never into the other leg
+    let (left, right) = (FAR, FAR)
+    let gap = leg_gap(l)
+    for i in near {
+        let form = f.forms[i]
+        if form.cut { continue }
+        let one = own_side(form, p, form_distance(form, p), gap)
+        if form.joint < 18u64 { left = soft_min(left, one, l.melt) }
+        if form.joint < 14u64 || form.joint >= 18u64 { right = soft_min(right, one, l.melt) }
+    }
+    let d = std.f32.min(left, right)
+    // Both sides of a thin cloth move together, so folds never tear holes into it
+    let fold = if l.folds > 0.0f32 && std.f32.abs(d) < l.folds * 2.0f32 + 0.06f32 { l.folds * (if l.chip > 0.0f32 { chip_depth(p, l.chip) } else { fold_depth(p) }) } else { 0.0f32 }
+    d += fold
+    for i in near {
+        let form = f.forms[i]
+        if form.cut { d = -soft_min(-d, form_distance(form, p) + fold, std.f32.min(l.melt, 0.012f32)) }
+    }
+    d
+}
+
+/// The shapes of a layer that come within `reach` of `p`.
+priv fn Figure.list_near(f: Figure, l: Layer, p: pora_math.Vec3, reach: f32, mut out: Vec<u64>) {
+    out.clear()
+    for i in l.first.to_u64()..l.end.to_u64() { if form_distance(f.forms[i], p) < reach { out.push(i) } }
+}
+
+@derive(Copy)
+priv struct Grid { low: pora_math.Vec3, cell: f32, nx: u64, ny: u64, nz: u64 }
+
+@inline priv fn Grid.corner(g: Grid, x: u64, y: u64, z: u64) -> pora_math.Vec3 {
+    v3(g.low.x + x.to_f32() * g.cell, g.low.y + y.to_f32() * g.cell, g.low.z + z.to_f32() * g.cell)
+}
+
+priv fn form_reach(f: Form) -> f32 { if f.kind == .Limb { std.f32.max(f.size.x, f.size.y) } else { f.size.len() } }
+
+/// The box around everything a layer adds.
+priv fn Figure.grid_of(f: Figure, l: Layer) -> Option<Grid> {
+    let (low, high) = (pora_math.Vec3.splat(100.0f32), pora_math.Vec3.splat(-100.0f32))
+    for i in l.first.to_u64()..l.end.to_u64() {
+        let form = f.forms[i]
+        if form.cut { continue }
+        let r = form_reach(form)
+        for c in [form.at, form.b] {
+            low = v3(std.f32.min(low.x, c.x - r), std.f32.min(low.y, c.y - r), std.f32.min(low.z, c.z - r))
+            high = v3(std.f32.max(high.x, c.x + r), std.f32.max(high.y, c.y + r), std.f32.max(high.z, c.z + r))
+        }
+    }
+    if low.x > high.x { return .None }
+    let pad = l.folds + l.cell * 2.0f32 + l.melt * 0.3f32
+    let size = high.sub(low).add(pora_math.Vec3.splat(pad * 2.0f32))
+    .Some(Grid { low: low.sub(pora_math.Vec3.splat(pad)), cell: l.cell, nx: corners(size.x, l.cell), ny: corners(size.y, l.cell), nz: corners(size.z, l.cell) })
+}
+
+/// Whole blocks, with one more corner than cells.
+priv fn corners(length: f32, cell: f32) -> u64 { std.f32.ceil(length / cell / BLOCK.to_f32()).to_u64() * BLOCK + 1u64 }
+
+/// Sizes given to `fine` times this are the real ones
+const COARSE: f32 = 1.2f32
+
+const EDGE_ENDS: [[u64; 2]; 12] = [
+    [0u64, 1u64], [2u64, 3u64], [4u64, 5u64], [6u64, 7u64], [0u64, 2u64], [1u64, 3u64], [4u64, 6u64], [5u64, 7u64],
+    [0u64, 4u64], [1u64, 5u64], [2u64, 6u64], [3u64, 7u64],
+]
+
+/// Builds the mesh; characters farther away use a `simpler` one.
+pub fn Figure.build(f: Figure) -> Result<FigureMesh, str> {
+    if !f.problem.is_empty() { return .Err(f.problem.clone()) }
+    let out = FigureMesh { vertices: Vec.new<pora_rhi.VertexGpu>(), weights: Vec.new<pora_rhi.SkinWeightGpu>(), indices: Vec.new<u32>() }
+    for n in 0..f.layers.len() {
+        let l = f.layers[n]
+        l.cell *= COARSE
+        let .Some(g) = f.grid_of(l) else { continue }
+        if g.nx * g.ny * g.nz > CELLS_MAX { return .Err("layer ${n + 1u64} is too large for triangles of ${l.cell} m: use `fine` with a larger size") }
+        f.build_layer(n, l, g, mut out)
+    }
+    if out.indices.len() == 0u64 { return .Err("the figure has no shapes") }
+    .Ok(out)
+}
+
+priv fn Figure.build_layer(f: Figure, index: u64, l: Layer, g: Grid, mut out: FigureMesh) {
+    let field = Vec.with_capacity<f32>(g.nx * g.ny * g.nz)
+    for _ in 0u64..g.nx * g.ny * g.nz { field.push(FAR) }
+    let point = Vec.with_capacity<u32>(g.nx * g.ny * g.nz)
+    for _ in 0u64..g.nx * g.ny * g.nz { point.push(std.u32.MAX) }
+    let near = Vec.new<u64>()
+    let half = g.cell * BLOCK.to_f32() * 0.5f32
+    // Shapes measure distance only roughly far away, so blocks count as near a bit too early
+    let reach = half * 1.7321f32 * 1.5f32 + l.melt + l.folds + g.cell * 2.0f32
+    let hot = Vec.new<[u64; 3]>()
+    for bz in 0u64..(g.nz - 1u64) / BLOCK { for by in 0u64..(g.ny - 1u64) / BLOCK { for bx in 0u64..(g.nx - 1u64) / BLOCK {
+        let c = g.corner(bx * BLOCK, by * BLOCK, bz * BLOCK).add(pora_math.Vec3.splat(half))
+        f.list_near(l, c, reach, mut near)
+        let solid = false
+        for i in near.view_of() { if !f.forms[i].cut { solid = true } }
+        if !solid || std.f32.abs(f.layer_distance(l, near.view_of(), c)) > half * 1.7321f32 * 1.35f32 + l.folds * 1.5f32 + l.melt * 0.25f32 { continue }
+        hot.push([bx, by, bz])
+        for z in bz * BLOCK..=(bz + 1u64) * BLOCK { for y in by * BLOCK..=(by + 1u64) * BLOCK { for x in bx * BLOCK..=(bx + 1u64) * BLOCK {
+            let at = (z * g.ny + y) * g.nx + x
+            if field[at] == FAR { field[at] = f.layer_distance(l, near.view_of(), g.corner(x, y, z)) }
+        } } }
+    } } }
+    let others = Vec.new<Vec<u64>>()
+    for _ in 0..f.layers.len() { others.push(Vec.new<u64>()) }
+    for b in hot.view_of() {
+        let ready = false
+        for z in b[2] * BLOCK..(b[2] + 1u64) * BLOCK { for y in b[1] * BLOCK..(b[1] + 1u64) * BLOCK { for x in b[0] * BLOCK..(b[0] + 1u64) * BLOCK {
+            let at = (z * g.ny + y) * g.nx + x
+            let d: [f32; 8] = [0.0f32; 8]
+            let inside = 0u32
+            for k in 0u64..8u64 {
+                d[k] = field[at + (k & 1u64) + (k >> 1u64 & 1u64) * g.nx + (k >> 2u64) * g.nx * g.ny]
+                if d[k] < 0.0f32 { inside += 1u32 }
+            }
+            if inside == 0u32 || inside == 8u32 { continue }
+            if !ready {
+                ready = true
+                let c = g.corner(b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK).add(pora_math.Vec3.splat(half))
+                f.list_near(l, c, reach, mut near)
+                for o in 0..f.layers.len() { f.list_near(f.layers[o], c, half * 2.6f32 + HOLLOW_REACH + f.layers[o].melt, mut others[o]) }
+            }
+            let (sum, n) = (pora_math.VEC3_ZERO, 0.0f32)
+            for e in EDGE_ENDS {
+                let (p, q) = (e[0], e[1])
+                if (d[p] < 0.0f32) == (d[q] < 0.0f32) { continue }
+                let t = d[p] / (d[p] - d[q])
+                let (cp, cq) = (corner_of(p), corner_of(q))
+                sum = sum.add(cp.lerp(cq, t))
+                n += 1.0f32
+            }
+            let p = g.corner(x, y, z).add(sum.scale(g.cell / n))
+            if f.is_buried(index, others, p) { point[at] = HIDDEN; continue }
+            point[at] = out.vertices.len().to_u32()
+            f.push_point(l, near.view_of(), others, p, mut out)
+        } } }
+    }
+    // Every edge of the grid that goes through the surface gets a square between the four cells around it
+    let step: [u64; 3] = [1u64, g.nx, g.nx * g.ny]
+    for b in hot.view_of() {
+        for z in b[2] * BLOCK..(b[2] + 1u64) * BLOCK { for y in b[1] * BLOCK..(b[1] + 1u64) * BLOCK { for x in b[0] * BLOCK..(b[0] + 1u64) * BLOCK {
+            let at = (z * g.ny + y) * g.nx + x
+            let place: [u64; 3] = [x, y, z]
+            for axis in 0u64..3u64 {
+                let (u, v) = ((axis + 1u64) % 3u64, (axis + 2u64) % 3u64)
+                if place[u] == 0u64 || place[v] == 0u64 { continue }
+                let (in_a, in_b) = (field[at] < 0.0f32, field[at + step[axis]] < 0.0f32)
+                if in_a == in_b { continue }
+                let q: [u32; 4] = [point[at], point[at - step[u]], point[at - step[u] - step[v]], point[at - step[v]]]
+                if q[0] == std.u32.MAX || q[1] == std.u32.MAX || q[2] == std.u32.MAX || q[3] == std.u32.MAX { continue }
+                if !in_a { q = [q[3], q[2], q[1], q[0]] }
+                if q[0] == HIDDEN || q[1] == HIDDEN || q[2] == HIDDEN || q[3] == HIDDEN { continue }
+                push_square(q, mut out)
+            }
+        } } }
+    }
+}
+
+/// Marks points that nobody can see because another layer covers them
+const HIDDEN: u32 = 0xfffffffeu32
+
+priv fn Figure.is_buried(f: Figure, index: u64, others: Vec<Vec<u64>>, p: pora_math.Vec3) -> bool {
+    // Stiff parts come out from under cloth when a joint bends
+    if f.layers[index].bend == .Stiff { return false }
+    for o in 0..f.layers.len() {
+        let deep = if f.layers[o].bend == .Soft { 0.006f32 } else { 0.03f32 }
+        if o != index && f.layer_distance(f.layers[o], others[o].view_of(), p) < -deep { return true }
+    }
+    false
+}
+
+priv fn corner_of(k: u64) -> pora_math.Vec3 { v3((k & 1u64).to_f32(), (k >> 1u64 & 1u64).to_f32(), (k >> 2u64).to_f32()) }
+
+priv fn FigureMesh.gap(m: FigureMesh, a: u32, b: u32) -> f32 {
+    let (p, q) = (std.simd.f32x4.to_array(m.vertices[a.to_u64()].pos_u), std.simd.f32x4.to_array(m.vertices[b.to_u64()].pos_u))
+    v3(p[0], p[1], p[2]).dist(v3(q[0], q[1], q[2]))
+}
+
+/// Two triangles, split along the shorter way.
+priv fn push_square(q: [u32; 4], mut out: FigureMesh) {
+    let order: [u64; 6] = if out.gap(q[0], q[2]) <= out.gap(q[1], q[3]) { [0u64, 1u64, 2u64, 0u64, 2u64, 3u64] } else { [0u64, 1u64, 3u64, 1u64, 2u64, 3u64] }
+    for i in order { out.indices.push(q[i]) }
+}
+
+const TETRA: [[f32; 3]; 4] = [[1.0f32, 1.0f32, 1.0f32], [1.0f32, -1.0f32, -1.0f32], [-1.0f32, 1.0f32, -1.0f32], [-1.0f32, -1.0f32, 1.0f32]]
+
+/// Moves a point onto the surface and paints it.
+priv fn Figure.push_point(f: Figure, l: Layer, near: [u64], others: Vec<Vec<u64>>, start: pora_math.Vec3, mut out: FigureMesh) {
+    let p = start
+    let n = pora_math.VEC3_UP
+    let e = l.cell * 0.4f32
+    for round in 0u64..2u64 {
+        // Four corners of a tetrahedron give the slope with the fewest looks
+        let g = pora_math.VEC3_ZERO
+        let mean = 0.0f32
+        for k in 0u64..4u64 {
+            let c = TETRA[k]
+            let at = v3(c[0], c[1], c[2])
+            let d = f.layer_distance(l, near, p.add(at.scale(e)))
+            g = g.add(at.scale(d))
+            mean += d * 0.25f32
+        }
+        g = g.scale(0.25f32 / e)
+        n = g.normalize_or_zero()
+        p = p.sub(n.scale(std.f32.clamp(mean / std.f32.max(g.len(), 0.4f32), -l.cell * 0.5f32, l.cell * 0.5f32)))
+    }
+    // Light that gets to the point past everything near it
+    let open = 0.0f32
+    for h in [0.012f32, 0.035f32, 0.08f32] {
+        let q = p.add(n.scale(h))
+        let d = h
+        for o in 0..f.layers.len() { d = std.f32.min(d, f.layer_distance(f.layers[o], others[o].view_of(), q)) }
+        open += std.f32.clamp(d / h, 0.0f32, 1.0f32)
+    }
+    open = open / 3.0f32
+    let light = 0.25f32 + 0.75f32 * open
+    // An edge falls away on all sides, a crease rises
+    let w = std.f32.max(l.cell, 0.009f32)
+    let side = n.cross(if std.f32.abs(n.y) < 0.8f32 { pora_math.VEC3_UP } else { pora_math.VEC3_RIGHT }).normalize_or_zero()
+    let over = n.cross(side)
+    let rise = 0.0f32
+    for s in [side, side.neg(), over, over.neg()] { rise += f.layer_distance(l, near, p.add(s.scale(w))) }
+    let edge = std.f32.clamp(rise / w * 0.7f32 - 0.18f32, 0.0f32, 1.0f32)
+    let crease = std.f32.clamp(-rise / w * 0.9f32, 0.0f32, 1.0f32)
+    let paint = f.painted(l.paint, p, edge, crease, open)
+    out.vertices.push(pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([p.x, p.y, p.z, pack_color(paint.color)]),
+        norm_v: std.simd.f32x4.from_array([n.x, n.y, n.z, pack_surface(paint, light)]),
+    })
+    out.weights.push(f.weights_at(l, near, p))
+}
+
+priv fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Uneven color, worn edges, dirty hollows and stains.
+priv fn Figure.painted(f: Figure, paint: Paint, p: pora_math.Vec3, edge: f32, crease: f32, open: f32) -> Paint {
+    let out = paint
+    if paint.glow > 0.5f32 { return out }
+    let cloudy = noise(p.scale(9.0f32)) * 0.6f32 + noise(p.scale(31.0f32)) * 0.4f32
+    let even = 1.0f32 + cloudy * 0.3f32
+    for i in 0u64..3u64 { out.color[i] = paint.color[i] * even }
+    let rubbed = std.f32.clamp(edge * (1.0f32 + cloudy) * paint.wear * 1.6f32, 0.0f32, 1.0f32)
+    let dirt = std.f32.clamp(((1.0f32 - open) * 1.1f32 + crease * 0.8f32 + cloudy * 0.55f32) * paint.wear, 0.0f32, 0.85f32)
+    let grey = (paint.color[0] + paint.color[1] + paint.color[2]) / 3.0f32
+    let (bright, dark) = match paint.surface {
+        .Metal => (mix3(paint.color, [0.95f32, 0.93f32, 0.88f32], 0.55f32), [paint.color[0] * 0.24f32, paint.color[1] * 0.19f32, paint.color[2] * 0.15f32])
+        .Leather => (mix3(paint.color, [paint.color[0] * 2.4f32 + 0.03f32, paint.color[1] * 2.4f32 + 0.024f32, paint.color[2] * 2.3f32 + 0.016f32], 0.6f32), [paint.color[0] * 0.35f32, paint.color[1] * 0.32f32, paint.color[2] * 0.3f32])
+        .Skin => (mix3(paint.color, [paint.color[0] * 1.15f32, paint.color[1] * 0.95f32, paint.color[2] * 0.9f32], 0.6f32), [paint.color[0] * 0.55f32, paint.color[1] * 0.36f32, paint.color[2] * 0.32f32])
+        _ => (mix3(paint.color, [grey * 1.7f32 + 0.012f32, grey * 1.6f32 + 0.011f32, grey * 1.5f32 + 0.009f32], 0.5f32), [paint.color[0] * 0.42f32, paint.color[1] * 0.38f32, paint.color[2] * 0.34f32])
+    }
+    out.color = mix3(mix3(out.color, dark, dirt), bright, rubbed)
+    if paint.surface == .Metal { out.rough = std.f32.clamp(paint.rough + dirt * 0.45f32 - rubbed * 0.12f32 + cloudy * 0.14f32, 0.08f32, 1.0f32); out.metal = paint.metal * (1.0f32 - dirt * 0.45f32) }
+    for s in f.stains.view_of() {
+        let near = 1.0f32 - p.dist(s.at) / s.radius + noise(p.scale(42.0f32)) * 0.35f32
+        let k = std.f32.clamp(near * 3.0f32, 0.0f32, 1.0f32) * s.strength
+        if k > 0.0f32 { out.color = mix3(out.color, s.color, k); out.metal *= 1.0f32 - k; out.rough = out.rough + (0.45f32 - out.rough) * k }
+    }
+    out
+}
+
+/// Three numbers of 8 bits in one float, which holds 24 bits exactly. The square root keeps dark colors apart.
+/// `painted_vertex` in `shaders/pora_common.slang` takes both values apart again.
+priv fn pack_color(c: [f32; 3]) -> f32 {
+    let v: u32 = 0u32
+    for i in 0u64..3u64 { v = v << 8u32 | (std.f32.sqrt(std.f32.clamp(c[i], 0.0f32, 1.0f32)) * 255.0f32 + 0.5f32).to_u32() }
+    v.to_f32()
+}
+
+priv fn bits(v: f32, most: f32) -> u32 { (std.f32.clamp(v, 0.0f32, 1.0f32) * most + 0.5f32).to_u32() }
+
+/// Roughness 6 bits, metal 4, light in hollows 6, surface 4, glow 4.
+priv fn pack_surface(p: Paint, light: f32) -> f32 {
+    let kind = p.surface.number()
+    (bits(p.rough, 63.0f32) << 18u32 | bits(p.metal, 15.0f32) << 14u32 | bits(light, 63.0f32) << 8u32 | kind << 4u32 | bits(p.glow, 15.0f32)).to_f32()
+}
+
+/// The next joint up that has flesh on it: collar bones have none, so arms hang on the chest.
+priv fn held_by(j: u64) -> u64 { if j == 7u64 || j == 11u64 { 3u64 } else { PARENT[j] } }
+
+/// The same mesh for a character farther away: points of one side within `cell` metres become one. Thin parts keep both of
+/// their sides, so nothing gets holes.
+pub fn FigureMesh.simpler(m: FigureMesh, cell: f32) -> FigureMesh {
+    let out = FigureMesh { vertices: Vec.new<pora_rhi.VertexGpu>(), weights: Vec.new<pora_rhi.SkinWeightGpu>(), indices: Vec.new<u32>() }
+    let size: u64 = 1024u64
+    while size < m.vertices.len() * 2u64 { size *= 2u64 }
+    let slots = Vec.with_capacity<u32>(size)
+    for _ in 0u64..size { slots.push(std.u32.MAX) }
+    let (keys, sums, news) = (Vec.new<u64>(), Vec.new<[f32; 4]>(), Vec.with_capacity<u32>(m.vertices.len()))
+    for i in 0..m.vertices.len() {
+        let (p, n) = (std.simd.f32x4.to_array(m.vertices[i].pos_u), std.simd.f32x4.to_array(m.vertices[i].norm_v))
+        let key: u64 = 0u64
+        for k in 0u64..3u64 { key = key << 11u64 | std.f32.floor((p[k] + 4.0f32) / cell).to_u64() & 2047u64 }
+        // The side it faces, and the paint, which differs between layers
+        let (x, y, z) = (std.f32.abs(n[0]), std.f32.abs(n[1]), std.f32.abs(n[2]))
+        let side = if x >= y && x >= z { if n[0] > 0.0f32 { 0u64 } else { 1u64 } } else if y >= z { if n[1] > 0.0f32 { 2u64 } else { 3u64 } } else if n[2] > 0.0f32 { 4u64 } else { 5u64 }
+        key = (key << 3u64 | side) << 8u64 | n[3].to_u32().to_u64() & 255u64
+        let at = (key.wrapping_mul(0x9E3779B97F4A7C15u64) >> 20u64) & size - 1u64
+        while slots[at] != std.u32.MAX && keys[slots[at].to_u64()] != key { at = (at + 1u64) & size - 1u64 }
+        if slots[at] == std.u32.MAX {
+            slots[at] = out.vertices.len().to_u32()
+            keys.push(key)
+            sums.push([0.0f32; 4])
+            out.vertices.push(m.vertices[i])
+            out.weights.push(m.weights[i])
+        }
+        let id = slots[at].to_u64()
+        for k in 0u64..3u64 { sums[id][k] = sums[id][k] + p[k] }
+        sums[id][3] = sums[id][3] + 1.0f32
+        news.push(slots[at])
+    }
+    for i in 0..out.vertices.len() {
+        let c = std.simd.f32x4.to_array(out.vertices[i].pos_u)[3]
+        let t = sums[i]
+        out.vertices[i].pos_u = std.simd.f32x4.from_array([t[0] / t[3], t[1] / t[3], t[2] / t[3], c])
+    }
+    for t in 0u64..m.indices.len() / 3u64 {
+        let q = [news[m.indices[t * 3u64].to_u64()], news[m.indices[t * 3u64 + 1u64].to_u64()], news[m.indices[t * 3u64 + 2u64].to_u64()]]
+        if q[0] != q[1] && q[1] != q[2] && q[0] != q[2] { for i in q { out.indices.push(i) } }
+    }
+    out
+}
+
+/// Which joints move a point, up to four.
+priv fn Figure.weights_at(f: Figure, l: Layer, near: [u64], p: pora_math.Vec3) -> pora_rhi.SkinWeightGpu {
+    let gap: [f32; 22] = [FAR; 22]
+    if l.bend == .Stiff {
+        for i in near { let form = f.forms[i]; if !form.cut { gap[form.joint] = std.f32.min(gap[form.joint], form_distance(form, p)) } }
+    } else {
+        let end = if f.body_end > 0u64 { f.body_end } else { f.forms.len() }
+        for i in 0u64..end { let form = f.forms[i]; gap[form.joint] = std.f32.min(gap[form.joint], form_distance(form, p)) }
+    }
+    let best: u64 = 0u64
+    for j in 1u64..JOINTS { if gap[j] < gap[best] { best = j } }
+    let ids: [u32; 4] = [best.to_u32(), 0u32, 0u32, 0u32]
+    let w: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if l.bend != .Stiff {
+        let soft = if l.bend == .Loose { 0.07f32 } else { 0.024f32 }
+        for j in 0u64..JOINTS {
+            // A thigh never pulls at the other one, however near it is
+            let kin = l.bend == .Loose || held_by(j) == best || held_by(best) == j
+            if j == best || !kin { continue }
+            // Shoulders bend the most
+            let wide = if l.bend == .Soft && (held_by(j) == 3u64 || held_by(best) == 3u64) { soft * 1.7f32 } else { soft }
+            let v = std.f32.exp((gap[best] - gap[j]) / wide)
+            // Put it in its place among the strongest
+            let k: u64 = 4u64
+            while k > 1u64 && w[k - 1u64] < v { k -= 1u64 }
+            if k == 4u64 { continue }
+            let i: u64 = 3u64
+            while i > k { w[i] = w[i - 1u64]; ids[i] = ids[i - 1u64]; i -= 1u64 }
+            w[k] = v
+            ids[k] = j.to_u32()
+        }
+    }
+    let sum = w[0] + w[1] + w[2] + w[3]
+    pora_rhi.SkinWeightGpu { j0: ids[0], j1: ids[1], j2: ids[2], j3: ids[3], weights: std.simd.f32x4.from_array([w[0] / sum, w[1] / sum, w[2] / sum, w[3] / sum]) }
+}
+
+/// What moves the points of a mesh from the T-pose to where the joints are now.
+pub fn Placed.bones(p: Placed, mut out: Vec<pora_rhi.BoneMatGpu>) {
+    for j in 0u64..JOINTS {
+        let t = p.turn[j]
+        let (x, y, z) = (t.turn(pora_math.VEC3_RIGHT), t.turn(pora_math.VEC3_UP), t.turn(v3(0.0f32, 0.0f32, 1.0f32)))
+        let o = p.pos[j].sub(t.turn(rest_pos(j)))
+        out.push(pora_rhi.BoneMatGpu {
+            row0: std.simd.f32x4.from_array([x.x, y.x, z.x, o.x]),
+            row1: std.simd.f32x4.from_array([x.y, y.y, z.y, o.y]),
+            row2: std.simd.f32x4.from_array([x.z, y.z, z.z, o.z]),
+        })
+    }
+}

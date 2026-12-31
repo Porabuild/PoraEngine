@@ -1,6 +1,10 @@
 #include "pora_metal.h"
 #include <string.h>
 
+void pora_metal_set_world_seed(uint32_t seed_lo, uint32_t seed_hi) {
+    (void)seed_lo; (void)seed_hi;
+}
+
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,
     size_t vertex_count,
@@ -133,7 +137,8 @@ uint64_t pora_metal_device_name(uint8_t *dst, size_t dst_len) {
     return (uint64_t)len;
 }
 
-uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app) {
+uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app, uint32_t present) {
+    (void)present;
     (void)width; (void)height; (void)title; (void)activate_app;
     return 0;
 }
@@ -146,6 +151,8 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
     }
     return -99;
 }
+
+void pora_metal_win_capture_pointer(uint64_t win_handle, uint32_t capture) { (void)win_handle; (void)capture; }
 
 int32_t pora_metal_win_present(
     uint64_t win_handle,
@@ -167,4 +174,31 @@ int32_t pora_metal_win_present(
 
 void pora_metal_win_close(uint64_t win_handle) {
     (void)win_handle;
+}
+
+uint64_t pora_metal_last_error(uint8_t *dst, size_t dst_len) {
+    const char *msg = "Metal is only available on macOS";
+    size_t len = strlen(msg);
+    if (len > dst_len) len = dst_len;
+    if (dst && len > 0) memcpy(dst, msg, len);
+    return (uint64_t)len;
+}
+
+int32_t pora_metal_validate_shader_dir(const char *shader_dir) {
+    (void)shader_dir;
+    return -99;
+}
+
+int32_t pora_metal_can_trace(void) { return 0; }
+int32_t pora_metal_use_metalfx(void) { return 0; }
+int32_t pora_metal_upload_ray_meshes(const uint32_t *meshes, size_t count) { (void)meshes; (void)count; return -99; }
+
+int32_t pora_metal_set_lamp_shadows(const PoraLampDrawGpu *draws, size_t draw_count, const PoraDrawInstance *instances, size_t instance_count) {
+    (void)draws; (void)draw_count; (void)instances; (void)instance_count;
+    return -99;
+}
+
+int32_t pora_metal_set_flat_layer(const PoraFlatQuadGpu *quads, size_t quad_count, const uint32_t *art, size_t art_count) {
+    (void)quads; (void)quad_count; (void)art; (void)art_count;
+    return -99;
 }

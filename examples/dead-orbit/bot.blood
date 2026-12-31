@@ -1,0 +1,128 @@
+/// A computed player: walks the shortest way to the next goal, aims with the mouse, shoots, reloads and fetches health.
+/// It only makes `Input`, so what it can do, a person can do too. The tests use it, and `autoplay` writes its run as a
+/// script for the commands of the game.
+namespace game
+
+@derive(Copy)
+struct Bot { last: pora_math.Vec3, stuck: u32, strafe: f32, clock: u32, brave: bool }
+
+fn Bot.new() -> Bot { Bot { last: pora_math.VEC3_ZERO, stuck: 0u32, strafe: 1.0f32, clock: 0u32, brave: true } }
+
+/// The nearest pickup of this kind that is there now, by steps to walk
+fn nearest_item(g: Station, item: Item, ways: Vec<u16>) -> Option<pora_math.Vec3> {
+    let best = FAR
+    let found: Option<pora_math.Vec3> = .None
+    for i in 0u64..g.pickups.len() {
+        let p = g.pickups[i]
+        let n = way_length(ways, p.pos)
+        if p.item == item && !p.taken && n < best { best = n; found = .Some(p.pos) }
+    }
+    found
+}
+
+fn Bot.play(mut b: Bot, g: Station) -> pora_game.Input {
+    b.clock += 1u32
+    let eye = g.eye()
+    let p = g.pos()
+    let here = ways_to(spot_at(p), g.has_card)
+
+    // Whom to shoot: the nearest robot in sight, or the coupling or reactor that is next
+    let target: Option<pora_math.Vec3> = .None
+    let fight = false
+    let best = 24.0f32
+    for i in 0u64..g.robots.len() {
+        let at = g.where_is(g.robots[i].body).add(v3(0.0f32, 0.35f32, 0.0f32))
+        let d = at.sub(eye)
+        if d.len() >= best { continue }
+        if g.world.ray(eye, d, d.len() + 1.0f32, g.hero) is .Some(hit) {
+            if hit.id == g.robots[i].body { best = d.len(); target = .Some(at); fight = true }
+        }
+    }
+    let to = if !g.has_scatter { g.pickups[0u64].pos } else { let (_, at) = g.goal(); at }
+    if target is .None && g.has_card {
+        let d = to.sub(eye)
+        if d.len() < 12.0f32 && g.world.ray(eye, d, 12.0f32, g.hero) is .Some(hit) {
+            if g.world.find(hit.id) is .Some(i) { if g.world.bodies[i].tag == COUPLING || g.world.bodies[i].tag == CORE { target = .Some(hit.at) } }
+        }
+    }
+    if g.hp < 55.0f32 { if nearest_item(g, .Medkit, here) is .Some(at) { to = at } }
+    else if g.guns[0u64].spare < 30u32 { if nearest_item(g, .Rivets, here) is .Some(at) { to = at } }
+
+    // Which way to walk
+    let ways = ways_to(spot_at(to), g.has_card)
+    let steps = way_length(ways, p)
+    let way = if steps == 0u16 { to } else { next_way(ways, p, g.has_card) }
+    let go = v3(way.x - p.x, 0.0f32, way.z - p.z)
+    let inp = pora_game.Input {}
+    let aim = if target is .Some(at) { at.sub(eye) } else { go.add(v3(0.0f32, -0.02f32, 0.0f32)) }
+    let level = std.f32.sqrt(aim.x * aim.x + aim.z * aim.z)
+    let left = turn_between(g.yaw, yaw_to(aim))
+    let up = std.f32.atan2(aim.y, std.f32.max(0.01f32, level)) - g.pitch
+    // Quarters of a point, so a script can repeat the very same movement
+    inp.mouse_dx = std.f32.round(std.f32.clamp(-left / LOOK_SPEED * 0.4f32, -50.0f32, 50.0f32) * 4.0f32) * 0.25f32
+    inp.mouse_dy = std.f32.round(std.f32.clamp(-up / LOOK_SPEED * 0.4f32, -50.0f32, 50.0f32) * 4.0f32) * 0.25f32
+
+    if b.clock % 45u32 == 0u32 { b.strafe = -b.strafe }
+    let local = pora_math.Quat.from_yaw(-g.yaw).turn(go.normalize_or_zero())
+    if fight && best < 11.0f32 && g.hp >= 55.0f32 {
+        inp.down |= if b.strafe > 0.0f32 { pora_game.Key.D.mask() } else { pora_game.Key.A.mask() }
+    } else if !(target is .Some(_)) || fight || steps > 4u16 {
+        if local.z < -0.38f32 { inp.down |= pora_game.Key.W.mask() }
+        if local.z > 0.38f32 { inp.down |= pora_game.Key.S.mask() }
+        if local.x > 0.38f32 { inp.down |= pora_game.Key.D.mask() }
+        if local.x < -0.38f32 { inp.down |= pora_game.Key.A.mask() }
+        if !fight && local.z < -0.8f32 { inp.down |= pora_game.Key.Shift.mask() }
+        if p.dist(b.last) < 0.01f32 { b.stuck += 1u32 } else { b.stuck = 0u32 }
+        if b.stuck > 40u32 { inp.down |= pora_game.Key.Space.mask() | (if b.strafe > 0.0f32 { pora_game.Key.D.mask() } else { pora_game.Key.A.mask() }) }
+    }
+    b.last = p
+    if b.brave && target is .Some(_) && std.f32.abs(left) < 0.06f32 && std.f32.abs(up) < 0.06f32 {
+        inp.down |= pora_game.Key.MouseLeft.mask()
+    }
+    let shells = g.guns[1u64].mag + g.guns[1u64].spare > 0u32
+    let gun: u32 = if fight && best < 6.0f32 && g.has_scatter && shells { 1u32 } else { 0u32 }
+    if g.gun != gun && b.clock % 20u32 == 0u32 { inp.down |= if gun == 1u32 { pora_game.Key.Num2.mask() } else { pora_game.Key.Num1.mask() } }
+    if !fight && g.guns[g.gun.to_u64()].mag * 2u32 < mag_size(g.gun) && b.clock % 20u32 == 10u32 { inp.down |= pora_game.Key.R.mask() }
+    inp
+}
+
+/// Plays until the end or for `most` steps. The result is the game and the inputs that led there.
+fn play_through(seed: u64, most: u32) -> (Station, Vec<pora_game.Input>) {
+    let g = Station.new(seed)
+    let b = Bot.new()
+    let inputs = Vec.new<pora_game.Input>()
+    let last: u64 = 0u64
+    for _ in 0u32..most {
+        let inp = b.play(g)
+        inp.hit = inp.down & ~last
+        last = inp.down
+        g.advance(inp)
+        inputs.push(inp)
+        if g.ending != .Playing { break }
+    }
+    (g, inputs)
+}
+
+fn input_text(inp: pora_game.Input) -> str {
+    let out = ""
+    for i in 0u64..pora_game.ALL_KEYS.len() {
+        if (inp.down >> i.to_u32().to_u64()) & 1u64 == 1u64 { if !out.is_empty() { out.push("+") }; out.push(pora_game.ALL_KEYS[i].name()) }
+    }
+    if inp.mouse_dx != 0.0f32 || inp.mouse_dy != 0.0f32 { if !out.is_empty() { out.push("+") }; out.push("mouse:${inp.mouse_dx},${inp.mouse_dy}") }
+    if out.is_empty() { "wait" } else { out }
+}
+
+/// The inputs as text for `--script`
+fn script_text(inputs: Vec<pora_game.Input>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        let n: u64 = 1u64
+        while i + n < inputs.len() && inputs[i + n].down == inputs[i].down && inputs[i + n].mouse_dx == inputs[i].mouse_dx && inputs[i + n].mouse_dy == inputs[i].mouse_dy { n += 1u64 }
+        if !out.is_empty() { out.push(" ") }
+        out.push(input_text(inputs[i]))
+        if n > 1u64 { out.push("*$n") }
+        i += n
+    }
+    out
+}

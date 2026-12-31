@@ -1,0 +1,206 @@
+/// First person room: mouse look, walking, jumping, a gun, targets and crates to knock over. Rules first, drawing at the
+/// end.
+namespace pora_fps
+
+const DT: f32 = pora_game.STEP_S
+const WALK_SPEED: f32 = 5.0f32
+const JUMP_SPEED: f32 = 4.5f32
+/// Radians per point of mouse movement
+const LOOK_SPEED: f32 = 0.0025f32
+/// Radians per second with the stick pushed all the way
+const STICK_LOOK_SPEED: f32 = 3.0f32
+const ROOM: f32 = 8.0f32
+const BODY: f32 = 0.35f32
+const HEIGHT: f32 = 1.8f32
+/// From the middle of the body to the eyes
+const EYES: f32 = 0.75f32
+const RELOAD_S: f32 = 0.18f32
+/// Kilograms times metres per second
+const BULLET_PUSH: f32 = 400.0f32
+
+// What a body is, in its `tag`
+const FLOOR: u32 = 0u32
+const SIDE_WALL: u32 = 1u32
+const END_WALL: u32 = 2u32
+const HERO: u32 = 3u32
+const TARGET: u32 = 4u32
+const CRATE: u32 = 5u32
+
+/// Everything that can change, so a save holds the whole game.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FpsRoom {
+    pub world: pora_game.World
+    /// Id of the player's body
+    pub hero: u32
+    /// 0 looks along -Z; positive turns left
+    pub yaw: f32
+    /// Positive looks up
+    pub pitch: f32
+    pub reload_s: f32
+    pub shots: u32
+    pub hits: u32
+    /// Where the last target was hit
+    pub hit_at: pora_math.Vec3
+    /// Crates that fell or got pushed over, counted for the sound
+    pub knocks: u32
+}
+
+priv fn at(x: f32, y: f32, z: f32) -> pora_math.Vec3 { pora_math.Vec3.new(x, y, z) }
+
+priv fn FpsRoom.place(mut g: FpsRoom, b: pora_game.Body, tag: u32) -> u32 {
+    let id = g.world.add(b)
+    if g.world.find(id) is .Some(i) { g.world.bodies[i].tag = tag }
+    id
+}
+
+pub fn FpsRoom.new() -> FpsRoom {
+    let g = FpsRoom {
+        world: pora_game.World.new(), hero: 0u32, yaw: 0.0f32, pitch: 0.0f32, reload_s: 0.0f32, shots: 0u32, hits: 0u32,
+        hit_at: pora_math.VEC3_ZERO, knocks: 0u32,
+    }
+    let d = ROOM * 2.0f32
+    let _ = g.place(pora_game.Body.wall(at(0.0f32, -0.5f32, 0.0f32), at(d, 1.0f32, d)), FLOOR)
+    for side in [-1.0f32, 1.0f32] {
+        let _ = g.place(pora_game.Body.wall(at(side * (ROOM + 0.5f32), 2.0f32, 0.0f32), at(1.0f32, 4.0f32, d + 2.0f32)), SIDE_WALL)
+        let _ = g.place(pora_game.Body.wall(at(0.0f32, 2.0f32, side * (ROOM + 0.5f32)), at(d, 4.0f32, 1.0f32)), END_WALL)
+    }
+    for p in [at(0.0f32, 1.65f32, -7.0f32), at(-4.0f32, 1.0f32, -6.0f32), at(4.5f32, 2.6f32, -5.0f32)] {
+        let _ = g.place(pora_game.Body.wall(p, pora_math.Vec3.splat(1.0f32)), TARGET)
+    }
+    // A pyramid of crates: 3, 2, 1
+    for row in 0u32..3u32 {
+        for k in 0u32..3u32 - row {
+            let p = at(-6.5f32 + k.to_f32() * 0.85f32 + row.to_f32() * 0.42f32, 0.4f32 + row.to_f32() * 0.8f32, -1.0f32)
+            let _ = g.place(pora_game.Body.crate(p, pora_math.Vec3.splat(0.8f32)), CRATE)
+        }
+    }
+    g.hero = g.place(pora_game.Body.walker(at(0.0f32, HEIGHT * 0.5f32, 5.0f32), BODY, HEIGHT), HERO)
+    g
+}
+
+pub fn FpsRoom.pos(g: FpsRoom) -> pora_math.Vec3 {
+    if g.world.find(g.hero) is .Some(i) { g.world.bodies[i].pos } else { pora_math.VEC3_ZERO }
+}
+
+pub fn FpsRoom.eye(g: FpsRoom) -> pora_math.Vec3 { g.pos().add(at(0.0f32, EYES, 0.0f32)) }
+
+/// How the view is turned: first up or down, then around.
+priv fn FpsRoom.view(g: FpsRoom) -> pora_math.Quat {
+    pora_math.Quat.from_yaw(g.yaw).mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, g.pitch))
+}
+
+const SHOT_SOUND: str = "noise 7000-600 0.16 0.55 + sine 190-50 0.14 0.6"
+const HIT_SOUND: str = "triangle 1500-900 0.05 0.7 | triangle 700-300 0.16 0.7"
+const KNOCK_SOUND: str = "noise 900-300 0.07 0.7 + triangle 210-120 0.09 0.6"
+
+priv fn FpsRoom.shoot(mut g: FpsRoom) {
+    g.reload_s = RELOAD_S
+    g.shots += 1u32
+    let dir = g.view().turn(pora_math.VEC3_FORWARD)
+    let .Some(hit) = g.world.ray(g.eye(), dir, 100.0f32, g.hero) else { return }
+    let .Some(i) = g.world.find(hit.id) else { return }
+    if g.world.bodies[i].tag == TARGET {
+        g.hits += 1u32
+        g.hit_at = hit.at
+        let _ = g.world.remove(hit.id)
+    } else { g.world.push_at(hit.id, dir.scale(BULLET_PUSH), hit.at) }
+}
+
+priv fn FpsRoom.advance(mut g: FpsRoom, inp: pora_game.Input) {
+    g.yaw -= inp.mouse_dx * LOOK_SPEED + inp.look_x * STICK_LOOK_SPEED * DT
+    g.pitch = std.f32.clamp(g.pitch - inp.mouse_dy * LOOK_SPEED + inp.look_y * STICK_LOOK_SPEED * DT, -1.5f32, 1.5f32)
+    let (side, ahead) = inp.go()
+    let want = pora_math.Quat.from_yaw(g.yaw).turn(at(side, 0.0f32, -ahead)).scale(WALK_SPEED)
+    let _ = g.world.walk(g.hero, want, if inp.held(.Space) || inp.held(.PadA) { JUMP_SPEED } else { 0.0f32 })
+    g.reload_s = std.f32.max(0.0f32, g.reload_s - DT)
+    if (inp.held(.MouseLeft) || inp.held(.PadR2)) && g.reload_s <= 0.0f32 { g.shoot() }
+    g.world.step()
+    for k in 0u64..g.world.hits.len() {
+        let h = g.world.hits[k]
+        if h.speed > 1.0f32 && h.a != g.hero && h.b != g.hero { g.knocks += 1u32 }
+    }
+}
+
+impl pora_game.Game for FpsRoom {
+    fn title() -> str { "FPS room" }
+    fn start(seed: u64) -> FpsRoom { FpsRoom.new() }
+    fn step(mut g: FpsRoom, inp: pora_game.Input) { g.advance(inp) }
+
+    fn draw(g: FpsRoom, mut s: pora_game.Scene) {
+        s.capture_pointer = true
+        s.sound(SHOT_SOUND, g.shots, 0.7f32)
+        s.sound_at(HIT_SOUND, g.hits, 0.9f32, g.hit_at)
+        s.sound(KNOCK_SOUND, g.knocks, 0.4f32)
+        let eye = g.eye()
+        let turn = g.view()
+        let dir = turn.turn(pora_math.VEC3_FORWARD)
+        s.camera = .Look { eye, target: eye.add(dir), fov_deg: 70.0f32 }
+        for i in 0u64..g.world.bodies.len() {
+            let tag = g.world.bodies[i].tag
+            if tag == HERO { continue }
+            if tag == TARGET { s.cube_with(g.world.bodies[i].pos, pora_math.Vec3.splat(1.0f32), 0.0f32, [0.9f32, 0.12f32, 0.05f32], 0.3f32); continue }
+            s.body(g.world.bodies[i], if tag == FLOOR { [0.22f32, 0.2f32, 0.18f32] } else if tag == SIDE_WALL { [0.35f32, 0.38f32, 0.45f32] }
+                else if tag == END_WALL { [0.45f32, 0.4f32, 0.35f32] } else { [0.5f32, 0.3f32, 0.12f32] })
+        }
+        s.light(at(0.0f32, 3.4f32, 0.0f32), 12.0f32, [1.0f32, 0.85f32, 0.6f32], 25.0f32)
+        // The gun turns with the view
+        let kick = g.reload_s / RELOAD_S * 0.05f32
+        let hand = eye.add(turn.turn(at(0.19f32, -0.18f32, kick - 0.62f32)))
+        s.cube_turned(hand, at(0.032f32, 0.04f32, 0.3f32), turn, [0.05f32, 0.055f32, 0.065f32], 0.0f32)
+        s.cube_turned(hand.add(turn.turn(at(0.0f32, 0.026f32, -0.13f32))), at(0.007f32, 0.013f32, 0.015f32), turn, [0.7f32, 0.72f32, 0.75f32], 0.0f32)
+        s.cube_turned(hand.add(turn.turn(at(0.0f32, -0.055f32, 0.1f32))), at(0.028f32, 0.09f32, 0.045f32), turn, [0.12f32, 0.08f32, 0.05f32], 0.0f32)
+        if g.reload_s > RELOAD_S * 0.6f32 {
+            s.light(eye.add(dir.scale(0.9f32)), 6.0f32, [1.0f32, 0.6f32, 0.2f32], 30.0f32)
+        }
+
+        // Crosshair: four short lines that spread after a shot
+        let (cx, cy) = (s.screen_w * 0.5f32, pora_game.SCREEN_H * 0.5f32)
+        let gap = 12.0f32 + g.reload_s / RELOAD_S * 10.0f32
+        for side in [-1.0f32, 1.0f32] {
+            s.panel(.Screen { x: cx + side * gap, y: cy }, 10.0f32, 2.0f32, 0.0f32, pora_game.WHITE, 0.9f32)
+            s.panel(.Screen { x: cx, y: cy + side * gap }, 2.0f32, 10.0f32, 0.0f32, pora_game.WHITE, 0.9f32)
+        }
+        s.panel(.Screen { x: 132.0f32, y: 676.0f32 }, 216.0f32, 48.0f32, 8.0f32, [0.0f32; 3], 0.5f32)
+        s.text("HITS ${g.hits}  SHOTS ${g.shots}", .Screen { x: 132.0f32, y: 676.0f32 }, 18.0f32, .Center, pora_game.WHITE)
+    }
+}
+
+priv fn play(script: str) -> FpsRoom {
+    let g: FpsRoom = pora_game.Game.start<FpsRoom>(1u64)
+    match pora_game.parse_script(script) {
+        .Ok(inputs) => { for i in 0..inputs.len() { g.advance(inputs[i]) } }
+        .Err(_) => assert false
+    }
+    g
+}
+
+test "shooting hits what the crosshair is on" {
+    assert play("MouseLeft").hits == 1u32
+    // Turned away: a shot, but no hit
+    let away = play("mouse:100,0*6 MouseLeft")
+    assert away.shots == 1u32 && away.hits == 0u32
+    // Up is up: the high target on the right needs a look right and up
+    let g = play("mouse:21,-4*8 MouseLeft")
+    assert g.hits == 1u32 && g.hit_at.x > 3.5f32
+}
+
+test "walking follows the view, stops at walls and jumps" {
+    let g = play("W*60").pos()
+    assert std.f32.abs(g.z) < 0.1f32 && std.f32.abs(g.x) < 0.01f32
+    // A quarter turn right, then ahead is +X
+    let r = play("mouse:62.8318,0*10 W*300").pos()
+    assert std.f32.abs(r.x - (ROOM - BODY)) < 0.01f32 && std.f32.abs(r.z - 5.0f32) < 0.1f32
+    assert play("wait*5 Space*20").pos().y > HEIGHT * 0.5f32 + 0.7f32
+}
+
+test "a shot pushes a crate out of the pyramid and the rest comes down" {
+    let g = play("mouse:-34,1.5*10 MouseLeft*60 wait*120")
+    assert g.shots == 6u32 && g.hits == 0u32 && g.knocks > 0u32
+    let moved: u32 = 0u32
+    let first = FpsRoom.new()
+    for i in 0u64..first.world.bodies.len() {
+        if first.world.bodies[i].tag == CRATE && first.world.bodies[i].pos.dist(g.world.bodies[i].pos) > 0.3f32 { moved += 1u32 }
+    }
+    assert moved >= 2u32
+}

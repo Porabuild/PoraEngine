@@ -7,41 +7,20 @@ import {
   TRANSPORT_WEBRTC,
   TRANSPORT_WS_RELAY,
 } from "./net_client.js";
+import { FIXED_DT, createFixedStepClock } from "./fixed_step.js";
+import {
+  createRenderBackend, createMeshPool, askServerForShaders,
+  MAX_MESH_ASSETS, MAX_INSTANCES, MAX_LIGHTS, UNIFORM_FLOATS, MAX_PARTICLE_EMITTERS, MAX_SKIN_BONES, MAX_SDF_OCCLUDERS,
+} from "./pora_renderer.js";
 
-const MAX_MESH_ASSETS = 64;
-const MAX_INSTANCES = 4096;
-const MAX_LIGHTS = 1024;
-const UNIFORM_FLOATS = 100;
-const UNIFORM_BYTES = 400;
-const FIXED_DT = 1.0 / 60.0;
-const PORA_FLAG_MEGA_GEOM = 1;
-const PORA_FLAG_VSM = 2;
-const PORA_FLAG_RESTIR = 4;
-const PORA_FLAG_RC_GI_AO = 8;
-const PORA_FLAG_HDR_POST = 16;
-const PORA_FLAG_SVT_ATLAS = 32;
-const PORA_FLAG_SVT_NORMAL = 64;
-const PORA_FLAG_GPU_PARTICLES = 128;
-const PORA_FLAG_SSR = 256;
-const PORA_FLAG_CLUSTER_INDIRECT = 512;
-const PORA_FLAG_GPU_SKINNING = 1024;
-const PORA_FLAG_RT_SHADOWS_REFL = 2048;
-const PORA_FLAG_HW_RT_ACTIVE = 4096;
-const PORA_FLAG_COMPETITIVE_ESPORTS = 8192;
-const PORA_FLAG_NANITE_VISBUF = 16384;
-const PORA_FLAG_NB_SVT = 32768;
-const PORA_FLAG_TSR_MOTION = 65536;
-const MAX_GPU_PARTICLES = 4096;
-const MAX_PARTICLE_EMITTERS = 16;
-const MAX_SKIN_BONES = 4096;
-const MAX_SDF_OCCLUDERS = 128;
-const MAX_NANITE_VIS_CLUSTERS = 16384;
-const NANITE_COUNTERS_UINTS = 16384;
-const NANITE_SKIN_SCRATCH_VERTS = 8192 * 64;
-const RESTIR_COLS = 120;
-const RESTIR_ROWS = 68;
-const RESTIR_TILES = RESTIR_COLS * RESTIR_ROWS;
-const BLOOM_MIPS = 5;
+// PoE2-style ~55° top-down isometric camera constants (mirrored from packages/pora_rhi/rhi.blood)
+const W10_CAM_OFFSET_Y = 16.8;
+const W10_CAM_OFFSET_Z = 11.8;
+const W10_CAM_TARGET_Y = 0.85;
+const W10_CAM_FOV_RAD = 0.60;
+const W10_VSM_ORTHO_HALF = 20.0;
+const RPG_CMD_REROLL_SEED = 8;
+const W10_BIOME_NAMES = ["ashen_highlands", "sunken_mire", "obsidian_catacombs"];
 const W9_MESH_CAPE_ID = 5;
 const W9_MESH_GRASS_ID = 20;
 const W9_CAPE_VERTS = 96;
@@ -62,7 +41,7 @@ function formatHex64(lo, hi) {
 }
 
 const HUD_ROOT_IDS = [
-  "hud-top-left", "hud-top-right", "boss-hp-bar", "minimap-wrap", "engine-lab-panel",
+  "hud-top-left", "party-frames", "hud-top-right", "boss-hp-bar", "minimap-wrap", "engine-lab-panel",
   "arpg-bottom-bar", "arpg-drawer", "arpg-tooltip", "hud", "diag", "scene-controls",
   "weapon-toggle", "telemetry-strip", "controls", "coop-panel",
 ];
@@ -594,87 +573,52 @@ function uploadPpakAssets(device, ppakBuf) {
     throw new Error(`Expected w9_nanite_tris = ${nNaniteTris * 4} B, got ${naniteTrisBytes.byteLength} B`);
   }
 
-  const staticVertBase64 = (nVerts + 63) & ~63;
-  const totalVBufBytes = Math.max(vertsBytes.byteLength, (staticVertBase64 + NANITE_SKIN_SCRATCH_VERTS) * 32);
-  const vBuf = device.createBuffer({
-    size: totalVBufBytes,
-    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  if (vertsBytes.byteLength > 0) device.queue.writeBuffer(vBuf, 0, vertsBytes);
-
-  const idxBuf = device.createBuffer({
-    size: Math.max(4, idxsBytes.byteLength),
-    usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
-  });
-  if (idxsBytes.byteLength > 0) device.queue.writeBuffer(idxBuf, 0, idxsBytes);
-
-  const meshDescBuf = device.createBuffer({
-    size: Math.max(32, MAX_MESH_ASSETS * 32),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  if (nMeshes > 0) device.queue.writeBuffer(meshDescBuf, 0, descsBytes.subarray(0, nMeshes * 32));
-
-  const clusterBuf = device.createBuffer({
-    size: Math.max(64, clustersBytes.byteLength),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  if (clustersBytes.byteLength > 0) device.queue.writeBuffer(clusterBuf, 0, clustersBytes);
-
-  const naniteClusterBuf = device.createBuffer({
-    size: Math.max(96, naniteClustersBytes.byteLength),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  if (naniteClustersBytes.byteLength > 0) device.queue.writeBuffer(naniteClusterBuf, 0, naniteClustersBytes);
-
-  const nanitePackedTriBuf = device.createBuffer({
-    size: Math.max(4, naniteTrisBytes.byteLength),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  if (naniteTrisBytes.byteLength > 0) device.queue.writeBuffer(nanitePackedTriBuf, 0, naniteTrisBytes);
-
-  const skinWeightBuf = device.createBuffer({
-    size: Math.max(32, nVerts * 32),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  if (skinWeightsBytes.byteLength > 0) device.queue.writeBuffer(skinWeightBuf, 0, skinWeightsBytes);
-
+  const pool = createMeshPool(device, { vertsBytes, idxsBytes, descsBytes, clustersBytes, skinWeightsBytes, naniteClustersBytes, naniteTrisBytes });
+  const { ranges } = pool;
   const descsU32 = new Uint32Array(descsBytes.buffer, 0, nMeshes * 8);
-  const ranges = [];
-  let maxNaniteClPerMesh = 0;
-  let allMeshesHaveNanitePad0 = nNaniteClusters > 0;
-  for (let m = 0; m < nMeshes; m++) {
-    const pad0 = descsU32[m * 8 + 7];
-    const naniteClCount = (pad0 >>> 16) & 0xFFFF;
-    if (naniteClCount > maxNaniteClPerMesh) maxNaniteClPerMesh = naniteClCount;
-    if (naniteClCount === 0) allMeshesHaveNanitePad0 = false;
-    ranges.push({
-      firstVertex: descsU32[m * 8 + 0],
-      vertexCount: descsU32[m * 8 + 1],
-      first: descsU32[m * 8 + 2],
-      count: descsU32[m * 8 + 3],
-      firstCluster: descsU32[m * 8 + 4],
-      clusterCount: descsU32[m * 8 + 5],
-      materialFlags: descsU32[m * 8 + 6],
-      naniteFirstCluster: pad0 & 0xFFFF,
-      naniteClusterCount: naniteClCount,
-    });
-  }
-  const naniteClusterStride = allMeshesHaveNanitePad0 && maxNaniteClPerMesh > 0
-    ? maxNaniteClPerMesh
-    : nNaniteClusters;
   const capeVertOff = nMeshes > W9_MESH_CAPE_ID ? descsU32[W9_MESH_CAPE_ID * 8] : 0;
   const folVertOff = nMeshes > W9_MESH_GRASS_ID ? descsU32[W9_MESH_GRASS_ID * 8] : 0;
 
-  const meshPool = {
-    vBuf, idxBuf, meshDescBuf, clusterBuf, skinWeightBuf, skinWeightCount: nVerts,
-    naniteClusterBuf, nanitePackedTriBuf,
-    naniteClusterCount: nNaniteClusters,
-    naniteTriCount: nNaniteTris,
-    naniteClusterStride,
-    capeVertOff,
-    folVertOff,
-    ranges, meshCount: nMeshes, vertexCount: nVerts, indexCount: nIdxs, clusterCount: nClusters,
-  };
+  const naniteClustersOrigU32 = new Uint32Array(naniteClustersBytes.slice().buffer);
+  const naniteClustersU32 = new Uint32Array(naniteClustersBytes.slice().buffer);
+  const naniteClustersF32 = new Float32Array(naniteClustersU32.buffer);
+  const terrainReheightMeshes = [];
+  for (const m of [0, 2]) {
+    if (m >= nMeshes) continue;
+    const r = ranges[m];
+    const baseByteStart = r.firstVertex * 32;
+    const baseByteLen = r.vertexCount * 32;
+    let vMin = nVerts;
+    let vMax = 0;
+    const clEnd = Math.min(nNaniteClusters, r.naniteFirstCluster + r.naniteClusterCount);
+    for (let ci = r.naniteFirstCluster; ci < clEnd; ci++) {
+      const b = ci * 24;
+      const fv = naniteClustersOrigU32[b + 16];
+      const vc = (naniteClustersOrigU32[b + 18] >>> 8) & 0xFF;
+      if (fv < vMin) vMin = fv;
+      if (fv + vc > vMax) vMax = fv + vc;
+    }
+    if (vMax > nVerts) vMax = nVerts;
+    const dagVerts = vMax > vMin ? (vMax - vMin) : 0;
+    terrainReheightMeshes.push({
+      meshId: m,
+      naniteFirstCluster: r.naniteFirstCluster,
+      naniteClusterCount: r.naniteClusterCount,
+      base: {
+        byteStart: baseByteStart,
+        vertexCount: r.vertexCount,
+        floats: new Float32Array(vertsBytes.slice(baseByteStart, baseByteStart + baseByteLen).buffer),
+      },
+      dag: dagVerts > 0 ? {
+        firstVertex: vMin,
+        byteStart: vMin * 32,
+        vertexCount: dagVerts,
+        floats: new Float32Array(vertsBytes.slice(vMin * 32, vMax * 32).buffer),
+      } : null,
+    });
+  }
+
+  const meshPool = { ...pool, naniteClustersOrigU32, naniteClustersU32, naniteClustersF32, capeVertOff, folVertOff, terrainReheightMeshes };
 
   // Wave 9 16-Material 8:1 NB-SVT Atlas (1024x512 = 513 KiB, zero raw RGBA8!)
   const svtHdrBytes = readPpakEntry(archive, "w9_nb_svt_header");
@@ -724,1946 +668,6 @@ function uploadPpakAssets(device, ppakBuf) {
   return { meshPool, svtAtlas };
 }
 
-async function fetchTextIfOk(url) {
-  try {
-    const r = await fetch(url);
-    if (!r.ok) return null;
-    const text = await r.text();
-    return text.length > 64 ? text : null;
-  } catch {
-    return null;
-  }
-}
-
-// =============================================================================
-// WebGPU v4/v5 Full 7/8-Pass Pipeline (1:1 Slang WGSL Parity with Metal 4 / Vulkan / DX12)
-// =============================================================================
-async function createRenderBackend(device, canvasFormat, meshPool, svtAtlas, wantV4) {
-  const align = Math.max(256, device.limits?.minStorageBufferOffsetAlignment || 256);
-  const instSliceBytes = MAX_INSTANCES * 64;
-  // Sized for full 64-mesh dynamic-offset alignment headroom + trailing instSliceBytes binding window (#43 fix)
-  const instBufBytes = instSliceBytes * 2 + MAX_MESH_ASSETS * align;
-  const uniformBuf = device.createBuffer({ size: UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const instBuf = device.createBuffer({ size: instBufBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-  const lightBuf = device.createBuffer({ size: MAX_LIGHTS * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-
-  // Check `/api/shaders` (200 JSON, zero 404 console noise) to detect Wave 4..8 Slang WGSL
-  let v4Shaders = null;
-  if (wantV4) {
-    let v4Ready = false;
-    let hasParticlesShader = false;
-    let hasRtSdfShader = false;
-    let v8Ready = false;
-    try {
-      const probe = await fetch("/api/shaders");
-      if (probe.ok) {
-        const info = await probe.json();
-        v4Ready = Boolean(info && info.v4Ready);
-        hasParticlesShader = Boolean(info && info.hasParticles);
-        hasRtSdfShader = Boolean(info && info.hasRtSdf);
-        v8Ready = Boolean(info && info.v8Ready);
-      }
-    } catch {}
-    if (v4Ready) {
-      const [
-        megaWgsl, vsmWgsl, hizWgsl, arenaWgsl, giWgsl, postWgsl, particleWgsl, rtSdfWgsl,
-        naniteCullWgsl, naniteRasterWgsl, naniteShadeWgsl, naniteTsrWgsl,
-      ] = await Promise.all([
-        fetchTextIfOk("../out/shaders/mega_geometry.slang.wgsl"),
-        fetchTextIfOk("../out/shaders/vsm_shadow.slang.wgsl"),
-        fetchTextIfOk("../out/shaders/hiz_downsample.slang.wgsl"),
-        fetchTextIfOk("../out/shaders/arena_pbr.slang.wgsl"),
-        fetchTextIfOk("../out/shaders/radiance_cascades_gi.slang.wgsl"),
-        fetchTextIfOk("../out/shaders/post_agx_bloom.slang.wgsl"),
-        hasParticlesShader ? fetchTextIfOk("../out/shaders/gpu_particles.slang.wgsl") : Promise.resolve(null),
-        hasRtSdfShader ? fetchTextIfOk("../out/shaders/rt_sdf_trace.slang.wgsl") : Promise.resolve(null),
-        v8Ready ? fetchTextIfOk("../out/shaders/nanite_cull.slang.wgsl") : Promise.resolve(null),
-        v8Ready ? fetchTextIfOk("../out/shaders/nanite_raster.slang.wgsl") : Promise.resolve(null),
-        v8Ready ? fetchTextIfOk("../out/shaders/nanite_shade.slang.wgsl") : Promise.resolve(null),
-        v8Ready ? fetchTextIfOk("../out/shaders/nanite_tsr.slang.wgsl") : Promise.resolve(null),
-      ]);
-      if (megaWgsl && vsmWgsl && hizWgsl && arenaWgsl && giWgsl && postWgsl) {
-        v4Shaders = {
-          megaWgsl, vsmWgsl, hizWgsl, arenaWgsl, giWgsl, postWgsl, particleWgsl, rtSdfWgsl,
-          naniteCullWgsl, naniteRasterWgsl, naniteShadeWgsl, naniteTsrWgsl,
-        };
-      }
-    }
-  }
-
-  const linearClamp = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
-  const make1x1Rgba16f = (r = 0, g = 0, b = 0, a = 0) => {
-    const t = device.createTexture({
-      size: [1, 1],
-      format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture({ texture: t }, new Uint16Array([r, g, b, a]), { bytesPerRow: 256 }, [1, 1]);
-    return t;
-  };
-  const make1x1Rgba8 = (r, g, b, a) => {
-    const t = device.createTexture({ size: [1, 1], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-    device.queue.writeTexture({ texture: t }, new Uint8Array([r, g, b, a]), { bytesPerRow: 256 }, [1, 1]);
-    return t;
-  };
-  const fallbackBlack16f = make1x1Rgba16f(0, 0, 0, 0);
-  // Locked Wave 6 t10 neutral RT fallback: RGBA16F(0.0, 0.0, 0.0, 1.0) -> 0x3C00 = f16(1.0)
-  const fallbackRt16f = make1x1Rgba16f(0, 0, 0, 0x3C00);
-  const activeSvtAtlasTex = svtAtlas?.atlasTex ? svtAtlas.atlasTex : make1x1Rgba8(200, 200, 200, 255);
-  const activeSvtIndirTex = svtAtlas?.indirTex ? svtAtlas.indirTex : make1x1Rgba8(0, 0, 0, 0);
-  // Locked neutral fallback: RGBA8(128, 128, 255, 128) -> N=(0,0,1), cavity=1.0, wear=0.0
-  const activeSvtNormalTex = svtAtlas?.normalTex ? svtAtlas.normalTex : make1x1Rgba8(128, 128, 255, 128);
-
-  if (v4Shaders) {
-    try {
-      const megaMod = device.createShaderModule({ code: v4Shaders.megaWgsl });
-      const vsmMod = device.createShaderModule({ code: v4Shaders.vsmWgsl });
-      const hizMod = device.createShaderModule({ code: v4Shaders.hizWgsl });
-      const arenaMod = device.createShaderModule({ code: v4Shaders.arenaWgsl });
-      const giMod = device.createShaderModule({ code: v4Shaders.giWgsl });
-      const postMod = device.createShaderModule({ code: v4Shaders.postWgsl });
-      const hasSvtNormalSlot = v4Shaders.arenaWgsl.includes("svt_normal_atlas");
-      const hasSsrPass = v4Shaders.postWgsl.includes("fn ssr_trace_cs");
-      const hasParticlesPass = Boolean(v4Shaders.particleWgsl);
-      const partMod = hasParticlesPass ? device.createShaderModule({ code: v4Shaders.particleWgsl }) : null;
-
-      // Wave 6 GPU Skinning (`t11` skin_weights, `t12` bone_palettes) & Pass 4B SW SDF RT (`t10`)
-      const hasVsmSkinSlots = v4Shaders.vsmWgsl.includes("skin_weights") && v4Shaders.vsmWgsl.includes("bone_palettes");
-      const hasArenaSkinSlots = v4Shaders.arenaWgsl.includes("skin_weights") && v4Shaders.arenaWgsl.includes("bone_palettes");
-      const hasArenaRtSlot = v4Shaders.arenaWgsl.includes("rt_shadow_refl_tex");
-      const hasRtSdfPass = Boolean(v4Shaders.rtSdfWgsl) && v4Shaders.rtSdfWgsl.includes("fn rt_sdf_trace_cs") && hasArenaRtSlot;
-      const rtSdfMod = hasRtSdfPass ? device.createShaderModule({ code: v4Shaders.rtSdfWgsl }) : null;
-
-      const bonePaletteBuf = device.createBuffer({
-        size: MAX_SKIN_BONES * 48,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      const initBones = new Float32Array(MAX_SKIN_BONES * 12);
-      for (let bi = 0; bi < MAX_SKIN_BONES; bi++) {
-        initBones[bi * 12 + 0] = 1.0;
-        initBones[bi * 12 + 5] = 1.0;
-        initBones[bi * 12 + 10] = 1.0;
-      }
-      device.queue.writeBuffer(bonePaletteBuf, 0, initBones);
-
-      const sdfOccluderBuf = device.createBuffer({
-        size: MAX_SDF_OCCLUDERS * 32,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-
-      // Wave 5 GPU Particle System buffers (4,096 x 48B particles + 16 x 32B emitters + 32B sim uniform)
-      const partSimUniformBuf = hasParticlesPass ? device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }) : null;
-      const partEmitterBuf = hasParticlesPass ? device.createBuffer({ size: MAX_PARTICLE_EMITTERS * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }) : null;
-      const particlesBuf = hasParticlesPass ? device.createBuffer({ size: MAX_GPU_PARTICLES * 48, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }) : null;
-      const partAliveBuf = hasParticlesPass ? device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }) : null;
-      const zeroPartAlive = new Uint32Array(4);
-
-      // Shared GPU buffers for Mega Geometry Cull, Hi-Z, VSM Feedback, & 2-Pass ReSTIR DI
-      const cullUniformBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      const restirUniformA = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      const restirUniformB = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      const hizBuf = device.createBuffer({ size: RESTIR_TILES * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-      const prevHizBuf = device.createBuffer({ size: RESTIR_TILES * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const tileDepthBuf = device.createBuffer({ size: RESTIR_TILES * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const indirectClusterBuf = device.createBuffer({ size: 4096 * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const drawCounterBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const vsmPageFlagsBuf = device.createBuffer({ size: 256 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const restirPrevBuf = device.createBuffer({ size: RESTIR_TILES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const restirTmpBuf = device.createBuffer({ size: RESTIR_TILES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const restirCurBuf = device.createBuffer({ size: RESTIR_TILES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-      const zero64 = new Uint32Array(16);
-      const zero256 = new Uint32Array(256);
-      device.queue.writeBuffer(hizBuf, 0, new Float32Array(RESTIR_TILES).fill(1.0));
-      device.queue.writeBuffer(prevHizBuf, 0, new Float32Array(RESTIR_TILES).fill(1.0));
-
-      const vsmAtlasTex = device.createTexture({
-        size: [2048, 2048],
-        format: "depth32float",
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-      });
-
-      const vtxBufLayout = [{
-        arrayStride: 32,
-        attributes: [
-          { shaderLocation: 0, offset: 0, format: "float32x4" },
-          { shaderLocation: 1, offset: 16, format: "float32x4" },
-        ],
-      }];
-
-      // Pass 0: Mega Geometry Compute Culling
-      const megaCullBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-          { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        ],
-      });
-      const megaCullPso = device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [megaCullBgl] }),
-        compute: { module: megaMod, entryPoint: "mega_cull_cs" },
-      });
-      const megaCullBg = device.createBindGroup({
-        layout: megaCullBgl,
-        entries: [
-          { binding: 0, resource: { buffer: uniformBuf } },
-          { binding: 1, resource: { buffer: cullUniformBuf } },
-          { binding: 2, resource: { buffer: meshPool.clusterBuf } },
-          { binding: 3, resource: { buffer: prevHizBuf } },
-          { binding: 4, resource: { buffer: indirectClusterBuf } },
-          { binding: 5, resource: { buffer: drawCounterBuf } },
-        ],
-      });
-
-      // Pass 1: 2048^2 VSM Depth Atlas (dynamic offset on binding 1; optional Wave 6 t11/t12 skinning)
-      const vsmBglEntries = [
-        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
-      ];
-      const vsmBgEntries = [
-        { binding: 0, resource: { buffer: uniformBuf } },
-        { binding: 1, resource: { buffer: instBuf, offset: 0, size: instSliceBytes } },
-      ];
-      if (hasVsmSkinSlots) {
-        vsmBglEntries.push(
-          { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-          { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-        );
-        vsmBgEntries.push(
-          { binding: 11, resource: { buffer: meshPool.skinWeightBuf } },
-          { binding: 12, resource: { buffer: bonePaletteBuf } },
-        );
-      }
-      const vsmBgl = device.createBindGroupLayout({ entries: vsmBglEntries });
-      const vsmBg = device.createBindGroup({ layout: vsmBgl, entries: vsmBgEntries });
-      const vsmPso = device.createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [vsmBgl] }),
-        vertex: { module: vsmMod, entryPoint: "vsm_depth_vs", buffers: vtxBufLayout },
-        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-        depthStencil: {
-          format: "depth32float",
-          depthWriteEnabled: true,
-          depthCompare: "less-equal",
-          depthBias: 1,
-          depthBiasSlopeScale: 1.75,
-          depthBiasClamp: 0.01,
-        },
-      });
-
-      // Pass 2: 1x D32F Depth Prepass (reusing arena_vs with fragment omitted!) + Hi-Z + VSM Feedback
-      const dpBglEntries = [
-        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
-      ];
-      const dpBgEntries = [
-        { binding: 0, resource: { buffer: uniformBuf } },
-        { binding: 1, resource: { buffer: instBuf, offset: 0, size: instSliceBytes } },
-      ];
-      if (hasArenaSkinSlots) {
-        dpBglEntries.push(
-          { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-          { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-        );
-        dpBgEntries.push(
-          { binding: 11, resource: { buffer: meshPool.skinWeightBuf } },
-          { binding: 12, resource: { buffer: bonePaletteBuf } },
-        );
-      }
-      const dpBgl = device.createBindGroupLayout({ entries: dpBglEntries });
-      const dpBg = device.createBindGroup({ layout: dpBgl, entries: dpBgEntries });
-      const dpPso = device.createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [dpBgl] }),
-        vertex: { module: arenaMod, entryPoint: "arena_vs", buffers: vtxBufLayout },
-        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less-equal" },
-      });
-
-      const hizBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        ],
-      });
-      const hizPso = device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [hizBgl] }),
-        compute: { module: hizMod, entryPoint: "hiz_downsample_cs" },
-      });
-
-      const vsmFbBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-          { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        ],
-      });
-      const vsmFbPso = device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [vsmFbBgl] }),
-        compute: { module: vsmMod, entryPoint: "vsm_feedback_cs" },
-      });
-
-      // Pass 3: 2-Pass GPU ReSTIR DI MegaLights (Pass A RIS+Temporal -> Pass B 5-Tap Spatial Reuse)
-      const restirBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        ],
-      });
-      const restirPso = device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [restirBgl] }),
-        compute: { module: megaMod, entryPoint: "megalights_restir_cs" },
-      });
-      const restirBgA = device.createBindGroup({
-        layout: restirBgl,
-        entries: [
-          { binding: 0, resource: { buffer: uniformBuf } },
-          { binding: 1, resource: { buffer: restirUniformA } },
-          { binding: 3, resource: { buffer: tileDepthBuf } },
-          { binding: 6, resource: { buffer: lightBuf } },
-          { binding: 7, resource: { buffer: restirPrevBuf } },
-          { binding: 8, resource: { buffer: restirTmpBuf } },
-        ],
-      });
-      const restirBgB = device.createBindGroup({
-        layout: restirBgl,
-        entries: [
-          { binding: 0, resource: { buffer: uniformBuf } },
-          { binding: 1, resource: { buffer: restirUniformB } },
-          { binding: 3, resource: { buffer: tileDepthBuf } },
-          { binding: 6, resource: { buffer: lightBuf } },
-          { binding: 7, resource: { buffer: restirTmpBuf } },
-          { binding: 8, resource: { buffer: restirCurBuf } },
-        ],
-      });
-
-      // Pass 4: 4-Cascade Radiance Cascades GI + 4-Dir Screen-Space GTAO (half-res RGBA16F)
-      const rcGtaoBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-          { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        ],
-      });
-      const rcGtaoPso = device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [rcGtaoBgl] }),
-        compute: { module: giMod, entryPoint: "rc_gtao_cs" },
-      });
-      const rcMergeBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-          { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        ],
-      });
-      const rcMergePso = device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [rcMergeBgl] }),
-        compute: { module: giMod, entryPoint: "rc_cascade_merge_cs" },
-      });
-
-      // Pass 4B (Wave 6): Deterministic Software SDF RT Shadows & Glossy Reflections (half-res RGBA16F)
-      let rtSdfBgl = null, rtSdfPso = null;
-      if (hasRtSdfPass && rtSdfMod) {
-        rtSdfBgl = device.createBindGroupLayout({
-          entries: [
-            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-            { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-            { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-            { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-            { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-            { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-          ],
-        });
-        rtSdfPso = device.createComputePipeline({
-          layout: device.createPipelineLayout({ bindGroupLayouts: [rtSdfBgl] }),
-          compute: { module: rtSdfMod, entryPoint: "rt_sdf_trace_cs" },
-        });
-      }
-
-      // Pass 5: 4x MSAA FP16 HDR Primary PBR Shading Pass (VSM + ReSTIR + GI + GTAO + SVT Albedo & t9 Normal + W6 t10 RT + t11/t12 Skinning)
-      const pbrEntries = [
-        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
-        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
-        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 8, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-      ];
-      if (hasSvtNormalSlot) {
-        pbrEntries.push({ binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } });
-      }
-      if (hasArenaRtSlot) {
-        pbrEntries.push({ binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } });
-      }
-      if (hasArenaSkinSlots) {
-        pbrEntries.push(
-          { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-          { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-        );
-      }
-      const pbrBgl = device.createBindGroupLayout({ entries: pbrEntries });
-      const pbrPl = device.createPipelineLayout({ bindGroupLayouts: [pbrBgl] });
-      const hdrFormat = "rgba16float";
-      const skyPso = device.createRenderPipeline({
-        layout: pbrPl,
-        vertex: { module: arenaMod, entryPoint: "sky_vs" },
-        fragment: { module: arenaMod, entryPoint: "sky_fs", targets: [{ format: hdrFormat }] },
-        depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "always" },
-        multisample: { count: 4 },
-      });
-      const meshPso = device.createRenderPipeline({
-        layout: pbrPl,
-        vertex: { module: arenaMod, entryPoint: "arena_vs", buffers: vtxBufLayout },
-        fragment: { module: arenaMod, entryPoint: "arena_fs", targets: [{ format: hdrFormat }] },
-        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less-equal" },
-        multisample: { count: 4 },
-      });
-
-      // Pass 5B (Wave 5): GPU Compute Particles + Additive Soft-Depth HDR Billboards
-      let partSimBgl = null, partSimPso = null, partDrawBgl = null, partDrawPso = null;
-      if (hasParticlesPass && partMod) {
-        partSimBgl = device.createBindGroupLayout({
-          entries: [
-            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-            { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-            { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-            { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-            { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-            { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-          ],
-        });
-        partSimPso = device.createComputePipeline({
-          layout: device.createPipelineLayout({ bindGroupLayouts: [partSimBgl] }),
-          compute: { module: partMod, entryPoint: "particle_sim_cs" },
-        });
-        partDrawBgl = device.createBindGroupLayout({
-          entries: [
-            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-            { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
-            { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-          ],
-        });
-        partDrawPso = device.createRenderPipeline({
-          layout: device.createPipelineLayout({ bindGroupLayouts: [partDrawBgl] }),
-          vertex: { module: partMod, entryPoint: "particle_vs" },
-          fragment: {
-            module: partMod,
-            entryPoint: "particle_fs",
-            targets: [{
-              format: hdrFormat,
-              blend: {
-                color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-                alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
-              },
-            }],
-          },
-          primitive: { topology: "triangle-list", cullMode: "none" },
-        });
-      }
-
-      // Pass 6: Half-Res SSR (Wave 5) + 5-Mip Dual-Kawase Bloom + Volumetric God-Rays + AgX + RCAS
-      let ssrBgl = null, ssrPso = null;
-      if (hasSsrPass) {
-        ssrBgl = device.createBindGroupLayout({
-          entries: [
-            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-            { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-            { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-            { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-            { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-          ],
-        });
-        ssrPso = device.createComputePipeline({
-          layout: device.createPipelineLayout({ bindGroupLayouts: [ssrBgl] }),
-          compute: { module: postMod, entryPoint: "ssr_trace_cs" },
-        });
-      }
-
-      const bloomDownBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-          { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-          { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        ],
-      });
-      const bloomDownPso = device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [bloomDownBgl] }),
-        compute: { module: postMod, entryPoint: "bloom_downsample_cs" },
-      });
-      const bloomUpBgl = device.createBindGroupLayout({
-        entries: [
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-          { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-          { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        ],
-      });
-      const bloomUpPso = device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [bloomUpBgl] }),
-        compute: { module: postMod, entryPoint: "bloom_upsample_cs" },
-      });
-
-      const postEntries = [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
-        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
-        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
-      ];
-      if (hasSsrPass) {
-        postEntries.push({ binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } });
-      }
-      const postBgl = device.createBindGroupLayout({ entries: postEntries });
-      const postPso = device.createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [postBgl] }),
-        vertex: { module: postMod, entryPoint: "post_agx_vs" },
-        fragment: { module: postMod, entryPoint: "post_agx_fs", targets: [{ format: canvasFormat }] },
-      });
-
-      // =========================================================================
-      // Wave 8 Nanite SW+HW VisBuffer + 8:1 NB-SVT + Clean-Room TSR Pipelines
-      // Strictly <= 8 storage buffers/stage matching `@nanite-gpu` WGSL contract!
-      // =========================================================================
-      const hasWave8Shaders = Boolean(
-        v4Shaders.naniteCullWgsl
-        && v4Shaders.naniteRasterWgsl
-        && v4Shaders.naniteShadeWgsl
-        && v4Shaders.naniteTsrWgsl
-      );
-      let hasWave8Pipeline = false;
-      let naniteCullUniformBuf = null, naniteInstBuf = null, nanitePrevInstBuf = null;
-      let visTasksBuf = null, queuesPackedBuf = null, countersAndArgsBuf = null, naniteIndirectArgsBuf = null;
-      let naniteCullBgl = null, naniteCullPso = null;
-      let naniteSkinBgl = null, naniteSkinPso = null, naniteSkinBg = null;
-      let naniteSwClearBgl = null, naniteSwClearPso = null;
-      let naniteHwVisBgl = null, naniteHwVisPso = null, naniteHwVisBg = null;
-      let naniteSwDepthBgl = null, naniteSwDepthPso = null;
-      let naniteSwVisBgl = null, naniteSwVisPso = null;
-      let naniteVisMergeBgl = null, naniteVisMergePso = null;
-      let naniteShadeBgl = null, naniteShadePso = null;
-      let naniteTsrBgl = null, naniteTsrPso = null;
-      let fallbackNbBlocksBuf = null, fallbackNbWeightsUboBuf = null;
-      const prevInstScratch = new Float32Array(MAX_INSTANCES * 8);
-      let hasPrevInst = false;
-
-      if (hasWave8Shaders) {
-        try {
-          const nCullMod = device.createShaderModule({ code: v4Shaders.naniteCullWgsl });
-          const nRastMod = device.createShaderModule({ code: v4Shaders.naniteRasterWgsl });
-          const nShadeMod = device.createShaderModule({ code: v4Shaders.naniteShadeWgsl });
-          const nTsrMod = device.createShaderModule({ code: v4Shaders.naniteTsrWgsl });
-
-          naniteCullUniformBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-          naniteInstBuf = device.createBuffer({ size: MAX_INSTANCES * 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-          nanitePrevInstBuf = device.createBuffer({ size: MAX_INSTANCES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-          visTasksBuf = device.createBuffer({ size: MAX_NANITE_VIS_CLUSTERS * 16, usage: GPUBufferUsage.STORAGE });
-          queuesPackedBuf = device.createBuffer({ size: MAX_NANITE_VIS_CLUSTERS * 2 * 4, usage: GPUBufferUsage.STORAGE });
-          countersAndArgsBuf = device.createBuffer({
-            size: NANITE_COUNTERS_UINTS * 4,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-          });
-          // Dedicated indirect-args staging buffer (40 B = u32[5..14]: Skin @0, HW @12, SW @28)
-          // avoids WebGPU §22.2 read/write usage conflict with `countersAndArgsBuf` in `nanite_skin_verts_cs`.
-          naniteIndirectArgsBuf = device.createBuffer({
-            size: 40,
-            usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
-          });
-          if (!svtAtlas?.nbSvtBlocksBuf) {
-            fallbackNbBlocksBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            fallbackNbWeightsUboBuf = device.createBuffer({ size: 1040, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-          }
-
-          // Pass N0a: nanite_cull_cs (6/8 storage buffers)
-          naniteCullBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-              { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-              { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-              { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-            ],
-          });
-          naniteCullPso = device.createComputePipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteCullBgl] }),
-            compute: { module: nCullMod, entryPoint: "nanite_cull_cs" },
-          });
-
-          // Pass N0b: nanite_skin_verts_cs (7/8 storage buffers; dispatchIndirect @ offset 20)
-          naniteSkinBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-              { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-              { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-            ],
-          });
-          naniteSkinPso = device.createComputePipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteSkinBgl] }),
-            compute: { module: nCullMod, entryPoint: "nanite_skin_verts_cs" },
-          });
-          naniteSkinBg = device.createBindGroup({
-            layout: naniteSkinBgl,
-            entries: [
-              { binding: 1, resource: { buffer: naniteCullUniformBuf } },
-              { binding: 3, resource: { buffer: naniteInstBuf } },
-              { binding: 5, resource: { buffer: meshPool.naniteClusterBuf } },
-              { binding: 6, resource: { buffer: visTasksBuf } },
-              { binding: 8, resource: { buffer: countersAndArgsBuf } },
-              { binding: 9, resource: { buffer: meshPool.skinWeightBuf } },
-              { binding: 10, resource: { buffer: bonePaletteBuf } },
-              { binding: 11, resource: { buffer: meshPool.vBuf } },
-            ],
-          });
-
-          // Pass N1a: nanite_sw_clear_cs (2/8 storage buffers)
-          naniteSwClearBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-              { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-            ],
-          });
-          naniteSwClearPso = device.createComputePipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteSwClearBgl] }),
-            compute: { module: nRastMod, entryPoint: "nanite_sw_clear_cs" },
-          });
-
-          // Pass N1b: nanite_hw_vis_vs + nanite_hw_vis_fs (6/8 storage buffers; drawIndirect @ offset 32)
-          naniteHwVisBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
-              { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-              { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-              { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-              { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-              { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-              { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-            ],
-          });
-          naniteHwVisPso = device.createRenderPipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteHwVisBgl] }),
-            vertex: { module: nRastMod, entryPoint: "nanite_hw_vis_vs" },
-            fragment: { module: nRastMod, entryPoint: "nanite_hw_vis_fs", targets: [{ format: "r32uint" }] },
-            primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-            depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less-equal" },
-          });
-          naniteHwVisBg = device.createBindGroup({
-            layout: naniteHwVisBgl,
-            entries: [
-              { binding: 0, resource: { buffer: uniformBuf } },
-              { binding: 1, resource: { buffer: naniteInstBuf } },
-              { binding: 2, resource: { buffer: meshPool.naniteClusterBuf } },
-              { binding: 3, resource: { buffer: visTasksBuf } },
-              { binding: 4, resource: { buffer: queuesPackedBuf } },
-              { binding: 5, resource: { buffer: meshPool.vBuf } },
-              { binding: 6, resource: { buffer: meshPool.nanitePackedTriBuf } },
-            ],
-          });
-
-          // Pass N1c: nanite_sw_depth_cs (7/8 storage buffers; dispatchIndirect @ offset 48)
-          naniteSwDepthBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-            ],
-          });
-          naniteSwDepthPso = device.createComputePipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteSwDepthBgl] }),
-            compute: { module: nRastMod, entryPoint: "nanite_sw_depth_cs" },
-          });
-
-          // Pass N1d: nanite_sw_vis_cs (8/8 storage buffers; dispatchIndirect @ offset 48)
-          naniteSwVisBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-              { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-            ],
-          });
-          naniteSwVisPso = device.createComputePipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteSwVisBgl] }),
-            compute: { module: nRastMod, entryPoint: "nanite_sw_vis_cs" },
-          });
-
-          // Pass N1e: nanite_vis_merge_cs (2/8 storage buffers — MUST be `"storage"` for atomic<u32>!)
-          naniteVisMergeBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-              { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-              { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-              { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-              { binding: 11, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "r32uint" } },
-              { binding: 12, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "r32float" } },
-            ],
-          });
-          naniteVisMergePso = device.createComputePipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteVisMergeBgl] }),
-            compute: { module: nRastMod, entryPoint: "nanite_vis_merge_cs" },
-          });
-
-          // Pass N2: nanite_material_shade_cs (8/8 storage buffers, 0 samplers, NB-SVT + motion vectors)
-          naniteShadeBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-              { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-              { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-              { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-              { binding: 14, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-              { binding: 15, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-            ],
-          });
-          naniteShadePso = device.createComputePipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteShadeBgl] }),
-            compute: { module: nShadeMod, entryPoint: "nanite_material_shade_cs" },
-          });
-
-          // Pass N3: nanite_tsr_resolve_cs (0/8 storage buffers, 1 filtering sampler, Catmull-Rom + YCoCg Salvi)
-          naniteTsrBgl = device.createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-              { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-              { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-              { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-              { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-              { binding: 5, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-              { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-            ],
-          });
-          naniteTsrPso = device.createComputePipeline({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [naniteTsrBgl] }),
-            compute: { module: nTsrMod, entryPoint: "nanite_tsr_resolve_cs" },
-          });
-
-          hasWave8Pipeline = true;
-        } catch (v8Err) {
-          console.warn("WebGPU v8 Nanite pipeline unavailable, falling back to Wave 6/7:", v8Err);
-          hasWave8Pipeline = false;
-        }
-      }
-
-      let rtW = 0, rtH = 0;
-      let hdrMsaaTex = null, depthMsaaTex = null, sceneDepthTex = null;
-      let hdrTex = [null, null];
-      let giAoRawTex = null, giAoMergedTex = null, rtShadowReflTex = null, ssrTex = null;
-      let hwVisTex = null, hwDepthTex = null, mergedVisTex = null, mergedDepthTex = null;
-      let motionTex = null, naniteRawHdrTex = null;
-      let visSwDepthBuf = null, visSwIdBuf = null;
-      let bloomDown = [], bloomUp = [];
-      let hizBg = null, vsmFbBg = null, partSimBg = null, partDrawBg = null;
-      let rcGtaoBg = [null, null, null], rcMergeBg = null, rtSdfBg = [null, null, null], pbrBg = null;
-      let ssrBgs = [null, null], bloomDownBgs = [[], []], bloomUpBgs = [], postBgs = [null, null], postCompBgs = [null, null];
-      let naniteCullBg = null, naniteSwClearBg = null, naniteSwDepthBg = null, naniteSwVisBg = null;
-      let naniteVisMergeBg = null, naniteShadeBg = null, naniteTsrBgs = [[null, null], [null, null]];
-      let rcGtaoNaniteBg = [null, null, null], rcMergeNaniteBg = null, rtSdfNaniteBg = [null, null, null];
-      let partSimNaniteBg = null, partDrawNaniteBg = null, ssrNaniteBgs = [null, null], postNaniteBgs = [null, null];
-      let hdrSlot = 0, hasPrevFrame = false, frameSeq = 0;
-      let lastCompetitiveMode = false, lastRenderFlags = 0, lastNaniteActive = false;
-
-      const bucketByteOffsets = new Uint32Array(MAX_MESH_ASSETS);
-      const bucketedInstBuf = new Float32Array(instBufBytes / 4);
-
-      const destroySized = () => {
-        hdrMsaaTex?.destroy(); depthMsaaTex?.destroy(); sceneDepthTex?.destroy();
-        hdrTex[0]?.destroy(); hdrTex[1]?.destroy();
-        giAoRawTex?.destroy(); giAoMergedTex?.destroy(); rtShadowReflTex?.destroy(); ssrTex?.destroy();
-        hwVisTex?.destroy(); hwDepthTex?.destroy(); mergedVisTex?.destroy(); mergedDepthTex?.destroy();
-        motionTex?.destroy(); naniteRawHdrTex?.destroy();
-        visSwDepthBuf?.destroy(); visSwIdBuf?.destroy();
-        for (const t of bloomDown) t?.destroy();
-        for (const t of bloomUp) t?.destroy();
-        bloomDown = []; bloomUp = [];
-      };
-
-      return {
-        isV4: true,
-        isV5: hasSvtNormalSlot || hasParticlesPass || hasSsrPass,
-        isV6: hasArenaSkinSlots && hasRtSdfPass,
-        isV8: hasWave8Pipeline,
-        hasGpuSkinning: hasArenaSkinSlots,
-        hasRtSdfPass,
-        hasNaniteVisbuf: hasWave8Pipeline,
-        hasNbSvt: Boolean(svtAtlas?.nbSvtBlocksBuf),
-        hasTsrMotion: hasWave8Pipeline,
-        nbSvtVramKb: svtAtlas?.nbSvtVramKb || 0,
-        rtMode: hasRtSdfPass ? 1 : 0,
-        get lastCompetitiveMode() { return lastCompetitiveMode; },
-        get lastRenderFlags() { return lastRenderFlags; },
-        get lastNaniteActive() { return lastNaniteActive; },
-        uniformBuf,
-        instBuf,
-        lightBuf,
-        resetHistory(seq = 0) {
-          hdrSlot = 0;
-          hasPrevFrame = false;
-          hasPrevInst = false;
-          frameSeq = seq >>> 0;
-          if (particlesBuf) {
-            device.queue.writeBuffer(particlesBuf, 0, new Uint8Array(MAX_GPU_PARTICLES * 48));
-          }
-          if (partAliveBuf) {
-            device.queue.writeBuffer(partAliveBuf, 0, zeroPartAlive);
-          }
-        },
-        resize(w, h) {
-          destroySized();
-          rtW = w; rtH = h;
-          hdrSlot = 0; hasPrevFrame = false; hasPrevInst = false; frameSeq = 0;
-          const hw = Math.max(1, w >> 1);
-          const hh = Math.max(1, h >> 1);
-
-          hdrMsaaTex = device.createTexture({
-            size: [w, h], sampleCount: 4, format: hdrFormat,
-            usage: GPUTextureUsage.RENDER_ATTACHMENT,
-          });
-          depthMsaaTex = device.createTexture({
-            size: [w, h], sampleCount: 4, format: "depth32float",
-            usage: GPUTextureUsage.RENDER_ATTACHMENT,
-          });
-          sceneDepthTex = device.createTexture({
-            size: [w, h], format: "depth32float",
-            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-          });
-          for (let s = 0; s < 2; s++) {
-            hdrTex[s] = device.createTexture({
-              size: [w, h], format: hdrFormat,
-              usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-            });
-          }
-          giAoRawTex = device.createTexture({
-            size: [hw, hh], format: hdrFormat,
-            usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-          });
-          giAoMergedTex = device.createTexture({
-            size: [hw, hh], format: hdrFormat,
-            usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-          });
-          if (hasRtSdfPass) {
-            rtShadowReflTex = device.createTexture({
-              size: [Math.max(1, (w + 1) >> 1), Math.max(1, (h + 1) >> 1)],
-              format: hdrFormat,
-              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-            });
-          }
-          if (hasSsrPass) {
-            ssrTex = device.createTexture({
-              size: [hw, hh], format: hdrFormat,
-              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-            });
-          }
-
-          let mw = hw, mh = hh;
-          for (let m = 0; m < BLOOM_MIPS; m++) {
-            bloomDown.push(device.createTexture({
-              size: [mw, mh], format: hdrFormat,
-              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-            }));
-            if (m < BLOOM_MIPS - 1) {
-              bloomUp.push(device.createTexture({
-                size: [mw, mh], format: hdrFormat,
-                usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-              }));
-            }
-            mw = Math.max(1, mw >> 1);
-            mh = Math.max(1, mh >> 1);
-          }
-
-          hizBg = device.createBindGroup({
-            layout: hizBgl,
-            entries: [
-              { binding: 1, resource: sceneDepthTex.createView() },
-              { binding: 2, resource: { buffer: hizBuf } },
-              { binding: 3, resource: { buffer: tileDepthBuf } },
-            ],
-          });
-          vsmFbBg = device.createBindGroup({
-            layout: vsmFbBgl,
-            entries: [
-              { binding: 0, resource: { buffer: uniformBuf } },
-              { binding: 3, resource: sceneDepthTex.createView() },
-              { binding: 4, resource: { buffer: vsmPageFlagsBuf } },
-            ],
-          });
-          // rcGtaoBg[0] = first frame (fallbackBlack16f), [1] = prev hdrTex[0], [2] = prev hdrTex[1]
-          rcGtaoBg = [
-            device.createBindGroup({
-              layout: rcGtaoBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: sceneDepthTex.createView() },
-                { binding: 2, resource: fallbackBlack16f.createView() },
-                { binding: 3, resource: { buffer: lightBuf } },
-                { binding: 4, resource: giAoRawTex.createView() },
-              ],
-            }),
-            device.createBindGroup({
-              layout: rcGtaoBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: sceneDepthTex.createView() },
-                { binding: 2, resource: hdrTex[0].createView() },
-                { binding: 3, resource: { buffer: lightBuf } },
-                { binding: 4, resource: giAoRawTex.createView() },
-              ],
-            }),
-            device.createBindGroup({
-              layout: rcGtaoBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: sceneDepthTex.createView() },
-                { binding: 2, resource: hdrTex[1].createView() },
-                { binding: 3, resource: { buffer: lightBuf } },
-                { binding: 4, resource: giAoRawTex.createView() },
-              ],
-            }),
-          ];
-          rcMergeBg = device.createBindGroup({
-            layout: rcMergeBgl,
-            entries: [
-              { binding: 0, resource: { buffer: uniformBuf } },
-              { binding: 1, resource: sceneDepthTex.createView() },
-              { binding: 2, resource: giAoRawTex.createView() },
-              { binding: 4, resource: giAoMergedTex.createView() },
-            ],
-          });
-          if (hasRtSdfPass && rtSdfBgl && rtShadowReflTex) {
-            rtSdfBg = [fallbackBlack16f, hdrTex[0], hdrTex[1]].map((prevT) => device.createBindGroup({
-              layout: rtSdfBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: sceneDepthTex.createView() },
-                { binding: 2, resource: prevT.createView() },
-                { binding: 3, resource: { buffer: sdfOccluderBuf } },
-                { binding: 4, resource: { buffer: lightBuf } },
-                { binding: 5, resource: rtShadowReflTex.createView() },
-              ],
-            }));
-          }
-          const pbrBgEntries = [
-            { binding: 0, resource: { buffer: uniformBuf } },
-            { binding: 1, resource: { buffer: instBuf, offset: 0, size: instSliceBytes } },
-            { binding: 2, resource: { buffer: lightBuf } },
-            { binding: 3, resource: vsmAtlasTex.createView() },
-            { binding: 4, resource: linearClamp },
-            { binding: 5, resource: giAoMergedTex.createView() },
-            { binding: 6, resource: activeSvtAtlasTex.createView() },
-            { binding: 7, resource: activeSvtIndirTex.createView() },
-            { binding: 8, resource: { buffer: restirCurBuf } },
-          ];
-          if (hasSvtNormalSlot) {
-            pbrBgEntries.push({ binding: 9, resource: activeSvtNormalTex.createView() });
-          }
-          if (hasArenaRtSlot) {
-            pbrBgEntries.push({ binding: 10, resource: (rtShadowReflTex || fallbackRt16f).createView() });
-          }
-          if (hasArenaSkinSlots) {
-            pbrBgEntries.push(
-              { binding: 11, resource: { buffer: meshPool.skinWeightBuf } },
-              { binding: 12, resource: { buffer: bonePaletteBuf } },
-            );
-          }
-          pbrBg = device.createBindGroup({ layout: pbrBgl, entries: pbrBgEntries });
-
-          if (hasParticlesPass && partSimBgl && partDrawBgl) {
-            partSimBg = device.createBindGroup({
-              layout: partSimBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: { buffer: partSimUniformBuf } },
-                { binding: 2, resource: { buffer: partEmitterBuf } },
-                { binding: 3, resource: sceneDepthTex.createView() },
-                { binding: 4, resource: { buffer: particlesBuf } },
-                { binding: 5, resource: { buffer: partAliveBuf } },
-              ],
-            });
-            partDrawBg = device.createBindGroup({
-              layout: partDrawBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 3, resource: sceneDepthTex.createView() },
-                { binding: 6, resource: { buffer: particlesBuf } },
-              ],
-            });
-          }
-
-          if (hasSsrPass && ssrBgl && ssrTex) {
-            for (let s = 0; s < 2; s++) {
-              ssrBgs[s] = device.createBindGroup({
-                layout: ssrBgl,
-                entries: [
-                  { binding: 0, resource: { buffer: uniformBuf } },
-                  { binding: 1, resource: hdrTex[s].createView() },
-                  { binding: 2, resource: sceneDepthTex.createView() },
-                  { binding: 4, resource: linearClamp },
-                  { binding: 6, resource: ssrTex.createView() },
-                ],
-              });
-            }
-          }
-
-          bloomDownBgs = [[], []];
-          for (let s = 0; s < 2; s++) {
-            for (let m = 0; m < BLOOM_MIPS; m++) {
-              const srcTex = m === 0 ? hdrTex[s] : bloomDown[m - 1];
-              bloomDownBgs[s].push(device.createBindGroup({
-                layout: bloomDownBgl,
-                entries: [
-                  { binding: 0, resource: { buffer: uniformBuf } },
-                  { binding: 1, resource: srcTex.createView() },
-                  { binding: 4, resource: linearClamp },
-                  { binding: 6, resource: bloomDown[m].createView() },
-                ],
-              }));
-            }
-          }
-          bloomUpBgs = [];
-          for (let m = 0; m < BLOOM_MIPS - 1; m++) {
-            const lowerTex = m === BLOOM_MIPS - 2 ? bloomDown[m + 1] : bloomUp[m + 1];
-            bloomUpBgs.push(device.createBindGroup({
-              layout: bloomUpBgl,
-              entries: [
-                { binding: 1, resource: bloomDown[m].createView() },
-                { binding: 3, resource: lowerTex.createView() },
-                { binding: 4, resource: linearClamp },
-                { binding: 6, resource: bloomUp[m].createView() },
-              ],
-            }));
-          }
-          for (let s = 0; s < 2; s++) {
-            const pEntries = [
-              { binding: 0, resource: { buffer: uniformBuf } },
-              { binding: 1, resource: hdrTex[s].createView() },
-              { binding: 2, resource: sceneDepthTex.createView() },
-              { binding: 3, resource: bloomUp[0].createView() },
-              { binding: 4, resource: linearClamp },
-              { binding: 5, resource: vsmAtlasTex.createView() },
-            ];
-            if (hasSsrPass) {
-              pEntries.push({ binding: 7, resource: (ssrTex || fallbackBlack16f).createView() });
-            }
-            postBgs[s] = device.createBindGroup({ layout: postBgl, entries: pEntries });
-
-            // CompetitiveEsports fast-path post bind group: neutral black bloom & SSR (0 bloom/SSR compute passes!)
-            const cEntries = [
-              { binding: 0, resource: { buffer: uniformBuf } },
-              { binding: 1, resource: hdrTex[s].createView() },
-              { binding: 2, resource: sceneDepthTex.createView() },
-              { binding: 3, resource: fallbackBlack16f.createView() },
-              { binding: 4, resource: linearClamp },
-              { binding: 5, resource: vsmAtlasTex.createView() },
-            ];
-            if (hasSsrPass) {
-              cEntries.push({ binding: 7, resource: fallbackBlack16f.createView() });
-            }
-            postCompBgs[s] = device.createBindGroup({ layout: postBgl, entries: cEntries });
-          }
-
-          // Wave 8 Nanite VisBuffer + Motion + TSR resolution-dependent resources & bind groups
-          if (hasWave8Pipeline) {
-            hwVisTex = device.createTexture({
-              size: [w, h], format: "r32uint",
-              usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-            });
-            hwDepthTex = device.createTexture({
-              size: [w, h], format: "depth32float",
-              usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-            });
-            mergedVisTex = device.createTexture({
-              size: [w, h], format: "r32uint",
-              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-            });
-            mergedDepthTex = device.createTexture({
-              size: [w, h], format: "r32float",
-              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-            });
-            motionTex = device.createTexture({
-              size: [w, h], format: hdrFormat,
-              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-            });
-            naniteRawHdrTex = device.createTexture({
-              size: [w, h], format: hdrFormat,
-              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-            });
-            const visPxBytes = Math.max(4, w * h * 4);
-            visSwDepthBuf = device.createBuffer({ size: visPxBytes, usage: GPUBufferUsage.STORAGE });
-            visSwIdBuf = device.createBuffer({ size: visPxBytes, usage: GPUBufferUsage.STORAGE });
-
-            naniteCullBg = device.createBindGroup({
-              layout: naniteCullBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: { buffer: naniteCullUniformBuf } },
-                { binding: 2, resource: mergedDepthTex.createView() },
-                { binding: 3, resource: { buffer: naniteInstBuf } },
-                { binding: 4, resource: { buffer: meshPool.meshDescBuf } },
-                { binding: 5, resource: { buffer: meshPool.naniteClusterBuf } },
-                { binding: 6, resource: { buffer: visTasksBuf } },
-                { binding: 7, resource: { buffer: queuesPackedBuf } },
-                { binding: 8, resource: { buffer: countersAndArgsBuf } },
-              ],
-            });
-            naniteSwClearBg = device.createBindGroup({
-              layout: naniteSwClearBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 7, resource: { buffer: visSwDepthBuf } },
-                { binding: 8, resource: { buffer: visSwIdBuf } },
-              ],
-            });
-            naniteSwDepthBg = device.createBindGroup({
-              layout: naniteSwDepthBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: { buffer: naniteInstBuf } },
-                { binding: 2, resource: { buffer: meshPool.naniteClusterBuf } },
-                { binding: 3, resource: { buffer: visTasksBuf } },
-                { binding: 4, resource: { buffer: queuesPackedBuf } },
-                { binding: 5, resource: { buffer: meshPool.vBuf } },
-                { binding: 6, resource: { buffer: meshPool.nanitePackedTriBuf } },
-                { binding: 7, resource: { buffer: visSwDepthBuf } },
-              ],
-            });
-            naniteSwVisBg = device.createBindGroup({
-              layout: naniteSwVisBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: { buffer: naniteInstBuf } },
-                { binding: 2, resource: { buffer: meshPool.naniteClusterBuf } },
-                { binding: 3, resource: { buffer: visTasksBuf } },
-                { binding: 4, resource: { buffer: queuesPackedBuf } },
-                { binding: 5, resource: { buffer: meshPool.vBuf } },
-                { binding: 6, resource: { buffer: meshPool.nanitePackedTriBuf } },
-                { binding: 7, resource: { buffer: visSwDepthBuf } },
-                { binding: 8, resource: { buffer: visSwIdBuf } },
-              ],
-            });
-            naniteVisMergeBg = device.createBindGroup({
-              layout: naniteVisMergeBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 7, resource: { buffer: visSwDepthBuf } },
-                { binding: 8, resource: { buffer: visSwIdBuf } },
-                { binding: 9, resource: hwVisTex.createView() },
-                { binding: 10, resource: hwDepthTex.createView() },
-                { binding: 11, resource: mergedVisTex.createView() },
-                { binding: 12, resource: mergedDepthTex.createView() },
-              ],
-            });
-            naniteShadeBg = device.createBindGroup({
-              layout: naniteShadeBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: { buffer: svtAtlas?.nbSvtWeightsUboBuf || fallbackNbWeightsUboBuf } },
-                { binding: 2, resource: mergedVisTex.createView() },
-                { binding: 3, resource: vsmAtlasTex.createView() },
-                { binding: 4, resource: giAoMergedTex.createView() },
-                { binding: 5, resource: (rtShadowReflTex || fallbackRt16f).createView() },
-                { binding: 6, resource: { buffer: naniteInstBuf } },
-                { binding: 7, resource: { buffer: nanitePrevInstBuf } },
-                { binding: 8, resource: { buffer: visTasksBuf } },
-                { binding: 9, resource: { buffer: meshPool.naniteClusterBuf } },
-                { binding: 10, resource: { buffer: meshPool.vBuf } },
-                { binding: 11, resource: { buffer: meshPool.nanitePackedTriBuf } },
-                { binding: 12, resource: { buffer: svtAtlas?.nbSvtBlocksBuf || fallbackNbBlocksBuf } },
-                { binding: 13, resource: { buffer: lightBuf } },
-                { binding: 14, resource: naniteRawHdrTex.createView() },
-                { binding: 15, resource: motionTex.createView() },
-              ],
-            });
-            // naniteTsrBgs[outSlot][hasHistory ? 1 : 0]
-            naniteTsrBgs = [0, 1].map((outS) => [fallbackBlack16f, hdrTex[1 - outS]].map((histT) => device.createBindGroup({
-              layout: naniteTsrBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: naniteRawHdrTex.createView() },
-                { binding: 2, resource: motionTex.createView() },
-                { binding: 3, resource: mergedDepthTex.createView() },
-                { binding: 4, resource: histT.createView() },
-                { binding: 5, resource: linearClamp },
-                { binding: 6, resource: hdrTex[outS].createView() },
-              ],
-            })));
-            // Parallel GI/RT/Particle/SSR/Post bind groups reading `mergedDepthTex` (`r32float` unfilterable-float)
-            rcGtaoNaniteBg = [fallbackBlack16f, hdrTex[0], hdrTex[1]].map((prevT) => device.createBindGroup({
-              layout: rcGtaoBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: mergedDepthTex.createView() },
-                { binding: 2, resource: prevT.createView() },
-                { binding: 3, resource: { buffer: lightBuf } },
-                { binding: 4, resource: giAoRawTex.createView() },
-              ],
-            }));
-            rcMergeNaniteBg = device.createBindGroup({
-              layout: rcMergeBgl,
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: mergedDepthTex.createView() },
-                { binding: 2, resource: giAoRawTex.createView() },
-                { binding: 4, resource: giAoMergedTex.createView() },
-              ],
-            });
-            if (hasRtSdfPass && rtSdfBgl && rtShadowReflTex) {
-              rtSdfNaniteBg = [fallbackBlack16f, hdrTex[0], hdrTex[1]].map((prevT) => device.createBindGroup({
-                layout: rtSdfBgl,
-                entries: [
-                  { binding: 0, resource: { buffer: uniformBuf } },
-                  { binding: 1, resource: mergedDepthTex.createView() },
-                  { binding: 2, resource: prevT.createView() },
-                  { binding: 3, resource: { buffer: sdfOccluderBuf } },
-                  { binding: 4, resource: { buffer: lightBuf } },
-                  { binding: 5, resource: rtShadowReflTex.createView() },
-                ],
-              }));
-            }
-            if (hasParticlesPass && partSimBgl && partDrawBgl) {
-              partSimNaniteBg = device.createBindGroup({
-                layout: partSimBgl,
-                entries: [
-                  { binding: 0, resource: { buffer: uniformBuf } },
-                  { binding: 1, resource: { buffer: partSimUniformBuf } },
-                  { binding: 2, resource: { buffer: partEmitterBuf } },
-                  { binding: 3, resource: mergedDepthTex.createView() },
-                  { binding: 4, resource: { buffer: particlesBuf } },
-                  { binding: 5, resource: { buffer: partAliveBuf } },
-                ],
-              });
-              partDrawNaniteBg = device.createBindGroup({
-                layout: partDrawBgl,
-                entries: [
-                  { binding: 0, resource: { buffer: uniformBuf } },
-                  { binding: 3, resource: mergedDepthTex.createView() },
-                  { binding: 6, resource: { buffer: particlesBuf } },
-                ],
-              });
-            }
-            if (hasSsrPass && ssrBgl && ssrTex) {
-              for (let s = 0; s < 2; s++) {
-                ssrNaniteBgs[s] = device.createBindGroup({
-                  layout: ssrBgl,
-                  entries: [
-                    { binding: 0, resource: { buffer: uniformBuf } },
-                    { binding: 1, resource: hdrTex[s].createView() },
-                    { binding: 2, resource: mergedDepthTex.createView() },
-                    { binding: 4, resource: linearClamp },
-                    { binding: 6, resource: ssrTex.createView() },
-                  ],
-                });
-              }
-            }
-            for (let s = 0; s < 2; s++) {
-              const nPostEntries = [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: hdrTex[s].createView() },
-                { binding: 2, resource: mergedDepthTex.createView() },
-                { binding: 3, resource: bloomUp[0].createView() },
-                { binding: 4, resource: linearClamp },
-                { binding: 5, resource: vsmAtlasTex.createView() },
-              ];
-              if (hasSsrPass) {
-                nPostEntries.push({ binding: 7, resource: (ssrTex || fallbackBlack16f).createView() });
-              }
-              postNaniteBgs[s] = device.createBindGroup({ layout: postBgl, entries: nPostEntries });
-            }
-          }
-        },
-        render(ctx, uView, sortedScratch, copiedInst, lView, counts, offsets, emitterView = null, emitterCount = 0, boneView = null, boneCount = 0, sdfView = null, sdfCount = 0, rawInstView = null) {
-          // Wave 7: unpack bit-2 CompetitiveEsports from FrameUniforms.reserved0.z (uView[78])
-          const zInt = uView[78] >= 0 ? Math.floor(uView[78]) : 0;
-          const isCompetitive = ((zInt >>> 2) & 1) !== 0;
-          const useNaniteV8 = hasWave8Pipeline && !isCompetitive
-            && meshPool.naniteClusterCount > 0 && Boolean(svtAtlas?.nbSvtBlocksBuf);
-
-          // Stamp exact active Wave 4..8 render_flags matching Metal 4 / Vulkan 1.4 / DX12
-          // UltraAAA without cooked Nanite DAG remains 100% bit-identical to Wave 6 (preserving boxes=[] parity!).
-          const activeFlags = isCompetitive
-            ? (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_HDR_POST
-              | (svtAtlas?.atlasTex ? PORA_FLAG_SVT_ATLAS : 0)
-              | (hasSvtNormalSlot && svtAtlas?.normalTex ? PORA_FLAG_SVT_NORMAL : 0)
-              | (hasArenaSkinSlots ? PORA_FLAG_GPU_SKINNING : 0)
-              | PORA_FLAG_COMPETITIVE_ESPORTS)
-            : (PORA_FLAG_MEGA_GEOM | PORA_FLAG_VSM | PORA_FLAG_RESTIR
-              | PORA_FLAG_RC_GI_AO | PORA_FLAG_HDR_POST
-              | (svtAtlas?.atlasTex ? PORA_FLAG_SVT_ATLAS : 0)
-              | (hasSvtNormalSlot && svtAtlas?.normalTex ? PORA_FLAG_SVT_NORMAL : 0)
-              | (hasParticlesPass ? PORA_FLAG_GPU_PARTICLES : 0)
-              | (hasSsrPass ? PORA_FLAG_SSR : 0)
-              | (hasArenaSkinSlots ? PORA_FLAG_GPU_SKINNING : 0)
-              | (hasRtSdfPass ? PORA_FLAG_RT_SHADOWS_REFL : 0)
-              | (useNaniteV8 ? (PORA_FLAG_NANITE_VISBUF | PORA_FLAG_NB_SVT | PORA_FLAG_TSR_MOTION) : 0));
-          lastCompetitiveMode = isCompetitive;
-          lastRenderFlags = activeFlags;
-          lastNaniteActive = useNaniteV8;
-
-          const clampedBones = Math.min(boneCount, MAX_SKIN_BONES);
-          if (boneView && clampedBones > 0) {
-            device.queue.writeBuffer(bonePaletteBuf, 0, boneView, 0, clampedBones * 12);
-          }
-          const clampedSdf = isCompetitive ? 0 : Math.min(sdfCount, MAX_SDF_OCCLUDERS);
-          if (!isCompetitive && sdfView && clampedSdf > 0) {
-            device.queue.writeBuffer(sdfOccluderBuf, 0, sdfView, 0, clampedSdf * 8);
-          }
-
-          const uCopy = new Float32Array(uView);
-          uCopy[56] = rtW;
-          uCopy[57] = rtH;
-          if (svtAtlas) {
-            uCopy[72] = 1.0; // steady-state avg_mip_blend matching ArenaGame.new
-            uCopy[73] = svtAtlas.tilePx;
-          }
-          uCopy[75] = activeFlags;
-          if (isCompetitive) {
-            uCopy[66] = 0.0;  // bloom_intensity = 0
-            uCopy[76] = 0.0;  // ssr_strength = 0
-            uCopy[77] = 0.38; // godray_strength = 0, crisp RCAS sharpen = 0.38
-            uCopy[79] = meshPool.meshCount;
-          } else if (hasRtSdfPass) {
-            const origR0w = uCopy[79] >= 0 ? (Math.round(uCopy[79]) >>> 0) : 0;
-            const reflQIn = (origR0w >>> 16) & 0xFF;
-            const rtReflQ = reflQIn > 0 ? reflQIn : (Math.round(0.72 * 255) & 0xFF);
-            uCopy[79] = (meshPool.meshCount & 0xFF) | ((clampedSdf & 0xFF) << 8) | (rtReflQ << 16);
-          } else {
-            uCopy[79] = meshPool.meshCount;
-          }
-          device.queue.writeBuffer(uniformBuf, 0, uCopy);
-
-          const clampedEmitters = Math.min(emitterCount, MAX_PARTICLE_EMITTERS);
-          const activeParticles = clampedEmitters > 6 ? MAX_GPU_PARTICLES : 2048;
-          if (!isCompetitive && hasParticlesPass && partEmitterBuf && partSimUniformBuf && partAliveBuf) {
-            if (emitterView && clampedEmitters > 0) {
-              device.queue.writeBuffer(partEmitterBuf, 0, emitterView, 0, clampedEmitters * 8);
-            }
-            const dtRaw = uCopy[78] - Math.floor(Math.max(uCopy[78], 0));
-            const dtPart = dtRaw > 0.0005 ? dtRaw : FIXED_DT;
-            const simU = new Float32Array([
-              0.85, 0.12, 0.35, dtPart,
-              clampedEmitters, activeParticles, 0.0, frameSeq & 0xFFFF,
-            ]);
-            device.queue.writeBuffer(partSimUniformBuf, 0, simU);
-            device.queue.writeBuffer(partAliveBuf, 0, zeroPartAlive);
-          }
-
-          // Pack aligned per-mesh instance buckets (dynamic offset -> iid starts at 0 per mesh, matching Metal/Vulkan!)
-          let bytePos = 0;
-          for (let m = 0; m < meshPool.meshCount; m++) {
-            bucketByteOffsets[m] = bytePos;
-            const cnt = counts[m];
-            if (cnt > 0) {
-              const srcOff = offsets[m] * 16;
-              bucketedInstBuf.set(sortedScratch.subarray(srcOff, srcOff + cnt * 16), bytePos / 4);
-            }
-            const bsz = Math.max(1, cnt) * 64;
-            bytePos += Math.ceil(bsz / align) * align;
-          }
-          if (bytePos > 0) {
-            device.queue.writeBuffer(instBuf, 0, bucketedInstBuf, 0, bytePos / 4);
-          }
-          device.queue.writeBuffer(lightBuf, 0, lView);
-          device.queue.writeBuffer(drawCounterBuf, 0, zero64);
-          device.queue.writeBuffer(vsmPageFlagsBuf, 0, zero256);
-
-          const lightCount = Math.min(Math.round(uCopy[58]), MAX_LIGHTS);
-          const cu = new Float32Array([
-            uCopy[32], uCopy[33], uCopy[34], rtH * 0.85,
-            1.0, meshPool.clusterCount, 4096, frameSeq & 0xFFFF,
-            RESTIR_COLS, RESTIR_ROWS, 0.0, 1.0 / 60.0,
-            0.0, 0.0, 0.0, 0.0,
-          ]);
-          device.queue.writeBuffer(cullUniformBuf, 0, cu);
-
-          const ruA = new Float32Array([
-            uCopy[32], uCopy[33], uCopy[34], 0.0018,
-            0.0, meshPool.clusterCount, lightCount, frameSeq & 0xFFFF,
-            RESTIR_COLS, RESTIR_ROWS, hasPrevFrame ? 1.0 : 0.0, 1.0 / 60.0,
-            0.0, 0.0, 0.0, 0.0,
-          ]);
-          const ruB = new Float32Array(ruA);
-          ruB[4] = 1.0;
-          device.queue.writeBuffer(restirUniformA, 0, ruA);
-          device.queue.writeBuffer(restirUniformB, 0, ruB);
-
-          const enc = device.createCommandEncoder();
-
-          if (useNaniteV8) {
-            // =================================================================
-            // Wave 8 Full Nanite SW+HW VisBuffer + 8:1 NB-SVT + Clean-Room TSR
-            // =================================================================
-            const flatInst = rawInstView || sortedScratch;
-            const nInst = Math.min(copiedInst, MAX_INSTANCES);
-            if (nInst > 0) {
-              device.queue.writeBuffer(naniteInstBuf, 0, flatInst, 0, nInst * 16);
-              if (!hasPrevInst) {
-                for (let ii = 0; ii < nInst; ii++) {
-                  const s = ii * 16, d = ii * 8;
-                  prevInstScratch[d + 0] = flatInst[s + 0];
-                  prevInstScratch[d + 1] = flatInst[s + 1];
-                  prevInstScratch[d + 2] = flatInst[s + 2];
-                  prevInstScratch[d + 3] = flatInst[s + 3];
-                  prevInstScratch[d + 4] = flatInst[s + 4];
-                  prevInstScratch[d + 5] = flatInst[s + 5];
-                  prevInstScratch[d + 6] = flatInst[s + 6];
-                  prevInstScratch[d + 7] = 0.0;
-                }
-              }
-              device.queue.writeBuffer(nanitePrevInstBuf, 0, prevInstScratch, 0, nInst * 8);
-              for (let ii = 0; ii < nInst; ii++) {
-                const s = ii * 16, d = ii * 8;
-                prevInstScratch[d + 0] = flatInst[s + 0];
-                prevInstScratch[d + 1] = flatInst[s + 1];
-                prevInstScratch[d + 2] = flatInst[s + 2];
-                prevInstScratch[d + 3] = flatInst[s + 3];
-                prevInstScratch[d + 4] = flatInst[s + 4];
-                prevInstScratch[d + 5] = flatInst[s + 5];
-                prevInstScratch[d + 6] = flatInst[s + 6];
-                prevInstScratch[d + 7] = 0.0;
-              }
-              hasPrevInst = true;
-            }
-
-            const clStride = Math.max(1, meshPool.naniteClusterStride);
-            const totalPairs = nInst * clStride;
-            // Exact focal projection factor `proj_y = 0.5 * H * ||row1(VP)||` (bit-identical to Metal/Vulkan/DX12)
-            const row1N = Math.hypot(uCopy[1], uCopy[5], uCopy[9]);
-            const projY = row1N > 0.1 ? 0.5 * rtH * row1N : 1.09 * rtH;
-            let vpDiff = 0.0;
-            if (hasPrevFrame) {
-              for (let k = 0; k < 16; k++) {
-                vpDiff += Math.abs(uCopy[k] - uCopy[80 + k]);
-              }
-            }
-            const enableHiz = hasPrevFrame && vpDiff <= 0.08;
-            const cullBufData = new ArrayBuffer(64);
-            const cullF32 = new Float32Array(cullBufData);
-            const cullU32 = new Uint32Array(cullBufData);
-            cullF32[0] = projY;
-            cullF32[1] = 1.0;
-            cullF32[2] = 32.0;
-            cullF32[3] = totalPairs;
-            cullU32[4] = rtW;
-            cullU32[5] = rtH;
-            cullU32[6] = MAX_NANITE_VIS_CLUSTERS;
-            cullU32[7] = meshPool.vertexCount;
-            cullU32[8] = nInst;
-            cullU32[9] = meshPool.meshCount;
-            cullU32[10] = meshPool.naniteClusterCount;
-            cullU32[11] = enableHiz ? 1 : 0;
-            device.queue.writeBuffer(naniteCullUniformBuf, 0, cullBufData);
-
-            // Clear indirect counters & args buffer to zero
-            enc.clearBuffer(countersAndArgsBuf, 0, NANITE_COUNTERS_UINTS * 4);
-            enc.clearBuffer(naniteIndirectArgsBuf, 0, 40);
-
-            // Pass N0a: Nanite Continuous DAG Cut Cull -> copy indirect args [5..14] -> Pass N0b: Pre-Skinning
-            if (totalPairs > 0) {
-              const cn0 = enc.beginComputePass();
-              cn0.setPipeline(naniteCullPso);
-              cn0.setBindGroup(0, naniteCullBg);
-              cn0.dispatchWorkgroups(Math.ceil(totalPairs / 64), 1, 1);
-              cn0.end();
-
-              enc.copyBufferToBuffer(countersAndArgsBuf, 20, naniteIndirectArgsBuf, 0, 40);
-
-              const cn0b = enc.beginComputePass();
-              cn0b.setPipeline(naniteSkinPso);
-              cn0b.setBindGroup(0, naniteSkinBg);
-              cn0b.dispatchWorkgroupsIndirect(naniteIndirectArgsBuf, 0);
-              cn0b.end();
-            }
-
-            // Pass 1: 2048^2 VSM Depth Atlas (skip floor mesh ID 5)
-            const vsmPass = enc.beginRenderPass({
-              colorAttachments: [],
-              depthStencilAttachment: {
-                view: vsmAtlasTex.createView(),
-                depthLoadOp: "clear",
-                depthStoreOp: "store",
-                depthClearValue: 1.0,
-              },
-            });
-            vsmPass.setPipeline(vsmPso);
-            vsmPass.setVertexBuffer(0, meshPool.vBuf);
-            vsmPass.setIndexBuffer(meshPool.idxBuf, "uint32");
-            for (let m = 0; m < meshPool.meshCount; m++) {
-              const skip = m === 3 || m === 11 || m === 25 || m === 26;
-              if (counts[m] === 0 || skip) continue;
-              vsmPass.setBindGroup(0, vsmBg, [bucketByteOffsets[m]]);
-              vsmPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
-            }
-            vsmPass.end();
-
-            // Pass N1a: Clear SW VisBuffer + Pass N1b: HW VisBuffer Indirect Draw
-            const cClear = enc.beginComputePass();
-            cClear.setPipeline(naniteSwClearPso);
-            cClear.setBindGroup(0, naniteSwClearBg);
-            cClear.dispatchWorkgroups(Math.ceil(rtW / 8), Math.ceil(rtH / 8), 1);
-            cClear.end();
-
-            const hwVisPass = enc.beginRenderPass({
-              colorAttachments: [{
-                view: hwVisTex.createView(),
-                loadOp: "clear",
-                storeOp: "store",
-                clearValue: { r: 0, g: 0, b: 0, a: 0 },
-              }],
-              depthStencilAttachment: {
-                view: hwDepthTex.createView(),
-                depthLoadOp: "clear",
-                depthStoreOp: "store",
-                depthClearValue: 1.0,
-              },
-            });
-            hwVisPass.setPipeline(naniteHwVisPso);
-            hwVisPass.setBindGroup(0, naniteHwVisBg);
-            hwVisPass.drawIndirect(naniteIndirectArgsBuf, 12);
-            hwVisPass.end();
-
-            // Pass N1c..N1e: 2-Pass SW Compute Rasterizer + SW/HW Depth-Winning VisBuffer Merge
-            const cRast = enc.beginComputePass();
-            cRast.setPipeline(naniteSwDepthPso);
-            cRast.setBindGroup(0, naniteSwDepthBg);
-            cRast.dispatchWorkgroupsIndirect(naniteIndirectArgsBuf, 28);
-            cRast.setPipeline(naniteSwVisPso);
-            cRast.setBindGroup(0, naniteSwVisBg);
-            cRast.dispatchWorkgroupsIndirect(naniteIndirectArgsBuf, 28);
-            cRast.setPipeline(naniteVisMergePso);
-            cRast.setBindGroup(0, naniteVisMergeBg);
-            cRast.dispatchWorkgroups(Math.ceil(rtW / 8), Math.ceil(rtH / 8), 1);
-            cRast.end();
-
-            // Pass 4 + 4B: Radiance Cascades GI / GTAO + SW SDF RT (reading mergedDepthTex)
-            const cGi = enc.beginComputePass();
-            const gw = Math.ceil(Math.max(1, rtW >> 1) / 8);
-            const gh = Math.ceil(Math.max(1, rtH >> 1) / 8);
-            const prevHdrIdx = hasPrevFrame ? (1 - hdrSlot) + 1 : 0;
-            cGi.setPipeline(rcGtaoPso);
-            cGi.setBindGroup(0, rcGtaoNaniteBg[prevHdrIdx]);
-            cGi.dispatchWorkgroups(gw, gh, 1);
-            cGi.setPipeline(rcMergePso);
-            cGi.setBindGroup(0, rcMergeNaniteBg);
-            cGi.dispatchWorkgroups(gw, gh, 1);
-            if (hasRtSdfPass && rtSdfPso && rtSdfNaniteBg[prevHdrIdx] && rtShadowReflTex) {
-              cGi.setPipeline(rtSdfPso);
-              cGi.setBindGroup(0, rtSdfNaniteBg[prevHdrIdx]);
-              cGi.dispatchWorkgroups(Math.ceil(rtShadowReflTex.width / 8), Math.ceil(rtShadowReflTex.height / 8), 1);
-            }
-            cGi.end();
-
-            // Pass N2: Deferred Nanite VisBuffer PBR + 8:1 NB-SVT Micro-MLP + RGBA16F Motion Vectors
-            const cShade = enc.beginComputePass();
-            cShade.setPipeline(naniteShadePso);
-            cShade.setBindGroup(0, naniteShadeBg);
-            cShade.dispatchWorkgroups(Math.ceil(rtW / 8), Math.ceil(rtH / 8), 1);
-            cShade.end();
-
-            // Pass N3: Clean-Room TSR (Catmull-Rom + Karis YCoCg Salvi) -> hdrTex[hdrSlot]
-            const cTsr = enc.beginComputePass();
-            cTsr.setPipeline(naniteTsrPso);
-            cTsr.setBindGroup(0, naniteTsrBgs[hdrSlot][hasPrevFrame ? 1 : 0]);
-            cTsr.dispatchWorkgroups(Math.ceil(rtW / 8), Math.ceil(rtH / 8), 1);
-            cTsr.end();
-
-            // Pass 5B: GPU Particles (Beauty only)
-            const diagMode = uCopy[55];
-            if (hasParticlesPass && partSimPso && partDrawPso && diagMode <= 0.5) {
-              const cp = enc.beginComputePass();
-              cp.setPipeline(partSimPso);
-              cp.setBindGroup(0, partSimNaniteBg);
-              cp.dispatchWorkgroups(Math.ceil(activeParticles / 64), 1, 1);
-              cp.end();
-              const pp = enc.beginRenderPass({
-                colorAttachments: [{ view: hdrTex[hdrSlot].createView(), loadOp: "load", storeOp: "store" }],
-              });
-              pp.setPipeline(partDrawPso);
-              pp.setBindGroup(0, partDrawNaniteBg);
-              pp.draw(activeParticles * 6, 1, 0, 0);
-              pp.end();
-            }
-
-            // Pass 6: Half-Res SSR + 5-Mip Dual-Kawase Bloom + AgX + RCAS
-            if (diagMode <= 0.5) {
-              const c6 = enc.beginComputePass();
-              if (hasSsrPass && ssrPso && ssrNaniteBgs[hdrSlot]) {
-                c6.setPipeline(ssrPso);
-                c6.setBindGroup(0, ssrNaniteBgs[hdrSlot]);
-                c6.dispatchWorkgroups(Math.ceil(Math.max(1, rtW >> 1) / 8), Math.ceil(Math.max(1, rtH >> 1) / 8), 1);
-              }
-              c6.setPipeline(bloomDownPso);
-              for (let m = 0; m < BLOOM_MIPS; m++) {
-                const dst = bloomDown[m];
-                c6.setBindGroup(0, bloomDownBgs[hdrSlot][m]);
-                c6.dispatchWorkgroups(Math.ceil(dst.width / 8), Math.ceil(dst.height / 8), 1);
-              }
-              c6.setPipeline(bloomUpPso);
-              for (let m = BLOOM_MIPS - 2; m >= 0; m--) {
-                const dst = bloomUp[m];
-                c6.setBindGroup(0, bloomUpBgs[m]);
-                c6.dispatchWorkgroups(Math.ceil(dst.width / 8), Math.ceil(dst.height / 8), 1);
-              }
-              c6.end();
-            }
-
-            const postPass = enc.beginRenderPass({
-              colorAttachments: [{
-                view: ctx.getCurrentTexture().createView(),
-                loadOp: "clear",
-                storeOp: "store",
-                clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
-              }],
-            });
-            postPass.setPipeline(postPso);
-            postPass.setBindGroup(0, postNaniteBgs[hdrSlot]);
-            postPass.draw(3, 1, 0, 0);
-            postPass.end();
-
-            device.queue.submit([enc.finish()]);
-            hdrSlot = 1 - hdrSlot;
-            hasPrevFrame = true;
-            frameSeq++;
-            return;
-          }
-
-          // Pass 0: GPU Mega Geometry Compute Culling
-          if (meshPool.clusterCount > 0) {
-            const c0 = enc.beginComputePass();
-            c0.setPipeline(megaCullPso);
-            c0.setBindGroup(0, megaCullBg);
-            c0.dispatchWorkgroups(Math.ceil(meshPool.clusterCount / 64), 1, 1);
-            c0.end();
-          }
-
-          // Pass 1: 2048^2 VSM Depth Atlas (skip floor mesh ID 5 identically to Metal/Vulkan/DX12)
-          const vsmPass = enc.beginRenderPass({
-            colorAttachments: [],
-            depthStencilAttachment: {
-              view: vsmAtlasTex.createView(),
-              depthLoadOp: "clear",
-              depthStoreOp: "store",
-              depthClearValue: 1.0,
-            },
-          });
-          vsmPass.setPipeline(vsmPso);
-          vsmPass.setVertexBuffer(0, meshPool.vBuf);
-          vsmPass.setIndexBuffer(meshPool.idxBuf, "uint32");
-          for (let m = 0; m < meshPool.meshCount; m++) {
-            const skip = m === 3 || m === 11 || m === 25 || m === 26;
-            if (counts[m] === 0 || skip) continue;
-            vsmPass.setBindGroup(0, vsmBg, [bucketByteOffsets[m]]);
-            vsmPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
-          }
-          vsmPass.end();
-
-          // Pass 2..4B: Depth Prepass + Hi-Z + VSM Feedback + ReSTIR DI + RC GI/GTAO + SW SDF RT
-          // In CompetitiveEsports mode, skip heavy GI/ReSTIR/Hi-Z/RT compute passes entirely (0 draw clear on sceneDepthTex).
-          const dpPass = enc.beginRenderPass({
-            colorAttachments: [],
-            depthStencilAttachment: {
-              view: sceneDepthTex.createView(),
-              depthLoadOp: "clear",
-              depthStoreOp: "store",
-              depthClearValue: 1.0,
-            },
-          });
-          if (!isCompetitive) {
-            dpPass.setPipeline(dpPso);
-            dpPass.setVertexBuffer(0, meshPool.vBuf);
-            dpPass.setIndexBuffer(meshPool.idxBuf, "uint32");
-            for (let m = 0; m < meshPool.meshCount; m++) {
-              if (counts[m] === 0) continue;
-              dpPass.setBindGroup(0, dpBg, [bucketByteOffsets[m]]);
-              dpPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
-            }
-          }
-          dpPass.end();
-
-          if (!isCompetitive) {
-            const c2 = enc.beginComputePass();
-            c2.setPipeline(hizPso);
-            c2.setBindGroup(0, hizBg);
-            c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
-
-            c2.setPipeline(vsmFbPso);
-            c2.setBindGroup(0, vsmFbBg);
-            c2.dispatchWorkgroups(Math.ceil(Math.ceil(rtW / 4) / 8), Math.ceil(Math.ceil(rtH / 4) / 8), 1);
-
-            // Pass 3: 2-Pass GPU ReSTIR DI MegaLights
-            c2.setPipeline(restirPso);
-            c2.setBindGroup(0, restirBgA);
-            c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
-            c2.setBindGroup(0, restirBgB);
-            c2.dispatchWorkgroups(Math.ceil(RESTIR_COLS / 8), Math.ceil(RESTIR_ROWS / 8), 1);
-
-            // Pass 4: 4-Cascade Radiance Cascades GI + 4-Dir Screen-Space GTAO
-            const gw = Math.ceil(Math.max(1, rtW >> 1) / 8);
-            const gh = Math.ceil(Math.max(1, rtH >> 1) / 8);
-            const prevHdrIdx = hasPrevFrame ? (1 - hdrSlot) + 1 : 0;
-            c2.setPipeline(rcGtaoPso);
-            c2.setBindGroup(0, rcGtaoBg[prevHdrIdx]);
-            c2.dispatchWorkgroups(gw, gh, 1);
-
-            c2.setPipeline(rcMergePso);
-            c2.setBindGroup(0, rcMergeBg);
-            c2.dispatchWorkgroups(gw, gh, 1);
-
-            // Pass 4B (Wave 6): Deterministic Software SDF RT Shadows & Glossy Reflections (half-res)
-            if (hasRtSdfPass && rtSdfPso && rtSdfBg[prevHdrIdx] && rtShadowReflTex) {
-              c2.setPipeline(rtSdfPso);
-              c2.setBindGroup(0, rtSdfBg[prevHdrIdx]);
-              c2.dispatchWorkgroups(
-                Math.ceil(rtShadowReflTex.width / 8),
-                Math.ceil(rtShadowReflTex.height / 8),
-                1,
-              );
-            }
-            c2.end();
-          }
-
-          // Pass 5: 4x MSAA FP16 HDR Primary PBR Pass
-          const pbrPass = enc.beginRenderPass({
-            colorAttachments: [{
-              view: hdrMsaaTex.createView(),
-              resolveTarget: hdrTex[hdrSlot].createView(),
-              loadOp: "clear",
-              storeOp: "discard",
-              clearValue: { r: 0.02, g: 0.03, b: 0.06, a: 1.0 },
-            }],
-            depthStencilAttachment: {
-              view: depthMsaaTex.createView(),
-              depthLoadOp: "clear",
-              depthStoreOp: "discard",
-              depthClearValue: 1.0,
-            },
-          });
-          pbrPass.setPipeline(skyPso);
-          pbrPass.setBindGroup(0, pbrBg, [0]);
-          pbrPass.draw(3, 1, 0, 0);
-
-          pbrPass.setPipeline(meshPso);
-          pbrPass.setVertexBuffer(0, meshPool.vBuf);
-          pbrPass.setIndexBuffer(meshPool.idxBuf, "uint32");
-          for (let m = 0; m < meshPool.meshCount; m++) {
-            if (counts[m] === 0) continue;
-            pbrPass.setBindGroup(0, pbrBg, [bucketByteOffsets[m]]);
-            pbrPass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, 0);
-          }
-          pbrPass.end();
-
-          // Pass 5B (Wave 5): GPU Compute Particles + Soft-Depth Additive HDR Billboards (Beauty UltraAAA only)
-          const diagMode = uCopy[55];
-          if (!isCompetitive && hasParticlesPass && partSimPso && partDrawPso && diagMode <= 0.5) {
-            const cp = enc.beginComputePass();
-            cp.setPipeline(partSimPso);
-            cp.setBindGroup(0, partSimBg);
-            cp.dispatchWorkgroups(Math.ceil(activeParticles / 64), 1, 1);
-            cp.end();
-
-            const pp = enc.beginRenderPass({
-              colorAttachments: [{
-                view: hdrTex[hdrSlot].createView(),
-                loadOp: "load",
-                storeOp: "store",
-              }],
-            });
-            pp.setPipeline(partDrawPso);
-            pp.setBindGroup(0, partDrawBg);
-            pp.draw(activeParticles * 6, 1, 0, 0);
-            pp.end();
-          }
-
-          // Pass 6: Half-Res Hi-Z SSR + 5-Mip Dual-Kawase Bloom (UltraAAA Beauty only) + Direct AgX + RCAS
-          if (!isCompetitive && diagMode <= 0.5) {
-            const c6 = enc.beginComputePass();
-            if (hasSsrPass && ssrPso && ssrBgs[hdrSlot]) {
-              c6.setPipeline(ssrPso);
-              c6.setBindGroup(0, ssrBgs[hdrSlot]);
-              c6.dispatchWorkgroups(Math.ceil(Math.max(1, rtW >> 1) / 8), Math.ceil(Math.max(1, rtH >> 1) / 8), 1);
-            }
-            c6.setPipeline(bloomDownPso);
-            for (let m = 0; m < BLOOM_MIPS; m++) {
-              const dst = bloomDown[m];
-              c6.setBindGroup(0, bloomDownBgs[hdrSlot][m]);
-              c6.dispatchWorkgroups(Math.ceil(dst.width / 8), Math.ceil(dst.height / 8), 1);
-            }
-            c6.setPipeline(bloomUpPso);
-            for (let m = BLOOM_MIPS - 2; m >= 0; m--) {
-              const dst = bloomUp[m];
-              c6.setBindGroup(0, bloomUpBgs[m]);
-              c6.dispatchWorkgroups(Math.ceil(dst.width / 8), Math.ceil(dst.height / 8), 1);
-            }
-            c6.end();
-          }
-
-          const postPass = enc.beginRenderPass({
-            colorAttachments: [{
-              view: ctx.getCurrentTexture().createView(),
-              loadOp: "clear",
-              storeOp: "store",
-              clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
-            }],
-          });
-          postPass.setPipeline(postPso);
-          postPass.setBindGroup(0, isCompetitive ? postCompBgs[hdrSlot] : postBgs[hdrSlot]);
-          postPass.draw(3, 1, 0, 0);
-          postPass.end();
-
-          // Preserve temporal history buffers for live next frame (UltraAAA only)
-          if (!isCompetitive) {
-            enc.copyBufferToBuffer(hizBuf, 0, prevHizBuf, 0, RESTIR_TILES * 4);
-            enc.copyBufferToBuffer(restirCurBuf, 0, restirPrevBuf, 0, RESTIR_TILES * 32);
-          }
-
-          device.queue.submit([enc.finish()]);
-          hdrSlot = 1 - hdrSlot;
-          hasPrevFrame = true;
-          frameSeq++;
-        },
-      };
-    } catch (v4Err) {
-      console.warn("WebGPU v4 pipeline unavailable, falling back to arena_pbr.wgsl:", v4Err);
-    }
-  }
-
-  // Compatible Wave 3/4 parity path using `../shaders/arena_pbr.wgsl` + unified 32B `GpuMeshPool` vertex buffer!
-  const wgslSrc = await fetch("../shaders/arena_pbr.wgsl").then((r) => r.text());
-  const shaderMod = device.createShaderModule({ code: wgslSrc });
-  const bindGroupLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-    ],
-  });
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
-  const bindGroup = device.createBindGroup({
-    layout: bindGroupLayout,
-    entries: [
-      { binding: 0, resource: { buffer: uniformBuf } },
-      { binding: 1, resource: { buffer: instBuf } },
-      { binding: 2, resource: { buffer: lightBuf } },
-    ],
-  });
-
-  const skyPso = device.createRenderPipeline({
-    layout: pipelineLayout,
-    vertex: { module: shaderMod, entryPoint: "sky_vs" },
-    fragment: { module: shaderMod, entryPoint: "sky_fs", targets: [{ format: canvasFormat }] },
-    depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "always" },
-    multisample: { count: 4 },
-  });
-
-  // Zero-copy 32B `VertexGpu` stride: reads `pos_u.xyz` @ 0 and `norm_v.xyz` @ 16!
-  const meshPso = device.createRenderPipeline({
-    layout: pipelineLayout,
-    vertex: {
-      module: shaderMod,
-      entryPoint: "arena_vs",
-      buffers: [{
-        arrayStride: 32,
-        attributes: [
-          { shaderLocation: 0, offset: 0, format: "float32x3" },
-          { shaderLocation: 1, offset: 16, format: "float32x3" },
-        ],
-      }],
-    },
-    fragment: { module: shaderMod, entryPoint: "arena_fs", targets: [{ format: canvasFormat }] },
-    primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-    depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less-equal" },
-    multisample: { count: 4 },
-  });
-
-  let msaaTex = null, depthTex = null;
-  return {
-    isV4: false,
-    uniformBuf,
-    instBuf,
-    lightBuf,
-    resize(w, h) {
-      msaaTex?.destroy();
-      depthTex?.destroy();
-      msaaTex = device.createTexture({ size: [w, h], sampleCount: 4, format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT });
-      depthTex = device.createTexture({ size: [w, h], sampleCount: 4, format: "depth32float", usage: GPUTextureUsage.RENDER_ATTACHMENT });
-    },
-    render(ctx, uView, sortedScratch, copiedInst, lView, counts, offsets) {
-      device.queue.writeBuffer(uniformBuf, 0, uView);
-      if (copiedInst > 0) device.queue.writeBuffer(instBuf, 0, sortedScratch, 0, copiedInst * 16);
-      device.queue.writeBuffer(lightBuf, 0, lView);
-
-      const enc = device.createCommandEncoder();
-      const pass = enc.beginRenderPass({
-        colorAttachments: [{
-          view: msaaTex.createView(),
-          resolveTarget: ctx.getCurrentTexture().createView(),
-          loadOp: "clear",
-          storeOp: "discard",
-          clearValue: { r: 0.04, g: 0.05, b: 0.09, a: 1.0 },
-        }],
-        depthStencilAttachment: {
-          view: depthTex.createView(),
-          depthLoadOp: "clear",
-          depthStoreOp: "discard",
-          depthClearValue: 1.0,
-        },
-      });
-      pass.setBindGroup(0, bindGroup);
-      pass.setPipeline(skyPso);
-      pass.draw(3, 1, 0, 0);
-
-      pass.setPipeline(meshPso);
-      pass.setVertexBuffer(0, meshPool.vBuf);
-      pass.setIndexBuffer(meshPool.idxBuf, "uint32");
-      for (let m = 0; m < meshPool.meshCount; m++) {
-        if (counts[m] === 0) continue;
-        pass.drawIndexed(meshPool.ranges[m].count, counts[m], meshPool.ranges[m].first, 0, offsets[m]);
-      }
-      pass.end();
-      device.queue.submit([enc.finish()]);
-    },
-  };
-}
-
 // =============================================================================
 // Main Boot Sequence
 // =============================================================================
@@ -2686,7 +690,6 @@ async function boot() {
   const resolvedCoopScriptName = resolvedCoopScriptId === 1 ? "soak_v1" : resolvedCoopScriptId === 2 ? "circle" : "none";
   const wantV4 = params.get("v4") !== "0";
   const seed = Number(params.get("seed") ?? 2026);
-  const initialEnemies = Number(params.get("enemies") ?? 260);
   const captureTicks = Number(params.get("ticks") ?? 90);
   const modeParam = params.get("mode") ?? "0";
   const MODE_NAMES = {
@@ -2700,7 +703,11 @@ async function boot() {
     ? (MODE_NAMES[modeParam.toLowerCase()] ?? 0)
     : Number(modeParam);
   const biomeParam = (params.get("location") || params.get("biome") || "ashen_highlands").trim().toLowerCase();
-  const initialBiomeId = (biomeParam === "sunken_mire" || biomeParam === "mire" || biomeParam === "obsidian_mire" || biomeParam === "sunken_crypt" || biomeParam === "sunken" || biomeParam === "crypt" || biomeParam === "catacombs" || biomeParam === "1") ? 1 : 0;
+  const initialBiomeId = (biomeParam === "obsidian_catacombs" || biomeParam === "catacombs" || biomeParam === "dungeon" || biomeParam === "2")
+    ? 2
+    : (biomeParam === "sunken_mire" || biomeParam === "mire" || biomeParam === "obsidian_mire" || biomeParam === "sunken_crypt" || biomeParam === "sunken" || biomeParam === "crypt" || biomeParam === "1")
+      ? 1
+      : 0;
   const weaponParam = (params.get("weapon") || "greatsword").trim().toLowerCase();
   const WEAPON_IDS = { greatsword: 0, sword: 0, daggers: 1, twin_daggers: 1, staff: 2, arcane_staff: 2, hammer: 3, war_hammer: 3, "0": 0, "1": 1, "2": 2, "3": 3 };
   const initialWeaponKind = WEAPON_IDS[weaponParam] ?? 0;
@@ -2753,25 +760,6 @@ async function boot() {
     pora_web_copy_uniforms: rawEx.pora_web_copy_uniforms || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 0, p, n)),
     pora_web_copy_instances: rawEx.pora_web_copy_instances || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 1, p, n)),
     pora_web_copy_lights: rawEx.pora_web_copy_lights || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 2, p, n)),
-    pora_web_destroy: rawEx.pora_web_destroy || ((h) => rawEx.pora_web_free(h, 0)),
-    pora_web_hud_stats: rawEx.pora_web_hud_stats || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 3, 0, p, n)),
-    pora_web_coop_checksum: rawEx.pora_web_coop_checksum || ((h, uc, p, n) => rawEx.pora_web_copy_buf_u32(h, 2, uc, p, n)),
-    pora_web_coop_can_predict: rawEx.pora_web_coop_can_predict || ((h) => rawEx.pora_web_free(h, 4)),
-    pora_web_arpg_create: (seedVal, bId, pCnt) => rawEx.pora_web_create(seedVal >>> 0, (0x40000000 | (bId & 1) | (((Math.max(1, Math.min(4, pCnt || 2)) - 1) & 3) << 1)) >>> 0),
-    pora_web_arpg_free: (h) => rawEx.pora_web_free(h, 5),
-    pora_web_arpg_step: (h, mx, mz, btns, op, arg, pid, aimYawRad, aimDistM, steps, pMode) => {
-      const yawQ = Math.max(-127, Math.min(127, Math.round((aimYawRad / Math.PI) * 127)));
-      const distQ = Math.max(0, Math.min(255, Math.round((aimDistM / 16.0) * 255)));
-      const cmdBtns = ((btns & 0xFFF) | ((op & 0xF) << 12) | ((arg & 0xFF) << 16) | ((pid & 3) << 24)) >>> 0;
-      const aimPk = ((yawQ + 128) & 0xFF) | ((distQ & 0xFF) << 8);
-      return rawEx.pora_web_step(h, -3.0, mx, mz, cmdBtns, aimPk, steps >>> 0, pMode >>> 0) >>> 0;
-    },
-    pora_web_arpg_hud: (h, pid, p, n) => rawEx.pora_web_copy_buf_u32(h, 4, pid & 3, p, n),
-    pora_web_arpg_gear: (h, pid, p, n) => rawEx.pora_web_copy_buf_u32(h, 4, 4 + (pid & 3), p, n),
-    pora_web_arpg_loot_items: (h, p, n) => rawEx.pora_web_copy_buf_u32(h, 4, 8, p, n),
-    pora_web_arpg_loot_pos: (h, p, n) => rawEx.pora_web_copy_buf_f32(h, 4, 0, p, n),
-    pora_web_arpg_heroes: (h, p, n) => rawEx.pora_web_copy_buf_f32(h, 4, 1, p, n),
-    pora_web_coop_script_input: rawEx.pora_web_coop_script_input || ((sid, slot, tick, p, n) => rawEx.pora_web_copy_buf_f32(BigInt(slot & 3), 3, (((sid & 0xFF) << 24) | (tick & 0xFFFFFF)) >>> 0, p, n)),
     pora_web_copy_audio_events: rawEx.pora_web_copy_audio_events || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 3, p, n)),
     pora_web_copy_dynamic_meshes: rawEx.pora_web_copy_dynamic_meshes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 4, p, n)),
     pora_web_copy_particle_emitters: rawEx.pora_web_copy_particle_emitters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 0, 5, p, n)),
@@ -2785,24 +773,40 @@ async function boot() {
     pora_web_coop_copy_particle_emitters: rawEx.pora_web_coop_copy_particle_emitters || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 5, p, n)),
     pora_web_coop_copy_bone_palettes: rawEx.pora_web_coop_copy_bone_palettes || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 6, p, n)),
     pora_web_coop_copy_sdf_occluders: rawEx.pora_web_coop_copy_sdf_occluders || ((h, p, n) => rawEx.pora_web_copy_buf_f32(h, 1, 7, p, n)),
+    pora_web_destroy: rawEx.pora_web_destroy || ((h) => rawEx.pora_web_free(h, 0)),
+    pora_web_hud_stats: rawEx.pora_web_hud_stats || ((h, p, n) => rawEx.pora_web_copy_buf_u32(h, 3, 0, p, n)),
+    pora_web_coop_checksum: rawEx.pora_web_coop_checksum || ((h, uc, p, n) => rawEx.pora_web_copy_buf_u32(h, 2, uc, p, n)),
+    pora_web_coop_can_predict: rawEx.pora_web_coop_can_predict || ((h) => rawEx.pora_web_free(h, 4)),
     pora_web_coop_destroy: rawEx.pora_web_coop_destroy || ((h) => rawEx.pora_web_free(h, 1)),
-    pora_web_coop_create: rawEx.pora_web_coop_create || ((seedVal, slotVal) => rawEx.pora_web_create(seedVal >>> 0, (0x80000000 | (slotVal & 1)) >>> 0)),
+    pora_web_coop_create: rawEx.pora_web_coop_create || ((seedVal, slotVal, pCnt = 2, bId = 0, slotMask = 0) => {
+      const packed = ((slotVal & 3) | ((Math.max(1, Math.min(4, pCnt || 2)) & 7) << 2) | ((bId & 3) << 5) | ((slotMask & 15) << 7)) >>> 0;
+      return rawEx.pora_web_create(seedVal >>> 0, (0x80000000 | packed) >>> 0);
+    }),
     pora_web_coop_extract_frame: rawEx.pora_web_coop_extract_frame || ((h, w, hh, m, uc) => rawEx.pora_web_step(h, uc ? -2.0 : -1.0, 0, 0, 0, w, hh, m)),
     pora_web_coop_metrics: rawEx.pora_web_coop_metrics || ((h, _r, _j, _l, _p, _t, ptr, n) => rawEx.pora_web_copy_buf_f32(h, 1, 8, ptr, n)),
     pora_web_coop_pack_latest: rawEx.pora_web_coop_pack_latest || ((h, p, n) => rawEx.pora_web_coop_pack_u8(h, 0, 0, p, n)),
     pora_web_coop_make_ping: rawEx.pora_web_coop_make_ping || ((h, t, p, n) => rawEx.pora_web_coop_pack_u8(h, 1, t, p, n)),
     pora_web_coop_make_audit: rawEx.pora_web_coop_make_audit || ((h, p, n) => rawEx.pora_web_coop_pack_u8(h, 2, 0, p, n)),
+    pora_web_reheight_terrain_verts: rawEx.pora_web_reheight_terrain_verts || null,
   };
 
-  const game = ex.pora_web_create(seed, initialEnemies);
+  const game = ex.pora_web_create(seed, 0);
   if (game === 0n) {
     showError("Failed to initialize Blood ArenaGame in WASM.");
     window.__PORA_CAPTURE_ERROR = "pora_web_create failed";
     return;
   }
-  const arpgHandle = ex.pora_web_arpg_create(seed, initialBiomeId, 2);
-  if (arpgHandle !== 0n && initialWeaponKind > 0) {
-    ex.pora_web_arpg_step(arpgHandle, 0, 0, 0, 7, initialWeaponKind, 0, 0, 6.0, 1, 0);
+  const packSoloArpgStep = (btns, op, arg, labBits) => (
+    0x80000000 | (btns & 0x0FFF) | ((op & 0x0F) << 12) | ((arg & 0xFF) << 16) | (((labBits & 2) ? 0x01000000 : 0) | ((labBits & 4) ? 0x02000000 : 0))
+  ) >>> 0;
+  const packAimU16 = (aimYawRad, aimDistM) => {
+    const yawQ = Math.max(-127, Math.min(127, Math.round((aimYawRad / Math.PI) * 127)));
+    const distQ = Math.max(0, Math.min(255, Math.round((aimDistM / 16.0) * 255)));
+    return (((yawQ + 128) & 0xFF) | ((distQ & 0xFF) << 8)) >>> 0;
+  };
+  if (initialWeaponKind > 0) {
+    const pInitMode = ((initialDiagMode & 0xF) | ((initialQualityPreset & 1) << 4) | ((initialBiomeId & 3) << 5) | (packAimU16(0, 6.0) << 8)) >>> 0;
+    ex.pora_web_step(game, FIXED_DT, 0, 0, packSoloArpgStep(0, 7, initialWeaponKind, 0), 1, 1, pInitMode);
   }
 
   // Persistent WASM scratch transfer buffers (zero per-frame allocs!)
@@ -2811,8 +815,9 @@ async function boot() {
   const lPtr = ex.blood_alloc(MAX_LIGHTS * 8 * 4, 16) >>> 0;
   const sPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
   const aPtr = ex.blood_alloc(64 * 4 * 4, 16) >>> 0;
-  const pktOutPtr = ex.blood_alloc(96, 16) >>> 0;
-  const pktInPtr = ex.blood_alloc(128, 16) >>> 0;
+  const PKT_BYTES = 512;
+  const pktOutPtr = ex.blood_alloc(PKT_BYTES, 16) >>> 0;
+  const pktInPtr = ex.blood_alloc(PKT_BYTES, 16) >>> 0;
   const pktReplyPtr = ex.blood_alloc(96, 16) >>> 0;
   const mPtr = ex.blood_alloc(20 * 4, 16) >>> 0;
   const csPtr = ex.blood_alloc(4 * 4, 16) >>> 0;
@@ -2820,18 +825,227 @@ async function boot() {
   const bonePtr = ex.blood_alloc(MAX_SKIN_BONES * 12 * 4, 16) >>> 0;
   const sdfPtr = ex.blood_alloc(MAX_SDF_OCCLUDERS * 8 * 4, 16) >>> 0;
   const scriptInPtr = ex.blood_alloc(4 * 4, 16) >>> 0;
-  const arpgHudPtr = ex.blood_alloc(35 * 4, 16) >>> 0;
+  const arpgHudPtr = ex.blood_alloc(40 * 4, 16) >>> 0;
   const arpgGearPtr = ex.blood_alloc(88 * 4, 16) >>> 0;
-  const arpgLootPosPtr = ex.blood_alloc(32 * 4 * 4, 16) >>> 0;
-  const arpgHeroesPtr = ex.blood_alloc(4 * 8 * 4, 16) >>> 0;
   const engineTelPtr = ex.blood_alloc(8 * 4, 16) >>> 0;
 
   const { meshPool, svtAtlas } = uploadPpakAssets(device, ppakBuf);
+  const packF16CeilScratch = new Float32Array(1);
+  const packF16CeilU32 = new Uint32Array(packF16CeilScratch.buffer);
+  const packF16CeilU16 = (val) => {
+    if (val <= 0.0) return 0;
+    if (val >= 65504.0) return 0x7BFF;
+    packF16CeilScratch[0] = val;
+    const bits = packF16CeilU32[0];
+    const exp = ((bits >>> 23) & 0xFF) - 127;
+    const mant = bits & 0x007FFFFF;
+    if (exp < -24) return 1;
+    if (exp < -14) {
+      const shift = -14 - exp;
+      const full = 0x00800000 | mant;
+      const totalShift = shift + 13;
+      const mask = (1 << totalShift) - 1;
+      return ((full >>> totalShift) + ((full & mask) !== 0 ? 1 : 0)) & 0x7FFF;
+    }
+    let hExp = exp + 15;
+    let hMant = mant >>> 13;
+    if ((mant & 0x1FFF) !== 0) {
+      hMant += 1;
+      if (hMant >= 1024) {
+        hMant = 0;
+        hExp += 1;
+        if (hExp >= 31) return 0x7BFF;
+      }
+    }
+    return ((hExp << 10) | hMant) & 0x7FFF;
+  };
+  const unpackF16U16 = (hIn) => {
+    const h = hIn & 0xFFFF;
+    const sign = (h & 0x8000) << 16;
+    const exp = (h >>> 10) & 0x1F;
+    const mant = h & 0x03FF;
+    if (exp === 0) {
+      if (mant === 0) { packF16CeilU32[0] = sign >>> 0; return packF16CeilScratch[0]; }
+      let e = 127 - 14;
+      let m = mant;
+      while ((m & 0x0400) === 0) { m <<= 1; e -= 1; }
+      packF16CeilU32[0] = (sign | (e << 23) | ((m & 0x03FF) << 13)) >>> 0;
+      return packF16CeilScratch[0];
+    }
+    if (exp === 31) {
+      packF16CeilU32[0] = (sign | 0x7F800000 | (mant << 13)) >>> 0;
+      return packF16CeilScratch[0];
+    }
+    packF16CeilU32[0] = (sign | ((exp + 112) << 23) | (mant << 13)) >>> 0;
+    return packF16CeilScratch[0];
+  };
+
+  const TERRAIN_CHUNK_VERTS = 16384;
+  const maxTerrainChunk = meshPool.terrainReheightMeshes.reduce(
+    (acc, tm) => Math.max(acc, Math.min(TERRAIN_CHUNK_VERTS, tm.base.vertexCount), tm.dag ? Math.min(TERRAIN_CHUNK_VERTS, tm.dag.vertexCount) : 0),
+    0
+  );
+  const terrainReheightPtr = maxTerrainChunk > 0 ? (ex.blood_alloc(maxTerrainChunk * 8 * 4, 16) >>> 0) : 0;
+  let lastTerrainSeedLo = seed >>> 0;
+  let lastTerrainBiomeId = initialBiomeId;
+  const reheightSlice = (meshBiome, seedLo, seedHi, srcFloats, dstByteStart, keepOut) => {
+    const totalV = (srcFloats.length / 8) | 0;
+    const out = keepOut ? new Float32Array(srcFloats.length) : null;
+    for (let vOff = 0; vOff < totalV; vOff += TERRAIN_CHUNK_VERTS) {
+      const cnt = Math.min(TERRAIN_CHUNK_VERTS, totalV - vOff);
+      const fOff = vOff * 8;
+      const fLen = cnt * 8;
+      const dst = new Float32Array(ex.memory.buffer, terrainReheightPtr, fLen);
+      dst.set(srcFloats.subarray(fOff, fOff + fLen));
+      ex.pora_web_reheight_terrain_verts(meshBiome & 3, seedLo >>> 0, seedHi >>> 0, terrainReheightPtr, fLen);
+      const updated = new Float32Array(ex.memory.buffer, terrainReheightPtr, fLen);
+      device.queue.writeBuffer(meshPool.vBuf, dstByteStart + vOff * 32, updated);
+      if (out) out.set(updated, fOff);
+    }
+    return out;
+  };
+  const reheightTerrainInPlace = (targetBiomeId, seedLo, seedHi = 0) => {
+    if (!ex.pora_web_reheight_terrain_verts || terrainReheightPtr === 0 || !meshPool.terrainReheightMeshes.length) return;
+    const origU32 = meshPool.naniteClustersOrigU32;
+    const origF32 = new Float32Array(origU32.buffer);
+    const curU32 = meshPool.naniteClustersU32;
+    const curF32 = meshPool.naniteClustersF32;
+    for (const tm of meshPool.terrainReheightMeshes) {
+      const meshBiome = tm.meshId === 2 ? ((targetBiomeId & 3) === 2 ? 2 : 1) : 0;
+      const matTag = tm.meshId === 2 ? ((targetBiomeId & 3) === 2 ? 12 : 2) : null;
+      reheightSlice(meshBiome, seedLo, seedHi, tm.base.floats, tm.base.byteStart, false);
+      if (tm.dag && tm.naniteClusterCount > 0) {
+        const dagUp = reheightSlice(meshBiome, seedLo, seedHi, tm.dag.floats, tm.dag.byteStart, true);
+        const clFirst = tm.naniteFirstCluster;
+        const clCnt = tm.naniteClusterCount;
+        // Reset target cluster range from clean original snapshot so repeated re-seeding stays exact
+        curU32.set(origU32.subarray(clFirst * 24, (clFirst + clCnt) * 24), clFirst * 24);
+        let maxLod = 0;
+        for (let i = 0; i < clCnt; i++) {
+          const b = (clFirst + i) * 24;
+          const fv = origU32[b + 16];
+          const vc = (origU32[b + 18] >>> 8) & 0xFF;
+          const lod = (origU32[b + 18] >>> 16) & 0xF;
+          if (lod > maxLod) maxLod = lod;
+          let sx = 0, sy = 0, sz = 0;
+          const vBaseF = (fv - tm.dag.firstVertex) * 8;
+          for (let k = 0; k < vc; k++) {
+            const p = vBaseF + k * 8;
+            sx += dagUp[p]; sy += dagUp[p + 1]; sz += dagUp[p + 2];
+          }
+          const invVc = vc > 0 ? (1.0 / vc) : 0.0;
+          const ccx = sx * invVc, ccy = sy * invVc, ccz = sz * invVc;
+          let rSq = 0;
+          for (let k = 0; k < vc; k++) {
+            const p = vBaseF + k * 8;
+            const dx = dagUp[p] - ccx, dy = dagUp[p + 1] - ccy, dz = dagUp[p + 2] - ccz;
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > rSq) rSq = d2;
+          }
+          const cullR = Math.max(1e-4, Math.sqrt(rSq));
+          curF32[b + 0] = ccx; curF32[b + 1] = ccy; curF32[b + 2] = ccz; curF32[b + 3] = cullR;
+          if (lod === 0) {
+            curF32[b + 8] = ccx; curF32[b + 9] = ccy; curF32[b + 10] = ccz; curF32[b + 11] = 0.0;
+            const lodRF16 = packF16CeilU16(cullR);
+            curU32[b + 19] = (curU32[b + 19] & 0xFFFF0000) | lodRF16;
+          }
+          if (matTag !== null) curU32[b + 21] = matTag;
+        }
+        // Bottom-up strictly monotone shared-group LOD & parent sphere propagation (matching `organic_sculptor.blood`)
+        for (let lvl = 1; lvl <= maxLod; lvl++) {
+          const gIds = new Set();
+          for (let i = 0; i < clCnt; i++) {
+            const b = (clFirst + i) * 24;
+            if (((origU32[b + 18] >>> 16) & 0xF) === lvl) gIds.add(origU32[b + 20]);
+          }
+          for (const gid of gIds) {
+            let refIdx = -1;
+            let oldErr = 0.0;
+            for (let i = 0; i < clCnt; i++) {
+              const b = (clFirst + i) * 24;
+              if (((origU32[b + 18] >>> 16) & 0xF) === lvl && origU32[b + 20] === gid) {
+                if (refIdx < 0) refIdx = b;
+                if (origF32[b + 11] > oldErr) oldErr = origF32[b + 11];
+              }
+            }
+            if (refIdx < 0) continue;
+            const rxBits = origU32[refIdx + 8], ryBits = origU32[refIdx + 9], rzBits = origU32[refIdx + 10];
+            let sumX = 0, sumY = 0, sumZ = 0, chCnt = 0, maxChErr = 0.0;
+            for (let i = 0; i < clCnt; i++) {
+              const b = (clFirst + i) * 24;
+              if (((origU32[b + 18] >>> 16) & 0xF) === lvl - 1
+                && origU32[b + 12] === rxBits && origU32[b + 13] === ryBits && origU32[b + 14] === rzBits) {
+                sumX += curF32[b + 8]; sumY += curF32[b + 9]; sumZ += curF32[b + 10];
+                if (curF32[b + 11] > maxChErr) maxChErr = curF32[b + 11];
+                chCnt++;
+              }
+            }
+            let gcx = 0, gcy = 0, gcz = 0;
+            if (chCnt > 0) {
+              gcx = sumX / chCnt; gcy = sumY / chCnt; gcz = sumZ / chCnt;
+            } else {
+              let pCnt = 0;
+              for (let i = 0; i < clCnt; i++) {
+                const b = (clFirst + i) * 24;
+                if (((origU32[b + 18] >>> 16) & 0xF) === lvl && origU32[b + 20] === gid) {
+                  gcx += curF32[b + 0]; gcy += curF32[b + 1]; gcz += curF32[b + 2]; pCnt++;
+                }
+              }
+              if (pCnt > 0) { gcx /= pCnt; gcy /= pCnt; gcz /= pCnt; }
+            }
+            let gRad = 1e-4;
+            for (let i = 0; i < clCnt; i++) {
+              const b = (clFirst + i) * 24;
+              const clLvl = (origU32[b + 18] >>> 16) & 0xF;
+              if (clLvl === lvl - 1 && origU32[b + 12] === rxBits && origU32[b + 13] === ryBits && origU32[b + 14] === rzBits) {
+                const d = Math.hypot(curF32[b + 8] - gcx, curF32[b + 9] - gcy, curF32[b + 10] - gcz) + unpackF16U16(curU32[b + 19] & 0xFFFF);
+                if (d > gRad) gRad = d;
+              } else if (clLvl === lvl && origU32[b + 20] === gid) {
+                const d = Math.hypot(curF32[b + 0] - gcx, curF32[b + 1] - gcy, curF32[b + 2] - gcz) + curF32[b + 3];
+                if (d > gRad) gRad = d;
+              }
+            }
+            const gRadF16 = packF16CeilU16(gRad);
+            const gRadExact = unpackF16U16(gRadF16);
+            const monoEps = Math.max(1e-4, 0.002 * gRadExact);
+            const gErr = Math.max(maxChErr + monoEps, oldErr);
+            for (let i = 0; i < clCnt; i++) {
+              const b = (clFirst + i) * 24;
+              const clLvl = (origU32[b + 18] >>> 16) & 0xF;
+              if (clLvl === lvl - 1 && origU32[b + 12] === rxBits && origU32[b + 13] === ryBits && origU32[b + 14] === rzBits) {
+                curF32[b + 12] = gcx; curF32[b + 13] = gcy; curF32[b + 14] = gcz; curF32[b + 15] = gErr;
+                curU32[b + 19] = (curU32[b + 19] & 0x0000FFFF) | (gRadF16 << 16);
+              } else if (clLvl === lvl && origU32[b + 20] === gid) {
+                curF32[b + 8] = gcx; curF32[b + 9] = gcy; curF32[b + 10] = gcz; curF32[b + 11] = gErr;
+                curU32[b + 19] = (curU32[b + 19] & 0xFFFF0000) | gRadF16;
+              }
+            }
+          }
+        }
+        // Keep root cluster sentinel (`parent_sphere_err.w = 1e9`)
+        for (let i = 0; i < clCnt; i++) {
+          const b = (clFirst + i) * 24;
+          if ((origU32[b + 23] & 2) !== 0) {
+            curF32[b + 12] = curF32[b + 8];
+            curF32[b + 13] = curF32[b + 9];
+            curF32[b + 14] = curF32[b + 10];
+            curF32[b + 15] = 1e9;
+          }
+        }
+        device.queue.writeBuffer(meshPool.naniteClusterBuf, clFirst * 96, curU32.subarray(clFirst * 24, (clFirst + clCnt) * 24));
+      }
+    }
+    lastTerrainSeedLo = seedLo >>> 0;
+    lastTerrainBiomeId = targetBiomeId & 3;
+  };
+  if ((seed >>> 0) !== 2026 || initialBiomeId === 2) {
+    reheightTerrainInPlace(initialBiomeId, seed >>> 0, 0);
+  }
   const dynMaxVerts = meshPool.meshCount > W9_MESH_GRASS_ID
     ? (meshPool.ranges[W9_MESH_CAPE_ID].vertexCount + meshPool.ranges[W9_MESH_GRASS_ID].vertexCount)
     : W9_DYNAMIC_TOTAL_VERTS;
   const dynVPtr = ex.blood_alloc(dynMaxVerts * 8 * 4, 16) >>> 0;
-  const backend = await createRenderBackend(device, format, meshPool, svtAtlas, wantV4);
+  const backend = await createRenderBackend(device, format, meshPool, svtAtlas, wantV4 ? await askServerForShaders() : null);
   const audio = new PoraSpatialAudio(captureMode);
 
   let curW = 0, curH = 0;
@@ -2869,10 +1083,15 @@ async function boot() {
   let pendingEngineLabBits = 0;
   let drawerOpen = false;
   let diagMode = initialDiagMode;
+  let coopActive = false;
   let biomeId = initialBiomeId;
   let weaponKind = initialWeaponKind;
   let qualityPreset = initialQualityPreset;
-  const packedDiagMode = () => ((diagMode & 0xF) | ((qualityPreset & 1) << 4) | ((biomeId & 1) << 5)) >>> 0;
+  globalThis.__PORA_ACTIVE_BIOME_ID = biomeId;
+  globalThis.__PORA_ACTIVE_SEED_LO = seed >>> 0;
+  const packedDiagMode = (aimPacked = 0) => (
+    (diagMode & 0xF) | ((qualityPreset & 1) << 4) | ((biomeId & 3) << 5) | ((aimPacked & 0xFFFF) << 8)
+  ) >>> 0;
   const syncLabControls = () => {
     document.querySelectorAll("[data-lab-preset]").forEach((b) => b.classList.toggle("active", Number(b.dataset.labPreset) === qualityPreset));
     document.querySelectorAll("[data-lab-mode]").forEach((b) => b.classList.toggle("active", Number(b.dataset.labMode) === diagMode));
@@ -2894,10 +1113,20 @@ async function boot() {
     document.querySelectorAll("#diag button").forEach((b) => b.classList.toggle("active", Number(b.dataset.mode) === m));
     syncLabControls();
   };
+  // In co-op only player slot 0 may change the world (same rule as WORLD_OWNER_SLOT in the simulation).
+  const ownsWorld = () => !coopActive || (netClient.slot & 3) === 0;
   const setBiome = (bId) => {
-    biomeId = bId ? 1 : 0;
+    if (!ownsWorld()) return;
+    const nb = (bId | 0);
+    biomeId = nb >= 0 && nb <= 2 ? nb : 0;
+    globalThis.__PORA_ACTIVE_BIOME_ID = biomeId;
     document.querySelectorAll("#biome-toggle button").forEach((b) => b.classList.toggle("active", Number(b.dataset.biome) === biomeId));
     queueRpgCmd(6, biomeId);
+    reheightTerrainInPlace(biomeId, lastTerrainSeedLo, 0);
+  };
+  const rerollWorldSeed = () => {
+    if (!ownsWorld()) return;
+    queueRpgCmd(RPG_CMD_REROLL_SEED, 255);
   };
   const setWeapon = (wk) => {
     weaponKind = wk & 3;
@@ -2957,9 +1186,32 @@ async function boot() {
     }
   };
 
-  // Mouse ray-terrain ground-plane aiming (`pointer NDC -> inverse VP -> y = heroY`)
+  // PoE2-style ~55° top-down isometric mouse ray-terrain picking (`pointer NDC -> inverse VP -> y = heroY`)
   const updateAimFromPointer = () => {
+    const hx = lastHeroPos[0], hy = lastHeroPos[1], hz = lastHeroPos[2];
     if (!invertMat4(lastVpMat, invVpScratch)) {
+      const eyeY = Math.max(hy + W10_CAM_OFFSET_Y, 4.0);
+      const eyeZ = hz + W10_CAM_OFFSET_Z;
+      const tY = hy + W10_CAM_TARGET_Y;
+      const halfTan = Math.tan(W10_CAM_FOV_RAD * 0.5);
+      const aspect = Math.max(0.5, curW / Math.max(1, curH));
+      const fLen = Math.hypot(tY - eyeY, -W10_CAM_OFFSET_Z);
+      const fwdY = (tY - eyeY) / fLen, fwdZ = -W10_CAM_OFFSET_Z / fLen;
+      const rightX = 1.0;
+      const upY = -fwdZ, upZ = fwdY;
+      const rayX = mouseState.ndcX * halfTan * aspect * rightX;
+      const rayY = fwdY + mouseState.ndcY * halfTan * upY;
+      const rayZ = fwdZ + mouseState.ndcY * halfTan * upZ;
+      if (Math.abs(rayY) > 1e-4) {
+        const hitT = (hy - eyeY) / rayY;
+        if (hitT > 0 && hitT < 500) {
+          const hitX = hx + rayX * hitT;
+          const hitZ = eyeZ + rayZ * hitT;
+          mouseState.aimYaw = Math.atan2(hitX - hx, hitZ - hz);
+          mouseState.aimDist = Math.max(0, Math.min(16, Math.hypot(hitX - hx, hitZ - hz)));
+          return;
+        }
+      }
       mouseState.aimYaw = Math.atan2(mouseState.ndcX, -mouseState.ndcY);
       mouseState.aimDist = Math.min(16, Math.hypot(mouseState.ndcX, mouseState.ndcY) * 10);
       return;
@@ -2976,7 +1228,6 @@ async function boot() {
     const [ox, oy, oz] = unproj(0.0);
     const [fx, fy, fz] = unproj(1.0);
     const dx = fx - ox, dy = fy - oy, dz = fz - oz;
-    const hx = lastHeroPos[0], hy = lastHeroPos[1], hz = lastHeroPos[2];
     if (Math.abs(dy) > 1e-4) {
       const t = (hy - oy) / dy;
       if (t > 0 && t < 500) {
@@ -3001,6 +1252,7 @@ async function boot() {
   document.querySelectorAll("#biome-toggle button").forEach((b) => b.addEventListener("click", () => setBiome(Number(b.dataset.biome))));
   document.querySelectorAll("#weapon-toggle button").forEach((b) => b.addEventListener("click", () => setWeapon(Number(b.dataset.weapon))));
   document.querySelectorAll("#preset-toggle button").forEach((b) => b.addEventListener("click", () => setPreset(Number(b.dataset.preset))));
+  document.getElementById("btn-reroll-seed")?.addEventListener("click", () => rerollWorldSeed());
   document.getElementById("diag-toggle-btn")?.addEventListener("click", () => document.getElementById("diag")?.classList.toggle("collapsed"));
   document.getElementById("lab-toggle-btn")?.addEventListener("click", () => setLabOpen(!labOpen));
   document.getElementById("lab-close-btn")?.addEventListener("click", () => setLabOpen(false));
@@ -3153,6 +1405,9 @@ async function boot() {
   let lastMinimapMs = 0;
   const elBossBar = document.getElementById("boss-hp-bar");
   const elBossSub = document.getElementById("boss-sub");
+  const elBossFill = document.getElementById("boss-hp-fill");
+  const elBossTxt = document.getElementById("boss-hp-txt");
+  const elBossPhase = document.getElementById("boss-phase-badge");
   const elMinimap = document.getElementById("minimap-canvas");
   const minimapCtx = elMinimap ? elMinimap.getContext("2d") : null;
   const MINIMAP_SIZE = 140;
@@ -3161,8 +1416,7 @@ async function boot() {
   const MINIMAP_COURTYARD_R = 24.0;
   const MINIMAP_SCALE = 64.0 / MINIMAP_RANGE_M;
 
-  // Live Boss Bar + Circular Dark-Gothic Minimap strictly from live `DrawInstance[]`
-  // (No fabricated Boss HP numbers: exact Boss HP is not exposed by current WASM exports.)
+  // Minimap strictly from live `DrawInstance[]` (Boss HP bar is driven authoritatively by ArpgHudSnapshot[35..38]!)
   const updateBossAndMinimap = (iView, copiedInst) => {
     if (captureMode || hideHudParam || !iView || copiedInst <= 0) return;
     const nowMs = performance.now();
@@ -3206,20 +1460,12 @@ async function boot() {
     const heroZ = localHeroIdx >= 0 ? iView[localHeroIdx * 16 + 2] : hzRef;
     const heroYaw = localHeroIdx >= 0 ? iView[localHeroIdx * 16 + 3] : mouseState.aimYaw;
 
-    // 1. Ornate Top-Center Boss Health Bar (presence + distance + hit-flash + bossKills)
-    if (elBossBar) {
-      const showBoss = bossCount > 0;
-      const distM = showBoss ? Math.round(Math.hypot(bossX - heroX, bossZ - heroZ)) : 0;
-      const hitOn = showBoss && bossFlash > 0.05;
-      const subTxt = showBoss
-        ? `WORLD BOSS · ${distM}M${lastBossKills > 0 ? ` · SLAIN ${lastBossKills}` : ""}`
-        : "";
-      const key = `${showBoss ? 1 : 0}|${hitOn ? 1 : 0}|${subTxt}`;
-      if (key !== lastBossBarKey) {
-        lastBossBarKey = key;
-        elBossBar.classList.toggle("active", showBoss);
-        elBossBar.classList.toggle("hit", hitOn);
-        if (elBossSub && showBoss) elBossSub.textContent = subTxt;
+    // 1. Distance & hit-flash hint on Boss header (visibility + HP + phase owned by syncArpgHud)
+    if (elBossBar && bossCount > 0) {
+      const distM = Math.round(Math.hypot(bossX - heroX, bossZ - heroZ));
+      elBossBar.classList.toggle("hit", bossFlash > 0.05);
+      if (elBossSub) {
+        elBossSub.textContent = `WORLD BOSS · ${distM}M${lastBossKills > 0 ? ` · SLAIN ${lastBossKills}` : ""}`;
       }
     }
 
@@ -3397,11 +1643,17 @@ async function boot() {
     ctx2.restore();
   };
 
+  const BOSS_PHASE_LABELS = ["DEFEATED", "PHASE I", "PHASE II", "PHASE III"];
   const syncArpgHud = (snapGpuMs = 0) => {
-    if (arpgHandle === 0n || captureMode || hideHudParam) return null;
-    ex.pora_web_arpg_hud(arpgHandle, 0, arpgHudPtr, 35);
-    const hu = new Uint32Array(ex.memory.buffer, arpgHudPtr, 35);
-    const hf = new Float32Array(ex.memory.buffer, arpgHudPtr, 35);
+    if (captureMode || hideHudParam) return null;
+    const isCoop = coopActive && coopHandle !== 0n;
+    const activeSlot = isCoop ? (netClient.slot & 3) : 0;
+    const hudCopied = isCoop
+      ? (ex.pora_web_copy_buf_u32(coopHandle, 2, 10 + activeSlot, arpgHudPtr, 40) >>> 0)
+      : (ex.pora_web_copy_buf_u32(game, 3, 2, arpgHudPtr, 40) >>> 0);
+    if (hudCopied < 40) return null;
+    const hu = new Uint32Array(ex.memory.buffer, arpgHudPtr, 40);
+    const hf = new Float32Array(ex.memory.buffer, arpgHudPtr, 40);
     const lvl = hu[3], xp = hu[4], xpNext = Math.max(1, hu[5]);
     const hp = hf[6], maxHp = Math.max(1, hf[7]);
     const mana = hf[8], maxMana = Math.max(1, hf[9]), shield = hf[10];
@@ -3409,10 +1661,42 @@ async function boot() {
     const mask = hu[18], wk = hu[19] & 3;
     lastBossKills = hu[28] >>> 0;
     const lootCnt = hu[30], allyHpPct = hu[31], allyDowned = hu[32] !== 0;
+    const bossHp = hf[35];
+    const bossMaxHp = Math.max(1, hf[36] || 1200);
+    const bossPhase = hu[37] >>> 0;
+    const bossFlags = hu[38] >>> 0;
+    const worldSeedLo = hu[39] >>> 0;
+
+    if (worldSeedLo !== lastTerrainSeedLo || (hu[1] & 3) !== lastTerrainBiomeId) {
+      globalThis.__PORA_ACTIVE_SEED_LO = worldSeedLo;
+      globalThis.__PORA_ACTIVE_BIOME_ID = hu[1] & 3;
+      reheightTerrainInPlace(hu[1] & 3, worldSeedLo, 0);
+    }
 
     if (lvl > prevArpgLevel) audio.dispatchEvents(new Float32Array([18, 0, 0, 1.0]), 1);
     if (lootCnt > prevArpgLoot) audio.dispatchEvents(new Float32Array([19, 0, 0, 1.0]), 1);
     prevArpgLevel = lvl; prevArpgLoot = lootCnt;
+
+    // Authoritative Boss HP Bar driven strictly by ArpgHudSnapshot[35..38]
+    const showBoss = bossHp > 0 && (bossFlags & 1) !== 0;
+    const bossEnraged = (bossFlags & 2) !== 0;
+    const bossCataclysm = (bossFlags & 4) !== 0;
+    const bossSlamWarn = (bossFlags & 8) !== 0;
+    if (elBossBar) {
+      elBossBar.classList.toggle("active", showBoss);
+      elBossBar.classList.toggle("enraged", showBoss && bossEnraged);
+      elBossBar.classList.toggle("cataclysm", showBoss && bossCataclysm);
+      elBossBar.classList.toggle("slam-warn", showBoss && bossSlamWarn);
+      if (showBoss) {
+        const bPct = Math.max(0, Math.min(100, (bossHp / bossMaxHp) * 100));
+        if (elBossFill) elBossFill.style.width = `${bPct.toFixed(1)}%`;
+        if (elBossTxt) elBossTxt.textContent = `${Math.ceil(bossHp)} / ${Math.round(bossMaxHp)}`;
+        if (elBossPhase) elBossPhase.textContent = BOSS_PHASE_LABELS[Math.min(3, bossPhase)] || "PHASE I";
+      }
+    }
+
+    const elSeed = document.getElementById("h-seed");
+    if (elSeed) elSeed.textContent = worldSeedLo === 2026 ? "2026" : `0x${worldSeedLo.toString(16).padStart(8, "0")}`;
 
     const hpPct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
     const mpPct = Math.max(0, Math.min(100, (mana / maxMana) * 100));
@@ -3436,9 +1720,40 @@ async function boot() {
       elPips.querySelectorAll(".flask-pip").forEach((p, idx) => p.classList.toggle("filled", idx < flasks));
     }
     document.getElementById("flask-btn")?.classList.toggle("empty", flasks === 0);
-    const elAllyF = document.getElementById("h-ally-fill"); if (elAllyF) elAllyF.style.width = `${allyHpPct}%`;
-    const elAllyH = document.getElementById("h-ally-hp"); if (elAllyH) elAllyH.textContent = `${allyHpPct}%`;
-    const elAllyA = document.getElementById("ally-downed-alert"); if (elAllyA) elAllyA.style.display = allyDowned ? "block" : "none";
+
+    // 4-Player Party Frames (P1..P4)
+    const activePeerCount = isCoop ? Math.max(1, Math.min(4, netState?.peers || 1)) : 1;
+    let anyDowned = allyDowned;
+    for (let s = 0; s < 4; s++) {
+      const card = document.querySelector(`.party-card[data-slot="${s}"]`);
+      const fill = document.getElementById(`p${s}-hp-fill`);
+      const txt = document.getElementById(`p${s}-hp-txt`);
+      let pPct = 0, pActive = false, pDowned = false;
+      if (s === activeSlot) {
+        pActive = true;
+        pPct = Math.round(hpPct);
+        pDowned = hp <= 0.1;
+      } else if (isCoop && s < activePeerCount) {
+        const pn = ex.pora_web_copy_buf_u32(coopHandle, 2, 10 + s, arpgHudPtr, 40) >>> 0;
+        if (pn >= 40) {
+          const phf = new Float32Array(ex.memory.buffer, arpgHudPtr, 40);
+          pActive = true;
+          pPct = Math.max(0, Math.min(100, Math.round((phf[6] / Math.max(1, phf[7])) * 100)));
+          pDowned = phf[6] <= 0.1;
+        }
+      } else if (!isCoop && s === 1 && allyHpPct > 0) {
+        pActive = false;
+      }
+      if (pDowned && s !== activeSlot) anyDowned = true;
+      if (card) {
+        card.classList.toggle("active", pActive);
+        card.classList.toggle("local", s === activeSlot);
+        card.classList.toggle("downed", pActive && pDowned);
+      }
+      if (fill) fill.style.width = pActive ? `${pPct}%` : "0%";
+      if (txt) txt.textContent = pActive ? (pDowned ? "DOWN" : `${pPct}%`) : "—";
+    }
+    const elAllyA = document.getElementById("ally-downed-alert"); if (elAllyA) elAllyA.style.display = anyDowned ? "block" : "none";
     const elLoot = document.getElementById("h-loot"); if (elLoot) elLoot.textContent = String(lootCnt);
     const elGpu = document.getElementById("h-gpu-ms"); if (elGpu && snapGpuMs > 0) elGpu.textContent = `${snapGpuMs.toFixed(1)} ms`;
 
@@ -3471,7 +1786,11 @@ async function boot() {
         const avail = !unlocked && prereqOk && skillPts > 0;
         treeNodeEls[i].className = `tree-node${unlocked ? " unlocked" : avail ? " available" : ""}`;
       }
-      ex.pora_web_arpg_gear(arpgHandle, 0, arpgGearPtr, 88);
+      if (isCoop) {
+        ex.pora_web_copy_buf_u32(coopHandle, 2, 14 + activeSlot, arpgGearPtr, 88);
+      } else {
+        ex.pora_web_copy_buf_u32(game, 3, 3, arpgGearPtr, 88);
+      }
       const gBuf = new Uint32Array(ex.memory.buffer, arpgGearPtr, 88);
       let sig = `${hu[0]}:${wk}`;
       for (let k = 0; k < 88; k += 4) sig += `:${gBuf[k]}`;
@@ -3500,7 +1819,10 @@ async function boot() {
         }
       }
     }
-    return { tick: hu[0], biomeId: hu[1], level: lvl, hp, mana, shield, weaponKind: wk, lootCnt, skillMask: mask };
+    return {
+      tick: hu[0], biomeId: hu[1], level: lvl, hp, mana, shield, weaponKind: wk, lootCnt, skillMask: mask,
+      bossHp, bossMaxHp, bossPhase, bossFlags, worldSeedLo,
+    };
   };
 
   canvas.addEventListener("pointermove", (e) => {
@@ -3670,13 +1992,16 @@ async function boot() {
       ticks: captureTicks,
       mode: diagMode,
       biome: biomeId === 1 ? "sunken_crypt" : "eday_courtyard",
-      location: biomeId === 1 ? "sunken_mire" : "ashen_highlands",
+      location: W10_BIOME_NAMES[biomeId] || "ashen_highlands",
       weapon: ARPG_WEAPON_NAMES[weaponKind] || "Greatsword",
       biomeId,
+      seed: lastTerrainSeedLo,
       preset: qualityPreset === 1 ? "competitive_esports" : "ultra_aaa",
       qualityId: qualityPreset,
       competitiveMode: Boolean(backend.lastCompetitiveMode),
       activeRenderFlags: backend.lastRenderFlags || 0,
+      hasGpuPcg: Boolean(backend.hasGpuPcg),
+      pcgActive: Boolean(backend.lastPcgActive),
       instances: copiedInst,
       lights: copiedLights,
       score: sView[0],
@@ -3708,7 +2033,6 @@ async function boot() {
   // Live Zero-Desync Co-Op Multiplayer Session Controller
   // ===========================================================================
   let coopHandle = 0n;
-  let coopActive = false;
   let coopMatchRunning = false;
   let coopTargetTicks = scriptTicksParam; // 0 = unlimited live play; >0 = scripted deterministic test run
   let coopScriptMode = resolvedCoopScriptId > 0 || scriptTicksParam > 0;
@@ -3744,9 +2068,16 @@ async function boot() {
     coopRenderConfirmed = false;
   };
 
-  const initCoopSession = (sessionSeed, slot) => {
+  const initCoopSession = (sessionSeed, slot, pCount = 2, roomBiome = biomeId, slotMask = 0) => {
     destroyCoopHandle();
-    coopHandle = ex.pora_web_coop_create(sessionSeed >>> 0, slot >>> 0);
+    const usePCnt = Math.max(1, Math.min(4, pCount | 0));
+    const useBiome = Math.max(0, Math.min(2, roomBiome | 0));
+    biomeId = useBiome;
+    globalThis.__PORA_ACTIVE_BIOME_ID = biomeId;
+    globalThis.__PORA_ACTIVE_SEED_LO = sessionSeed >>> 0;
+    document.querySelectorAll("#biome-toggle button").forEach((b) => b.classList.toggle("active", Number(b.dataset.biome) === biomeId));
+    coopHandle = ex.pora_web_coop_create(sessionSeed >>> 0, slot >>> 0, usePCnt, useBiome, slotMask);
+    reheightTerrainInPlace(useBiome, sessionSeed >>> 0, 0);
     coopActive = coopHandle !== 0n;
     coopMatchRunning = true;
     coopAccum = 0;
@@ -3779,19 +2110,39 @@ async function boot() {
           elDot.className = `dot ${st.peers >= 2 ? "synced" : "syncing"}`;
         }
         const mTrans = document.getElementById("m-transport");
-        if (mTrans) mTrans.textContent = `${st.peers}/2 · ${st.transportName}`;
+        if (mTrans) mTrans.textContent = `${st.peers}/4 · ${st.transportName}`;
       } else {
         if (elIdle) elIdle.style.display = "block";
         if (elActive) elActive.style.display = "none";
         destroyCoopHandle();
       }
     },
-    onMatchStart: ({ seed: matchSeed, slot }) => {
-      initCoopSession(matchSeed, slot);
-      setCoopMsg(`Live co-op active (Slot P${slot + 1}, seed ${matchSeed})`);
+    onMatchStart: ({ seed: matchSeed, slot, peers, peerSlots, biome: roomBiome }) => {
+      // Slots may have a gap after somebody left; every player must still count the same heroes
+      const heroes = peerSlots.length > 0 ? Math.max(...peerSlots) + 1 : peers || 2;
+      const slotMask = peerSlots.reduce((m, s) => m | (1 << s), 0);
+      initCoopSession(matchSeed, slot, heroes, roomBiome ?? biomeId, slotMask);
+      setCoopMsg(`Live co-op active (Slot P${slot + 1}/${peers || 2}, seed ${matchSeed})`);
+    },
+    onWorldUpdate: ({ seed: nextSeed, biome: nextBiome }) => {
+      biomeId = Math.max(0, Math.min(2, nextBiome | 0));
+      globalThis.__PORA_ACTIVE_BIOME_ID = biomeId;
+      globalThis.__PORA_ACTIVE_SEED_LO = nextSeed >>> 0;
+      reheightTerrainInPlace(biomeId, nextSeed >>> 0, 0);
+    },
+    onPeerLeft: (slot) => {
+      if (!coopActive || coopHandle === 0n) return;
+      const n = ex.pora_web_coop_pack_u8(coopHandle, 3, (slot | (netClient.matchEpoch << 8)) >>> 0, pktOutPtr, PKT_BYTES) >>> 0;
+      if (n > 0) netClient.sendLeaveReport(new Uint8Array(ex.memory.buffer, pktOutPtr, n).slice());
+      setCoopMsg(`P${slot + 1} left the match`);
+    },
+    onDisconnected: () => {
+      if (!coopActive || coopHandle === 0n) return;
+      ex.pora_web_coop_pack_u8(coopHandle, 4, 0, pktOutPtr, PKT_BYTES);
+      setCoopMsg("Connection to the lobby lost; playing on alone");
     },
     onBinaryPacket: (bytes) => {
-      if (!coopActive || coopHandle === 0n || bytes.byteLength > 128) return;
+      if (!coopActive || coopHandle === 0n || bytes.byteLength > PKT_BYTES) return;
       new Uint8Array(ex.memory.buffer, pktInPtr, bytes.byteLength).set(bytes);
       const nowMs = Math.floor(performance.now()) >>> 0;
       const res = ex.pora_web_coop_recv(coopHandle, pktInPtr, bytes.byteLength, nowMs, pktReplyPtr, 96) >>> 0;
@@ -3811,7 +2162,7 @@ async function boot() {
   document.getElementById("btn-create-room")?.addEventListener("click", () => {
     audio.unlock();
     setCoopMsg("Creating room...");
-    netClient.createRoom(null, seed).catch((e) => setCoopMsg(String(e)));
+    netClient.createRoom(null, seed, biomeId).catch((e) => setCoopMsg(String(e)));
   });
 
   document.getElementById("btn-join-room")?.addEventListener("click", () => {
@@ -3822,7 +2173,7 @@ async function boot() {
       return;
     }
     setCoopMsg(`Joining ${code}...`);
-    netClient.joinRoom(code, seed).catch((e) => setCoopMsg(String(e)));
+    netClient.joinRoom(code, seed, biomeId).catch((e) => setCoopMsg(String(e)));
   });
 
   document.getElementById("btn-copy-invite")?.addEventListener("click", () => {
@@ -3973,7 +2324,7 @@ async function boot() {
     setText("h-enemies", "16");
     setText("h-lights", String(Math.round(new Float32Array(ex.memory.buffer, mPtr, 16)[15])));
     setText("h-hp", String(snap.slot === 0 ? snap.p0Hp : snap.p1Hp));
-    setText("m-transport", `${snap.peers}/2 · ${snap.transportName}`);
+    setText("m-transport", `${snap.peers}/4 · ${snap.transportName}`);
     setText("m-rtt", `${snap.rttMs.toFixed(0)} ms / ${snap.jitterMs.toFixed(0)} ms`);
     setText("m-rollbacks", `${snap.rollbacks} · ${snap.lossPct.toFixed(1)}%`);
     setText("m-tick", `${snap.localTick} (${snap.confirmedTick})`);
@@ -3998,6 +2349,14 @@ async function boot() {
     setDrawerOpen: (v) => setDrawerOpen(v),
     setLocation: (id) => setBiome(id),
     setWeapon: (wk) => setWeapon(wk),
+    rerollSeed: () => rerollWorldSeed(),
+    cameraSpec: () => ({
+      offsetY: W10_CAM_OFFSET_Y,
+      offsetZ: W10_CAM_OFFSET_Z,
+      targetY: W10_CAM_TARGET_Y,
+      fovRad: W10_CAM_FOV_RAD,
+      vsmOrthoHalf: W10_VSM_ORTHO_HALF,
+    }),
   };
   window.__PORA_ENGINE_LAB = {
     setOpen: (v) => setLabOpen(v),
@@ -4033,6 +2392,8 @@ async function boot() {
   // ===========================================================================
   // Main 60 Hz Fixed-Timestep Co-Op / Solo Render Loop
   // ===========================================================================
+  const soloClock = createFixedStepClock();
+  let soloResized = false;
   let lastT = performance.now(), fpsFrames = 0, fpsLast = lastT;
 
   let coopTailRetryTick = 0;
@@ -4070,24 +2431,21 @@ async function boot() {
       return;
     }
 
-    let mx = 0, mz = 0, buttons = 1;
+    let mx = 0, mz = 0, cmdBtns = 1, aimPk = packAimU16(0, 6.0);
     if (coopScriptMode) {
       const sc = getScriptedInput(netClient.slot, snap.localTick);
-      mx = sc.mx; mz = sc.mz; buttons = sc.buttons;
+      mx = sc.mx; mz = sc.mz; cmdBtns = sc.buttons & 0x0FFF;
     } else {
       mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
       mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
-      const dash = keys.has("Space") ? 4 : 0;
-      const fire = keys.has("KeyF") ? 1 : 0;
-      buttons = dash | fire;
+      const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
+      const arpgBtns = collectArpgButtons();
+      cmdBtns = ((arpgBtns & 0x0FFF) | ((nextCmd.op & 0x0F) << 12) | ((nextCmd.arg & 0xFF) << 16)) >>> 0;
+      aimPk = packAimU16(mouseState.aimYaw, mouseState.aimDist);
     }
 
-    let pktLen = ex.pora_web_coop_step(coopHandle, mx, mz, buttons, pktOutPtr, 96) >>> 0;
+    let pktLen = ex.pora_web_coop_step(coopHandle, mx, mz, cmdBtns, aimPk, pktOutPtr, 96) >>> 0;
     sendWasmPacket(pktOutPtr, pktLen);
-    if (arpgHandle !== 0n && !coopScriptMode) {
-      const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
-      ex.pora_web_arpg_step(arpgHandle, mx, mz, collectArpgButtons(), nextCmd.op, nextCmd.arg, netClient.slot & 3, mouseState.aimYaw, mouseState.aimDist, 1, packedDiagMode());
-    }
 
     const nEv = ex.pora_web_coop_copy_audio_events(coopHandle, aPtr, 64 * 4) >>> 0;
     if (nEv > 0) {
@@ -4103,13 +2461,35 @@ async function boot() {
     }
   };
 
+  // One fixed 60 Hz solo tick. Queued commands and lab actions are consumed only when a tick really runs.
+  const stepSoloTick = () => {
+    const mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+    const mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
+    const labBits = pendingEngineLabBits;
+    pendingEngineLabBits = 0;
+    const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
+    const soloBtns = packSoloArpgStep(collectArpgButtons(), nextCmd.op, nextCmd.arg, labBits);
+    const soloMode = packedDiagMode(packAimU16(mouseState.aimYaw, mouseState.aimDist));
+    ex.pora_web_step(game, FIXED_DT, mx, mz, soloBtns, curW, curH, soloMode);
+    if (typeof ex.pora_web_copy_audio_events === "function") {
+      const nEv = ex.pora_web_copy_audio_events(game, aPtr, 64 * 4) >>> 0;
+      if (nEv > 0) {
+        audio.dispatchEvents(new Float32Array(ex.memory.buffer, aPtr, nEv * 4), nEv);
+      }
+    }
+  };
+
   const frame = (now) => {
+    const prevW = curW, prevH = curH;
     ensureSize();
+    if (curW !== prevW || curH !== prevH) soloResized = true;
     const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
+    const lastFrameT = lastT;
     lastT = now;
 
     if (coopActive && coopHandle !== 0n) {
-      // Smooth clock-dilation pacing from WASM AdaptiveJitterPacer ([0.98, 1.02])
+      soloClock.reset();
+      // Clock correction from `AdaptiveJitterPacer`: up to 2%, or 10% when far from the other players
       ex.pora_web_coop_metrics(coopHandle, -1.0, -1.0, -1.0, netState?.peers || 1, netClient.activeTransport, mPtr, 16);
       const pace = new Float32Array(ex.memory.buffer, mPtr, 16)[8] || 1.0;
       coopAccum += dt * pace;
@@ -4140,23 +2520,14 @@ async function boot() {
         fpsLast = now;
       }
     } else {
-      const mx = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
-      const mz = (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0) - (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
-      const dash = (keys.has("Space") ? 1 : 0) | pendingEngineLabBits;
-      pendingEngineLabBits = 0;
-      if (arpgHandle !== 0n) {
-        const nextCmd = pendingRpgCmds.length > 0 ? pendingRpgCmds.shift() : { op: 0, arg: 0 };
-        const arpgBtns = collectArpgButtons();
-        ex.pora_web_arpg_step(arpgHandle, mx, mz, arpgBtns, nextCmd.op, nextCmd.arg, 0, mouseState.aimYaw, mouseState.aimDist, 1, packedDiagMode());
+      const steps = soloClock.advance((now - lastFrameT) / 1000);
+      for (let i = 0; i < steps; i++) stepSoloTick();
+      // Displays faster than 60 Hz keep the last image until the simulation moves again
+      if (steps === 0 && !soloResized) {
+        requestAnimationFrame(frame);
+        return;
       }
-
-      ex.pora_web_step(game, dt, mx, mz, dash, curW, curH, packedDiagMode());
-      if (typeof ex.pora_web_copy_audio_events === "function") {
-        const nEv = ex.pora_web_copy_audio_events(game, aPtr, 64 * 4) >>> 0;
-        if (nEv > 0) {
-          audio.dispatchEvents(new Float32Array(ex.memory.buffer, aPtr, nEv * 4), nEv);
-        }
-      }
+      soloResized = false;
       const { sView } = renderSoloState();
 
       fpsFrames++;

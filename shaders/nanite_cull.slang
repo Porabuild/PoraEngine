@@ -42,17 +42,24 @@ void nanite_cull_cs(uint3 tid : SV_DispatchThreadID) {
     uint total_clusters = cull_u.counts_flags.z;
     if (inst_count == 0u || mesh_count == 0u || total_clusters == 0u) return;
 
+    uint inst_offset = (uint)max(cull_u.reserved_pad.x, 0.0);
+    uint cl_stride_ovr = (uint)max(cull_u.reserved_pad.y, 0.0);
     uint total_pairs = (uint)max(cull_u.proj_err_sw_total.w, 0.0);
-    uint cl_stride = (total_pairs >= inst_count) ? (total_pairs / inst_count) : total_clusters;
+    uint cl_stride = (cl_stride_ovr > 0u)
+        ? cl_stride_ovr
+        : ((total_pairs >= inst_count) ? (total_pairs / inst_count) : total_clusters);
     if (cl_stride == 0u) cl_stride = total_clusters;
     uint pair_limit = inst_count * cl_stride;
     if (tid.x >= pair_limit) return;
 
-    uint inst_id = tid.x / cl_stride;
-    uint local_cl = tid.x - inst_id * cl_stride;
-    if (inst_id >= inst_count) return;
+    uint local_inst = tid.x / cl_stride;
+    uint local_cl = tid.x - local_inst * cl_stride;
+    if (local_inst >= inst_count) return;
+    uint inst_id = inst_offset + local_inst;
 
     DrawInstance inst = instances[inst_id];
+    // Skip culled fixed-slot PCG scatter cells (`scale_mesh == 0`) immediately without touching cluster data.
+    if (max(max(abs(inst.scale_mesh.x), abs(inst.scale_mesh.y)), abs(inst.scale_mesh.z)) <= 1e-5) return;
     uint mesh_id = min((uint)round(max(inst.scale_mesh.w, 0.0)), mesh_count - 1u);
     MeshDescriptorGpu md = meshes[mesh_id];
     uint first_cl = md.pad0 & 0xFFFFu;
@@ -82,9 +89,7 @@ void nanite_cull_cs(uint3 tid : SV_DispatchThreadID) {
     float lod_r_local = unpack_f16_bits(cl.radii_f16_packed & 0xFFFFu);
     float parent_r_local = unpack_f16_bits((cl.radii_f16_packed >> 16u) & 0xFFFFu);
 
-    float yaw = inst.pos_yaw.w;
-    float sy = sin(yaw);
-    float cy = cos(yaw);
+    InstanceTurn turn = instance_turn(inst.pos_yaw.w, inst.metal_emit_flash.w);
     float3 sc = inst.scale_mesh.xyz;
     float3 abs_sc = max(abs(sc), float3(1e-4, 1e-4, 1e-4));
     float max_s = max(max(abs_sc.x, abs_sc.y), abs_sc.z);
@@ -99,15 +104,15 @@ void nanite_cull_cs(uint3 tid : SV_DispatchThreadID) {
 
     // Transform tight cull sphere + monotone shared-group LOD & parent spheres into world space.
     float3 cs_l = cl.cull_sphere.xyz * sc;
-    float3 world_cull_c = float3(cs_l.x * cy + cs_l.z * sy, cs_l.y, -cs_l.x * sy + cs_l.z * cy) + inst.pos_yaw.xyz;
+    float3 world_cull_c = turned(turn, cs_l) + inst.pos_yaw.xyz;
     float world_cull_r = max(cl.cull_sphere.w * max_s * skin_pad, 0.01);
 
     float3 ls_l = cl.lod_sphere_err.xyz * sc;
-    float3 world_lod_c = float3(ls_l.x * cy + ls_l.z * sy, ls_l.y, -ls_l.x * sy + ls_l.z * cy) + inst.pos_yaw.xyz;
+    float3 world_lod_c = turned(turn, ls_l) + inst.pos_yaw.xyz;
     float world_lod_r = max(lod_r_local * max_s * skin_pad, 0.0);
 
     float3 ps_l = cl.parent_sphere_err.xyz * sc;
-    float3 world_par_c = float3(ps_l.x * cy + ps_l.z * sy, ps_l.y, -ps_l.x * sy + ps_l.z * cy) + inst.pos_yaw.xyz;
+    float3 world_par_c = turned(turn, ps_l) + inst.pos_yaw.xyz;
     float world_par_r = max(parent_r_local * max_s * skin_pad, world_lod_r);
 
     // 1. Exact Monotone Continuous Nanite DAG Cut: self_px <= tau_px && parent_px > tau_px
@@ -137,7 +142,7 @@ void nanite_cull_cs(uint3 tid : SV_DispatchThreadID) {
             float ax_len = length(ax_raw);
             if (ax_len > 1e-4) {
                 float3 ax_n = ax_raw / ax_len;
-                float3 wax = normalize(float3(ax_n.x * cy + ax_n.z * sy, ax_n.y, -ax_n.x * sy + ax_n.z * cy));
+                float3 wax = normalize(turned(turn, ax_n));
                 float aniso_pad = (min_s < max_s * 0.72) ? ((1.0 - min_s / max_s) * 0.10) : 0.0;
                 if (dot(to_c / d, wax) >= (cutoff + aniso_pad + world_cull_r / d + PORA_CONE_CULL_EPS)) {
                     counters_and_args[3].add(1u);

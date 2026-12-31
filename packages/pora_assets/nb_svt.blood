@@ -1337,3 +1337,98 @@ pub fn evaluate_wave9_nb_svt_material_accuracy(mat_id: u32, dim_px: u32) -> NbSv
         any_non_finite: any_nan,
     }
 }
+
+// =============================================================================
+// Wave 10 — Imported PBR Texture Tile NB-SVT Encoder (Zero Synthetic Moss/Wear)
+// =============================================================================
+
+/// Builds calibrated `NbSvtWeightsGpu` for imported artist-authored PBR textures:
+/// zeroes synthetic micro-MLP ripples (`layer0_scale = 0`) and synthetic moss/wear tint offsets
+/// while strictly preserving `MAT_SHADE_*` bits in `layer0_bias.w` via `pack_nb_shade_bias_w`.
+pub fn imported_pbr_nb_svt_weights(shade_flags: u32, avg_rough: f32) -> pora_rhi.NbSvtWeightsGpu {
+    let ro = std.f32.clamp(avg_rough, 0.04f32, 0.99f32)
+    pora_rhi.NbSvtWeightsGpu {
+        layer0_scale: std.simd.f32x4.splat(0.0f32),
+        layer0_bias: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, pora_rhi.pack_nb_shade_bias_w(shade_flags, 0.0f32)]),
+        moss_tint_rough: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, ro]),
+        wear_tint_rough: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, ro]),
+    }
+}
+
+/// Encodes an arbitrary `tile_w x tile_h` (multiples of 4) RGBA/Normal/ORM/Emissive PBR tile into
+/// 8:1 `NbSvtBlockGpu` blocks + calibrated `NbSvtWeightsGpu` with zero synthetic moss/wear drift.
+/// Optional slices (`normal_rgba`, `orm_rgba`, `emissive_rgba`) may be empty (`len() == 0`).
+/// glTF 2.0 ORM channel layout: `R = occlusion (cavity)`, `G = roughness`, `B = metallic`.
+pub fn encode_pbr_material_tile_nb_svt(
+    tile_w: u32,
+    tile_h: u32,
+    mat_id: u32,
+    shade_flags: u32,
+    albedo_rgba: [u8],
+    normal_rgba: [u8],
+    orm_rgba: [u8],
+    emissive_rgba: [u8],
+    high_quality: bool,
+) -> (Vec<pora_rhi.NbSvtBlockGpu>, pora_rhi.NbSvtWeightsGpu) {
+    let w = std.num.max(4u32, (tile_w / NB_SVT_BLOCK_DIM) * NB_SVT_BLOCK_DIM)
+    let h = std.num.max(4u32, (tile_h / NB_SVT_BLOCK_DIM) * NB_SVT_BLOCK_DIM)
+    let bw = w / NB_SVT_BLOCK_DIM
+    let bh = h / NB_SVT_BLOCK_DIM
+    let n_px = w.to_u64() * h.to_u64()
+    let has_alb = albedo_rgba.len() >= n_px * 4u64
+    let has_nrm = normal_rgba.len() >= n_px * 4u64
+    let has_orm = orm_rgba.len() >= n_px * 4u64
+    let has_emi = emissive_rgba.len() >= n_px * 4u64
+
+    let rough_sum = 0.0f64
+    if has_orm {
+        for i in 0u64..n_px {
+            rough_sum += orm_rgba[i * 4u64 + 1u64].to_f64() * (1.0f64 / 255.0f64)
+        }
+    }
+    let avg_rough = if has_orm && n_px > 0u64 { (rough_sum / n_px.to_f64()).to_f32() } else { 0.55f32 }
+    let mw = imported_pbr_nb_svt_weights(shade_flags, avg_rough)
+    let mid = mat_id & 0xFu32
+    let fast = !high_quality
+    let blocks = Vec.with_capacity<pora_rhi.NbSvtBlockGpu>((bw * bh).to_u64())
+    let inv255 = 1.0f32 / 255.0f32
+    let t_arr: [NbSvtTexel; 16] = [NbSvtTexel {
+        r: 0.5f32, g: 0.5f32, b: 0.5f32, rough: 0.55f32, nx: 0.0f32, ny: 0.0f32, cavity: 1.0f32, wear: 0.0f32,
+    }; 16]
+
+    for by in 0u32..bh {
+        let py0 = by * NB_SVT_BLOCK_DIM
+        for bx in 0u32..bw {
+            let px0 = bx * NB_SVT_BLOCK_DIM
+            for ly in 0u32..4u32 {
+                let row = (py0 + ly).to_u64() * w.to_u64()
+                for lx in 0u32..4u32 {
+                    let p = (row + (px0 + lx).to_u64()) * 4u64
+                    let r = if has_alb { albedo_rgba[p].to_f32() * inv255 } else { 0.5f32 }
+                    let g = if has_alb { albedo_rgba[p + 1u64].to_f32() * inv255 } else { 0.5f32 }
+                    let b = if has_alb { albedo_rgba[p + 2u64].to_f32() * inv255 } else { 0.5f32 }
+                    if has_emi {
+                        r = sat(r + emissive_rgba[p].to_f32() * inv255)
+                        g = sat(g + emissive_rgba[p + 1u64].to_f32() * inv255)
+                        b = sat(b + emissive_rgba[p + 2u64].to_f32() * inv255)
+                    }
+                    let ao = if has_orm { orm_rgba[p].to_f32() * inv255 } else { 1.0f32 }
+                    let ro = if has_orm { orm_rgba[p + 1u64].to_f32() * inv255 } else { 0.55f32 }
+                    let nx = if has_nrm { normal_rgba[p].to_f32() * (2.0f32 / 255.0f32) - 1.0f32 } else { 0.0f32 }
+                    let ny = if has_nrm { normal_rgba[p + 1u64].to_f32() * (2.0f32 / 255.0f32) - 1.0f32 } else { 0.0f32 }
+                    // Keep cavity >= 0.35 and wear = 0.0 so `decode_nb_svt_block` applies zero synthetic moss/wear shift.
+                    t_arr[(ly * 4u32 + lx).to_u64()] = NbSvtTexel {
+                        r: sat(r), g: sat(g), b: sat(b),
+                        rough: std.f32.clamp(ro, 0.04f32, 0.99f32),
+                        nx: std.f32.clamp(nx, -0.96f32, 0.96f32),
+                        ny: std.f32.clamp(ny, -0.96f32, 0.96f32),
+                        cavity: std.f32.clamp(ao, 0.35f32, 1.0f32),
+                        wear: 0.0f32,
+                    }
+                }
+            }
+            blocks.push(encode_nb_svt_4x4_block_impl(t_arr, mid, mw, fast))
+        }
+    }
+    (blocks, mw)
+}

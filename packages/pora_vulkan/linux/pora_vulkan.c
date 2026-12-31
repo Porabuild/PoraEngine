@@ -11,6 +11,9 @@
 //     Pass 4: 4-Cascade Radiance Cascades GI + 4-Dir GTAO (`rc_gtao_cs` -> `rc_cascade_merge_cs`)
 //     Pass 5: 4x MSAA FP16 HDR Primary PBR (`sky_vs/fs` + `arena_vs/fs` via `vkCmdDrawIndexedIndirect`)
 //     Pass 6: 5-Mip Dual-Kawase Bloom (Karis filter) + Volumetric Fog/Shafts + Troy Sobotka AgX (`post_agx_vs/fs`)
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1  // `stat` / `readlink` under strict `-std=c23`
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,6 +23,8 @@
 #include <time.h>
 #include "pora_abi_gen.h"
 #include "pora_png_geom.h"
+#include "pora_shader_dir.h"
+#include "pora_turn.h"
 
 _Static_assert(sizeof(FrameUniforms) == 400, "Vulkan FrameUniforms v8 ABI mismatch");
 _Static_assert(sizeof(DrawInstance) == 64, "Vulkan DrawInstance ABI mismatch");
@@ -51,7 +56,11 @@ _Static_assert(sizeof(NbSvtWeightsGpu) == 64, "Vulkan NbSvtWeightsGpu v8 ABI mis
 #define PORA_VK_FLAG_NANITE_VISBUF       16384u
 #define PORA_VK_FLAG_NB_SVT              32768u
 #define PORA_VK_FLAG_TSR_MOTION          65536u
+#define PORA_VK_FLAG_GPU_PCG             131072u
 #define PORA_VK_MAX_NB_SVT_MATERIALS     16u
+#define PORA_VK_PCG_GRID_DIM             24u
+#define PORA_VK_PCG_MAX_INSTANCES        576u
+#define PORA_VK_PCG_COUNTER_SLOT         144u
 #define PORA_VK_MAX_NANITE_VIS_CLUSTERS  16384u
 #define PORA_VK_NANITE_COUNTERS_UINTS    16384u
 #define PORA_VK_NANITE_SKIN_SCRATCH_V    (8192u * 64u)
@@ -150,9 +159,11 @@ typedef struct {
     uint32_t nanite_tris_drawn;
     uint32_t nb_svt_vram_kb;
     uint32_t mt_worker_threads;
+    uint32_t pcg_instances_emitted;
+    uint32_t pcg_pad0;
 } PoraVulkanRenderStats;
 
-_Static_assert(sizeof(PoraVulkanRenderStats) == 144, "Vulkan RenderStats v8 ABI mismatch");
+_Static_assert(sizeof(PoraVulkanRenderStats) == 152, "Vulkan RenderStats v10 ABI mismatch");
 _Static_assert(sizeof(ParticleGpu) == 48, "Vulkan ParticleGpu v5 ABI mismatch");
 _Static_assert(sizeof(ParticleEmitterGpu) == 32, "Vulkan ParticleEmitterGpu v5 ABI mismatch");
 _Static_assert(sizeof(SkinWeightGpu) == 32, "Vulkan SkinWeightGpu v6 ABI mismatch");
@@ -209,6 +220,76 @@ typedef struct {
 
 _Static_assert(sizeof(PoraVkNaniteCullParams) == 64, "Vulkan NaniteCullParams must be 64B");
 _Static_assert(sizeof(PoraVkNbSvtWeightsUbo) == 1040, "Vulkan NbSvtWeightsUbo must be 1040B");
+_Static_assert(sizeof(PcgScatterParams) == 64, "Vulkan PcgScatterParams must be 64B");
+
+static uint32_t g_vk_pcg_world_seed_lo = 2026u;
+static uint32_t g_vk_pcg_world_seed_hi = 0u;
+
+void pora_vulkan_set_world_seed(uint32_t seed_lo, uint32_t seed_hi) {
+    g_vk_pcg_world_seed_lo = (seed_lo == 0u && seed_hi == 0u) ? 2026u : seed_lo;
+    g_vk_pcg_world_seed_hi = seed_hi;
+}
+
+static void vk_fill_pcg_scatter_params(
+    PcgScatterParams *out,
+    const FrameUniforms *u,
+    const DrawInstance *instances,
+    size_t inst_count,
+    uint32_t mesh_count,
+    uint32_t mesh2_mat_slot
+) {
+    memset(out, 0, sizeof(*out));
+    float cell_m = 4.5f;
+    float cx = u->player_pos_aura[0];
+    float cz = u->player_pos_aura[2];
+    if (fabsf(cx) + fabsf(cz) < 1e-4f) {
+        cx = u->camera_pos_time[0];
+        cz = u->camera_pos_time[2];
+    }
+    float snap_x = floorf(cx / cell_m) * cell_m;
+    float snap_z = floorf(cz / cell_m) * cell_m;
+
+    uint32_t biome_id = 0u;
+    float water_y = -1.65f;
+    float density = 0.44f;
+    float max_slope_ny = 0.72f;
+    if (mesh_count >= 27u && instances) {
+        int has_mire = 0;
+        int is_catacombs = (mesh2_mat_slot == 12u) ? 1 : 0;
+        for (size_t i = 0; i < inst_count; i++) {
+            uint32_t mid = (uint32_t)lroundf(fmaxf(instances[i].scale_mesh[3], 0.0f));
+            if (mid == 2u) {
+                has_mire = 1;
+                uint32_t tag12 = (instances[i].metal_emit_flash[3] >= 0.0f)
+                    ? (((uint32_t)llroundf(instances[i].metal_emit_flash[3])) & 0xFFFu)
+                    : 0u;
+                if (tag12 == 12u) is_catacombs = 1;
+            }
+        }
+        if (has_mire) {
+            if (is_catacombs) {
+                biome_id = 2u; water_y = -0.35f; density = 0.34f; max_slope_ny = 0.78f;
+            } else {
+                biome_id = 1u; water_y = 0.0f; density = 0.46f; max_slope_ny = 0.74f;
+            }
+        }
+    }
+
+    uint32_t reeds_id = (mesh_count >= 27u) ? 20u : (mesh_count > 2u ? 2u : 0u);
+    uint32_t boulder_id = (mesh_count >= 27u) ? 17u : 0u;
+    uint32_t pillar_id = (mesh_count >= 27u) ? 22u : (mesh_count > 1u ? 1u : 0u);
+
+    out->origin_cell_seed = (blood_f32x4){ snap_x, snap_z, cell_m, (float)(g_vk_pcg_world_seed_lo & 0xFFFFu) };
+    out->biome_water_density = (blood_f32x4){ (float)biome_id, water_y, density, max_slope_ny };
+    out->grid_dim = PORA_VK_PCG_GRID_DIM;
+    out->base_inst_count = (uint32_t)inst_count;
+    out->world_seed_lo = g_vk_pcg_world_seed_lo;
+    out->world_seed_hi = g_vk_pcg_world_seed_hi;
+    out->reeds_mesh_id = reeds_id;
+    out->boulder_mesh_id = boulder_id;
+    out->pillar_mesh_id = pillar_id;
+    out->pcg_flags = 1u;
+}
 
 static uint32_t vk_detect_mt_workers(void) {
     const char *env_t = getenv("PORA_THREADS");
@@ -308,7 +389,7 @@ int32_t pora_vulkan_abi_verify(void) {
         && sizeof(NanitePrevInstanceGpu) == 32
         && sizeof(NbSvtBlockGpu) == 16
         && sizeof(NbSvtWeightsGpu) == 64
-        && sizeof(PoraVulkanRenderStats) == 144) ? 0 : -1;
+        && sizeof(PoraVulkanRenderStats) == 152) ? 0 : -1;
 }
 
 int32_t pora_vulkan_upload_mesh_pool(
@@ -565,6 +646,7 @@ int32_t pora_vulkan_upload_nb_svt_atlas(
     (void)g_vk_nb_svt_weight_count; (void)g_vk_nb_svt_vram_kb;
     (void)g_vk_auto_prev_insts; (void)g_vk_auto_prev_count;
     (void)vk_detect_mt_workers;
+    (void)vk_fill_pcg_scatter_params;
     return 0;
 }
 
@@ -873,20 +955,13 @@ static void vk_memory_barrier(
     vkCmdPipelineBarrier(cmd, src_s, dst_s, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
-static void vk_sibling_spv_path(const char *spv_path, const char *filename, char *dst, size_t dst_cap) {
-    const char *slash = strrchr(spv_path, '/');
-    const char *bslash = strrchr(spv_path, '\\');
-    if (bslash && (!slash || bslash > slash)) slash = bslash;
-    if (slash) {
-        size_t dir_len = (size_t)(slash - spv_path);
-        if (dir_len + strlen(filename) + 2u < dst_cap) {
-            memcpy(dst, spv_path, dir_len);
-            dst[dir_len] = '/';
-            strcpy(dst + dir_len + 1u, filename);
-            return;
-        }
-    }
-    snprintf(dst, dst_cap, "%s", filename);
+// Directory part of `spv_path`, resolved like every other backend (working directory, then the executable).
+static int vk_resolve_spv_dir(const char *spv_path, char *dst, size_t cap) {
+    char requested[PORA_SHADER_PATH_CAP];
+    snprintf(requested, sizeof(requested), "%s", spv_path);
+    char *slash = strrchr(requested, '/');
+    if (slash) *slash = '\0'; else requested[0] = '\0';
+    return pora_resolve_shader_dir(requested, dst, cap);
 }
 
 static VkShaderModule vk_load_spv_module(VkDevice dev, const char *path) {
@@ -998,8 +1073,7 @@ static uint32_t vk_build_world_clusters(
         if ((size_t)(fc + cc) > pool_cluster_count) cc = (uint32_t)(pool_cluster_count - fc);
 
         int skinned = vk_inst_is_skinned(&instances[i]);
-        float yaw = instances[i].pos_yaw[3];
-        float sy = sinf(yaw), cy = cosf(yaw);
+        PoraTurn turn = pora_turn(instances[i].pos_yaw[3], instances[i].metal_emit_flash[3]);
         float sx = instances[i].scale_mesh[0], sy_s = instances[i].scale_mesh[1], sz = instances[i].scale_mesh[2];
         float max_s = fmaxf(fabsf(sx), fmaxf(fabsf(sy_s), fabsf(sz)));
         if (max_s < 1e-3f) max_s = 1.0f;
@@ -1010,24 +1084,25 @@ static uint32_t vk_build_world_clusters(
         for (uint32_t ci = 0; ci < cc && w_cnt < cap; ci++) {
             MeshletClusterGpu lc = pool_clusters[fc + ci];
             float bx = lc.bound_sphere[0] * sx, by = lc.bound_sphere[1] * sy_s, bz = lc.bound_sphere[2] * sz;
-            float wx = bx * cy + bz * sy + instances[i].pos_yaw[0];
-            float wy = by + instances[i].pos_yaw[1];
-            float wz = -bx * sy + bz * cy + instances[i].pos_yaw[2];
+            float wx = pora_turned(&turn, 0, bx, by, bz) + instances[i].pos_yaw[0];
+            float wy = pora_turned(&turn, 1, bx, by, bz) + instances[i].pos_yaw[1];
+            float wz = pora_turned(&turn, 2, bx, by, bz) + instances[i].pos_yaw[2];
             float wr = fmaxf(lc.bound_sphere[3] * max_s, 0.05f);
             if (skinned) wr *= 1.35f;
 
             float px = lc.lod_parent_sphere[0] * sx, py = lc.lod_parent_sphere[1] * sy_s, pz = lc.lod_parent_sphere[2] * sz;
-            float wpx = px * cy + pz * sy + instances[i].pos_yaw[0];
-            float wpy = py + instances[i].pos_yaw[1];
-            float wpz = -px * sy + pz * cy + instances[i].pos_yaw[2];
+            float wpx = pora_turned(&turn, 0, px, py, pz) + instances[i].pos_yaw[0];
+            float wpy = pora_turned(&turn, 1, px, py, pz) + instances[i].pos_yaw[1];
+            float wpz = pora_turned(&turn, 2, px, py, pz) + instances[i].pos_yaw[2];
 
             float ax = lc.cone_axis_cutoff[0] / fmaxf(fabsf(sx), 1e-3f);
             float ay = lc.cone_axis_cutoff[1] / fmaxf(fabsf(sy_s), 1e-3f);
             float az = lc.cone_axis_cutoff[2] / fmaxf(fabsf(sz), 1e-3f);
             float alen = sqrtf(ax * ax + ay * ay + az * az);
             if (alen > 1e-4f) { ax /= alen; ay /= alen; az /= alen; }
-            float wax = ax * cy + az * sy;
-            float waz = -ax * sy + az * cy;
+            float wax = pora_turned(&turn, 0, ax, ay, az);
+            float way = pora_turned(&turn, 1, ax, ay, az);
+            float waz = pora_turned(&turn, 2, ax, ay, az);
             float c_cutoff = (skinned || extreme_aniso) ? 1.0f : fminf(1.0f, lc.cone_axis_cutoff[3] + aniso_pad);
 
             uint32_t packed = (uint32_t)fmaxf(0.0f, floorf(lc.index_lod_err[2] + 0.5f));
@@ -1038,7 +1113,7 @@ static uint32_t vk_build_world_clusters(
 
             out_world[w_cnt++] = (MeshletClusterGpu){
                 .bound_sphere = {wx, wy, wz, wr},
-                .cone_axis_cutoff = {wax, ay, waz, c_cutoff},
+                .cone_axis_cutoff = {wax, way, waz, c_cutoff},
                 .lod_parent_sphere = {wpx, wpy, wpz, lc.lod_parent_sphere[3] * max_s},
                 .index_lod_err = {lc.index_lod_err[0], lc.index_lod_err[1], new_packed, lc.index_lod_err[3] * max_s},
             };
@@ -1120,7 +1195,7 @@ typedef struct {
     VkPipelineCache pcache;
     VkQueryPool qpool;
     VkShaderModule sm_pbr, sm_vsm, sm_mega, sm_hiz, sm_rc, sm_post, sm_particles, sm_rt, sm_rt_hw;
-    VkShaderModule sm_nanite_cull, sm_nanite_raster, sm_nanite_shade, sm_nanite_tsr;
+    VkShaderModule sm_nanite_cull, sm_nanite_raster, sm_nanite_shade, sm_nanite_tsr, sm_pcg_scatter;
     int has_vk_hw_rt;
     uint32_t as_scratch_align;
     int full_wave4;
@@ -1140,6 +1215,7 @@ static void vk_runtime_destroy(PoraVkRuntime *rt) {
     if (!rt) return;
     if (rt->dev != VK_NULL_HANDLE) {
         if (rt->qpool) vkDestroyQueryPool(rt->dev, rt->qpool, NULL);
+        if (rt->sm_pcg_scatter) vkDestroyShaderModule(rt->dev, rt->sm_pcg_scatter, NULL);
         if (rt->sm_nanite_tsr) vkDestroyShaderModule(rt->dev, rt->sm_nanite_tsr, NULL);
         if (rt->sm_nanite_shade) vkDestroyShaderModule(rt->dev, rt->sm_nanite_shade, NULL);
         if (rt->sm_nanite_raster) vkDestroyShaderModule(rt->dev, rt->sm_nanite_raster, NULL);
@@ -1397,42 +1473,41 @@ static int vk_runtime_init(
         }
     }
 
-    // Load 12 core SPIR-V 1.6 modules (Lavapipe-safe {1,50,4427}) + isolated rt_hw_query.spv ONLY when HW RT enabled!
-    rt->sm_pbr = vk_load_spv_module(rt->dev, spv_path);
-    if (!rt->sm_pbr) { vk_runtime_destroy(rt); return -15; }
-    char sib_path[512];
-    vk_sibling_spv_path(spv_path, "vsm_shadow.spv", sib_path, sizeof(sib_path));
-    rt->sm_vsm = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "mega_geometry.spv", sib_path, sizeof(sib_path));
-    rt->sm_mega = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "hiz_downsample.spv", sib_path, sizeof(sib_path));
-    rt->sm_hiz = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "radiance_cascades_gi.spv", sib_path, sizeof(sib_path));
-    rt->sm_rc = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "post_agx_bloom.spv", sib_path, sizeof(sib_path));
-    rt->sm_post = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "gpu_particles.spv", sib_path, sizeof(sib_path));
-    rt->sm_particles = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "rt_sdf_trace.spv", sib_path, sizeof(sib_path));
-    rt->sm_rt = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "nanite_cull.spv", sib_path, sizeof(sib_path));
-    rt->sm_nanite_cull = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "nanite_raster.spv", sib_path, sizeof(sib_path));
-    rt->sm_nanite_raster = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "nanite_shade.spv", sib_path, sizeof(sib_path));
-    rt->sm_nanite_shade = vk_load_spv_module(rt->dev, sib_path);
-    vk_sibling_spv_path(spv_path, "nanite_tsr.spv", sib_path, sizeof(sib_path));
-    rt->sm_nanite_tsr = vk_load_spv_module(rt->dev, sib_path);
-    if (rt->has_vk_hw_rt) {
-        vk_sibling_spv_path(spv_path, "rt_hw_query.spv", sib_path, sizeof(sib_path));
-        rt->sm_rt_hw = vk_load_spv_module(rt->dev, sib_path);
+    // Every SPIR-V module is required (Lavapipe-safe {1,50,4427}); rt_hw_query.spv only when HW RT is enabled.
+    // One missing or invalid file fails init and is named by `pora_vulkan_last_error`.
+    char shader_dir[PORA_SHADER_PATH_CAP];
+    if (!vk_resolve_spv_dir(spv_path, shader_dir, sizeof(shader_dir))) { vk_runtime_destroy(rt); return -15; }
+    const struct { const char *file; VkShaderModule *slot; int required; } modules[14] = {
+        { "arena_pbr.spv",            &rt->sm_pbr,           1 },
+        { "vsm_shadow.spv",           &rt->sm_vsm,           1 },
+        { "mega_geometry.spv",        &rt->sm_mega,          1 },
+        { "hiz_downsample.spv",       &rt->sm_hiz,           1 },
+        { "radiance_cascades_gi.spv", &rt->sm_rc,            1 },
+        { "post_agx_bloom.spv",       &rt->sm_post,          1 },
+        { "gpu_particles.spv",        &rt->sm_particles,     1 },
+        { "rt_sdf_trace.spv",         &rt->sm_rt,            1 },
+        { "nanite_cull.spv",          &rt->sm_nanite_cull,   1 },
+        { "nanite_raster.spv",        &rt->sm_nanite_raster, 1 },
+        { "nanite_shade.spv",         &rt->sm_nanite_shade,  1 },
+        { "nanite_tsr.spv",           &rt->sm_nanite_tsr,    1 },
+        { "pcg_scatter.spv",          &rt->sm_pcg_scatter,   1 },
+        { "rt_hw_query.spv",          &rt->sm_rt_hw,         rt->has_vk_hw_rt },
+    };
+    for (uint32_t mi = 0u; mi < 14u; mi++) {
+        if (!modules[mi].required) continue;
+        char mod_path[PORA_SHADER_PATH_CAP + 64];
+        snprintf(mod_path, sizeof(mod_path), "%s/%s", shader_dir, modules[mi].file);
+        *modules[mi].slot = vk_load_spv_module(rt->dev, mod_path);
+        if (*modules[mi].slot == VK_NULL_HANDLE) {
+            pora_gpu_error_set("shader missing or invalid: %s", mod_path);
+            vk_runtime_destroy(rt);
+            return -15;
+        }
     }
-
-    rt->full_wave4 = (rt->sm_vsm && rt->sm_mega && rt->sm_hiz && rt->sm_rc && rt->sm_post) ? 1 : 0;
-    rt->full_wave5 = (rt->full_wave4 && rt->sm_particles != VK_NULL_HANDLE) ? 1 : 0;
-    rt->full_wave6 = (rt->full_wave5 && rt->sm_rt != VK_NULL_HANDLE) ? 1 : 0;
-    rt->full_wave8 = (rt->full_wave5 && rt->sm_nanite_cull && rt->sm_nanite_raster
-                   && rt->sm_nanite_shade && rt->sm_nanite_tsr) ? 1 : 0;
+    rt->full_wave4 = 1;
+    rt->full_wave5 = 1;
+    rt->full_wave6 = 1;
+    rt->full_wave8 = 1;
     return 0;
 }
 
@@ -1458,6 +1533,7 @@ static int32_t vk_render_frame_core(
     uint64_t gpu_us = 0;
     uint32_t cl_drawn = 0u, cl_culled = 0u;
     uint32_t nanite_sw_clusters = 0u, nanite_hw_clusters = 0u, nanite_tris_drawn = 0u;
+    uint32_t pcg_instances_emitted = 0u;
     uint32_t render_flags = 0u;
     uint32_t pass_us[12] = {0};
     uint32_t rt_mode = PORA_VK_RT_MODE_OFF;
@@ -1498,6 +1574,7 @@ static int32_t vk_render_frame_core(
     const int use_nanite = (rt->full_wave8 && !is_esports
         && g_vk_nanite_clusters && g_vk_nanite_cluster_count > 0u
         && g_vk_nanite_tris && g_vk_nanite_tri_count > 0u) ? 1 : 0;
+    const int use_pcg = (use_nanite && !is_esports && rt->sm_pcg_scatter != VK_NULL_HANDLE) ? 1 : 0;
     const int use_nb_svt = (!is_esports
         && g_vk_nb_svt_blocks && g_vk_nb_svt_block_count > 0u
         && g_vk_nb_svt_blocks_w > 0u && g_vk_nb_svt_blocks_h > 0u) ? 1 : 0;
@@ -1514,7 +1591,7 @@ static int32_t vk_render_frame_core(
     VkDescriptorSetLayout part_cs_dsl = VK_NULL_HANDLE, part_gfx_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout nanite_cull_dsl = VK_NULL_HANDLE, nanite_hw_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout nanite_sw_dsl = VK_NULL_HANDLE, nanite_merge_dsl = VK_NULL_HANDLE;
-    VkDescriptorSetLayout nanite_shade_dsl = VK_NULL_HANDLE, nanite_tsr_dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout nanite_shade_dsl = VK_NULL_HANDLE, nanite_tsr_dsl = VK_NULL_HANDLE, pcg_scatter_dsl = VK_NULL_HANDLE;
 
     VkPipelineLayout playout = VK_NULL_HANDLE, mega_playout = VK_NULL_HANDLE, vsm_playout = VK_NULL_HANDLE;
     VkPipelineLayout vsm_fb_playout = VK_NULL_HANDLE, hiz_playout = VK_NULL_HANDLE, rc_playout = VK_NULL_HANDLE;
@@ -1523,7 +1600,7 @@ static int32_t vk_render_frame_core(
     VkPipelineLayout part_cs_playout = VK_NULL_HANDLE, part_gfx_playout = VK_NULL_HANDLE;
     VkPipelineLayout nanite_cull_playout = VK_NULL_HANDLE, nanite_hw_playout = VK_NULL_HANDLE;
     VkPipelineLayout nanite_sw_playout = VK_NULL_HANDLE, nanite_merge_playout = VK_NULL_HANDLE;
-    VkPipelineLayout nanite_shade_playout = VK_NULL_HANDLE, nanite_tsr_playout = VK_NULL_HANDLE;
+    VkPipelineLayout nanite_shade_playout = VK_NULL_HANDLE, nanite_tsr_playout = VK_NULL_HANDLE, pcg_scatter_playout = VK_NULL_HANDLE;
 
     VkPipeline sky_pso = VK_NULL_HANDLE, mesh_pso = VK_NULL_HANDLE, depth_prepass_pso = VK_NULL_HANDLE;
     VkPipeline vsm_pso = VK_NULL_HANDLE, mega_cull_pso = VK_NULL_HANDLE, restir_pso = VK_NULL_HANDLE, xpbd_cloth_pso = VK_NULL_HANDLE;
@@ -1533,7 +1610,7 @@ static int32_t vk_render_frame_core(
     VkPipeline ssr_trace_pso = VK_NULL_HANDLE, bloom_down_pso = VK_NULL_HANDLE, bloom_up_pso = VK_NULL_HANDLE, post_agx_pso = VK_NULL_HANDLE;
     VkPipeline nanite_cull_pso = VK_NULL_HANDLE, nanite_skin_pso = VK_NULL_HANDLE, nanite_hw_vis_pso = VK_NULL_HANDLE;
     VkPipeline nanite_sw_clear_pso = VK_NULL_HANDLE, nanite_sw_depth_pso = VK_NULL_HANDLE, nanite_sw_vis_pso = VK_NULL_HANDLE;
-    VkPipeline nanite_vis_merge_pso = VK_NULL_HANDLE, nanite_shade_pso = VK_NULL_HANDLE, nanite_tsr_pso = VK_NULL_HANDLE;
+    VkPipeline nanite_vis_merge_pso = VK_NULL_HANDLE, nanite_shade_pso = VK_NULL_HANDLE, nanite_tsr_pso = VK_NULL_HANDLE, pcg_scatter_pso = VK_NULL_HANDLE;
 
     VkBufAlloc vbuf = {0}, ibuf = {0}, ubuf = {0}, inst_buf = {0}, light_buf = {0}, readback_buf = {0};
     VkBufAlloc indirect_buf = {0}, cluster_buf = {0}, cull_ubuf = {0}, restir_a_ubuf = {0}, restir_b_ubuf = {0};
@@ -1542,7 +1619,8 @@ static int32_t vk_render_frame_core(
     VkBufAlloc svt_atlas_stg = {0}, svt_ind_stg = {0}, svt_normal_stg = {0};
     VkBufAlloc particles_buf = {0}, particle_sim_ubuf = {0}, emitter_buf = {0}, particle_alive_buf = {0};
     VkBufAlloc skin_weights_buf = {0}, bone_palettes_buf = {0}, sdf_occluders_buf = {0};
-    VkBufAlloc nanite_cull_ubuf = {0}, nanite_inst_buf = {0}, nanite_prev_inst_buf = {0}, nanite_meshes_buf = {0};
+    VkBufAlloc nanite_cull_ubuf = {0}, nanite_cull_pcg_ubuf = {0}, pcg_scatter_ubuf = {0};
+    VkBufAlloc nanite_inst_buf = {0}, nanite_prev_inst_buf = {0}, nanite_meshes_buf = {0};
     VkBufAlloc nanite_clusters_buf = {0}, nanite_tris_buf = {0}, nanite_vis_tasks_buf = {0}, nanite_queues_buf = {0};
     VkBufAlloc nanite_counters_buf = {0}, nanite_sw_depth_buf = {0}, nanite_sw_id_buf = {0};
     VkBufAlloc nb_svt_blocks_buf = {0}, nb_svt_weights_ubuf = {0};
@@ -1664,6 +1742,7 @@ static int32_t vk_render_frame_core(
     if (rt_mode != PORA_VK_RT_MODE_OFF) render_flags |= PORA_VK_FLAG_RT_SHADOWS_REFL;
     if (rt_mode == PORA_VK_RT_MODE_HW_VULKAN) render_flags |= PORA_VK_FLAG_HW_RT_ACTIVE;
     if (use_nanite) render_flags |= PORA_VK_FLAG_NANITE_VISBUF | PORA_VK_FLAG_TSR_MOTION;
+    if (use_pcg) render_flags |= PORA_VK_FLAG_GPU_PCG;
     if (use_nb_svt) render_flags |= PORA_VK_FLAG_NB_SVT;
 
     // Expand world-space (instance, cluster) cull list matching Metal 1:1
@@ -2145,6 +2224,19 @@ static int32_t vk_render_frame_core(
          || vk_make_compute_pso(dev, pcache, nanite_tsr_playout, rt->sm_nanite_tsr, "nanite_tsr_resolve_cs", &nanite_tsr_pso) != 0) {
             rc = -22; goto cleanup;
         }
+
+        if (use_pcg) {
+            const VkDescriptorSetLayoutBinding pcgb[4] = {
+                { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+            };
+            if (vk_make_dsl_and_layout(dev, pcgb, 4, &pcg_scatter_dsl, &pcg_scatter_playout) != 0
+             || vk_make_compute_pso(dev, pcache, pcg_scatter_playout, rt->sm_pcg_scatter, "pcg_scatter_cs", &pcg_scatter_pso) != 0) {
+                rc = -22; goto cleanup;
+            }
+        }
     }
 
     // Allocate GPU buffers (all checked! BDA + AS build flags enabled ONLY when want_hw_rt!)
@@ -2378,16 +2470,15 @@ static int32_t vk_render_frame_core(
             int mk = (int)lroundf(instances[i].scale_mesh[3]);
             if (mk < 0 || (uint32_t)mk >= mesh_count) mk = 0;
             if (rt_blas[mk] == VK_NULL_HANDLE || rt_blas_addr[mk] == 0) continue;
-            float yaw = instances[i].pos_yaw[3];
-            float sy = sinf(yaw), cy = cosf(yaw);
+            PoraTurn turn = pora_turn(instances[i].pos_yaw[3], instances[i].metal_emit_flash[3]);
             float sx = instances[i].scale_mesh[0], sy_s = instances[i].scale_mesh[1], sz = instances[i].scale_mesh[2];
             uint32_t ti = rt_tlas_instances;
             map_cpu[ti] = (uint32_t)i;
             VkAccelerationStructureInstanceKHR d;
             memset(&d, 0, sizeof(d));
-            d.transform.matrix[0][0] = sx * cy;  d.transform.matrix[0][1] = 0.0f; d.transform.matrix[0][2] = sz * sy; d.transform.matrix[0][3] = instances[i].pos_yaw[0];
-            d.transform.matrix[1][0] = 0.0f;     d.transform.matrix[1][1] = sy_s; d.transform.matrix[1][2] = 0.0f;    d.transform.matrix[1][3] = instances[i].pos_yaw[1];
-            d.transform.matrix[2][0] = -sx * sy; d.transform.matrix[2][1] = 0.0f; d.transform.matrix[2][2] = sz * cy; d.transform.matrix[2][3] = instances[i].pos_yaw[2];
+            for (int r = 0; r < 3; r++) {
+                d.transform.matrix[r][0] = sx * turn.x[r]; d.transform.matrix[r][1] = sy_s * turn.y[r]; d.transform.matrix[r][2] = sz * turn.z[r]; d.transform.matrix[r][3] = instances[i].pos_yaw[r];
+            }
             d.instanceCustomIndex = ti & 0xFFFFFFu;
             d.mask = (mk == 3 || mk == 11 || mk == 25 || mk == 26) ? 0x01u : 0x03u;
             d.instanceShaderBindingTableRecordOffset = 0u;
@@ -2470,10 +2561,13 @@ static int32_t vk_render_frame_core(
 
     uint32_t nanite_total_pairs = 0u;
     if (use_nanite) {
-        size_t n_inst_cnt = active_inst_count > 0u ? active_inst_count : 1u;
+        size_t n_inst_cnt = active_inst_count + (use_pcg ? PORA_VK_PCG_MAX_INSTANCES : 0u);
+        if (n_inst_cnt == 0u) n_inst_cnt = 1u;
         size_t sw_px_cnt = (size_t)width * (size_t)height;
         size_t nb_blk_cnt = use_nb_svt ? g_vk_nb_svt_block_count : 1u;
         if (vk_create_buffer(dev, &mem_props, sizeof(PoraVkNaniteCullParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &nanite_cull_ubuf) != 0
+         || vk_create_buffer(dev, &mem_props, sizeof(PoraVkNaniteCullParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &nanite_cull_pcg_ubuf) != 0
+         || vk_create_buffer(dev, &mem_props, sizeof(PcgScatterParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_vis, &pcg_scatter_ubuf) != 0
          || vk_create_buffer(dev, &mem_props, n_inst_cnt * sizeof(DrawInstance), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nanite_inst_buf) != 0
          || vk_create_buffer(dev, &mem_props, n_inst_cnt * sizeof(NanitePrevInstanceGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nanite_prev_inst_buf) != 0
          || vk_create_buffer(dev, &mem_props, (VkDeviceSize)mesh_count * sizeof(MeshDescriptorGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, &nanite_meshes_buf) != 0
@@ -2520,6 +2614,24 @@ static int32_t vk_render_frame_core(
         ncp.counts_flags[2] = (uint32_t)g_vk_nanite_cluster_count;
         ncp.counts_flags[3] = 0u;
 
+        PoraVkNaniteCullParams ncp_pcg = ncp;
+        ncp_pcg.counts_flags[0] = PORA_VK_PCG_MAX_INSTANCES;
+        ncp_pcg.proj_err_sw_total[3] = (float)(PORA_VK_PCG_MAX_INSTANCES * 80u);
+        ncp_pcg.reserved_pad[0] = (float)active_inst_count;
+        ncp_pcg.reserved_pad[1] = 80.0f;
+        ncp_pcg.reserved_pad[2] = 0.0f;
+        ncp_pcg.reserved_pad[3] = 0.0f;
+
+        uint32_t mesh2_mat_slot = 0u;
+        for (size_t ci = 0; ci < g_vk_nanite_cluster_count; ci++) {
+            if (g_vk_nanite_clusters[ci].mesh_id == 2u) {
+                mesh2_mat_slot = g_vk_nanite_clusters[ci].material_slot_tag & 0xFu;
+                break;
+            }
+        }
+        PcgScatterParams pcg_p;
+        vk_fill_pcg_scatter_params(&pcg_p, &u_gpu, instances, active_inst_count, mesh_count, mesh2_mat_slot);
+
         PoraVkNbSvtWeightsUbo nbw = {0};
         if (use_nb_svt && g_vk_nb_svt_weight_count > 0u) {
             uint32_t wc = g_vk_nb_svt_weight_count > PORA_VK_MAX_NB_SVT_MATERIALS
@@ -2532,7 +2644,10 @@ static int32_t vk_render_frame_core(
         nbw.atlas_dims[3] = use_nb_svt ? (uint32_t)g_vk_nb_svt_block_count : 0u;
 
         if (vk_upload_buffer(dev, &nanite_cull_ubuf, &ncp, sizeof(ncp)) != 0
-         || vk_upload_buffer(dev, &nanite_inst_buf, active_inst_count > 0u ? (const void *)instances : NULL, n_inst_cnt * sizeof(DrawInstance)) != 0
+         || vk_upload_buffer(dev, &nanite_cull_pcg_ubuf, &ncp_pcg, sizeof(ncp_pcg)) != 0
+         || vk_upload_buffer(dev, &pcg_scatter_ubuf, &pcg_p, sizeof(pcg_p)) != 0
+         || vk_upload_buffer(dev, &nanite_inst_buf, NULL, n_inst_cnt * sizeof(DrawInstance)) != 0
+         || (active_inst_count > 0u && vk_upload_buffer(dev, &nanite_inst_buf, (const void *)instances, active_inst_count * sizeof(DrawInstance)) != 0)
          || vk_upload_buffer(dev, &nanite_meshes_buf, meshes_ptr, (VkDeviceSize)mesh_count * sizeof(MeshDescriptorGpu)) != 0
          || vk_upload_buffer(dev, &nanite_clusters_buf, g_vk_nanite_clusters, g_vk_nanite_cluster_count * sizeof(NaniteClusterGpu)) != 0
          || vk_upload_buffer(dev, &nanite_tris_buf, g_vk_nanite_tris, g_vk_nanite_tri_count * sizeof(uint32_t)) != 0
@@ -2556,6 +2671,7 @@ static int32_t vk_render_frame_core(
                 for (size_t i = cn; i < active_inst_count; i++) {
                     pdst[i].prev_pos_yaw = instances[i].pos_yaw;
                     pdst[i].prev_scale_pad = instances[i].scale_mesh;
+                    pdst[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
                 }
             } else if (g_vk_auto_prev_count == active_inst_count && active_inst_count <= 4096u) {
                 memcpy(pdst, g_vk_auto_prev_insts, active_inst_count * sizeof(NanitePrevInstanceGpu));
@@ -2563,12 +2679,14 @@ static int32_t vk_render_frame_core(
                 for (size_t i = 0; i < active_inst_count; i++) {
                     pdst[i].prev_pos_yaw = instances[i].pos_yaw;
                     pdst[i].prev_scale_pad = instances[i].scale_mesh;
+                    pdst[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
                 }
             }
             size_t snap_n = active_inst_count > 4096u ? 4096u : active_inst_count;
             for (size_t i = 0; i < snap_n; i++) {
                 g_vk_auto_prev_insts[i].prev_pos_yaw = instances[i].pos_yaw;
                 g_vk_auto_prev_insts[i].prev_scale_pad = instances[i].scale_mesh;
+                g_vk_auto_prev_insts[i].prev_scale_pad[3] = fminf(instances[i].metal_emit_flash[3], 0.0f);
             }
             g_vk_auto_prev_count = snap_n;
         }
@@ -2657,11 +2775,11 @@ static int32_t vk_render_frame_core(
     if (vkCreateSampler(dev, &sci, NULL, &linear_sampler) != VK_SUCCESS) { rc = -26; goto cleanup; }
 
     // Descriptor Pool + Descriptor Sets (ACCELERATION_STRUCTURE_KHR pool entry ONLY when want_hw_rt!)
-    uint32_t max_sets = mesh_count * 2u + 54u;
+    uint32_t max_sets = mesh_count * 2u + 60u;
     VkDescriptorPoolSize pool_sizes[6] = {
-        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = mesh_count * 2u + 76u },
-        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = mesh_count * 8u + 152u },
-        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = mesh_count * 6u + 128u },
+        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = mesh_count * 2u + 84u },
+        { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = mesh_count * 8u + 172u },
+        { .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .descriptorCount = mesh_count * 6u + 132u },
         { .type = VK_DESCRIPTOR_TYPE_SAMPLER,        .descriptorCount = mesh_count + 28u },
         { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .descriptorCount = 52u },
         { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1u },
@@ -2824,7 +2942,8 @@ static int32_t vk_render_frame_core(
     VkDescriptorSet bloom_down_dset[PORA_VK_BLOOM_MIPS] = {0};
     VkDescriptorSet bloom_up_dset[PORA_VK_BLOOM_MIPS - 1u] = {0};
     VkDescriptorSet post_gfx_dset = VK_NULL_HANDLE;
-    VkDescriptorSet nanite_cull_dset = VK_NULL_HANDLE, nanite_hw_dset = VK_NULL_HANDLE;
+    VkDescriptorSet nanite_cull_dset = VK_NULL_HANDLE, nanite_cull_pcg_dset = VK_NULL_HANDLE, pcg_scatter_dset = VK_NULL_HANDLE;
+    VkDescriptorSet nanite_hw_dset = VK_NULL_HANDLE;
     VkDescriptorSet nanite_sw_dset = VK_NULL_HANDLE, nanite_merge_dset = VK_NULL_HANDLE;
     VkDescriptorSet nanite_shade_dset = VK_NULL_HANDLE, nanite_tsr_dset = VK_NULL_HANDLE;
 
@@ -3034,24 +3153,29 @@ static int32_t vk_render_frame_core(
         }
 
         if (use_nanite) {
-            VkDescriptorSetLayout ndsls[6] = {
+            VkDescriptorSetLayout ndsls[8] = {
                 nanite_cull_dsl, nanite_hw_dsl, nanite_sw_dsl,
-                nanite_merge_dsl, nanite_shade_dsl, nanite_tsr_dsl
+                nanite_merge_dsl, nanite_shade_dsl, nanite_tsr_dsl,
+                nanite_cull_dsl, use_pcg ? pcg_scatter_dsl : nanite_cull_dsl
             };
-            VkDescriptorSet ndsets[6] = {0};
+            VkDescriptorSet ndsets[8] = {0};
             VkDescriptorSetAllocateInfo ndai = {
                 .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                .descriptorPool = dpool, .descriptorSetCount = 6, .pSetLayouts = ndsls,
+                .descriptorPool = dpool, .descriptorSetCount = use_pcg ? 8u : 6u, .pSetLayouts = ndsls,
             };
             if (vkAllocateDescriptorSets(dev, &ndai, ndsets) != VK_SUCCESS) { rc = -27; goto cleanup; }
-            nanite_cull_dset  = ndsets[0];
-            nanite_hw_dset    = ndsets[1];
-            nanite_sw_dset    = ndsets[2];
-            nanite_merge_dset = ndsets[3];
-            nanite_shade_dset = ndsets[4];
-            nanite_tsr_dset   = ndsets[5];
+            nanite_cull_dset     = ndsets[0];
+            nanite_hw_dset       = ndsets[1];
+            nanite_sw_dset       = ndsets[2];
+            nanite_merge_dset    = ndsets[3];
+            nanite_shade_dset    = ndsets[4];
+            nanite_tsr_dset      = ndsets[5];
+            nanite_cull_pcg_dset = use_pcg ? ndsets[6] : VK_NULL_HANDLE;
+            pcg_scatter_dset     = use_pcg ? ndsets[7] : VK_NULL_HANDLE;
 
             VkDescriptorBufferInfo ncu_bi  = { nanite_cull_ubuf.buf, 0, sizeof(PoraVkNaniteCullParams) };
+            VkDescriptorBufferInfo ncup_bi = { nanite_cull_pcg_ubuf.buf, 0, sizeof(PoraVkNaniteCullParams) };
+            VkDescriptorBufferInfo pcgu_bi = { pcg_scatter_ubuf.buf, 0, sizeof(PcgScatterParams) };
             VkDescriptorBufferInfo ni_bi   = { nanite_inst_buf.buf, 0, nanite_inst_buf.size };
             VkDescriptorBufferInfo npi_bi  = { nanite_prev_inst_buf.buf, 0, nanite_prev_inst_buf.size };
             VkDescriptorBufferInfo nm_bi   = { nanite_meshes_buf.buf, 0, nanite_meshes_buf.size };
@@ -3159,6 +3283,32 @@ static int32_t vk_render_frame_core(
                 { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_tsr_dset, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &tsr_rw },
             };
             vkUpdateDescriptorSets(dev, 7, ntsrw, 0, NULL);
+
+            if (use_pcg) {
+                VkWriteDescriptorSet ncw_pcg[12] = {
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 0,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &u_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 1,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ncup_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 2,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &fb_ii },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 3,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ni_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 4,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nm_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 5,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ncl_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 6,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvt_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 7,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nq_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 8,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ncnt_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 9,  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sw_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bm_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = nanite_cull_pcg_dset, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &nvb_bi },
+                };
+                vkUpdateDescriptorSets(dev, 12, ncw_pcg, 0, NULL);
+
+                VkWriteDescriptorSet pcgw[4] = {
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = pcg_scatter_dset, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &pcgu_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = pcg_scatter_dset, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ni_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = pcg_scatter_dset, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &npi_bi },
+                    { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = pcg_scatter_dset, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ncnt_bi },
+                };
+                vkUpdateDescriptorSets(dev, 4, pcgw, 0, NULL);
+            }
         }
     }
 
@@ -3207,15 +3357,38 @@ static int32_t vk_render_frame_core(
         vk_transition_image(cmd, svt_normal_img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     }
 
-    // PASS N0 (Wave 8 Nanite Continuous Cut + Pre-Skin) OR PASS 0 (Legacy MegaCull) + XPBD Cloth
+    // PASS N-1 (GPU PCG Scatter) + PASS N0 (Wave 8 Nanite Continuous Cut + PCG Cull + Pre-Skin) OR PASS 0 (Legacy MegaCull) + XPBD Cloth
     uint32_t sampled_pass_mask = 0u;
     if (use_nanite) {
         sampled_pass_mask |= (1u << 0);
         vk_write_ts(cmd, qpool, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u);
-        if (nanite_total_pairs > 0u) {
+        if (use_pcg) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pcg_scatter_pso);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pcg_scatter_playout, 0, 1, &pcg_scatter_dset, 0, NULL);
+            vkCmdDispatch(cmd, (PORA_VK_PCG_MAX_INSTANCES + 63u) / 64u, 1, 1);
+            vk_memory_barrier(cmd,
+                VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
+        if (nanite_total_pairs > 0u || use_pcg) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_cull_pso);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_cull_playout, 0, 1, &nanite_cull_dset, 0, NULL);
-            vkCmdDispatch(cmd, (nanite_total_pairs + 63u) / 64u, 1, 1);
+            if (nanite_total_pairs > 0u) {
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_cull_playout, 0, 1, &nanite_cull_dset, 0, NULL);
+                vkCmdDispatch(cmd, (nanite_total_pairs + 63u) / 64u, 1, 1);
+            }
+            if (use_pcg) {
+                if (nanite_total_pairs > 0u) {
+                    vk_memory_barrier(cmd,
+                        VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                }
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nanite_cull_playout, 0, 1, &nanite_cull_pcg_dset, 0, NULL);
+                vkCmdDispatch(cmd, (PORA_VK_PCG_MAX_INSTANCES * 80u + 63u) / 64u, 1, 1);
+            }
             vk_memory_barrier(cmd,
                 VK_ACCESS_SHADER_WRITE_BIT,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
@@ -3765,13 +3938,14 @@ static int32_t vk_render_frame_core(
     {
         void *mapped = NULL;
         if (use_nanite && nanite_counters_buf.mem) {
-            if (vkMapMemory(dev, nanite_counters_buf.mem, 0, 64u, 0, &mapped) == VK_SUCCESS && mapped) {
+            if (vkMapMemory(dev, nanite_counters_buf.mem, 0, 160u * sizeof(uint32_t), 0, &mapped) == VK_SUCCESS && mapped) {
                 const uint32_t *nc = (const uint32_t *)mapped;
                 cl_drawn = nc[0];
                 nanite_hw_clusters = nc[1];
                 nanite_sw_clusters = nc[2];
                 cl_culled = nc[3];
                 nanite_tris_drawn = nc[4];
+                pcg_instances_emitted = nc[PORA_VK_PCG_COUNTER_SLOT];
                 vkUnmapMemory(dev, nanite_counters_buf.mem);
             }
         } else if (vkMapMemory(dev, counter_buf.mem, 0, 64u, 0, &mapped) == VK_SUCCESS && mapped) {
@@ -3785,6 +3959,7 @@ static int32_t vk_render_frame_core(
                 rc = -31; goto cleanup;
             }
             rc = pora_write_rgba_png((const uint8_t *)mapped, width, height, out_png_path);
+            if (rc != 0) { pora_gpu_error_clear(); pora_gpu_error_set("cannot write image: %s", out_png_path); }
             vkUnmapMemory(dev, readback_buf.mem);
         } else {
             rc = 0;
@@ -3854,6 +4029,8 @@ cleanup:
         vk_destroy_buffer(dev, &nanite_meshes_buf);
         vk_destroy_buffer(dev, &nanite_prev_inst_buf);
         vk_destroy_buffer(dev, &nanite_inst_buf);
+        vk_destroy_buffer(dev, &pcg_scatter_ubuf);
+        vk_destroy_buffer(dev, &nanite_cull_pcg_ubuf);
         vk_destroy_buffer(dev, &nanite_cull_ubuf);
         vk_destroy_buffer(dev, &sdf_occluders_buf);
         vk_destroy_buffer(dev, &bone_palettes_buf);
@@ -3882,6 +4059,7 @@ cleanup:
         vk_destroy_buffer(dev, &ubuf);
         vk_destroy_buffer(dev, &ibuf);
         vk_destroy_buffer(dev, &vbuf);
+        if (pcg_scatter_pso) vkDestroyPipeline(dev, pcg_scatter_pso, NULL);
         if (nanite_tsr_pso) vkDestroyPipeline(dev, nanite_tsr_pso, NULL);
         if (nanite_shade_pso) vkDestroyPipeline(dev, nanite_shade_pso, NULL);
         if (nanite_vis_merge_pso) vkDestroyPipeline(dev, nanite_vis_merge_pso, NULL);
@@ -3909,6 +4087,7 @@ cleanup:
         if (vsm_pso) vkDestroyPipeline(dev, vsm_pso, NULL);
         if (mesh_pso) vkDestroyPipeline(dev, mesh_pso, NULL);
         if (sky_pso) vkDestroyPipeline(dev, sky_pso, NULL);
+        if (pcg_scatter_playout) vkDestroyPipelineLayout(dev, pcg_scatter_playout, NULL);
         if (nanite_tsr_playout) vkDestroyPipelineLayout(dev, nanite_tsr_playout, NULL);
         if (nanite_shade_playout) vkDestroyPipelineLayout(dev, nanite_shade_playout, NULL);
         if (nanite_merge_playout) vkDestroyPipelineLayout(dev, nanite_merge_playout, NULL);
@@ -3926,6 +4105,7 @@ cleanup:
         if (vsm_playout) vkDestroyPipelineLayout(dev, vsm_playout, NULL);
         if (mega_playout) vkDestroyPipelineLayout(dev, mega_playout, NULL);
         if (playout) vkDestroyPipelineLayout(dev, playout, NULL);
+        if (pcg_scatter_dsl) vkDestroyDescriptorSetLayout(dev, pcg_scatter_dsl, NULL);
         if (nanite_tsr_dsl) vkDestroyDescriptorSetLayout(dev, nanite_tsr_dsl, NULL);
         if (nanite_shade_dsl) vkDestroyDescriptorSetLayout(dev, nanite_shade_dsl, NULL);
         if (nanite_merge_dsl) vkDestroyDescriptorSetLayout(dev, nanite_merge_dsl, NULL);
@@ -3983,6 +4163,8 @@ cleanup:
         out_stats->nanite_tris_drawn  = nanite_tris_drawn;
         out_stats->nb_svt_vram_kb     = g_vk_nb_svt_vram_kb;
         out_stats->mt_worker_threads  = vk_detect_mt_workers();
+        out_stats->pcg_instances_emitted = pcg_instances_emitted;
+        out_stats->pcg_pad0              = 0u;
     }
     return rc;
 }
@@ -4015,6 +4197,7 @@ int32_t pora_vulkan_render_png(
     return -99;
 #else
     PoraVkRuntime rt;
+    pora_gpu_error_clear();
     int init_rc = vk_runtime_init(&rt, spv_path, VK_NULL_HANDLE, VK_NULL_HANDLE, 0);
     if (init_rc != 0) {
         if (out_stats) {
@@ -4820,9 +5003,9 @@ uint64_t pora_vulkan_win_open(
     return 0;
 #else
     if (width == 0u || height == 0u || width > 8192u || height > 8192u) return 0;
-    const char *sdir = (shader_dir && shader_dir[0] != '\0') ? shader_dir : getenv("PORA_SHADER_DIR");
-    if (!sdir || sdir[0] == '\0') sdir = "out/shaders";
-    char spv_path[512];
+    pora_gpu_error_clear();
+    const char *sdir = (shader_dir && shader_dir[0] != '\0') ? shader_dir : "out/shaders";
+    char spv_path[PORA_SHADER_PATH_CAP];
     snprintf(spv_path, sizeof(spv_path), "%s/arena_pbr.spv", sdir);
 
     PoraVkWindow *w = (PoraVkWindow *)calloc(1, sizeof(PoraVkWindow));
@@ -5045,4 +5228,9 @@ uint32_t pora_vulkan_win_backend_kind(uint64_t win_handle) {
     PoraVkWindow *w = (PoraVkWindow *)(uintptr_t)win_handle;
     return w->backend_kind;
 #endif
+}
+
+// Text of the failure behind the last failed render/window open (e.g. the missing shader file); empty when none.
+uint64_t pora_vulkan_last_error(uint8_t *dst, size_t dst_len) {
+    return pora_gpu_error_copy(dst, dst_len);
 }

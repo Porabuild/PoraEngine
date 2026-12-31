@@ -229,3 +229,52 @@ test "shockwave_bass_impact_and_masonry_shatter_occluded_cue_pair" {
         }
     }
 }
+
+test "clips mix, pan, loop as music and fade out" {
+    provide { NativeClips } {
+        let p = ClipPlayer.open(.Rendered)?
+        defer ClipPlayer.close(move p)
+        assert !p.has_device()
+        let quiet = Vec.filled<f32>(1000u64, 0.25f32)
+        assert p.add(quiet.view_of())
+        assert p.play(0u32, 1.0f32, -1.0f32)
+        let out = Vec.filled<f32>(4000u64, 9.0f32)
+        p.render(mut out)
+        // Left only, exactly as long as the clip
+        assert out[0] > 0.3f32 && std.f32.abs(out[1]) < 0.001f32 && out[1998] > 0.3f32 && out[2000] == 0.0f32
+        assert !p.play(7u32, 1.0f32, 0.0f32)
+
+        // 48 voices, no more, and many at once never go over full level
+        for _ in 0u32..48u32 { assert p.play(0u32, 1.0f32, 0.0f32) }
+        assert !p.play(0u32, 1.0f32, 0.0f32)
+        p.render(mut out)
+        assert out[0] > 0.9f32 && out[0] <= 1.0f32
+
+        // Music goes on past the end of its clip, then fades
+        p.music(.Some(0u32), 0.5f32)
+        for _ in 0u32..5u32 { p.render(mut out) }
+        assert std.f32.abs(out[3999] - 0.125f32) < 0.001f32
+        p.music(.None, 0.0f32)
+        p.render(mut out)
+        assert out[3] > 0.0f32 && out[3] < 0.125f32
+        p.render(mut out)
+        assert out[3999] == 0.0f32
+    }
+}
+
+test "the speakers play clips to their end" {
+    provide { NativeClips } {
+        let p = ClipPlayer.open(.Speakers)?
+        defer ClipPlayer.close(move p)
+        let silence = Vec.filled<f32>(441u64, 0.0f32)
+        assert p.add(silence.view_of())
+        for _ in 0u32..48u32 { assert p.play(0u32, 0.0f32, 0.0f32) }
+        // Computers without a sound card, such as build servers, keep the voices waiting
+        if p.has_device() {
+            let free = false
+            let t0 = std.perf.now_ns()
+            while !free && std.perf.now_ns() - t0 < 2_000_000_000u64 { free = p.play(0u32, 0.0f32, 0.0f32) }
+            assert free
+        }
+    }
+}

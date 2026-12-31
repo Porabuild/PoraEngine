@@ -1,0 +1,92 @@
+/// Keeps a co-op match going when a player leaves: the others agree on the tick from which that hero stands still.
+/// See `pora_net/net_leave.blood` for the message and why the lobby's order makes everybody agree.
+namespace pora_rpg
+
+/// First tick of player `p` whose input is missing here.
+priv fn heard_until(peer: ArpgRollbackPeer, p: u8) -> u32 {
+    let t = peer.confirmed_tick
+    while t < peer.confirmed_tick + 63u32 && peer.confirmed_ring[arpg_input_idx(p, t)] == t { t += 1u32 }
+    t
+}
+
+/// The lobby says player `p` left. Their late packets are ignored from now on. Send this peer's `leave_report` next.
+pub fn ArpgRollbackPeer.player_left(mut peer: ArpgRollbackPeer, p: u8) {
+    if p >= peer.player_count || p == peer.local_player || !peer.present[p.to_u64()] { return }
+    peer.present[p.to_u64()] = false
+    // Someone who leaves can no longer be waited for in an earlier agreement
+    for q in 0..peer.player_count { settle_if_agreed(mut peer, q) }
+}
+
+/// Writes what this peer heard from the leaver `p`. Returns 0 when there is nothing to agree on.
+pub fn ArpgRollbackPeer.leave_report(peer: ArpgRollbackPeer, p: u8, epoch: u8, mut out: [u8]) -> u32 {
+    if p >= peer.player_count || peer.present[p.to_u64()] || peer.idle_from[p.to_u64()] != std.u32.MAX { return 0u32 }
+    let until = heard_until(peer, p)
+    let count = std.num.min(until, pora_net.LEAVE_REPORT_FRAMES)
+    let r = pora_net.LeaveReport { from: peer.local_player, leaver: p, heard_until: until, count }
+    let size = pora_net.encode_leave_report_header(r, epoch, mut out)
+    if size == 0u32 { return 0u32 }
+    for i in 0..count {
+        let t = until - count + i
+        pora_net.write_input_frame(mut out, 12u64 + i.to_u64() * 8u64, (count - 1u32 - i).to_u8(), peer.inputs_ring[arpg_input_idx(p, t)])
+    }
+    size
+}
+
+/// Takes a report the lobby relayed (this peer's own comes back too, and counts only then).
+pub fn ArpgRollbackPeer.receive_leave_report(mut peer: ArpgRollbackPeer, data: [u8]) {
+    match pora_net.decode_leave_report(data) {
+        .None => {}
+        .Some(r) => {
+            let li = r.leaver.to_u64()
+            if r.from >= peer.player_count || r.leaver >= peer.player_count || !peer.present[r.from.to_u64()] { return }
+            if peer.present[li] || peer.idle_from[li] != std.u32.MAX { return }
+            if r.heard_until > peer.leave_until[li] {
+                peer.leave_until[li] = r.heard_until
+                for i in 0..r.count {
+                    let t = r.heard_until - r.count + i
+                    let slot = li * pora_net.LEAVE_REPORT_FRAMES.to_u64() + (t % pora_net.LEAVE_REPORT_FRAMES).to_u64()
+                    peer.leave_frames[slot] = pora_net.read_input_frame(data, 12u64 + i.to_u64() * 8u64, t)
+                }
+            }
+            peer.leave_reported[li] = peer.leave_reported[li] | (1u8 << r.from)
+            settle_if_agreed(mut peer, r.leaver)
+        }
+    }
+}
+
+/// The connection to the lobby is gone: play on alone, with every other hero standing still.
+pub fn ArpgRollbackPeer.play_on_alone(mut peer: ArpgRollbackPeer) {
+    for p in 0..peer.player_count {
+        if p == peer.local_player || peer.idle_from[p.to_u64()] != std.u32.MAX { continue }
+        peer.present[p.to_u64()] = false
+        settle(mut peer, p, heard_until(peer, p))
+    }
+}
+
+priv fn settle_if_agreed(mut peer: ArpgRollbackPeer, p: u8) {
+    let li = p.to_u64()
+    if peer.present[li] || peer.idle_from[li] != std.u32.MAX { return }
+    let everybody = for q in 0..peer.player_count {
+        if peer.present[q.to_u64()] && ((peer.leave_reported[li] >> q) & 1u8) == 0u8 { break false }
+    } else { true }
+    if everybody { settle(mut peer, p, peer.leave_until[li]) }
+}
+
+/// Player `p`'s inputs end at tick `cut`: gaps before it are filled from the best report, everything after is idle.
+priv fn settle(mut peer: ArpgRollbackPeer, p: u8, cut: u32) {
+    let li = p.to_u64()
+    peer.idle_from[li] = cut
+    let first_changed = std.u32.MAX
+    for i in 0..63u32 {
+        let t = peer.confirmed_tick + i
+        let ix = arpg_input_idx(p, t)
+        if t < cut && peer.confirmed_ring[ix] == t { continue }
+        let reported = peer.leave_frames[li * pora_net.LEAVE_REPORT_FRAMES.to_u64() + (t % pora_net.LEAVE_REPORT_FRAMES).to_u64()]
+        let f = if t < cut && reported.tick == t { reported } else { pora_net.NetInputFrame.zero(t) }
+        if t < peer.current_tick && t < first_changed && peer.inputs_ring[ix] != f { first_changed = t }
+        peer.inputs_ring[ix] = f
+        peer.confirmed_ring[ix] = t
+    }
+    resimulate_from(mut peer, first_changed)
+    advance_arpg_confirmed_frontier(mut peer)
+}

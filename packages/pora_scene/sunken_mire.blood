@@ -1,5 +1,5 @@
-/// Wave 9 Location 2 — Sunken Obsidian Mire (`512m × 512m` Flooded Wetland).
-/// Grounded strictly on frozen `pora_math.terrain_height(BIOME_SUNKEN_MIRE, x, z)`.
+/// Wave 10 Location 2 — Sunken Obsidian Mire (`512m × 512m` Flooded Wetland).
+/// Grounded strictly on frozen `pora_math.terrain_height_seeded(BIOME_SUNKEN_MIRE, seed, x, z)`.
 /// Uses ONLY Wave 9 frozen `pora_rhi.W9_MESH_ID_*` and `pora_rhi.NB_MAT_*` slots:
 ///   - `8×8 = 64` seamless flooded wetland terrain chunks (`W9_MESH_ID_TERRAIN_MIRE_CORE = 2`)
 ///   - `16` towering obsidian rim escarpment chunks (`W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER = 1`)
@@ -12,16 +12,21 @@
 /// Zero `@derive(Show)`, zero `std.json` (WASM32 & VM-fuzz clean!).
 namespace pora_scene
 
-/// Builds the complete `512m × 512m` Sunken Obsidian Mire prop, terrain-chunk, monolith & light tables.
-pub fn build_sunken_mire_props(
+/// Populates the complete `512m × 512m` Sunken Obsidian Mire prop, terrain-chunk, monolith & light tables
+/// completely in-place (zero heap allocs when destination `Vec`s are pre-reserved).
+pub fn build_sunken_mire_props_into(
     seed: u64,
-) -> (Vec<LocationPropPlacement>, pora_math.Vec3, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, u32) {
+    mut props: Vec<LocationPropPlacement>,
+    mut monoliths: Vec<pora_math.Vec3>,
+    mut landmarks: Vec<pora_math.Vec3>,
+    mut covers: Vec<pora_math.Vec3>,
+) -> (pora_math.Vec3, u32) {
     let biome = pora_math.BIOME_SUNKEN_MIRE
     let wl = pora_math.terrain_water_level(biome)
-    let props = Vec.with_capacity<LocationPropPlacement>(320u64)
-    let monoliths = Vec.with_capacity<pora_math.Vec3>(20u64)
-    let landmarks = Vec.with_capacity<pora_math.Vec3>(20u64)
-    let covers = Vec.with_capacity<pora_math.Vec3>(16u64)
+    props.clear()
+    monoliths.clear()
+    landmarks.clear()
+    covers.clear()
     let skyline_cnt: u32 = 0u32
 
     // 1. Single seamless full-basin Nanite wetland terrain mesh covering `[-256m, +256m]^2`
@@ -62,7 +67,7 @@ pub fn build_sunken_mire_props(
     for fmi in 0u64..3u64 {
         let mx = fm_xs[fmi]
         let mz = fm_zs[fmi]
-        let my = pora_math.terrain_height(biome, mx, mz)
+        let my = pora_math.terrain_height_seeded(biome, seed, mx, mz)
         let msy = fm_hs[fmi]
         let msw = fm_ws[fmi]
         props.push(make_loc_prop(
@@ -93,7 +98,7 @@ pub fn build_sunken_mire_props(
             x0
         }
         let z = z0
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sy = rng.range_f32(7.5f32, 14.5f32)
         let sw = rng.range_f32(1.8f32, 3.2f32)
         let intensity = if mi < 3u32 { 40.0f32 } else { 32.0f32 }
@@ -114,7 +119,7 @@ pub fn build_sunken_mire_props(
     for mbi in 0u64..2u64 {
         let bx = mb_xs[mbi]
         let bz = mb_zs[mbi]
-        let by = pora_math.terrain_height(biome, bx, bz)
+        let by = pora_math.terrain_height_seeded(biome, seed, bx, bz)
         let bsy = 1.15f32
         props.push(make_loc_prop(
             bx, by + bsy * 0.42f32, bz,
@@ -132,7 +137,7 @@ pub fn build_sunken_mire_props(
     for fci in 0u64..6u64 {
         let cx = fc_xs[fci]
         let cz = fc_zs[fci]
-        let cy = pora_math.terrain_height(biome, cx, cz)
+        let cy = pora_math.terrain_height_seeded(biome, seed, cx, cz)
         if cy >= wl - 1.15f32 {
             let csy = 11.5f32 + (fci % 3u64).to_f32() * 1.9f32
             let csw = csy * 0.48f32
@@ -155,7 +160,7 @@ pub fn build_sunken_mire_props(
         let z = rng.range_f32(-215.0f32, 215.0f32)
         if std.f32.sqrt(x * x + z * z) < 16.0f32 { continue }
         if std.f32.abs(x) < 7.5f32 && ((z > 4.0f32 && z < 28.0f32) || (z < -4.0f32 && z > -28.0f32)) { continue }
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         if y < wl - 0.85f32 { continue }
         let sy = rng.range_f32(9.0f32, 18.0f32)
         let sw = sy * rng.range_f32(0.42f32, 0.60f32)
@@ -177,7 +182,7 @@ pub fn build_sunken_mire_props(
         let z = if is_x { 16.0f32 * std.f32.cos(along * 0.025f32 - 0.6f32) + (if (pi & 2u32) == 0u32 { -4.6f32 } else { 4.6f32 }) } else { along }
         if std.f32.sqrt(x * x + z * z) < 9.5f32 { continue }
         if std.f32.abs(x) < 6.5f32 && ((z > 4.0f32 && z < 26.0f32) || (z < -4.0f32 && z > -26.0f32)) { continue }
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sy = rng.range_f32(4.2f32, 7.6f32)
         props.push(make_loc_prop(
             x, y + sy * 0.44f32 - 0.40f32, z,
@@ -201,7 +206,7 @@ pub fn build_sunken_mire_props(
             x0
         }
         let z = z0
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sx = rng.range_f32(2.6f32, 5.4f32)
         let sy = rng.range_f32(1.4f32, 3.0f32)
         let sz = rng.range_f32(2.4f32, 5.0f32)
@@ -222,7 +227,7 @@ pub fn build_sunken_mire_props(
         let z = rng.range_f32(-205.0f32, 205.0f32)
         if std.f32.sqrt(x * x + z * z) < 18.0f32 { continue }
         if std.f32.abs(x) < 6.5f32 && ((z > 4.0f32 && z < 26.0f32) || (z < -4.0f32 && z > -26.0f32)) { continue }
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sx = rng.range_f32(2.6f32, 6.2f32)
         let sy = rng.range_f32(1.4f32, 3.4f32)
         let sz = rng.range_f32(2.4f32, 5.6f32)
@@ -243,7 +248,7 @@ pub fn build_sunken_mire_props(
         let (sn, cs) = std.f32.sin_cos(ang)
         let x = cs * rad
         let z = sn * rad
-        let y = pora_math.terrain_height(biome, x, z)
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
         let sx = rng.range_f32(11.0f32, 24.0f32)
         let sy = rng.range_f32(14.0f32, 30.0f32)
         let sz = rng.range_f32(9.0f32, 20.0f32)
@@ -258,7 +263,7 @@ pub fn build_sunken_mire_props(
     }
 
     // 9. Swaying wetland reeds anchor driven by `pora_physics.FoliageField`
-    let ry0 = pora_math.terrain_height(biome, 0.0f32, 0.0f32)
+    let ry0 = pora_math.terrain_height_seeded(biome, seed, 0.0f32, 0.0f32)
     props.push(make_loc_prop(
         0.0f32, ry0, 0.0f32,
         1.0f32, 1.0f32, 1.0f32, 0.0f32,
@@ -267,7 +272,19 @@ pub fn build_sunken_mire_props(
         0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
     ))
 
-    let spawn = pora_math.Vec3.new(0.0f32, pora_math.terrain_height(biome, 0.0f32, 2.5f32), 2.5f32)
+    let spawn = pora_math.Vec3.new(0.0f32, pora_math.terrain_height_seeded(biome, seed, 0.0f32, 2.5f32), 2.5f32)
+    (spawn, skyline_cnt)
+}
+
+/// Builds the complete `512m × 512m` Sunken Obsidian Mire prop, terrain-chunk, monolith & light tables.
+pub fn build_sunken_mire_props(
+    seed: u64,
+) -> (Vec<LocationPropPlacement>, pora_math.Vec3, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, u32) {
+    let props = Vec.with_capacity<LocationPropPlacement>(CATACOMBS_MAX_PROPS)
+    let monoliths = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_EMITTERS)
+    let landmarks = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_LANDMARKS)
+    let covers = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_COVERS)
+    let (spawn, skyline_cnt) = build_sunken_mire_props_into(seed, mut props, mut monoliths, mut landmarks, mut covers)
     (props, spawn, monoliths, landmarks, covers, skyline_cnt)
 }
 
@@ -320,11 +337,12 @@ pub fn load_location_bundle(biome: BiomeKind, seed: u64) -> LocationSceneBundle 
     match biome {
         .AshenHighlands => load_ashen_highlands(seed)?
         .SunkenMire => load_sunken_mire(seed)?
+        .ObsidianCatacombs => load_obsidian_catacombs(seed)?
     }
 }
 
 // =============================================================================
-// Zero-Alloc Live Location Swap Bank (`@budget(max_heap_allocs: 0)` on swap!)
+// Zero-Alloc Live Location Swap Bank (`@budget(max_heap_allocs: 0)` on swap & reseed!)
 // =============================================================================
 
 pub struct LocationSwapBank {
@@ -340,16 +358,38 @@ pub struct LocationSwapBank {
     pub mire_emitters: Vec<pora_math.Vec3>
     pub mire_covers: Vec<pora_math.Vec3>
     pub mire_landmarks: Vec<pora_math.Vec3>
+    pub catacombs_props: Vec<LocationPropPlacement>
+    pub catacombs_emitters: Vec<pora_math.Vec3>
+    pub catacombs_covers: Vec<pora_math.Vec3>
+    pub catacombs_landmarks: Vec<pora_math.Vec3>
 }
 
 pub fn LocationSwapBank.new(seed: u64) -> LocationSwapBank {
-    let (h_props, _, _, h_landmarks, h_covers, _) = build_ashen_highlands_props(seed)
-    let h_emit = collect_emitter_anchors(h_props.view_of(), .AshenHighlands)
-    let (m_props, _, _, m_landmarks, m_covers, _) = build_sunken_mire_props(seed)
-    let m_emit = collect_emitter_anchors(m_props.view_of(), .SunkenMire)
+    let ws = if seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { seed }
+    let h_props = Vec.with_capacity<LocationPropPlacement>(CATACOMBS_MAX_PROPS)
+    let h_emit = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_EMITTERS)
+    let h_landmarks = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_LANDMARKS)
+    let h_covers = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_COVERS)
+    let _ = build_ashen_highlands_props_into(ws, mut h_props, mut h_emit, mut h_landmarks, mut h_covers)
+    collect_emitter_anchors_into(h_props.view_of(), .AshenHighlands, mut h_emit)
+
+    let m_props = Vec.with_capacity<LocationPropPlacement>(CATACOMBS_MAX_PROPS)
+    let m_emit = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_EMITTERS)
+    let m_landmarks = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_LANDMARKS)
+    let m_covers = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_COVERS)
+    let _ = build_sunken_mire_props_into(ws, mut m_props, mut m_emit, mut m_landmarks, mut m_covers)
+    collect_emitter_anchors_into(m_props.view_of(), .SunkenMire, mut m_emit)
+
+    let c_props = Vec.with_capacity<LocationPropPlacement>(CATACOMBS_MAX_PROPS)
+    let c_emit = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_EMITTERS)
+    let c_landmarks = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_LANDMARKS)
+    let c_covers = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_COVERS)
+    let _ = build_obsidian_catacombs_props_into(ws, mut c_props, mut c_emit, mut c_landmarks, mut c_covers)
+    collect_emitter_anchors_into(c_props.view_of(), .ObsidianCatacombs, mut c_emit)
+
     LocationSwapBank {
         active_biome: .AshenHighlands,
-        seed,
+        seed: ws,
         pso_compiles: 0u32,
         swap_count: 0u32,
         highlands_props: h_props,
@@ -360,13 +400,30 @@ pub fn LocationSwapBank.new(seed: u64) -> LocationSwapBank {
         mire_emitters: m_emit,
         mire_covers: m_covers,
         mire_landmarks: m_landmarks,
+        catacombs_props: c_props,
+        catacombs_emitters: c_emit,
+        catacombs_covers: c_covers,
+        catacombs_landmarks: c_landmarks,
     }
+}
+
+/// Reseeds all 3 biomes in-place with strictly ZERO heap allocations (`Vec.clear()` preserves capacity).
+pub fn LocationSwapBank.reseed_zero_alloc(mut bank: LocationSwapBank, world_seed: u64) {
+    let ws = if world_seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { world_seed }
+    bank.seed = ws
+    let _ = build_ashen_highlands_props_into(ws, mut bank.highlands_props, mut bank.highlands_emitters, mut bank.highlands_landmarks, mut bank.highlands_covers)
+    collect_emitter_anchors_into(bank.highlands_props.view_of(), .AshenHighlands, mut bank.highlands_emitters)
+    let _ = build_sunken_mire_props_into(ws, mut bank.mire_props, mut bank.mire_emitters, mut bank.mire_landmarks, mut bank.mire_covers)
+    collect_emitter_anchors_into(bank.mire_props.view_of(), .SunkenMire, mut bank.mire_emitters)
+    let _ = build_obsidian_catacombs_props_into(ws, mut bank.catacombs_props, mut bank.catacombs_emitters, mut bank.catacombs_landmarks, mut bank.catacombs_covers)
+    collect_emitter_anchors_into(bank.catacombs_props.view_of(), .ObsidianCatacombs, mut bank.catacombs_emitters)
 }
 
 pub fn LocationSwapBank.active_props(bank: LocationSwapBank) -> [LocationPropPlacement] {
     match bank.active_biome {
         .AshenHighlands => bank.highlands_props.view_of()
         .SunkenMire => bank.mire_props.view_of()
+        .ObsidianCatacombs => bank.catacombs_props.view_of()
     }
 }
 
@@ -374,6 +431,7 @@ pub fn LocationSwapBank.active_emitter_anchors(bank: LocationSwapBank) -> [pora_
     match bank.active_biome {
         .AshenHighlands => bank.highlands_emitters.view_of()
         .SunkenMire => bank.mire_emitters.view_of()
+        .ObsidianCatacombs => bank.catacombs_emitters.view_of()
     }
 }
 
@@ -381,6 +439,7 @@ pub fn LocationSwapBank.active_cover_positions(bank: LocationSwapBank) -> [pora_
     match bank.active_biome {
         .AshenHighlands => bank.highlands_covers.view_of()
         .SunkenMire => bank.mire_covers.view_of()
+        .ObsidianCatacombs => bank.catacombs_covers.view_of()
     }
 }
 
@@ -388,6 +447,7 @@ pub fn LocationSwapBank.active_landmark_positions(bank: LocationSwapBank) -> [po
     match bank.active_biome {
         .AshenHighlands => bank.highlands_landmarks.view_of()
         .SunkenMire => bank.mire_landmarks.view_of()
+        .ObsidianCatacombs => bank.catacombs_landmarks.view_of()
     }
 }
 

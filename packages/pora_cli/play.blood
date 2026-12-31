@@ -23,13 +23,17 @@ pub struct PlaySessionConfig {
     pub weapon: str
     pub preset: str
     pub level_path: str
+    pub asset_pack: str
+    pub player_count: u8
     pub room_code: str
     pub lobby_url: str
     pub coop_script: str
     pub coop_ticks: u32
     pub capture_out: str
     pub stats_out: str
-    pub seed_override: u32
+    pub seed_override: u64
+    /// False draws without showing anything, to measure what a frame costs. Metal only.
+    pub present: bool
 }
 
 pub fn PlaySessionConfig.default_local() -> PlaySessionConfig {
@@ -44,13 +48,16 @@ pub fn PlaySessionConfig.default_local() -> PlaySessionConfig {
         weapon: "greatsword",
         preset: "ultra_aaa",
         level_path: "",
+        asset_pack: "",
+        player_count: 2u8,
         room_code: "",
         lobby_url: "",
         coop_script: "none",
         coop_ticks: 0u32,
         capture_out: "",
         stats_out: "",
-        seed_override: 0u32,
+        seed_override: 0u64,
+        present: true,
     }
 }
 
@@ -65,224 +72,52 @@ priv fn strip_prefix_ascii(s: str, prefix: str) -> Option<str> {
     tail_opt
 }
 
-/// Parses `pora play` positional arguments and all frozen Wave 6 cross-play & soak flags.
-pub fn parse_play_args(args: [str]) -> PlaySessionConfig {
-    let cfg = PlaySessionConfig.default_local()
-    let pos_idx: u64 = 0u64
-    let i: u64 = 0u64
-    while i < args.len() {
-        let tok = args[i]
-        if tok == "--room" && i + 1u64 < args.len() {
-            cfg.room_code = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--room=") is .Some(v) {
-            cfg.room_code = v
-            i += 1u64
-            continue
-        }
-        if tok == "--lobby" && i + 1u64 < args.len() {
-            cfg.lobby_url = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--lobby=") is .Some(v) {
-            cfg.lobby_url = v
-            i += 1u64
-            continue
-        }
-        if tok == "--coop-script" && i + 1u64 < args.len() {
-            cfg.coop_script = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--coop-script=") is .Some(v) {
-            cfg.coop_script = v
-            i += 1u64
-            continue
-        }
-        if tok == "--coop-ticks" && i + 1u64 < args.len() {
-            cfg.coop_ticks = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.coop_ticks.to_u64()).to_u32()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--coop-ticks=") is .Some(v) {
-            cfg.coop_ticks = ((try std.num.parse_u64(v)).ok() ?? cfg.coop_ticks.to_u64()).to_u32()
-            i += 1u64
-            continue
-        }
-        if tok == "--capture-out" && i + 1u64 < args.len() {
-            cfg.capture_out = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--capture-out=") is .Some(v) {
-            cfg.capture_out = v
-            i += 1u64
-            continue
-        }
-        if tok == "--stats-out" && i + 1u64 < args.len() {
-            cfg.stats_out = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--stats-out=") is .Some(v) {
-            cfg.stats_out = v
-            i += 1u64
-            continue
-        }
-        if tok == "--seed" && i + 1u64 < args.len() {
-            cfg.seed_override = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64).to_u32()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--seed=") is .Some(v) {
-            cfg.seed_override = ((try std.num.parse_u64(v)).ok() ?? 0u64).to_u32()
-            i += 1u64
-            continue
-        }
-        if tok == "--mode" && i + 1u64 < args.len() {
-            cfg.initial_mode = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--mode=") is .Some(v) {
-            cfg.initial_mode = v
-            i += 1u64
-            continue
-        }
-        if tok == "--backend" && i + 1u64 < args.len() {
-            cfg.backend = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--backend=") is .Some(v) {
-            cfg.backend = v
-            i += 1u64
-            continue
-        }
-        if (tok == "--biome" || tok == "--location") && i + 1u64 < args.len() {
-            cfg.biome = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--biome=") is .Some(v) {
-            cfg.biome = v
-            i += 1u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--location=") is .Some(v) {
-            cfg.biome = v
-            i += 1u64
-            continue
-        }
-        if tok == "--weapon" && i + 1u64 < args.len() {
-            cfg.weapon = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--weapon=") is .Some(v) {
-            cfg.weapon = v
-            i += 1u64
-            continue
-        }
-        if (tok == "--preset" || tok == "--quality") && i + 1u64 < args.len() {
-            cfg.preset = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--preset=") is .Some(v) {
-            cfg.preset = v
-            i += 1u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--quality=") is .Some(v) {
-            cfg.preset = v
-            i += 1u64
-            continue
-        }
-        if tok == "--level" && i + 1u64 < args.len() {
-            cfg.level_path = args[i + 1u64].clone()
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--level=") is .Some(v) {
-            cfg.level_path = v
-            i += 1u64
-            continue
-        }
-        if (tok == "--frames" || tok == "--max-frames") && i + 1u64 < args.len() {
-            cfg.max_frames = (try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.max_frames
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--frames=") is .Some(v) {
-            cfg.max_frames = (try std.num.parse_u64(v)).ok() ?? cfg.max_frames
-            i += 1u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--max-frames=") is .Some(v) {
-            cfg.max_frames = (try std.num.parse_u64(v)).ok() ?? cfg.max_frames
-            i += 1u64
-            continue
-        }
-        if tok == "--width" && i + 1u64 < args.len() {
-            cfg.width = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.width.to_u64()).to_u32()
-            cfg.has_explicit_size = true
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--width=") is .Some(v) {
-            cfg.width = ((try std.num.parse_u64(v)).ok() ?? cfg.width.to_u64()).to_u32()
-            cfg.has_explicit_size = true
-            i += 1u64
-            continue
-        }
-        if tok == "--height" && i + 1u64 < args.len() {
-            cfg.height = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? cfg.height.to_u64()).to_u32()
-            cfg.has_explicit_size = true
-            i += 2u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--height=") is .Some(v) {
-            cfg.height = ((try std.num.parse_u64(v)).ok() ?? cfg.height.to_u64()).to_u32()
-            cfg.has_explicit_size = true
-            i += 1u64
-            continue
-        }
-        if strip_prefix_ascii(tok, "--") is .None {
-            if pos_idx == 0u64 {
-                cfg.width = ((try std.num.parse_u64(tok)).ok() ?? 1280u64).to_u32()
-                cfg.has_explicit_size = true
-            } else if pos_idx == 1u64 {
-                cfg.height = ((try std.num.parse_u64(tok)).ok() ?? 720u64).to_u32()
-                cfg.has_explicit_size = true
-            } else if pos_idx == 2u64 {
-                cfg.max_frames = (try std.num.parse_u64(tok)).ok() ?? 0u64
-            } else if pos_idx == 3u64 {
-                cfg.initial_mode = tok.clone()
-            }
-            pos_idx += 1u64
-        }
-        i += 1u64
+priv const PLAY_OPTIONS: [str; 22] = [
+    "--room", "--lobby", "--coop-script", "--coop-ticks", "--capture-out", "--stats-out", "--seed", "--asset-pack",
+    "--players", "--mode", "--backend", "--biome", "--location", "--weapon", "--preset", "--quality", "--level",
+    "--frames", "--max-frames", "--width", "--height", "--present",
+]
+
+/// Parses `pora play [width] [height] [frames] [mode]` and its options. Anything unknown or malformed is an error.
+pub fn parse_play_args(args: [str]) -> PlaySessionConfig fails { pora_args.CliError } {
+    let a = pora_args.parse_cli_args("play", args, PLAY_OPTIONS, 4u64)?
+    let d = PlaySessionConfig.default_local()
+    let mode = a.text(3u64, "--mode", d.initial_mode)
+    if parse_diag_mode(mode) is .Err(e) { fail pora_args.CliError { message: "play: $e" } }
+    let shown = a.opt("--present", "--present") ?? "on"
+    if shown != "on" && shown != "off" { fail pora_args.CliError { message: "play: --present must be on or off, not '$shown'" } }
+    let room = a.opt("--room", "--room") ?? ""
+    let lobby = a.opt("--lobby", "--lobby") ?? ""
+    let frames_opt = if a.opt("--frames", "--frames").is_some() { "--frames" } else { "--max-frames" }
+    PlaySessionConfig {
+        width: a.count_in(0u64, "--width", d.width.to_u64(), 1u64, 16384u64)?.to_u32(),
+        height: a.count_in(1u64, "--height", d.height.to_u64(), 1u64, 16384u64)?.to_u32(),
+        has_explicit_size: a.arg(0u64, "--width").is_some() || a.arg(1u64, "--height").is_some(),
+        max_frames: a.count(2u64, frames_opt, d.max_frames)?,
+        initial_mode: mode,
+        backend: a.opt("--backend", "--backend") ?? d.backend.clone(),
+        biome: a.opt("--biome", "--location") ?? d.biome.clone(),
+        weapon: a.opt("--weapon", "--weapon") ?? d.weapon.clone(),
+        preset: a.opt("--preset", "--quality") ?? d.preset.clone(),
+        level_path: a.opt("--level", "--level") ?? "",
+        asset_pack: a.opt("--asset-pack", "--asset-pack") ?? "",
+        player_count: a.count_in(4u64, "--players", d.player_count.to_u64(), 1u64, 4u64)?.to_u8(),
+        lobby_url: if !room.trim().is_empty() && lobby.trim().is_empty() { "ws://127.0.0.1:8787" } else { lobby },
+        room_code: room,
+        coop_script: a.opt("--coop-script", "--coop-script") ?? d.coop_script.clone(),
+        coop_ticks: a.count_in(4u64, "--coop-ticks", d.coop_ticks.to_u64(), 0u64, 0xFFFF_FFFFu64)?.to_u32(),
+        capture_out: a.opt("--capture-out", "--capture-out") ?? "",
+        stats_out: a.opt("--stats-out", "--stats-out") ?? "",
+        seed_override: a.count(4u64, "--seed", 0u64)?,
+        present: shown == "on",
     }
-    if !cfg.room_code.trim().is_empty() && cfg.lobby_url.trim().is_empty() {
-        cfg.lobby_url = "ws://127.0.0.1:8787"
-    }
-    cfg
 }
 
-/// Parses `ws://<host>[:<port>][<path>]` into `(host, port, path)` for `pora_net_native.NativeWsClient`.
+/// Splits `ws://<host>[:<port>][<path>]` into `(host, port, path)`. It does not check the scheme:
+/// addresses from the user go through `resolve_lobby_url`.
 pub fn parse_ws_url(url: str) -> (str, u16, str) {
     let trimmed = url.trim()
-    let rest = if strip_prefix_ascii(trimmed, "ws://") is .Some(r) {
-        r
-    } else if strip_prefix_ascii(trimmed, "wss://") is .Some(r) {
-        r
-    } else {
-        trimmed
-    }
+    let rest = strip_prefix_ascii(trimmed, "ws://") ?? trimmed
     let rb: [u8] = rest
     let slash_idx = rb.len()
     for i in 0..rb.len() {
@@ -309,6 +144,10 @@ pub fn parse_ws_url(url: str) -> (str, u16, str) {
         8787u16
     }
     (host_clean, port_u16, path_str)
+}
+
+priv fn play_error_json(message: str) -> str {
+    "{\"ok\":false,\"error\":\"${pora_args.json_escape(message)}\"}"
 }
 
 priv fn replace_ws_opt(
@@ -374,15 +213,40 @@ priv fn send_coop_latest_pkt(
     peer: pora_rpg.ArpgRollbackPeer,
     mut buf: Vec<u8>,
     mut tx_count: u64,
+    epoch: u8,
 ) needs { pora_net_native.NativeSocket } {
     let pkt = peer.pack_latest_packet()
     let n = pora_net.encode_redundant_packet(pkt, peer.confirmed_tick, mut buf.slice_mut(0u64, buf.len()))
+    pora_net.stamp_match_epoch(mut buf.slice_mut(0u64, n.to_u64()), epoch)
     if n > 0u32 && ws.send_binary(buf.view_of()[0u64..n.to_u64()]) {
         tx_count += 1u64
     }
 }
 
-/// Deterministic headless Native Metal <-> Browser WebGPU Wave 9 Action-RPG live cross-play soak runner.
+priv fn send_join_room_v10(mut ws: pora_net_native.NativeWsClient, room_code: str, seed: u64, biome_id: u8) -> bool needs { pora_net_native.NativeSocket } {
+    let rb: [u8] = room_code
+    let jbuf = [0u8; 160]
+    let jlen = pora_net.ws_build_join_room_json(rb, seed, biome_id, mut jbuf)
+    if jlen == 0u32 { return false }
+    let txt_opt: Option<str> = try std.text.from_utf8_slice(jbuf[0u64..jlen.to_u64()])
+    match txt_opt {
+        .Some(txt) => ws.send_text(txt)
+        .None => false
+    }
+}
+
+priv fn send_start_match_v10(mut ws: pora_net_native.NativeWsClient, seed: u64, biome_id: u8) -> bool needs { pora_net_native.NativeSocket } {
+    let jbuf = [0u8; 128]
+    let jlen = pora_net.ws_build_start_match_json(seed, biome_id, mut jbuf)
+    if jlen == 0u32 { return false }
+    let txt_opt: Option<str> = try std.text.from_utf8_slice(jbuf[0u64..jlen.to_u64()])
+    match txt_opt {
+        .Some(txt) => ws.send_text(txt)
+        .None => false
+    }
+}
+
+/// Deterministic headless Native Metal <-> Browser WebGPU Wave 10 Action-RPG live cross-play soak runner.
 /// Drives `pora_rpg.ArpgRollbackPeer` + `CoopArpgState` over real RFC-6455 `NativeWsClient` 8-tick
 /// redundant packets, pings, tail-loss ack-guided recovery, and `ChecksumAuditPacket.from_raw` /
 /// `LobbySession.verify_raw_checksum` zero-desync audits, then renders via `g.extract_coop_arpg_frame`.
@@ -398,26 +262,27 @@ priv fn run_coop_soak_headless(
             return err_j
         }
     }
-    let init_biome = match parse_biome_any(cfg.biome) {
-        .Some(b) => b
+    let init_loc_id = match parse_location_any(cfg.biome) {
+        .Some(id) => id
         .None => {
-            let err_j = "{\"ok\":false,\"error\":\"unknown --location/--biome: ${json_escape(cfg.biome)} (expected ashen_highlands|sunken_mire)\"}"
+            let err_j = "{\"ok\":false,\"error\":\"unknown --location/--biome: ${pora_args.json_escape(cfg.biome)} (expected ashen_highlands|sunken_mire|obsidian_catacombs)\"}"
             write_stats_file_if_requested(cfg.stats_out, err_j)
             return err_j
         }
     }
+    let init_biome = location_to_biome_kind(init_loc_id)
     let init_weapon = match parse_weapon_any(cfg.weapon) {
         .Some(wk) => wk
         .None => {
-            let err_j = "{\"ok\":false,\"error\":\"unknown --weapon: ${json_escape(cfg.weapon)}\"}"
+            let err_j = "{\"ok\":false,\"error\":\"unknown --weapon: ${pora_args.json_escape(cfg.weapon)}\"}"
             write_stats_file_if_requested(cfg.stats_out, err_j)
             return err_j
         }
     }
-    let init_loc_id = init_biome.to_u32()
+    let target_players: u8 = std.num.clamp(cfg.player_count.to_u64(), 1u64, 4u64).to_u8()
     let room_canon = room_val.to_str()
     let lobby_s = if cfg.lobby_url.trim().is_empty() { "ws://127.0.0.1:8787/ws" } else { cfg.lobby_url.trim() }
-    let initial_seed: u32 = if cfg.seed_override > 0u32 { cfg.seed_override } else { (room_val.seed() & 0xFFFF_FFFFu64).to_u32() }
+    let initial_seed: u64 = if cfg.seed_override > 0u64 { pora_net.room_seed_u32(cfg.seed_override) } else { room_val.seed() }
     let target_ticks: u32 = if cfg.coop_ticks > 0u32 { cfg.coop_ticks } else { 300u32 }
     let parsed_script = pora_net.CoopScriptKind.from_name(cfg.coop_script)
     let script_kind = if parsed_script == .None { pora_net.CoopScriptKind.SoakV1 } else { parsed_script }
@@ -426,7 +291,22 @@ priv fn run_coop_soak_headless(
     let height = if !cfg.has_explicit_size && !capture_out.is_empty() { 1080u32 } else if cfg.height > 0u32 { cfg.height } else { 1080u32 }
     let mode = parse_diag_mode_any(cfg.initial_mode)
 
-    let (ws_host, ws_port, ws_path) = parse_ws_url(lobby_s)
+    let pack_bytes = match move read_asset_pack(cfg.asset_pack) {
+        .Ok(b) => move b
+        .Err(e) => {
+            let err_j = play_error_json(e)
+            write_stats_file_if_requested(cfg.stats_out, err_j)
+            return err_j
+        }
+    }
+    let (ws_host, ws_port, ws_path) = match resolve_lobby_url(lobby_s) {
+        .Ok(parts) => parts
+        .Err(e) => {
+            let err_j = play_error_json(e)
+            write_stats_file_if_requested(cfg.stats_out, err_j)
+            return err_j
+        }
+    }
     let ws_res = try pora_net_native.NativeWsClient.connect(
         ws_host,
         ws_port,
@@ -437,29 +317,31 @@ priv fn run_coop_soak_headless(
     let ws = match move ws_res {
         .Ok(c) => move c
         .Err(e) => {
-            let err_j = "{\"ok\":false,\"error\":\"failed to connect to lobby ${json_escape(lobby_s)}: ${json_escape(e.message)}\"}"
+            let err_j = "{\"ok\":false,\"error\":\"failed to connect to lobby ${pora_args.json_escape(lobby_s)}: ${pora_args.json_escape(e.message)}\"}"
             write_stats_file_if_requested(cfg.stats_out, err_j)
             return err_j
         }
     }
     defer ws.close()
 
-    if !ws.join_room(room_canon, initial_seed) {
+    if !send_join_room_v10(mut ws, room_canon, initial_seed, init_loc_id.to_u8()) {
         let err_j = "{\"ok\":false,\"error\":\"failed to send join_room for $room_canon\"}"
         write_stats_file_if_requested(cfg.stats_out, err_j)
         return err_j
     }
 
     let ws_tx_buf = Vec.filled<u8>(256u64, 0u8)
-    let ws_rx_buf = Vec.filled<u8>(2048u64, 0u8)
+    let ws_rx_buf = Vec.filled<u8>(pora_net.WS_MAX_FRAME_PAYLOAD, 0u8)
     let local_slot: u8 = 0u8
-    let match_seed: u32 = initial_seed
+    let match_seed: u64 = initial_seed
+    let match_biome: u32 = init_loc_id
+    let match_epoch: u8 = 0u8
     let peers_in_room: u8 = 1u8
     let sent_start_match = false
     let match_started = false
     let disconnects: u32 = 0u32
 
-    // 1. Wait for room_joined + peer_joined -> start_match handshake
+    // 1. Wait for room_joined + peer_joined -> start_match handshake (64-bit seed + biome, 1..4 players)
     let handshake_start_ms = pora_net_native.monotonic_now_ms()
     while !match_started {
         let now_ms = pora_net_native.monotonic_now_ms()
@@ -468,26 +350,29 @@ priv fn run_coop_soak_headless(
             write_stats_file_if_requested(cfg.stats_out, err_j)
             return err_j
         }
-        match ws.poll_frame(50u32, mut ws_rx_buf.slice_mut(0u64, 2048u64)) {
+        match ws.poll_frame(50u32, mut ws_rx_buf.slice_mut(0u64, pora_net.WS_MAX_FRAME_PAYLOAD)) {
             .Text { len } => {
                 let le = pora_net.ws_parse_lobby_event(ws_rx_buf.view_of()[0u64..len.to_u64()])
                 if le.kind == .RoomJoined {
                     local_slot = le.slot
-                    if le.seed > 0u32 { match_seed = le.seed }
+                    if le.seed > 0u64 { match_seed = le.seed }
+                    if le.biome <= 2u8 { match_biome = le.biome.to_u32() }
                     peers_in_room = le.peers
-                    if local_slot == 0u8 && peers_in_room >= 2u8 && !sent_start_match {
-                        let _ = ws.start_match(match_seed)
+                    if local_slot == 0u8 && peers_in_room >= target_players && !sent_start_match {
+                        let _ = send_start_match_v10(mut ws, match_seed, match_biome.to_u8())
                         sent_start_match = true
                     }
                 } else if le.kind == .PeerJoined {
                     peers_in_room = le.peers
-                    if local_slot == 0u8 && peers_in_room >= 2u8 && !sent_start_match {
-                        let _ = ws.start_match(match_seed)
+                    if local_slot == 0u8 && peers_in_room >= target_players && !sent_start_match {
+                        let _ = send_start_match_v10(mut ws, match_seed, match_biome.to_u8())
                         sent_start_match = true
                     }
                 } else if le.kind == .StartMatch {
-                    if le.seed > 0u32 { match_seed = le.seed }
-                    peers_in_room = if le.peers >= 2u8 { le.peers } else { 2u8 }
+                    match_epoch = le.epoch
+                    if le.seed > 0u64 { match_seed = le.seed }
+                    if le.biome <= 2u8 { match_biome = le.biome.to_u32() }
+                    peers_in_room = std.num.clamp(le.peers.to_u64(), 1u64, 4u64).to_u8()
                     match_started = true
                 } else if le.kind == .Error {
                     let err_j = "{\"ok\":false,\"error\":\"lobby server returned error for room $room_canon\"}"
@@ -505,16 +390,18 @@ priv fn run_coop_soak_headless(
         }
     }
 
-    // 2. Initialize deterministic Wave 9 `ArpgRollbackPeer` + `LobbySession` matching browser `pora_web_coop_*`
-    let sim_seed64 = if match_seed == 0u32 { 2026u64 } else { match_seed.to_u64() }
-    let net_peer = pora_rpg.ArpgRollbackPeer.new_seeded(local_slot, 2u8, sim_seed64, init_loc_id)
+    // 2. Initialize deterministic Wave 10 `ArpgRollbackPeer` (1..4 players, 64-bit seed + biome)
+    let sim_seed64 = if match_seed == 0u64 { 2026u64 } else { match_seed }
+    let active_pc: u8 = std.num.clamp(std.num.max(peers_in_room, target_players).to_u64(), 1u64, 4u64).to_u8()
+    let net_peer = pora_rpg.ArpgRollbackPeer.new_seeded(local_slot, active_pc, sim_seed64, match_biome)
     let net_lobby = if local_slot == 0u8 {
         pora_net.LobbySession.new_host(room_val, .WebSocketRelay)
     } else {
         pora_net.LobbySession.new_joiner(room_val, local_slot, .WebSocketRelay)
     }
     net_lobby.room_seed = sim_seed64
-    net_lobby.connected_peers = 2u32
+    net_lobby.room_biome = match_biome.to_u8()
+    net_lobby.connected_peers = active_pc.to_u32()
     net_lobby.phase = .Connected
 
     let tx_packets: u64 = 0u64
@@ -539,17 +426,18 @@ priv fn run_coop_soak_headless(
         let wait_ms: u32 = if accum_s >= dt_fixed { 0u32 } else { 4u32 }
         for rx_i in 0..32u32 {
             let poll_tmo = if rx_i == 0u32 { wait_ms } else { 0u32 }
-            match ws.poll_frame(poll_tmo, mut ws_rx_buf.slice_mut(0u64, 2048u64)) {
+            match ws.poll_frame(poll_tmo, mut ws_rx_buf.slice_mut(0u64, pora_net.WS_MAX_FRAME_PAYLOAD)) {
                 .Binary { len } => {
                     rx_packets += 1u64
                     if len == 0u32 { continue }
                     let slice = ws_rx_buf.view_of()[0u64..len.to_u64()]
                     let msg_type = slice[0]
+                    if !pora_net.is_current_match(slice, match_epoch) { continue }
                     if msg_type == pora_net.WIRE_MSG_INPUT_BUNDLE {
                         if pora_net.decode_redundant_packet(slice) is .Some((rpkt, rack)) {
                             net_peer.receive_remote_packet_with_ack(rpkt, rack)
                             if rack < net_peer.current_tick && net_peer.confirmed_tick >= net_peer.current_tick {
-                                send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets)
+                                send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets, match_epoch)
                             }
                         }
                     } else if msg_type == pora_net.WIRE_MSG_PING {
@@ -565,18 +453,14 @@ priv fn run_coop_soak_headless(
                             let _ = net_lobby.on_pong(pong, now_ms_u32, net_peer.current_tick)
                         }
                     } else if msg_type == pora_net.WIRE_MSG_CHECKSUM_AUDIT {
-                        if pora_net.decode_checksum_audit(slice) is .Some(audit) {
-                            let cf_s = match net_peer.state_at_tick(audit.tick) {
-                                .Some(st) => st
-                                .None => net_peer.confirmed_state()
+                        if pora_net.decode_checksum_audit(slice) is .Some((sender, audit)) {
+                            if net_peer.audit_state_for(sender, audit.tick) is .Some(st) {
+                                let _ = net_lobby.verify_raw_checksum(
+                                    st.tick, st.checksum_u64(),
+                                    st.heroes[0].x, st.heroes[0].z, st.heroes[1].x, st.heroes[1].z,
+                                    st.total_kills, audit,
+                                )
                             }
-                            let cf_score = cf_s.total_kills * 100u32 + cf_s.heroes[0].xp
-                            let _ = net_lobby.verify_raw_checksum(
-                                cf_s.tick, cf_s.checksum_u64(),
-                                cf_s.heroes[0].x, cf_s.heroes[0].z,
-                                cf_s.heroes[1].x, cf_s.heroes[1].z,
-                                cf_score, audit,
-                            )
                         }
                     } else if msg_type == pora_net.WIRE_MSG_HELLO {
                         if pora_net.decode_hello(slice) is .Some(h) {
@@ -614,7 +498,7 @@ priv fn run_coop_soak_headless(
         let now_ns = std.perf.now_ns()
         let wall_dt = std.f32.clamp(((now_ns - last_ns).to_f64() / 1_000_000_000.0f64).to_f32(), 0.0f32, 0.05f32)
         last_ns = now_ns
-        let pace = std.f32.clamp(net_lobby.pacer.clock_rate_scale, 0.98f32, 1.02f32)
+        let pace = net_lobby.pacer.clock_rate_scale
         accum_s = accum_s + wall_dt * pace
 
         let substeps: u32 = 0u32
@@ -623,18 +507,19 @@ priv fn run_coop_soak_headless(
             substeps += 1u32
             if net_peer.current_tick < target_ticks {
                 if !net_peer.can_predict() {
-                    send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets)
+                    send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets, match_epoch)
                     break
                 }
                 let inp = pora_net.coop_script_input(script_kind, local_slot, net_peer.current_tick)
                 let pkt = net_peer.advance_local_tick(inp)
                 let n = pora_net.encode_redundant_packet(pkt, net_peer.confirmed_tick, mut ws_tx_buf.slice_mut(0u64, 256u64))
+                pora_net.stamp_match_epoch(mut ws_tx_buf.slice_mut(0u64, n.to_u64()), match_epoch)
                 if n > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..n.to_u64()]) {
                     tx_packets += 1u64
                 }
             } else if net_peer.confirmed_tick < target_ticks || net_peer.min_remote_ack_tick() < target_ticks {
                 if (tail_ticks % 3u32) == 0u32 {
-                    send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets)
+                    send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets, match_epoch)
                 }
                 tail_ticks += 1u32
             }
@@ -653,7 +538,8 @@ priv fn run_coop_soak_headless(
         if net_peer.confirmed_tick >= last_audit_tick + 30u32 {
             last_audit_tick = net_peer.confirmed_tick
             let audit = net_peer.checksum_audit_packet()
-            let an = pora_net.encode_checksum_audit(audit, mut ws_tx_buf.slice_mut(0u64, 256u64))
+            let an = pora_net.encode_checksum_audit(audit, net_peer.local_player, mut ws_tx_buf.slice_mut(0u64, 256u64))
+            pora_net.stamp_match_epoch(mut ws_tx_buf.slice_mut(0u64, an.to_u64()), match_epoch)
             if an > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..an.to_u64()]) {
                 tx_packets += 1u64
             }
@@ -663,7 +549,7 @@ priv fn run_coop_soak_headless(
             if !final_audit_sent {
                 final_audit_sent = true
                 local_converged_ms = now_ms2
-                send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets)
+                send_coop_latest_pkt(mut ws, net_peer, mut ws_tx_buf, mut tx_packets, match_epoch)
                 let final_s = match net_peer.state_at_tick(target_ticks) {
                     .Some(fs) => fs
                     .None => net_peer.confirmed_state()
@@ -675,7 +561,8 @@ priv fn run_coop_soak_headless(
                     final_s.heroes[1].x, final_s.heroes[1].z,
                     final_score, final_s.boss_kills,
                 )
-                let an = pora_net.encode_checksum_audit(audit, mut ws_tx_buf.slice_mut(0u64, 256u64))
+                let an = pora_net.encode_checksum_audit(audit, net_peer.local_player, mut ws_tx_buf.slice_mut(0u64, 256u64))
+                pora_net.stamp_match_epoch(mut ws_tx_buf.slice_mut(0u64, an.to_u64()), match_epoch)
                 if an > 0u32 && ws.send_binary(ws_tx_buf.view_of()[0u64..an.to_u64()]) {
                     tx_packets += 1u64
                 }
@@ -698,7 +585,7 @@ priv fn run_coop_soak_headless(
     let cs_hi = ((cs >> 32u64) & 0xFFFF_FFFFu64).to_u32()
     let cs_hex = format_hex_u64(cs)
     let coop_score = frozen_state.total_kills * 100u32 + frozen_state.heroes[0].xp
-    let arpg_enemies = count_active_arpg_enemies(frozen_state)
+    let arpg_enemies = pora_rpg.count_active_enemies(frozen_state)
     let loc_s = location_canonical_name(frozen_state.active_biome)
     let wk_s = weapon_canonical_name(frozen_state.heroes[0].weapon_kind())
 
@@ -706,6 +593,7 @@ priv fn run_coop_soak_headless(
     let render_ok = true
     let render_err = ""
     let inst_count: u64 = 0u64
+    let mesh_count: u32 = 0u32
     let light_count: u64 = 0u64
     let foot_ik_err: f32 = 0.0f32
     let world_ppak_hits: u64 = 0u64
@@ -713,7 +601,14 @@ priv fn run_coop_soak_headless(
 
     if !capture_out.is_empty() {
         let _ = ensure_parent_dir(capture_out)
-        let g = pora_game_survivors.ArenaGame.new_for_biome(init_biome, sim_seed64, 0u32)
+        let g = pora_game_survivors.ArenaGame.new_for_biome(init_biome, sim_seed64)
+        let pack_err = load_asset_pack_into(mut g, cfg.asset_pack, pack_bytes.view_of())
+        if pack_err != "" {
+            let err_j = play_error_json(pack_err)
+            write_stats_file_if_requested(cfg.stats_out, err_j)
+            return err_j
+        }
+        mesh_count = g.catalog.pool.mesh_count()
         g.set_weapon_zero_alloc(init_weapon)
         let dyn_tick: u32 = 0u32
         g.step_dynamic_meshes_to_tick(frozen_state.tick, mut dyn_tick, 0u32)
@@ -723,6 +618,7 @@ priv fn run_coop_soak_headless(
         foot_ik_err = g.last_foot_ik_err_m
         world_ppak_hits = g.world_bank.highlands.ppak_live_hits + g.world_bank.mire.ppak_live_hits
 
+        pora_metal.set_world_seed(frozen_state.world_seed)
         let _ = upload_coop_gpu_assets_metal(g, g.combat_vfx.emitters.view_of(), g.active_bone_palettes(), g.active_sdf_occluders())
         match try pora_metal.render_frame_png(
             g.uniforms,
@@ -741,9 +637,9 @@ priv fn run_coop_soak_headless(
     }
 
     let converged = net_peer.confirmed_tick >= target_ticks && disconnects == 0u32 && net_lobby.desync_count == 0u32 && render_ok
-    let final_nb = if render_stats.nb_svt_vram_kb > 0u32 { render_stats.nb_svt_vram_kb } else { 513u32 }
-    let final_blas = if render_stats.rt_blas_count > 0u32 { render_stats.rt_blas_count } else { pora_rhi.W9_MESH_ASSET_COUNT }
-    let json = "{\"ok\":${if converged { "true" } else { "false" }},\"backend\":\"metal\",\"gpu\":\"${json_escape(dev_name)}\",\"location\":\"$loc_s\",\"weapon\":\"$wk_s\",\"foot_ik_err_m\":$foot_ik_err,\"world_ppak_hits\":$world_ppak_hits,\"arpg_level\":${frozen_state.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mode\":\"${diag_mode_canonical_name(mode)}\",\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"slot\":$local_slot,\"seed\":$match_seed,\"coop_script\":\"${script_kind.to_name()}\",\"coop_ticks\":$target_ticks,\"tick\":${frozen_state.tick},\"local_tick\":${net_peer.current_tick},\"confirmed_tick\":${net_peer.confirmed_tick},\"remote_ack_tick\":${net_peer.min_remote_ack_tick()},\"checksum\":\"$cs_hex\",\"checksum_hex\":\"$cs_hex\",\"checksum_lo\":$cs_lo,\"checksum_hi\":$cs_hi,\"rollbacks\":${net_peer.rollbacks_executed},\"max_rollback_depth\":${net_peer.max_rollback_depth},\"tx_packets\":$tx_packets,\"rx_packets\":$rx_packets,\"net_tx_packets\":$tx_packets,\"net_rx_packets\":$rx_packets,\"rtt_ms\":${net_lobby.pacer.ewma_rtt_ms},\"jitter_ms\":${net_lobby.pacer.jitter_ms},\"verified_audits\":${net_lobby.verified_audits},\"desync_count\":${net_lobby.desync_count},\"disconnects\":$disconnects,\"coop_score\":$coop_score,\"coop_kills\":${frozen_state.total_kills},\"instances\":$inst_count,\"lights\":$light_count,\"capture_out\":\"${json_escape(capture_out)}\",\"width\":$width,\"height\":$height,\"avg_gpu_us\":${render_stats.gpu_time_us},\"gpu_time_us\":${render_stats.gpu_time_us},\"render_flags\":${render_stats.render_flags},\"rt_mode\":${render_stats.rt_mode},\"rt_blas_count\":$final_blas,\"rt_tlas_instances\":${render_stats.rt_tlas_instances},\"pass_rt_us\":${render_stats.pass_rt_us},\"pass_nanite_sw_us\":${render_stats.pass_nanite_sw_us},\"pass_nanite_hw_us\":${render_stats.pass_nanite_hw_us},\"pass_tsr_us\":${render_stats.pass_tsr_us},\"nanite_sw_clusters\":${render_stats.nanite_sw_clusters},\"nanite_hw_clusters\":${render_stats.nanite_hw_clusters},\"nanite_tris_drawn\":${render_stats.nanite_tris_drawn},\"nb_svt_vram_kb\":$final_nb,\"mt_worker_threads\":${render_stats.mt_worker_threads},\"error\":\"${json_escape(render_err)}\"}"
+    let final_nb = render_stats.nb_svt_vram_kb
+    let final_blas = render_stats.rt_blas_count
+    let json = "{\"ok\":${if converged { "true" } else { "false" }},\"backend\":\"metal\",\"gpu\":\"${pora_args.json_escape(dev_name)}\",\"location\":\"$loc_s\",\"weapon\":\"$wk_s\",\"foot_ik_err_m\":$foot_ik_err,\"world_ppak_hits\":$world_ppak_hits,\"arpg_level\":${frozen_state.heroes[0].level},\"arpg_enemies\":$arpg_enemies,\"mode\":\"${diag_mode_canonical_name(mode)}\",\"room_code\":\"${pora_args.json_escape(room_canon)}\",\"lobby_url\":\"${pora_args.json_escape(lobby_s)}\",\"slot\":$local_slot,\"player_count\":$active_pc,\"biome\":$match_biome,\"seed\":$sim_seed64,\"asset_pack\":\"${pora_args.json_escape(cfg.asset_pack)}\",\"coop_script\":\"${script_kind.to_name()}\",\"coop_ticks\":$target_ticks,\"tick\":${frozen_state.tick},\"local_tick\":${net_peer.current_tick},\"confirmed_tick\":${net_peer.confirmed_tick},\"remote_ack_tick\":${net_peer.min_remote_ack_tick()},\"checksum\":\"$cs_hex\",\"checksum_hex\":\"$cs_hex\",\"checksum_lo\":$cs_lo,\"checksum_hi\":$cs_hi,\"rollbacks\":${net_peer.rollbacks_executed},\"max_rollback_depth\":${net_peer.max_rollback_depth},\"tx_packets\":$tx_packets,\"rx_packets\":$rx_packets,\"net_tx_packets\":$tx_packets,\"net_rx_packets\":$rx_packets,\"rtt_ms\":${net_lobby.pacer.ewma_rtt_ms},\"jitter_ms\":${net_lobby.pacer.jitter_ms},\"verified_audits\":${net_lobby.verified_audits},\"desync_count\":${net_lobby.desync_count},\"disconnects\":$disconnects,\"coop_score\":$coop_score,\"coop_kills\":${frozen_state.total_kills},\"instances\":$inst_count,\"lights\":$light_count,\"pcg_instances_emitted\":${render_stats.pcg_instances_emitted},\"capture_out\":\"${pora_args.json_escape(capture_out)}\",\"width\":$width,\"height\":$height,\"avg_gpu_us\":${render_stats.gpu_time_us},\"gpu_time_us\":${render_stats.gpu_time_us},\"render_flags\":${render_stats.render_flags},\"rt_mode\":${render_stats.rt_mode},\"mesh_count\":$mesh_count,\"rt_blas_count\":$final_blas,\"rt_tlas_instances\":${render_stats.rt_tlas_instances},\"pass_rt_us\":${render_stats.pass_rt_us},\"pass_nanite_sw_us\":${render_stats.pass_nanite_sw_us},\"pass_nanite_hw_us\":${render_stats.pass_nanite_hw_us},\"pass_tsr_us\":${render_stats.pass_tsr_us},\"nanite_sw_clusters\":${render_stats.nanite_sw_clusters},\"nanite_hw_clusters\":${render_stats.nanite_hw_clusters},\"nanite_tris_drawn\":${render_stats.nanite_tris_drawn},\"nb_svt_vram_kb\":$final_nb,\"mt_worker_threads\":${render_stats.mt_worker_threads},\"error\":\"${pora_args.json_escape(render_err)}\"}"
     write_stats_file_if_requested(cfg.stats_out, json)
     json
 }
@@ -798,8 +694,10 @@ priv fn open_native_play_window(
     height: u32,
     title: str,
     activate: bool,
+    present: bool,
 ) -> Result<NativePlayWindow, str> needs { pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12 } {
     let b = backend_req.trim()
+    if !present && (b == "vulkan" || b == "dx12") { return .Err("--present off works on Metal only") }
     if b == "vulkan" {
         match try pora_vulkan.VulkanWindow.open(width, height, title, activate) {
             .Ok(vw) => {
@@ -836,7 +734,7 @@ priv fn open_native_play_window(
     }
 
     // "auto" or "metal": macOS Metal -> Linux Vulkan (Wayland/X11/Headless) -> Windows DX12 (Win32 VRR/Headless)
-    match try pora_metal.MetalWindow.open(width, height, title, activate) {
+    match try pora_metal.MetalWindow.open(width, height, title, activate, if present { .Shown } else { .DrawnOnly }) {
         .Ok(mw) => .Ok(NativePlayWindow {
             backend_id: 1u8,
             metal: .Some(move mw),
@@ -847,7 +745,7 @@ priv fn open_native_play_window(
             gpu_name: pora_metal.gpu_device_name(),
         })
         .Err(m_err) => {
-            if b == "metal" {
+            if b == "metal" || !present {
                 return .Err("metal window open failed: $m_err")
             }
             match try pora_vulkan.VulkanWindow.open(width, height, title, activate) {
@@ -1034,25 +932,25 @@ pub fn run_play_with_config(
     let height = cfg.height
     let max_frames = cfg.max_frames
     let initial_mode = parse_diag_mode_any(cfg.initial_mode)
-    let active_biome = match parse_biome_any(cfg.biome) {
-        .Some(b) => b
-        .None => return "{\"ok\":false,\"error\":\"unknown --location/--biome: ${json_escape(cfg.biome)} (expected ashen_highlands|sunken_mire)\"}"
+    let init_loc_id = match parse_location_any(cfg.biome) {
+        .Some(id) => id
+        .None => return "{\"ok\":false,\"error\":\"unknown --location/--biome: ${pora_args.json_escape(cfg.biome)} (expected ashen_highlands|sunken_mire|obsidian_catacombs)\"}"
     }
+    let active_biome = location_to_biome_kind(init_loc_id)
     let init_weapon = match parse_weapon_any(cfg.weapon) {
         .Some(wk) => wk
-        .None => return "{\"ok\":false,\"error\":\"unknown --weapon: ${json_escape(cfg.weapon)} (expected greatsword|daggers|staff|hammer)\"}"
+        .None => return "{\"ok\":false,\"error\":\"unknown --weapon: ${pora_args.json_escape(cfg.weapon)} (expected greatsword|daggers|staff|hammer)\"}"
     }
-    let init_loc_id = active_biome.to_u32()
-    let active_quality = match parse_quality_preset_any(cfg.preset) {
+    let active_quality = match pora_scene.parse_quality_preset_any(cfg.preset) {
         .Some(q) => q
-        .None => return "{\"ok\":false,\"error\":\"unknown --preset/--quality: ${json_escape(cfg.preset)} (expected ultra|competitive)\"}"
+        .None => return "{\"ok\":false,\"error\":\"unknown --preset/--quality: ${pora_args.json_escape(cfg.preset)} (expected ultra|competitive)\"}"
     }
     let play_spec = pora_scene.LevelSpec.default_for_biome(active_biome, 2026u64)
     let play_mut_cfg = pora_scene.default_mutation_for_biome(active_biome)
     let use_custom_level = false
     if !cfg.level_path.trim().is_empty() {
         match load_level_spec_from_file(cfg.level_path) {
-            .Err(err) => return "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+            .Err(err) => return "{\"ok\":false,\"error\":\"${pora_args.json_escape(err)}\"}"
             .Ok(pl) => {
                 play_spec = pl.spec
                 active_biome = play_spec.biome
@@ -1064,54 +962,53 @@ pub fn run_play_with_config(
         }
     }
 
-    // Interactive cross-play native hook (`--room XXXX-XXXX --lobby ws://127.0.0.1:8787`)
-    let room_val = pora_net.RoomCode.generate(2026u64)
-    let room_canon = ""
-    let lobby_s = cfg.lobby_url.trim()
-    let sim_seed = 2026u64
-    if mp_enabled {
-        match pora_net.RoomCode.parse(room_trimmed) {
-            .None => return "{\"ok\":false,\"error\":\"invalid --room code (expected XXXX-XXXX)\"}"
-            .Some(rc) => {
-                room_val = rc
-                room_canon = rc.to_str()
-                sim_seed = if cfg.seed_override > 0u32 { cfg.seed_override.to_u64() } else { rc.seed() }
-                if lobby_s.is_empty() { lobby_s = "ws://127.0.0.1:8787" }
-            }
-        }
-    }
-    let net_lobby = pora_net.LobbySession.new_joiner(room_val, 1u8, .WebSocketRelay)
-    let net_peer = pora_rpg.ArpgRollbackPeer.new_seeded(if mp_enabled { 1u8 } else { 0u8 }, if mp_enabled { 2u8 } else { 1u8 }, sim_seed, init_loc_id)
-    let net_hello = if mp_enabled { net_lobby.make_hello(0x504F_5241u32) } else { net_lobby.make_hello(0u32) }
-    let net_hello_len = if mp_enabled {
-        let tmp_w = [0u8; 64]
-        pora_net.encode_hello(net_hello, mut tmp_w)
-    } else {
-        0u32
+    let pack_bytes = match move read_asset_pack(cfg.asset_pack) {
+        .Ok(b) => move b
+        .Err(e) => return play_error_json(e)
     }
 
-    let ws_opt: Option<pora_net_native.NativeWsClient> = if mp_enabled {
-        let (ws_host, ws_port, ws_path) = parse_ws_url(lobby_s)
-        match try pora_net_native.NativeWsClient.connect(ws_host, ws_port, ws_path, sim_seed ^ 0x504F_5241u64, 500u32) {
-            .Ok(ws) => {
-                let _ = ws.join_room(room_canon, sim_seed.to_u32())
-                .Some(move ws)
-            }
-            .Err(_) => .None
+    // Online co-op: the lobby decides this player's slot and the room's seed and location
+    if mp_enabled && use_custom_level { return play_error_json("--level cannot be combined with --room: all players must share the room's world") }
+    let room_val = if mp_enabled {
+        match pora_net.RoomCode.parse(room_trimmed) {
+            .Some(rc) => rc
+            .None => return play_error_json("invalid --room code (expected XXXX-XXXX)")
         }
     } else {
-        .None
+        pora_net.RoomCode.generate(2026u64)
     }
+    let lobby_s = cfg.lobby_url.trim()
+    if mp_enabled && lobby_s.is_empty() { lobby_s = "ws://127.0.0.1:8787" }
+    let sim_seed = if cfg.seed_override > 0u64 { cfg.seed_override } else if mp_enabled { room_val.seed() } else { 2026u64 }
+    let coop = CoopPlay.new(room_val, sim_seed, init_loc_id, cfg.player_count)
+    let ws_opt: Option<pora_net_native.NativeWsClient> = .None
     defer {
         if move ws_opt is .Some(ws) { ws.close() }
     }
-    let net_connected = ws_opt is .Some(_)
-    let net_tx_packets: u64 = 0u64
-    let net_rx_packets: u64 = 0u64
-    let ws_pkt_buf = Vec.filled<u8>(256u64, 0u8)
-    let ws_rx_buf = Vec.filled<u8>(1024u64, 0u8)
+    if mp_enabled {
+        let (ws_host, ws_port, ws_path) = match resolve_lobby_url(lobby_s) {
+            .Ok(parts) => parts
+            .Err(e) => return play_error_json(e)
+        }
+        match move (try pora_net_native.NativeWsClient.connect(ws_host, ws_port, ws_path, coop.seed ^ 0x504F_5241u64, 4000u32)) {
+            .Ok(ws) => {
+                let joined = coop.join(mut ws, 5000u64)
+                replace_ws_opt(mut ws_opt, move .Some(move ws))
+                if joined is .Err(e) { return play_error_json(e) }
+            }
+            .Err(e) => return play_error_json("failed to connect to lobby $lobby_s: ${e.message}")
+        }
+        sim_seed = coop.seed
+        active_biome = pora_scene.BiomeKind.from_u32(coop.biome)
+        play_spec = pora_scene.LevelSpec.default_for_biome(active_biome, sim_seed)
+        play_mut_cfg = pora_scene.default_mutation_for_biome(active_biome)
+    }
+    let room_canon = if mp_enabled { room_val.to_str() } else { "" }
 
-    let g = pora_game_survivors.ArenaGame.new_for_biome(active_biome, sim_seed, if use_custom_level { play_spec.initial_enemies } else { 260u32 })
+    let g = pora_game_survivors.ArenaGame.new_for_biome(active_biome, sim_seed)
+    g.start_level(play_spec)
+    let pack_err = load_asset_pack_into(mut g, cfg.asset_pack, pack_bytes.view_of())
+    if pack_err != "" { return play_error_json(pack_err) }
     g.set_weapon_zero_alloc(init_weapon)
     g.set_quality_preset(active_quality)
     if use_custom_level {
@@ -1123,14 +1020,14 @@ pub fn run_play_with_config(
     } else {
         "Pora Engine — ${active_biome.display_name()} (${active_quality.name()}) [WASD Move | LMB/RMB | 1-4 Skills | R Reload | Esc Quit]"
     }
-    let win_res = open_native_play_window(cfg.backend, width, height, title, activate)
+    let win_res = open_native_play_window(cfg.backend, width, height, title, activate, cfg.present)
     match move win_res {
-        .Err(err) => "{\"ok\":false,\"error\":\"${json_escape(err)}\"}"
+        .Err(err) => "{\"ok\":false,\"error\":\"${pora_args.json_escape(err)}\"}"
         .Ok(win) => {
             defer NativePlayWindow.close(move win)
             let rt = match move (try pora_jobs.JobRuntime.acquire_default()) {
                 .Ok(r) => move r
-                .Err(je) => return "{\"ok\":false,\"error\":\"${json_escape(je.message)}\"}"
+                .Err(je) => return "{\"ok\":false,\"error\":\"${pora_args.json_escape(je.message)}\"}"
             }
             defer pora_jobs.JobRuntime.shutdown(move rt)
             let mt = MtArenaSession.new(g.mm_db)
@@ -1163,10 +1060,12 @@ pub fn run_play_with_config(
 
             let frames: u64 = 0u64
             let total_gpu_us: u64 = 0u64
+            let gpu_samples: u64 = 0u64
             let total_cpu_us: u64 = 0u64
             let last_render_flags: u32 = 0u32
             let last_rt_mode: u32 = 0u32
-            let last_rt_blas: u32 = pora_rhi.W9_MESH_ASSET_COUNT
+            let last_rt_blas: u32 = 0u32
+            let last_mesh_count: u32 = 0u32
             let last_rt_tlas: u32 = 0u32
             let last_pass_rt_us: u32 = 0u32
             let last_pass_nanite_sw_us: u32 = 0u32
@@ -1175,7 +1074,8 @@ pub fn run_play_with_config(
             let last_nanite_sw_clusters: u32 = 0u32
             let last_nanite_hw_clusters: u32 = 0u32
             let last_nanite_tris_drawn: u32 = 0u32
-            let last_nb_svt_vram_kb: u32 = 513u32
+            let last_nb_svt_vram_kb: u32 = 0u32
+            let last_pcg_instances_emitted: u32 = 0u32
             let last_mt_worker_threads: u32 = rt.threads
             let last_foot_ik_err_m: f32 = 0.0f32
             let last_world_ppak_hits: u64 = 0u64
@@ -1190,6 +1090,10 @@ pub fn run_play_with_config(
             let last_advice = pacer.update_and_advise(500u64, 2000u64)
             let last_win_mode: u32 = 0u32
             let active_mode = initial_mode
+            let commands = PlayCommandQueue.new()
+            let shown_match: u32 = 0u32
+            let net_connected = mp_enabled
+            let coop_dyn_tick: u32 = 0u32
 
             while max_frames == 0u64 || frames < max_frames {
                 let win_inp = win.poll(width, height)
@@ -1213,97 +1117,55 @@ pub fn run_play_with_config(
                 }
                 last_ns = now_ns
 
-                let steps = clock.advance(dt_s)
+                let steps = clock.advance(if coop.in_match { dt_s * coop.lobby.pacer.clock_rate_scale } else { dt_s })
                 let run_steps = if steps == 0u32 && max_frames > 0u64 { 1u32 } else { steps }
                 let mode = active_mode
                 let arpg_btns: u16 = (win_inp.buttons & 0x0FFFu32).to_u16() | (if win_inp.dash != 0u32 { pora_net.BTN_SKILL_1 } else { 0u16 })
                 let arpg_yaw = std.f32.atan2(win_inp.cursor_ndc_x, -win_inp.cursor_ndc_y)
                 let arpg_dist = std.f32.clamp(std.f32.sqrt(win_inp.cursor_ndc_x * win_inp.cursor_ndc_x + win_inp.cursor_ndc_y * win_inp.cursor_ndc_y) * 10.0f32, 0.0f32, 16.0f32)
 
-                if mp_enabled {
-                    let cur_ws = std.mem.replace(mut ws_opt, .None)
-                    match move cur_ws {
-                        .Some(ws_ref) => {
-                            for sub in 0..run_steps.to_u64() {
-                                let cmd_op = if sub == 0u64 { (win_inp.rpg_cmd_op & 0x0Fu32).to_u8() } else { pora_net.RPG_CMD_NONE }
-                                let cmd_arg = if sub == 0u64 { (win_inp.rpg_cmd_arg & 0xFFu32).to_u8() } else { 0u8 }
-                                let net_inp = pora_net.NetInputFrame.from_arpg(
-                                    net_peer.current_tick,
-                                    win_inp.move_x,
-                                    win_inp.move_z,
-                                    arpg_yaw,
-                                    arpg_dist,
-                                    arpg_btns,
-                                    cmd_op,
-                                    cmd_arg,
-                                )
-                                let pkt = net_peer.advance_local_tick(net_inp)
-                                let n = pora_net.encode_redundant_packet(
-                                    pkt,
-                                    net_peer.confirmed_tick,
-                                    mut ws_pkt_buf.slice_mut(0u64, 256u64),
-                                )
-                                if n > 0u32 && ws_ref.send_binary(ws_pkt_buf.view_of()[0u64..n.to_u64()]) {
-                                    net_tx_packets += 1u64
-                                }
-                            }
-                            for _ in 0..8u32 {
-                                match ws_ref.poll_frame(0u32, mut ws_rx_buf.slice_mut(0u64, 1024u64)) {
-                                    .Binary { len } => {
-                                        if len > 0u32 {
-                                            let sl = ws_rx_buf.view_of()[0u64..len.to_u64()]
-                                            if sl[0] == pora_net.WIRE_MSG_INPUT_BUNDLE {
-                                                if pora_net.decode_redundant_packet(sl) is .Some((rpkt, rack)) {
-                                                    net_peer.receive_remote_packet_with_ack(rpkt, rack)
-                                                    net_rx_packets += 1u64
-                                                }
-                                            } else if sl[0] == pora_net.WIRE_MSG_PING {
-                                                if pora_net.decode_ping(sl) is .Some(pg) {
-                                                    let now_m = (pora_net_native.monotonic_now_ms() & 0xFFFF_FFFFu64).to_u32()
-                                                    let pong = net_lobby.on_ping(pg, now_m, net_peer.current_tick)
-                                                    let pn = pora_net.encode_pong(pong, mut ws_pkt_buf.slice_mut(0u64, 256u64))
-                                                    if pn > 0u32 { let _ = ws_ref.send_binary(ws_pkt_buf.view_of()[0u64..pn.to_u64()]) }
-                                                    net_rx_packets += 1u64
-                                                }
-                                            }
-                                        }
-                                    }
-                                    .Text { .. } => { net_rx_packets += 1u64 }
-                                    .None | .Closed => break
-                                }
-                            }
-                            replace_ws_opt(mut ws_opt, move .Some(move ws_ref))
-                        }
-                        .None => {
-                            for sub in 0..run_steps.to_u64() {
-                                let cmd_op = if sub == 0u64 { (win_inp.rpg_cmd_op & 0x0Fu32).to_u8() } else { pora_net.RPG_CMD_NONE }
-                                let cmd_arg = if sub == 0u64 { (win_inp.rpg_cmd_arg & 0xFFu32).to_u8() } else { 0u8 }
-                                let net_inp = pora_net.NetInputFrame.from_arpg(
-                                    net_peer.current_tick,
-                                    win_inp.move_x,
-                                    win_inp.move_z,
-                                    arpg_yaw,
-                                    arpg_dist,
-                                    arpg_btns,
-                                    cmd_op,
-                                    cmd_arg,
-                                )
-                                let _ = net_peer.advance_local_tick(net_inp)
-                            }
-                        }
-                    }
+                commands.push(win_inp.rpg_cmd_op, win_inp.rpg_cmd_arg)
+                let tick_input = pora_game_survivors.PlayerInput {
+                    move_x: win_inp.move_x,
+                    move_z: win_inp.move_z,
+                    dash: win_inp.dash != 0u32,
+                    aim_yaw: arpg_yaw,
+                    aim_dist: arpg_dist,
+                    buttons: arpg_btns,
                 }
 
+                let cur_ws = std.mem.replace(mut ws_opt, .None)
+                if move cur_ws is .Some(ws) {
+                    coop.pump(mut ws, 0u32)
+                    if coop.match_count != shown_match {
+                        shown_match = coop.match_count
+                        coop_dyn_tick = 0u32
+                        if init_weapon != pora_rpg.WEAPON_GREATSWORD {
+                            commands.push(pora_net.RPG_CMD_QUICK_SWAP_WEAPON.to_u32(), init_weapon.to_u32())
+                        }
+                    }
+                    if coop.in_match {
+                        for _ in 0..run_steps.to_u64() {
+                            if !coop.ready(mut ws) { break }
+                            let (op, arg) = commands.take()
+                            coop.step(mut ws, pora_game_survivors.PlayerInput { rpg_cmd_op: op, rpg_cmd_arg: arg, ..tick_input })
+                        }
+                    }
+                    net_connected = ws.open
+                    replace_ws_opt(mut ws_opt, move .Some(move ws))
+                }
+
+                // Until the match starts the player warms up alone; after that the rollback peer owns the simulation
+                let solo_steps: u64 = if coop.in_match { 0u64 } else { run_steps.to_u64() }
                 let stepped_hot = false
                 let cur_mod = std.mem.replace(mut hot.hot_mod, .None)
                 if move cur_mod is .Some(m) {
-                    for _ in 0..run_steps.to_u64() {
+                    for _ in 0..solo_steps {
+                        let (op, arg) = commands.take()
                         let _ = m.step(
                             hot.state_box,
                             clock.step_s,
-                            win_inp.move_x,
-                            win_inp.move_z,
-                            win_inp.dash != 0u32,
+                            pora_game_survivors.PlayerInput { rpg_cmd_op: op, rpg_cmd_arg: arg, ..tick_input },
                         )
                     }
                     stepped_hot = true
@@ -1315,48 +1177,38 @@ pub fn run_play_with_config(
                     .None => break
                     .Some(game) => {
                         if !stepped_hot {
-                            for sub in 0..run_steps.to_u64() {
-                                let pi = pora_game_survivors.PlayerInput {
-                                    move_x: win_inp.move_x,
-                                    move_z: win_inp.move_z,
-                                    dash: win_inp.dash != 0u32,
-                                    aim_yaw: arpg_yaw,
-                                    aim_dist: arpg_dist,
-                                    buttons: arpg_btns,
-                                    rpg_cmd_op: if sub == 0u64 { (win_inp.rpg_cmd_op & 0x0Fu32).to_u8() } else { pora_net.RPG_CMD_NONE },
-                                    rpg_cmd_arg: if sub == 0u64 { (win_inp.rpg_cmd_arg & 0xFFu32).to_u8() } else { 0u8 },
-                                }
-                                mt.step_mt(rt, mut game, clock.step_s, pi)
+                            for _ in 0..solo_steps {
+                                let (op, arg) = commands.take()
+                                mt.step_mt(rt, mut game, clock.step_s, pora_game_survivors.PlayerInput { rpg_cmd_op: op, rpg_cmd_arg: arg, ..tick_input })
                             }
                         }
+                        if coop.in_match { show_coop_state(mut game, coop.peer.state, coop.slot, mut coop_dyn_tick) }
+                        let me = game.arpg.heroes[if coop.in_match { coop.slot.to_u64() } else { 0u64 }]
                         if audio_opt is .Some(ref_a) {
-                            let listener_pos = pora_math.Vec3.new(game.hero_x, game.hero_y + 1.2f32, game.hero_z)
-                            ref_a.set_listener(listener_pos, game.hero_yaw)
+                            let listener_pos = pora_math.Vec3.new(me.x, me.y + 1.2f32, me.z)
+                            ref_a.set_listener(listener_pos, me.yaw)
                             for ai in 0..game.audio_events.len() {
                                 let ev = game.audio_events[ai]
-                                let src_pos = pora_math.Vec3.new(ev.x, game.hero_y + 1.2f32, ev.z)
+                                let .Some(kind) = sfx_for_audio_event(ev.kind) else { continue }
+                                let src_pos = pora_math.Vec3.new(ev.x, me.y + 1.2f32, ev.z)
                                 let occ = acoustic_scene.trace_occlusion(listener_pos, src_pos)
-                                let kind = if ev.kind == 1u32 { pora_audio.SfxKind.PlasmaShot }
-                                    else if ev.kind == 2u32 { pora_audio.SfxKind.EnemyHit }
-                                    else if ev.kind == 3u32 { pora_audio.SfxKind.EnemyKill }
-                                    else if ev.kind == 4u32 { pora_audio.SfxKind.XpPickup }
-                                    else if ev.kind == 5u32 { pora_audio.SfxKind.HeroDash }
-                                    else if ev.kind == 7u32 { pora_audio.SfxKind.MasonryShatter }
-                                    else if ev.kind == 8u32 { pora_audio.SfxKind.AmbientRumble }
-                                    else if ev.kind == 9u32 { pora_audio.SfxKind.BassImpact }
-                                    else { pora_audio.SfxKind.HeroDamage }
                                 ref_a.play_spatial_ex(kind, src_pos, 0.85f32, ev.pitch, occ.occlusion, occ.lowpass_hz, occ.reverb_send)
                                 audio_cues_played += 1u64
                             }
                         }
-                        if use_custom_level || active_biome != .AshenHighlands || play_spec.placements.len() > 0u64 {
+                        if coop.in_match {
+                            game.extract_frame(win_inp.width, win_inp.height, mode)
+                            pora_scene.apply_quality_to_uniforms(mut game.uniforms, active_quality)
+                        } else if use_custom_level || active_biome != .AshenHighlands || play_spec.placements.len() > 0u64 {
                             let _ = apply_level_to_arena_game_mt(mut mt, rt, mut game, play_spec, play_mut_cfg, active_quality, win_inp.width, win_inp.height, mode)
                         } else {
                             mt.extract_frame_mt(rt, mut game, win_inp.width, win_inp.height, mode)
                             pora_scene.apply_quality_to_uniforms(mut game.uniforms, active_quality)
                         }
                         let _ = win.sync_assets(game, false)
-                        if mt.frame_prev_instances.len() > 0u64 { let _ = win.sync_prev_instances(mt.frame_prev_instances.view_of()) }
+                        if coop.in_match {
+                            let _ = win.sync_prev_instances(game.prev_instances.view_of())
+                        } else if mt.frame_prev_instances.len() > 0u64 { let _ = win.sync_prev_instances(mt.frame_prev_instances.view_of()) }
                         let pr = win.present(
                             game.uniforms,
                             game.instances.view_of(),
@@ -1364,20 +1216,22 @@ pub fn run_play_with_config(
                         )
                         last_foot_ik_err_m = game.last_foot_ik_err_m
                         last_world_ppak_hits = game.world_bank.highlands.ppak_live_hits + game.world_bank.mire.ppak_live_hits
-                        last_arpg_level = game.arpg.heroes[0].level
-                        last_arpg_enemies = count_active_arpg_enemies(game.arpg)
+                        last_arpg_level = me.level
+                        last_arpg_enemies = pora_rpg.count_active_enemies(game.arpg)
                         last_arpg_tick = game.arpg.tick
                         last_arpg_cs = game.arpg.checksum_u64()
                         last_arpg_loc = location_canonical_name(game.arpg.active_biome)
-                        last_arpg_wk = weapon_canonical_name(game.arpg.heroes[0].weapon_kind())
+                        last_arpg_wk = weapon_canonical_name(me.weapon_kind())
+                        last_mesh_count = game.catalog.pool.mesh_count()
                         std.hot.box_put<pora_game_survivors.ArenaGame>(hot.state_box, move game)
                         match pr {
                             .Ok(st) => {
-                                total_gpu_us += st.gpu_time_us
+                                // 0 until the first frame has finished on the GPU.
+                                if st.gpu_time_us > 0u64 { total_gpu_us += st.gpu_time_us; gpu_samples += 1u64 }
                                 total_cpu_us += st.cpu_time_us
                                 last_render_flags = st.render_flags
                                 last_rt_mode = st.rt_mode
-                                if st.rt_blas_count > 0u32 { last_rt_blas = st.rt_blas_count }
+                                last_rt_blas = st.rt_blas_count
                                 last_rt_tlas = st.rt_tlas_instances
                                 last_pass_rt_us = st.pass_rt_us
                                 last_pass_nanite_sw_us = st.pass_nanite_sw_us
@@ -1386,7 +1240,8 @@ pub fn run_play_with_config(
                                 last_nanite_sw_clusters = st.nanite_sw_clusters
                                 last_nanite_hw_clusters = st.nanite_hw_clusters
                                 last_nanite_tris_drawn = st.nanite_tris_drawn
-                                if st.nb_svt_vram_kb > 0u32 { last_nb_svt_vram_kb = st.nb_svt_vram_kb }
+                                last_nb_svt_vram_kb = st.nb_svt_vram_kb
+                                last_pcg_instances_emitted = st.pcg_instances_emitted
                                 last_mt_worker_threads = effective_mt_threads(st.mt_worker_threads, rt.threads)
                                 last_advice = pacer.update_and_advise(st.cpu_time_us, st.gpu_time_us)
                                 frames += 1u64
@@ -1397,16 +1252,17 @@ pub fn run_play_with_config(
                 }
             }
 
-            let avg_gpu = if frames > 0u64 { total_gpu_us / frames } else { 0u64 }
+            let avg_gpu = if gpu_samples > 0u64 { total_gpu_us / gpu_samples } else { 0u64 }
             let avg_cpu = if frames > 0u64 { total_cpu_us / frames } else { 0u64 }
             let dev = win.gpu_name.clone()
             let used_backend = win.backend_name.clone()
             let win_backend = win.window_backend.clone()
-            let net_cs = format_hex_u64(net_peer.confirmed_state().checksum_u64())
+            let net_cs = format_hex_u64(coop.peer.confirmed_state().checksum_u64())
+            let play_pc: u8 = if coop.in_match { coop.peer.player_count } else { 1u8 }
             let arpg_cs = format_hex_u64(last_arpg_cs)
             let transport_s = if mp_enabled { "websocket_relay" } else { "local_offline" }
             let mt_m = mt.last_metrics
-            let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"backend\":\"${json_escape(used_backend)}\",\"window_backend\":\"${json_escape(win_backend)}\",\"gpu\":\"${json_escape(dev)}\",\"biome\":\"${active_biome.name()}\",\"location\":\"$last_arpg_loc\",\"weapon\":\"$last_arpg_wk\",\"foot_ik_err_m\":$last_foot_ik_err_m,\"world_ppak_hits\":$last_world_ppak_hits,\"arpg_level\":$last_arpg_level,\"arpg_enemies\":$last_arpg_enemies,\"arpg_tick\":$last_arpg_tick,\"arpg_checksum_hex\":\"$arpg_cs\",\"preset\":\"${active_quality.name()}\",\"quality\":\"${active_quality.name()}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"rt_mode\":$last_rt_mode,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"pass_nanite_sw_us\":$last_pass_nanite_sw_us,\"pass_nanite_hw_us\":$last_pass_nanite_hw_us,\"pass_tsr_us\":$last_pass_tsr_us,\"nanite_sw_clusters\":$last_nanite_sw_clusters,\"nanite_hw_clusters\":$last_nanite_hw_clusters,\"nanite_tris_drawn\":$last_nanite_tris_drawn,\"nb_svt_vram_kb\":$last_nb_svt_vram_kb,\"mt_worker_threads\":$last_mt_worker_threads,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${json_escape(room_canon)}\",\"lobby_url\":\"${json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_tx_packets\":$net_tx_packets,\"net_rx_packets\":$net_rx_packets,\"net_hello_bytes\":$net_hello_len,\"net_tick\":${net_peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
+            let out_json = "{\"ok\":${if frames > 0u64 { "true" } else { "false" }},\"backend\":\"${pora_args.json_escape(used_backend)}\",\"window_backend\":\"${pora_args.json_escape(win_backend)}\",\"gpu\":\"${pora_args.json_escape(dev)}\",\"biome\":\"${active_biome.name()}\",\"location\":\"$last_arpg_loc\",\"seed\":${if mp_enabled { coop.seed } else { sim_seed }},\"player_count\":$play_pc,\"asset_pack\":\"${pora_args.json_escape(cfg.asset_pack)}\",\"weapon\":\"$last_arpg_wk\",\"foot_ik_err_m\":$last_foot_ik_err_m,\"world_ppak_hits\":$last_world_ppak_hits,\"arpg_level\":$last_arpg_level,\"arpg_enemies\":$last_arpg_enemies,\"arpg_tick\":$last_arpg_tick,\"arpg_checksum_hex\":\"$arpg_cs\",\"preset\":\"${active_quality.name()}\",\"quality\":\"${active_quality.name()}\",\"mode\":\"${diag_mode_canonical_name(active_mode)}\",\"frames\":$frames,\"avg_gpu_us\":$avg_gpu,\"avg_cpu_us\":$avg_cpu,\"target_vrr_us\":${last_advice.target_interval_us},\"max_frames_in_flight\":${last_advice.max_frames_in_flight},\"render_flags\":$last_render_flags,\"pcg_instances_emitted\":$last_pcg_instances_emitted,\"rt_mode\":$last_rt_mode,\"mesh_count\":$last_mesh_count,\"rt_blas_count\":$last_rt_blas,\"rt_tlas_instances\":$last_rt_tlas,\"pass_rt_us\":$last_pass_rt_us,\"pass_nanite_sw_us\":$last_pass_nanite_sw_us,\"pass_nanite_hw_us\":$last_pass_nanite_hw_us,\"pass_tsr_us\":$last_pass_tsr_us,\"nanite_sw_clusters\":$last_nanite_sw_clusters,\"nanite_hw_clusters\":$last_nanite_hw_clusters,\"nanite_tris_drawn\":$last_nanite_tris_drawn,\"nb_svt_vram_kb\":$last_nb_svt_vram_kb,\"mt_worker_threads\":$last_mt_worker_threads,\"mt_jobs_executed\":${mt_m.jobs_executed},\"mt_dispatches\":${mt_m.dispatches_total},\"audio_cues\":$audio_cues_played,\"reloads\":$reloads,\"multiplayer\":${if mp_enabled { "true" } else { "false" }},\"room_code\":\"${pora_args.json_escape(room_canon)}\",\"lobby_url\":\"${pora_args.json_escape(lobby_s)}\",\"net_transport\":\"$transport_s\",\"net_connected\":${if net_connected { "true" } else { "false" }},\"net_slot\":${coop.slot},\"net_peers\":${coop.peers},\"net_in_match\":${if coop.in_match { "true" } else { "false" }},\"net_tx_packets\":${coop.tx_packets},\"net_rx_packets\":${coop.rx_packets},\"net_rollbacks\":${coop.peer.rollbacks_executed},\"net_verified_audits\":${coop.lobby.verified_audits},\"net_desync_count\":${coop.lobby.desync_count},\"net_confirmed_tick\":${coop.peer.confirmed_tick},\"net_tick\":${coop.peer.current_tick},\"net_checksum_hex\":\"$net_cs\"}"
             write_stats_file_if_requested(cfg.stats_out, out_json)
             out_json
         }

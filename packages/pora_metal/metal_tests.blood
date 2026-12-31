@@ -1,8 +1,8 @@
 namespace pora_metal.tests
 
 test "Metal v8 RenderStats ABI is 144 bytes and Wave 8 GPU PODs match" {
-    assert std.mem.size_of<pora_metal.RenderStats>() == 144u64
-    assert std.mem.size_of<pora_metal.WindowInput>() == 52u64
+    assert std.mem.size_of<pora_metal.RenderStats>() == 152u64
+    assert std.mem.size_of<pora_metal.WindowInput>() == 96u64
     assert std.mem.size_of<pora_rhi.FrameUniforms>() == 400u64
     assert std.mem.size_of<pora_rhi.ParticleGpu>() == 48u64
     assert std.mem.size_of<pora_rhi.ParticleEmitterGpu>() == 32u64
@@ -946,6 +946,14 @@ test "Wave 8 Metal Nanite GPU Continuous Cut + Hybrid SW/HW VisBuffer + 8:1 NB-S
         assert (st1.render_flags & pora_rhi.PORA_FLAG_NANITE_VISBUF) != 0u32
         assert (st1.render_flags & pora_rhi.PORA_FLAG_NB_SVT) != 0u32
         assert (st1.render_flags & pora_rhi.PORA_FLAG_TSR_MOTION) != 0u32
+        assert (st1.render_flags & pora_rhi.PORA_FLAG_GPU_PCG) != 0u32
+        if !dev.contains("Paravirtual") {
+            assert st1.render_flags == 253855u32
+        } else {
+            assert st1.render_flags == 249759u32
+        }
+        assert st1.pcg_instances_emitted > 0u32
+        assert st1.pcg_pad0 == 0u32
         assert st1.nanite_hw_clusters > 0u32
         assert st1.nanite_sw_clusters > 0u32
         assert st1.nanite_tris_drawn > 0u32
@@ -1014,6 +1022,8 @@ test "Wave 8 Metal Nanite GPU Continuous Cut + Hybrid SW/HW VisBuffer + 8:1 NB-S
         assert st_esp1.status == 0i32 && st_esp2.status == 0i32
         assert st_esp2.pso_compiles == 0u32
         assert (st_esp2.render_flags & pora_rhi.PORA_FLAG_COMPETITIVE_ESPORTS) != 0u32
+        assert (st_esp2.render_flags & pora_rhi.PORA_FLAG_GPU_PCG) == 0u32
+        assert st_esp2.pcg_instances_emitted == 0u32
         if !dev.contains("Paravirtual") {
             assert best_esp_us <= 2000u64
         }
@@ -1095,5 +1105,31 @@ test "Wave 8 Metal Nanite GPU Continuous Cut + Hybrid SW/HW VisBuffer + 8:1 NB-S
         pora_metal.upload_particle_emitters([])?
         let empty_pool = pora_rhi.GpuMeshPool.new(1u64, 1u64, 1u64)
         pora_metal.upload_mesh_pool(empty_pool)?
+    }
+}
+
+@target(os: "macos")
+test "a missing or broken shader module is an error that names the file" {
+    provide { std.sys.Host, pora_metal.NativeMetal } {
+        assert pora_metal.validate_shader_dir("").is_ok()
+
+        let gone = pora_metal.validate_shader_dir("out/no_such_shader_dir")
+        match gone {
+            .Ok(_) => { assert(false) }
+            .Err(e) => { assert e.contains("out/no_such_shader_dir/mega_geometry.slang.metal") }
+        }
+
+        let dir = "out/test_broken_shader_dir"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/mega_geometry.slang.metal", "this is not metal")?
+        let broken = pora_metal.validate_shader_dir(dir)
+        std.sys.Fs.remove("$dir/mega_geometry.slang.metal")?
+        match broken {
+            .Ok(_) => { assert(false) }
+            .Err(e) => {
+                assert e.contains("failed to compile")
+                assert e.contains("mega_geometry.slang.metal")
+            }
+        }
     }
 }

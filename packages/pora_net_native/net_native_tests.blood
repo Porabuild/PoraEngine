@@ -115,7 +115,7 @@ test "native_ws_client_rfc6455_handshake_and_binary_coop_packet_roundtrip" {
 }
 
 /// Wave 9 loopback TCP test verifying a full 8-frame **76 B** `NetInputFrame.from_arpg` bundle
-/// (aim_yaw, aim_dist, buttons, rpg_cmd_op, rpg_cmd_arg) + 29 B `ChecksumAuditPacket.from_raw`
+/// (aim_yaw, aim_dist, buttons, rpg_cmd_op, rpg_cmd_arg) + 32 B `ChecksumAuditPacket.from_raw`
 /// round-trip bit-exactly over `NativeWsClient`.
 test "native_ws_client_76b_arpg_bundle_and_checksum_audit_roundtrip" {
     provide { pora_net_native.NativeSocket } {
@@ -231,12 +231,12 @@ test "native_ws_client_76b_arpg_bundle_and_checksum_audit_roundtrip" {
         assert false
     }
 
-    // 2. Round-trip 29 B `ChecksumAuditPacket.from_raw(...)` over `NativeWsClient`
+    // 2. Round-trip 32 B `ChecksumAuditPacket.from_raw(...)` over `NativeWsClient`
     let audit = pora_net.ChecksumAuditPacket.from_raw(107u32, 0xA55A_2026_1234_5678u64, 42.5f32, -138.25f32, -12.0f32, 77.5f32, 9u32, 1u32)
     let abuf = Vec.filled<u8>(64u64, 0u8)
-    let alen = pora_net.encode_checksum_audit(audit, mut abuf.slice_mut(0u64, 64u64))
-    assert alen == 29u32
-    assert ws.send_binary(abuf.view_of()[0u64..29u64])
+    let alen = pora_net.encode_checksum_audit(audit, 1u8, mut abuf.slice_mut(0u64, 64u64))
+    assert alen == 32u32
+    assert ws.send_binary(abuf.view_of()[0u64..32u64])
 
     assert server_sock.poll_read(1000u32) > 0
     let af_raw = Vec.filled<u8>(128u64, 0u8)
@@ -244,18 +244,18 @@ test "native_ws_client_76b_arpg_bundle_and_checksum_audit_roundtrip" {
     let af_pay = Vec.filled<u8>(64u64, 0u8)
     match pora_net.ws_decode_frame(af_raw.view_of()[0u64..af_n.to_u64()], mut af_pay.slice_mut(0u64, 64u64)) {
         .Frame { opcode, payload_len, .. } => {
-            assert opcode == pora_net.WS_OP_BINARY && payload_len == 29u32
-            let da = pora_net.decode_checksum_audit(af_pay.view_of()[0u64..29u64])
-            assert da is .Some(a) && a == audit
+            assert opcode == pora_net.WS_OP_BINARY && payload_len == 32u32
+            let da = pora_net.decode_checksum_audit(af_pay.view_of()[0u64..32u64])
+            assert da is .Some((from, a)) && from == 1u8 && a == audit
             let echo_a = Vec.filled<u8>(64u64, 0u8)
-            let ean = pora_net.ws_encode_frame(pora_net.WS_OP_BINARY, af_pay.view_of()[0u64..29u64], false, 0u32, mut echo_a.slice_mut(0u64, 64u64))
+            let ean = pora_net.ws_encode_frame(pora_net.WS_OP_BINARY, af_pay.view_of()[0u64..32u64], false, 0u32, mut echo_a.slice_mut(0u64, 64u64))
             assert server_sock.send_all(echo_a.view_of()[0u64..ean.to_u64()], 64u32)
         }
         _ => assert false
     }
 
-    assert ws.poll_frame(1000u32, mut recv_pay.slice_mut(0u64, 128u64)) is .Binary { len: 29u32 }
-    assert pora_net.decode_checksum_audit(recv_pay.view_of()[0u64..29u64]) is .Some(ca) && ca == audit
+    assert ws.poll_frame(1000u32, mut recv_pay.slice_mut(0u64, 128u64)) is .Binary { len: 32u32 }
+    assert pora_net.decode_checksum_audit(recv_pay.view_of()[0u64..32u64]) is .Some((from2, ca)) && from2 == 1u8 && ca == audit
 
     ws.close()
     server_sock.close()

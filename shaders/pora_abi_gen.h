@@ -291,4 +291,29 @@ _Static_assert(offsetof(NbSvtWeightsGpu, layer0_bias) == 16, "NbSvtWeightsGpu.la
 _Static_assert(offsetof(NbSvtWeightsGpu, moss_tint_rough) == 32, "NbSvtWeightsGpu.moss_tint_rough: offset");
 _Static_assert(offsetof(NbSvtWeightsGpu, wear_tint_rough) == 48, "NbSvtWeightsGpu.wear_tint_rough: offset");
 
+typedef struct PcgScatterParams {
+    blood_f32x4 origin_cell_seed;
+    blood_f32x4 biome_water_density;
+    uint32_t grid_dim;
+    uint32_t base_inst_count;
+    uint32_t world_seed_lo;
+    uint32_t world_seed_hi;
+    uint32_t reeds_mesh_id;
+    uint32_t boulder_mesh_id;
+    uint32_t pillar_mesh_id;
+    uint32_t pcg_flags;
+} PcgScatterParams;
+_Static_assert(sizeof(PcgScatterParams) == 64, "PcgScatterParams: size");
+_Static_assert(_Alignof(PcgScatterParams) == 16, "PcgScatterParams: align");
+_Static_assert(offsetof(PcgScatterParams, origin_cell_seed) == 0, "PcgScatterParams.origin_cell_seed: offset");
+_Static_assert(offsetof(PcgScatterParams, biome_water_density) == 16, "PcgScatterParams.biome_water_density: offset");
+_Static_assert(offsetof(PcgScatterParams, grid_dim) == 32, "PcgScatterParams.grid_dim: offset");
+_Static_assert(offsetof(PcgScatterParams, base_inst_count) == 36, "PcgScatterParams.base_inst_count: offset");
+_Static_assert(offsetof(PcgScatterParams, world_seed_lo) == 40, "PcgScatterParams.world_seed_lo: offset");
+_Static_assert(offsetof(PcgScatterParams, world_seed_hi) == 44, "PcgScatterParams.world_seed_hi: offset");
+_Static_assert(offsetof(PcgScatterParams, reeds_mesh_id) == 48, "PcgScatterParams.reeds_mesh_id: offset");
+_Static_assert(offsetof(PcgScatterParams, boulder_mesh_id) == 52, "PcgScatterParams.boulder_mesh_id: offset");
+_Static_assert(offsetof(PcgScatterParams, pillar_mesh_id) == 56, "PcgScatterParams.pillar_mesh_id: offset");
+_Static_assert(offsetof(PcgScatterParams, pcg_flags) == 60, "PcgScatterParams.pcg_flags: offset");
+
 #endif

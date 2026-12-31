@@ -1,0 +1,48 @@
+/// Plays samples a game made itself: short sounds and one looping tune. 44,100 samples a second, mono clips.
+namespace pora_audio
+
+pub extern service NativeClips {
+    fn open(with_device: u32) -> u64 = "pora_audio_clips_open"
+    fn close(handle: u64) = "pora_audio_clips_close"
+    fn has_device(handle: u64) -> u32 = "pora_audio_clips_has_device"
+    fn add(handle: u64, pcm: [f32]) -> i32 = "pora_audio_clips_add"
+    fn play(handle: u64, clip: u32, volume: f32, pan: f32) -> u32 = "pora_audio_clips_play"
+    fn music(handle: u64, clip: u32, volume: f32) = "pora_audio_clips_music"
+    fn render(handle: u64, mut out: [f32]) -> u32 = "pora_audio_clips_render"
+}
+
+pub linear struct ClipPlayer { priv handle: u64 }
+
+/// Where the sound goes: to the speakers, or only to `render`, for tests and sound files.
+@derive(Copy, Eq)
+pub enum ClipOutput { Speakers, Rendered }
+
+pub fn ClipPlayer.open(output: ClipOutput) -> ClipPlayer needs { NativeClips } fails { AudioError } {
+    let handle = NativeClips.open(if output == .Speakers { 1u32 } else { 0u32 })
+    if handle == 0u64 { fail AudioError { message: "no memory for sound" } }
+    ClipPlayer { handle }
+}
+
+pub fn ClipPlayer.close(move p: ClipPlayer) needs { NativeClips } {
+    let ClipPlayer { handle } = move p
+    NativeClips.close(handle)
+}
+
+/// False on a computer without sound; everything else still works.
+pub fn ClipPlayer.has_device(p: ClipPlayer) -> bool needs { NativeClips } { NativeClips.has_device(p.handle) != 0u32 }
+
+/// Clips are numbered from 0 in the order they are added. False when there is no room.
+pub fn ClipPlayer.add(p: ClipPlayer, pcm: [f32]) -> bool needs { NativeClips } { NativeClips.add(p.handle, pcm) >= 0i32 }
+
+/// `pan` goes from -1 (left) to 1 (right). False when too many sounds play already.
+pub fn ClipPlayer.play(p: ClipPlayer, clip: u32, volume: f32, pan: f32) -> bool needs { NativeClips } {
+    NativeClips.play(p.handle, clip, volume, pan) != 0u32
+}
+
+/// The tune that loops from now on; `.None` fades it out.
+pub fn ClipPlayer.music(p: ClipPlayer, clip: Option<u32>, volume: f32) needs { NativeClips } {
+    NativeClips.music(p.handle, clip ?? 0xffffffffu32, volume)
+}
+
+/// Mixes the next stereo samples of a `Rendered` player.
+pub fn ClipPlayer.render(p: ClipPlayer, mut out: [f32]) needs { NativeClips } { let _ = NativeClips.render(p.handle, mut out) }

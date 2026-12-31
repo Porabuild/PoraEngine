@@ -620,6 +620,7 @@ priv fn feature_cost(
 }
 
 /// Fast deterministic action+time lookup for stateless batch evaluation (`eval_w9_actor_poses_batch_serial`).
+/// `action_time` is the action's forward `0..1` phase (ignored for locomotion, which follows `stride_phase`).
 pub fn MotionDatabase.best_frame_for_action_time(
     db: MotionDatabase,
     action_tag: u32,
@@ -646,11 +647,11 @@ pub fn MotionDatabase.best_frame_for_action_time(
     if tag >= pora_rhi.ACTION_TAG_COMBO_1 && tag <= pora_rhi.ACTION_TAG_HEAVY_RMB {
         let wk = weapon_kind & 3u32
         let w_start = start + wk * 7u32
-        let idx = std.num.min((det_clamp(action_time / 0.42f32, 0.0f32, 0.999f32) * 7.0f32).to_u32(), 6u32)
+        let idx = std.num.min((det_clamp(action_time, 0.0f32, 0.999f32) * 7.0f32).to_u32(), 6u32)
         return w_start + idx
     }
     if cnt == 0u32 { return 0u32 }
-    let idx = std.num.min((det_clamp(action_time / 0.55f32, 0.0f32, 0.999f32) * cnt.to_f32()).to_u32(), cnt - 1u32)
+    let idx = std.num.min((det_clamp(action_time, 0.0f32, 0.999f32) * cnt.to_f32()).to_u32(), cnt - 1u32)
     start + idx
 }
 

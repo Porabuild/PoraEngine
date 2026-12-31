@@ -1,0 +1,288 @@
+/// 2D platformer: tiles, gravity, jumping and coins. Rules first, drawing at the end.
+namespace pora_platformer
+
+const GRAVITY: f32 = -32.0f32
+const RUN_SPEED: f32 = 7.0f32
+const JUMP_SPEED: f32 = 13.5f32
+const DT: f32 = pora_game.STEP_S
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Coin { pub x: i64, pub y: i64 }
+
+/// Everything that can change, so a save holds the whole game.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Platformer {
+    pub rows: Vec<str>
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub grounded: bool
+    pub facing: f32
+    pub coins: Vec<Coin>
+    pub collected: u32
+    /// Counted for the sound
+    pub jumps: u32
+}
+
+/// Row 0 is the top. '#' solid, 'o' coin, 'P' player start.
+pub fn level_one() -> [str; 9] {
+    [
+        "................................",
+        "................................",
+        "..............o.................",
+        ".............###................",
+        "........o...............o.......",
+        ".......###.......##....###......",
+        "..P.................o...........",
+        "############..##########..######",
+        "############..##########..######",
+    ]
+}
+
+pub fn Platformer.new(level: [str]) -> Platformer {
+    let g = Platformer {
+        rows: Vec.new<str>(), x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32,
+        grounded: false, facing: 1.0f32, coins: Vec.new<Coin>(), collected: 0u32, jumps: 0u32,
+    }
+    let h = level.len()
+    for r in 0u64..h {
+        let ty = (h - 1u64 - r).to_i64()
+        for c in 0u64..level[r].len() {
+            let ch = level[r].byte(c)
+            if ch == 'P' { g.x = c.to_f32() + 0.5f32; g.y = ty.to_f32() + 0.5f32 }
+            if ch == 'o' { g.coins.push(Coin { x: c.to_i64(), y: ty }) }
+        }
+        g.rows.push(level[r].clone())
+    }
+    g
+}
+
+pub fn Platformer.solid(g: Platformer, tx: i64, ty: i64) -> bool {
+    let h = g.rows.len().to_i64()
+    if ty < 0i64 || ty >= h || tx < 0i64 { return false }
+    let row = g.rows.get_view((h - 1i64 - ty).to_u64())
+    match row {
+        .Some(s) => tx.to_u64() < s.len() && s.byte(tx.to_u64()) == '#'
+        .None => false
+    }
+}
+
+const HALF_W: f32 = 0.35f32
+const HALF_H: f32 = 0.45f32
+
+priv fn cell(v: f32) -> i64 { std.f32.floor(v).to_i64() }
+
+priv fn Platformer.hits(g: Platformer, x: f32, y: f32) -> bool {
+    for ty in cell(y - HALF_H)..=cell(y + HALF_H) {
+        for tx in cell(x - HALF_W)..=cell(x + HALF_W) {
+            if g.solid(tx, ty) { return true }
+        }
+    }
+    false
+}
+
+priv fn Platformer.advance(mut g: Platformer, inp: pora_game.Input) {
+    g.vx = inp.go().0 * RUN_SPEED
+    if g.vx != 0.0f32 { g.facing = if g.vx > 0.0f32 { 1.0f32 } else { -1.0f32 } }
+    if (inp.held(.Space) || inp.held(.PadA)) && g.grounded { g.vy = JUMP_SPEED; g.jumps += 1u32 }
+    g.vy += GRAVITY * DT
+    let nx = g.x + g.vx * DT
+    if !g.hits(nx, g.y) { g.x = nx }
+    let ny = g.y + g.vy * DT
+    g.grounded = false
+    if g.hits(g.x, ny) {
+        if g.vy < 0.0f32 {
+            g.grounded = true
+            g.y = std.f32.floor(ny - HALF_H) + 1.0f32 + HALF_H + 0.0005f32
+        }
+        g.vy = 0.0f32
+    } else {
+        g.y = ny
+    }
+    let i: u64 = 0u64
+    while i < g.coins.len() {
+        let c = g.coins[i]
+        let dx = c.x.to_f32() + 0.5f32 - g.x
+        let dy = c.y.to_f32() + 0.5f32 - g.y
+        if dx * dx + dy * dy < 0.7f32 {
+            let _ = try g.coins.remove(i)
+            g.collected += 1u32
+        } else { i += 1u64 }
+    }
+}
+
+// Pixel art: each letter is one pixel, '.' is empty
+const COLORS: str = "H=e8ecf2 T=9aa8bc K=2a3142 C=5cf2e0 P=ff7a45 W=f5f0e6 G=5ab43c L=8cd250 M=3c8232 E=96643c F=78502d O=ffc832 Y=ffeb8c A=c88214"
+
+const STAND: [str; 14] = [
+    "....P.......",
+    "....K.......",
+    "..HHHHHHHH..",
+    ".HHHHHHHHHT.",
+    ".HTKKKKKKKK.",
+    ".HTKKKCKKCK.",
+    ".HTKKKCKKCK.",
+    ".TTTTTTTTTT.",
+    "...PPPPPP...",
+    ".H.HHHHHH.H.",
+    ".T.HHTTHH.T.",
+    "...TTTTTT...",
+    "...KK..KK...",
+    "...KKK.KKK..",
+]
+const RUN: [str; 14] = [
+    "....P.......",
+    "....K.......",
+    "..HHHHHHHH..",
+    ".HHHHHHHHHT.",
+    ".HTKKKKKKKK.",
+    ".HTKKKCKKCK.",
+    ".HTKKKCKKCK.",
+    ".TTTTTTTTTT.",
+    "...PPPPPP...",
+    "HT.HHHHHH.HT",
+    "T..HHTTHH...",
+    "...TTTTTT...",
+    ".KKK...KKK..",
+    ".K.......KK.",
+]
+const JUMP: [str; 14] = [
+    "....P.......",
+    "....K.......",
+    "..HHHHHHHH..",
+    ".HHHHHHHHHT.",
+    ".HTKKKKKKKK.",
+    ".HTKKKCKKCK.",
+    ".HTKKKCKKCK.",
+    ".TTTTTTTTTT.",
+    ".H.PPPPPP.H.",
+    ".THHHHHHHHT.",
+    "...HHTTHH...",
+    "...TTTTTTKK.",
+    ".KKK.....K..",
+    ".K..........",
+]
+const GRASS: [str; 12] = [
+    "LLGLLLGLLLGL",
+    "GGGGGGGGGGGG",
+    "GMGGGMGGGMGG",
+    "MMEGMMEMGMME",
+    "EEEMEEEEMEEE",
+    "EEEEEEFEEEEE",
+    "EFFEEEEEEEEE",
+    "EEEEEEEEFFEE",
+    "EEEEEEEEEEEE",
+    "EEEFEEEEEEEE",
+    "EEEEEEEFFEEE",
+    "EEEEEEEEEEEE",
+]
+const EARTH: [str; 12] = [
+    "EEEEEEEEEEEE",
+    "EEFFEEEEEEEE",
+    "EEEEEEEEFEEE",
+    "EEEEEEEEEEEE",
+    "EEEEEFFEEEEE",
+    "EFEEEEEEEEEE",
+    "EEEEEEEEEFFE",
+    "EEEEEEEEEEEE",
+    "EEEFEEEEEEEE",
+    "EEEEEEEFEEEE",
+    "EEEEEEEEEEEE",
+    "FEEEEEEEEEFE",
+]
+const COIN: [str; 8] = [
+    "..OOOO..",
+    ".OYYOOA.",
+    "OYOOOOOA",
+    "OYOAAOOA",
+    "OYOAAOOA",
+    "OOOOOOOA",
+    ".OOOOAA.",
+    "..AAAA..",
+]
+const CLOUD: [str; 5] = [
+    "....WWWW......",
+    "..WWWWWWWWW...",
+    ".WWWWWWWWWWWW.",
+    "WWWWWWWWWWWWWW",
+    ".WWWWWWWWWWWW.",
+]
+
+const JUMP_SOUND: str = "square 260-620 0.13 0.35"
+const COIN_SOUND: str = "square 988 0.06 0.35 | square 1319 0.22 0.35"
+const DONE_SOUND: str = "square 523 0.1 0.4 | square 659 0.1 0.4 | square 784 0.1 0.4 | square 1047 0.5 0.4"
+const TUNE: str = """
+bpm 132
+| square 0.16 E5 - G5 A5 - G5 E5 . D5 - E5 G5 - . . . C5 - E5 F5 - E5 C5 . D5 - B4 D5 - . . .
+| triangle 0.4 C3 . G3 . C3 . G3 . G2 . D3 . G2 . D3 . F2 . C3 . F2 . C3 . G2 . D3 . G2 . B2 .
+| drums 0.35 k . h . s . h . k . h h s . h .
+"""
+
+/// Where the camera looks: at the hero, but never past the ends of the level.
+priv fn Platformer.camera_x(g: Platformer) -> f32 { std.f32.clamp(g.x, 8.0f32, 24.0f32) }
+
+priv fn at(x: f32, y: f32) -> pora_game.Place { .World { at: pora_math.Vec3.new(x, y, 0.0f32) } }
+
+impl pora_game.Game for Platformer {
+    fn title() -> str { "Platformer" }
+    fn start(seed: u64) -> Platformer { Platformer.new(level_one()) }
+    fn step(mut g: Platformer, inp: pora_game.Input) { g.advance(inp) }
+
+    fn draw(g: Platformer, mut s: pora_game.Scene) {
+        let plain = pora_game.AS_DRAWN
+        let cam = g.camera_x()
+        s.music(TUNE, 0.45f32)
+        s.sound(JUMP_SOUND, g.jumps, 0.5f32)
+        s.sound(COIN_SOUND, g.collected, 0.7f32)
+        s.sound(DONE_SOUND, if g.coins.len() == 0u64 { 1u32 } else { 0u32 }, 0.8f32)
+        s.camera = .Flat { x: cam, y: 4.5f32, height: 9.0f32 }
+        s.sky = pora_game.rgb(0x78beeb)
+        // Clouds follow the camera part of the way, which makes them look far
+        for i in 0u32..5u32 {
+            let k = i.to_f32()
+            s.picture(CLOUD, COLORS, at(k * 6.5f32 + cam * 0.6f32 - 3.0f32, 7.2f32 + (i % 2u32).to_f32() * 0.9f32), 0.8f32, plain)
+        }
+        let h = g.rows.len()
+        for r in 0u64..h {
+            for c in 0u64..g.rows[r].len() {
+                if g.rows[r].byte(c) != '#' { continue }
+                let covered = r > 0u64 && g.rows[r - 1u64].byte(c) == '#'
+                s.picture(if covered { EARTH } else { GRASS }, COLORS, at(c.to_f32() + 0.5f32, (h - 1u64 - r).to_f32() + 0.5f32), 1.0f32, plain)
+            }
+        }
+        for i in 0u64..g.coins.len() {
+            s.picture(COIN, COLORS, at(g.coins[i].x.to_f32() + 0.5f32, g.coins[i].y.to_f32() + 0.5f32), 0.6f32, plain)
+        }
+        let hero = plain
+        hero.mirrored = g.facing < 0.0f32
+        // Two run pictures take turns every 0.45 m
+        let striding = g.vx != 0.0f32 && std.f32.floor(g.x / 0.45f32).to_i64() % 2i64 == 0i64
+        let pose = if !g.grounded { JUMP } else if striding { RUN } else { STAND }
+        s.picture(pose, COLORS, at(g.x, g.y + 0.05f32), 1.0f32, hero)
+
+        s.panel(.Screen { x: 92.0f32, y: 44.0f32 }, 136.0f32, 48.0f32, 12.0f32, [0.0f32; 3], 0.45f32)
+        s.picture(COIN, COLORS, .Screen { x: 52.0f32, y: 44.0f32 }, 28.0f32, plain)
+        s.text("${g.collected} / ${g.collected.to_u64() + g.coins.len()}", .Screen { x: 76.0f32, y: 44.0f32 }, 21.0f32, .Left, pora_game.WHITE)
+        if g.coins.len() == 0u64 {
+            s.text("ALL COINS FOUND!", .Screen { x: s.screen_w * 0.5f32, y: 240.0f32 }, 56.0f32, .Center, pora_game.WHITE)
+        }
+    }
+}
+
+test "the player lands, runs, jumps and collects a coin" {
+    let g = Platformer.new(level_one())
+    let coins = g.coins.len().to_u32()
+    match pora_game.parse_script("wait*30 D*28 D+Space D*45") {
+        .Ok(inputs) => {
+            for i in 0..30u64 { g.advance(inputs[i]) }
+            assert g.grounded
+            for i in 30u64..inputs.len() { g.advance(inputs[i]) }
+        }
+        .Err(_) => assert false
+    }
+    assert g.x > 9.0f32 && g.y > 0.0f32
+    assert g.collected >= 1u32 && g.collected + g.coins.len().to_u32() == coins
+}

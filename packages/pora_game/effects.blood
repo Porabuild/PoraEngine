@@ -1,0 +1,140 @@
+/// Fire, light, smoke and trails: see-through shapes in the world. Solid things hide them, and they fade out softly where
+/// they touch something.
+namespace pora_game
+
+/// Most see-through shapes in one picture
+pub const MAX_EFFECTS: u64 = 4096u64
+
+/// The same numbers as in `shaders/flat_layer.slang`
+@derive(Copy, Eq)
+enum EffectKind { Sheet, Glow, Smoke, Flame }
+
+struct Effect {
+    kind: EffectKind
+    /// Corners of a sheet; otherwise the first one is the middle (the foot of a flame)
+    at: [pora_math.Vec3; 4]
+    radius: f32
+    color: [f32; 3]
+    /// Opacity at the corners of a sheet; otherwise the first one counts
+    fade: [f32; 4]
+    /// 0 covers what is behind it, 1 only adds light
+    add: f32
+    /// Metres over which it fades out in front of solid things
+    soft: f32
+    /// Moment of a moving pattern
+    time: f32
+}
+
+priv fn Scene.effect(mut s: Scene, move e: Effect) {
+    if s.effects.len() >= MAX_EFFECTS || s.effects.len() + s.flat_items.len() >= MAX_FLAT { s.dropped += 1u32; return }
+    s.effects.push(move e)
+}
+
+/// A soft round shine in the air: sparks, spells, the halo of a lamp. It lights nothing; use `light` for that.
+pub fn Scene.glow(mut s: Scene, at: pora_math.Vec3, radius: f32, color: [f32; 3], strength: f32) {
+    s.effect(Effect { kind: .Glow, at: [at; 4], radius, color, fade: [strength; 4], add: 1.0f32, soft: radius * 0.5f32, time: 0.0f32 })
+}
+
+/// A soft cloud of smoke, dust or mist. `time` in seconds moves it; give each cloud another one, or they look the same.
+pub fn Scene.smoke(mut s: Scene, at: pora_math.Vec3, radius: f32, color: [f32; 3], opacity: f32, time: f32) {
+    s.effect(Effect { kind: .Smoke, at: [at; 4], radius, color, fade: [opacity; 4], add: 0.0f32, soft: radius * 0.6f32, time })
+}
+
+/// A burning flame that stands on `foot`, `height` metres high. `time` in seconds makes it burn; give each flame another
+/// start. `[1.0, 0.35, 0.06]` is a wood fire.
+pub fn Scene.flame(mut s: Scene, foot: pora_math.Vec3, height: f32, color: [f32; 3], time: f32) {
+    s.effect(Effect { kind: .Flame, at: [foot; 4], radius: height * 0.5f32, color, fade: [1.0f32; 4], add: 0.85f32, soft: 0.04f32, time })
+}
+
+/// Where a blade is: its two ends. `Scene.trail` draws a row of them.
+@derive(Copy, std.Json)
+pub struct Edge { pub near: pora_math.Vec3, pub tip: pora_math.Vec3 }
+
+/// A thin see-through sheet between two edges, seen from both sides: a beam, a curtain of light, a shock wave. `from_fade`
+/// and `to_fade` are the opacity at the near end and the tip of each edge, `shine` from 0 to 1 turns covering into adding
+/// light.
+pub fn Scene.sheet(mut s: Scene, from: Edge, to: Edge, color: [f32; 3], from_fade: [f32; 2], to_fade: [f32; 2], shine: f32) {
+    s.effect(Effect {
+        kind: .Sheet, at: [from.near, from.tip, to.tip, to.near], radius: 0.0f32, color,
+        fade: [from_fade[0], from_fade[1], to_fade[1], to_fade[0]], add: shine, soft: 0.03f32, time: 0.0f32,
+    })
+}
+
+const TRAIL_PARTS: u32 = 5u32
+
+/// The streak that a fast blade leaves: `edges` are its last places, one per step and the newest last. Eight of them make
+/// a good length. It is drawn as a smooth curve, bright near the tip and at the newest end.
+pub fn Scene.trail(mut s: Scene, edges: [Edge], color: [f32; 3], strength: f32) {
+    let n = edges.len()
+    if n < 2u64 { return }
+    for i in 0u64..n - 1u64 {
+        let (p0, p1, p2) = (edges[if i == 0u64 { 0u64 } else { i - 1u64 }], edges[i], edges[i + 1u64])
+        let p3 = edges[if i + 2u64 < n { i + 2u64 } else { i + 1u64 }]
+        let before = p1
+        for k in 1u32..=TRAIL_PARTS {
+            let t = k.to_f32() / TRAIL_PARTS.to_f32()
+            let now = Edge { near: curve(p0.near, p1.near, p2.near, p3.near, t), tip: curve(p0.tip, p1.tip, p2.tip, p3.tip, t) }
+            let (old, new) = ((i.to_f32() + t - 1.0f32 / TRAIL_PARTS.to_f32()) / (n - 1u64).to_f32(), (i.to_f32() + t) / (n - 1u64).to_f32())
+            let (from, to) = (old * old * strength, new * new * strength)
+            // A sharp streak near the tip that fades both ways: one even sheet looks like a pane of glass
+            s.sheet(part_of(before, 0.40f32, 0.86f32), part_of(now, 0.40f32, 0.86f32), color, [0.0f32, from], [0.0f32, to], 0.8f32)
+            s.sheet(part_of(before, 0.86f32, 1.0f32), part_of(now, 0.86f32, 1.0f32), color, [from, 0.0f32], [to, 0.0f32], 0.8f32)
+            before = now
+        }
+    }
+}
+
+/// The part of an edge between two shares of its length
+priv fn part_of(e: Edge, low: f32, high: f32) -> Edge {
+    let along = e.tip.sub(e.near)
+    Edge { near: e.near.add(along.scale(low)), tip: e.near.add(along.scale(high)) }
+}
+
+/// A smooth curve through `b` and `c`
+priv fn curve(a: pora_math.Vec3, b: pora_math.Vec3, c: pora_math.Vec3, d: pora_math.Vec3, t: f32) -> pora_math.Vec3 {
+    let (t2, t3) = (t * t, t * t * t)
+    a.scale(-0.5f32 * t3 + t2 - 0.5f32 * t).add(b.scale(1.5f32 * t3 - 2.5f32 * t2 + 1.0f32))
+        .add(c.scale(-1.5f32 * t3 + 2.0f32 * t2 + 0.5f32 * t)).add(d.scale(0.5f32 * t3 - 0.5f32 * t2))
+}
+
+priv fn bits8(v: f32) -> u32 { (std.f32.clamp(v, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() }
+
+/// Turns the effects into quads, the farthest first. They come before all other flat shapes.
+fn Scene.finish_effects(mut s: Scene, eye: pora_math.Vec3, focus: pora_math.Vec3) {
+    let ahead = focus.sub(eye).normalize_or_zero()
+    let right = ahead.cross(pora_math.VEC3_UP).normalize_or_zero()
+    if right.len() < 0.5f32 { right = pora_math.VEC3_RIGHT }
+    let up = right.cross(ahead)
+    let order = Vec.with_capacity<u64>(s.effects.len())
+    for i in 0u64..s.effects.len() {
+        let e = s.effects[i]
+        let mid = e.at[0].add(e.at[2]).scale(0.5f32).sub(eye)
+        // Millimetres, then the number, so equal distances keep their order
+        let far = (std.f32.clamp(mid.dot(ahead), 0.0f32, 4000.0f32) * 1000.0f32).to_u64()
+        order.push((4000000u64 - far) << 16u64 | i)
+    }
+    order.sort()
+    for o in order.view_of() {
+        let e = s.effects[o & 0xffffu64]
+        let p = e.at
+        if e.kind == .Flame {
+            let (x, y) = (right.scale(e.radius), pora_math.VEC3_UP.scale(e.radius * 2.0f32))
+            p = [e.at[0].sub(x), e.at[0].add(x), e.at[0].add(x).add(y), e.at[0].sub(x).add(y)]
+        } else if e.kind != .Sheet {
+            let (x, y) = (right.scale(e.radius), up.scale(e.radius))
+            p = [e.at[0].sub(x).sub(y), e.at[0].add(x).sub(y), e.at[0].add(x).add(y), e.at[0].sub(x).add(y)]
+        }
+        let c = e.color
+        let kind = match e.kind { .Sheet => 0u32, .Glow => 1u32, .Smoke => 2u32, .Flame => 3u32 }
+        s.flat.push(pora_rhi.FlatQuadGpu {
+            center_half: std.simd.f32x4.from_array([p[0].x, p[0].y, p[0].z, p[3].x]),
+            turn_round: std.simd.f32x4.from_array([p[1].x, p[1].y, p[1].z, p[3].y]),
+            color: std.simd.f32x4.from_array([p[2].x, p[2].y, p[2].z, p[3].z]),
+            art_first: bits8(to_srgb(c[0])) | bits8(to_srgb(c[1])) << 8u32 | bits8(to_srgb(c[2])) << 16u32 | bits8(e.add) << 24u32,
+            art_w: if e.kind == .Sheet { bits8(e.fade[0]) | bits8(e.fade[1]) << 8u32 | bits8(e.fade[2]) << 16u32 | bits8(e.fade[3]) << 24u32 }
+                else { bits8(e.fade[0]) | (std.f32.clamp(e.soft, 0.001f32, 60.0f32) * 1000.0f32).to_u32() << 16u32 },
+            art_h: std.f32.to_bits(e.time),
+            mirrored: 2u32 | kind << 2u32,
+        })
+    }
+}

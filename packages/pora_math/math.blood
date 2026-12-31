@@ -8,7 +8,7 @@ pub struct Vec2 {
     pub y: f32 = 0.0f32
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Vec3 {
     pub x: f32 = 0.0f32
     pub y: f32 = 0.0f32
@@ -23,7 +23,7 @@ pub struct Vec4 {
     pub w: f32 = 0.0f32
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Quat {
     pub x: f32 = 0.0f32
     pub y: f32 = 0.0f32
@@ -133,6 +133,31 @@ pub const QUAT_IDENTITY: Quat = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f3
     let half = radians * 0.5f32
     let (s, c) = std.f32.sin_cos(half)
     Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+/// First turns by `b`, then by `a`.
+@inline pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+/// The opposite turn.
+@inline pub fn Quat.back(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+@inline pub fn Quat.normalized(q: Quat) -> Quat {
+    let n = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if n > 0.0f32 { Quat { x: q.x / n, y: q.y / n, z: q.z / n, w: q.w / n } } else { QUAT_IDENTITY }
+}
+
+/// `v` turned by `q`.
+@inline pub fn Quat.turn(q: Quat, v: Vec3) -> Vec3 {
+    let u = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = u.cross(v).scale(2.0f32)
+    v.add(t.scale(q.w)).add(u.cross(t))
 }
 
 @inline pub fn Quat.to_simd4(q: Quat) -> simd<f32, 4> {

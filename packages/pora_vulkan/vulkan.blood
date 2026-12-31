@@ -55,6 +55,8 @@ pub struct VulkanRenderStats {
     pub nanite_tris_drawn: u32
     pub nb_svt_vram_kb: u32
     pub mt_worker_threads: u32
+    pub pcg_instances_emitted: u32
+    pub pcg_pad0: u32
 }
 
 pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
@@ -93,6 +95,8 @@ pub fn VulkanRenderStats.zeroed(width: u32, height: u32) -> VulkanRenderStats {
         nanite_tris_drawn: 0u32,
         nb_svt_vram_kb: 0u32,
         mt_worker_threads: 0u32,
+        pcg_instances_emitted: 0u32,
+        pcg_pad0: 0u32,
     }
 }
 
@@ -190,6 +194,7 @@ pub extern service NativeVulkan {
         packed_tris: [u32],
         prev_instances: [pora_rhi.NanitePrevInstanceGpu],
     ) -> i32 = "pora_vulkan_upload_nanite_dag"
+    fn set_world_seed(seed_lo: u32, seed_hi: u32) = "pora_vulkan_set_world_seed"
     fn upload_nb_svt_atlas(
         blocks: [pora_rhi.NbSvtBlockGpu],
         blocks_w: u32,
@@ -207,6 +212,7 @@ pub extern service NativeVulkan {
         mut out_stats: VulkanRenderStats,
     ) -> i32 = "pora_vulkan_render_png"
     fn device_name(mut dst: [u8]) -> u64 = "pora_vulkan_device_name"
+    fn last_error(mut dst: [u8]) -> u64 = "pora_vulkan_last_error"
     fn win_open(
         width: u32,
         height: u32,
@@ -342,6 +348,12 @@ pub fn upload_nanite_dag(
     if rc != 0i32 { fail .RenderFailed { code: rc } }
 }
 
+pub fn set_world_seed(seed: u64) needs { NativeVulkan } {
+    let lo = (seed & 0xFFFF_FFFFu64).to_u32()
+    let hi = ((seed >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    NativeVulkan.set_world_seed(lo, hi)
+}
+
 pub fn upload_nb_svt_atlas(
     blocks: [pora_rhi.NbSvtBlockGpu],
     blocks_w: u32,
@@ -371,6 +383,13 @@ pub fn render_frame_png(
         if rc != 0i32 { fail .RenderFailed { code: rc } }
         stats
     }
+}
+
+/// Why the last call failed, naming the shader file when one is missing or does not compile ("" when nothing failed).
+pub fn last_error() -> str needs { NativeVulkan } {
+    let buf = Vec.filled<u8>(2048u64, 0u8)
+    let n = std.num.min(NativeVulkan.last_error(mut buf.slice_mut(0u64, 2048u64)), 2048u64)
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => "GPU error text is not valid UTF-8" }
 }
 
 pub fn gpu_device_name() -> str needs { NativeVulkan } {

@@ -153,6 +153,18 @@ typedef struct {
 } PoraNbSvtWeightsGpu;
 
 typedef struct {
+    pora_f32x4 center_half;
+    pora_f32x4 turn_round;
+    pora_f32x4 color;
+    uint32_t art_first, art_w, art_h, mirrored;
+} PoraFlatQuadGpu;
+
+// One mesh drawn `count` times into a tile of the lamp shadows
+typedef struct {
+    uint32_t tile, mesh, first, count;
+} PoraLampDrawGpu;
+
+typedef struct {
     uint64_t gpu_time_us;
     uint64_t cpu_time_us;
     uint32_t instances_drawn;
@@ -187,6 +199,8 @@ typedef struct {
     uint32_t nanite_tris_drawn;
     uint32_t nb_svt_vram_kb;
     uint32_t mt_worker_threads;
+    uint32_t pcg_instances_emitted;
+    uint32_t pcg_pad0;
 } PoraRenderStats;
 
 _Static_assert(sizeof(PoraFrameUniforms) == 400, "FrameUniforms size must match Blood 400B v8 ABI");
@@ -207,7 +221,11 @@ _Static_assert(sizeof(PoraNaniteDrawTaskGpu) == 16, "NaniteDrawTaskGpu size must
 _Static_assert(sizeof(PoraNanitePrevInstanceGpu) == 32, "NanitePrevInstanceGpu size must match Blood 32B v8 ABI");
 _Static_assert(sizeof(PoraNbSvtBlockGpu) == 16, "NbSvtBlockGpu size must match Blood 16B v8 ABI");
 _Static_assert(sizeof(PoraNbSvtWeightsGpu) == 64, "NbSvtWeightsGpu size must match Blood 64B v8 ABI");
-_Static_assert(sizeof(PoraRenderStats) == 144, "RenderStats size must match Blood 144B v8 ABI");
+_Static_assert(sizeof(PoraFlatQuadGpu) == 64, "FlatQuadGpu size must match Blood");
+_Static_assert(sizeof(PoraLampDrawGpu) == 16, "LampDrawGpu size must match Blood");
+_Static_assert(sizeof(PoraRenderStats) == 152, "RenderStats size must match Blood 152B v10 ABI");
+
+void pora_metal_set_world_seed(uint32_t seed_lo, uint32_t seed_hi);
 
 int32_t pora_metal_upload_mesh_pool(
     const PoraVertexGpu *vertices,
@@ -258,6 +276,16 @@ int32_t pora_metal_upload_sdf_occluders(
     size_t occluder_count
 );
 
+// Sprites, panels and text over every following frame. `art` may only grow: a new count means new content.
+int32_t pora_metal_set_flat_layer(const PoraFlatQuadGpu *quads, size_t quad_count, const uint32_t *art, size_t art_count);
+
+// What the lamps of every following frame with rich lighting see, sorted by tile (`packages/pora_game/lamps.blood`).
+// 1 when this GPU has ray tracing hardware for the lighting of new games
+int32_t pora_metal_can_trace(void);
+int32_t pora_metal_use_metalfx(void);
+int32_t pora_metal_upload_ray_meshes(const uint32_t *meshes, size_t count);
+int32_t pora_metal_set_lamp_shadows(const PoraLampDrawGpu *draws, size_t draw_count, const PoraDrawInstance *instances, size_t instance_count);
+
 int32_t pora_metal_upload_nanite_dag(
     const PoraNaniteClusterGpu *clusters,
     size_t cluster_count,
@@ -291,6 +319,8 @@ int32_t pora_metal_render_png(
 );
 
 uint64_t pora_metal_device_name(uint8_t *dst, size_t dst_len);
+uint64_t pora_metal_last_error(uint8_t *dst, size_t dst_len);
+int32_t pora_metal_validate_shader_dir(const char *shader_dir);
 
 typedef struct {
     float move_x;
@@ -306,12 +336,21 @@ typedef struct {
     uint32_t buttons;
     uint32_t rpg_cmd_op;
     uint32_t rpg_cmd_arg;
+    // Raw input for any game: one bit per macOS key code, set when held or tapped since the last poll
+    uint32_t key_codes[4];
+    float mouse_dx; // points moved since the last poll, right and down positive
+    float mouse_dy;
+    uint32_t pad_buttons; // first gamepad: A B X Y, up down left right, L1 R1 L2 R2, start, from the lowest bit
+    float pad_sticks[4];  // left x, y, right x, y: -1 to 1, right and up positive
 } PoraWindowInput;
 
-_Static_assert(sizeof(PoraWindowInput) == 52, "WindowInput size must match Blood 52B v9 ABI");
+_Static_assert(sizeof(PoraWindowInput) == 96, "WindowInput size must match Blood");
 
-uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app);
+// `present` 0 draws every frame without showing it, to time the frame alone.
+uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title, uint32_t activate_app, uint32_t present);
 int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input);
+// Hides the pointer and keeps it in place while the window is in front, for mouse look.
+void pora_metal_win_capture_pointer(uint64_t win_handle, uint32_t capture);
 int32_t pora_metal_win_present(
     uint64_t win_handle,
     const PoraFrameUniforms *uniforms,

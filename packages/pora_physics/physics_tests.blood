@@ -500,3 +500,36 @@ test "w9_hero_cape_xpbd_96v_140t_capsule_collision_teleport_and_zero_alloc" {
     assert cape.max_stretch_ratio() < 0.08f32
     assert cape.particles[47].pos.dist(mtorso) < 2.0f32
 }
+
+test "w10_seeded_catacombs_cape_and_foliage_grounding" {
+    let ws = 9001u64
+    let bm = pora_math.BIOME_OBSIDIAN_CATACOMBS
+    let ff = pora_physics.FoliageField.new_for_biome(bm, 32u64)
+    ff.spawn_terrain_tufts_seeded(bm, ws, 555u64, 32u32, 0.0f32, 0.0f32, 2.5f32, 20.0f32)
+    assert ff.tufts.len() == 32u64 && ff.world_seed == ws
+    for i in 0..ff.tufts.len() {
+        let p = ff.tufts[i].base_pos
+        let th = pora_math.terrain_height_seeded(bm, ws, p.x, p.z)
+        assert std.f32.abs(p.y - th) < 1.0e-4f32
+    }
+    ff.reground_for_biome_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, 7777u64, 0.0f32, 0.0f32, 3.0f32, 24.0f32, 666u64)
+    assert ff.world_seed == 7777u64
+    for i in 0..ff.tufts.len() {
+        let p = ff.tufts[i].base_pos
+        let th = pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, 7777u64, p.x, p.z)
+        assert std.f32.abs(p.y - th) < 1.0e-4f32
+    }
+
+    let cape = pora_physics.HeroCapeXpbd.new(0.62f32, 1.12f32)
+    let cy = pora_math.terrain_height_seeded(bm, ws, 0.0f32, 0.0f32)
+    cape.step_seeded(
+        bm, ws,
+        pora_math.Vec3.new(-0.28f32, cy + 1.44f32, 0.14f32),
+        pora_math.Vec3.new( 0.28f32, cy + 1.44f32, 0.14f32),
+        pora_math.Vec3.new(0.0f32, cy + 1.32f32, 0.0f32),
+        pora_math.Vec3.new(0.0f32, cy + 0.94f32, 0.0f32),
+        pora_math.Vec3.new(0.0f32, 0.0f32, -4.0f32),
+        0.0f32, 0.5f32, 1.0f32 / 60.0f32,
+    )
+    assert cape.all_finite()
+}

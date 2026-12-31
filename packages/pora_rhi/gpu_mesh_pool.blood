@@ -13,6 +13,32 @@ pub struct GpuMeshPool {
     pub nanite_clusters: Vec<NaniteClusterGpu>
     pub nanite_packed_tris: Vec<u32>
     pub version: u64
+    /// First Nanite range that did not fit `MeshDescriptorGpu.pad0`; `cluster_count == 0` means none.
+    pub rejected_range: NaniteRangeReject
+}
+
+@derive(Copy)
+pub struct NaniteRangeReject {
+    pub mesh_id: u32
+    pub first_cluster: u64
+    pub cluster_count: u64
+}
+
+/// Keeps the first range that cannot be stored so cook and upload can refuse the whole pool.
+priv fn GpuMeshPool.accepts_nanite_range(mut pool: GpuMeshPool, mesh_id: u32, cluster_count: u64) -> bool {
+    let first = pool.nanite_clusters.len()
+    if nanite_mesh_range_fits(first, cluster_count) { return true }
+    if pool.rejected_range.cluster_count == 0u64 {
+        pool.rejected_range = NaniteRangeReject { mesh_id, first_cluster: first, cluster_count }
+    }
+    false
+}
+
+/// "" when every mesh kept its Nanite clusters; otherwise why one lost them. Cookers and GPU uploads must check it.
+pub fn GpuMeshPool.nanite_range_error(pool: GpuMeshPool) -> str {
+    let r = pool.rejected_range
+    if r.cluster_count == 0u64 { return "" }
+    "mesh ${r.mesh_id}: Nanite clusters ${r.first_cluster}+${r.cluster_count} do not fit the 16-bit range (max $NANITE_MESH_RANGE_MAX); split the pool or simplify the mesh"
 }
 
 pub fn GpuMeshPool.new(vert_cap: u64, idx_cap: u64, cluster_cap: u64) -> GpuMeshPool {
@@ -25,6 +51,7 @@ pub fn GpuMeshPool.new(vert_cap: u64, idx_cap: u64, cluster_cap: u64) -> GpuMesh
         nanite_clusters: Vec.with_capacity<NaniteClusterGpu>(0u64),
         nanite_packed_tris: Vec.with_capacity<u32>(0u64),
         version: 1u64,
+        rejected_range: NaniteRangeReject { mesh_id: 0u32, first_cluster: 0u64, cluster_count: 0u64 },
     }
 }
 
@@ -36,6 +63,7 @@ pub fn GpuMeshPool.clear(mut pool: GpuMeshPool) {
     pool.meshes.clear()
     pool.nanite_clusters.clear()
     pool.nanite_packed_tris.clear()
+    pool.rejected_range = NaniteRangeReject { mesh_id: 0u32, first_cluster: 0u64, cluster_count: 0u64 }
     pool.version += 1u64
 }
 
@@ -151,6 +179,7 @@ pub fn GpuMeshPool.set_mesh_nanite_dag_skinned(
     dag_clusters: [NaniteClusterGpu],
 ) {
     if mesh_id.to_u64() >= pool.meshes.len() || dag_clusters.len() == 0u64 { return }
+    if !pool.accepts_nanite_range(mesh_id, dag_clusters.len()) { return }
     let vert_base = pool.vertices.len().to_u32()
     let tri_base = pool.nanite_packed_tris.len().to_u32()
     let cl_base = pool.nanite_clusters.len().to_u32()
@@ -225,6 +254,7 @@ pub fn GpuMeshPool.set_mesh_nanite_dag_inplace(
     dag_clusters: [NaniteClusterGpu],
 ) {
     if mesh_id.to_u64() >= pool.meshes.len() || dag_clusters.len() == 0u64 { return }
+    if !pool.accepts_nanite_range(mesh_id, dag_clusters.len()) { return }
     let old = pool.meshes[mesh_id.to_u64()]
     let vert_base = old.first_vertex
     let tri_base = pool.nanite_packed_tris.len().to_u32()
@@ -260,6 +290,162 @@ pub fn GpuMeshPool.set_mesh_nanite_dag_inplace(
         pad0: pack_nanite_mesh_range(cl_base, dag_clusters.len().to_u32()),
     }
     pool.version += 1u64
+}
+
+/// Splices a single mesh (`src_mesh_id`) from a partial imported asset pool (`src`) into an existing
+/// slot (`dst_mesh_id`) of `dst`, normalizing its geometry & Nanite DAG spheres into unit
+/// `[-0.5, +0.5]^3` space and preserving `dst.mesh_count()` and 1:1 `skin_weights` alignment.
+pub fn GpuMeshPool.replace_mesh_from_pool(
+    mut dst: GpuMeshPool,
+    dst_mesh_id: u32,
+    src: GpuMeshPool,
+    src_mesh_id: u32,
+    override_mat_slot: u32,
+) -> bool {
+    if dst_mesh_id.to_u64() >= dst.meshes.len() || src_mesh_id.to_u64() >= src.meshes.len() {
+        return false
+    }
+    let n_sv = src.vertices.len()
+    if n_sv == 0u64 {
+        return false
+    }
+    if !dst.accepts_nanite_range(dst_mesh_id, unpack_nanite_cluster_count(src.meshes[src_mesh_id.to_u64()].pad0).to_u64()) {
+        return false
+    }
+
+    // 1. Compute bounding box across `src.vertices` (base + Nanite DAG verts for a single-mesh pack)
+    let p0 = std.simd.f32x4.to_array(src.vertices[0].pos_u)
+    let min_x = p0[0]
+    let max_x = p0[0]
+    let min_y = p0[1]
+    let max_y = p0[1]
+    let min_z = p0[2]
+    let max_z = p0[2]
+    for vi in 1u64..n_sv {
+        let pa = std.simd.f32x4.to_array(src.vertices[vi].pos_u)
+        if pa[0] < min_x { min_x = pa[0] }
+        if pa[0] > max_x { max_x = pa[0] }
+        if pa[1] < min_y { min_y = pa[1] }
+        if pa[1] > max_y { max_y = pa[1] }
+        if pa[2] < min_z { min_z = pa[2] }
+        if pa[2] > max_z { max_z = pa[2] }
+    }
+    let cx = (min_x + max_x) * 0.5f32
+    let cy = (min_y + max_y) * 0.5f32
+    let cz = (min_z + max_z) * 0.5f32
+    let ex = std.f32.max(max_x - min_x, 1.0e-4f32)
+    let ey = std.f32.max(max_y - min_y, 1.0e-4f32)
+    let ez = std.f32.max(max_z - min_z, 1.0e-4f32)
+    let min_e = std.f32.min(ex, std.f32.min(ey, ez))
+    let max_e = std.f32.max(ex, std.f32.max(ey, ez))
+    let inv_ex = 1.0f32 / ex
+    let inv_ey = 1.0f32 / ey
+    let inv_ez = 1.0f32 / ez
+    let inv_min_e = 1.0f32 / min_e
+    let inv_max_e = 1.0f32 / max_e
+
+    let v_base = dst.vertices.len().to_u32()
+    let i_base = dst.indices.len().to_u32()
+    let c_base = dst.clusters.len().to_u32()
+    let nt_base = dst.nanite_packed_tris.len().to_u32()
+    let nc_base = dst.nanite_clusters.len().to_u32()
+    let mat_slot = override_mat_slot & 15u32
+
+    // 2. Append normalized vertices & keep `skin_weights` aligned 1:1 if enabled
+    let zero_sw = SkinWeightGpu.unskinned()
+    let has_skin = dst.skin_weights.len() > 0u64
+    for vi in 0u64..n_sv {
+        let sv = src.vertices[vi]
+        let pa = std.simd.f32x4.to_array(sv.pos_u)
+        let na = std.simd.f32x4.to_array(sv.norm_v)
+        let nx = na[0] * ex
+        let ny = na[1] * ey
+        let nz = na[2] * ez
+        let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        let (nnx, nny, nnz) = if nlen > 1.0e-6f32 {
+            let inv_l = 1.0f32 / nlen
+            (nx * inv_l, ny * inv_l, nz * inv_l)
+        } else {
+            (0.0f32, 1.0f32, 0.0f32)
+        }
+        dst.vertices.push(VertexGpu {
+            pos_u: std.simd.f32x4.from_array([(pa[0] - cx) * inv_ex, (pa[1] - cy) * inv_ey, (pa[2] - cz) * inv_ez, pa[3]]),
+            norm_v: std.simd.f32x4.from_array([nnx, nny, nnz, na[3]]),
+        })
+        if has_skin {
+            dst.skin_weights.push(zero_sw)
+        }
+    }
+
+    // 3. Append rebased indices
+    let sm = src.meshes[src_mesh_id.to_u64()]
+    let idx_end = std.num.min(src.indices.len(), sm.first_index.to_u64() + sm.index_count.to_u64())
+    for ii in sm.first_index.to_u64()..idx_end {
+        dst.indices.push(v_base + src.indices[ii])
+    }
+
+    // 4. Append transformed legacy meshlet clusters
+    let cl_end = std.num.min(src.clusters.len(), sm.first_cluster.to_u64() + sm.cluster_count.to_u64())
+    for ci in sm.first_cluster.to_u64()..cl_end {
+        let sc = src.clusters[ci]
+        let bs = std.simd.f32x4.to_array(sc.bound_sphere)
+        let lp = std.simd.f32x4.to_array(sc.lod_parent_sphere)
+        let il = std.simd.f32x4.to_array(sc.index_lod_err)
+        let lp_r = if lp[3] >= 1.0e9f32 { lp[3] } else { lp[3] * inv_min_e }
+        dst.clusters.push(MeshletClusterGpu {
+            bound_sphere: std.simd.f32x4.from_array([(bs[0] - cx) * inv_ex, (bs[1] - cy) * inv_ey, (bs[2] - cz) * inv_ez, bs[3] * inv_min_e]),
+            cone_axis_cutoff: sc.cone_axis_cutoff,
+            lod_parent_sphere: std.simd.f32x4.from_array([(lp[0] - cx) * inv_ex, (lp[1] - cy) * inv_ey, (lp[2] - cz) * inv_ez, lp_r]),
+            index_lod_err: std.simd.f32x4.from_array([i_base.to_f32() + il[0], il[1], il[2], il[3]]),
+        })
+    }
+
+    // 5. Append packed Nanite triangles & transformed Nanite DAG clusters
+    for ti in 0u64..src.nanite_packed_tris.len() {
+        dst.nanite_packed_tris.push(src.nanite_packed_tris[ti])
+    }
+    let sn_first = unpack_nanite_first_cluster(sm.pad0).to_u64()
+    let sn_cnt_u32 = unpack_nanite_cluster_count(sm.pad0)
+    let sn_end = std.num.min(src.nanite_clusters.len(), sn_first + sn_cnt_u32.to_u64())
+    let added_nc: u32 = 0u32
+    for nci in sn_first..sn_end {
+        let nc = src.nanite_clusters[nci]
+        let cs = std.simd.f32x4.to_array(nc.cull_sphere)
+        let ls = std.simd.f32x4.to_array(nc.lod_sphere_err)
+        let ps = std.simd.f32x4.to_array(nc.parent_sphere_err)
+        let c_r = cs[3] * inv_min_e
+        let l_e = if ls[3] >= 1.0e9f32 { ls[3] } else { ls[3] * inv_max_e }
+        let p_e = if ps[3] >= 1.0e9f32 { ps[3] } else { ps[3] * inv_max_e }
+        let cr_f16 = pack_f16_ceil_u16(c_r)
+        dst.nanite_clusters.push(NaniteClusterGpu {
+            cull_sphere: std.simd.f32x4.from_array([(cs[0] - cx) * inv_ex, (cs[1] - cy) * inv_ey, (cs[2] - cz) * inv_ez, c_r]),
+            cone_axis_cutoff: nc.cone_axis_cutoff,
+            lod_sphere_err: std.simd.f32x4.from_array([(ls[0] - cx) * inv_ex, (ls[1] - cy) * inv_ey, (ls[2] - cz) * inv_ez, l_e]),
+            parent_sphere_err: std.simd.f32x4.from_array([(ps[0] - cx) * inv_ex, (ps[1] - cy) * inv_ey, (ps[2] - cz) * inv_ez, p_e]),
+            first_vertex: v_base + nc.first_vertex,
+            first_tri: nt_base + nc.first_tri,
+            counts_lod_page: nc.counts_lod_page,
+            radii_f16_packed: cr_f16 | (cr_f16 << 16u32),
+            group_id: nc.group_id,
+            material_slot_tag: mat_slot,
+            mesh_id: dst_mesh_id,
+            cluster_flags: nc.cluster_flags & (0xFFFF_FFFFu32 ^ NANITE_CLUSTER_SKINNED),
+        })
+        added_nc += 1u32
+    }
+
+    dst.meshes[dst_mesh_id.to_u64()] = MeshDescriptorGpu {
+        first_vertex: v_base + sm.first_vertex,
+        vertex_count: sm.vertex_count,
+        first_index: i_base,
+        index_count: sm.index_count,
+        first_cluster: c_base,
+        cluster_count: sm.cluster_count,
+        material_flags: mat_slot,
+        pad0: pack_nanite_mesh_range(nc_base, added_nc),
+    }
+    dst.version += 1u64
+    true
 }
 
 pub fn GpuMeshPool.gpu_bytes(pool: GpuMeshPool) -> u64 {

@@ -254,6 +254,9 @@ pub struct HeroArpgState {
     pub cd_rmb: f32
     pub cd_skill: [f32; 4]
     pub cd_flask: f32
+    /// View-only animation state (excluded from `checksum_u64`): full length of the current action & gait cycle `0..1`.
+    pub action_dur: f32
+    pub stride_phase: f32
     pub equip: [ArpgItem; 6]
     pub inv: [ArpgItem; 16]
 }
@@ -287,6 +290,7 @@ pub fn HeroArpgState.spawn(player_id: u8, active: bool, biome_id: u32, x: f32, z
         cd_lmb: 0.0f32, cd_rmb: 0.0f32,
         cd_skill: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
         cd_flask: 0.0f32,
+        action_dur: 0.0f32, stride_phase: 0.0f32,
         equip,
         inv,
     }
@@ -308,6 +312,7 @@ pub fn HeroArpgState.duplicate(h: HeroArpgState) -> HeroArpgState {
         combo_step: h.combo_step, action_tag: h.action_tag,
         combo_timer: h.combo_timer, action_timer: h.action_timer,
         cd_lmb: h.cd_lmb, cd_rmb: h.cd_rmb, cd_skill: h.cd_skill, cd_flask: h.cd_flask,
+        action_dur: h.action_dur, stride_phase: h.stride_phase,
         equip: h.equip, inv: h.inv,
     }
 }
@@ -348,8 +353,33 @@ pub struct EnemyArpgState {
     pub chill_timer: f32
     pub burn_timer: f32
     pub action_tag: u8
+    /// View-only animation state (excluded from `checksum_u64`), packed so the struct stays within 64 bytes:
+    /// action length in 1/100 s, gait cycle in 1/65536 turns, ground speed in m/s.
+    pub action_dur_cs: u8
+    pub stride_q16: u16
+    pub gait_speed: f32
     pub action_timer: f32
     pub attack_cd: f32
+}
+
+/// Forward `0..1` progress of an action from its countdown timer (`1` once finished).
+@inline pub fn action_phase(timer: f32, dur: f32) -> f32 {
+    if dur <= 0.0f32 { 1.0f32 } else { std.f32.clamp(1.0f32 - timer / dur, 0.0f32, 1.0f32) }
+}
+
+/// `W9ActorAnimInput.action_time`: world seconds in locomotion, forward `0..1` phase during an action.
+@inline pub fn HeroArpgState.anim_time(h: HeroArpgState, t_s: f32) -> f32 {
+    if h.action_tag == ACTION_TAG_LOCOMOTION { t_s } else { action_phase(h.action_timer, h.action_dur) }
+}
+
+/// `W9ActorAnimInput.action_time`: world seconds in locomotion, forward `0..1` phase during an action.
+@inline pub fn EnemyArpgState.anim_time(e: EnemyArpgState, t_s: f32) -> f32 {
+    if e.action_tag == ACTION_TAG_LOCOMOTION { t_s } else { action_phase(e.action_timer, e.action_dur_cs.to_f32() / 100.0f32) }
+}
+
+/// Gait cycle position `0..1`.
+@inline pub fn EnemyArpgState.stride_phase(e: EnemyArpgState) -> f32 {
+    e.stride_q16.to_f32() / 65536.0f32
 }
 
 pub fn EnemyArpgState.empty() -> EnemyArpgState {
@@ -359,6 +389,7 @@ pub fn EnemyArpgState.empty() -> EnemyArpgState {
         hp: 0.0f32, max_hp: 0.0f32, flash: 0.0f32,
         chill_timer: 0.0f32, burn_timer: 0.0f32,
         action_tag: 0u8, action_timer: 0.0f32, attack_cd: 0.0f32,
+        action_dur_cs: 0u8, stride_q16: 0u16, gait_speed: 0.0f32,
     }
 }
 
@@ -388,7 +419,7 @@ pub fn SpellHazardState.empty() -> SpellHazardState {
     }
 }
 
-/// Flat zero-alloc Action-RPG HUD snapshot exported by `pora_web` & `pora_cli` (140 B, non-Copy `Eq`).
+/// Flat zero-alloc Action-RPG HUD snapshot exported by `pora_web` & `pora_cli` (160 B / 40 u32, non-Copy `Eq`).
 @repr(C)
 @derive(Eq)
 pub struct ArpgHudSnapshot {
@@ -427,6 +458,11 @@ pub struct ArpgHudSnapshot {
     pub ally_downed: u32
     pub checksum_lo: u32
     pub checksum_hi: u32
+    pub boss_hp: f32
+    pub boss_max_hp: f32
+    pub boss_phase: u32
+    pub boss_flags: u32
+    pub world_seed_lo: u32
 }
 
 /// Full deterministic zero-alloc Co-Op Action-RPG simulation state (rollback-safe, 64-bit FNV-1a hashed).
@@ -434,12 +470,16 @@ pub struct ArpgHudSnapshot {
 pub struct CoopArpgState {
     pub tick: u32
     pub active_biome: u32
+    pub world_seed: u64
     pub rng_state: u64
     pub player_count: u8
     pub next_item_id: u16
     pub total_kills: u32
     pub boss_kills: u32
     pub survival_s: f32
+    /// Where the party starts and comes back to after a wipe; each hero stands at `hero_spawn_offset` from it.
+    pub camp_x: f32
+    pub camp_z: f32
     pub heroes: [HeroArpgState; 4]
     pub enemies: [EnemyArpgState; 48]
     pub hazards: [SpellHazardState; 32]
@@ -450,12 +490,15 @@ pub fn CoopArpgState.duplicate(s: CoopArpgState) -> CoopArpgState {
     CoopArpgState {
         tick: s.tick,
         active_biome: s.active_biome,
+        world_seed: s.world_seed,
         rng_state: s.rng_state,
         player_count: s.player_count,
         next_item_id: s.next_item_id,
         total_kills: s.total_kills,
         boss_kills: s.boss_kills,
         survival_s: s.survival_s,
+        camp_x: s.camp_x,
+        camp_z: s.camp_z,
         heroes: [
             s.heroes[0].duplicate(),
             s.heroes[1].duplicate(),
@@ -485,6 +528,8 @@ priv fn mix_item(hash: u64, it: ArpgItem) -> u64 {
 pub fn CoopArpgState.checksum_u64(s: CoopArpgState) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325u64
     h = pora_net.fnv1a_mix_u64(h, s.tick.to_u64() | (s.active_biome.to_u64() << 32u64))
+    h = pora_net.fnv1a_mix_u64(h, s.world_seed)
+    h = pora_net.fnv1a_mix_u64(h, s.camp_x.to_bits().to_u64() | (s.camp_z.to_bits().to_u64() << 32u64))
     h = pora_net.fnv1a_mix_u64(h, s.rng_state)
     h = pora_net.fnv1a_mix_u64(h, s.total_kills.to_u64() | (s.boss_kills.to_u64() << 32u64))
     h = pora_net.fnv1a_mix_u64(h, s.player_count.to_u64() | (s.next_item_id.to_u64() << 8u64) | (s.survival_s.to_bits().to_u64() << 32u64))
@@ -579,6 +624,24 @@ pub fn CoopArpgState.extract_hud_snapshot(s: CoopArpgState, player_id: u8) -> Ar
     } else {
         0u32
     }
+    let boss_hp = 0.0f32
+    let boss_max_hp = 0.0f32
+    let boss_phase: u32 = 0u32
+    let boss_flags: u32 = 0u32
+    for bi in 0..48u64 {
+        let be = s.enemies[bi]
+        if be.active && be.is_boss {
+            boss_hp = std.f32.max(0.0f32, be.hp)
+            boss_max_hp = std.f32.max(1.0f32, be.max_hp)
+            let frac = boss_hp / boss_max_hp
+            boss_phase = if frac < 0.20f32 { 3u32 } else if frac < 0.50f32 { 2u32 } else { 1u32 }
+            boss_flags = 1u32
+                | (if boss_phase >= 2u32 { 2u32 } else { 0u32 })
+                | (if boss_phase >= 3u32 { 4u32 } else { 0u32 })
+                | (if be.action_tag == ACTION_TAG_HEAVY_RMB && be.action_timer > 0.0f32 { 8u32 } else { 0u32 })
+            break
+        }
+    }
     let cs = s.checksum_u64()
     ArpgHudSnapshot {
         tick: s.tick,
@@ -616,5 +679,10 @@ pub fn CoopArpgState.extract_hud_snapshot(s: CoopArpgState, player_id: u8) -> Ar
         ally_downed: if ally.active && ally.downed { 1u32 } else { 0u32 },
         checksum_lo: (cs & 0xFFFF_FFFFu64).to_u32(),
         checksum_hi: ((cs >> 32u64) & 0xFFFF_FFFFu64).to_u32(),
+        boss_hp,
+        boss_max_hp,
+        boss_phase,
+        boss_flags,
+        world_seed_lo: (s.world_seed & 0xFFFF_FFFFu64).to_u32(),
     }
 }

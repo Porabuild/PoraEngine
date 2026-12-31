@@ -1,0 +1,108 @@
+/// The Model Context Protocol over stdin and stdout: one JSON-RPC message per line, each answered at once.
+namespace pora_mcp
+
+/// A tool call that fits the tool's schema.
+pub struct Call { pub id_json: str, pub tool: str, pub args: Option<std.json.Value> }
+
+pub fn stdin_reader() -> std.io.StdinLineReader {
+    std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 4_194_304u64, buffer_bytes: 16_384u64 })
+}
+
+pub fn Call.text(c: Call, key: str, fallback: str) -> str {
+    if c.args is .Some(a) { if a.get_view(key) is .Some(v) { return v.as_str() ?? fallback } }
+    fallback.clone()
+}
+
+pub fn Call.number(c: Call, key: str, fallback: u64) -> u64 {
+    if c.args is .Some(a) { if a.get_view(key) is .Some(v) { return v.as_u64() ?? fallback } }
+    fallback
+}
+
+priv fn payload_failed(payload_json: str) -> bool { payload_json.starts_with("{\"ok\":false") }
+
+/// The answer to a tool call. `payload_json` is one JSON object that starts with its `ok` field.
+pub fn tool_result(id_json: str, payload_json: str) -> str { tool_result_with_picture(id_json, payload_json, "") }
+
+/// The same with a PNG the agent can look at, as base64; "" for none.
+pub fn tool_result_with_picture(id_json: str, payload_json: str, png_base64: str) -> str {
+    let picture = if png_base64.is_empty() { "" } else { ",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$png_base64\"}" }
+    let failed = if payload_failed(payload_json) { ",\"isError\":true" } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${pora_args.json_escape(payload_json)}\"}$picture],\"structuredContent\":$payload_json$failed}}"
+}
+
+pub fn unknown_tool(c: Call) -> str { rpc_error(c.id_json, "-32601", "Unknown tool: ${c.tool}") }
+
+priv fn rpc_error(id_json: str, code: str, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":\"${pora_args.json_escape(message)}\"}}"
+}
+
+/// Sends one answer; false when nobody reads any more.
+pub fn send(line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe("$line\n")?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// What to do with one line: answer it, ignore it, or run a tool.
+priv enum Step { Answer { text: str }, Ignore, Run { call: Call } }
+
+priv fn take(line: str, server_name: str, tools_json: str) -> Step {
+    if line.trim().is_empty() { return .Ignore }
+    match move (try std.json.Value.parse(line.trim())) {
+        .Err(_) => .Answer { text: rpc_error("null", "-32700", "Parse error") }
+        .Ok(req) => {
+            let id = match req.get_view("id") { .Some(v) => v.encode(), .None => "null" }
+            let method = match req.get_view("method") { .Some(m) => m.as_str() ?? "", .None => "" }
+            if method == "notifications/initialized" || method == "notifications/cancelled" { return .Ignore }
+            if method == "ping" { return .Answer { text: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" } }
+            if method == "initialize" {
+                return .Answer { text: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"${pora_args.json_escape(server_name)}\",\"version\":\"0.9.0\"}}}" }
+            }
+            if method == "tools/list" { return .Answer { text: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":$tools_json}}" } }
+            if method != "tools/call" { return .Answer { text: rpc_error(id, "-32601", "Unknown method: $method") } }
+            let call = Call { id_json: id, tool: "", args: .None }
+            if req.get_view("params") is .Some(p) {
+                if p.get_view("name") is .Some(n) { call.tool = n.as_str() ?? "" }
+                if p.get_view("arguments") is .Some(a) { call.args = .Some(a.to_owned()) }
+            }
+            let args: Option<view std.json.Value> = match call.args { .Some(a) => .Some(a), .None => .None }
+            if mcp_schema_error(tools_json, call.tool, args) is .Some(why) {
+                return .Answer { text: tool_result(call.id_json, pora_args.err_json(why)) }
+            }
+            .Run { call: move call }
+        }
+    }
+}
+
+/// Waits for the next tool call. Everything else (handshake, tool list, ping, wrong calls) is answered here. `.None`
+/// when the client is gone.
+pub fn next_call(mut reader: std.io.StdinLineReader, server_name: str, tools_json: str) -> Option<Call> needs { std.sys.Stdio } {
+    while true {
+        let line: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => {
+                if !send(rpc_error("null", "-32700", "Invalid UTF-8 in JSON-RPC request")) { return .None }
+                continue
+            }
+            std.io.TooLong { .. } => {
+                if !send(rpc_error("null", "-32700", "JSON-RPC line exceeds 4 MiB limit")) { return .None }
+                continue
+            }
+        }
+        match move line {
+            .None => return .None
+            .Some(l) => {
+                match move take(l, server_name, tools_json) {
+                    .Ignore => {}
+                    .Answer { text } => if !send(text) { return .None }
+                    .Run { call } => return .Some(move call)
+                }
+            }
+        }
+    }
+    .None
+}

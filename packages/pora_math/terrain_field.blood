@@ -7,10 +7,13 @@
 /// and `pora_cli`/`pora_web` (mouse ray-terrain picking) all evaluate this exact `< 0.1 mm` field.
 namespace pora_math
 
-/// Canonical Wave 9 open-world survival location IDs.
+/// Canonical Wave 10 open-world survival location IDs.
 pub const BIOME_ASHEN_HIGHLANDS: u32 = 0u32
 pub const BIOME_SUNKEN_MIRE: u32 = 1u32
+pub const BIOME_OBSIDIAN_CATACOMBS: u32 = 2u32
 pub const W9_BIOME_COUNT: u32 = 2u32
+pub const W10_BIOME_COUNT: u32 = 3u32
+pub const W10_DEFAULT_WORLD_SEED: u64 = 2026u64
 
 /// Playable `512m × 512m` open-world basin half-extent inside the `16 km × 16 km` `WorldPos64` world.
 pub const PLAYABLE_BASIN_HALF_M: f32 = 256.0f32
@@ -19,6 +22,25 @@ pub const TERRAIN_CHUNK_SIZE_M: f32 = 64.0f32
 /// Mirror water plane elevations (meters, Y-up).
 pub const WATER_LEVEL_HIGHLANDS: f32 = -1.65f32
 pub const WATER_LEVEL_MIRE: f32 = 0.0f32
+pub const WATER_LEVEL_CATACOMBS: f32 = -0.35f32
+
+@inline
+@overflow(wrap)
+priv fn seed_delta_u32(world_seed: u64) -> u32 {
+    if world_seed == W10_DEFAULT_WORLD_SEED || world_seed == 0u64 {
+        return 0u32
+    }
+    let lo = (world_seed & 0xFFFF_FFFFu64).to_u32()
+    let hi = ((world_seed >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    let h = lo ^ (hi * 2246822519u32)
+    h = (h ^ (h >> 13u32)) * 1274126177u32
+    h ^ (h >> 16u32)
+}
+
+@inline priv fn seed_ofs_f32(world_seed: u64, mult: f32) -> f32 {
+    let sd = seed_delta_u32(world_seed)
+    if sd == 0u32 { 0.0f32 } else { ((sd & 0x0FFFu32).to_f32() - 2048.0f32) * mult }
+}
 
 @inline priv fn smooth01(t: f32) -> f32 {
     let x = std.f32.clamp(t, 0.0f32, 1.0f32)
@@ -128,28 +150,85 @@ priv fn mire_causeway_mask(x: f32, z: f32) -> f32 {
 
 /// Returns the mirror water plane Y elevation (meters) for `biome_id`.
 @inline pub fn terrain_water_level(biome_id: u32) -> f32 {
-    if biome_id == BIOME_SUNKEN_MIRE { WATER_LEVEL_MIRE } else { WATER_LEVEL_HIGHLANDS }
+    if biome_id == BIOME_SUNKEN_MIRE {
+        WATER_LEVEL_MIRE
+    } else if biome_id == BIOME_OBSIDIAN_CATACOMBS {
+        WATER_LEVEL_CATACOMBS
+    } else {
+        WATER_LEVEL_HIGHLANDS
+    }
 }
 
-/// Evaluates the continuous C¹ rolling open-world terrain height (meters, Y-up) at `(x, z)`.
-/// Bit-deterministic across Native Metal/Vulkan/DX12, WASM32, and Blood VM; 0 heap allocations.
-pub fn terrain_height(biome_id: u32, x_in: f32, z_in: f32) -> f32 {
+priv fn catacombs_seg_dist(px: f32, pz: f32, ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+    let vx = bx - ax
+    let vz = bz - az
+    let len2 = vx * vx + vz * vz
+    let t = if len2 > 1.0e-5f32 {
+        std.f32.clamp(((px - ax) * vx + (pz - az) * vz) / len2, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let dx = px - (ax + vx * t)
+    let dz = pz - (az + vz * t)
+    std.f32.sqrt(dx * dx + dz * dz)
+}
+
+/// Evaluates the continuous C¹ seeded terrain height (meters, Y-up) at `(x, z)` for all 3 biomes.
+/// Bit-deterministic across Metal/Vulkan/DX12/WebGPU/WASM32/VM; `seed == 2026` preserves Wave 9 bit-exact!
+pub fn terrain_height_seeded(biome_id: u32, world_seed: u64, x_in: f32, z_in: f32) -> f32 {
     if !std.f32.is_finite(x_in) || !std.f32.is_finite(z_in) {
         return 0.0f32
     }
     let x = std.f32.clamp(x_in, -100000.0f32, 100000.0f32)
     let z = std.f32.clamp(z_in, -100000.0f32, 100000.0f32)
     let r = std.f32.sqrt(x * x + z * z)
+    let sd = seed_delta_u32(world_seed)
+    let ox = if sd == 0u32 { 0.0f32 } else { seed_ofs_f32(world_seed, 0.045f32) }
+    let oz = if sd == 0u32 { 0.0f32 } else { seed_ofs_f32(world_seed ^ 0x55AA_33CCu64, 0.045f32) }
+
+    if biome_id == BIOME_OBSIDIAN_CATACOMBS {
+        // Subterranean vaulted Obsidian Catacombs aligned 1:1 with `wfc_anchor_coords(world_seed)`.
+        let (sx, sz, bx, bz, wx, wz) = wfc_anchor_coords(world_seed)
+        let (scx, scz) = wfc_cell_center_xz(sx, sz)
+        let (bcx, bcz) = wfc_cell_center_xz(bx, bz)
+        let (wcx, wcz) = wfc_cell_center_xz(wx, wz)
+
+        let ds = std.f32.sqrt((x - scx) * (x - scx) + (z - scz) * (z - scz))
+        let db = std.f32.sqrt((x - bcx) * (x - bcx) + (z - bcz) * (z - bcz))
+        let dw = std.f32.sqrt((x - wcx) * (x - wcx) + (z - wcz) * (z - wcz))
+        let dc_sw = catacombs_seg_dist(x, z, scx, scz, wcx, wcz)
+        let dc_wb = catacombs_seg_dist(x, z, wcx, wcz, bcx, bcz)
+        let dc_sb = catacombs_seg_dist(x, z, scx, scz, bcx, bcz)
+
+        let room_spawn = 1.0f32 - smoothstep_asc(14.0f32, 23.0f32, ds)
+        let room_boss = 1.0f32 - smoothstep_asc(16.0f32, 25.0f32, db)
+        let room_wing = 1.0f32 - smoothstep_asc(12.0f32, 21.0f32, dw)
+        let path_k = 1.0f32 - smoothstep_asc(7.5f32, 14.5f32, std.f32.min(dc_sw, std.f32.min(dc_wb, dc_sb)))
+        let open_k = std.f32.clamp(std.f32.max(std.f32.max(room_spawn, room_boss), std.f32.max(room_wing, path_k)), 0.0f32, 1.0f32)
+
+        // Seed-warped sunken obsidian alcove basins outside the starting courtyard (`-0.60m` < `-0.35m` water level)
+        let pool_n = fbm4(x * 0.055f32 + ox, z * 0.055f32 + oz, 2089u32 ^ sd)
+        let moat_ring = 1.0f32 - smoothstep_asc(2.5f32, 7.5f32, std.f32.abs(ds - (17.5f32 + pool_n * 5.5f32)))
+        let moat = moat_ring * smoothstep_asc(-0.20f32, 0.35f32, -pool_n)
+        let carved_floor = 0.25f32 + fbm4(x * 0.04f32 + ox, z * 0.04f32 + oz, 2003u32 ^ sd) * 0.24f32 - moat * 0.85f32
+        let basalt_wall = 9.5f32 + ridged3(x * 0.015f32 + ox * 0.2f32, z * 0.015f32 + oz * 0.2f32, 2333u32 ^ sd) * 14.0f32
+        let outer_k = smoothstep_asc(180.0f32, 265.0f32, r)
+        let h_cat = std.f32.lerp(basalt_wall, carved_floor, open_k)
+        // Keep hero spawn island (0, 0) dry and flat for clean PoE2 isometric camera framing.
+        let camp_k = 1.0f32 - smoothstep_asc(5.5f32, 10.5f32, r)
+        let h_camp = std.f32.lerp(h_cat, 0.30f32, camp_k)
+        return h_camp + outer_k * 18.0f32
+    }
 
     if biome_id == BIOME_SUNKEN_MIRE {
         // Sunken Obsidian Mire: flooded mirror-water basins (-1.3m..-0.15m) + mossy islands (+0.3m..+5.5m)
-        let macro_h = fbm4(x * 0.0115f32, z * 0.0115f32, 701u32) * 3.10f32
-        let hummock = fbm4(x * 0.036f32 + 4.2f32, z * 0.036f32 - 2.7f32, 919u32) * 1.15f32
-        let micro = value_noise_2d(x * 0.14f32, z * 0.14f32, 1201u32) * 0.14f32
+        let macro_h = fbm4(x * 0.0115f32 + ox, z * 0.0115f32 + oz, 701u32 ^ sd) * 3.10f32
+        let hummock = fbm4(x * 0.036f32 + 4.2f32 + ox, z * 0.036f32 - 2.7f32 + oz, 919u32 ^ sd) * 1.15f32
+        let micro = value_noise_2d(x * 0.14f32, z * 0.14f32, 1201u32 ^ sd) * 0.14f32
         let base_h = 0.05f32 + macro_h + hummock + micro
 
         // Gently raised mossy causeways threading across the mirror water basins
-        let causeway = mire_causeway_mask(x, z)
+        let causeway = mire_causeway_mask(x + ox * 4.0f32, z + oz * 4.0f32)
         let h_walk = base_h + causeway * (0.95f32 - std.f32.min(base_h, 0.95f32)) * 0.72f32
 
         // Raised Drowned Causeway landing island at (0, 0) safely above water line
@@ -158,23 +237,23 @@ pub fn terrain_height(biome_id: u32, x_in: f32, z_in: f32) -> f32 {
 
         // Towering volcanic mire rim escarpments past r > 208m extending into the 16 km horizon
         let rim_k = smoothstep_asc(196.0f32, 280.0f32, r)
-        let rim_h = rim_k * (16.5f32 + ridged3(x * 0.0085f32, z * 0.0085f32, 1453u32) * 18.0f32)
+        let rim_h = rim_k * (16.5f32 + ridged3(x * 0.0085f32, z * 0.0085f32, 1453u32 ^ sd) * 18.0f32)
         return h_spawn + rim_h
     }
 
     // Location 1: Ashen Highlands — sweeping rolling valley hills, mountain creek, trails & ridges
-    let hills = fbm4(x * 0.0095f32, z * 0.0095f32, 103u32) * 6.80f32
-    let ridges = ridged3(x * 0.017f32 + 2.1f32, z * 0.017f32 - 3.4f32, 311u32) * 3.40f32
-    let detail = fbm4(x * 0.052f32, z * 0.052f32, 521u32) * 0.65f32
+    let hills = fbm4(x * 0.0095f32 + ox, z * 0.0095f32 + oz, 103u32 ^ sd) * 6.80f32
+    let ridges = ridged3(x * 0.017f32 + 2.1f32 + ox, z * 0.017f32 - 3.4f32 + oz, 311u32 ^ sd) * 3.40f32
+    let detail = fbm4(x * 0.052f32, z * 0.052f32, 521u32 ^ sd) * 0.65f32
     let valley_bowl = smoothstep_asc(20.0f32, 210.0f32, r) * 3.20f32
     let h0 = 1.65f32 + hills + ridges + detail + valley_bowl
 
     // Smoothly grade worn dirt trails slightly flatter for readable ARPG traversal
-    let trail = highlands_trail_mask(x, z)
+    let trail = highlands_trail_mask(x + ox * 5.0f32, z + oz * 5.0f32)
     let h_trail = std.f32.lerp(h0, 1.85f32 + hills * 0.48f32 + detail * 0.25f32, trail * 0.62f32)
 
     // Carve winding rocky mountain creek dipping below WATER_LEVEL_HIGHLANDS (-1.65m)
-    let stream = highlands_stream_mask(x, z)
+    let stream = highlands_stream_mask(x + ox * 6.0f32, z + oz * 6.0f32)
     let h_stream = std.f32.lerp(h_trail, -2.15f32 + detail * 0.18f32, stream * 0.88f32)
 
     // Watch-Camp starting highland meadow clearing around (0, 0)
@@ -183,50 +262,72 @@ pub fn terrain_height(biome_id: u32, x_in: f32, z_in: f32) -> f32 {
 
     // Dramatic outer highland mountain escarpment past r > 200m into 16 km horizon
     let outer_k = smoothstep_asc(192.0f32, 284.0f32, r)
-    let outer_h = outer_k * (22.0f32 + ridged3(x * 0.0075f32, z * 0.0075f32, 643u32) * 24.0f32)
+    let outer_h = outer_k * (22.0f32 + ridged3(x * 0.0075f32, z * 0.0075f32, 643u32 ^ sd) * 24.0f32)
     h_camp + outer_h
 }
 
-/// Evaluates the exact unit surface normal (`y > 0`) at `(x, z)` via symmetric central differences.
-pub fn terrain_normal(biome_id: u32, x_in: f32, z_in: f32) -> Vec3 {
+/// Evaluates the continuous C¹ rolling open-world terrain height at default seed (`2026`).
+pub fn terrain_height(biome_id: u32, x_in: f32, z_in: f32) -> f32 {
+    terrain_height_seeded(biome_id, W10_DEFAULT_WORLD_SEED, x_in, z_in)
+}
+
+/// Evaluates the exact unit surface normal (`y > 0`) at `(x, z)` for `world_seed`.
+pub fn terrain_normal_seeded(biome_id: u32, world_seed: u64, x_in: f32, z_in: f32) -> Vec3 {
     if !std.f32.is_finite(x_in) || !std.f32.is_finite(z_in) {
         return VEC3_UP
     }
     let x = std.f32.clamp(x_in, -100000.0f32, 100000.0f32)
     let z = std.f32.clamp(z_in, -100000.0f32, 100000.0f32)
     let eps = 0.15f32
-    let hx0 = terrain_height(biome_id, x - eps, z)
-    let hx1 = terrain_height(biome_id, x + eps, z)
-    let hz0 = terrain_height(biome_id, x, z - eps)
-    let hz1 = terrain_height(biome_id, x, z + eps)
+    let hx0 = terrain_height_seeded(biome_id, world_seed, x - eps, z)
+    let hx1 = terrain_height_seeded(biome_id, world_seed, x + eps, z)
+    let hz0 = terrain_height_seeded(biome_id, world_seed, x, z - eps)
+    let hz1 = terrain_height_seeded(biome_id, world_seed, x, z + eps)
     let dx = (hx1 - hx0) / (2.0f32 * eps)
     let dz = (hz1 - hz0) / (2.0f32 * eps)
     let n = Vec3.new(-dx, 1.0f32, -dz).normalize_or_zero()
     if n.y <= 0.0f32 || !n.is_finite() { VEC3_UP } else { n }
 }
 
-/// Computes normalized triplanar material weights `(grass, rock, mud, water_depth)` at `(x, z)`.
-/// `grass + rock + mud == 1.0`, `water_depth = max(0.0, water_level - height)`.
-pub fn terrain_splat_weights(biome_id: u32, x_in: f32, z_in: f32) -> Vec4 {
+/// Evaluates the exact unit surface normal (`y > 0`) at `(x, z)` for default seed (`2026`).
+pub fn terrain_normal(biome_id: u32, x_in: f32, z_in: f32) -> Vec3 {
+    terrain_normal_seeded(biome_id, W10_DEFAULT_WORLD_SEED, x_in, z_in)
+}
+
+/// Computes normalized triplanar material weights `(grass, rock, mud, water_depth)` at `(x, z)` for `world_seed`.
+pub fn terrain_splat_weights_seeded(biome_id: u32, world_seed: u64, x_in: f32, z_in: f32) -> Vec4 {
     if !std.f32.is_finite(x_in) || !std.f32.is_finite(z_in) {
         return Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
     let x = std.f32.clamp(x_in, -100000.0f32, 100000.0f32)
     let z = std.f32.clamp(z_in, -100000.0f32, 100000.0f32)
-    let h = terrain_height(biome_id, x, z)
-    let n = terrain_normal(biome_id, x, z)
+    let h = terrain_height_seeded(biome_id, world_seed, x, z)
+    let n = terrain_normal_seeded(biome_id, world_seed, x, z)
     let wl = terrain_water_level(biome_id)
     let water_depth = std.f32.max(0.0f32, wl - h)
 
+    if biome_id == BIOME_OBSIDIAN_CATACOMBS {
+        let slope = std.f32.clamp(1.0f32 - n.y, 0.0f32, 1.0f32)
+        let wall_rock = std.f32.clamp(smoothstep_asc(0.10f32, 0.30f32, slope) + smoothstep_asc(2.0f32, 6.0f32, h) * 0.8f32, 0.0f32, 1.0f32)
+        let ash_mud = (1.0f32 - smoothstep_asc(-0.08f32, 0.65f32, h - wl)) * (1.0f32 - wall_rock * 0.7f32)
+        let flagstone = std.f32.max(0.0f32, 1.0f32 - wall_rock - ash_mud)
+        let sum = flagstone + wall_rock + ash_mud
+        let inv = if sum > 1.0e-5f32 { 1.0f32 / sum } else { 1.0f32 }
+        return Vec4.new(flagstone * inv, wall_rock * inv, ash_mud * inv, water_depth)
+    }
+
+    let sd = seed_delta_u32(world_seed)
+    let ox = if sd == 0u32 { 0.0f32 } else { seed_ofs_f32(world_seed, 0.045f32) }
+    let oz = if sd == 0u32 { 0.0f32 } else { seed_ofs_f32(world_seed ^ 0x55AA_33CCu64, 0.045f32) }
     let slope = std.f32.clamp(1.0f32 - n.y, 0.0f32, 1.0f32)
     let high_rock = smoothstep_asc(10.5f32, 20.0f32, h) * 0.65f32
     let rock_w = std.f32.clamp(smoothstep_asc(0.14f32, 0.38f32, slope) + high_rock, 0.0f32, 1.0f32)
 
     let shore_mud = 1.0f32 - smoothstep_asc(-0.10f32, 0.85f32, h - wl)
     let path_mud = if biome_id == BIOME_SUNKEN_MIRE {
-        std.f32.max(shore_mud, mire_causeway_mask(x, z) * 0.55f32)
+        std.f32.max(shore_mud, mire_causeway_mask(x + ox * 4.0f32, z + oz * 4.0f32) * 0.55f32)
     } else {
-        std.f32.max(shore_mud, highlands_trail_mask(x, z) * 0.85f32)
+        std.f32.max(shore_mud, highlands_trail_mask(x + ox * 5.0f32, z + oz * 5.0f32) * 0.85f32)
     }
     let mud_w = std.f32.clamp(path_mud * (1.0f32 - rock_w * 0.65f32), 0.0f32, 1.0f32)
     let grass_w = std.f32.max(0.0f32, 1.0f32 - rock_w - mud_w)
@@ -236,13 +337,22 @@ pub fn terrain_splat_weights(biome_id: u32, x_in: f32, z_in: f32) -> Vec4 {
     Vec4.new(grass_w * inv, rock_w * inv, mud_w * inv, water_depth)
 }
 
-/// Returns `true` iff `(x, z)` lies inside the walkable `512m × 512m` open-world basin on navigable
-/// slope (`n.y >= 0.52`) and shallow/dry ground (`water_depth <= 0.85m`).
-pub fn terrain_is_walkable(biome_id: u32, x: f32, z: f32) -> bool {
+/// Computes normalized triplanar material weights at default seed (`2026`).
+pub fn terrain_splat_weights(biome_id: u32, x_in: f32, z_in: f32) -> Vec4 {
+    terrain_splat_weights_seeded(biome_id, W10_DEFAULT_WORLD_SEED, x_in, z_in)
+}
+
+/// Returns `true` iff `(x, z)` lies inside the walkable `512m × 512m` basin for `world_seed`.
+pub fn terrain_is_walkable_seeded(biome_id: u32, world_seed: u64, x: f32, z: f32) -> bool {
     if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return false }
     if std.f32.abs(x) > PLAYABLE_BASIN_HALF_M || std.f32.abs(z) > PLAYABLE_BASIN_HALF_M { return false }
-    let h = terrain_height(biome_id, x, z)
-    let n = terrain_normal(biome_id, x, z)
+    let h = terrain_height_seeded(biome_id, world_seed, x, z)
+    let n = terrain_normal_seeded(biome_id, world_seed, x, z)
     let depth = std.f32.max(0.0f32, terrain_water_level(biome_id) - h)
     n.y >= 0.52f32 && depth <= 0.85f32
+}
+
+/// Returns `true` iff `(x, z)` lies inside the walkable `512m × 512m` basin at default seed (`2026`).
+pub fn terrain_is_walkable(biome_id: u32, x: f32, z: f32) -> bool {
+    terrain_is_walkable_seeded(biome_id, W10_DEFAULT_WORLD_SEED, x, z)
 }

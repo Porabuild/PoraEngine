@@ -32,6 +32,7 @@ pub enum LobbyWireKind {
     PeerJoined
     PeerLeft
     StartMatch
+    WorldUpdated
     Error
 }
 
@@ -40,7 +41,13 @@ pub struct LobbyWireEvent {
     pub kind: LobbyWireKind
     pub slot: u8
     pub peers: u8
-    pub seed: u32
+    pub biome: u8
+    pub seed: u64
+    pub host_slot: u8
+    /// Match number from `start_match` (1..255); 0 when the message has none
+    pub epoch: u8
+    /// Taken slots from `peerSlots`, one bit each; 0 when the message has none
+    pub slots: u8
 }
 
 // =============================================================================
@@ -567,18 +574,41 @@ pub fn ws_decode_frame(buf: [u8], mut out_payload: [u8]) -> WsDecodeResult {
 // =============================================================================
 // Zero-Alloc Lobby JSON Control Helpers (Matches `web/lobby_server.mjs` 1:1)
 // =============================================================================
-pub fn ws_build_join_room_json(room_code: [u8], seed: u32, mut out: [u8]) -> u32 {
+priv fn append_u64_ascii(mut out: [u8], pos: u64, val: u64) -> u64 {
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v = val
+    if v == 0u64 {
+        digits[0] = 48u8
+        n = 1u64
+    } else {
+        while v > 0u64 && n < 20u64 {
+            digits[n] = (48u64 + (v % 10u64)).to_u8()
+            v = v / 10u64
+            n += 1u64
+        }
+    }
+    if pos + n > out.len() { return out.len() + 1u64 }
+    for i in 0..n {
+        out[pos + i] = digits[n - 1u64 - i]
+    }
+    pos + n
+}
+
+pub fn ws_build_join_room_json(room_code: [u8], seed: u64, biome_id: u8, mut out: [u8]) -> u32 {
     if room_code.len() != 9u64 { return 0u32 }
     let p: u64 = 0u64
     p = append_bytes(mut out, p, "{\"type\":\"join_room\",\"room\":\"")
     p = append_bytes(mut out, p, room_code)
     p = append_bytes(mut out, p, "\",\"seed\":")
-    p = append_u32_ascii(mut out, p, seed)
+    p = append_u64_ascii(mut out, p, seed)
+    p = append_bytes(mut out, p, ",\"biome\":")
+    p = append_u32_ascii(mut out, p, biome_id.to_u32())
     p = append_bytes(mut out, p, "}")
     if p > out.len() { 0u32 } else { p.to_u32() }
 }
 
-pub fn ws_build_create_room_json(room_code: [u8], seed: u32, mut out: [u8]) -> u32 {
+pub fn ws_build_create_room_json(room_code: [u8], seed: u64, biome_id: u8, mut out: [u8]) -> u32 {
     let p: u64 = 0u64
     p = append_bytes(mut out, p, "{\"type\":\"create_room\"")
     if room_code.len() == 9u64 {
@@ -587,15 +617,19 @@ pub fn ws_build_create_room_json(room_code: [u8], seed: u32, mut out: [u8]) -> u
         p = append_bytes(mut out, p, "\"")
     }
     p = append_bytes(mut out, p, ",\"seed\":")
-    p = append_u32_ascii(mut out, p, seed)
+    p = append_u64_ascii(mut out, p, seed)
+    p = append_bytes(mut out, p, ",\"biome\":")
+    p = append_u32_ascii(mut out, p, biome_id.to_u32())
     p = append_bytes(mut out, p, "}")
     if p > out.len() { 0u32 } else { p.to_u32() }
 }
 
-pub fn ws_build_start_match_json(seed: u32, mut out: [u8]) -> u32 {
+pub fn ws_build_start_match_json(seed: u64, biome_id: u8, mut out: [u8]) -> u32 {
     let p: u64 = 0u64
     p = append_bytes(mut out, p, "{\"type\":\"start_match\",\"seed\":")
-    p = append_u32_ascii(mut out, p, seed)
+    p = append_u64_ascii(mut out, p, seed)
+    p = append_bytes(mut out, p, ",\"biome\":")
+    p = append_u32_ascii(mut out, p, biome_id.to_u32())
     p = append_bytes(mut out, p, "}")
     if p > out.len() { 0u32 } else { p.to_u32() }
 }
@@ -631,23 +665,71 @@ priv fn parse_json_u32_field(json: [u8], key_pattern: [u8], default_v: u32) -> u
     if any { acc.to_u32() } else { default_v }
 }
 
+priv fn parse_json_u64_field(json: [u8], key_pattern: [u8], default_v: u64) -> u64 {
+    let ix = find_subslice(json, key_pattern)
+    if ix == std.u64.MAX { return default_v }
+    let p = ix + key_pattern.len()
+    while p < json.len() && (json[p] == 32u8 || json[p] == 58u8) { p += 1u64 }
+    let max_u64 = std.u64.MAX
+    let acc: u64 = 0u64
+    let any = false
+    while p < json.len() && json[p] >= 48u8 && json[p] <= 57u8 {
+        let d = (json[p] - 48u8).to_u64()
+        if acc > (max_u64 - d) / 10u64 {
+            acc = max_u64
+        } else {
+            acc = acc * 10u64 + d
+        }
+        any = true
+        p += 1u64
+    }
+    if any { acc } else { default_v }
+}
+
+priv fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// `"peerSlots":[0,1,3]` as a bit mask
+priv fn parse_peer_slots(json: [u8]) -> u8 {
+    let key: [u8] = "\"peerSlots\":["
+    let ix = find_subslice(json, key)
+    if ix == std.u64.MAX { return 0u8 }
+    let mask = 0u8
+    for i in (ix + key.len())..json.len() {
+        if json[i] == 93u8 { break }
+        if json[i] >= 48u8 && json[i] < 52u8 { mask = mask | (1u8 << (json[i] - 48u8)) }
+    }
+    mask
+}
+
 /// Parses a `web/lobby_server.mjs` JSON control text payload with zero heap allocations.
+/// Only the leading `type` decides the kind: relayed `signal` messages hold text chosen by other players.
 pub fn ws_parse_lobby_event(json: [u8]) -> LobbyWireEvent {
-    let kind: LobbyWireKind = if find_subslice(json, "\"room_joined\"") != std.u64.MAX {
+    let kind: LobbyWireKind = if starts_with_bytes(json, "{\"type\":\"room_joined\"") {
         .RoomJoined
-    } else if find_subslice(json, "\"peer_joined\"") != std.u64.MAX {
+    } else if starts_with_bytes(json, "{\"type\":\"peer_joined\"") {
         .PeerJoined
-    } else if find_subslice(json, "\"peer_left\"") != std.u64.MAX {
+    } else if starts_with_bytes(json, "{\"type\":\"peer_left\"") {
         .PeerLeft
-    } else if find_subslice(json, "\"start_match\"") != std.u64.MAX {
+    } else if starts_with_bytes(json, "{\"type\":\"start_match\"") {
         .StartMatch
-    } else if find_subslice(json, "\"error\"") != std.u64.MAX {
+    } else if starts_with_bytes(json, "{\"type\":\"world_updated\"") {
+        .WorldUpdated
+    } else if starts_with_bytes(json, "{\"type\":\"error\"") {
         .Error
     } else {
         .Unknown
     }
     let slot = std.num.min(parse_json_u32_field(json, "\"slot\"", 0u32), 255u32).to_u8()
     let peers = std.num.min(parse_json_u32_field(json, "\"peers\"", 1u32), 255u32).to_u8()
-    let seed = parse_json_u32_field(json, "\"seed\"", 2026u32)
-    LobbyWireEvent { kind, slot, peers, seed }
+    let biome = std.num.min(parse_json_u32_field(json, "\"biome\"", 0u32), 255u32).to_u8()
+    let seed = parse_json_u64_field(json, "\"seed\"", 2026u64)
+    let host_slot = std.num.min(parse_json_u32_field(json, "\"hostSlot\"", 0u32), 255u32).to_u8()
+    let epoch = std.num.min(parse_json_u32_field(json, "\"epoch\"", 0u32), 255u32).to_u8()
+    LobbyWireEvent { kind, slot, peers, biome, seed, host_slot, epoch, slots: parse_peer_slots(json) }
 }

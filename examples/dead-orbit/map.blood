@@ -1,0 +1,173 @@
+/// The station's floor plan and everything computed from it: walls, ceilings, ways around corners.
+///
+/// One letter is 2 by 2 metres. '#' is solid. Small letters are floor: a dock, q crew quarters, s cargo hold, o control
+/// room, m med bay, r reactor hall, c corridor. Capital letters are the same floor with furniture on it, K a power
+/// coupling, R the reactor. 'D' is a door, 'L' the door that needs the key card. North is up (-Z).
+namespace game
+
+const MAP: [str; 31] = [
+    "########################",
+    "#######rrrrKrrrrr#######",
+    "#######rrrrrrrrrr#######",
+    "#######rr#rrrr#rr#######",
+    "#######KrrrRRrrrK#######",
+    "#######rrrrRRrrrr#######",
+    "#######rr#rrrr#rr#######",
+    "#######rrrrrrrrrr#######",
+    "#######rrrrrrrrrr#######",
+    "###########L############",
+    "#ooooooo###c#####mmmmm##",
+    "#oOOOooo###c#####mMmMm##",
+    "#oooooooDcccccccDmmmmm##",
+    "#ooOOooo###c#####mmmmm##",
+    "#ooooooo###c############",
+    "####D######D############",
+    "####c##sssssssssss######",
+    "####c##ssSsssssSss######",
+    "####c##sss#sss#sss######",
+    "####ccDsssssssssss######",
+    "#######ssSsssssSss######",
+    "#######sss#sss#sss######",
+    "#######sssssssssss######",
+    "############D###########",
+    "#qqqqqqq####c####aaaaaa#",
+    "#qQqQqQq####c####aaaaaa#",
+    "#qqqqqqqDcccc####aaAaaa#",
+    "#qqqqqqq####c####aaaaaa#",
+    "#QqqqqqQ####ccccDaaaaaa#",
+    "#################aaaaaa#",
+    "########################",
+]
+const COLS: u32 = 24u32
+const ROWS: u32 = 31u32
+const CELLS: u64 = 744u64
+/// Metres per letter
+const CELL: f32 = 2.0f32
+/// Solid walls reach this high, above every ceiling
+const TOP: f32 = 9.0f32
+const FAR: u16 = 60000u16
+
+@derive(Copy, Eq)
+struct Spot { col: u32, row: u32 }
+
+/// Outside the plan everything is solid.
+fn letter(col: u32, row: u32) -> u8 { if col < COLS && row < ROWS { MAP[row.to_u64()].byte(col.to_u64()) } else { '#' } }
+
+fn is_door(ch: u8) -> bool { ch == 'D' || ch == 'L' }
+
+/// The room a letter belongs to, as its small letter. Doors have their own.
+fn room_of(ch: u8) -> u8 {
+    if ch == 'K' || ch == 'R' { 'r' } else if is_door(ch) || ch == '#' || ch >= 'a' { ch } else { ch - 'A' + 'a' }
+}
+
+fn height_of(room: u8) -> f32 {
+    if room == '#' { 0.0f32 } else if is_door(room) { 2.6f32 } else if room == 'c' { 2.9f32 } else if room == 'r' { 8.0f32 }
+    else if room == 's' { 5.0f32 } else if room == 'a' { 4.4f32 } else if room == 'o' { 3.8f32 } else { 3.3f32 }
+}
+
+fn can_stand(ch: u8, unlocked: bool) -> bool { ch == 'D' || (ch == 'L' && unlocked) || ch >= 'a' }
+
+fn v3(x: f32, y: f32, z: f32) -> pora_math.Vec3 { pora_math.Vec3.new(x, y, z) }
+
+/// Middle of a cell at height `y`
+fn mid(col: u32, row: u32, y: f32) -> pora_math.Vec3 { v3((col.to_f32() + 0.5f32) * CELL, y, (row.to_f32() + 0.5f32) * CELL) }
+
+fn spot_at(p: pora_math.Vec3) -> Spot {
+    Spot { col: std.f32.max(0.0f32, p.x / CELL).to_u32(), row: std.f32.max(0.0f32, p.z / CELL).to_u32() }
+}
+
+fn room_at(p: pora_math.Vec3) -> u8 { let s = spot_at(p); room_of(letter(s.col, s.row)) }
+
+@derive(Copy)
+struct Area { room: u8, col: u32, row: u32, w: u32, h: u32 }
+
+/// Cells of the same room joined into as few boxes as is easy: first to the right, then down.
+fn areas() -> Vec<Area> {
+    let out = Vec.new<Area>()
+    let used = Vec.new<bool>()
+    for _ in 0u64..CELLS { used.push(false) }
+    for row in 0u32..ROWS {
+        for col in 0u32..COLS {
+            if used[(row * COLS + col).to_u64()] { continue }
+            let room = room_of(letter(col, row))
+            let w: u32 = 1u32
+            while col + w < COLS && room_of(letter(col + w, row)) == room && !used[(row * COLS + col + w).to_u64()] { w += 1u32 }
+            let h: u32 = 1u32
+            while row + h < ROWS {
+                let same = true
+                for k in col..col + w { if room_of(letter(k, row + h)) != room || used[((row + h) * COLS + k).to_u64()] { same = false } }
+                if !same { break }
+                h += 1u32
+            }
+            for r in row..row + h { for k in col..col + w { used[(r * COLS + k).to_u64()] = true } }
+            out.push(Area { room, col, row, w, h })
+        }
+    }
+    out
+}
+
+/// Steps from every cell to `goal`, walking around walls, furniture and the locked door. `FAR` where there is no way.
+fn ways_to(goal: Spot, unlocked: bool) -> Vec<u16> {
+    let dist = Vec.with_capacity<u16>(CELLS)
+    for _ in 0u64..CELLS { dist.push(FAR) }
+    if goal.col >= COLS || goal.row >= ROWS { return dist }
+    let queue = Vec.with_capacity<Spot>(CELLS)
+    queue.push(goal)
+    dist[(goal.row * COLS + goal.col).to_u64()] = 0u16
+    let next: u64 = 0u64
+    while next < queue.len() {
+        let at = queue[next]
+        next += 1u64
+        let d = dist[(at.row * COLS + at.col).to_u64()]
+        // The plan has a solid border, so these never leave it
+        for to in [Spot { col: at.col + 1u32, row: at.row }, Spot { col: std.num.max(at.col, 1u32) - 1u32, row: at.row },
+            Spot { col: at.col, row: at.row + 1u32 }, Spot { col: at.col, row: std.num.max(at.row, 1u32) - 1u32 }] {
+            if !can_stand(letter(to.col, to.row), unlocked) { continue }
+            let i = (to.row * COLS + to.col).to_u64()
+            if dist[i] != FAR { continue }
+            dist[i] = d + 1u16
+            queue.push(to)
+        }
+    }
+    dist
+}
+
+fn way_length(dist: Vec<u16>, p: pora_math.Vec3) -> u16 {
+    let s = spot_at(p)
+    if s.col < COLS && s.row < ROWS { dist[(s.row * COLS + s.col).to_u64()] } else { FAR }
+}
+
+/// Where to walk next from `p` to get closer: the middle of a neighbour cell, corners cut only when both sides are free.
+fn next_way(dist: Vec<u16>, p: pora_math.Vec3, unlocked: bool) -> pora_math.Vec3 {
+    let s = spot_at(p)
+    let best = way_length(dist, p)
+    let to = mid(s.col, s.row, p.y)
+    for dr in 0u32..3u32 {
+        for dc in 0u32..3u32 {
+            if s.col + dc == 0u32 || s.row + dr == 0u32 { continue }
+            let (c, r) = (s.col + dc - 1u32, s.row + dr - 1u32)
+            if !can_stand(letter(c, r), unlocked) { continue }
+            if dc != 1u32 && dr != 1u32 {
+                let (side, other) = (letter(c, s.row), letter(s.col, r))
+                if !can_stand(side, unlocked) || !can_stand(other, unlocked) || is_door(side) || is_door(other) { continue }
+            }
+            let d = dist[(r * COLS + c).to_u64()]
+            if d < best { best = d; to = mid(c, r, p.y) }
+        }
+    }
+    to
+}
+
+test "the plan is whole: equal rows, a solid border, every room reachable" {
+    for r in 0u64..MAP.len() { assert MAP[r].len() == COLS.to_u64() }
+    for c in 0u32..COLS { assert letter(c, 0u32) == '#' && letter(c, ROWS - 1u32) == '#' }
+    for r in 0u32..ROWS { assert letter(0u32, r) == '#' && letter(COLS - 1u32, r) == '#' }
+    let open = ways_to(START, true)
+    let shut = ways_to(START, false)
+    for r in 0u32..ROWS {
+        for c in 0u32..COLS {
+            if can_stand(letter(c, r), true) { assert open[(r * COLS + c).to_u64()] != FAR }
+            if room_of(letter(c, r)) == 'r' { assert shut[(r * COLS + c).to_u64()] == FAR }
+        }
+    }
+}

@@ -3,11 +3,14 @@ Package {
     version: "0.1.0"
     entry: "pora_cli.main"
     deps: [
+        Dep { name: "pora_args" }
+        Dep { name: "pora_mcp" }
         Dep { name: "pora_math" }
         Dep { name: "pora_ecs" }
         Dep { name: "pora_scene" }
         Dep { name: "pora_rhi" }
         Dep { name: "pora_assets" }
+        Dep { name: "pora_cook" }
         Dep { name: "pora_geometry" }
         Dep { name: "pora_physics" }
         Dep { name: "pora_anim" }

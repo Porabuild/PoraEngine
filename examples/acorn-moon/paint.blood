@@ -1,0 +1,429 @@
+/// Drawing. Everything here only reads the state.
+namespace game
+
+const PX: f32 = 0.0625f32
+
+/// Colors that differ between the levels
+priv struct Mood { sky_top: u32, sky_low: u32, hills: str, pines: str, ground: str, haze: u32, deep: u32 }
+
+priv fn mood_of(level: u32) -> Mood {
+    if level == 0u32 {
+        Mood {
+            sky_top: 0x0d1238u32, sky_low: 0x4a5fa8u32, haze: 0x8fb4e8u32, deep: 0x182350u32,
+            hills: "A=2f3f7c B=4b60a6 C=28366c", pines: "A=182350 B=2c3f7a",
+            ground: "L=a4e8a8 G=43a078 g=2b7264 E=3b3458 F=4c4470 Q=2c2743 R=655d8c M=7a5470 N=523650 A=e0607a W=f4e6dc Y=ffe08a P=f0e0ff",
+        }
+    } else if level == 1u32 {
+        Mood {
+            sky_top: 0x07182eu32, sky_low: 0x2f7d8cu32, haze: 0x7fd8d0u32, deep: 0x0c2b40u32,
+            hills: "A=1d5468 B=338396 C=184758", pines: "A=0c2b40 B=1c5064",
+            ground: "L=8ce6dc G=2c8a92 g=1e5f70 E=263556 F=354872 Q=1c2843 R=4b6294 M=6a5a70 N=443a52 A=62b8f0 W=e4f0f0 Y=c0fff0 P=e0f8ff",
+        }
+    } else {
+        Mood {
+            sky_top: 0x180a2cu32, sky_low: 0x9c3f6cu32, haze: 0xf0a088u32, deep: 0x2a1038u32,
+            hills: "A=5a2560 B=8c3d78 C=4a1e54", pines: "A=2a1038 B=522052",
+            ground: "L=f0a0c0 G=a04884 g=6c2f68 E=3e2648 F=54345e Q=2c1a36 R=6e4a7c M=80506a N=563450 A=f0a040 W=ffe8d8 Y=ffd070 P=ffe0f0",
+        }
+    }
+}
+
+const FOX: str = "O=ee7f30 H=ffb060 D=b04a24 W=fff0dc P=f4a0a0 K=2c1626"
+const BEETLE: str = "C=1c6a78 T=3cc8b8 S=d8fff0 B=2a2038 Y=ffe070 K=e8f0ff"
+const BAT: str = "V=9a6ae0 U=6440a8 Y=ffe070 W=ffffff K=301848"
+const HEDGE: str = "R=8a5a60 Q=f0d8c0 F=e0b088 K=281820"
+const ACORN_COLORS: str = "B=8a5230 C=b87a48 N=e8a040 Y=ffe8a0 M=b06a28"
+const LANTERN_OFF: str = "I=50486a G=39345a L=4a446c J=50486a"
+const LANTERN_ON: str = "I=8a6a58 G=ffc850 L=fff4c0 J=8a6a58"
+const THORN_COLORS: str = "T=c04870 S=702848"
+const HEART_FULL: str = "R=f05068 P=ffc0c8"
+const HEART_EMPTY: str = "R=3a3458 P=3a3458"
+const WOOD: str = "L=d8a070 M=a06a50 N=684058"
+const RAFT_COLORS: str = "G=5cc878 g=348a60 L=d8a070 M=a06a50 N=684058"
+const DEN_COLORS: str = "L=78c880 G=3c8a68 g=265c54 M=7a5058 N=a87468 O=4c3044 Y=fff0a8 Z=ffb848"
+const MOON_COLORS: str = "A=fff6dc B=ecdcc0 C=d0bcae"
+
+priv fn at(x: f32, y: f32) -> pora_game.Place { .World { at: pora_math.Vec3.new(x, y, 0.0f32) } }
+priv fn on_screen(x: f32, y: f32) -> pora_game.Place { .Screen { x, y } }
+
+/// Draws art at its true size: 16 pixels to a metre.
+priv fn put(mut s: pora_game.Scene, art: [str], colors: str, x: f32, y: f32, look: pora_game.Look) {
+    s.picture(art, colors, at(x, y), art.len().to_f32() * PX, look)
+}
+
+/// 0 to 1, always the same for the same number
+priv fn speckle(n: u32) -> f32 {
+    let h = (n + 17u32).wrapping_mul(2654435761u32)
+    h = (h ^ (h >> 15u32)).wrapping_mul(2246822519u32)
+    ((h ^ (h >> 13u32)) & 0xffffu32).to_f32() / 65536.0f32
+}
+
+priv fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Soft light made of three discs
+priv fn glow(mut s: pora_game.Scene, x: f32, y: f32, radius: f32, color: [f32; 3], strength: f32) {
+    for i in 1u32..=3u32 {
+        let d = radius * 2.0f32 * i.to_f32() / 3.0f32
+        s.panel(at(x, y), d, d, d * 0.5f32, color, strength)
+    }
+}
+
+/// Text with a dark edge, readable over anything
+priv fn label(mut s: pora_game.Scene, text: str, x: f32, y: f32, size: f32, align: pora_game.Align, color: [f32; 3]) {
+    let d = size / 7.0f32
+    s.text(text, on_screen(x, y + d), size, align, pora_game.rgb(0x120c24u32))
+    s.text(text, on_screen(x, y), size, align, color)
+}
+
+priv fn paint_hint(mut s: pora_game.Scene, h: Hint) {
+    s.panel(at(h.x, h.y), s.text_width(h.text, 7.0f32 * PX) + 0.6f32, 0.85f32, 0.2f32, pora_game.rgb(0x0c0a20u32), 0.5f32)
+    s.text(h.text, at(h.x, h.y - PX), 7.0f32 * PX, .Center, pora_game.rgb(0x120c24u32))
+    s.text(h.text, at(h.x, h.y), 7.0f32 * PX, .Center, pora_game.rgb(0xe8ecffu32))
+}
+
+priv fn Platformer.paint_sky(g: Platformer, mut s: pora_game.Scene, m: Mood, cam_x: f32, cam_y: f32) {
+    let plain = pora_game.AS_DRAWN
+    let top = pora_game.rgb(m.sky_top)
+    let low = pora_game.rgb(m.sky_low)
+    s.sky = low
+    for i in 0u32..18u32 {
+        let t = i.to_f32() / 17.0f32
+        s.panel(on_screen(s.screen_w * 0.5f32, i.to_f32() * 40.0f32 + 20.0f32), s.screen_w + 8.0f32, 40.0f32, 0.0f32, mix(top, low, t * t), 1.0f32)
+    }
+    for i in 0u32..90u32 {
+        let x = std.f32.floor(speckle(i * 3u32) * s.screen_w / 4.0f32) * 4.0f32
+        let y = std.f32.floor(speckle(i * 3u32 + 1u32) * 110.0f32) * 4.0f32
+        let twinkle = std.f32.sin(g.tick.to_f32() * (0.02f32 + speckle(i) * 0.05f32) + i.to_f32())
+        let big = if i % 11u32 == 0u32 { 8.0f32 } else { 4.0f32 }
+        s.panel(on_screen(x, y), big, big, 0.0f32, pora_game.rgb(0xe8ecffu32), (1.0f32 - y / 520.0f32) * (0.55f32 + 0.35f32 * twinkle))
+    }
+    // The moon hardly moves
+    let front = g.phase == .Title || g.phase == .Win || g.phase == .GameOver
+    let mx = if front { s.screen_w * 0.84f32 } else { s.screen_w * 0.74f32 - cam_x * 1.2f32 }
+    let my: f32 = if front { 400.0f32 } else { 170.0f32 }
+    for i in 1u32..=4u32 {
+        let d = 176.0f32 + i.to_f32() * 70.0f32
+        s.panel(on_screen(mx, my), d, d, d * 0.5f32, pora_game.rgb(m.haze), 0.07f32)
+    }
+    s.picture(MOON, MOON_COLORS, on_screen(mx, my), 176.0f32, plain)
+
+    // Far things follow the camera most of the way
+    for layer in 0u32..2u32 {
+        let follow = if layer == 0u32 { 0.85f32 } else { 0.62f32 }
+        let first = std.f32.floor((cam_x * (1.0f32 - follow) - VIEW_HALF_W) / 20.0f32)
+        for k in 0u32..3u32 {
+            let x = (first + k.to_f32()) * 20.0f32 + 10.0f32 + cam_x * follow
+            if std.f32.abs(x - cam_x) > 21.0f32 { continue }
+            if layer == 0u32 { put(mut s, HILLS, m.hills, x, 4.6f32 + (cam_y - 5.6f32) * 0.9f32, plain) }
+            else { put(mut s, PINES, m.pines, x, 3.4f32 + (cam_y - 5.6f32) * 0.7f32, plain) }
+        }
+        if layer == 1u32 {
+            // The wood goes on below its picture, and pits get dark
+            let foot = 3.4f32 + (cam_y - 5.6f32) * 0.7f32 - 42.0f32 * PX
+            s.panel(at(cam_x, foot - 4.0f32), 24.0f32, 8.0f32, 0.0f32, pora_game.rgb(m.deep), 1.0f32)
+        }
+        // Mist between the layers
+        for i in 0u32..4u32 {
+            let high = 60.0f32 + i.to_f32() * 60.0f32
+            s.panel(on_screen(s.screen_w * 0.5f32, 720.0f32 - high * 0.5f32), s.screen_w + 8.0f32, high, 0.0f32, pora_game.rgb(m.haze), 0.05f32)
+        }
+    }
+}
+
+priv fn Platformer.paint_ground(g: Platformer, mut s: pora_game.Scene, m: Mood, cam_x: f32, cam_y: f32) {
+    let plain = pora_game.AS_DRAWN
+    let half = cell(s.screen_w / 128.0f32) + 2i64
+    for ty in (cell(cam_y) - 7i64)..=(cell(cam_y) + 7i64) {
+        for tx in (cell(cam_x) - half)..=(cell(cam_x) + half) {
+            let x = tx.to_f32() + 0.5f32
+            let y = ty.to_f32() + 0.5f32
+            let pick = speckle((tx * 31i64 + ty * 7i64 + 1000i64).to_u32())
+            if g.solid(tx, ty) || (ty < 0i64 && g.solid(tx, 0i64)) {
+                if tx < 0i64 || tx >= cell(g.width()) {
+                    // The walls beside the level look like the ground next to them
+                    let edge = if tx < 0i64 { 0i64 } else { cell(g.width()) - 1i64 }
+                    if ty >= 0i64 && !g.solid(edge, ty) { continue }
+                }
+                let depth: u32 = 0u32
+                while depth < 5u32 && g.solid(tx, ty + 1i64 + depth.to_i64()) { depth += 1u32 }
+                let look = plain
+                let shade = 1.0f32 - depth.to_f32() * 0.13f32
+                look.tint = [shade, shade, shade]
+                if depth == 0u32 {
+                    put(mut s, if pick < 0.4f32 { TOP_A } else if pick < 0.7f32 { TOP_B } else { TOP_C }, m.ground, x, y, look)
+                } else {
+                    put(mut s, if pick < 0.6f32 { EARTH_A } else if pick < 0.8f32 { EARTH_B } else { EARTH_C }, m.ground, x, y, look)
+                }
+                continue
+            }
+            let here = g.tile(tx, ty)
+            if here == '=' { put(mut s, LOG, WOOD, x, ty.to_f32() + 1.0f32 - 2.5f32 * PX, plain); continue }
+            if here == '^' { put(mut s, THORNS, THORN_COLORS, x, ty.to_f32() + 5.0f32 * PX, plain); continue }
+            if here == 'c' {
+                let lit = std.f32.abs(g.spawn_x - x) < 0.1f32
+                if lit { glow(mut s, x, y + 0.2f32, 1.9f32 + 0.1f32 * std.f32.sin(g.tick.to_f32() * 0.11f32), pora_game.rgb(0xffc060u32), 0.09f32) }
+                put(mut s, LANTERN, if lit { LANTERN_ON } else { LANTERN_OFF }, x, y, plain)
+                continue
+            }
+            if here == 'G' {
+                glow(mut s, x, y + 0.4f32, 3.0f32, pora_game.rgb(0xffc060u32), 0.07f32)
+                put(mut s, DEN, DEN_COLORS, x, ty.to_f32() + 30.0f32 * PX, plain)
+                continue
+            }
+            // Plants on open ground, but not under the home tree
+            if g.solid(tx, ty - 1i64) && here == '.' && std.f32.abs(x - cam_x) < 14.0f32 {
+                let ground = ty.to_f32()
+                if pick < 0.30f32 { put(mut s, TUFT, m.ground, x, ground + 2.5f32 * PX, plain) }
+                else if pick < 0.38f32 { put(mut s, BLOOM, m.ground, x, ground + 3.0f32 * PX, plain) }
+                else if pick < 0.44f32 { put(mut s, SHROOM, m.ground, x, ground + 3.5f32 * PX, plain) }
+                else if pick < 0.50f32 && g.solid(tx + 1i64, ty - 1i64) && !g.solid(tx + 1i64, ty) { put(mut s, BUSH, m.ground, x + 0.4f32, ground + 3.5f32 * PX, plain) }
+            }
+        }
+    }
+}
+
+priv fn Platformer.paint_things(g: Platformer, mut s: pora_game.Scene) {
+    let plain = pora_game.AS_DRAWN
+    for i in 0u64..raft_count(g.level) {
+        let (x, y) = g.raft_at(i, g.level_time)
+        put(mut s, RAFT, RAFT_COLORS, x, y - 1.5f32 * PX, plain)
+    }
+    for i in 0u64..g.acorns.len() {
+        let a = g.acorns[i]
+        let x = a.x.to_f32() + 0.5f32
+        if std.f32.abs(x - g.cam_x) > 14.0f32 { continue }
+        let bob = std.f32.sin(g.tick.to_f32() * 0.07f32 + x * 0.8f32) * 0.07f32
+        s.panel(at(x, a.y.to_f32() + 0.5f32 + bob), 1.05f32, 1.05f32, 0.525f32, pora_game.rgb(0xffd070u32), 0.13f32)
+        put(mut s, ACORN, ACORN_COLORS, x, a.y.to_f32() + 0.5f32 + bob, plain)
+    }
+    for i in 0u64..g.foes.len() {
+        let f = g.foes[i]
+        if std.f32.abs(f.x - g.cam_x) > 14.0f32 { continue }
+        let look = plain
+        look.mirrored = f.dir < 0.0f32
+        let beat = g.level_time / (if f.kind == .Hedgehog { 11u32 } else { 8u32 }) % 2u32 == 0u32
+        if f.flat > 0u32 {
+            look.opacity = 1.0f32 - f.flat.to_f32() / 33.0f32
+            match f.kind {
+                .Bat => put(mut s, BAT_FLAT, BAT, f.x, f.y, look)
+                _ => put(mut s, BEETLE_FLAT, BEETLE, f.x, f.y - 0.34f32 + 1.5f32 * PX, look)
+            }
+            continue
+        }
+        match f.kind {
+            .Beetle => put(mut s, if beat { BEETLE_A } else { BEETLE_B }, BEETLE, f.x, f.y - 0.34f32 + 5.5f32 * PX, look)
+            .Bat => put(mut s, if beat { BAT_A } else { BAT_B }, BAT, f.x, f.y, look)
+            .Hedgehog => put(mut s, if beat { HEDGE_A } else { HEDGE_B }, HEDGE, f.x, f.y - 0.34f32 + 6.0f32 * PX, look)
+        }
+    }
+}
+
+/// A part of the fox, `up` metres above its middle, turned about that middle.
+priv fn fox_part(mut s: pora_game.Scene, art: [str], x: f32, y: f32, up: f32, size: f32, look: pora_game.Look, place_on_screen: bool) {
+    let dx = -std.f32.sin(look.turn) * up * size
+    let dy = std.f32.cos(look.turn) * up * size
+    let place = if place_on_screen { on_screen(x + dx, y - dy) } else { at(x + dx, y + dy) }
+    s.picture(art, FOX, place, art.len().to_f32() * PX * size, look)
+}
+
+/// The fox with its middle at x, y. `size` is 1 in the world; on the screen it is the height in screen units.
+priv fn paint_fox(mut s: pora_game.Scene, x: f32, y: f32, size: f32, look: pora_game.Look, legs: [str], tail: [str], dip: f32, blink: bool, on_scr: bool) {
+    fox_part(mut s, tail, x, y, 0.5f32 * PX - dip, size, look, on_scr)
+    fox_part(mut s, legs, x, y, -6.5f32 * PX, size, look, on_scr)
+    fox_part(mut s, FOX_BODY, x, y, 1.5f32 * PX - dip, size, look, on_scr)
+    if blink { fox_part(mut s, FOX_BLINK, x, y, 2.0f32 * PX - dip, size, look, on_scr) }
+}
+
+priv fn Platformer.paint_hero(g: Platformer, mut s: pora_game.Scene) {
+    let look = pora_game.AS_DRAWN
+    look.mirrored = g.facing < 0.0f32
+    // Art is 16 pixels high, its feet stand on the ground
+    let y = g.y - HALF_H + 8.0f32 * PX
+    if g.phase == .Cleared {
+        // Steps into the light of the door
+        look.opacity = std.f32.clamp(1.4f32 - g.time.to_f32() / 50.0f32, 0.0f32, 1.0f32)
+    }
+    if g.phase == .Dying {
+        look.turn = if g.time > 12u32 { (g.time - 12u32).to_f32() * 0.12f32 * g.facing } else { 0.0f32 }
+        paint_fox(mut s, g.x, y, 1.0f32, look, LEGS_JUMP, TAIL_UP, 0.0f32, true, false)
+        return
+    }
+    if !g.grounded {
+        if g.since_flip < 20u32 { look.turn = -g.facing * 6.2831855f32 * std.f32.min(1.0f32, g.since_flip.to_f32() / 18.0f32) }
+        if g.vy > 0.0f32 { paint_fox(mut s, g.x, y, 1.0f32, look, LEGS_JUMP, TAIL_BACK, 0.0f32, false, false) }
+        else { paint_fox(mut s, g.x, y, 1.0f32, look, LEGS_FALL, TAIL_UP, 0.0f32, false, false) }
+        return
+    }
+    let dip = if g.since_land < 7u32 { 2.0f32 * PX } else { 0.0f32 }
+    if std.f32.abs(g.vx) > 0.6f32 {
+        // One stride of four pictures is 2 metres
+        let step = cell(g.stride * 2.0f32) % 4i64
+        let bob = if step % 2i64 == 0i64 { PX } else { 0.0f32 }
+        let legs = if step == 0i64 { LEGS_RUN_A } else if step == 2i64 { LEGS_RUN_C } else { LEGS_RUN_B }
+        paint_fox(mut s, g.x, y, 1.0f32, look, legs, TAIL_BACK, dip - bob, false, false)
+        return
+    }
+    let breath = if g.tick / 34u32 % 2u32 == 0u32 { 0.0f32 } else { PX }
+    paint_fox(mut s, g.x, y, 1.0f32, look, LEGS_STAND, if g.tick / 26u32 % 2u32 == 0u32 { TAIL_A } else { TAIL_B },
+        std.f32.max(dip, breath), g.tick % 190u32 < 9u32, false)
+}
+
+priv fn Platformer.paint_air(g: Platformer, mut s: pora_game.Scene, cam_x: f32) {
+    // Fireflies
+    for i in 0u32..70u32 {
+        let t = g.tick.to_f32() * 0.011f32 + i.to_f32() * 1.7f32
+        let x = i.to_f32() * 2.6f32 + std.f32.sin(t) * 1.3f32
+        if std.f32.abs(x - cam_x) > 13.0f32 { continue }
+        let y = 3.6f32 + speckle(i + 500u32) * 6.0f32 + std.f32.sin(t * 1.6f32) * 0.5f32
+        let shine = std.f32.max(0.0f32, std.f32.sin(t * 2.6f32))
+        s.panel(at(x, y), 0.5f32, 0.5f32, 0.25f32, pora_game.rgb(0xf0ffa0u32), 0.14f32 * shine)
+        s.panel(at(x, y), 0.125f32, 0.125f32, 0.0f32, pora_game.rgb(0xf8ffc0u32), 0.9f32 * shine)
+    }
+    for i in 0u64..g.bits.len() {
+        let b = g.bits[i]
+        let left = 1.0f32 - b.age.to_f32() / b.life.to_f32()
+        let color = pora_game.rgb(if b.kind == 0u32 { 0xc8c0e0u32 } else if b.kind == 1u32 { 0xb0f0ffu32 } else if b.kind == 2u32 { 0xffa060u32 } else { 0xffe890u32 })
+        let size = if left > 0.6f32 { 0.1875f32 } else if left > 0.3f32 { 0.125f32 } else { 0.0625f32 }
+        s.panel(at(b.x, b.y), size, size, 0.0f32, color, std.f32.min(1.0f32, left * 1.6f32))
+    }
+}
+
+priv fn cover(mut s: pora_game.Scene, opacity: f32) {
+    if opacity > 0.0f32 {
+        s.panel(on_screen(s.screen_w * 0.5f32, 360.0f32), s.screen_w + 8.0f32, 728.0f32, 0.0f32, pora_game.rgb(0x0a0818u32), std.f32.min(1.0f32, opacity))
+    }
+}
+
+priv fn Platformer.paint_hud(g: Platformer, mut s: pora_game.Scene) {
+    let plain = pora_game.AS_DRAWN
+    s.panel(on_screen(100.0f32, 46.0f32), 156.0f32, 52.0f32, 12.0f32, pora_game.rgb(0x0c0a20u32), 0.55f32)
+    for i in 0u32..LIVES {
+        s.picture(HEART, if i < g.lives { HEART_FULL } else { HEART_EMPTY }, on_screen(54.0f32 + i.to_f32() * 46.0f32, 46.0f32), 32.0f32, plain)
+    }
+    let right = s.screen_w - 22.0f32
+    s.panel(on_screen(right - 98.0f32, 46.0f32), 196.0f32, 52.0f32, 12.0f32, pora_game.rgb(0x0c0a20u32), 0.55f32)
+    s.picture(ACORN, ACORN_COLORS, on_screen(right - 168.0f32, 46.0f32), 33.0f32, plain)
+    s.text("${g.found} / ${acorns_in(g.level)}", on_screen(right - 140.0f32, 46.0f32), 24.5f32, .Left, pora_game.WHITE)
+}
+
+priv fn clock(steps: u32) -> str {
+    let sec = steps / 60u32
+    "${sec / 60u32}:${sec % 60u32 / 10u32}${sec % 10u32}"
+}
+
+fn Platformer.paint(g: Platformer, mut s: pora_game.Scene) {
+    g.play_sounds(mut s)
+    let mid = s.screen_w * 0.5f32
+    let white = pora_game.WHITE
+    let gold = pora_game.rgb(0xffd878u32)
+    let plain = pora_game.AS_DRAWN
+    let front = g.phase == .Title || g.phase == .Win || g.phase == .GameOver
+    let m = mood_of(if g.phase == .Win { 0u32 } else { g.level })
+
+    // Whole screen pixels only, or the art shimmers
+    let jolt = if g.phase == .Play || g.phase == .Dying { g.shake } else { 0.0f32 }
+    let cam_x = if front { 12.0f32 + g.tick.to_f32() * 0.004f32 % 40.0f32 } else { g.cam_x + std.f32.sin(g.tick.to_f32() * 2.1f32) * jolt }
+    let cam_y = if front { VIEW_H * 0.5f32 } else { g.cam_y + std.f32.cos(g.tick.to_f32() * 2.7f32) * jolt }
+    cam_x = std.f32.round(cam_x * 64.0f32) / 64.0f32
+    cam_y = std.f32.round(cam_y * 64.0f32) / 64.0f32
+    s.camera = .Flat { x: cam_x, y: cam_y, height: VIEW_H }
+    g.paint_sky(mut s, m, cam_x, cam_y)
+
+    if front { g.paint_front(mut s, m, cam_x); return }
+
+    g.paint_ground(mut s, m, cam_x, cam_y)
+    g.paint_things(mut s)
+    if g.level == 0u32 { for i in 0u64..HINTS_1.len() { paint_hint(mut s, HINTS_1[i]) } }
+    if g.level == 1u32 { for i in 0u64..HINTS_2.len() { paint_hint(mut s, HINTS_2[i]) } }
+    g.paint_hero(mut s)
+    g.paint_air(mut s, cam_x)
+    g.paint_hud(mut s)
+
+    match g.phase {
+        .Card => {
+            cover(mut s, (CARD_STEPS - g.time).to_f32() / 25.0f32)
+            if g.time < CARD_STEPS - 20u32 {
+                label(mut s, "LEVEL ${g.level + 1u32}", mid, 290.0f32, 28.0f32, .Center, gold)
+                label(mut s, level_name(g.level), mid, 350.0f32, 56.0f32, .Center, white)
+                for i in 0u32..g.lives { s.picture(HEART, HEART_FULL, on_screen(mid - (g.lives - 1u32).to_f32() * 24.0f32 + i.to_f32() * 48.0f32, 430.0f32), 32.0f32, plain) }
+            }
+        }
+        .Cleared => {
+            s.panel(on_screen(mid, 250.0f32), 620.0f32, 170.0f32, 16.0f32, pora_game.rgb(0x0c0a20u32), 0.7f32)
+            label(mut s, "HOME SAFE!", mid, 220.0f32, 56.0f32, .Center, gold)
+            label(mut s, "${g.found} OF ${acorns_in(g.level)} ACORNS", mid, 294.0f32, 28.0f32, .Center, white)
+            if g.time > CLEARED_STEPS - 25u32 { cover(mut s, (g.time + 25u32 - CLEARED_STEPS).to_f32() / 24.0f32) }
+        }
+        .Dying => if g.time > DYING_STEPS - 16u32 { cover(mut s, (g.time + 16u32 - DYING_STEPS).to_f32() / 15.0f32) }
+        .Play => {
+            if g.paused {
+                cover(mut s, 0.6f32)
+                label(mut s, "PAUSED", mid, 330.0f32, 70.0f32, .Center, white)
+                label(mut s, "P TO GO ON", mid, 410.0f32, 28.0f32, .Center, gold)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Title, win and game over: a hill under the moon with a large fox.
+priv fn Platformer.paint_front(g: Platformer, mut s: pora_game.Scene, m: Mood, cam_x: f32) {
+    let mid = s.screen_w * 0.5f32
+    let white = pora_game.WHITE
+    let gold = pora_game.rgb(0xffd878u32)
+    let plain = pora_game.AS_DRAWN
+    let blink = g.time / 32u32 % 2u32 == 0u32
+    let tail = if g.tick / 26u32 % 2u32 == 0u32 { TAIL_A } else { TAIL_B }
+    // Ground in tiles four times as large as in the levels' far view
+    let across = (s.screen_w / 64.0f32).to_u32() + 2u32
+    for i in 0u32..across {
+        for r in 0u32..2u32 {
+            let place = on_screen(i.to_f32() * 64.0f32 + 32.0f32, 624.0f32 + r.to_f32() * 64.0f32)
+            let pick = speckle(i * 5u32 + r)
+            if r == 0u32 { s.picture(if pick < 0.4f32 { TOP_A } else if pick < 0.7f32 { TOP_B } else { TOP_C }, m.ground, place, 64.0f32, plain) }
+            else { s.picture(if pick < 0.6f32 { EARTH_A } else { EARTH_B }, m.ground, place, 64.0f32, plain) }
+        }
+        if i % 3u32 == 1u32 { s.picture(TUFT, m.ground, on_screen(i.to_f32() * 64.0f32, 583.0f32), 20.0f32, plain) }
+        if i % 7u32 == 3u32 { s.picture(SHROOM, m.ground, on_screen(i.to_f32() * 64.0f32 + 30.0f32, 580.0f32), 28.0f32, plain) }
+    }
+    g.paint_air(mut s, cam_x)
+    let y = 592.0f32 - 96.0f32
+
+    match g.phase {
+        .Title => {
+            label(mut s, "ACORN MOON", mid, 180.0f32, 112.0f32, .Center, gold)
+            label(mut s, "A SMALL FOX, A LONG NIGHT", mid, 280.0f32, 28.0f32, .Center, white)
+            paint_fox(mut s, mid - 40.0f32, y, 192.0f32, plain, LEGS_STAND, tail, 0.0f32, g.tick % 190u32 < 9u32, true)
+            s.picture(ACORN, ACORN_COLORS, on_screen(mid + 130.0f32, 592.0f32 - 42.0f32), 88.0f32, plain)
+            if blink { label(mut s, "PRESS SPACE", mid, 660.0f32, 35.0f32, .Center, white) }
+        }
+        .Win => {
+            let total = acorns_in(0u32) + acorns_in(1u32) + acorns_in(2u32)
+            label(mut s, "THE FOX IS HOME!", mid, 120.0f32, 84.0f32, .Center, gold)
+            label(mut s, "${g.banked} OF $total ACORNS", mid, 220.0f32, 42.0f32, .Center, white)
+            label(mut s, "TIME ${clock(g.play_steps)}", mid, 280.0f32, 28.0f32, .Center, white)
+            label(mut s, if g.banked == total { "NOT ONE LEFT BEHIND. SLEEP WELL!" } else if g.banked * 3u32 >= total * 2u32 { "ENOUGH FOR THE WHOLE WINTER!" } else { "A GOOD START FOR THE WINTER." }, mid, 330.0f32, 28.0f32, .Center, gold)
+            // A happy hop now and then
+            let k = (g.time % 80u32).to_f32() / 26.0f32
+            let hop = if k < 1.0f32 { 4.0f32 * k * (1.0f32 - k) * 70.0f32 } else { 0.0f32 }
+            s.picture(DEN, DEN_COLORS, on_screen(mid + 300.0f32, 592.0f32 - 120.0f32 + 4.0f32), 240.0f32, plain)
+            paint_fox(mut s, mid - 60.0f32, y - hop, 192.0f32, plain, if hop > 0.0f32 { LEGS_JUMP } else { LEGS_STAND }, if hop > 0.0f32 { TAIL_UP } else { tail }, 0.0f32, hop > 0.0f32, true)
+            // A pile that shows how much came home
+            for i in 0u32..std.num.min(g.banked / 6u32, 15u32) {
+                let row: u32 = if i < 6u32 { 0u32 } else if i < 11u32 { 1u32 } else { 2u32 }
+                let col = if row == 0u32 { i } else if row == 1u32 { i - 6u32 } else { i - 11u32 }
+                s.picture(ACORN, ACORN_COLORS, on_screen(mid - 440.0f32 + col.to_f32() * 42.0f32 + row.to_f32() * 21.0f32, 572.0f32 - row.to_f32() * 34.0f32), 44.0f32, plain)
+            }
+            if blink && g.time > END_WAIT { label(mut s, "PRESS SPACE", mid, 660.0f32, 35.0f32, .Center, white) }
+        }
+        _ => {
+            cover(mut s, 0.45f32)
+            label(mut s, "GAME OVER", mid, 200.0f32, 112.0f32, .Center, pora_game.rgb(0xf07088u32))
+            label(mut s, "YOU REACHED LEVEL ${g.level + 1u32} WITH ${g.banked + g.found} ACORNS", mid, 310.0f32, 28.0f32, .Center, white)
+            paint_fox(mut s, mid, y, 192.0f32, plain, LEGS_STAND, TAIL_BACK, 2.0f32 * PX, true, true)
+            if blink && g.time > END_WAIT { label(mut s, "PRESS SPACE", mid, 660.0f32, 35.0f32, .Center, white) }
+        }
+    }
+}

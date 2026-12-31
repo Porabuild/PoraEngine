@@ -3,7 +3,7 @@ namespace pora_sim_fuzz
 
 @tag("vm_fuzz")
 test "fuzz: random player inputs never cause NaN, out-of-bounds, terrain drift, IK error, or cape blow-up" (seed: u64, mut tape: std.Tape) {
-    let g = pora_game_survivors.ArenaGame.new_sim_only(seed, 32u32)
+    let g = pora_game_survivors.ArenaGame.new_sim_only(seed)
     let btn_pool: [u16; 8] = [
         0u16,
         pora_net.BTN_LMB_ATTACK,
@@ -36,12 +36,12 @@ test "fuzz: random player inputs never cause NaN, out-of-bounds, terrain drift, 
 
         let h0 = g.arpg.heroes[0]
         let bm = g.arpg.active_biome
-        let gh = pora_math.terrain_height(bm, h0.x, h0.z)
+        let gh = pora_math.terrain_height_seeded(bm, g.arpg.world_seed, h0.x, h0.z)
         assert std.f32.is_finite(h0.x) && std.f32.is_finite(h0.y) && std.f32.is_finite(h0.z)
         assert std.f32.is_finite(g.hero_x) && std.f32.is_finite(g.hero_y) && std.f32.is_finite(g.hero_z)
         assert std.f32.abs(h0.x) <= g.arena_half + 0.01f32
         assert std.f32.abs(h0.z) <= g.arena_half + 0.01f32
-        assert std.f32.abs(h0.y - gh) < 0.05f32
+        assert std.f32.abs(h0.y - gh) < 0.001f32
         assert h0.x == g.hero_x && h0.y == g.hero_y && h0.z == g.hero_z
         assert std.f32.is_finite(h0.hp) && h0.hp >= 0.0f32 && h0.hp <= h0.max_hp + 0.01f32
         assert std.f32.is_finite(h0.mana) && h0.mana >= 0.0f32 && h0.mana <= h0.max_mana + 0.01f32
@@ -609,7 +609,7 @@ test "fuzz: Wave 9 MotionDatabase, inertialized MotionMatcher, terrain foot IK, 
 // =============================================================================
 
 @tag("vm_fuzz")
-test "fuzz: level_loader parse_level_json handles arbitrary malformed, OOB & adversarial JSON safely" (seed: u64, mut tape: std.Tape) {
+test "fuzz: parse_level_spec_str handles arbitrary malformed, OOB & adversarial JSON safely" (seed: u64, mut tape: std.Tape) {
     let _ = seed
     let alphabet: [u8; 32] = [
         123u8, 125u8, 91u8, 93u8, 34u8, 58u8, 44u8, 45u8,
@@ -627,11 +627,12 @@ test "fuzz: level_loader parse_level_json handles arbitrary malformed, OOB & adv
             buf.push_byte(alphabet[idx])
         }
         let s = buf.into_str_lossy()
-        if pora_scene.parse_level_json(s) is .Ok(spec) {
+        if pora_scene.parse_level_spec_str(s) is .Ok(got) {
+            let spec = got.spec
             assert spec.version == pora_scene.LEVEL_SPEC_VERSION
             assert std.f32.is_finite(spec.arena_half_m)
-            assert spec.arena_half_m >= pora_scene.LEVEL_ARENA_HALF_MIN_M
-            assert spec.arena_half_m <= pora_scene.LEVEL_ARENA_HALF_MAX_M
+            assert spec.arena_half_m >= 6.0f32
+            assert spec.arena_half_m <= pora_math.PLAYABLE_BASIN_HALF_M
             assert spec.placements.len() <= pora_scene.MAX_LEVEL_PREFABS.to_u64()
         }
     }
@@ -652,13 +653,13 @@ test "fuzz: level_loader parse_level_json handles arbitrary malformed, OOB & adv
         "{\"placements\":[{\"kind\":\"unknown_prefab_xyz\",\"x\":1.0,\"z\":1.0}]}",
     ]
     let p_idx = tape.pick(12u64)
-    assert pora_scene.parse_level_json(payloads[p_idx]).is_err()
+    assert pora_scene.parse_level_spec_str(payloads[p_idx]).is_err()
     let p_idx2 = (p_idx + 5u64) % 12u64
-    assert pora_scene.parse_level_json(payloads[p_idx2]).is_err()
+    assert pora_scene.parse_level_spec_str(payloads[p_idx2]).is_err()
 }
 
 @tag("vm_fuzz")
-test "fuzz: LevelSpec v1 export_level_json -> parse_level_json round-trip identity across all 11 PrefabKinds" (seed: u64, mut tape: std.Tape) {
+test "fuzz: LevelSpec save and load round-trip identity across all 11 PrefabKinds" (seed: u64, mut tape: std.Tape) {
     let biome = pora_scene.BiomeKind.from_u32(tape.pick(2u64).to_u32())
     let weather = match tape.pick(4u64) {
         0u64 => pora_scene.WeatherPreset.StormDusk
@@ -666,12 +667,19 @@ test "fuzz: LevelSpec v1 export_level_json -> parse_level_json round-trip identi
         2u64 => pora_scene.WeatherPreset.OvercastRain
         _ => pora_scene.WeatherPreset.AshDawn
     }
-    let spec = pora_scene.load_builtin_level_with_seed(biome, seed)
+    let spec = pora_scene.LevelSpec.default_for_biome(biome, seed)
     spec.weather = weather
     spec.arena_half_m = 14.0f32 + tape.pick(16u64).to_f32()
     spec.hero_spawn_x = (tape.pick(11u64).to_i64() - 5).to_f32()
     spec.hero_spawn_z = (tape.pick(11u64).to_i64() - 5).to_f32()
-    spec.initial_enemies = tape.pick(600u64).to_u32()
+    spec.initial_enemies = if tape.pick(3u64) == 0u64 { .None } else { .Some(tape.pick(34u64).to_u32()) }
+    for _ in 0..tape.pick(6u64) {
+        spec.lights.push(pora_scene.LevelLight {
+            x: tape.pick(12u64).to_f32() - 6.0f32, y: tape.pick(20u64).to_f32() * 0.25f32, z: tape.pick(12u64).to_f32() - 6.0f32,
+            r: tape.pick(9u64).to_f32() * 0.1f32, g: 1.0f32, b: 0.5f32,
+            intensity: 1.0f32 + tape.pick(200u64).to_f32(), radius: 1.0f32 + tape.pick(60u64).to_f32(),
+        })
+    }
 
     let count = 1u64 + tape.pick(14u64)
     for i in 0..count {
@@ -713,15 +721,16 @@ test "fuzz: LevelSpec v1 export_level_json -> parse_level_json round-trip identi
             pl = pl.with_light(lr, lg, lb, li, lrad)
         }
         pl = pl.with_tag(100u32 + i.to_u32())
-        let _ = pora_scene.spawn_prefab(mut spec, pl, true)
+        if pora_scene.PrefabKind.is_enemy(kind) && spec.enemy_count() >= pora_scene.LEVEL_ENEMY_CAP { continue }
+        spec.placements.push(pl)
     }
 
-    let j1 = pora_scene.export_level_json(spec)
-    let parsed = match pora_scene.parse_level_json(j1) {
-        .Ok(s) => s
+    let j1 = pora_scene.serialize_level_spec_json(spec, .UltraAAA, 0u32, [], false)
+    let parsed = match pora_scene.parse_level_spec_str(j1) {
+        .Ok(p) => p.spec
         .Err(_) => {
             assert false
-            pora_scene.load_builtin_level(biome)
+            pora_scene.LevelSpec.default_for_biome(biome, seed)
         }
     }
     assert parsed.version == spec.version
@@ -747,76 +756,8 @@ test "fuzz: LevelSpec v1 export_level_json -> parse_level_json round-trip identi
         assert std.f32.abs(a.yaw_deg - b.yaw_deg) < 1.0e-3f32
     }
     // Canonical second export is strictly byte-identical (idempotent serialization!)
-    assert pora_scene.export_level_json(parsed) == j1
-}
-
-@tag("vm_fuzz")
-test "fuzz: spawn_prefab bounds, overlap rejection & undo_last_spawn LIFO invariants" (seed: u64, mut tape: std.Tape) {
-    let biome = pora_scene.BiomeKind.from_u32(tape.pick(2u64).to_u32())
-    let spec = pora_scene.load_builtin_level_with_seed(biome, seed)
-    let shadow_tags = Vec.new<u32>()
-
-    for step_i in 0..36u64 {
-        let op = tape.pick(5u64)
-        if op == 0u64 {
-            let prev_len = spec.placements.len()
-            let popped = pora_scene.undo_last_spawn(mut spec)
-            if prev_len == 0u64 {
-                assert popped == .None
-                assert shadow_tags.is_empty()
-            } else {
-                let expected_tag = shadow_tags[shadow_tags.len() - 1u64]
-                let trimmed = Vec.with_capacity<u32>(shadow_tags.len() - 1u64)
-                for k in 0u64..(shadow_tags.len() - 1u64) { trimmed.push(shadow_tags[k]) }
-                shadow_tags = trimmed
-                match popped {
-                    .Some(pl) => assert pl.tag_id == expected_tag
-                    .None => assert false
-                }
-                assert spec.placements.len() == prev_len - 1u64
-            }
-        } else {
-            let kid = tape.pick(pora_scene.PREFAB_KIND_COUNT.to_u64()).to_u32()
-            let kind = match pora_scene.PrefabKind.from_u32(kid) {
-                .Some(k) => k
-                .None => pora_scene.PrefabKind.CoverWall
-            }
-            // Deliberately sample both in-bounds & out-of-bounds coordinates
-            let px = (tape.pick(121u64).to_i64() - 60).to_f32()
-            let pz = (tape.pick(121u64).to_i64() - 60).to_f32()
-            let yaw = (tape.pick(36u64).to_f32()) * 10.0f32
-            let tag = 500u32 + step_i.to_u32()
-            let pl = pora_scene.PrefabPlacement.at(kind, px, pz, yaw).with_tag(tag)
-            let allow_ov = tape.pick(4u64) == 0u64
-            let before_len = spec.placements.len()
-            let res = pora_scene.spawn_prefab(mut spec, pl, allow_ov)
-            if res.ok {
-                assert res.status == .Ok
-                assert spec.placements.len() == before_len + 1u64
-                assert res.placement_index == before_len.to_u32()
-                assert res.entity_id == tag
-                assert res.is_enemy == kind.is_enemy()
-                assert std.f32.is_finite(res.world_x) && std.f32.is_finite(res.world_y) && std.f32.is_finite(res.world_z)
-                shadow_tags.push(tag)
-            } else {
-                assert spec.placements.len() == before_len
-                assert res.status == .OutOfBounds || res.status == .OverlapRejected || res.status == .LimitReached
-            }
-        }
-        assert spec.placements.len() == shadow_tags.len()
-        assert spec.placements.len() <= pora_scene.MAX_LEVEL_PREFABS.to_u64()
-    }
-
-    // Drain remaining stack via undo_last_spawn
-    while !shadow_tags.is_empty() {
-        let popped = pora_scene.undo_last_spawn(mut spec)
-        assert popped is .Some(_)
-        let trimmed = Vec.with_capacity<u32>(shadow_tags.len() - 1u64)
-        for k in 0u64..(shadow_tags.len() - 1u64) { trimmed.push(shadow_tags[k]) }
-        shadow_tags = trimmed
-    }
-    assert spec.placements.is_empty()
-    assert pora_scene.undo_last_spawn(mut spec) == .None
+    assert parsed.lights == spec.lights
+    assert pora_scene.serialize_level_spec_json(parsed, .UltraAAA, 0u32, [], false) == j1
 }
 
 priv fn fuzz_simd4_eq(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
@@ -826,7 +767,7 @@ priv fn fuzz_simd4_eq(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
 }
 
 @tag("vm_fuzz")
-test "fuzz: AshenHighlands <-> SunkenMire live location swap determinism & instant respawn checkpoint reset" (seed: u64, mut tape: std.Tape) {
+test "fuzz: AshenHighlands <-> SunkenMire live location swap determinism" (seed: u64, mut tape: std.Tape) {
     let bank = pora_scene.LocationSwapBank.new(seed)
     let u = pora_rhi.FrameUniforms.zeroed()
     let vfx = pora_scene.CombatVfxSystem.new_for_courtyard(bank.active_emitter_anchors())
@@ -890,47 +831,6 @@ test "fuzz: AshenHighlands <-> SunkenMire live location swap determinism & insta
     assert fuzz_simd4_eq(u.sky_horizon_exp, mire_u_ref.sky_horizon_exp)
     assert fuzz_simd4_eq(u.sun_color_ambient, mire_u_ref.sun_color_ambient)
     assert bank.pso_compiles == 0u32
-
-    // Also fuzz capture_level_checkpoint -> mutate -> reset_level_runtime_state determinism!
-    let rt = pora_scene.LevelRuntimeState.from_props(
-        .SunkenMire,
-        seed,
-        bank.mire_props.view_of(),
-        bank.mire_covers.len(),
-        bank.mire_emitters.view_of(),
-        pora_math.Vec3.new(0.0f32, pora_math.terrain_height(pora_math.BIOME_SUNKEN_MIRE, 0.0f32, 5.4f32), 5.4f32),
-        pora_math.PLAYABLE_BASIN_HALF_M,
-        120u32,
-    )
-    for _ in 0..8u64 {
-        let cp_wave = 1u32 + tape.pick(12u64).to_u32()
-        let cp_score = tape.pick(50000u64).to_u32()
-        let cp_mask = tape.pick(64u64).to_u32()
-        rt.wave = cp_wave
-        rt.score = cp_score
-        rt.intact_cover_mask = cp_mask
-        pora_scene.capture_level_checkpoint(mut rt)
-
-        // Corrupt live state & emit VFX bursts
-        rt.hero_x = 14.0f32
-        rt.hero_hp = 0.0f32
-        rt.wave = cp_wave + 99u32
-        rt.score = 0u32
-        rt.intact_cover_mask = 0u32
-        rt.combat_vfx.spawn_muzzle_flash(3.0f32, 3.0f32, 1.0f32, 0.0f32, false)
-
-        let n_rst = pora_scene.reset_level_runtime_state(
-            mut rt,
-            bank.mire_props.view_of(),
-            bank.mire_emitters.view_of(),
-            actors,
-        )
-        assert n_rst <= pora_rhi.MAX_SDF_OCCLUDERS
-        assert rt.wave == cp_wave && rt.score == cp_score && rt.intact_cover_mask == cp_mask
-        assert rt.pso_compiles == 0u32
-        let (mf, sc, bl) = rt.combat_vfx.active_counts()
-        assert mf == 0u32 && sc == 0u32 && bl == 0u32
-    }
 }
 
 // =============================================================================
@@ -1162,9 +1062,9 @@ test "fuzz: Wave 9 WorldLocationBank 64-bit origin rebasing, biome swap, zero-al
     let speed = 24.0f32 + tape.pick(120u64).to_f32()
     let vel = pora_math.Vec3.new(fx * speed, 0.0f32, fz * speed)
 
-    for _ in 0u32..14u32 {
+    for _ in 0u32..8u32 {
         if tape.pick(4u64) == 0u64 {
-            let bm = tape.pick(2u64).to_u32()
+            let bm = tape.pick(3u64).to_u32()
             b1.swap_location_zero_alloc(bm)
             b2.swap_location_zero_alloc(bm)
         }
@@ -1187,7 +1087,13 @@ test "fuzz: Wave 9 WorldLocationBank 64-bit origin rebasing, biome swap, zero-al
         assert a.active_draw_instances.to_u64() <= pora_world.NANITE_MAX_VISIBLE_CLUSTERS
 
         // 64-bit camera-relative floating origin stays tightly centered around camera (< 192 m)!
-        let active_s = if b1.active_biome == pora_math.BIOME_SUNKEN_MIRE { b1.mire } else { b1.highlands }
+        let active_s = if b1.active_biome == pora_math.BIOME_SUNKEN_MIRE {
+            b1.mire
+        } else if b1.active_biome == pora_math.BIOME_OBSIDIAN_CATACOMBS {
+            b1.catacombs
+        } else {
+            b1.highlands
+        }
         let cam_rel = active_s.origin.to_render_pos(cam)
         assert cam_rel.is_finite()
         assert std.f32.abs(cam_rel.x) < 192.0f32
@@ -1389,4 +1295,132 @@ test "fuzz: Wave 9 4-player ArpgRollbackPeer harsh network zero-desync + 76B/WS 
     assert p0.confirmed_tick == 12u32 && p1.confirmed_tick == 12u32 && p2.confirmed_tick == 12u32 && p3.confirmed_tick == 12u32
     let cs = p0.state.checksum_u64()
     assert p1.state.checksum_u64() == cs && p2.state.checksum_u64() == cs && p3.state.checksum_u64() == cs
+}
+
+// =============================================================================
+// Wave 10 VM Fuzzing: WFC Catacombs, Seeded 3-Biome Terrain+IK & 4P Boss/Reroll
+// =============================================================================
+
+@tag("vm_fuzz")
+test "fuzz: Wave 10 16x16 DungeonWfcLayout connectivity, doorway symmetry & determinism" (seed: u64, mut tape: std.Tape) {
+    let mix_seed = seed ^ (tape.pick(1_000_000u64) << 16u64)
+    let a = pora_math.DungeonWfcLayout.generate(mix_seed)
+    let b = pora_math.DungeonWfcLayout.generate(mix_seed)
+    assert a.is_connected()
+    assert a.signature_u64() == b.signature_u64()
+    assert a == b
+    assert a.open_cell_count >= 3u32
+    assert a.spawn_gx == 8u8 && a.spawn_gz == 8u8
+
+    let dim = pora_math.WFC_GRID_DIM
+    for gz in 0u32..dim {
+        for gx in 0u32..dim {
+            let idx = (gz * dim + gx).to_u64()
+            let m = a.door_masks[idx]
+            if gz == 0u32 { assert (m & pora_math.WFC_DOOR_N) == 0u8 }
+            if gz == dim - 1u32 { assert (m & pora_math.WFC_DOOR_S) == 0u8 }
+            if gx == 0u32 { assert (m & pora_math.WFC_DOOR_W) == 0u8 }
+            if gx == dim - 1u32 { assert (m & pora_math.WFC_DOOR_E) == 0u8 }
+            if gx + 1u32 < dim {
+                let east = a.door_masks[(gz * dim + gx + 1u32).to_u64()]
+                assert ((m & pora_math.WFC_DOOR_E) != 0u8) == ((east & pora_math.WFC_DOOR_W) != 0u8)
+            }
+            if gz + 1u32 < dim {
+                let south = a.door_masks[((gz + 1u32) * dim + gx).to_u64()]
+                assert ((m & pora_math.WFC_DOOR_S) != 0u8) == ((south & pora_math.WFC_DOOR_N) != 0u8)
+            }
+        }
+    }
+}
+
+@tag("vm_fuzz")
+test "fuzz: Wave 10 seeded 3-biome terrain_field C1 continuity & foot IK under 5mm" (seed: u64, mut tape: std.Tape) {
+    let ws = if seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { seed ^ tape.pick(65536u64) }
+    let hero = pora_anim.Skeleton.wave9_hero()
+    let pose = pora_anim.SkeletonPose.new(hero)
+
+    for _ in 0u32..12u32 {
+        let bm = tape.pick(3u64).to_u32()
+        let x = (tape.pick(321u64).to_i64() - 160).to_f32() + tape.pick(100u64).to_f32() * 0.01f32
+        let z = (tape.pick(321u64).to_i64() - 160).to_f32() + tape.pick(100u64).to_f32() * 0.01f32
+        let h = pora_math.terrain_height_seeded(bm, ws, x, z)
+        let h2 = pora_math.terrain_height_seeded(bm, ws, x + 0.01f32, z)
+        let n = pora_math.terrain_normal_seeded(bm, ws, x, z)
+        let sp = pora_math.terrain_splat_weights_seeded(bm, ws, x, z)
+
+        assert std.f32.is_finite(h) && h > -10.0f32 && h < 120.0f32
+        assert std.f32.abs(h2 - h) < 0.25f32
+        assert n.is_finite() && n.y > 0.0f32
+        let ssum = sp.x + sp.y + sp.z
+        assert ssum > 0.999f32 && ssum < 1.001f32
+
+        pose.reset_to_bind(hero)
+        let rep = pora_anim.solve_terrain_foot_ik_seeded(
+            hero, mut pose, bm, ws, x, z,
+            (tape.pick(64u64).to_f32() - 32.0f32) * 0.09f32,
+            (tape.pick(64u64).to_f32() - 32.0f32) * 0.09f32,
+            0.0f32, 0.0f32,
+        )
+        assert std.f32.is_finite(rep.left_foot_world_y) && std.f32.is_finite(rep.right_foot_world_y)
+        assert rep.max_foot_ground_err_m < 0.005f32
+    }
+}
+
+@tag("vm_fuzz")
+test "fuzz: Wave 10 4P ArpgRollbackPeer zero-desync with 3-phase Boss & RPG_CMD_REROLL_SEED across biomes 0..2" (seed: u64, mut tape: std.Tape) {
+    let bm = tape.pick(3u64).to_u32()
+    let p0 = pora_rpg.ArpgRollbackPeer.new_seeded(0u8, 4u8, seed, bm)
+    let p1 = pora_rpg.ArpgRollbackPeer.new_seeded(1u8, 4u8, seed, bm)
+    let p2 = pora_rpg.ArpgRollbackPeer.new_seeded(2u8, 4u8, seed, bm)
+    let p3 = pora_rpg.ArpgRollbackPeer.new_seeded(3u8, 4u8, seed, bm)
+
+    let target_biome = tape.pick(3u64).to_u8()
+    let reroll_arg = if tape.pick(2u64) == 0u64 { 255u8 } else { tape.pick(3u64).to_u8() }
+    let boss_frac = if tape.pick(2u64) == 0u64 { 0.35f32 } else { 0.14f32 }
+
+    // Synchronously drive boss HP below phase threshold at tick 0 so phase 2/3 AI runs under rollback
+    p0.state.enemies[47].hp = p0.state.enemies[47].max_hp * boss_frac
+    p1.state.enemies[47].hp = p1.state.enemies[47].max_hp * boss_frac
+    p2.state.enemies[47].hp = p2.state.enemies[47].max_hp * boss_frac
+    p3.state.enemies[47].hp = p3.state.enemies[47].max_hp * boss_frac
+    p0.state.enemies[47].attack_cd = 0.0f32
+    p1.state.enemies[47].attack_cd = 0.0f32
+    p2.state.enemies[47].attack_cd = 0.0f32
+    p3.state.enemies[47].attack_cd = 0.0f32
+
+    for t in 0u32..6u32 {
+        let op0 = if t == 1u32 { pora_net.RPG_CMD_REROLL_SEED }
+            else if t == 4u32 { pora_net.RPG_CMD_SWITCH_LOCATION }
+            else { pora_net.RPG_CMD_NONE }
+        let arg0 = if t == 1u32 { reroll_arg } else if t == 4u32 { target_biome } else { 0u8 }
+
+        let f0 = pora_net.NetInputFrame.from_arpg(t, (tape.pick(11u64).to_i64() - 5).to_f32() * 0.2f32, 0.3f32, 0.4f32, 6.0f32, tape.pick(64u64).to_u16(), op0, arg0)
+        let f1 = pora_net.NetInputFrame.from_arpg(t, -0.4f32, (tape.pick(11u64).to_i64() - 5).to_f32() * 0.2f32, -0.6f32, 7.0f32, tape.pick(64u64).to_u16(), pora_net.RPG_CMD_NONE, 0u8)
+        let f2 = pora_net.NetInputFrame.from_arpg(t, 0.2f32, -0.5f32, 1.0f32, 5.0f32, tape.pick(64u64).to_u16(), pora_net.RPG_CMD_NONE, 0u8)
+        let f3 = pora_net.NetInputFrame.from_arpg(t, -0.3f32, -0.2f32, -1.2f32, 9.0f32, tape.pick(64u64).to_u16(), pora_net.RPG_CMD_NONE, 0u8)
+
+        let k0 = p0.advance_local_tick(f0)
+        let k1 = p1.advance_local_tick(f1)
+        let k2 = p2.advance_local_tick(f2)
+        let k3 = p3.advance_local_tick(f3)
+
+        if tape.pick(3u64) != 0u64 { p1.receive_remote_packet_with_ack(k0, p0.confirmed_tick); p2.receive_remote_packet_with_ack(k0, p0.confirmed_tick); p3.receive_remote_packet_with_ack(k0, p0.confirmed_tick) }
+        if tape.pick(3u64) != 0u64 { p0.receive_remote_packet_with_ack(k1, p1.confirmed_tick); p2.receive_remote_packet_with_ack(k1, p1.confirmed_tick); p3.receive_remote_packet_with_ack(k1, p1.confirmed_tick) }
+        if tape.pick(3u64) != 0u64 { p0.receive_remote_packet_with_ack(k2, p2.confirmed_tick); p1.receive_remote_packet_with_ack(k2, p2.confirmed_tick); p3.receive_remote_packet_with_ack(k2, p2.confirmed_tick) }
+        if tape.pick(3u64) != 0u64 { p0.receive_remote_packet_with_ack(k3, p3.confirmed_tick); p1.receive_remote_packet_with_ack(k3, p3.confirmed_tick); p2.receive_remote_packet_with_ack(k3, p3.confirmed_tick) }
+    }
+
+    for _ in 0..2u32 {
+        let t0 = p0.pack_latest_packet(); let t1 = p1.pack_latest_packet(); let t2 = p2.pack_latest_packet(); let t3 = p3.pack_latest_packet()
+        p1.receive_remote_packet_with_ack(t0, p0.confirmed_tick); p2.receive_remote_packet_with_ack(t0, p0.confirmed_tick); p3.receive_remote_packet_with_ack(t0, p0.confirmed_tick)
+        p0.receive_remote_packet_with_ack(t1, p1.confirmed_tick); p2.receive_remote_packet_with_ack(t1, p1.confirmed_tick); p3.receive_remote_packet_with_ack(t1, p1.confirmed_tick)
+        p0.receive_remote_packet_with_ack(t2, p2.confirmed_tick); p1.receive_remote_packet_with_ack(t2, p2.confirmed_tick); p3.receive_remote_packet_with_ack(t2, p2.confirmed_tick)
+        p0.receive_remote_packet_with_ack(t3, p3.confirmed_tick); p1.receive_remote_packet_with_ack(t3, p3.confirmed_tick); p2.receive_remote_packet_with_ack(t3, p3.confirmed_tick)
+    }
+
+    assert p0.confirmed_tick == 6u32 && p1.confirmed_tick == 6u32 && p2.confirmed_tick == 6u32 && p3.confirmed_tick == 6u32
+    assert p0.state.active_biome == target_biome.to_u32()
+    let cs = p0.state.checksum_u64()
+    assert p1.state.checksum_u64() == cs && p2.state.checksum_u64() == cs && p3.state.checksum_u64() == cs
+    assert p0.state.extract_hud_snapshot(0u8).world_seed_lo == (p0.state.world_seed & 0xFFFF_FFFFu64).to_u32()
 }

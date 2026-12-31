@@ -208,36 +208,66 @@ test "w9_ashen_highlands_and_sunken_mire_512m_open_world_and_zero_alloc_swap" {
     assert eye.y >= pora_math.terrain_height(pora_math.BIOME_ASHEN_HIGHLANDS, eye.x, eye.z) + 2.1f32
 }
 
-test "w9_level_loader_json_roundtrip_and_zero_alloc_checkpoint" {
-    let spec = pora_scene.load_builtin_level(.SunkenMire)
-    let sp = pora_scene.spawn_prefab(mut spec, pora_scene.PrefabPlacement.at(.RunicObelisk, 18.0f32, -22.0f32, 45.0f32), false)
-    assert sp.ok && sp.status == .Ok
-    let json = pora_scene.export_level_json(spec)
-    let parsed = match pora_scene.parse_level_json(json) {
-        .Ok(s) => s
-        .Err(_) => {
-            assert false
-            pora_scene.load_builtin_level(.AshenHighlands)
-        }
-    }
-    assert parsed.biome == .SunkenMire && parsed.placements.len() == 1u64
-    assert pora_scene.undo_last_spawn(mut spec) is .Some(_)
-    assert spec.placements.is_empty()
+@budget(max_heap_allocs: 0)
+priv fn reseed_location_bank_zero_alloc_guard(mut bank: pora_scene.LocationSwapBank, world_seed: u64) {
+    bank.reseed_zero_alloc(world_seed)
+}
 
-    let built = match pora_scene.build_location_from_level_spec(parsed) {
-        .Ok(lv) => lv
-        .Err(_) => {
-            assert false
-            return
+test "w10_poe2_camera_obsidian_catacombs_wfc_and_zero_alloc_reseed" {
+    // 1. Single-source PoE2 ~55 deg camera pose
+    let cam = pora_scene.compute_arpg_camera_pose(2.0f32, 1.0f32, -3.0f32, 0.5f32)
+    assert cam.eye.x == 2.0f32 && cam.eye.y == 17.8f32 && cam.eye.z == 8.8f32
+    assert cam.target.y == 1.85f32
+    assert std.f32.abs(cam.fov_rad - pora_rhi.W10_CAM_FOV_RAD) < 1.0e-5f32
+    assert cam.vsm_half_m == pora_rhi.W10_VSM_ORTHO_HALF
+    let cam_clamped = pora_scene.compute_arpg_camera_pose(0.0f32, -20.0f32, 0.0f32, 3.0f32)
+    assert cam_clamped.eye.y == 7.0f32
+
+    // 2. Obsidian Catacombs WFC bundle reuses mesh_id 2 + NB_MAT_BIOLUM_OBSIDIAN (12)
+    let cat = pora_scene.load_obsidian_catacombs(2026u64)?
+    assert cat.biome == .ObsidianCatacombs
+    assert cat.water_level_y == pora_math.WATER_LEVEL_CATACOMBS
+    assert cat.lint.passed()
+    let saw_core_obsidian = false
+    let saw_arch = false
+    let saw_brazier = false
+    let saw_monolith = false
+    for i in 0..cat.props.len() {
+        let p = cat.props[i]
+        assert p.mesh_id < pora_rhi.W9_MESH_ASSET_COUNT
+        assert p.nb_mat_slot < pora_rhi.MAX_NB_SVT_MATERIALS
+        assert std.f32.is_finite(p.cx) && std.f32.is_finite(p.cy) && std.f32.is_finite(p.cz)
+        if p.mesh_id == pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE && p.nb_mat_slot == pora_rhi.NB_MAT_BIOLUM_OBSIDIAN {
+            saw_core_obsidian = true
         }
+        if p.mesh_id == pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH { saw_arch = true }
+        if p.mesh_id == pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH { saw_brazier = true }
+        if p.mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH { saw_monolith = true }
     }
-    assert built.biome == .SunkenMire && built.sdf_occluder_count > 10u32
-    let rt = pora_scene.LevelRuntimeState.from_bundle(.SunkenMire, pora_scene.W9_LOCATION_DEFAULT_SEED, built.bundle, 120u32)
-    rt.hero_x = 99.0f32
-    rt.score = 777u32
-    let actors: [pora_scene.SdfActorProxy] = []
-    let _ = pora_scene.reset_level_runtime_state(mut rt, built.bundle.props.view_of(), built.bundle.monolith_positions.view_of(), actors)
-    assert rt.hero_x == rt.checkpoint.hero_x && rt.score == 0u32 && rt.respawn_count == 1u32
+    assert saw_core_obsidian && saw_arch && saw_brazier && saw_monolith
+
+    // 3. Zero-alloc 3-biome swap & reseed_zero_alloc
+    let bank = pora_scene.LocationSwapBank.new(2026u64)
+    let u = pora_rhi.FrameUniforms.zeroed()
+    let vfx = pora_scene.CombatVfxSystem.new_for_courtyard(bank.active_emitter_anchors())
+    let zero_sdf = pora_rhi.SdfOccluderGpu {
+        center_radius: std.simd.f32x4.splat(0.0f32),
+        half_extents_kind: std.simd.f32x4.splat(0.0f32),
+    }
+    let sdf_buf = Vec.filled<pora_rhi.SdfOccluderGpu>(pora_rhi.MAX_SDF_OCCLUDERS.to_u64(), zero_sdf)
+    let actors: [pora_scene.SdfActorProxy; 1] = [pora_scene.SdfActorProxy.hero(0.0f32, 0.3f32, 2.0f32)]
+    let (sdf_c, emit_c) = swap_location_zero_alloc_guard(
+        mut bank, pora_math.BIOME_OBSIDIAN_CATACOMBS, 0xFFFFu32, actors, mut u, mut vfx,
+        mut sdf_buf.slice_mut(0u64, pora_rhi.MAX_SDF_OCCLUDERS.to_u64()),
+    )
+    assert bank.active_biome == .ObsidianCatacombs && bank.pso_compiles == 0u32
+    assert sdf_c > 12u32 && emit_c > 4u32
+
+    reseed_location_bank_zero_alloc_guard(mut bank, 9001u64)
+    assert bank.seed == 9001u64
+    let h_p0 = bank.highlands_props[3] // Watch-Camp brazier 0
+    let exp_y = pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, 9001u64, h_p0.cx, h_p0.cz) + h_p0.sy * 0.42f32
+    assert std.f32.abs(h_p0.cy - exp_y) < 1.0e-3f32
 }
 
 @budget(max_heap_allocs: 0)
@@ -328,4 +358,34 @@ test "wave8_batch_extract_cull_and_sdf_zero_alloc" {
     let mef0 = std.simd.f32x4.to_array(out_inst[0].metal_emit_flash)
     assert pora_rhi.unpack_instance_bone_offset(mef0[3]) == .Some(12u32)
     assert pora_rhi.unpack_instance_tag12(mef0[3]) == 100u32
+}
+
+test "pora_args.closest_token suggests likely typos only" {
+    let valid = ["beauty", "albedo", "depth"]
+    assert pora_args.edit_distance("beuty", "beauty") == 1u64
+    assert pora_args.edit_distance("", "abc") == 3u64
+    assert (pora_args.closest_token("beuty", valid) ?? "") == "beauty"
+    assert pora_args.closest_token("zzzzzzzz", valid).is_none()
+}
+
+test "level values out of range are errors" {
+    let bad: [str; 12] = [
+        "{\"version\":1,\"biome\":\"sunken_mire\",\"seed\":18446744073709551615,\"initial_enemies\":9999999999999}",
+        "{\"version\":4294967296,\"biome\":\"ashen_highlands\"}",
+        "{\"version\":-1,\"biome\":\"ashen_highlands\"}",
+        "{\"biome\":99,\"weather\":\"overcast_rain\"}",
+        "{\"arena_half_m\":1e308,\"hero_spawn\":[0,0]}",
+        "{\"arena_half_m\":-5.0,\"hero_spawn\":[0,0]}",
+        "{\"hero_spawn\":[999.0,-999.0]}",
+        "{\"placements\":[{\"kind\":\"crypt_lantern\",\"x\":1e45,\"z\":0.0}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"scale\":[0.0,1.0,1.0]}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"material\":\"not_a_material\"}]}",
+        "{\"placements\":[{\"kind\":\"cover_wall\",\"x\":2.0,\"z\":2.0,\"light\":{\"color\":[99,0,0],\"intensity\":9999,\"radius\":999}}]}",
+        "{\"placements\":[{\"kind\":\"unknown_prefab_xyz\",\"x\":1.0,\"z\":1.0}]}",
+    ]
+    let accepted = ""
+    for i in 0..12u64 {
+        if pora_scene.parse_level_spec_str(bad[i]) is .Ok(_) { accepted = "$accepted $i" }
+    }
+    assert accepted == ""
 }

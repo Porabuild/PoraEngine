@@ -1,0 +1,502 @@
+/// Wave 10 `pora_cook` Test Suite: PNG (0/2/3 PLTE+tRNS/4/6, 16-bit, Adam7, 4K), Baseline JPEG
+/// (SOF0 4:2:0/4:4:4 round-trip), Raw KTX2 (`vkFormat=37/43`), 4K->Tile Resample, and End-to-End
+/// `.glb` + Embedded PBR -> QEM Nanite DAG -> 16-slot NB-SVT -> `.ppak` -> `hydrate_asset_pack`.
+namespace pora_cook.tests
+
+priv fn test_crc32(data: [u8]) -> u32 {
+    let c = 0xFFFF_FFFFu32
+    for i in 0u64..data.len() {
+        c = c ^ data[i].to_u32()
+        for _ in 0u32..8u32 {
+            if (c & 1u32) != 0u32 { c = 0xEDB8_8320u32 ^ (c >> 1u32) } else { c = c >> 1u32 }
+        }
+    }
+    c ^ 0xFFFF_FFFFu32
+}
+
+priv fn push_test_png_chunk(mut dst: std.bytes.Bytes, tag: [u8; 4], payload: [u8]) {
+    dst.push_u32_be(payload.len().to_u32())
+    let start = dst.len()
+    dst.push_byte(tag[0]); dst.push_byte(tag[1]); dst.push_byte(tag[2]); dst.push_byte(tag[3])
+    dst.push_bytes(payload)
+    dst.push_u32_be(test_crc32(dst.view_range(start, dst.len())))
+}
+
+priv fn build_custom_png(
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    plte: [u8],
+    trns: [u8],
+    raw_scanlines: [u8],
+) -> Vec<u8> {
+    let zdata = std.compress.deflate.deflate_zlib_level(raw_scanlines, 1u8)
+    let out = std.bytes.Bytes.with_capacity(zdata.len() + 128u64)
+    out.push_byte(137u8); out.push_byte(80u8); out.push_byte(78u8); out.push_byte(71u8)
+    out.push_byte(13u8); out.push_byte(10u8); out.push_byte(26u8); out.push_byte(10u8)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w); ihdr.push_u32_be(h)
+    ihdr.push_byte(bit_depth); ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(interlace)
+    push_test_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+    if plte.len() > 0u64 { push_test_png_chunk(mut out, [80u8, 76u8, 84u8, 69u8], plte) }
+    if trns.len() > 0u64 { push_test_png_chunk(mut out, [116u8, 82u8, 78u8, 83u8], trns) }
+    push_test_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], zdata.view_of())
+    let empty: [u8] = []
+    push_test_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+    out.into_vec()
+}
+
+test "png_all_color_types_plte_trns_16bit_adam7_and_4k_resample" {
+    // 1. RGBA8 round-trip via `png_encode_rgba`
+    let img = pora_cook.RgbaImage.new(8u32, 8u32)
+    for y in 0u32..8u32 {
+        for x in 0u32..8u32 {
+            let p = (y.to_u64() * 8u64 + x.to_u64()) * 4u64
+            img.pixels[p] = (x * 32u32).to_u8()
+            img.pixels[p + 1u64] = (y * 32u32).to_u8()
+            img.pixels[p + 2u64] = ((x + y) * 16u32).to_u8()
+            img.pixels[p + 3u64] = 220u8
+        }
+    }
+    let png6 = pora_cook.png_encode_rgba(img)
+    let dec6 = match pora_cook.png_decode_rgba(png6.view_of()) {
+        .Ok(d) => d, .Err(_) => { assert false; return }
+    }
+    assert dec6.width == 8u32 && dec6.height == 8u32
+    for i in 0u64..dec6.pixels.len() { assert dec6.pixels[i] == img.pixels[i] }
+
+    // 2. Color type 3 (PLTE + tRNS, 8-bit 2x2)
+    let plte: [u8] = [255u8, 0u8, 0u8,  0u8, 255u8, 0u8,  0u8, 0u8, 255u8,  200u8, 150u8, 50u8]
+    let trns: [u8] = [128u8, 255u8, 64u8, 0u8]
+    let raw_pal: [u8] = [0u8, 0u8, 1u8,  0u8, 2u8, 3u8]
+    let empty_u8: [u8] = []
+    let png3 = build_custom_png(2u32, 2u32, 8u8, 3u8, 0u8, plte, trns, raw_pal)
+    let dec3 = match pora_cook.png_decode_rgba(png3.view_of()) {
+        .Ok(d) => d, .Err(_) => { assert false; return }
+    }
+    assert dec3.pixels[0] == 255u8 && dec3.pixels[3] == 128u8
+    assert dec3.pixels[5] == 255u8 && dec3.pixels[7] == 255u8
+    assert dec3.pixels[10] == 255u8 && dec3.pixels[11] == 64u8
+    assert dec3.pixels[12] == 200u8 && dec3.pixels[15] == 0u8
+
+    // 3. Color type 0 (16-bit grayscale 2x1: 0x0000 and 0xC000)
+    let raw_g16: [u8] = [0u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8]
+    let png0 = build_custom_png(2u32, 1u32, 16u8, 0u8, 0u8, empty_u8, empty_u8, raw_g16)
+    let dec0 = match pora_cook.png_decode_rgba(png0.view_of()) {
+        .Ok(d) => d, .Err(_) => { assert false; return }
+    }
+    assert dec0.pixels[0] == 0u8 && dec0.pixels[4] == 0xC0u8 && dec0.pixels[7] == 255u8
+
+    // 4. Adam7 interlaced RGBA8 (4x4, Filter 0 on every pass row)
+    // Pass dims for 4x4: p0(1x1), p1(0), p2(0), p3(2x2), p4(0), p5(2x2)? Actually:
+    // p0: xs=0,xd=8,ys=0,yd=8 => 1x1 at (0,0)
+    // p1: xs=4 => empty
+    // p2: ys=4 => empty
+    // p3: xs=2,xd=4,ys=0,yd=4 => 1x1 at (2,0)
+    // p4: xs=0,xd=2,ys=2,yd=4 => 2x1 at (0,2),(2,2)
+    // p5: xs=1,xd=2,ys=0,yd=2 => 2x2 at (1,0),(3,0),(1,2),(3,2)
+    // p6: xs=0,xd=1,ys=1,yd=2 => 4x2 at y=1, y=3
+    let a7 = Vec.with_capacity<u8>(80u64)
+    // p0: (0,0)
+    a7.push(0u8); a7.push(10u8); a7.push(20u8); a7.push(30u8); a7.push(255u8)
+    // p3: (2,0)
+    a7.push(0u8); a7.push(40u8); a7.push(50u8); a7.push(60u8); a7.push(255u8)
+    // p4: (0,2), (2,2)
+    a7.push(0u8); a7.push(70u8); a7.push(80u8); a7.push(90u8); a7.push(255u8)
+    a7.push(100u8); a7.push(110u8); a7.push(120u8); a7.push(255u8)
+    // p5: y=0: (1,0),(3,0); y=2: (1,2),(3,2)
+    a7.push(0u8); a7.push(11u8); a7.push(0u8); a7.push(0u8); a7.push(255u8); a7.push(31u8); a7.push(0u8); a7.push(0u8); a7.push(255u8)
+    a7.push(0u8); a7.push(12u8); a7.push(0u8); a7.push(0u8); a7.push(255u8); a7.push(32u8); a7.push(0u8); a7.push(0u8); a7.push(255u8)
+    // p6: y=1: 4px; y=3: 4px
+    a7.push(0u8); for x in 0u8..4u8 { a7.push(100u8 + x); a7.push(0u8); a7.push(0u8); a7.push(255u8) }
+    a7.push(0u8); for x in 0u8..4u8 { a7.push(150u8 + x); a7.push(0u8); a7.push(0u8); a7.push(255u8) }
+    let png_a7 = build_custom_png(4u32, 4u32, 8u8, 6u8, 1u8, empty_u8, empty_u8, a7.view_of())
+    let dec_a7 = match pora_cook.png_decode_rgba(png_a7.view_of()) {
+        .Ok(d) => d, .Err(_) => { assert false; return }
+    }
+    assert dec_a7.pixels[0] == 10u8
+    assert dec_a7.pixels[4] == 11u8
+    assert dec_a7.pixels[8] == 40u8
+    assert dec_a7.pixels[12] == 31u8
+    assert dec_a7.pixels[16] == 100u8 && dec_a7.pixels[28] == 103u8
+    assert dec_a7.pixels[32] == 70u8 && dec_a7.pixels[40] == 100u8
+    assert dec_a7.pixels[48] == 150u8 && dec_a7.pixels[60] == 153u8
+
+    // 5. Color type 2 (RGB8) & 4 (GrayAlpha8)
+    let raw_rgb: [u8] = [0u8, 12u8, 34u8, 56u8]
+    let png2 = build_custom_png(1u32, 1u32, 8u8, 2u8, 0u8, empty_u8, empty_u8, raw_rgb)
+    let dec2 = match pora_cook.png_decode_rgba(png2.view_of()) { .Ok(d) => d, .Err(_) => { assert false; return } }
+    assert dec2.pixels[0] == 12u8 && dec2.pixels[1] == 34u8 && dec2.pixels[2] == 56u8 && dec2.pixels[3] == 255u8
+    let raw_ga: [u8] = [0u8, 88u8, 199u8]
+    let png4 = build_custom_png(1u32, 1u32, 8u8, 4u8, 0u8, empty_u8, empty_u8, raw_ga)
+    let dec4 = match pora_cook.png_decode_rgba(png4.view_of()) { .Ok(d) => d, .Err(_) => { assert false; return } }
+    assert dec4.pixels[0] == 88u8 && dec4.pixels[1] == 88u8 && dec4.pixels[3] == 199u8
+
+    // 6. 4K (4096x4096) box-downsample to 256x256 tile + normal renormalization
+    let big = pora_cook.RgbaImage.new(4096u32, 4096u32)
+    // Fill a crisp diagonal tint across 4K to verify area-weighted averaging
+    for y in 0u32..4096u32 {
+        let row = y.to_u64() * 4096u64 * 4u64
+        let g = (y >> 4u32).to_u8()
+        for x in 0u32..4096u32 {
+            let p = row + x.to_u64() * 4u64
+            big.pixels[p] = (x >> 4u32).to_u8()
+            big.pixels[p + 1u64] = g
+            big.pixels[p + 2u64] = 180u8
+            big.pixels[p + 3u64] = 255u8
+        }
+    }
+    let tile = pora_cook.resample_rgba_to_tile(big, 256u32, 256u32)
+    assert tile.width == 256u32 && tile.height == 256u32
+    assert tile.pixels[0] == 0u8 && tile.pixels[1] == 0u8 && tile.pixels[2] == 180u8
+    let last_p = (255u64 * 256u64 + 255u64) * 4u64
+    assert tile.pixels[last_p] == 255u8 && tile.pixels[last_p + 1u64] == 255u8
+
+    let nrm_tile = pora_cook.resample_normal_rgba_to_tile(tile, 64u32, 64u32)
+    let nx = nrm_tile.pixels[0].to_f32() * (2.0f32 / 255.0f32) - 1.0f32
+    let ny = nrm_tile.pixels[1].to_f32() * (2.0f32 / 255.0f32) - 1.0f32
+    let nz = nrm_tile.pixels[2].to_f32() * (2.0f32 / 255.0f32) - 1.0f32
+    let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    assert std.f32.abs(nlen - 1.0f32) < 0.03f32
+}
+
+priv struct TestBitWriter {
+    pub out: Vec<u8>
+    pub bit_buf: u32
+    pub bits_used: u32
+}
+
+priv fn TestBitWriter.write_bits(mut bw: TestBitWriter, code: u32, nbits: u32) {
+    for i in 0u32..nbits {
+        let bit = (code >> (nbits - 1u32 - i)) & 1u32
+        bw.bit_buf = (bw.bit_buf << 1u32) | bit
+        bw.bits_used += 1u32
+        if bw.bits_used == 8u32 {
+            let b = (bw.bit_buf & 0xFFu32).to_u8()
+            bw.out.push(b)
+            if b == 0xFFu8 { bw.out.push(0x00u8) }
+            bw.bit_buf = 0u32
+            bw.bits_used = 0u32
+        }
+    }
+}
+
+priv fn TestBitWriter.flush(mut bw: TestBitWriter) {
+    if bw.bits_used > 0u32 {
+        let rem = 8u32 - bw.bits_used
+        bw.bit_buf = (bw.bit_buf << rem) | ((1u32 << rem) - 1u32)
+        let b = (bw.bit_buf & 0xFFu32).to_u8()
+        bw.out.push(b)
+        if b == 0xFFu8 { bw.out.push(0x00u8) }
+        bw.bit_buf = 0u32
+        bw.bits_used = 0u32
+    }
+}
+
+priv fn jpeg_encode_test_sof0_420(y_val: u8, cb_val: u8, cr_val: u8) -> Vec<u8> {
+    // Minimal spec-compliant 16x16 Baseline SOF0 4:2:0 JPEG encoding uniform DC luma/chroma blocks
+    // (tests SOI, DQT, DHT, SOF0 2x2 subsampling, SOS, Huffman decode, IDCT, YCbCr->RGB).
+    let out = Vec.with_capacity<u8>(256u64)
+    out.push(0xFFu8); out.push(0xD8u8) // SOI
+
+    // DQT (table 0, 8-bit, all 1s -> lossless quantization)
+    out.push(0xFFu8); out.push(0xDBu8); out.push(0x00u8); out.push(67u8); out.push(0x00u8)
+    for _ in 0u64..64u64 { out.push(1u8) }
+
+    // DHT DC table 0: symbols 0..11 all using canonical codes of length 4 (12 symbols fit in 4 bits!)
+    out.push(0xFFu8); out.push(0xC4u8); out.push(0x00u8); out.push(31u8); out.push(0x00u8)
+    out.push(0u8); out.push(0u8); out.push(0u8); out.push(12u8) // len 1..4
+    for _ in 0u64..12u64 { out.push(0u8) } // len 5..16
+    for s in 0u8..12u8 { out.push(s) }
+
+    // DHT AC table 0: 1 symbol 0x00 (EOB) of length 1 (code = 0)
+    out.push(0xFFu8); out.push(0xC4u8); out.push(0x00u8); out.push(20u8); out.push(0x10u8)
+    out.push(1u8)
+    for _ in 0u64..15u64 { out.push(0u8) }
+    out.push(0x00u8)
+
+    // SOF0 16x16, 3 components (Y 2x2, Cb 1x1, Cr 1x1)
+    out.push(0xFFu8); out.push(0xC0u8); out.push(0x00u8); out.push(17u8)
+    out.push(8u8)
+    out.push(0u8); out.push(16u8) // H=16
+    out.push(0u8); out.push(16u8) // W=16
+    out.push(3u8)
+    out.push(1u8); out.push(0x22u8); out.push(0u8)
+    out.push(2u8); out.push(0x11u8); out.push(0u8)
+    out.push(3u8); out.push(0x11u8); out.push(0u8)
+
+    // SOS
+    out.push(0xFFu8); out.push(0xDAu8); out.push(0x00u8); out.push(12u8)
+    out.push(3u8)
+    out.push(1u8); out.push(0x00u8)
+    out.push(2u8); out.push(0x00u8)
+    out.push(3u8); out.push(0x00u8)
+    out.push(0u8); out.push(63u8); out.push(0u8)
+
+    let bw = TestBitWriter { out, bit_buf: 0u32, bits_used: 0u32 }
+    // DC coefficient = 8 * (pixel - 128) for exact normalized DCT!
+    let dcs: [i32; 6] = [
+        (y_val.to_i32() - 128i32) * 8i32, 0i32, 0i32, 0i32,
+        (cb_val.to_i32() - 128i32) * 8i32,
+        (cr_val.to_i32() - 128i32) * 8i32,
+    ]
+    for bi in 0u64..6u64 {
+        let diff = dcs[bi]
+        if diff == 0i32 {
+            bw.write_bits(0u32, 4u32) // DC sym 0
+        } else {
+            let mag = if diff < 0i32 { -diff } else { diff }
+            let cat: u32 = 0u32
+            let tmp = mag
+            while tmp > 0i32 { cat += 1u32; tmp = tmp >> 1i32 }
+            bw.write_bits(cat, 4u32)
+            let bits = if diff < 0i32 { (diff + ((1i32 << cat.to_i32()) - 1i32)).to_u32() } else { diff.to_u32() }
+            bw.write_bits(bits, cat)
+        }
+        bw.write_bits(0u32, 1u32) // AC EOB
+    }
+    bw.flush()
+    bw.out.push(0xFFu8); bw.out.push(0xD9u8) // EOI
+    bw.out
+}
+
+test "jpeg_sof0_420_roundtrip_and_ktx2_raw_rgba8" {
+    let jpg = jpeg_encode_test_sof0_420(160u8, 96u8, 192u8)
+    let jimg = match pora_cook.jpeg_decode_rgba(jpg.view_of()) {
+        .Ok(im) => im, .Err(_) => { assert false; return }
+    }
+    assert jimg.width == 16u32 && jimg.height == 16u32
+    // Expected BT.601: R=160+1.402*64=250, G=160-0.344*(-32)-0.714*64=125, B=160+1.772*(-32)=103
+    let r = jimg.pixels[0].to_i32()
+    let g = jimg.pixels[1].to_i32()
+    let b = jimg.pixels[2].to_i32()
+    assert r >= 247i32 && r <= 253i32
+    assert g >= 122i32 && g <= 128i32
+    assert b >= 100i32 && b <= 106i32
+    assert jimg.pixels[3] == 255u8
+
+    // Raw KTX2 RGBA8 level-0 extraction (`vkFormat = 37`)
+    let ktx = Vec.with_capacity<u8>(120u64)
+    ktx.push(0xABu8); ktx.push(0x4Bu8); ktx.push(0x54u8); ktx.push(0x58u8)
+    ktx.push(0x20u8); ktx.push(0x32u8); ktx.push(0x30u8); ktx.push(0xBBu8)
+    ktx.push(0x0Du8); ktx.push(0x0Au8); ktx.push(0x1Au8); ktx.push(0x0Au8)
+    pora_assets.push_u32_le(mut ktx, 37u32)  // VK_FORMAT_R8G8B8A8_UNORM
+    pora_assets.push_u32_le(mut ktx, 1u32)   // typeSize
+    pora_assets.push_u32_le(mut ktx, 2u32)   // width
+    pora_assets.push_u32_le(mut ktx, 2u32)   // height
+    pora_assets.push_u32_le(mut ktx, 0u32)   // depth
+    pora_assets.push_u32_le(mut ktx, 0u32)   // layers
+    pora_assets.push_u32_le(mut ktx, 1u32)   // faces
+    pora_assets.push_u32_le(mut ktx, 1u32)   // levels
+    pora_assets.push_u32_le(mut ktx, 0u32)   // supercompression = NONE
+    pora_assets.push_u32_le(mut ktx, 0u32); pora_assets.push_u32_le(mut ktx, 0u32)
+    pora_assets.push_u32_le(mut ktx, 0u32); pora_assets.push_u32_le(mut ktx, 0u32)
+    pora_assets.push_u64_le(mut ktx, 0u64); pora_assets.push_u64_le(mut ktx, 0u64)
+    pora_assets.push_u64_le(mut ktx, 104u64) // offset
+    pora_assets.push_u64_le(mut ktx, 16u64)  // byteLength
+    pora_assets.push_u64_le(mut ktx, 16u64)  // uncompressedLength
+    for p in 0u8..4u8 { ktx.push(20u8 + p); ktx.push(40u8 + p); ktx.push(80u8 + p); ktx.push(255u8) }
+
+    let kimg = match pora_cook.decode_pbr_image_rgba(ktx.view_of()) {
+        .Ok(im) => im, .Err(_) => { assert false; return }
+    }
+    assert kimg.width == 2u32 && kimg.height == 2u32
+    assert kimg.pixels[0] == 20u8 && kimg.pixels[1] == 40u8 && kimg.pixels[2] == 80u8 && kimg.pixels[12] == 23u8
+
+    // Compressed BasisU KTX2 rejected cleanly by raw RGBA8 extractor
+    let syn_ktx = pora_assets.encode_ktx2_basisu_synthetic(64u32, 64u32, 3u32, 16u32)
+    assert pora_cook.ktx2_decode_rgba_level0(syn_ktx.view_of()) is .Err(_)
+}
+
+priv fn build_rich_glb_with_pbr_and_skin(alb_png: [u8], nrm_png: [u8], orm_png: [u8]) -> Vec<u8> {
+    let bin = Vec.with_capacity<u8>(4096u64)
+    // BV 0: POSITION (3 verts)
+    let pos_off = bin.len()
+    pora_assets.push_f32_le(mut bin, 0.0f32); pora_assets.push_f32_le(mut bin, 0.0f32); pora_assets.push_f32_le(mut bin, 0.0f32)
+    pora_assets.push_f32_le(mut bin, 1.0f32); pora_assets.push_f32_le(mut bin, 0.0f32); pora_assets.push_f32_le(mut bin, 0.0f32)
+    pora_assets.push_f32_le(mut bin, 0.0f32); pora_assets.push_f32_le(mut bin, 1.0f32); pora_assets.push_f32_le(mut bin, 0.0f32)
+    // BV 1: TANGENT (3 vec4)
+    let tan_off = bin.len()
+    for _ in 0u64..3u64 {
+        pora_assets.push_f32_le(mut bin, 1.0f32); pora_assets.push_f32_le(mut bin, 0.0f32)
+        pora_assets.push_f32_le(mut bin, 0.0f32); pora_assets.push_f32_le(mut bin, 1.0f32)
+    }
+    // BV 2: TEXCOORD_1 (3 vec2)
+    let uv1_off = bin.len()
+    pora_assets.push_f32_le(mut bin, 0.1f32); pora_assets.push_f32_le(mut bin, 0.2f32)
+    pora_assets.push_f32_le(mut bin, 0.9f32); pora_assets.push_f32_le(mut bin, 0.2f32)
+    pora_assets.push_f32_le(mut bin, 0.5f32); pora_assets.push_f32_le(mut bin, 0.8f32)
+    // BV 3: JOINTS_0 (3 vec4 u8)
+    let j_off = bin.len()
+    for _ in 0u64..3u64 { bin.push(0u8); bin.push(1u8); bin.push(0u8); bin.push(0u8) }
+    // BV 4: WEIGHTS_0 (3 vec4 f32)
+    let w_off = bin.len()
+    for _ in 0u64..3u64 {
+        pora_assets.push_f32_le(mut bin, 0.75f32); pora_assets.push_f32_le(mut bin, 0.25f32)
+        pora_assets.push_f32_le(mut bin, 0.0f32); pora_assets.push_f32_le(mut bin, 0.0f32)
+    }
+    // BV 5: indices (3 u32)
+    let idx_off = bin.len()
+    pora_assets.push_u32_le(mut bin, 0u32); pora_assets.push_u32_le(mut bin, 1u32); pora_assets.push_u32_le(mut bin, 2u32)
+    // BV 6: inverseBindMatrices (2 mat4)
+    let ibm_off = bin.len()
+    for _ in 0u64..2u64 {
+        for r in 0u64..4u64 {
+            for c in 0u64..4u64 { pora_assets.push_f32_le(mut bin, if r == c { 1.0f32 } else { 0.0f32 }) }
+        }
+    }
+    // BV 7: albedo PNG, BV 8: normal PNG, BV 9: ORM PNG
+    let alb_off = bin.len()
+    for i in 0u64..alb_png.len() { bin.push(alb_png[i]) }
+    let alb_len = alb_png.len()
+    let nrm_off = bin.len()
+    for i in 0u64..nrm_png.len() { bin.push(nrm_png[i]) }
+    let nrm_len = nrm_png.len()
+    let orm_off = bin.len()
+    for i in 0u64..orm_png.len() { bin.push(orm_png[i]) }
+    let orm_len = orm_png.len()
+    let bin_raw = bin.len()
+    let bin_pad = (4u64 - (bin_raw % 4u64)) % 4u64
+    for _ in 0u64..bin_pad { bin.push(0u8) }
+
+    let jbuf = std.bytes.Bytes.with_capacity(2048u64)
+    jbuf.push_str("{\"asset\":{\"version\":\"2.0\"},")
+    jbuf.push_str("\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],")
+    jbuf.push_str("\"nodes\":[{\"name\":\"mesh_n\",\"mesh\":0,\"skin\":0},{\"name\":\"j0\",\"children\":[2]},{\"name\":\"j1\"}],")
+    jbuf.push_str("\"skins\":[{\"name\":\"rig\",\"joints\":[1,2],\"skeleton\":1,\"inverseBindMatrices\":6}],")
+    jbuf.push_str("\"images\":[{\"bufferView\":7,\"mimeType\":\"image/png\"},{\"bufferView\":8,\"mimeType\":\"image/png\"},{\"bufferView\":9,\"mimeType\":\"image/png\"}],")
+    jbuf.push_str("\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}],")
+    jbuf.push_str("\"textures\":[{\"source\":0,\"sampler\":0},{\"source\":1,\"sampler\":0},{\"source\":2,\"sampler\":0}],")
+    jbuf.push_str("\"materials\":[{\"name\":\"pbr_m0\",\"doubleSided\":true,\"alphaMode\":\"MASK\",\"alphaCutoff\":0.4,")
+    jbuf.push_str("\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":0.8,\"roughnessFactor\":0.3,")
+    jbuf.push_str("\"baseColorTexture\":{\"index\":0},\"metallicRoughnessTexture\":{\"index\":2}},")
+    jbuf.push_str("\"normalTexture\":{\"index\":1,\"scale\":0.9},\"occlusionTexture\":{\"index\":2,\"strength\":0.8},")
+    jbuf.push_str("\"extras\":{\"materialTag\":3}},{\"name\":\"pbr_m1\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.7,0.3,0.2,1],\"metallicFactor\":0.1,\"roughnessFactor\":0.6},\"extras\":{\"materialTag\":7}}],")
+    jbuf.push_str("\"meshes\":[{\"name\":\"multi\",\"primitives\":[")
+    jbuf.push_str("{\"attributes\":{\"POSITION\":0,\"TANGENT\":1,\"TEXCOORD_1\":2,\"JOINTS_0\":3,\"WEIGHTS_0\":4},\"indices\":5,\"material\":0},")
+    jbuf.push_str("{\"attributes\":{\"POSITION\":0},\"indices\":5,\"material\":1}]}],")
+    jbuf.push_str("\"bufferViews\":[")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$pos_off,\"byteLength\":36},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$tan_off,\"byteLength\":48},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$uv1_off,\"byteLength\":24},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$j_off,\"byteLength\":12},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$w_off,\"byteLength\":48},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$idx_off,\"byteLength\":12},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$ibm_off,\"byteLength\":128},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$alb_off,\"byteLength\":$alb_len},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$nrm_off,\"byteLength\":$nrm_len},")
+    jbuf.push_str("{\"buffer\":0,\"byteOffset\":$orm_off,\"byteLength\":$orm_len}],")
+    jbuf.push_str("\"accessors\":[")
+    jbuf.push_str("{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+    jbuf.push_str("{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},")
+    jbuf.push_str("{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},")
+    jbuf.push_str("{\"bufferView\":3,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},")
+    jbuf.push_str("{\"bufferView\":4,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},")
+    jbuf.push_str("{\"bufferView\":5,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"},")
+    jbuf.push_str("{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"}],")
+    jbuf.push_str("\"buffers\":[{\"byteLength\":$bin_raw}]}")
+    let jb = jbuf.view_of()
+    let jpad = (4u64 - (jb.len() % 4u64)) % 4u64
+    let jlen = jb.len() + jpad
+    let total = 12u64 + 8u64 + jlen + 8u64 + bin.len()
+    let out = Vec.with_capacity<u8>(total)
+    pora_assets.push_u32_le(mut out, 0x4654_6C67u32)
+    pora_assets.push_u32_le(mut out, 2u32)
+    pora_assets.push_u32_le(mut out, total.to_u32())
+    pora_assets.push_u32_le(mut out, jlen.to_u32())
+    pora_assets.push_u32_le(mut out, 0x4E4F_534Au32)
+    for i in 0u64..jb.len() { out.push(jb[i]) }
+    for _ in 0u64..jpad { out.push(0x20u8) }
+    pora_assets.push_u32_le(mut out, bin.len().to_u32())
+    pora_assets.push_u32_le(mut out, 0x004E_4942u32)
+    for i in 0u64..bin.len() { out.push(bin[i]) }
+    out
+}
+
+test "glb_pbr_to_nbsvt_ppak_hydrate_roundtrip_psnr_and_compression" {
+    let dim: u32 = 128u32
+    let alb = pora_cook.RgbaImage.new(dim, dim)
+    let nrm = pora_cook.RgbaImage.new(dim, dim)
+    let orm = pora_cook.RgbaImage.new(dim, dim)
+    for y in 0u32..dim {
+        for x in 0u32..dim {
+            let p = (y.to_u64() * dim.to_u64() + x.to_u64()) * 4u64
+            alb.pixels[p] = ((x * 2u32) & 255u32).to_u8()
+            alb.pixels[p + 1u64] = ((y * 2u32) & 255u32).to_u8()
+            alb.pixels[p + 2u64] = (((x + y)) & 255u32).to_u8()
+            alb.pixels[p + 3u64] = 255u8
+            nrm.pixels[p] = 128u8; nrm.pixels[p + 1u64] = 128u8; nrm.pixels[p + 2u64] = 255u8; nrm.pixels[p + 3u64] = 255u8
+            orm.pixels[p] = 220u8; orm.pixels[p + 1u64] = 96u8; orm.pixels[p + 2u64] = 180u8; orm.pixels[p + 3u64] = 255u8
+        }
+    }
+    let glb = build_rich_glb_with_pbr_and_skin(
+        pora_cook.png_encode_rgba(alb).view_of(),
+        pora_cook.png_encode_rgba(nrm).view_of(),
+        pora_cook.png_encode_rgba(orm).view_of(),
+    )
+
+    // Verify rich GLB v2 metadata parsed cleanly
+    let parsed = match try pora_assets.parse_glb_scene(glb.view_of()) {
+        .Ok(s) => s, .Err(_) => { assert false; return }
+    }
+    assert parsed.images.len() == 3u64
+    assert parsed.textures.len() == 3u64
+    assert parsed.samplers.len() == 1u64
+    assert parsed.skins.len() == 1u64 && parsed.skins[0].joints.len() == 2u64
+    assert parsed.materials[0].double_sided
+    assert parsed.materials[0].alpha_mode == pora_assets.GLB_ALPHA_MASK
+    assert std.f32.abs(parsed.materials[0].alpha_cutoff - 0.4f32) < 1.0e-3f32
+    assert parsed.materials[0].base_color_texture is .Some(_)
+    assert parsed.materials[0].metallic_roughness_texture is .Some(_)
+    assert parsed.materials[0].normal_texture is .Some(_)
+    assert parsed.materials[0].occlusion_texture is .Some(_)
+    assert parsed.primitives[0].tangents.len() == 3u64
+    assert parsed.primitives[0].uv1s.len() == 3u64
+    assert parsed.primitives[0].joints0.len() == 3u64
+    assert parsed.primitives[0].weights0.len() == 3u64
+
+    // End-to-end cook -> 11-entry .ppak
+    let (ppak, rep) = match pora_cook.cook_glb_bytes_to_ppak(glb.view_of(), 256u32) {
+        .Ok(v) => v, .Err(_) => { assert false; return }
+    }
+    assert rep.compression_ratio >= 7.5f32
+    assert rep.min_albedo_psnr_db >= 28.0f32
+    assert rep.avg_albedo_psnr_db >= 28.0f32
+    assert rep.mesh_count == 1u32 && rep.prim_count == 2u32 && rep.triangle_count == 2u32
+    assert rep.nb_svt_width == 1024u32 && rep.nb_svt_height == 1024u32
+
+    // Hydrate via `pora_io.hydrate_asset_pack` and verify multi-material slot & MAT_SHADE_* survival
+    let hyd = match pora_io.hydrate_asset_pack(ppak.view_of()) {
+        .Ok(h) => h, .Err(_) => { assert false; return }
+    }
+    assert hyd.pool.mesh_count() == 1u32
+    assert hyd.pool.total_nanite_clusters() >= 2u32
+    let saw_slot3 = false
+    let saw_slot7 = false
+    for ci in 0u64..hyd.pool.nanite_clusters.len() {
+        let tag = hyd.pool.nanite_clusters[ci].material_slot_tag
+        if tag == 3u32 { saw_slot3 = true }
+        if tag == 7u32 { saw_slot7 = true }
+    }
+    assert saw_slot3 && saw_slot7
+    assert hyd.nb_weights.len() == 16u64
+    let bw3 = std.simd.f32x4.to_array(hyd.nb_weights[3].layer0_bias)[3]
+    assert pora_rhi.unpack_nb_shade_flags(bw3) == pora_rhi.MAT_SHADE_ANISO_STEEL
+    assert hyd.pool.skin_weights.len() == hyd.pool.vertices.len()
+}
+
+test "cooking a pool that lost a Nanite range is an error, not a pack with missing geometry" {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let v = pora_rhi.VertexGpu { pos_u: zero, norm_v: zero }
+    let pool = pora_rhi.GpuMeshPool.new(8u64, 8u64, 0u64)
+    let _ = pool.register_mesh([v, v, v], [0u32, 1u32, 2u32], [], 0u32)
+    pool.rejected_range = pora_rhi.NaniteRangeReject { mesh_id: 0u32, first_cluster: 0u64, cluster_count: 70_000u64 }
+    match pora_cook.pack_pool_and_nb_svt_to_ppak(pool, pora_assets.build_wave9_organic_nb_svt_atlas()) {
+        .Ok(_) => { assert(false) }
+        .Err(e) => { assert e.contains("70000") && e.contains("16-bit") }
+    }
+}

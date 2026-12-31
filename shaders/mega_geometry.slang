@@ -165,7 +165,7 @@ void mega_cull_cs(uint3 tid : SV_DispatchThreadID) {
 float eval_light_pdf(PointLightGpu l, float3 p, float3 n) {
     float3 toL = l.pos_radius.xyz - p;
     float d2 = dot(toL, toL);
-    float r = max(l.pos_radius.w, 0.1);
+    float r = max(light_radius(l), 0.1);
     float ratio = d2 / (r * r);
     if (ratio >= 1.0) return 0.0;
     float dist = sqrt(max(d2, 1e-4));

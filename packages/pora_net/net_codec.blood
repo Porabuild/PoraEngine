@@ -45,8 +45,9 @@ pub const RPG_CMD_UNLOCK_SKILL_NODE: u8 = 2u8   // arg: 0..11
 pub const RPG_CMD_EQUIP_INV_SLOT: u8 = 3u8      // arg: 0..15
 pub const RPG_CMD_UNEQUIP_GEAR_SLOT: u8 = 4u8   // arg: 0..5
 pub const RPG_CMD_SALVAGE_INV_SLOT: u8 = 5u8    // arg: 0..15
-pub const RPG_CMD_SWITCH_LOCATION: u8 = 6u8     // arg: 0=AshenHighlands, 1=SunkenMire
+pub const RPG_CMD_SWITCH_LOCATION: u8 = 6u8     // arg: 0=AshenHighlands, 1=SunkenMire, 2=ObsidianCatacombs
 pub const RPG_CMD_QUICK_SWAP_WEAPON: u8 = 7u8   // arg: 0..3
+pub const RPG_CMD_REROLL_SEED: u8 = 8u8         // arg: 0..2 biome or 255 to keep active biome
 
 pub fn NetInputFrame.zero(tick: u32) -> NetInputFrame {
     NetInputFrame {

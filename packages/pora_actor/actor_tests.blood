@@ -1,0 +1,213 @@
+namespace pora_actor
+
+priv fn near(a: pora_math.Vec3, b: pora_math.Vec3, eps: f32) -> bool { a.dist(b) < eps }
+
+test "a frame survives being stored as text" {
+    let f = MotionFrame {
+        pose: Pose.rest(), vel: pora_math.Vec2.new(-1.5f32, -4.25f32), spin: 0.75f32,
+        feature: Feature {
+            foot: [pora_math.Vec3.new(-0.1f32, 0.02f32, -0.4f32), pora_math.Vec3.new(0.1f32, 0.3f32, 0.5f32)],
+            foot_vel: [pora_math.VEC3_ZERO, pora_math.Vec3.new(0.5f32, 1.0f32, -7.0f32)],
+            path: [pora_math.Vec2.new(0.1f32, -1.5f32), pora_math.Vec2.new(0.4f32, -3.0f32), pora_math.Vec2.new(1.0f32, -4.5f32)],
+            facing: [0.1f32, -0.5f32, 3.0f32],
+        },
+    }
+    let rng = pora_math.Rng.new(7u64)
+    for j in 0u64..JOINTS {
+        f.pose.turn[j] = pora_math.Quat { x: rng.range_f32(-1.0f32, 1.0f32), y: rng.range_f32(-1.0f32, 1.0f32), z: rng.range_f32(-1.0f32, 1.0f32), w: rng.range_f32(-1.0f32, 1.0f32) }.normalized()
+    }
+    let text = Vec.new<u8>()
+    encode_frame(mut text, MotionFrame { pose: Pose.rest(), vel: pora_math.Vec2.new(0.0f32, 0.0f32), spin: 0.0f32, feature: f.feature.clone() })
+    encode_frame(mut text, f)
+    assert text.len() == 2u64 * FRAME_LETTERS
+    for i in 0..text.len() { assert text[i] != '"' && text[i] != '\\' && text[i] != '$' }
+    let (a, b) = (f.pose.place(), decode_pose(text.view_of(), 1u64).place())
+    for j in 0u64..JOINTS { assert near(a.pos[j], b.pos[j], 0.003f32) }
+    let (vel, spin) = decode_travel(text.view_of(), 1u64)
+    assert vel.sub(f.vel).len() < 0.01f32 && std.f32.abs(spin - 0.75f32) < 0.01f32
+    let g = decode_feature(text.view_of(), 1u64)
+    assert near(g.foot[1], f.feature.foot[1], 0.002f32) && near(g.foot_vel[1], f.feature.foot_vel[1], 0.01f32)
+    assert g.path[2].sub(f.feature.path[2]).len() < 0.01f32 && std.f32.abs(g.facing[2] - 3.0f32) < 0.01f32
+}
+
+test "the rest pose is the T-pose" {
+    let p = Pose.rest().place()
+    for j in 0u64..JOINTS { assert near(p.pos[j], rest_pos(j), 0.0001f32) }
+    assert std.f32.abs(leg_length() - 0.829f32) < 0.002f32
+}
+
+test "a turn between two directions maps one to the other" {
+    let dirs = [pora_math.VEC3_UP, pora_math.VEC3_UP.neg(), pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), pora_math.Vec3.new(0.6f32, 0.0f32, -0.8f32)]
+    for a in dirs { for b in dirs { assert near(turn_between(a, b).turn(a), b, 0.001f32) } }
+}
+
+test "the end of a loop leads to its own start, not into the next clip" {
+    for i in 0u64..CLIPS.len() {
+        let c = CLIPS[i]
+        if !c.loops { continue }
+        let (end, start) = (pose_at(FRAMES, i.to_u32(), c.count.to_f32() - 0.00001f32).place(), pose_at(FRAMES, i.to_u32(), 0.0f32).place())
+        for j in 0u64..JOINTS { assert near(end.pos[j], start.pos[j], 0.002f32) }
+    }
+}
+
+@derive(Copy)
+priv struct Quality {
+    /// How fast feet slide while the recording has them on the ground, in centimetres a second
+    slide: f32
+    /// Largest change of a joint's movement from one step to the next, in centimetres
+    jerk: f32
+    jerk_step: u64
+    jumps: u32
+}
+
+/// Sends a character in random directions, with stops, and watches its feet and joints.
+priv fn wander(style: Style, speed: f32, look_ahead: bool, seed: u64) -> Quality {
+    let a = Actor.new(pora_math.VEC3_ZERO)
+    a.style = style
+    let rng = pora_math.Rng.new(seed)
+    let want = pora_math.VEC3_ZERO
+    let (before, last) = (a.placed(), a.placed())
+    let q = Quality { slide: 0.0f32, jerk: 0.0f32, jerk_step: 0u64, jumps: 0u32 }
+    let standing = 0.0f32
+    for i in 0u64..3600u64 {
+        if i % 90u64 == 0u64 {
+            let (sn, cs) = std.f32.sin_cos(rng.range_f32(0.0f32, 6.28f32))
+            want = pora_math.Vec3.new(sn, 0.0f32, cs).scale(if rng.next_f32() < 0.2f32 { 0.0f32 } else { speed })
+        }
+        let old = a.clone()
+        a.step(want, if look_ahead { .Some(0.0f32) } else { .None })
+        if a.blends.len() > 0u64 { if a.blends[a.blends.len() - 1u64].age_s == 0.0f32 { q.jumps += 1u32 } }
+        let p = a.placed()
+        let f = decode_feature(FRAMES, CLIPS[a.clip.to_u64()].first.to_u64() + a.at.to_u64())
+        for s in 0u64..2u64 {
+            let k = 17u64 + s * 4u64
+            if f.foot[s].y < 0.05f32 && f.foot_vel[s].len() < 0.3f32 { q.slide += a.to_world(p.pos[k]).dist_xz(old.to_world(last.pos[k])); standing += STEP }
+        }
+        for j in 0u64..JOINTS {
+            let jerk = p.pos[j].sub(last.pos[j]).sub(last.pos[j].sub(before.pos[j])).len() * 100.0f32
+            if jerk > q.jerk { q.jerk = jerk; q.jerk_step = i }
+        }
+        before = last
+        last = p
+    }
+    q.slide = q.slide * 100.0f32 / std.f32.max(standing, 0.01f32)
+    q
+}
+
+/// Slide in centimetres a second at a steady pace, straight ahead or while looking `look` away from the way it goes.
+priv fn steady(style: Style, speed: f32, look: f32) -> f32 {
+    let a = Actor.new(pora_math.VEC3_ZERO)
+    a.style = style
+    let want = pora_math.Vec3.new(0.0f32, 0.0f32, -speed)
+    let last = a.placed()
+    let (slide, standing) = (0.0f32, 0.0f32)
+    for i in 0u64..900u64 {
+        let old = a.clone()
+        a.step(want, .Some(look))
+        let p = a.placed()
+        let f = decode_feature(FRAMES, CLIPS[a.clip.to_u64()].first.to_u64() + a.at.to_u64())
+        for s in 0u64..2u64 {
+            let k = 17u64 + s * 4u64
+            if i > 180u64 && f.foot[s].y < 0.05f32 && f.foot_vel[s].len() < 0.3f32 { slide += a.to_world(p.pos[k]).dist_xz(old.to_world(last.pos[k])); standing += STEP }
+        }
+        last = p
+    }
+    slide * 100.0f32 / std.f32.max(standing, 0.01f32)
+}
+
+/// Limits are a little above what was measured, so a change that makes the movement worse shows up here.
+test "feet stay on the ground at a steady pace" {
+    for v in [0.6f32, 1.0f32, 1.4f32, 1.8f32, 2.2f32, 3.2f32, 4.0f32, 5.0f32, 6.0f32, 7.5f32] { assert steady(.Free, v, 0.0f32) < 6.0f32 }
+    // Between walking and jogging no recording fits well
+    assert steady(.Free, 2.6f32, 0.0f32) < 14.0f32
+    for v in [0.8f32, 1.4f32, 2.6f32, 4.0f32, 5.5f32] { assert steady(.Free, v, 1.5f32) < 6.0f32 }
+    for v in [0.8f32, 1.4f32, 2.6f32, 4.0f32] { assert steady(.Free, v, 3.1f32) < 9.0f32 }
+    assert steady(.Zombie, 0.9f32, 0.0f32) < 4.0f32 && steady(.Heavy, 1.4f32, 0.0f32) < 4.0f32 && steady(.Crouched, 0.9f32, 0.0f32) < 4.0f32
+}
+
+test "walking around at random neither slides nor jumps" {
+    let q = wander(.Free, 1.4f32, false, 3u64)
+    assert q.slide < 20.0f32 && q.jerk < 7.5f32 && q.jumps > 20u32
+    q = wander(.Zombie, 0.9f32, false, 3u64)
+    assert q.slide < 26.0f32 && q.jerk < 7.5f32
+    q = wander(.Heavy, 1.3f32, false, 3u64)
+    assert q.slide < 30.0f32 && q.jerk < 7.5f32
+}
+
+// A foot that strikes the ground in the jog changes its speed by 14 cm a step in the recording itself
+test "running around at random does not jump" {
+    let q = wander(.Free, 3.2f32, false, 3u64)
+    assert q.slide < 36.0f32 && q.jerk < 16.0f32
+    q = wander(.Free, 5.5f32, false, 3u64)
+    assert q.slide < 65.0f32 && q.jerk < 16.0f32
+    q = wander(.Free, 4.5f32, true, 3u64)
+    assert q.slide < 65.0f32 && q.jerk < 16.0f32
+}
+
+test "a copy of a character goes on exactly like the original" {
+    let a = Actor.new(pora_math.VEC3_ZERO)
+    let ahead = pora_math.Vec3.new(1.0f32, 0.0f32, -2.0f32)
+    for i in 0u64..50u64 { a.step(ahead, .None) }
+    a.play_upper(.Slash)
+    let b = a.clone()
+    for i in 0u64..200u64 { a.step(ahead, .None); b.step(ahead, .None) }
+    assert a.pos == b.pos && a.placed().pos[9] == b.placed().pos[9]
+}
+
+test "a strike lands once, a roll moves the body and the dead stay down" {
+    let a = Actor.new(pora_math.VEC3_ZERO)
+    let hits = 0u32
+    a.play(.Slash)
+    assert a.busy() && a.doing(.Slash)
+    for i in 0u64..200u64 { a.step(pora_math.VEC3_ZERO, .None); if a.landed { hits += 1u32 } }
+    assert hits == 1u32 && !a.busy()
+    a.play(.Roll)
+    let from = a.pos
+    for i in 0u64..90u64 { a.step(pora_math.VEC3_ZERO, .None) }
+    assert a.pos.dist_xz(from) > 1.0f32
+    a.play(.Die)
+    for i in 0u64..600u64 { a.step(pora_math.Vec3.new(0.0f32, 0.0f32, -3.0f32), .None) }
+    assert a.doing(.Die) && a.placed().pos[0].y < 0.5f32
+}
+
+/// How far the hips get from the place of the character during a move, how far its feet slide over the ground and how
+/// deep they sink into it, in metres.
+priv fn strays(m: Move) -> (f32, f32, f32) {
+    let a = Actor.new(pora_math.VEC3_ZERO)
+    a.play(m)
+    let (away, slide, deep) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0u32..200u32 {
+        let old = a.clone()
+        a.step(pora_math.VEC3_ZERO, .None)
+        away = std.f32.max(away, a.joint(.Hips).dist_xz(a.pos))
+        for toe in [Joint.LToe, Joint.RToe] {
+            let (was, is) = (old.joint(toe), a.joint(toe))
+            if was.y < 0.04f32 && is.y < 0.04f32 { slide += is.dist_xz(was) }
+            deep = std.f32.max(deep, -is.y)
+        }
+    }
+    (away, slide, deep)
+}
+
+/// Otherwise the body leaves the place the game knows, walks through walls, and slides back when the move ends.
+test "the place of a character stays under its body in every move" {
+    for m in [Move.Slash, Move.Backslash, Move.Overhead, Move.Lunge, Move.HeavySlash, Move.Block, Move.ShieldBash, Move.Jab, Move.Punch, Move.Hook, Move.Claw, Move.Throw,
+        Move.Cast, Move.Roll, Move.Flinch, Move.FlinchHead, Move.Knockback, Move.GetUp, Move.Die, Move.Land, Move.Shoot, Move.Reload, Move.Use, Move.PickUp, Move.Drink] {
+        let (away, _, deep) = strays(m)
+        assert away < 0.25f32 && deep < 0.025f32
+    }
+    // The steps of a swing are real steps: before they moved the character, its feet slid 7.2 m in the third swing
+    for m in [Move.Slash, Move.Backslash, Move.Overhead] { let (_, slide, _) = strays(m); assert slide < 2.7f32 }
+}
+
+test "a strike takes the speed along that the character came with" {
+    let a = Actor.new(pora_math.VEC3_ZERO)
+    let ahead = pora_math.Vec3.new(0.0f32, 0.0f32, -4.0f32)
+    for i in 0u64..90u64 { a.step(ahead, .None) }
+    a.play(.Slash)
+    for i in 0u64..12u64 {
+        let old = a.vel
+        a.step(ahead, .None)
+        assert a.vel.sub(old).len() < 0.9f32
+    }
+}

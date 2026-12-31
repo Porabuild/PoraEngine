@@ -1,0 +1,290 @@
+/// Characters and things made with code: simple shapes on the joints of the skeleton, melted together into layers of skin, cloth,
+/// leather and steel. A layer becomes a mesh that bends with the joints; colors, shading of folds and worn edges are
+/// painted into its points, so no textures or model files are needed.
+///
+/// Places are in metres from a joint, in the T-pose of a person 1.8 m tall: X is to its right, Y up and -Z forward.
+/// Everything on a left joint appears mirrored on the right one, unless `one_side` is set. Statues, rocks and trees put
+/// all their shapes on `.Ground`, which is the point they stand on; see `props.blood`.
+namespace pora_actor
+
+/// What a surface looks like from near by.
+@derive(Copy, Eq, Show)
+pub enum Surface { Plain, Skin, Cloth, Leather, Metal, Fur, Bone, Stone, Wood, Earth, Leaf }
+
+/// The number that `surface_pattern` in `shaders/arena_pbr.slang` knows it by
+pub fn Surface.number(s: Surface) -> u32 {
+    match s { .Plain => 0u32, .Skin => 1u32, .Cloth => 2u32, .Leather => 3u32, .Metal => 4u32, .Fur => 5u32, .Bone => 6u32, .Stone => 7u32, .Wood => 8u32, .Earth => 9u32, .Leaf => 10u32 }
+}
+
+@derive(Copy)
+pub struct Paint {
+    /// Linear RGB, 0 to 1
+    pub color: [f32; 3]
+    pub surface: Surface
+    /// 0 is a mirror, 1 is chalk
+    pub rough: f32
+    pub metal: f32
+    /// Shines by itself, 0 to 1
+    pub glow: f32
+    /// How much edges are worn and hollows are dirty, 0 to 1
+    pub wear: f32
+}
+
+pub fn Paint.skin(color: [f32; 3]) -> Paint { Paint { color, surface: .Skin, rough: 0.52f32, metal: 0.0f32, glow: 0.0f32, wear: 0.35f32 } }
+pub fn Paint.cloth(color: [f32; 3]) -> Paint { Paint { color, surface: .Cloth, rough: 0.92f32, metal: 0.0f32, glow: 0.0f32, wear: 0.5f32 } }
+pub fn Paint.leather(color: [f32; 3]) -> Paint { Paint { color, surface: .Leather, rough: 0.56f32, metal: 0.0f32, glow: 0.0f32, wear: 0.6f32 } }
+pub fn Paint.metal(color: [f32; 3]) -> Paint { Paint { color, surface: .Metal, rough: 0.40f32, metal: 1.0f32, glow: 0.0f32, wear: 0.6f32 } }
+pub fn Paint.fur(color: [f32; 3]) -> Paint { Paint { color, surface: .Fur, rough: 0.95f32, metal: 0.0f32, glow: 0.0f32, wear: 0.5f32 } }
+pub fn Paint.bone(color: [f32; 3]) -> Paint { Paint { color, surface: .Bone, rough: 0.6f32, metal: 0.0f32, glow: 0.0f32, wear: 0.7f32 } }
+pub fn Paint.stone(color: [f32; 3]) -> Paint { Paint { color, surface: .Stone, rough: 0.85f32, metal: 0.0f32, glow: 0.0f32, wear: 0.6f32 } }
+pub fn Paint.wood(color: [f32; 3]) -> Paint { Paint { color, surface: .Wood, rough: 0.7f32, metal: 0.0f32, glow: 0.0f32, wear: 0.6f32 } }
+/// Eyes, runes, embers: shines in its color whatever the light is.
+pub fn Paint.glowing(color: [f32; 3]) -> Paint { Paint { color, surface: .Plain, rough: 0.5f32, metal: 0.0f32, glow: 1.0f32, wear: 0.0f32 } }
+
+/// How a layer follows the joints.
+@derive(Copy, Eq, Show)
+pub enum Bend {
+    /// Like skin: bends softly around the joints below it
+    Soft
+    /// Hangs around several joints at once, like a robe or a cloak
+    Loose
+    /// Does not bend: every part moves with the joint nearest to it that it was put on, like plates, helmets and weapons
+    Stiff
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Ball, Limb, Slab, Ring, Blade }
+
+priv struct Form { kind: Kind, joint: u64, at: pora_math.Vec3, b: pora_math.Vec3, size: pora_math.Vec3, round: f32, turn: pora_math.Quat, cut: bool }
+
+/// `folds` is how deep the surface is uneven: like cloth, or like broken stone in pieces of `chip` metres unless that is 0
+@derive(Copy)
+priv struct Layer { paint: Paint, bend: Bend, melt: f32, cell: f32, folds: f32, chip: f32, first: u32, end: u32 }
+
+@derive(Copy)
+priv struct Stain { at: pora_math.Vec3, radius: f32, color: [f32; 3], strength: f32 }
+
+pub struct Figure {
+    /// Left joints are mirrored to the right unless this is true
+    pub one_side: bool
+    /// Shapes added while this is true are taken away from their layer instead
+    pub cutting: bool
+    /// The first mistake, "" when there is none
+    pub problem: str
+    priv forms: Vec<Form>
+    priv layers: Vec<Layer>
+    priv stains: Vec<Stain>
+    /// How many forms belong to the bare body, which every soft layer bends with
+    priv body_end: u64
+}
+
+pub fn Figure.new() -> Figure {
+    Figure { one_side: false, cutting: false, problem: "", forms: Vec.new<Form>(), layers: Vec.new<Layer>(), stains: Vec.new<Stain>(), body_end: 0u64 }
+}
+
+/// Starts a new layer; shapes go into the last one. `melt` is how far shapes flow into each other, in metres: 0.03 for
+/// flesh and cloth, 0.004 for steel.
+pub fn Figure.layer(mut f: Figure, paint: Paint, bend: Bend, melt: f32) {
+    f.layers.push(Layer { paint, bend, melt: std.f32.max(melt, 0.0005f32), cell: 0.012f32, folds: 0.0f32, chip: 0.0f32, first: f.forms.len().to_u32(), end: f.forms.len().to_u32() })
+    f.cutting = false
+}
+
+/// Size of the triangles of the current layer in metres. 0.012 is the usual; faces and hands need 0.006.
+pub fn Figure.fine(mut f: Figure, cell: f32) { if f.layers.len() > 0u64 { f.layers[f.layers.len() - 1u64].cell = std.f32.clamp(cell, 0.003f32, 0.05f32) } }
+
+/// Depth of folds in the current layer in metres, for cloth: 0.004 to 0.012.
+pub fn Figure.folds(mut f: Figure, depth: f32) {
+    if f.layers.len() == 0u64 { return }
+    let n = f.layers.len() - 1u64
+    f.layers[n].folds = depth
+    f.layers[n].chip = 0.0f32
+}
+
+/// Breaks the surface of the current layer like old stone or bark instead of folding it: `depth` metres deep, in pieces
+/// of `size` metres.
+pub fn Figure.rocky(mut f: Figure, depth: f32, size: f32) {
+    f.folds(depth)
+    if f.layers.len() > 0u64 { f.layers[f.layers.len() - 1u64].chip = std.f32.max(size, 0.01f32) }
+}
+
+priv fn Figure.add(mut f: Figure, form: Form) {
+    if f.layers.len() == 0u64 { if f.problem.is_empty() { f.problem = "a shape needs a layer: call `layer` first" }; return }
+    let n = f.layers.len() - 1u64
+    f.forms.push(form.clone())
+    let j = form.joint
+    let left = j >= 6u64 && j < 10u64 || j >= 14u64 && j < 18u64
+    if left && !f.one_side {
+        let m = form.clone()
+        m.joint = j + 4u64
+        m.at.x = -form.at.x
+        m.b.x = -form.b.x
+        m.turn = pora_math.Quat { x: form.turn.x, y: -form.turn.y, z: -form.turn.z, w: form.turn.w }
+        f.forms.push(m)
+    }
+    f.layers[n].end = f.forms.len().to_u32()
+}
+
+/// An egg shape with these half sizes.
+pub fn Figure.ball(mut f: Figure, on: Joint, at: pora_math.Vec3, half: pora_math.Vec3) { f.ball_turned(on, at, half, pora_math.QUAT_IDENTITY) }
+
+pub fn Figure.ball_turned(mut f: Figure, on: Joint, at: pora_math.Vec3, half: pora_math.Vec3, turn: pora_math.Quat) {
+    let c = on.rest().add(at)
+    f.add(Form { kind: .Ball, joint: on.index(), at: c, b: c, size: half, round: 0.0f32, turn, cut: f.cutting })
+}
+
+/// A round bar from `from` to `to`, `r0` thick at the start and `r1` at the end.
+pub fn Figure.limb(mut f: Figure, on: Joint, from: pora_math.Vec3, to: pora_math.Vec3, r0: f32, r1: f32) {
+    let c = on.rest()
+    f.add(Form { kind: .Limb, joint: on.index(), at: c.add(from), b: c.add(to), size: pora_math.Vec3.new(r0, r1, 0.0f32), round: 0.0f32, turn: pora_math.QUAT_IDENTITY, cut: f.cutting })
+}
+
+/// A box with these half sizes and edges rounded by `round`.
+pub fn Figure.slab(mut f: Figure, on: Joint, at: pora_math.Vec3, half: pora_math.Vec3, round: f32, turn: pora_math.Quat) {
+    let c = on.rest().add(at)
+    f.add(Form { kind: .Slab, joint: on.index(), at: c, b: c, size: half, round: std.f32.min(round, std.f32.min(half.x, std.f32.min(half.y, half.z))), turn, cut: f.cutting })
+}
+
+/// A band around the Y axis: belts, collars, hems. `half` holds the outer radius along X, half the height and the outer
+/// radius along Z.
+pub fn Figure.ring(mut f: Figure, on: Joint, at: pora_math.Vec3, half: pora_math.Vec3, thick: f32, turn: pora_math.Quat) {
+    let c = on.rest().add(at)
+    f.add(Form { kind: .Ring, joint: on.index(), at: c, b: c, size: half, round: thick * 0.5f32, turn, cut: f.cutting })
+}
+
+/// A flat, pointed shape with sharp edges and a ridge along the middle: blades, claws, horns, spikes. It goes from `at`
+/// `length` metres along -Z of `turn`; `width` lies along its X. The last third narrows to the point.
+pub fn Figure.blade(mut f: Figure, on: Joint, at: pora_math.Vec3, length: f32, width: f32, thick: f32, turn: pora_math.Quat) {
+    let c = on.rest().add(at)
+    let half = v3(width * 0.5f32, thick * 0.5f32, length * 0.5f32)
+    let mid = c.add(turn.turn(v3(0.0f32, 0.0f32, -half.z)))
+    f.add(Form { kind: .Blade, joint: on.index(), at: mid, b: mid, size: half, round: 0.0f32, turn, cut: f.cutting })
+}
+
+/// Covers the body around these joints, `grow` metres thicker than it is: trousers, sleeves, gloves, boots, shirts.
+pub fn Figure.cover(mut f: Figure, joints: [Joint], grow: f32) {
+    if f.layers.len() == 0u64 || f.body_end == 0u64 { if f.problem.is_empty() { f.problem = "`cover` needs a body: call `body` first" }; return }
+    for i in 0u64..f.body_end {
+        let form = f.forms[i]
+        let wanted = false
+        for j in joints {
+            let k = j.index()
+            let left = k >= 6u64 && k < 10u64 || k >= 14u64 && k < 18u64
+            if form.joint == k || left && !f.one_side && form.joint == k + 4u64 { wanted = true }
+        }
+        if !wanted || form.cut { continue }
+        let g = form
+        g.size = if g.kind == .Limb { pora_math.Vec3.new(g.size.x + grow, g.size.y + grow, 0.0f32) } else { g.size.add(pora_math.Vec3.splat(grow)) }
+        if g.kind == .Slab { g.round += grow }
+        f.forms.push(g)
+    }
+    f.layers[f.layers.len() - 1u64].end = f.forms.len().to_u32()
+}
+
+/// Colors everything within `radius` of a place: blood, war paint, mud.
+pub fn Figure.stain(mut f: Figure, on: Joint, at: pora_math.Vec3, radius: f32, color: [f32; 3], strength: f32) {
+    f.stains.push(Stain { at: on.rest().add(at), radius, color, strength })
+}
+
+/// The build of a body. 1 is an average person.
+@derive(Copy)
+pub struct Build { pub muscle: f32, pub belly: f32, pub limbs: f32, pub neck: f32 }
+
+pub fn Build.average() -> Build { Build { muscle: 1.0f32, belly: 1.0f32, limbs: 1.0f32, neck: 1.0f32 } }
+
+@inline priv fn v3(x: f32, y: f32, z: f32) -> pora_math.Vec3 { pora_math.Vec3.new(x, y, z) }
+
+/// The bare body without head and hands. Call it first: clothes copy it and bend with it.
+pub fn Figure.body(mut f: Figure, b: Build, paint: Paint) {
+    f.layer(paint, .Soft, 0.028f32)
+    let (m, l) = (b.muscle, b.limbs)
+    // Torso from the seat to the neck
+    f.ball(.Hips, v3(0.0f32, 0.03f32, -0.02f32), v3(0.150f32 * (0.7f32 + 0.3f32 * b.belly), 0.105f32, 0.105f32 * (0.6f32 + 0.4f32 * b.belly)))
+    f.ball(.Spine, v3(0.0f32, 0.01f32, -0.01f32), v3(0.132f32 * (0.55f32 + 0.45f32 * b.belly), 0.12f32, 0.094f32 * (0.4f32 + 0.6f32 * b.belly)))
+    f.ball(.Chest, v3(0.0f32, 0.03f32, 0.005f32), v3(0.150f32 * m, 0.13f32, 0.105f32 * m))
+    f.ball(.UpperChest, v3(0.0f32, 0.02f32, 0.015f32), v3(0.165f32 * m, 0.115f32, 0.108f32 * m))
+    f.limb(.UpperChest, v3(-0.13f32, 0.11f32, 0.025f32), v3(0.13f32, 0.11f32, 0.025f32), 0.052f32 * m, 0.052f32 * m)
+    // Breast muscles, shoulder blades and the slope from neck to shoulder
+    for s in [-1.0f32, 1.0f32] {
+        f.ball(.UpperChest, v3(s * 0.080f32 * m, 0.022f32, 0.010f32 - 0.074f32 * m), v3(0.092f32 * m, 0.070f32 * m, 0.034f32 * m))
+        f.ball(.UpperChest, v3(s * 0.085f32 * m, -0.02f32, 0.09f32 * m), v3(0.075f32 * m, 0.10f32, 0.035f32 * m))
+        f.limb(.UpperChest, v3(s * 0.035f32, 0.19f32, 0.035f32), v3(s * 0.15f32, 0.125f32, 0.045f32), 0.036f32 * m, 0.036f32 * m)
+        f.ball(.Hips, v3(s * 0.07f32, -0.04f32, 0.055f32), v3(0.082f32, 0.09f32, 0.078f32))
+        // Two rows of belly muscles
+        for y in [0.09f32, 0.03f32] { f.ball(.Spine, v3(s * 0.034f32, y, -0.082f32 * (0.4f32 + 0.6f32 * b.belly)), v3(0.032f32, 0.028f32, 0.018f32 * m)) }
+    }
+    f.limb(.Neck, v3(0.0f32, -0.03f32, 0.01f32), v3(0.0f32, 0.09f32, -0.005f32), 0.058f32 * b.neck, 0.052f32 * b.neck)
+    // Arms
+    f.ball(.LArm, v3(-0.005f32, 0.004f32, 0.0f32), v3(0.075f32 * m, 0.068f32 * m, 0.066f32 * m))
+    f.limb(.LArm, v3(-0.04f32, 0.0f32, 0.0f32), v3(-0.262f32, 0.0f32, 0.004f32), 0.048f32 * l, 0.037f32 * l)
+    f.ball(.LArm, v3(-0.135f32, 0.006f32, -0.018f32), v3(0.075f32, 0.036f32 * m * l, 0.036f32 * m * l))
+    f.ball(.LArm, v3(-0.125f32, -0.002f32, 0.024f32), v3(0.09f32, 0.034f32 * m * l, 0.034f32 * m * l))
+    f.limb(.LForearm, v3(-0.005f32, 0.0f32, 0.0f32), v3(-0.262f32, 0.0f32, -0.004f32), 0.037f32 * l, 0.026f32 * l)
+    f.ball(.LForearm, v3(-0.075f32, 0.006f32, -0.008f32), v3(0.082f32, 0.040f32 * l, 0.044f32 * m * l))
+    // Legs
+    f.limb(.LThigh, v3(-0.008f32, -0.03f32, 0.01f32), v3(0.0f32, -0.37f32, 0.002f32), 0.086f32 * l, 0.052f32 * l)
+    f.ball(.LThigh, v3(-0.012f32, -0.16f32, -0.03f32), v3(0.066f32 * m * l, 0.155f32, 0.058f32 * m * l))
+    f.ball(.LThigh, v3(0.006f32, -0.19f32, 0.04f32), v3(0.056f32 * l, 0.14f32, 0.048f32 * m * l))
+    f.ball(.LShin, v3(0.0f32, 0.012f32, -0.026f32), v3(0.040f32 * l, 0.046f32, 0.034f32 * l))
+    f.limb(.LShin, v3(0.0f32, -0.03f32, 0.006f32), v3(0.0f32, -0.41f32, 0.032f32), 0.050f32 * l, 0.032f32 * l)
+    f.ball(.LShin, v3(0.0f32, -0.13f32, 0.036f32), v3(0.050f32 * l, 0.115f32, 0.044f32 * m * l))
+    // Feet
+    f.ball(.LFoot, v3(0.0f32, -0.03f32, 0.026f32), v3(0.036f32, 0.052f32, 0.042f32))
+    f.limb(.LFoot, v3(0.0f32, -0.03f32, 0.0f32), v3(-0.004f32, -0.066f32, -0.105f32), 0.040f32, 0.032f32)
+    f.ball(.LFoot, v3(0.0f32, -0.075f32, -0.05f32), v3(0.043f32, 0.026f32, 0.105f32))
+    f.ball(.LToe, v3(-0.004f32, 0.012f32, -0.035f32), v3(0.046f32, 0.024f32, 0.062f32))
+    f.body_end = f.forms.len()
+}
+
+/// Closed hands that hold something along -Z.
+pub fn Figure.fists(mut f: Figure, size: f32, paint: Paint) {
+    f.layer(paint, .Stiff, 0.008f32)
+    f.fine(0.0065f32)
+    let s = size
+    f.limb(.LHand, v3(0.02f32, 0.0f32, 0.0f32), v3(-0.03f32, 0.002f32, 0.0f32), 0.028f32 * s, 0.030f32 * s)
+    f.slab(.LHand, v3(-0.052f32 * s, 0.006f32, 0.0f32), v3(0.042f32 * s, 0.017f32 * s, 0.042f32 * s), 0.014f32, pora_math.QUAT_IDENTITY)
+    for i in 0u64..4u64 {
+        // Knuckles, then the fingers go down and back in
+        let z = (-0.033f32 + 0.022f32 * i.to_f32()) * s
+        let reach = (if i == 1u64 { 0.102f32 } else if i == 3u64 { 0.086f32 } else { 0.097f32 }) * s
+        f.limb(.LHand, v3(-0.080f32 * s, 0.006f32, z), v3(-reach, -0.018f32 * s, z), 0.0125f32 * s, 0.012f32 * s)
+        f.limb(.LHand, v3(-reach, -0.018f32 * s, z), v3(-0.080f32 * s, -0.048f32 * s, z), 0.012f32 * s, 0.0115f32 * s)
+        f.limb(.LHand, v3(-0.080f32 * s, -0.048f32 * s, z), v3(-0.056f32 * s, -0.036f32 * s, z), 0.0115f32 * s, 0.010f32 * s)
+    }
+    f.limb(.LHand, v3(-0.022f32 * s, -0.004f32, -0.034f32 * s), v3(-0.062f32 * s, -0.030f32 * s, -0.058f32 * s), 0.0155f32 * s, 0.013f32 * s)
+    f.limb(.LHand, v3(-0.062f32 * s, -0.030f32 * s, -0.058f32 * s), v3(-0.088f32 * s, -0.046f32 * s, -0.040f32 * s), 0.013f32 * s, 0.011f32 * s)
+}
+
+/// A bare head with a plain face. `gaunt` from 0 to 1 hollows the cheeks and the eyes towards a skull.
+pub fn Figure.head(mut f: Figure, gaunt: f32, paint: Paint) {
+    let g = gaunt
+    f.layer(paint, .Stiff, 0.013f32)
+    f.fine(0.006f32)
+    f.ball(.Head, v3(0.0f32, 0.128f32, 0.008f32), v3(0.076f32, 0.092f32, 0.096f32))
+    f.ball(.Head, v3(0.0f32, 0.075f32, -0.022f32), v3(0.060f32 - 0.006f32 * g, 0.080f32, 0.068f32))
+    // Jaw and chin
+    f.limb(.Head, v3(-0.045f32, 0.040f32, 0.005f32), v3(-0.016f32, 0.005f32, -0.068f32), 0.022f32, 0.018f32)
+    f.limb(.Head, v3(0.045f32, 0.040f32, 0.005f32), v3(0.016f32, 0.005f32, -0.068f32), 0.022f32, 0.018f32)
+    f.ball(.Head, v3(0.0f32, 0.004f32, -0.076f32), v3(0.022f32, 0.016f32, 0.016f32))
+    // Brow, cheeks, nose, lips and ears
+    f.limb(.Head, v3(-0.044f32, 0.112f32, -0.066f32), v3(0.044f32, 0.112f32, -0.066f32), 0.015f32 + 0.003f32 * g, 0.015f32 + 0.003f32 * g)
+    for s in [-1.0f32, 1.0f32] {
+        f.ball(.Head, v3(s * 0.044f32, 0.066f32, -0.060f32), v3(0.020f32, 0.014f32, 0.020f32))
+        f.ball(.Head, v3(s * 0.078f32, 0.080f32, 0.008f32), v3(0.009f32, 0.028f32, 0.018f32))
+    }
+    f.limb(.Head, v3(0.0f32, 0.100f32, -0.082f32), v3(0.0f32, 0.062f32, -0.104f32 + 0.012f32 * g), 0.009f32, 0.013f32)
+    f.limb(.Head, v3(-0.016f32, 0.034f32, -0.080f32), v3(0.016f32, 0.034f32, -0.080f32), 0.010f32, 0.010f32)
+    f.cutting = true
+    for s in [-1.0f32, 1.0f32] {
+        f.ball(.Head, v3(s * 0.031f32, 0.088f32, -0.090f32), v3(0.018f32 + 0.004f32 * g, 0.012f32 + 0.006f32 * g, 0.016f32 + 0.008f32 * g))
+        if g > 0.05f32 { f.ball(.Head, v3(s * 0.062f32, 0.040f32, -0.045f32), v3(0.012f32 * g, 0.026f32, 0.026f32)) }
+    }
+    f.slab(.Head, v3(0.0f32, 0.033f32, -0.092f32), v3(0.022f32 + 0.006f32 * g, 0.0012f32 + 0.006f32 * g, 0.012f32 + 0.008f32 * g), 0.001f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+}
+
+/// Eyes for `head`.
+pub fn Figure.eyes(mut f: Figure, paint: Paint) {
+    f.layer(paint, .Stiff, 0.0005f32)
+    f.fine(0.004f32)
+    for s in [-1.0f32, 1.0f32] { f.ball(.Head, v3(s * 0.031f32, 0.088f32, -0.067f32), v3(0.0130f32, 0.0125f32, 0.0130f32)) }
+}

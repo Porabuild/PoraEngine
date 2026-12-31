@@ -1,0 +1,100 @@
+/// The contract every game implements. The engine's tools work on any type that has it.
+namespace pora_game
+
+/// Fixed length of one step. Games never read a clock.
+pub const STEP_S: f32 = 1.0f32 / 60.0f32
+
+/// Implement this on a struct that also has `@derive(std.Json)` and `@std.Json(deny_unknown_fields)`: the struct is the
+/// whole state of the game, so saving, loading and inspecting come for free.
+pub trait Game {
+    /// Window title, also written into saves
+    fn title() -> str
+    /// A new game. The same seed always gives the same game.
+    fn start(seed: u64) -> Self
+    /// Moves the game on by `STEP_S`. The same state and input always give the same result.
+    fn step(mut g: Self, inp: Input)
+    /// Describes what is visible now. Must not depend on anything outside `g`.
+    fn draw(g: Self, mut s: Scene)
+}
+
+/// What a save file holds. The title keeps one game from loading another game's save.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SaveFile {
+    game: str
+    step: u64
+    @std.Json(raw)
+    state: str
+}
+
+/// A running game and how many steps it has taken.
+@derive(Copy)
+pub struct Session<G: Discard> {
+    pub game: G
+    pub step: u64
+}
+
+pub fn start_session<G: Game>(seed: u64) -> Session<G> {
+    Session<G> { game: G.start(seed), step: 0u64 }
+}
+
+pub fn advance<G: Game>(mut s: Session<G>, inp: Input) {
+    s.game.step(inp)
+    s.step += 1u64
+}
+
+pub fn save_text<G: Game + std.Json + std.Storable>(s: Session<G>) -> str {
+    std.json.encode<SaveFile>(SaveFile { game: Game.title<G>(), step: s.step, state: std.json.encode<G>(s.game) })
+}
+
+/// `.Err` says why the text is not a save of this game.
+pub fn load_text<G: Game + std.Json + std.Storable>(text: str) -> Result<Session<G>, str> {
+    let file = match move (try std.json.decode<SaveFile>(text)) {
+        .Ok(f) => move f
+        .Err(e) => return .Err("not a save file: ${bad_text(e)}")
+    }
+    if file.game != Game.title<G>() { return .Err("this is a save of '${file.game}', not of '${Game.title<G>()}'") }
+    match move (try std.json.decode<G>(file.state)) {
+        .Ok(g) => .Ok(Session<G> { game: move g, step: file.step })
+        .Err(e) => .Err("the save does not fit this version of the game: ${bad_text(e)}")
+    }
+}
+
+priv fn bad_text(e: std.json.Bad) -> str {
+    let place = match e.field { .Some(f) => " in '$f'", .None => "" }
+    "expected ${e.expected}, found ${e.found}$place"
+}
+
+/// Checks what every game must get right, by playing `inputs`: the same inputs give the same game, a save holds
+/// everything, and drawing works all the way, looked at four times a second. "" when all is well.
+pub fn check_game<G: Game + std.Json + std.Storable>(seed: u64, inputs: [Input]) -> str {
+    let a = start_session<G>(seed)
+    let b = start_session<G>(seed)
+    let half = inputs.len() / 2u64
+    let scene = Scene.new()
+    for i in 0..inputs.len() {
+        if i == half {
+            // `b` goes on from a save, so anything the save leaves out shows up as a difference
+            let text = save_text<G>(b)
+            match move load_text<G>(text) {
+                .Ok(l) => b = move l
+                .Err(e) => return "step $i: the game cannot load its own save: $e"
+            }
+        }
+        advance<G>(mut a, inputs[i])
+        advance<G>(mut b, inputs[i])
+        let sa = std.json.encode<G>(a.game)
+        let sb = std.json.encode<G>(b.game)
+        if sa != sb {
+            let why = if i < half { "the same inputs gave two different games" } else { "a loaded save plays differently: some state is not saved, or a step reads something outside the game" }
+            return "step ${i + 1u64}: $why"
+        }
+        if i % 15u64 == 0u64 || i + 1u64 == inputs.len() {
+            scene.begin(1280u32, 720u32)
+            a.game.draw(mut scene)
+            scene.finish(1280u32, 720u32)
+            if !scene.problem.is_empty() { return "step ${i + 1u64}: drawing: ${scene.problem}" }
+        }
+    }
+    ""
+}

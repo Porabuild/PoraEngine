@@ -12,7 +12,7 @@
 #include "pora_abi_gen.h"
 
 #define PORA_MESH_COUNT 6u
-#define PORA_MAX_MESH_SLOTS 64u
+#define PORA_MAX_MESH_SLOTS 256u
 
 typedef struct {
     uint32_t first_index;

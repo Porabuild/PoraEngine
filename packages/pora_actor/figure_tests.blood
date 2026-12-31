@@ -1,0 +1,133 @@
+namespace pora_actor
+
+priv fn made(move f: Figure) -> FigureMesh {
+    match move f.build() {
+        .Ok(m) => m
+        .Err(e) => { assert e == ""; FigureMesh { vertices: Vec.new<pora_rhi.VertexGpu>(), weights: Vec.new<pora_rhi.SkinWeightGpu>(), indices: Vec.new<u32>() } }
+    }
+}
+
+priv fn mistake(move f: Figure) -> str { match move f.build() { .Ok(_) => "", .Err(e) => e } }
+
+/// How many vertices of a character stand wrong: also those outside a body with arms spread.
+priv fn wrong_vertices(m: FigureMesh) -> u32 { wrong_between(m, 1.6f32, -0.15f32, 2.4f32) }
+
+/// How many vertices are not a number, too far out, too low or too high, or have weights that do not add up.
+priv fn wrong_between(m: FigureMesh, wide: f32, low: f32, high: f32) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..m.vertices.len() {
+        let p = std.simd.f32x4.to_array(m.vertices[i].pos_u)
+        let k = std.simd.f32x4.to_array(m.vertices[i].norm_v)
+        let w = std.simd.f32x4.to_array(m.weights[i].weights)
+        let normal = std.f32.sqrt(k[0] * k[0] + k[1] * k[1] + k[2] * k[2])
+        let ok = std.f32.abs(p[0]) < wide && p[1] > low && p[1] < high && std.f32.abs(p[2]) < wide
+            && std.f32.abs(normal - 1.0f32) < 0.02f32 && std.f32.abs(w[0] + w[1] + w[2] + w[3] - 1.0f32) < 0.01f32
+            && m.weights[i].j0 < JOINTS.to_u32() && m.weights[i].j3 < JOINTS.to_u32()
+        if !ok { n += 1u32 }
+    }
+    n
+}
+
+/// Six times the volume inside the mesh; negative when it is turned inside out.
+priv fn volume(m: FigureMesh) -> f32 {
+    let v: f32 = 0.0f32
+    for t in 0u64..m.indices.len() / 3u64 {
+        let c = [pora_math.VEC3_ZERO; 3]
+        for k in 0u64..3u64 {
+            let p = std.simd.f32x4.to_array(m.vertices[m.indices[t * 3u64 + k].to_u64()].pos_u)
+            c[k] = pora_math.Vec3.new(p[0], p[1], p[2])
+        }
+        v += c[0].dot(c[1].cross(c[2]))
+    }
+    v
+}
+
+test "every look builds a sound mesh" {
+    for i in 0u32..5u32 {
+        let m = made(match i { 0u32 => knight(), 1u32 => ghoul(), 2u32 => brute(), 3u32 => cultist(), _ => warden() })
+        assert m.vertices.len() == m.weights.len() && m.indices.len() % 3u64 == 0u64 && m.indices.len() > 60000u64
+        assert wrong_vertices(m) == 0u32
+        // A person of 1.8 m has about 0.07 m3
+        assert volume(m) / 6.0f32 > 0.04f32 && volume(m) / 6.0f32 < 0.4f32
+    }
+}
+
+test "simpler meshes keep the shape with far fewer triangles" {
+    let m = made(ghoul())
+    let far = m.simpler(0.045f32)
+    assert far.indices.len() * 5u64 < m.indices.len() && far.indices.len() > 900u64
+    assert wrong_vertices(far) == 0u32
+    assert std.f32.abs(volume(far) / volume(m) - 1.0f32) < 0.25f32
+}
+
+test "the legs do not grow together" {
+    let f = Figure.new()
+    f.body(Build { muscle: 1.5f32, belly: 1.4f32, limbs: 1.4f32, neck: 1.0f32 }, Paint.skin([0.5f32, 0.4f32, 0.3f32]))
+    // Wide trousers
+    f.layer(Paint.cloth([0.2f32; 3]), .Soft, 0.03f32)
+    f.cover([.LThigh, .LShin], 0.06f32)
+    let m = made(move f)
+    // No triangle reaches from one leg to the other
+    let bridges: u32 = 0u32
+    for t in 0u64..m.indices.len() / 3u64 {
+        let (left, right) = (false, false)
+        for k in 0u64..3u64 {
+            let p = std.simd.f32x4.to_array(m.vertices[m.indices[t * 3u64 + k].to_u64()].pos_u)
+            if p[1] > 0.3f32 && p[1] < 0.6f32 { if p[0] < 0.0f32 { left = true } else { right = true } }
+        }
+        if left && right { bridges += 1u32 }
+    }
+    assert bridges == 0u32
+}
+
+test "mistakes are named" {
+    let f = Figure.new()
+    f.ball(.Head, pora_math.VEC3_ZERO, pora_math.Vec3.splat(0.1f32))
+    assert mistake(move f) == "a shape needs a layer: call `layer` first"
+    let g = Figure.new()
+    g.layer(Paint.cloth([0.2f32; 3]), .Soft, 0.02f32)
+    g.cover([.Chest], 0.01f32)
+    assert mistake(move g) == "`cover` needs a body: call `body` first"
+    assert mistake(Figure.new()) != ""
+}
+
+test "things without joints have a sound mesh and stand on the ground" {
+    assert wrong_between(made(statue()), 0.6f32, -0.03f32, 2.4f32) == 0u32
+    assert wrong_between(made(rubble()), 1.0f32, -0.06f32, 0.7f32) == 0u32
+    assert wrong_between(made(bones()), 0.65f32, -0.03f32, 0.3f32) == 0u32
+    assert wrong_between(made(brazier()), 0.42f32, -0.01f32, 1.2f32) == 0u32
+    assert wrong_between(made(carpet([0.1f32, 0.01f32, 0.01f32], [0.2f32, 0.1f32, 0.03f32])), 1.6f32, -0.05f32, 0.1f32) == 0u32
+    assert wrong_between(made(banner([0.1f32, 0.02f32, 0.02f32])), 0.6f32, -2.1f32, 0.1f32) == 0u32
+    assert wrong_between(made(splash([0.1f32, 0.002f32, 0.002f32])), 0.65f32, -0.03f32, 0.03f32) == 0u32
+    assert wrong_between(made(dead_tree()), 3.5f32, -0.2f32, 6.0f32) == 0u32
+    // What stands on `.Ground` is where the numbers say, not at the hips of a person
+    let f = Figure.new()
+    f.layer(Paint.stone([0.2f32; 3]), .Stiff, 0.004f32)
+    f.ball(.Ground, pora_math.VEC3_ZERO, pora_math.Vec3.splat(0.2f32))
+    assert std.f32.abs(made(move f).reach() - 0.2f32) < 0.01f32
+}
+
+priv fn block(broken: bool) -> Figure {
+    let f = Figure.new()
+    f.layer(Paint.stone([0.2f32; 3]), .Stiff, 0.004f32)
+    f.slab(.Ground, pora_math.VEC3_ZERO, pora_math.Vec3.splat(0.25f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    if broken { f.rocky(0.03f32, 0.2f32) }
+    f
+}
+
+test "broken stone keeps its size" {
+    let m = made(block(true))
+    assert wrong_between(m, 0.32f32, -0.32f32, 0.32f32) == 0u32
+    let k = volume(m) / volume(made(block(false)))
+    assert k > 0.8f32 && k < 1.2f32 && std.f32.abs(k - 1.0f32) > 0.001f32
+}
+
+test "a tuft of grass is seen from both sides" {
+    for simple in 0u32..3u32 {
+        let m = tuft(simple)
+        assert wrong_vertices(m) == 0u32 && m.vertices.len() == m.weights.len()
+        // Every triangle has one that faces the other way
+        assert std.f32.abs(volume(m)) < 0.0001f32
+    }
+    assert tuft(2u32).indices.len() * 6u64 < tuft(0u32).indices.len()
+}

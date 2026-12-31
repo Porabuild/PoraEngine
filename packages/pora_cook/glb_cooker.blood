@@ -1,0 +1,472 @@
+/// End-to-End `.glb` + 4K PBR -> QEM Nanite DAG -> 16-Slot 8:1 NB-SVT -> 11-Entry `.ppak` Cooker
+/// (`packages/pora_cook/glb_cooker.blood`, CLI-ONLY, Pure Blood `caps: []`, zero `@derive(Show)`/`std.json`).
+/// Matches `packages/pora_cli/wave8_tools.blood::build_web_assets_ppak_bytes` 11-entry byte layout 100% identically.
+namespace pora_cook
+
+pub struct CookedGlbReport {
+    pub ppak_bytes: u64
+    pub mesh_count: u32
+    pub prim_count: u32
+    pub material_count: u32
+    pub image_count: u32
+    pub vertex_count: u32
+    pub triangle_count: u32
+    pub nanite_cluster_count: u32
+    pub nanite_tri_count: u32
+    pub max_lod: u8
+    pub nb_svt_width: u32
+    pub nb_svt_height: u32
+    pub nb_svt_blocks: u32
+    pub nb_svt_vram_bytes: u64
+    pub uncompressed_pbr_bytes: u64
+    pub compression_ratio: f32
+    pub min_albedo_psnr_db: f32
+    pub avg_albedo_psnr_db: f32
+}
+
+priv fn pack_simd4_f32_le(mut out: [u8], off: u64, v: simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(v)
+    pora_io.write_u32_le(mut out, off + 0u64, a[0].to_bits())
+    pora_io.write_u32_le(mut out, off + 4u64, a[1].to_bits())
+    pora_io.write_u32_le(mut out, off + 8u64, a[2].to_bits())
+    pora_io.write_u32_le(mut out, off + 12u64, a[3].to_bits())
+}
+
+/// Packs any `(GpuMeshPool, NbSvtAtlas)` into the exact frozen 11-entry Wave 9/10 `.ppak` format.
+pub fn pack_pool_and_nb_svt_to_ppak(
+    pool: pora_rhi.GpuMeshPool,
+    nb: pora_assets.NbSvtAtlas,
+) -> Result<Vec<u8>, str> {
+    let range_err = pool.nanite_range_error()
+    if range_err != "" { return .Err(range_err) }
+    let n_verts = pool.vertices.len()
+    let n_indices = pool.indices.len()
+    let n_clusters = pool.clusters.len()
+    let n_meshes = pool.meshes.len()
+    let n_nanite_cl = pool.nanite_clusters.len()
+    let n_nanite_tris = pool.nanite_packed_tris.len()
+    let n_nb_blocks = nb.blocks_w.to_u64() * nb.blocks_h.to_u64()
+
+    // 1. "w9_mesh_header" (RAW, 6 x u32 = 24 B)
+    let mesh_hdr = Vec.filled<u8>(24u64, 0u8)
+    pora_io.write_u32_le(mut mesh_hdr.slice_mut(0u64, 24u64), 0u64, n_verts.to_u32())
+    pora_io.write_u32_le(mut mesh_hdr.slice_mut(0u64, 24u64), 4u64, n_indices.to_u32())
+    pora_io.write_u32_le(mut mesh_hdr.slice_mut(0u64, 24u64), 8u64, n_clusters.to_u32())
+    pora_io.write_u32_le(mut mesh_hdr.slice_mut(0u64, 24u64), 12u64, n_meshes.to_u32())
+    pora_io.write_u32_le(mut mesh_hdr.slice_mut(0u64, 24u64), 16u64, n_nanite_cl.to_u32())
+    pora_io.write_u32_le(mut mesh_hdr.slice_mut(0u64, 24u64), 20u64, n_nanite_tris.to_u32())
+
+    // 2. "w9_vertices" (LZ4, verts x 32 B)
+    let verts_len = n_verts * 32u64
+    let verts_bytes = Vec.filled<u8>(verts_len, 0u8)
+    for i in 0u64..n_verts {
+        let b = i * 32u64
+        pack_simd4_f32_le(mut verts_bytes.slice_mut(0u64, verts_len), b, pool.vertices[i].pos_u)
+        pack_simd4_f32_le(mut verts_bytes.slice_mut(0u64, verts_len), b + 16u64, pool.vertices[i].norm_v)
+    }
+
+    // 3. "w9_indices" (LZ4, indices x 4 B)
+    let idxs_len = n_indices * 4u64
+    let idxs_bytes = Vec.filled<u8>(idxs_len, 0u8)
+    for i in 0u64..n_indices {
+        pora_io.write_u32_le(mut idxs_bytes.slice_mut(0u64, idxs_len), i * 4u64, pool.indices[i])
+    }
+
+    // 4. "w9_descriptors" (LZ4, meshes x 32 B)
+    let desc_len = n_meshes * 32u64
+    let desc_bytes = Vec.filled<u8>(desc_len, 0u8)
+    for i in 0u64..n_meshes {
+        let m = pool.meshes[i]
+        let b = i * 32u64
+        pora_io.write_u32_le(mut desc_bytes.slice_mut(b, b + 32u64), 0u64, m.first_vertex)
+        pora_io.write_u32_le(mut desc_bytes.slice_mut(b, b + 32u64), 4u64, m.vertex_count)
+        pora_io.write_u32_le(mut desc_bytes.slice_mut(b, b + 32u64), 8u64, m.first_index)
+        pora_io.write_u32_le(mut desc_bytes.slice_mut(b, b + 32u64), 12u64, m.index_count)
+        pora_io.write_u32_le(mut desc_bytes.slice_mut(b, b + 32u64), 16u64, m.first_cluster)
+        pora_io.write_u32_le(mut desc_bytes.slice_mut(b, b + 32u64), 20u64, m.cluster_count)
+        pora_io.write_u32_le(mut desc_bytes.slice_mut(b, b + 32u64), 24u64, m.material_flags)
+        pora_io.write_u32_le(mut desc_bytes.slice_mut(b, b + 32u64), 28u64, m.pad0)
+    }
+
+    // 5. "w9_clusters" (LZ4, clusters x 64 B)
+    let cl_len = n_clusters * 64u64
+    let cl_bytes = Vec.filled<u8>(cl_len, 0u8)
+    for i in 0u64..n_clusters {
+        let c = pool.clusters[i]
+        let b = i * 64u64
+        pack_simd4_f32_le(mut cl_bytes.slice_mut(b, b + 64u64), 0u64, c.bound_sphere)
+        pack_simd4_f32_le(mut cl_bytes.slice_mut(b, b + 64u64), 16u64, c.cone_axis_cutoff)
+        pack_simd4_f32_le(mut cl_bytes.slice_mut(b, b + 64u64), 32u64, c.lod_parent_sphere)
+        pack_simd4_f32_le(mut cl_bytes.slice_mut(b, b + 64u64), 48u64, c.index_lod_err)
+    }
+
+    // 6. "w9_skin_weights" (LZ4, verts x 32 B)
+    let sw_bytes = Vec.filled<u8>(n_verts * 32u64, 0u8)
+    let sw_n = std.num.min(n_verts, pool.skin_weights.len())
+    for i in 0u64..sw_n {
+        let sw = pool.skin_weights[i]
+        let b = i * 32u64
+        pora_io.write_u32_le(mut sw_bytes.slice_mut(b, b + 32u64), 0u64, sw.j0)
+        pora_io.write_u32_le(mut sw_bytes.slice_mut(b, b + 32u64), 4u64, sw.j1)
+        pora_io.write_u32_le(mut sw_bytes.slice_mut(b, b + 32u64), 8u64, sw.j2)
+        pora_io.write_u32_le(mut sw_bytes.slice_mut(b, b + 32u64), 12u64, sw.j3)
+        pack_simd4_f32_le(mut sw_bytes.slice_mut(b, b + 32u64), 16u64, sw.weights)
+    }
+
+    // 7. "w9_nanite_clusters" (LZ4, nanite_clusters x 96 B)
+    let nc_bytes = Vec.filled<u8>(n_nanite_cl * 96u64, 0u8)
+    for i in 0u64..n_nanite_cl {
+        let c = pool.nanite_clusters[i]
+        let b = i * 96u64
+        pack_simd4_f32_le(mut nc_bytes.slice_mut(b, b + 96u64), 0u64, c.cull_sphere)
+        pack_simd4_f32_le(mut nc_bytes.slice_mut(b, b + 96u64), 16u64, c.cone_axis_cutoff)
+        pack_simd4_f32_le(mut nc_bytes.slice_mut(b, b + 96u64), 32u64, c.lod_sphere_err)
+        pack_simd4_f32_le(mut nc_bytes.slice_mut(b, b + 96u64), 48u64, c.parent_sphere_err)
+        pora_io.write_u32_le(mut nc_bytes.slice_mut(b, b + 96u64), 64u64, c.first_vertex)
+        pora_io.write_u32_le(mut nc_bytes.slice_mut(b, b + 96u64), 68u64, c.first_tri)
+        pora_io.write_u32_le(mut nc_bytes.slice_mut(b, b + 96u64), 72u64, c.counts_lod_page)
+        pora_io.write_u32_le(mut nc_bytes.slice_mut(b, b + 96u64), 76u64, c.radii_f16_packed)
+        pora_io.write_u32_le(mut nc_bytes.slice_mut(b, b + 96u64), 80u64, c.group_id)
+        pora_io.write_u32_le(mut nc_bytes.slice_mut(b, b + 96u64), 84u64, c.material_slot_tag)
+        pora_io.write_u32_le(mut nc_bytes.slice_mut(b, b + 96u64), 88u64, c.mesh_id)
+        pora_io.write_u32_le(mut nc_bytes.slice_mut(b, b + 96u64), 92u64, c.cluster_flags)
+    }
+
+    // 8. "w9_nanite_tris" (LZ4, nanite_tris x 4 B)
+    let nt_len = n_nanite_tris * 4u64
+    let nt_bytes = Vec.filled<u8>(nt_len, 0u8)
+    for i in 0u64..n_nanite_tris {
+        pora_io.write_u32_le(mut nt_bytes.slice_mut(0u64, nt_len), i * 4u64, pool.nanite_packed_tris[i])
+    }
+
+    // 9. "w9_nb_svt_header" (RAW, 4 x u32 = 16 B)
+    let nb_hdr = Vec.filled<u8>(16u64, 0u8)
+    pora_io.write_u32_le(mut nb_hdr.slice_mut(0u64, 16u64), 0u64, nb.width)
+    pora_io.write_u32_le(mut nb_hdr.slice_mut(0u64, 16u64), 4u64, nb.height)
+    pora_io.write_u32_le(mut nb_hdr.slice_mut(0u64, 16u64), 8u64, nb.blocks_w)
+    pora_io.write_u32_le(mut nb_hdr.slice_mut(0u64, 16u64), 12u64, nb.blocks_h)
+
+    // 10. "w9_nb_svt_blocks" (LZ4, blocks_w * blocks_h * 16 B)
+    let nb_blk_bytes = Vec.filled<u8>(n_nb_blocks * 16u64, 0u8)
+    let nb_blk_n = std.num.min(n_nb_blocks, nb.blocks.len())
+    for i in 0u64..nb_blk_n {
+        let blk = nb.blocks[i]
+        let b = i * 16u64
+        pora_io.write_u32_le(mut nb_blk_bytes.slice_mut(b, b + 16u64), 0u64, blk.albedo_ep0_ep1)
+        pora_io.write_u32_le(mut nb_blk_bytes.slice_mut(b, b + 16u64), 4u64, blk.weights_2bpp)
+        pora_io.write_u32_le(mut nb_blk_bytes.slice_mut(b, b + 16u64), 8u64, blk.normal_ep_i8x4)
+        pora_io.write_u32_le(mut nb_blk_bytes.slice_mut(b, b + 16u64), 12u64, blk.pbr_mlp_meta)
+    }
+
+    // 11. "w9_nb_svt_weights" (RAW, 260 x u32 = 1040 B)
+    let nb_wt_bytes = Vec.filled<u8>(1040u64, 0u8)
+    let nb_wt_n = std.num.min(16u64, nb.weights.len())
+    for i in 0u64..nb_wt_n {
+        let mw = nb.weights[i]
+        let b = i * 64u64
+        pack_simd4_f32_le(mut nb_wt_bytes.slice_mut(b, b + 64u64), 0u64, mw.layer0_scale)
+        pack_simd4_f32_le(mut nb_wt_bytes.slice_mut(b, b + 64u64), 16u64, mw.layer0_bias)
+        pack_simd4_f32_le(mut nb_wt_bytes.slice_mut(b, b + 64u64), 32u64, mw.moss_tint_rough)
+        pack_simd4_f32_le(mut nb_wt_bytes.slice_mut(b, b + 64u64), 48u64, mw.wear_tint_rough)
+    }
+    pora_io.write_u32_le(mut nb_wt_bytes.slice_mut(1024u64, 1040u64), 0u64, nb.blocks_w)
+    pora_io.write_u32_le(mut nb_wt_bytes.slice_mut(1024u64, 1040u64), 4u64, nb.blocks_h)
+    pora_io.write_u32_le(mut nb_wt_bytes.slice_mut(1024u64, 1040u64), 8u64, 16u32)
+    pora_io.write_u32_le(mut nb_wt_bytes.slice_mut(1024u64, 1040u64), 12u32.to_u64(), 1u32)
+
+    let pb = pora_io.PpakBuilder.new()
+    let add_err = (try pb.add_asset("w9_mesh_header", mesh_hdr.view_of(), false)).is_err()
+        || (try pb.add_asset("w9_vertices", verts_bytes.view_of(), true)).is_err()
+        || (try pb.add_asset("w9_indices", idxs_bytes.view_of(), true)).is_err()
+        || (try pb.add_asset("w9_descriptors", desc_bytes.view_of(), true)).is_err()
+        || (try pb.add_asset("w9_clusters", cl_bytes.view_of(), true)).is_err()
+        || (try pb.add_asset("w9_skin_weights", sw_bytes.view_of(), true)).is_err()
+        || (try pb.add_asset("w9_nanite_clusters", nc_bytes.view_of(), true)).is_err()
+        || (try pb.add_asset("w9_nanite_tris", nt_bytes.view_of(), true)).is_err()
+        || (try pb.add_asset("w9_nb_svt_header", nb_hdr.view_of(), false)).is_err()
+        || (try pb.add_asset("w9_nb_svt_blocks", nb_blk_bytes.view_of(), true)).is_err()
+        || (try pb.add_asset("w9_nb_svt_weights", nb_wt_bytes.view_of(), false)).is_err()
+    if add_err {
+        return .Err("failed to add 11-entry Wave 9/10 asset bundle into PpakBuilder")
+    }
+    match move (try pb.build()) {
+        .Ok(b) => .Ok(move b)
+        .Err(e) => .Err("failed to build ppak: $e")
+    }
+}
+
+priv fn decode_glb_tex_tile(
+    scene: pora_assets.GlbScene,
+    tref_opt: Option<pora_assets.GlbTextureRef>,
+    tile_res: u32,
+    is_normal: bool,
+) -> Result<Option<RgbaImage>, str> {
+    let tref = match tref_opt {
+        .Some(t) => t
+        .None => return .Ok(.None)
+    }
+    let ti = tref.index.to_u64()
+    if ti >= scene.textures.len() { return .Ok(.None) }
+    let img_idx = match scene.textures[ti].source {
+        .Some(si) => si.to_u64()
+        .None => return .Ok(.None)
+    }
+    if img_idx >= scene.images.len() { return .Ok(.None) }
+    let raw = scene.images[img_idx].bytes.view_of()
+    if raw.len() == 0u64 { return .Ok(.None) }
+    let decoded = match decode_pbr_image_rgba(raw) {
+        .Ok(im) => im
+        .Err(e) => return .Err("failed decoding glTF image $img_idx: $e")
+    }
+    let resampled = if is_normal {
+        resample_normal_rgba_to_tile(decoded, tile_res, tile_res)
+    } else {
+        resample_rgba_to_tile(decoded, tile_res, tile_res)
+    }
+    .Ok(.Some(resampled))
+}
+
+priv fn tile_albedo_psnr_db(
+    tile_res: u32,
+    albedo_rgba: [u8],
+    emissive_rgba: [u8],
+    blocks: [pora_rhi.NbSvtBlockGpu],
+    mw: pora_rhi.NbSvtWeightsGpu,
+) -> f32 {
+    let bw = tile_res / 4u32
+    let n_px = tile_res.to_u64() * tile_res.to_u64()
+    let has_emi = emissive_rgba.len() >= n_px * 4u64
+    let inv255 = 1.0f32 / 255.0f32
+    let mse_sum = 0.0f64
+    for by in 0u32..bw {
+        for bx in 0u32..bw {
+            let blk = blocks[(by * bw + bx).to_u64()]
+            for ly in 0u32..4u32 {
+                for lx in 0u32..4u32 {
+                    let dec = pora_assets.decode_nb_svt_block_cpu(blk, mw, lx, ly)
+                    let p = (((by * 4u32 + ly).to_u64() * tile_res.to_u64()) + (bx * 4u32 + lx).to_u64()) * 4u64
+                    let sr = albedo_rgba[p].to_f32() * inv255
+                    let sg = albedo_rgba[p + 1u64].to_f32() * inv255
+                    let sb = albedo_rgba[p + 2u64].to_f32() * inv255
+                    if has_emi {
+                        sr = std.f32.clamp(sr + emissive_rgba[p].to_f32() * inv255, 0.0f32, 1.0f32)
+                        sg = std.f32.clamp(sg + emissive_rgba[p + 1u64].to_f32() * inv255, 0.0f32, 1.0f32)
+                        sb = std.f32.clamp(sb + emissive_rgba[p + 2u64].to_f32() * inv255, 0.0f32, 1.0f32)
+                    }
+                    let dr = (dec.r - sr).to_f64()
+                    let dg = (dec.g - sg).to_f64()
+                    let db = (dec.b - sb).to_f64()
+                    mse_sum += (dr * dr + dg * dg + db * db) / 3.0f64
+                }
+            }
+        }
+    }
+    let mse = mse_sum / std.f64.max(1.0f64, n_px.to_f64())
+    if mse <= 1.0e-10f64 { 100.0f32 } else { (-10.0f64 * std.f64.log10(mse)).to_f32() }
+}
+
+/// Cooks an arbitrary `.glb` (with optional embedded 4K PNG/JPEG/KTX2 PBR maps) into a crack-free
+/// QEM Nanite DAG + 16-slot 8:1 NB-SVT atlas wrapped in the exact 11-entry Wave 9/10 `.ppak` format.
+pub fn cook_glb_bytes_to_ppak(
+    glb_bytes: [u8],
+    tile_res_in: u32,
+) -> Result<(Vec<u8>, CookedGlbReport), str> {
+    let raw_res = if tile_res_in == 0u32 { 256u32 } else { tile_res_in }
+    let tile_res = std.num.clamp(((raw_res + 3u32) / 4u32) * 4u32, 16u32, 512u32)
+    let scene = match try pora_assets.parse_glb_scene(glb_bytes) {
+        .Ok(s) => s
+        .Err(e) => return .Err("glb parse failed: ${e.message}")
+    }
+
+    // 1. Build unified multi-material QEM Nanite DAG preserving per-primitive material slots (0..15)
+    let (verts, raw_idxs, tri_mats, skin_w) = scene.to_gpu_buffers()
+    let clamped_mats = Vec.with_capacity<u32>(tri_mats.len())
+    for i in 0u64..tri_mats.len() { clamped_mats.push(tri_mats[i] & 15u32) }
+    let dom_mat: u32 = if clamped_mats.len() > 0u64 { clamped_mats[0] } else { 0u32 }
+    let pool = pora_rhi.GpuMeshPool.new(verts.len() + 64u64, raw_idxs.len() + 64u64, 256u64)
+    let (_, tri_cnt, max_lod) = pora_assets.register_multi_mat_mesh_in_pool_skinned(
+        mut pool, verts.view_of(), raw_idxs.view_of(), clamped_mats.view_of(), skin_w.view_of(), dom_mat,
+    )
+
+    // 2. Build 16-slot (4x4 tile grid) 8:1 NB-SVT atlas with zero synthetic moss/wear offsets
+    let atlas_w = tile_res * 4u32
+    let atlas_h = tile_res * 4u32
+    let tile_bw = tile_res / 4u32
+    let bw = atlas_w / 4u32
+    let bh = atlas_h / 4u32
+    let empty_blk = pora_rhi.NbSvtBlockGpu { albedo_ep0_ep1: 0u32, weights_2bpp: 0u32, normal_ep_i8x4: 0u32, pbr_mlp_meta: 0u32 }
+    let blocks = Vec.filled<pora_rhi.NbSvtBlockGpu>((bw * bh).to_u64(), empty_blk)
+    let weights = Vec.with_capacity<pora_rhi.NbSvtWeightsGpu>(16u64)
+    let n_px = tile_res.to_u64() * tile_res.to_u64()
+
+    let min_psnr = 100.0f32
+    let psnr_sum = 0.0f32
+    let active_slots: u32 = 0u32
+
+    for slot in 0u32..16u32 {
+        let matched_mi: Option<u64> = .None
+        for mi in 0u64..scene.materials.len() {
+            if (scene.materials[mi].slot_tag & 15u32) == slot {
+                matched_mi = .Some(mi)
+                break
+            }
+        }
+        let is_active = matched_mi is .Some(_)
+        let use_mi: Option<u64> = match matched_mi {
+            .Some(mi) => .Some(mi)
+            .None => if scene.materials.len() > 0u64 && slot.to_u64() < scene.materials.len() {
+                is_active = true
+                .Some(slot.to_u64())
+            } else {
+                .None
+            }
+        }
+        let def_mat = pora_assets.GlbMaterial.default_material(slot)
+        let mat_bc = match use_mi { .Some(mi) => scene.materials[mi].base_color, .None => def_mat.base_color }
+        let mat_rough = match use_mi { .Some(mi) => scene.materials[mi].roughness, .None => def_mat.roughness }
+        let mat_metal = match use_mi { .Some(mi) => scene.materials[mi].metallic, .None => def_mat.metallic }
+        let mat_bc_tex: Option<pora_assets.GlbTextureRef> = match use_mi { .Some(mi) => scene.materials[mi].base_color_texture, .None => .None }
+        let mat_nrm_tex: Option<pora_assets.GlbTextureRef> = match use_mi { .Some(mi) => scene.materials[mi].normal_texture, .None => .None }
+        let mat_mr_tex: Option<pora_assets.GlbTextureRef> = match use_mi { .Some(mi) => scene.materials[mi].metallic_roughness_texture, .None => .None }
+        let mat_occ_tex: Option<pora_assets.GlbTextureRef> = match use_mi { .Some(mi) => scene.materials[mi].occlusion_texture, .None => .None }
+        let mat_emi_tex: Option<pora_assets.GlbTextureRef> = match use_mi { .Some(mi) => scene.materials[mi].emissive_texture, .None => .None }
+
+        let shade_flags: u32 = if mat_metal >= 0.65f32 {
+            pora_rhi.MAT_SHADE_ANISO_STEEL
+        } else if mat_rough <= 0.25f32 {
+            pora_rhi.MAT_SHADE_CLEARCOAT_RAIN
+        } else {
+            0u32
+        }
+
+        let alb_img = RgbaImage.new(tile_res, tile_res)
+        let r_f = std.f32.round(std.f32.clamp(mat_bc.x, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        let g_f = std.f32.round(std.f32.clamp(mat_bc.y, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        let b_f = std.f32.round(std.f32.clamp(mat_bc.z, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        let a_f = std.f32.round(std.f32.clamp(mat_bc.w, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        match decode_glb_tex_tile(scene, mat_bc_tex, tile_res, false) {
+            .Ok(.Some(dec)) => {
+                for p in 0u64..n_px {
+                    let o = p * 4u64
+                    alb_img.pixels[o] = std.f32.round(std.f32.clamp(dec.pixels[o].to_f32() * mat_bc.x, 0.0f32, 255.0f32)).to_u8()
+                    alb_img.pixels[o + 1u64] = std.f32.round(std.f32.clamp(dec.pixels[o + 1u64].to_f32() * mat_bc.y, 0.0f32, 255.0f32)).to_u8()
+                    alb_img.pixels[o + 2u64] = std.f32.round(std.f32.clamp(dec.pixels[o + 2u64].to_f32() * mat_bc.z, 0.0f32, 255.0f32)).to_u8()
+                    alb_img.pixels[o + 3u64] = std.f32.round(std.f32.clamp(dec.pixels[o + 3u64].to_f32() * mat_bc.w, 0.0f32, 255.0f32)).to_u8()
+                }
+            }
+            .Ok(.None) => {
+                for p in 0u64..n_px {
+                    let o = p * 4u64
+                    alb_img.pixels[o] = r_f; alb_img.pixels[o + 1u64] = g_f; alb_img.pixels[o + 2u64] = b_f; alb_img.pixels[o + 3u64] = a_f
+                }
+            }
+            .Err(e) => return .Err(e)
+        }
+
+        let nrm_img = match decode_glb_tex_tile(scene, mat_nrm_tex, tile_res, true) {
+            .Ok(.Some(im)) => im
+            .Ok(.None) => RgbaImage { width: 0u32, height: 0u32, pixels: Vec.with_capacity<u8>(0u64) }
+            .Err(e) => return .Err(e)
+        }
+        let nrm_view = nrm_img.pixels.view_of()
+
+        let orm_img = RgbaImage.new(tile_res, tile_res)
+        let ro_u8 = std.f32.round(std.f32.clamp(mat_rough, 0.04f32, 0.99f32) * 255.0f32).to_u8()
+        let mt_u8 = std.f32.round(std.f32.clamp(mat_metal, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        match decode_glb_tex_tile(scene, mat_mr_tex, tile_res, false) {
+            .Ok(.Some(dec)) => {
+                for p in 0u64..n_px {
+                    let o = p * 4u64
+                    orm_img.pixels[o] = 255u8
+                    orm_img.pixels[o + 1u64] = dec.pixels[o + 1u64]
+                    orm_img.pixels[o + 2u64] = dec.pixels[o + 2u64]
+                    orm_img.pixels[o + 3u64] = 255u8
+                }
+            }
+            .Ok(.None) => {
+                for p in 0u64..n_px {
+                    let o = p * 4u64
+                    orm_img.pixels[o] = 255u8; orm_img.pixels[o + 1u64] = ro_u8; orm_img.pixels[o + 2u64] = mt_u8; orm_img.pixels[o + 3u64] = 255u8
+                }
+            }
+            .Err(e) => return .Err(e)
+        }
+        match decode_glb_tex_tile(scene, mat_occ_tex, tile_res, false) {
+            .Ok(.Some(dec)) => {
+                for p in 0u64..n_px {
+                    let o = p * 4u64
+                    orm_img.pixels[o] = dec.pixels[o]
+                }
+            }
+            .Ok(.None) => ()
+            .Err(e) => return .Err(e)
+        }
+
+        let emi_img = match decode_glb_tex_tile(scene, mat_emi_tex, tile_res, false) {
+            .Ok(.Some(im)) => im
+            .Ok(.None) => RgbaImage { width: 0u32, height: 0u32, pixels: Vec.with_capacity<u8>(0u64) }
+            .Err(e) => return .Err(e)
+        }
+        let emi_view = emi_img.pixels.view_of()
+
+        let (t_blocks, mw) = pora_assets.encode_pbr_material_tile_nb_svt(
+            tile_res, tile_res, slot, shade_flags,
+            alb_img.pixels.view_of(), nrm_view, orm_img.pixels.view_of(), emi_view,
+            is_active,
+        )
+        let tr = slot / 4u32
+        let tc = slot & 3u32
+        for lby in 0u32..tile_bw {
+            for lbx in 0u32..tile_bw {
+                let dst = ((tr * tile_bw + lby) * bw + (tc * tile_bw + lbx)).to_u64()
+                blocks[dst] = t_blocks[(lby * tile_bw + lbx).to_u64()]
+            }
+        }
+        weights.push(mw)
+        if is_active {
+            let psnr = tile_albedo_psnr_db(tile_res, alb_img.pixels.view_of(), emi_view, t_blocks.view_of(), mw)
+            if psnr < min_psnr { min_psnr = psnr }
+            psnr_sum += psnr
+            active_slots += 1u32
+        }
+    }
+
+    let atlas = pora_assets.NbSvtAtlas {
+        width: atlas_w,
+        height: atlas_h,
+        blocks_w: bw,
+        blocks_h: bh,
+        blocks,
+        weights,
+    }
+    let vram_bytes = atlas.vram_bytes()
+    let uncomp_bytes = atlas.uncompressed_dual_rgba8_bytes()
+    let comp_ratio = uncomp_bytes.to_f32() / std.f32.max(1.0f32, vram_bytes.to_f32())
+    let avg_psnr = if active_slots > 0u32 { psnr_sum / active_slots.to_f32() } else { 100.0f32 }
+
+    let ppak_bytes = match pack_pool_and_nb_svt_to_ppak(pool, atlas) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let report = CookedGlbReport {
+        ppak_bytes: ppak_bytes.len(),
+        mesh_count: pool.mesh_count(),
+        prim_count: scene.primitives.len().to_u32(),
+        material_count: scene.materials.len().to_u32(),
+        image_count: scene.images.len().to_u32(),
+        vertex_count: pool.total_vertices(),
+        triangle_count: tri_cnt,
+        nanite_cluster_count: pool.total_nanite_clusters(),
+        nanite_tri_count: pool.total_nanite_tris(),
+        max_lod,
+        nb_svt_width: atlas_w,
+        nb_svt_height: atlas_h,
+        nb_svt_blocks: bw * bh,
+        nb_svt_vram_bytes: vram_bytes,
+        uncompressed_pbr_bytes: uncomp_bytes,
+        compression_ratio: comp_ratio,
+        min_albedo_psnr_db: if active_slots > 0u32 { min_psnr } else { 100.0f32 },
+        avg_albedo_psnr_db: avg_psnr,
+    }
+    .Ok((move ppak_bytes, report))
+}

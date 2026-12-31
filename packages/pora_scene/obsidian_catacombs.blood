@@ -1,0 +1,403 @@
+/// Wave 10 Location 3 — Obsidian Catacombs (`512m × 512m` Deterministic 16×16 WFC Vaulted Dungeon).
+/// Driven strictly by `pora_math.DungeonWfcLayout.generate(world_seed)` and
+/// `pora_math.terrain_height_seeded(BIOME_OBSIDIAN_CATACOMBS, world_seed, x, z)`.
+///
+/// Reuses `W9_MESH_ID_TERRAIN_MIRE_CORE` (`2`) tagged with `NB_MAT_BIOLUM_OBSIDIAN` (`12`) so
+/// `W9_MESH_ASSET_COUNT` & `rt_blas_count` remain `27`. Mirror water plane sits at
+/// `WATER_LEVEL_CATACOMBS = -0.35m`.
+///
+/// Zero `@derive(Show)`, zero `std.json`, zero heap allocs inside `build_obsidian_catacombs_props_into`.
+namespace pora_scene
+
+pub const CATACOMBS_MAX_PROPS: u64 = 448u64
+pub const CATACOMBS_MAX_EMITTERS: u64 = 24u64
+pub const CATACOMBS_MAX_COVERS: u64 = 24u64
+pub const CATACOMBS_MAX_LANDMARKS: u64 = 48u64
+
+@inline priv fn push_cat_prop(mut props: Vec<LocationPropPlacement>, move p: LocationPropPlacement) {
+    if props.len() < CATACOMBS_MAX_PROPS {
+        props.push(move p)
+    }
+}
+
+@inline priv fn push_cat_vec(mut dst: Vec<pora_math.Vec3>, max_n: u64, v: pora_math.Vec3) {
+    if dst.len() < max_n {
+        dst.push(v)
+    }
+}
+
+/// Populates the deterministic 16×16 WFC Obsidian Catacombs layout completely in-place (0 heap allocs
+/// when destination `Vec`s are pre-reserved to `CATACOMBS_MAX_*`).
+/// Returns `(hero_spawn, skyline_count)`.
+pub fn build_obsidian_catacombs_props_into(
+    world_seed: u64,
+    mut props: Vec<LocationPropPlacement>,
+    mut emitters: Vec<pora_math.Vec3>,
+    mut landmarks: Vec<pora_math.Vec3>,
+    mut covers: Vec<pora_math.Vec3>,
+) -> (pora_math.Vec3, u32) {
+    let biome = pora_math.BIOME_OBSIDIAN_CATACOMBS
+    let seed = if world_seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { world_seed }
+    let wl = pora_math.terrain_water_level(biome)
+    let wfc = pora_math.DungeonWfcLayout.generate(seed)
+
+    props.clear()
+    emitters.clear()
+    landmarks.clear()
+    covers.clear()
+    let skyline_cnt: u32 = 0u32
+
+    // 1. Core subterranean dungeon floor/walls: REUSE `W9_MESH_ID_TERRAIN_MIRE_CORE (2)`
+    //    tagged with `NB_MAT_BIOLUM_OBSIDIAN (12)` so asset & BLAS counts stay at 27.
+    push_cat_prop(mut props, make_loc_prop(
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN,
+        0.0f32, false, false, false, false, false,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ))
+
+    // 2. Outer volcanic basalt cavern rim extending into the 16 km horizon.
+    push_cat_prop(mut props, make_loc_prop(
+        0.0f32, -2.5f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER, pora_rhi.NB_MAT_VOLCANIC_CRUST,
+        0.0f32, false, false, true, false, false,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ))
+    skyline_cnt += 1u32
+
+    // 3. Subterranean mirror water plane at `WATER_LEVEL_CATACOMBS = -0.35m`.
+    push_cat_prop(mut props, make_loc_prop(
+        0.0f32, wl, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        pora_rhi.W9_MESH_ID_WATER_SURFACE_PLANE, pora_rhi.NB_MAT_MIRROR_WATER,
+        0.0f32, false, false, false, true, false,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ))
+
+    // 4. Spawn Sanctuary Courtyard (`(8,8) == (0,0)`): seed-varied warm amber & royal violet
+    //    sanctuary braziers + 4 vaulted flanking shrine pillars (camera lane south +Z kept wide open).
+    let spawn_rng = pora_math.Rng.new(seed ^ 0x5A17_C0DEu64)
+    let (scx, scz) = pora_math.wfc_cell_center_xz(wfc.spawn_gx.to_u32(), wfc.spawn_gz.to_u32())
+    let sb_xs: [f32; 4] = [-6.6f32, 6.8f32, -7.4f32, 7.6f32]
+    let sb_zs: [f32; 4] = [-5.8f32, -5.6f32, 3.6f32, 3.8f32]
+    for bi in 0u64..4u64 {
+        let bx = scx + sb_xs[bi] + spawn_rng.range_f32(-1.6f32, 1.6f32)
+        let bz = scz + sb_zs[bi] + spawn_rng.range_f32(-1.4f32, 1.4f32)
+        let by = pora_math.terrain_height_seeded(biome, seed, bx, bz)
+        let sy = 1.25f32
+        let is_violet = (bi == 1u64 || bi == 2u64)
+        let lr = if is_violet { 0.44f32 } else { 1.0f32 }
+        let lg = if is_violet { 0.14f32 } else { 0.42f32 }
+        let lb = if is_violet { 0.92f32 } else { 0.08f32 }
+        let li = if is_violet { 22.0f32 } else { 40.0f32 }
+        let lrad = if is_violet { 15.0f32 } else { 18.0f32 }
+        push_cat_prop(mut props, make_loc_prop(
+            bx, by + sy * 0.42f32, bz,
+            2.2f32, sy, 2.2f32, bi.to_f32() * 0.85f32 + spawn_rng.range_f32(-0.5f32, 0.5f32),
+            pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH, pora_rhi.NB_MAT_CAMPFIRE_EMBER,
+            0.95f32, true, false, false, false, true,
+            lr, lg, lb, li, lrad,
+        ))
+        push_cat_vec(mut emitters, CATACOMBS_MAX_EMITTERS, pora_math.Vec3.new(bx, by + 0.78f32, bz))
+        push_cat_vec(mut landmarks, CATACOMBS_MAX_LANDMARKS, pora_math.Vec3.new(bx, by, bz))
+    }
+
+    let sp_xs: [f32; 4] = [-9.8f32, 10.0f32, -10.8f32, 11.0f32]
+    let sp_zs: [f32; 4] = [-8.2f32, -8.0f32, 1.2f32, 1.4f32]
+    for pi in 0u64..4u64 {
+        let px = scx + sp_xs[pi] + spawn_rng.range_f32(-2.2f32, 2.2f32)
+        let pz = scz + sp_zs[pi] + spawn_rng.range_f32(-2.0f32, 2.0f32)
+        let py = pora_math.terrain_height_seeded(biome, seed, px, pz)
+        let psy = 6.2f32 + spawn_rng.range_f32(0.0f32, 3.0f32)
+        push_cat_prop(mut props, make_loc_prop(
+            px, py + psy * 0.46f32 - 0.30f32, pz,
+            1.75f32, psy, 1.75f32, pi.to_f32() * 0.72f32 + spawn_rng.range_f32(-0.8f32, 0.8f32),
+            pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN,
+            0.82f32, true, false, false, false, true,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+    }
+
+    // 5. Boss Sanctum anchor chamber (`wfc.boss_gx, wfc.boss_gz`): grand arch + twin violet/amber braziers + monoliths.
+    let (bcx, bcz) = pora_math.wfc_cell_center_xz(wfc.boss_gx.to_u32(), wfc.boss_gz.to_u32())
+    let bdir_x = scx - bcx
+    let bdir_z = scz - bcz
+    let boss_yaw = std.f32.atan2(bdir_x, bdir_z)
+    let arch_y = pora_math.terrain_height_seeded(biome, seed, bcx, bcz)
+    push_cat_prop(mut props, make_loc_prop(
+        bcx, arch_y + 5.2f32, bcz,
+        15.0f32, 13.0f32, 3.6f32, boss_yaw,
+        pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH, pora_rhi.NB_MAT_VOLCANIC_CRUST,
+        0.0f32, false, false, false, false, true,
+        0.72f32, 0.28f32, 1.0f32, 38.0f32, 24.0f32,
+    ))
+    push_cat_vec(mut landmarks, CATACOMBS_MAX_LANDMARKS, pora_math.Vec3.new(bcx, arch_y, bcz))
+
+    let b_mon_offs: [f32; 2] = [-10.5f32, 10.5f32]
+    for mi in 0u64..2u64 {
+        let mx = bcx + b_mon_offs[mi]
+        let mz = bcz - 4.5f32
+        let my = pora_math.terrain_height_seeded(biome, seed, mx, mz)
+        let msy = 12.2f32 + mi.to_f32() * 1.4f32
+        push_cat_prop(mut props, make_loc_prop(
+            mx, my + msy * 0.44f32 - 0.55f32, mz,
+            2.4f32, msy, 2.4f32, 0.45f32 + mi.to_f32() * 1.3f32,
+            pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN,
+            1.0f32, true, false, false, false, true,
+            0.54f32, 0.26f32, 1.0f32, 48.0f32, 26.0f32,
+        ))
+        push_cat_vec(mut emitters, CATACOMBS_MAX_EMITTERS, pora_math.Vec3.new(mx, my + msy * 0.65f32, mz))
+    }
+
+    // 6. Shrine Wing (`wfc.wing_gx, wfc.wing_gz`): bioluminescent monolith + warm sanctum brazier.
+    let (wcx, wcz) = pora_math.wfc_cell_center_xz(wfc.wing_gx.to_u32(), wfc.wing_gz.to_u32())
+    let wing_y = pora_math.terrain_height_seeded(biome, seed, wcx, wcz)
+    push_cat_prop(mut props, make_loc_prop(
+        wcx, wing_y + 4.8f32, wcz,
+        2.3f32, 11.4f32, 2.3f32, 0.85f32,
+        pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN,
+        0.96f32, true, false, false, false, true,
+        0.26f32, 0.86f32, 1.0f32, 42.0f32, 24.0f32,
+    ))
+    push_cat_vec(mut emitters, CATACOMBS_MAX_EMITTERS, pora_math.Vec3.new(wcx, wing_y + 7.2f32, wcz))
+    push_cat_vec(mut landmarks, CATACOMBS_MAX_LANDMARKS, pora_math.Vec3.new(wcx, wing_y, wcz))
+
+    let rng = pora_math.Rng.new(seed ^ 0xCA7A_C00B_9911u64)
+
+    // 7. 12 Destructible obsidian cover boulder clusters ringing the spawn sanctum (camera lane clear).
+    for ci in 0u32..12u32 {
+        let ang = std.f32.TAU * (ci.to_f32() / 12.0f32) + rng.range_f32(-0.14f32, 0.14f32)
+        let rad = rng.range_f32(13.0f32, 54.0f32)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let x0 = cs * rad
+        let z0 = sn * rad
+        let x = if ci == 0u32 {
+            -12.5f32
+        } else if std.f32.abs(x0) < 6.5f32 && z0 > 4.0f32 && z0 < 24.0f32 {
+            x0 + (if x0 < 0.0f32 { -7.5f32 } else { 7.5f32 })
+        } else {
+            x0
+        }
+        let z = if ci == 0u32 { -10.5f32 } else { z0 }
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
+        let sx = rng.range_f32(2.4f32, 4.8f32)
+        let sy = rng.range_f32(1.4f32, 2.8f32)
+        let sz = rng.range_f32(2.2f32, 4.4f32)
+        push_cat_prop(mut props, make_loc_prop(
+            x, y + sy * 0.36f32 - 0.35f32, z,
+            sx, sy, sz, rng.range_f32(0.0f32, std.f32.TAU),
+            pora_rhi.W9_MESH_ID_BOULDER_CLUSTER, pora_rhi.NB_MAT_VOLCANIC_CRUST,
+            std.f32.max(sx, sz) * 0.42f32, true, true, false, false, false,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+        push_cat_vec(mut covers, CATACOMBS_MAX_COVERS, pora_math.Vec3.new(x, y, z))
+    }
+
+    // 8. WFC-driven vaulted doorway arches, flanking pillars & corridor braziers/monoliths
+    //    across all collapsed interior dungeon cells (emit N & E arches only to avoid duplicates).
+    let arches_emitted: u32 = 0u32
+    let pillars_emitted: u32 = 0u32
+    let mon_emitted: u32 = 0u32
+    for gz in 2u32..14u32 {
+        for gx in 2u32..14u32 {
+            let idx = (gz * pora_math.WFC_GRID_DIM + gx).to_u64()
+            let tk = wfc.tile_kinds[idx]
+            if tk == pora_math.WFC_TILE_SOLID { continue }
+            let dm = wfc.door_masks[idx]
+            let (cx, cz) = pora_math.wfc_cell_center_xz(gx, gz)
+
+            // Vaulted archway spanning open N / E doorways (only emit if safely outside spawn camera lane)
+            if ((dm & pora_math.WFC_DOOR_N) != 0u8) && arches_emitted < 18u32 {
+                let ax = cx
+                let az = cz - pora_math.WFC_CELL_SIZE_M * 0.5f32
+                if !(std.f32.abs(ax) < 7.0f32 && az > 4.0f32 && az < 24.0f32) {
+                    let ay = pora_math.terrain_height_seeded(biome, seed, ax, az)
+                    push_cat_prop(mut props, make_loc_prop(
+                        ax, ay + 4.8f32, az,
+                        13.5f32, 11.8f32, 3.2f32, 0.0f32,
+                        pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH, pora_rhi.NB_MAT_VOLCANIC_CRUST,
+                        0.0f32, false, false, false, false, false,
+                        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                    ))
+                    arches_emitted += 1u32
+                }
+            }
+            if ((dm & pora_math.WFC_DOOR_E) != 0u8) && arches_emitted < 18u32 {
+                let ax = cx + pora_math.WFC_CELL_SIZE_M * 0.5f32
+                let az = cz
+                if !(std.f32.abs(ax) < 7.0f32 && az > 4.0f32 && az < 24.0f32) {
+                    let ay = pora_math.terrain_height_seeded(biome, seed, ax, az)
+                    push_cat_prop(mut props, make_loc_prop(
+                        ax, ay + 4.8f32, az,
+                        13.5f32, 11.8f32, 3.2f32, 1.5707963f32,
+                        pora_rhi.W9_MESH_ID_ERODED_AQUEDUCT_ARCH, pora_rhi.NB_MAT_VOLCANIC_CRUST,
+                        0.0f32, false, false, false, false, false,
+                        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                    ))
+                    arches_emitted += 1u32
+                }
+            }
+
+            // Skip extra props inside immediate spawn cell center
+            if tk == pora_math.WFC_TILE_SPAWN { continue }
+
+            // Flanking obsidian vault pillars
+            if pillars_emitted < 36u32 && (((gx + gz) & 1u32) == 0u32 || tk == pora_math.WFC_TILE_CHAMBER) {
+                let side_x = if (gx & 1u32) == 0u32 { -9.5f32 } else { 9.5f32 }
+                let px = cx + side_x
+                let pz = cz + rng.range_f32(-6.0f32, 6.0f32)
+                if !(std.f32.abs(px) < 7.0f32 && pz > 4.0f32 && pz < 24.0f32) {
+                    let py = pora_math.terrain_height_seeded(biome, seed, px, pz)
+                    let psy = rng.range_f32(5.2f32, 8.6f32)
+                    push_cat_prop(mut props, make_loc_prop(
+                        px, py + psy * 0.46f32 - 0.30f32, pz,
+                        1.75f32, psy, 1.75f32, rng.range_f32(0.0f32, std.f32.TAU),
+                        pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN,
+                        0.82f32, true, false, false, false, false,
+                        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                    ))
+                    pillars_emitted += 1u32
+                }
+            }
+
+            // Periodic bioluminescent monolith or warm corridor brazier inside open WFC rooms
+            if tk == pora_math.WFC_TILE_CHAMBER && mon_emitted < 14u32 {
+                let mx = cx + rng.range_f32(-7.0f32, 7.0f32)
+                let mz = cz + rng.range_f32(-7.0f32, 7.0f32)
+                if !(std.f32.abs(mx) < 7.0f32 && mz > 4.0f32 && mz < 24.0f32) {
+                    let my = pora_math.terrain_height_seeded(biome, seed, mx, mz)
+                    let use_brazier = (mon_emitted & 1u32) == 0u32
+                    if use_brazier {
+                        push_cat_prop(mut props, make_loc_prop(
+                            mx, my + 0.52f32, mz,
+                            2.1f32, 1.2f32, 2.1f32, rng.range_f32(0.0f32, std.f32.TAU),
+                            pora_rhi.W9_MESH_ID_CAMPFIRE_HEARTH, pora_rhi.NB_MAT_CAMPFIRE_EMBER,
+                            0.95f32, true, false, false, false, false,
+                            1.0f32, 0.44f32, 0.12f32, 34.0f32, 18.0f32,
+                        ))
+                    } else {
+                        let msy = rng.range_f32(8.0f32, 12.6f32)
+                        push_cat_prop(mut props, make_loc_prop(
+                            mx, my + msy * 0.44f32 - 0.55f32, mz,
+                            2.2f32, msy, 2.2f32, rng.range_f32(0.0f32, std.f32.TAU),
+                            pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH, pora_rhi.NB_MAT_BIOLUM_OBSIDIAN,
+                            0.92f32, true, false, false, false, false,
+                            0.58f32, 0.24f32, 1.0f32, 34.0f32, 22.0f32,
+                        ))
+                    }
+                    mon_emitted += 1u32
+                }
+            }
+        }
+    }
+
+    // 9. 24 towering outer obsidian basalt crags ringing the subterranean abyss perimeter.
+    for ci in 0u32..24u32 {
+        let ang = std.f32.TAU * (ci.to_f32() / 24.0f32) + rng.range_f32(-0.08f32, 0.08f32)
+        let rad = rng.range_f32(168.0f32, 238.0f32)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let x = cs * rad
+        let z = sn * rad
+        let y = pora_math.terrain_height_seeded(biome, seed, x, z)
+        let sx = rng.range_f32(11.0f32, 22.0f32)
+        let sy = rng.range_f32(16.0f32, 32.0f32)
+        let sz = rng.range_f32(10.0f32, 20.0f32)
+        push_cat_prop(mut props, make_loc_prop(
+            x, y + sy * 0.36f32 - 1.4f32, z,
+            sx, sy, sz, rng.range_f32(0.0f32, std.f32.TAU),
+            pora_rhi.W9_MESH_ID_CLIFF_CRAG_LARGE, pora_rhi.NB_MAT_VOLCANIC_CRUST,
+            std.f32.max(sx, sz) * 0.36f32, true, false, true, false, false,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ))
+        skyline_cnt += 1u32
+    }
+
+    // 10. Dynamic swaying lichen/moss reeds anchor driven by `pora_physics.FoliageField`.
+    let fy0 = pora_math.terrain_height_seeded(biome, seed, 0.0f32, 0.0f32)
+    push_cat_prop(mut props, make_loc_prop(
+        0.0f32, fy0, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        pora_rhi.W9_MESH_ID_SWAYING_GRASS_REEDS, pora_rhi.NB_MAT_ORGANIC_FOLIAGE,
+        0.0f32, false, false, false, false, false,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ))
+
+    let spawn = pora_math.Vec3.new(0.0f32, pora_math.terrain_height_seeded(biome, seed, 0.0f32, 2.8f32), 2.8f32)
+    (spawn, skyline_cnt)
+}
+
+/// Builds the complete `512m × 512m` Obsidian Catacombs prop, emitter, landmark & cover tables.
+pub fn build_obsidian_catacombs_props(
+    seed: u64,
+) -> (Vec<LocationPropPlacement>, pora_math.Vec3, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, Vec<pora_math.Vec3>, u32) {
+    let props = Vec.with_capacity<LocationPropPlacement>(CATACOMBS_MAX_PROPS)
+    let emitters = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_EMITTERS)
+    let landmarks = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_LANDMARKS)
+    let covers = Vec.with_capacity<pora_math.Vec3>(CATACOMBS_MAX_COVERS)
+    let (spawn, skyline_cnt) = build_obsidian_catacombs_props_into(seed, mut props, mut emitters, mut landmarks, mut covers)
+    (props, spawn, emitters, landmarks, covers, skyline_cnt)
+}
+
+/// Builds a lightweight resolved `LocationSceneBundle` for `ObsidianCatacombs` (zero JSON, zero `mesh_cooker`).
+pub fn load_obsidian_catacombs(seed: u64) -> LocationSceneBundle fails { ResolveError } {
+    let ws = if seed == 0u64 { pora_math.W10_DEFAULT_WORLD_SEED } else { seed }
+    let (props, spawn, emitters, landmarks, covers, skyline_cnt) = build_obsidian_catacombs_props(ws)
+    let campfires = Vec.with_capacity<pora_math.Vec3>(4u64)
+    let monoliths = Vec.with_capacity<pora_math.Vec3>(4u64)
+    for i in 0..emitters.len() {
+        if i < 4u64 {
+            campfires.push(emitters[i])
+        } else {
+            monoliths.push(emitters[i])
+        }
+    }
+    let sb = SceneBuilder.new()
+    let ground = sb.add(
+        "catacombs_basin", .Ground,
+        pora_math.Vec3.new(512.0f32, 0.5f32, 512.0f32), 0.0f32,
+        MAT_BASALT_FLOOR, .AtWorld { x: 0.0f32, y: spawn.y - 0.25f32, z: 0.0f32 }, .Ground,
+    )
+    let _ = sb.add(
+        "hero_spawn", .Capsule,
+        pora_math.Vec3.new(1.1f32, 1.92f32, 0.9f32), 0.0f32,
+        MAT_HERO_AZURE, .OnTopOf { target_id: ground, offset_x: spawn.x, offset_z: spawn.z }, .SpawnPoint,
+    )
+    let cf_n = std.num.min(campfires.len(), 4u64)
+    for i in 0..cf_n {
+        let cf = campfires[i]
+        let nid = sb.add(
+            "cat_brazier_$i", .Box,
+            pora_math.Vec3.new(1.8f32, 1.2f32, 1.8f32), 0.0f32,
+            MAT_EMBER_CORE, .OnTopOf { target_id: ground, offset_x: cf.x, offset_z: cf.z }, .Landmark,
+        )
+        let is_violet = (i == 1u64 || i == 2u64)
+        sb.attach_light(
+            nid,
+            if is_violet { pora_math.Vec3.new(0.44f32, 0.14f32, 0.92f32) } else { pora_math.Vec3.new(1.0f32, 0.42f32, 0.08f32) },
+            if is_violet { 22.0f32 } else { 36.0f32 },
+            if is_violet { 15.0f32 } else { 18.0f32 },
+        )
+    }
+    let scene = sb.resolve()?
+    let lint = lint_scene(scene, 64u32, 0.50f32)
+    LocationSceneBundle {
+        biome: .ObsidianCatacombs,
+        scene,
+        lint,
+        props,
+        hero_spawn: spawn,
+        arena_half_m: pora_math.PLAYABLE_BASIN_HALF_M,
+        water_level_y: pora_math.WATER_LEVEL_CATACOMBS,
+        campfire_positions: campfires,
+        monolith_positions: monoliths,
+        landmark_positions: landmarks,
+        cover_positions: covers,
+        skyline_count: skyline_cnt,
+    }
+}
+
+pub fn load_obsidian_catacombs_default() -> LocationSceneBundle fails { ResolveError } {
+    load_obsidian_catacombs(pora_math.W10_DEFAULT_WORLD_SEED)?
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Compiles ALL 12 core single-source Khronos Slang shader modules (34 entry points) to ALL 4 GPU targets,
+# Compiles ALL 15 core single-source Khronos Slang shader modules (41 entry points) to ALL 4 GPU targets,
 # PLUS the isolated Hardware RT inline RayQuery shader (`shaders/rt_hw_query.slang`) to Vulkan SPIR-V 1.6
-# (`-capability spvRayQueryKHR`) and DirectX 12 HLSL/DXIL SM 6.6 (keeping ALL 12 core Lavapipe `.spv` modules
-# strictly within `{1, 50, 4427}`!).
+# (`-capability spvRayQueryKHR`) and DirectX 12 HLSL/DXIL SM 6.6 (keeping ALL 15 core Lavapipe `.spv` modules
+# strictly within `{1, 50, 4427}` and `pcg_scatter.spv` strictly `{1}`!).
 # Enforces strict `smoothstep(edge0 < edge1)` discrete-GPU compliance across all shader sources before compiling.
 set -euo pipefail
 
@@ -226,6 +226,33 @@ compile_slang_module "shaders/nanite_shade.slang" "nanite_shade" \
 compile_slang_module "shaders/nanite_tsr.slang" "nanite_tsr" \
   nanite_tsr_resolve_cs
 
+# Wave 10 Pass N-1: Deterministic GPU PCG Procedural Scatter (fixed-slot 24x24, caps=[1], 3/8 storage bufs)
+compile_slang_module "shaders/pcg_scatter.slang" "pcg_scatter" \
+  pcg_scatter_cs
+
+# Sprites, panels and text of new games, over the finished picture
+compile_slang_module "shaders/scene_rich.slang" "scene_rich" \
+  lamp_vs bounce_points_cs occlusion_cs occlusion_blur_cs
+
+# Ray traced lighting of new games: only Metal has it yet, and only GPUs with ray tracing hardware load it
+compile_metal_only() {
+  local name="$1" entries=()
+  shift
+  for e in "$@"; do entries+=(-entry "$e"); done
+  "$SLANGC" "shaders/$name.slang" -I shaders -target metal "${entries[@]}" -o "$OUT_DIR/$name.slang.metal"
+  if [ "$HAS_METAL_CLI" -eq 1 ]; then
+    xcrun -sdk macosx metal -c "$OUT_DIR/$name.slang.metal" -o "$OUT_DIR/$name.air"
+    xcrun -sdk macosx metallib "$OUT_DIR/$name.air" -o "$OUT_DIR/$name.metallib"
+    rm -f "$OUT_DIR/$name.air"
+  fi
+}
+compile_metal_only scene_traced noise_cs pose_cs probe_cs trace_cs around_cs mirror_cs remember_cs smooth_cs
+compile_metal_only arena_traced arena_vs arena_esports_fs small_vs small_fs small_sky_fs
+compile_metal_only flat_traced flat_vs flat_fs
+
+compile_slang_module "shaders/flat_layer.slang" "flat_layer" \
+  flat_vs flat_fs
+
 # Pass 4B (Isolated Hardware RT): Vulkan VK_KHR_ray_query + DX12 DXR 1.1+/1.2 inline RayQuery
 # Compiled ONLY to SPIR-V (`-capability spvRayQueryKHR`) and HLSL/DXIL `sm_6_6` — NEVER pollutes core Lavapipe/WebGPU modules!
 "$SLANGC" shaders/rt_hw_query.slang -I shaders \
@@ -267,7 +294,7 @@ verify_spv_caps() {
         return [...caps].sort((a, b) => a - b);
       }
       const allowedCore = new Set([1, 50, 4427]);
-      const coreMods = ["mega_geometry","vsm_shadow","hiz_downsample","arena_pbr","radiance_cascades_gi","rt_sdf_trace","gpu_particles","post_agx_bloom","nanite_cull","nanite_raster","nanite_shade","nanite_tsr"];
+      const coreMods = ["mega_geometry","vsm_shadow","hiz_downsample","arena_pbr","radiance_cascades_gi","rt_sdf_trace","gpu_particles","post_agx_bloom","nanite_cull","nanite_raster","nanite_shade","nanite_tsr","pcg_scatter","flat_layer","scene_rich"];
       for (const m of coreMods) {
         const p = "out/shaders/" + m + ".spv";
         const caps = readCaps(p);
@@ -278,27 +305,32 @@ verify_spv_caps() {
           }
         }
       }
+      const pcgCaps = readCaps("out/shaders/pcg_scatter.spv");
+      if (pcgCaps.length !== 1 || pcgCaps[0] !== 1) {
+        console.error(`FATAL: out/shaders/pcg_scatter.spv must have strictly caps=[1], got [${pcgCaps.join(",")}]`);
+        process.exit(1);
+      }
       const hwCaps = readCaps("out/shaders/rt_hw_query.spv");
       if (!hwCaps.includes(4472)) {
         console.error(`FATAL: out/shaders/rt_hw_query.spv missing OpCapability RayQueryKHR (4472), got [${hwCaps.join(",")}]`);
         process.exit(1);
       }
-      console.log(`  -> SPIR-V capability isolation PASSED (12 core modules <= {1,50,4427}; rt_hw_query.spv caps=[${hwCaps.join(",")}])`);
+      console.log(`  -> SPIR-V capability isolation PASSED (15 core modules <= {1,50,4427}; pcg_scatter.spv caps=[${pcgCaps.join(",")}]; rt_hw_query.spv caps=[${hwCaps.join(",")}])`);
     '
   fi
 }
 verify_spv_caps
 
 if [ "$HAS_METAL_CLI" -eq 1 ]; then
-  echo "  -> offline .metallib binary archives built for all 12 core Wave 8 modules"
+  echo "  -> offline .metallib binary archives built for all 15 core modules"
 else
   echo "  -> Metal MSL emitted (install Xcode MetalToolchain for offline .metallib; runtime MTLBinaryArchive cache active)"
 fi
 if [ -n "$DXC_BIN" ]; then
-  echo "  -> offline DXIL SM 6.6 bytecode built for all 35 entry points incl. rt_hw_query_cs ($DXC_BIN)"
+  echo "  -> offline DXIL SM 6.6 bytecode built for all 41 entry points incl. pcg_scatter_cs & rt_hw_query_cs ($DXC_BIN)"
 else
-  echo "  -> HLSL SM 6.6 emitted for all 35 entry points incl. rt_hw_query_cs (install DXC / Windows SDK for offline .dxil)"
+  echo "  -> HLSL SM 6.6 emitted for all 41 entry points incl. pcg_scatter_cs & rt_hw_query_cs (install DXC / Windows SDK for offline .dxil)"
 fi
 
 ls -lh "$OUT_DIR"
-echo "=== Slang 4-target + isolated HW RT compilation PASSED (13 modules, 35 entry points) ==="
+echo "=== Slang 4-target + isolated HW RT compilation PASSED (16 modules, 41 entry points) ==="

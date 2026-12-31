@@ -45,12 +45,14 @@ pub struct TerrainIkReport {
     (l_w, r_w)
 }
 
-/// Solves rolling-terrain 2-bone foot-locking IK + ankle normal alignment + upper-body cursor aim twist.
-/// Guarantees planted boot soles sit flush on `pora_math.terrain_height(biome_id, fx, fz)` within `< 0.005 m`.
-pub fn solve_terrain_foot_ik(
+/// Solves rolling-terrain 2-bone foot-locking IK + ankle normal alignment + upper-body cursor aim twist
+/// for any `world_seed` and biome (`0..2`). Guarantees planted boot soles sit flush on
+/// `pora_math.terrain_height_seeded(biome_id, world_seed, fx, fz)` within `< 0.005 m`.
+pub fn solve_terrain_foot_ik_seeded(
     skel: Skeleton,
     mut pose: SkeletonPose,
     biome_id: u32,
+    world_seed: u64,
     world_x: f32,
     world_z: f32,
     yaw: f32,
@@ -58,7 +60,7 @@ pub fn solve_terrain_foot_ik(
     speed: f32,
     stride_phase: f32,
 ) -> TerrainIkReport {
-    let world_y = pora_math.terrain_height(biome_id, world_x, world_z)
+    let world_y = pora_math.terrain_height_seeded(biome_id, world_seed, world_x, world_z)
 
     // 1. Smoothly twist upper spine, head & weapon arms toward cursor `aim_yaw` (clamped ±0.95 rad)
     let aim_delta = det_clamp(wrap_angle_pi(aim_yaw - yaw), -0.95f32, 0.95f32)
@@ -84,10 +86,10 @@ pub fn solve_terrain_foot_ik(
     let (lwx, lwz) = local_to_world_xz(l_fk, world_x, world_z, yaw)
     let (rwx, rwz) = local_to_world_xz(r_fk, world_x, world_z, yaw)
 
-    let h_l = pora_math.terrain_height(biome_id, lwx, lwz)
-    let h_r = pora_math.terrain_height(biome_id, rwx, rwz)
-    let n_l_world = pora_math.terrain_normal(biome_id, lwx, lwz)
-    let n_r_world = pora_math.terrain_normal(biome_id, rwx, rwz)
+    let h_l = pora_math.terrain_height_seeded(biome_id, world_seed, lwx, lwz)
+    let h_r = pora_math.terrain_height_seeded(biome_id, world_seed, rwx, rwz)
+    let n_l_world = pora_math.terrain_normal_seeded(biome_id, world_seed, lwx, lwz)
+    let n_r_world = pora_math.terrain_normal_seeded(biome_id, world_seed, rwx, rwz)
     let n_l_local = world_dir_to_local(n_l_world, yaw)
     let n_r_local = world_dir_to_local(n_r_world, yaw)
 
@@ -143,8 +145,8 @@ pub fn solve_terrain_foot_ik(
     let r_sol = current_foot_model_pos(skel, pose, false)
     let (lwx2, lwz2) = local_to_world_xz(l_sol, world_x, world_z, yaw)
     let (rwx2, rwz2) = local_to_world_xz(r_sol, world_x, world_z, yaw)
-    let lg2 = pora_math.terrain_height(biome_id, lwx2, lwz2)
-    let rg2 = pora_math.terrain_height(biome_id, rwx2, rwz2)
+    let lg2 = pora_math.terrain_height_seeded(biome_id, world_seed, lwx2, lwz2)
+    let rg2 = pora_math.terrain_height_seeded(biome_id, world_seed, rwx2, rwz2)
 
     let l_sole_world_y = (l_sol.y + world_y) - skel.foot_sole_offset_y
     let r_sole_world_y = (r_sol.y + world_y) - skel.foot_sole_offset_y
@@ -168,4 +170,22 @@ pub fn solve_terrain_foot_ik(
         left_lock_w: lw,
         right_lock_w: rw,
     }
+}
+
+/// Default-seed (`2026`) wrapper preserving Wave 9 callers until Phase 10.5 integration.
+pub fn solve_terrain_foot_ik(
+    skel: Skeleton,
+    mut pose: SkeletonPose,
+    biome_id: u32,
+    world_x: f32,
+    world_z: f32,
+    yaw: f32,
+    aim_yaw: f32,
+    speed: f32,
+    stride_phase: f32,
+) -> TerrainIkReport {
+    solve_terrain_foot_ik_seeded(
+        skel, mut pose, biome_id, pora_math.W10_DEFAULT_WORLD_SEED,
+        world_x, world_z, yaw, aim_yaw, speed, stride_phase,
+    )
 }

@@ -2,7 +2,7 @@
 /// Pure Blood (`caps: []`), zero C FFI, zero JSON parser dependency — safe for compact `wasm32`
 /// (`<= 256 KB`) and deterministic Blood VM tape fuzzing (`--engine vm --fuzz 40`).
 ///
-/// Frozen in Phase 7.0 so WS-7B (`level_loader.blood`, `sunken_crypt.blood`) and WS-7C
+/// Frozen in Phase 7.0 so WS-7B (`level_json.blood`, `sunken_crypt.blood`) and WS-7C
 /// (`pora_load_level`, `pora_spawn_prefab`, `pora_export_scene`, `--biome`, browser biome switch)
 /// build against one exact, collision-free API. See `docs/WAVE7_ABI_CONTRACT.md`.
 namespace pora_scene
@@ -13,10 +13,11 @@ pub const LEVEL_SPEC_VERSION: u32 = 1u32
 /// Maximum declarative prefab placements per `LevelSpec` (keeps bounded zero-stall loading).
 pub const MAX_LEVEL_PREFABS: u32 = 256u32
 
-/// Canonical numeric `BiomeKind` identifiers (frozen in Wave 9 `pora_math.terrain_field`).
+/// Canonical numeric `BiomeKind` identifiers (frozen in Wave 10 `pora_math.terrain_field`).
 pub const BIOME_ID_ASHEN_HIGHLANDS: u32 = pora_math.BIOME_ASHEN_HIGHLANDS
 pub const BIOME_ID_SUNKEN_MIRE: u32 = pora_math.BIOME_SUNKEN_MIRE
-pub const BIOME_COUNT: u32 = pora_math.W9_BIOME_COUNT
+pub const BIOME_ID_OBSIDIAN_CATACOMBS: u32 = pora_math.BIOME_OBSIDIAN_CATACOMBS
+pub const BIOME_COUNT: u32 = pora_math.W10_BIOME_COUNT
 
 /// Canonical numeric `RenderQualityPreset` identifiers (packed into `FrameUniforms.reserved0.z` bit 2).
 pub const QUALITY_ID_ULTRA_AAA: u32 = 0u32
@@ -43,30 +44,36 @@ pub const PREFAB_FLAG_EXACT_Y: u16 = 32u16
 pub const PREFAB_FLAG_MATERIAL_OVERRIDE: u16 = 64u16
 pub const PREFAB_FLAG_LIGHT_OVERRIDE: u16 = 128u16
 
-/// Wave 9 open-world `512m × 512m` survival locations (`0 = AshenHighlands`, `1 = SunkenMire`).
+/// Wave 10 open-world `512m × 512m` survival locations (`0 = AshenHighlands`, `1 = SunkenMire`, `2 = ObsidianCatacombs`).
 @derive(Copy, Eq, Show)
 pub enum BiomeKind {
     /// Rolling dark-fantasy mountain valley with Watch-Camp, Gothic aqueduct arches & pine groves.
     AshenHighlands
     /// Flooded obsidian wetland with mirror water basins, glowing jade monoliths & swamp cypresses.
     SunkenMire
+    /// Deterministic 16×16 WFC subterranean vaulted obsidian dungeon with amber/violet braziers.
+    ObsidianCatacombs
 }
 
 pub fn BiomeKind.to_u32(b: BiomeKind) -> u32 {
     match b {
         .AshenHighlands => BIOME_ID_ASHEN_HIGHLANDS
         .SunkenMire => BIOME_ID_SUNKEN_MIRE
+        .ObsidianCatacombs => BIOME_ID_OBSIDIAN_CATACOMBS
     }
 }
 
 pub fn BiomeKind.from_u32(id: u32) -> BiomeKind {
-    if id == BIOME_ID_SUNKEN_MIRE { .SunkenMire } else { .AshenHighlands }
+    if id == BIOME_ID_SUNKEN_MIRE { .SunkenMire }
+    else if id == BIOME_ID_OBSIDIAN_CATACOMBS { .ObsidianCatacombs }
+    else { .AshenHighlands }
 }
 
 pub fn BiomeKind.name(b: BiomeKind) -> str {
     match b {
         .AshenHighlands => "ashen_highlands"
         .SunkenMire => "sunken_mire"
+        .ObsidianCatacombs => "obsidian_catacombs"
     }
 }
 
@@ -74,6 +81,7 @@ pub fn BiomeKind.display_name(b: BiomeKind) -> str {
     match b {
         .AshenHighlands => "Ashen Highlands"
         .SunkenMire => "Sunken Obsidian Mire"
+        .ObsidianCatacombs => "Obsidian Catacombs"
     }
 }
 
@@ -83,6 +91,8 @@ pub fn BiomeKind.from_name(s: str) -> Option<BiomeKind> {
         .Some(.AshenHighlands)
     } else if t == "sunken_mire" || t == "mire" || t == "sunken" || t == "wetland" || t == "1" {
         .Some(.SunkenMire)
+    } else if t == "obsidian_catacombs" || t == "catacombs" || t == "dungeon" || t == "obsidian" || t == "2" {
+        .Some(.ObsidianCatacombs)
     } else {
         .None
     }
@@ -92,6 +102,7 @@ pub fn BiomeKind.default_weather(b: BiomeKind) -> WeatherPreset {
     match b {
         .AshenHighlands => .StormDusk
         .SunkenMire => .OvercastRain
+        .ObsidianCatacombs => .StormDusk
     }
 }
 
@@ -99,6 +110,7 @@ pub fn BiomeKind.default_arena_half_m(b: BiomeKind) -> f32 {
     match b {
         .AshenHighlands => pora_math.PLAYABLE_BASIN_HALF_M
         .SunkenMire => pora_math.PLAYABLE_BASIN_HALF_M
+        .ObsidianCatacombs => pora_math.PLAYABLE_BASIN_HALF_M
     }
 }
 
@@ -522,7 +534,26 @@ pub fn PrefabPlacement.resolved_light(p: PrefabPlacement) -> (f32, f32, f32, f32
     p.kind.default_light()
 }
 
-/// Declarative LevelSpec v1 in-memory IR shared by `level_loader.blood` (WS-7B) and MCP tools (WS-7C).
+/// Enemies every built-in location starts with when a level does not say (`initial_enemies` is `.None`).
+pub const LOCATION_ENEMY_COUNT: u32 = 35u32
+/// Most enemies one fight can hold, roaming and placed together.
+pub const LEVEL_ENEMY_CAP: u32 = 48u32
+pub const MAX_LEVEL_LIGHTS: u64 = 64u64
+
+/// A point light that belongs to no prop. `y` is metres above the ground below it.
+@derive(Copy, Eq, Show)
+pub struct LevelLight {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub intensity: f32
+    pub radius: f32
+}
+
+/// A level as data: what `pora_load_level` reads, the tools edit and `ArenaGame.start_level` turns into a running game.
 pub struct LevelSpec {
     pub version: u32
     pub name: str
@@ -532,8 +563,18 @@ pub struct LevelSpec {
     pub arena_half_m: f32
     pub hero_spawn_x: f32
     pub hero_spawn_z: f32
-    pub initial_enemies: u32
+    pub initial_enemies: Option<u32>
     pub placements: Vec<PrefabPlacement>
+    pub lights: Vec<LevelLight>
+}
+
+/// Roaming plus placed enemies this level starts with.
+pub fn LevelSpec.enemy_count(s: LevelSpec) -> u32 {
+    let n = s.initial_enemies ?? LOCATION_ENEMY_COUNT
+    for i in 0..s.placements.len() {
+        if s.placements[i].kind.is_enemy() { n += 1u32 }
+    }
+    n
 }
 
 pub fn LevelSpec.default_for_biome(biome: BiomeKind, seed: u64) -> LevelSpec {
@@ -544,10 +585,11 @@ pub fn LevelSpec.default_for_biome(biome: BiomeKind, seed: u64) -> LevelSpec {
         weather: biome.default_weather(),
         seed,
         arena_half_m: biome.default_arena_half_m(),
-        hero_spawn_x: 0.0f32,
-        hero_spawn_z: 5.4f32,
-        initial_enemies: 260u32,
+        hero_spawn_x: -2.5f32,
+        hero_spawn_z: 3.5f32,
+        initial_enemies: .None,
         placements: Vec.new(),
+        lights: Vec.new(),
     }
 }
 
@@ -727,16 +769,21 @@ test "Phase 7.0 level_api ABI sizes, BiomeKind, PrefabKind, and LevelSummary rou
     assert std.mem.size_of<LevelSpawnResult>() <= 64u64
     assert std.mem.size_of<LevelSummary>() <= 64u64
 
-    // 2. BiomeKind numeric & string round-trips
+    // 2. BiomeKind numeric & string round-trips (0..2)
+    assert BIOME_COUNT == 3u32
     assert BiomeKind.AshenHighlands.to_u32() == 0u32
     assert BiomeKind.SunkenMire.to_u32() == 1u32
+    assert BiomeKind.ObsidianCatacombs.to_u32() == 2u32
     assert BiomeKind.from_u32(0u32) == .AshenHighlands
     assert BiomeKind.from_u32(1u32) == .SunkenMire
+    assert BiomeKind.from_u32(2u32) == .ObsidianCatacombs
     assert BiomeKind.from_name("ashen_highlands") == .Some(.AshenHighlands)
     assert BiomeKind.from_name("sunken_mire") == .Some(.SunkenMire)
+    assert BiomeKind.from_name("obsidian_catacombs") == .Some(.ObsidianCatacombs)
     assert BiomeKind.from_name("invalid_biome") == .None
     assert BiomeKind.AshenHighlands.name() == "ashen_highlands"
     assert BiomeKind.SunkenMire.name() == "sunken_mire"
+    assert BiomeKind.ObsidianCatacombs.name() == "obsidian_catacombs"
 
     // 3. All 11 PrefabKind variants round-trip cleanly via u32 & name with valid scales/meshes
     for i in 0..PREFAB_KIND_COUNT {

@@ -1,0 +1,31 @@
+namespace pora_hot_tick.tests
+
+/// The hot module must play exactly like the built-in simulation: same input, same state.
+test "hot step applies attack, aim, skills and commands like the built-in step" {
+    let direct = pora_game_survivors.ArenaGame.new_sim_only(2026u64)
+    let hot_box = std.hot.box_new<pora_game_survivors.ArenaGame>(pora_game_survivors.ArenaGame.new_sim_only(2026u64))
+    let idle = pora_game_survivors.ArenaGame.new_sim_only(2026u64)
+    let dt = 1.0f32 / 60.0f32
+    for t in 0..90u32 {
+        let inp = pora_game_survivors.PlayerInput {
+            move_x: 0.4f32,
+            move_z: -0.6f32,
+            dash: t == 40u32,
+            aim_yaw: 0.9f32,
+            aim_dist: 7.5f32,
+            buttons: if t < 30u32 { 1u16 } else if t < 60u32 { 2u16 } else { 16u16 },
+            rpg_cmd_op: if t == 10u32 { 7u8 } else { 0u8 },
+            rpg_cmd_arg: if t == 10u32 { 2u8 } else { 0u8 },
+        }
+        direct.step(dt, inp)
+        idle.step(dt, pora_game_survivors.PlayerInput { move_x: inp.move_x, move_z: inp.move_z, dash: inp.dash })
+        let ticks = pora_hot_tick.pora_hot_step(
+            hot_box, dt, inp.move_x, inp.move_z, if inp.dash { 1u32 } else { 0u32 },
+            inp.aim_yaw, inp.aim_dist, inp.buttons.to_u32(), inp.rpg_cmd_op.to_u32(), inp.rpg_cmd_arg.to_u32(),
+        )
+        assert ticks == direct.tick
+    }
+    let .Some(hot) = std.hot.try_box_take<pora_game_survivors.ArenaGame>(hot_box) else { assert false; return }
+    assert hot.arpg.checksum_u64() == direct.arpg.checksum_u64()
+    assert hot.arpg.checksum_u64() != idle.arpg.checksum_u64()
+}

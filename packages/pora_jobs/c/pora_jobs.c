@@ -1112,6 +1112,9 @@ static inline float det_sin(float x) {
 
 #define BIOME_ASHEN_HIGHLANDS          0u
 #define BIOME_SUNKEN_MIRE              1u
+#define BIOME_OBSIDIAN_CATACOMBS       2u
+#define W10_DEFAULT_WORLD_SEED         2026ULL
+#define WFC_CELL_SIZE_M                32.0f
 
 #define DET_TAU                        6.2831854820251465f
 
@@ -1671,58 +1674,171 @@ static inline float tf_lerp(float a, float b, float t) {
     return (float)((double)a * (1.0 - (double)t) + (double)b * (double)t);
 }
 
-static float det_terrain_height(uint32_t biome_id, float x_in, float z_in) {
+static inline uint32_t tf_seed_delta_u32(uint64_t world_seed) {
+    if (world_seed == W10_DEFAULT_WORLD_SEED || world_seed == 0ULL) {
+        return 0u;
+    }
+    uint32_t lo = (uint32_t)(world_seed & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)((world_seed >> 32u) & 0xFFFFFFFFULL);
+    uint32_t h = lo ^ (hi * 2246822519u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return h ^ (h >> 16u);
+}
+
+static inline float tf_seed_ofs_f32(uint64_t world_seed, float mult) {
+    uint32_t sd = tf_seed_delta_u32(world_seed);
+    return sd == 0u ? 0.0f : ((float)(sd & 0x0FFFu) - 2048.0f) * mult;
+}
+
+static inline uint64_t tf_wfc_mix64(uint64_t x_in) {
+    uint64_t x = x_in + 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31u);
+}
+
+static inline void tf_wfc_anchor_coords(
+    uint64_t world_seed,
+    uint32_t *out_sx, uint32_t *out_sz,
+    uint32_t *out_bx, uint32_t *out_bz,
+    uint32_t *out_wx, uint32_t *out_wz
+) {
+    uint64_t h0 = tf_wfc_mix64(world_seed ^ 0xCA7AC00B00000001ULL);
+    uint64_t h1 = tf_wfc_mix64(h0);
+    uint32_t spawn_gx = 8u;
+    uint32_t spawn_gz = 8u;
+    int32_t boss_dx = -2;
+    switch (h0 & 3ULL) {
+        case 0ULL: boss_dx = 1; break;
+        case 1ULL: boss_dx = -1; break;
+        case 2ULL: boss_dx = 2; break;
+        default:   boss_dx = -2; break;
+    }
+    int32_t boss_dz = -1;
+    switch ((h0 >> 4u) & 3ULL) {
+        case 0ULL: boss_dz = -1; break;
+        case 1ULL: boss_dz = -2; break;
+        case 2ULL: boss_dz = 1; break;
+        default:   boss_dz = -1; break;
+    }
+    uint32_t boss_gx = (uint32_t)((int32_t)spawn_gx + boss_dx);
+    uint32_t boss_gz = (uint32_t)((int32_t)spawn_gz + boss_dz);
+    int32_t wing_dx = boss_dx > 0 ? (-2 - (int32_t)(h1 & 1ULL)) : (2 + (int32_t)(h1 & 1ULL));
+    int32_t wing_dz = boss_dz < 0 ? (2 + (int32_t)((h1 >> 2u) & 1ULL)) : (-2 - (int32_t)((h1 >> 2u) & 1ULL));
+    int32_t wgx = (int32_t)spawn_gx + wing_dx;
+    int32_t wgz = (int32_t)spawn_gz + wing_dz;
+    if (wgx < 2) wgx = 2;
+    if (wgx > 13) wgx = 13;
+    if (wgz < 2) wgz = 2;
+    if (wgz > 13) wgz = 13;
+    *out_sx = spawn_gx; *out_sz = spawn_gz;
+    *out_bx = boss_gx;  *out_bz = boss_gz;
+    *out_wx = (uint32_t)wgx; *out_wz = (uint32_t)wgz;
+}
+
+static inline void tf_wfc_cell_center_xz(uint32_t gx, uint32_t gz, float *out_x, float *out_z) {
+    *out_x = (float)((int32_t)gx - 8) * WFC_CELL_SIZE_M;
+    *out_z = (float)((int32_t)gz - 8) * WFC_CELL_SIZE_M;
+}
+
+static float tf_catacombs_seg_dist(float px, float pz, float ax, float az, float bx, float bz) {
+    float vx = bx - ax;
+    float vz = bz - az;
+    float len2 = vx * vx + vz * vz;
+    float t = len2 > 1.0e-5f ? det_clamp(((px - ax) * vx + (pz - az) * vz) / len2, 0.0f, 1.0f) : 0.0f;
+    float dx = px - (ax + vx * t);
+    float dz = pz - (az + vz * t);
+    return sqrtf(dx * dx + dz * dz);
+}
+
+static float det_terrain_height_seeded(uint32_t biome_id, uint64_t world_seed, float x_in, float z_in) {
     if (!isfinite(x_in) || !isfinite(z_in)) return 0.0f;
     float x = det_clamp(x_in, -100000.0f, 100000.0f);
     float z = det_clamp(z_in, -100000.0f, 100000.0f);
     float r = sqrtf(x * x + z * z);
+    uint32_t sd = tf_seed_delta_u32(world_seed);
+    float ox = sd == 0u ? 0.0f : tf_seed_ofs_f32(world_seed, 0.045f);
+    float oz = sd == 0u ? 0.0f : tf_seed_ofs_f32(world_seed ^ 0x55AA33CCULL, 0.045f);
+
+    if (biome_id == BIOME_OBSIDIAN_CATACOMBS) {
+        uint32_t sx = 0u, sz = 0u, bx = 0u, bz = 0u, wx = 0u, wz = 0u;
+        tf_wfc_anchor_coords(world_seed, &sx, &sz, &bx, &bz, &wx, &wz);
+        float scx = 0.0f, scz = 0.0f, bcx = 0.0f, bcz = 0.0f, wcx = 0.0f, wcz = 0.0f;
+        tf_wfc_cell_center_xz(sx, sz, &scx, &scz);
+        tf_wfc_cell_center_xz(bx, bz, &bcx, &bcz);
+        tf_wfc_cell_center_xz(wx, wz, &wcx, &wcz);
+
+        float ds = sqrtf((x - scx) * (x - scx) + (z - scz) * (z - scz));
+        float db = sqrtf((x - bcx) * (x - bcx) + (z - bcz) * (z - bcz));
+        float dw = sqrtf((x - wcx) * (x - wcx) + (z - wcz) * (z - wcz));
+        float dc_sw = tf_catacombs_seg_dist(x, z, scx, scz, wcx, wcz);
+        float dc_wb = tf_catacombs_seg_dist(x, z, wcx, wcz, bcx, bcz);
+        float dc_sb = tf_catacombs_seg_dist(x, z, scx, scz, bcx, bcz);
+
+        float room_spawn = 1.0f - tf_smoothstep_asc(14.0f, 23.0f, ds);
+        float room_boss = 1.0f - tf_smoothstep_asc(16.0f, 25.0f, db);
+        float room_wing = 1.0f - tf_smoothstep_asc(12.0f, 21.0f, dw);
+        float path_k = 1.0f - tf_smoothstep_asc(7.5f, 14.5f, det_min(dc_sw, det_min(dc_wb, dc_sb)));
+        float open_k = det_clamp(det_max(det_max(room_spawn, room_boss), det_max(room_wing, path_k)), 0.0f, 1.0f);
+
+        float pool_n = tf_fbm4(x * 0.055f + ox, z * 0.055f + oz, 2089u ^ sd);
+        float moat_ring = 1.0f - tf_smoothstep_asc(2.5f, 7.5f, fabsf(ds - (17.5f + pool_n * 5.5f)));
+        float moat = moat_ring * tf_smoothstep_asc(-0.20f, 0.35f, -pool_n);
+        float carved_floor = 0.25f + tf_fbm4(x * 0.04f + ox, z * 0.04f + oz, 2003u ^ sd) * 0.24f - moat * 0.85f;
+        float basalt_wall = 9.5f + tf_ridged3(x * 0.015f + ox * 0.2f, z * 0.015f + oz * 0.2f, 2333u ^ sd) * 14.0f;
+        float outer_k = tf_smoothstep_asc(180.0f, 265.0f, r);
+        float h_cat = tf_lerp(basalt_wall, carved_floor, open_k);
+        float camp_k = 1.0f - tf_smoothstep_asc(5.5f, 10.5f, r);
+        float h_camp = tf_lerp(h_cat, 0.30f, camp_k);
+        return h_camp + outer_k * 18.0f;
+    }
 
     if (biome_id == BIOME_SUNKEN_MIRE) {
-        float macro_h = tf_fbm4(x * 0.0115f, z * 0.0115f, 701u) * 3.10f;
-        float hummock = tf_fbm4(x * 0.036f + 4.2f, z * 0.036f - 2.7f, 919u) * 1.15f;
-        float micro = tf_value_noise_2d(x * 0.14f, z * 0.14f, 1201u) * 0.14f;
+        float macro_h = tf_fbm4(x * 0.0115f + ox, z * 0.0115f + oz, 701u ^ sd) * 3.10f;
+        float hummock = tf_fbm4(x * 0.036f + 4.2f + ox, z * 0.036f - 2.7f + oz, 919u ^ sd) * 1.15f;
+        float micro = tf_value_noise_2d(x * 0.14f, z * 0.14f, 1201u ^ sd) * 0.14f;
         float base_h = 0.05f + macro_h + hummock + micro;
 
-        float causeway = tf_mire_causeway_mask(x, z);
+        float causeway = tf_mire_causeway_mask(x + ox * 4.0f, z + oz * 4.0f);
         float h_walk = base_h + causeway * (0.95f - det_min(base_h, 0.95f)) * 0.72f;
 
         float spawn_k = 1.0f - tf_smoothstep_asc(8.0f, 22.0f, r);
         float h_spawn = tf_lerp(h_walk, 0.92f + micro * 0.45f, spawn_k);
 
         float rim_k = tf_smoothstep_asc(196.0f, 280.0f, r);
-        float rim_h = rim_k * (16.5f + tf_ridged3(x * 0.0085f, z * 0.0085f, 1453u) * 18.0f);
+        float rim_h = rim_k * (16.5f + tf_ridged3(x * 0.0085f, z * 0.0085f, 1453u ^ sd) * 18.0f);
         return h_spawn + rim_h;
     }
 
-    float hills = tf_fbm4(x * 0.0095f, z * 0.0095f, 103u) * 6.80f;
-    float ridges = tf_ridged3(x * 0.017f + 2.1f, z * 0.017f - 3.4f, 311u) * 3.40f;
-    float detail = tf_fbm4(x * 0.052f, z * 0.052f, 521u) * 0.65f;
+    float hills = tf_fbm4(x * 0.0095f + ox, z * 0.0095f + oz, 103u ^ sd) * 6.80f;
+    float ridges = tf_ridged3(x * 0.017f + 2.1f + ox, z * 0.017f - 3.4f + oz, 311u ^ sd) * 3.40f;
+    float detail = tf_fbm4(x * 0.052f, z * 0.052f, 521u ^ sd) * 0.65f;
     float valley_bowl = tf_smoothstep_asc(20.0f, 210.0f, r) * 3.20f;
     float h0 = 1.65f + hills + ridges + detail + valley_bowl;
 
-    float trail = tf_highlands_trail_mask(x, z);
+    float trail = tf_highlands_trail_mask(x + ox * 5.0f, z + oz * 5.0f);
     float h_trail = tf_lerp(h0, 1.85f + hills * 0.48f + detail * 0.25f, trail * 0.62f);
 
-    float stream = tf_highlands_stream_mask(x, z);
+    float stream = tf_highlands_stream_mask(x + ox * 6.0f, z + oz * 6.0f);
     float h_stream = tf_lerp(h_trail, -2.15f + detail * 0.18f, stream * 0.88f);
 
     float camp_k = 1.0f - tf_smoothstep_asc(10.0f, 26.0f, r);
     float h_camp = tf_lerp(h_stream, 1.55f + detail * 0.18f, camp_k);
 
     float outer_k = tf_smoothstep_asc(192.0f, 284.0f, r);
-    float outer_h = outer_k * (22.0f + tf_ridged3(x * 0.0075f, z * 0.0075f, 643u) * 24.0f);
+    float outer_h = outer_k * (22.0f + tf_ridged3(x * 0.0075f, z * 0.0075f, 643u ^ sd) * 24.0f);
     return h_camp + outer_h;
 }
 
-static DetVec3 det_terrain_normal(uint32_t biome_id, float x_in, float z_in) {
+static DetVec3 det_terrain_normal_seeded(uint32_t biome_id, uint64_t world_seed, float x_in, float z_in) {
     if (!isfinite(x_in) || !isfinite(z_in)) return v3_new(0.0f, 1.0f, 0.0f);
     float x = det_clamp(x_in, -100000.0f, 100000.0f);
     float z = det_clamp(z_in, -100000.0f, 100000.0f);
     const float eps = 0.15f;
-    float hx0 = det_terrain_height(biome_id, x - eps, z);
-    float hx1 = det_terrain_height(biome_id, x + eps, z);
-    float hz0 = det_terrain_height(biome_id, x, z - eps);
-    float hz1 = det_terrain_height(biome_id, x, z + eps);
+    float hx0 = det_terrain_height_seeded(biome_id, world_seed, x - eps, z);
+    float hx1 = det_terrain_height_seeded(biome_id, world_seed, x + eps, z);
+    float hz0 = det_terrain_height_seeded(biome_id, world_seed, x, z - eps);
+    float hz1 = det_terrain_height_seeded(biome_id, world_seed, x, z + eps);
     float dx = (hx1 - hx0) / (2.0f * eps);
     float dz = (hz1 - hz0) / (2.0f * eps);
     DetVec3 n = v3_norm_or_zero(v3_new(-dx, 1.0f, -dz));
@@ -1761,12 +1877,12 @@ static inline uint32_t det_best_frame_for_action_time(
     if (tag >= ACTION_TAG_COMBO_1 && tag <= ACTION_TAG_HEAVY_RMB) {
         uint32_t wk = weapon_kind & 3u;
         uint32_t w_start = start + wk * 7u;
-        uint32_t idx = (uint32_t)(det_clamp(action_time / 0.42f, 0.0f, 0.999f) * 7.0f);
+        uint32_t idx = (uint32_t)(det_clamp(action_time, 0.0f, 0.999f) * 7.0f);
         if (idx > 6u) idx = 6u;
         return w_start + idx;
     }
     if (cnt == 0u) return 0u;
-    uint32_t idx = (uint32_t)(det_clamp(action_time / 0.55f, 0.0f, 0.999f) * (float)cnt);
+    uint32_t idx = (uint32_t)(det_clamp(action_time, 0.0f, 0.999f) * (float)cnt);
     if (idx >= cnt) idx = cnt - 1u;
     return start + idx;
 }
@@ -1830,21 +1946,23 @@ static void det_eval_enemy_procedural_pose(
 
     uint32_t tag = inp.action_tag;
     if (tag == ACTION_TAG_COMBO_1 || tag == ACTION_TAG_COMBO_2 || tag == ACTION_TAG_COMBO_3 || tag == ACTION_TAG_HEAVY_RMB) {
-        float u = det_clamp(t * 1.8f, 0.0f, 1.0f);
+        float u = det_clamp(t, 0.0f, 1.0f);
         float sw = 0.0f, cw = 1.0f;
         det_sin_cos(u * DET_PI, &sw, &cw);
-        float slam = u < 0.45f ? (u / 0.45f) : (1.0f - ((u - 0.45f) / 0.55f) * 1.85f);
+        float slam = u < 0.45f ? (u / 0.45f)
+            : (u < 0.70f ? (1.0f - ((u - 0.45f) / 0.25f) * 1.85f)
+                         : (-0.85f + ((u - 0.70f) / 0.30f) * 0.85f));
         pose->local[W9_EJOINT_SPINE].rot = q_from_euler_xyz(-0.32f * slam, 0.18f * sw, 0.0f);
         pose->local[W9_EJOINT_L_UPPER_ARM].rot = q_from_euler_xyz(1.35f * slam, 0.0f, -0.25f);
         pose->local[W9_EJOINT_R_UPPER_ARM].rot = q_from_euler_xyz(1.35f * slam, 0.0f, 0.25f);
         pose->local[W9_EJOINT_JAW_TAIL].rot = q_from_euler_xyz(-0.55f * det_max(0.0f, sw), 0.0f, 0.0f);
     } else if (tag == ACTION_TAG_HIT_FLINCH) {
         float fl = 0.0f, cf = 1.0f;
-        det_sin_cos(det_clamp(t * 3.5f, 0.0f, 1.0f) * DET_PI, &fl, &cf);
+        det_sin_cos(det_clamp(t, 0.0f, 1.0f) * DET_PI, &fl, &cf);
         pose->local[W9_EJOINT_SPINE].rot = q_from_euler_xyz(-0.38f * fl, 0.22f * fl, 0.10f * fl);
         pose->local[W9_EJOINT_HEAD].rot = q_from_euler_xyz(-0.28f * fl, -0.18f * fl, 0.0f);
     } else if (tag == ACTION_TAG_DEATH) {
-        float d = det_clamp(t * 1.4f, 0.0f, 1.0f);
+        float d = det_clamp(t, 0.0f, 1.0f);
         float fall = d * d;
         pose->local[W9_EJOINT_PELVIS].trans.y = det_lerp(sk->joints[0].rest_local_pos.y, 0.24f, fall);
         pose->local[W9_EJOINT_PELVIS].rot = q_from_euler_xyz(-1.42f * fall, 0.0f, 0.15f * fall);
@@ -2053,11 +2171,12 @@ static inline DetVec3 det_current_foot_model_pos(const DetSkeleton *sk, const De
     return dq_transform_point(pose->model_dq[sk->r_shin_joint], sk->r_shin_tip_local);
 }
 
-// Exact mirror of `pora_anim.solve_terrain_foot_ik` (`packages/pora_anim/terrain_ik.blood`)
-static void det_solve_terrain_foot_ik(
+// Exact mirror of `pora_anim.solve_terrain_foot_ik_seeded` (`packages/pora_anim/terrain_ik.blood`)
+static void det_solve_terrain_foot_ik_seeded(
     const DetSkeleton *sk,
     DetSkeletonPose *pose,
     uint32_t biome_id,
+    uint64_t world_seed,
     float world_x,
     float world_z,
     float yaw,
@@ -2065,7 +2184,7 @@ static void det_solve_terrain_foot_ik(
     float speed,
     float stride_phase
 ) {
-    float world_y = det_terrain_height(biome_id, world_x, world_z);
+    float world_y = det_terrain_height_seeded(biome_id, world_seed, world_x, world_z);
 
     // 1. Upper-body twist toward cursor `aim_yaw` (clamped ±0.95 rad)
     float aim_delta = det_clamp(det_wrap_angle_pi(aim_yaw - yaw), -0.95f, 0.95f);
@@ -2092,10 +2211,10 @@ static void det_solve_terrain_foot_ik(
     det_local_to_world_xz(l_fk, world_x, world_z, yaw, &lwx, &lwz);
     det_local_to_world_xz(r_fk, world_x, world_z, yaw, &rwx, &rwz);
 
-    float h_l = det_terrain_height(biome_id, lwx, lwz);
-    float h_r = det_terrain_height(biome_id, rwx, rwz);
-    DetVec3 n_l_world = det_terrain_normal(biome_id, lwx, lwz);
-    DetVec3 n_r_world = det_terrain_normal(biome_id, rwx, rwz);
+    float h_l = det_terrain_height_seeded(biome_id, world_seed, lwx, lwz);
+    float h_r = det_terrain_height_seeded(biome_id, world_seed, rwx, rwz);
+    DetVec3 n_l_world = det_terrain_normal_seeded(biome_id, world_seed, lwx, lwz);
+    DetVec3 n_r_world = det_terrain_normal_seeded(biome_id, world_seed, rwx, rwz);
     DetVec3 n_l_local = det_world_dir_to_local(n_l_world, yaw);
     DetVec3 n_r_local = det_world_dir_to_local(n_r_world, yaw);
 
@@ -2152,6 +2271,7 @@ typedef struct {
     const uint32_t *hero_tag_start;
     const uint32_t *hero_tag_count;
     int has_hero_db;
+    uint64_t world_seed;
     PoraBoneMatGpu *out_bones;
     size_t out_bone_cap;
     DetSkeleton skels[W9_ARCHETYPE_COUNT];
@@ -2195,10 +2315,11 @@ static void kernel_eval_actor_poses_and_ik(uint32_t start, uint32_t end, uint32_
         int enable_ik = (inp.flags & ANIM_FLAG_FOOT_IK) != 0u;
         int norm_mesh = (inp.flags & ANIM_FLAG_NORMALIZED_MESH) != 0u;
         if (enable_ik) {
-            det_solve_terrain_foot_ik(
+            det_solve_terrain_foot_ik_seeded(
                 sk,
                 &pose_buf,
                 inp.biome_id,
+                ctx->world_seed,
                 inp.world_x,
                 inp.world_z,
                 inp.world_yaw,
@@ -2219,7 +2340,7 @@ static void kernel_eval_actor_poses_and_ik(uint32_t start, uint32_t end, uint32_
     }
 }
 
-uint32_t pora_jobs_parallel_eval_actor_poses_and_ik(
+uint32_t pora_jobs_parallel_eval_actor_poses_and_ik_seeded(
     uint64_t pool_handle,
     const PoraW9ActorAnimInput *inputs,
     size_t input_count,
@@ -2229,6 +2350,7 @@ uint32_t pora_jobs_parallel_eval_actor_poses_and_ik(
     size_t hero_tag_start_len,
     const uint32_t *hero_tag_count,
     size_t hero_tag_count_len,
+    uint64_t world_seed,
     PoraBoneMatGpu *out_bones,
     size_t out_bone_count,
     uint32_t grain_size,
@@ -2250,6 +2372,7 @@ uint32_t pora_jobs_parallel_eval_actor_poses_and_ik(
     ctx.hero_tag_start = hero_tag_start;
     ctx.hero_tag_count = hero_tag_count;
     ctx.has_hero_db = has_hero_db;
+    ctx.world_seed = world_seed;
     ctx.out_bones = out_bones;
     ctx.out_bone_cap = out_bone_count;
     det_build_all_skeletons(ctx.skels);
@@ -2291,6 +2414,32 @@ uint32_t pora_jobs_parallel_eval_actor_poses_and_ik(
     if (out_stats) *out_stats = pool->last_stats;
     pora_sync_unlock(&pool->dispatch_lock);
     return evaluated;
+}
+
+uint32_t pora_jobs_parallel_eval_actor_poses_and_ik(
+    uint64_t pool_handle,
+    const PoraW9ActorAnimInput *inputs,
+    size_t input_count,
+    const float *hero_db_poses,
+    size_t hero_db_poses_len,
+    const uint32_t *hero_tag_start,
+    size_t hero_tag_start_len,
+    const uint32_t *hero_tag_count,
+    size_t hero_tag_count_len,
+    PoraBoneMatGpu *out_bones,
+    size_t out_bone_count,
+    uint32_t grain_size,
+    PoraJobDispatchStats *out_stats
+) {
+    return pora_jobs_parallel_eval_actor_poses_and_ik_seeded(
+        pool_handle, inputs, input_count,
+        hero_db_poses, hero_db_poses_len,
+        hero_tag_start, hero_tag_start_len,
+        hero_tag_count, hero_tag_count_len,
+        W10_DEFAULT_WORLD_SEED,
+        out_bones, out_bone_count,
+        grain_size, out_stats
+    );
 }
 
 // ============================================================================

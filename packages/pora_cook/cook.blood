@@ -1,0 +1,19 @@
+/// Wave 10 Offline Asset Cooker (`packages/pora_cook/`, CLI-ONLY — NEVER linked by `pora_web`!).
+/// 100% Pure Blood (`caps: []`). Isolates PNG/JPEG/KTX2/4K-PBR resampling & glTF -> `.ppak`
+/// cooking completely outside `web/pora_web.wasm`.
+namespace pora_cook
+
+pub const PORA_COOK_VERSION: u32 = 10u32
+
+@derive(Copy, Eq)
+pub struct CookedPbrStats {
+    pub src_width: u32
+    pub src_height: u32
+    pub tile_res: u32
+    pub nb_svt_bytes: u32
+    pub psnr_db_x100: u32
+}
+
+pub fn cook_version() -> u32 {
+    PORA_COOK_VERSION
+}

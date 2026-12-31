@@ -1,0 +1,172 @@
+/// `pora new`: writes a self-contained game project anywhere on disk, with its own copy of the engine packages.
+namespace pora_cli
+
+/// Everything a game needs, directly or not.
+const PROJECT_PACKAGES: [str; 12] = [
+    "pora_actor", "pora_args", "pora_audio", "pora_math", "pora_rhi", "pora_assets", "pora_ecs", "pora_game", "pora_game_native", "pora_game_web", "pora_mcp",
+    "pora_metal",
+]
+/// Small games to build on, then the finished ones in `examples/`
+const PROJECT_KINDS: [str; 5] = ["platformer", "fps", "action", "acorn-moon", "dead-orbit"]
+const PROJECT_STARTERS: u64 = 3u64
+const STARTERS_DIR: str = ".agents/skills/pora-engine/starters"
+
+/// Page files: name in the engine, name in the project
+const PROJECT_PAGE: [(str, str); 5] = [
+    ("game.html", "index.html"), ("pora_game.js", "pora_game.js"), ("pora_renderer.js", "pora_renderer.js"), ("fixed_step.js", "fixed_step.js"), ("pora_sound.js", "pora_sound.js"),
+]
+/// The shaders `web/pora_game.js` loads
+const PROJECT_WEB_SHADERS: [str; 8] = [
+    "mega_geometry.slang.wgsl", "vsm_shadow.slang.wgsl", "hiz_downsample.slang.wgsl", "arena_pbr.slang.wgsl",
+    "radiance_cascades_gi.slang.wgsl", "post_agx_bloom.slang.wgsl", "flat_layer.slang.wgsl", "scene_rich.slang.wgsl",
+]
+
+const PROJECT_AGENTS_MD: str = """
+# Game project
+
+Made with `pora new`. Read `.agents/skills/blood-language/SKILL.md` before writing code, then the game contract in
+`.agents/skills/pora-engine/SKILL.md`.
+
+- `game/`: the game. Rules are in `game.blood`; drawing and tests are there or beside it.
+- `web/`: the browser page. It works for any game, so it rarely needs a change.
+- `engine/`: this project's copy of the engine. Change it only when the game needs something it cannot do.
+
+```bash
+blood test game --guard
+blood build game.main --dev -o out/game
+./out/game check --script "D*60 Space A*30"
+./out/game render out/a.png --script "D*60"
+./out/game sound out/a.wav --script "D*60"
+./out/game play
+```
+
+An agent works best on the live game through MCP (`.mcp.json` starts it with `./out/game mcp`, so build once first): play,
+look, listen, change the state, edit the code and call `game_reload` to go on where the game was. While it does, the user can
+watch and play the same game in a window: `./out/game live`.
+
+For the browser, then open http://localhost:8000/web/ :
+
+```bash
+blood build game --target wasm32-unknown-unknown --emit cdylib --release --opt 3 --lto full -o out/game.wasm
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+To publish the game, upload only `web/`, `out/game.wasm` and `out/shaders/*.wgsl`.
+
+Open the picture and look at it before saying that something works.
+"""
+
+priv fn is_engine_dir(dir: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists("$dir/$STARTERS_DIR")).ok() ?? false
+}
+
+/// The engine folder: the one this program was built in, else the working directory.
+priv fn find_engine_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.arg0_bytes() is .Some(b) {
+        let exe = (try b.to_str()).ok() ?? ""
+        if (try std.sys.Fs.resolve(exe)).ok() is .Some(real) {
+            let bin: Option<str> = try std.path.parent(real)
+            let root: Option<str> = try std.path.parent(bin ?? "")
+            if root is .Some(r) { if is_engine_dir(r) { return .Some(r.clone()) } }
+        }
+    }
+    if is_engine_dir(".") { .Some(".") } else { .None }
+}
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { pora_args.CliError } {
+    if (try std.sys.Fs.write(path, bytes)).is_err() { fail pora_args.CliError { message: "new: cannot write '$path'" } }
+}
+
+priv fn copy_file(source: str, dest: str) needs { std.sys.Fs } fails { pora_args.CliError } {
+    match move (try std.sys.Fs.read(source)) {
+        .Ok(b) => write_file(dest, b)?
+        .Err(_) => fail pora_args.CliError { message: "new: cannot read '$source'" }
+    }
+}
+
+/// Copies the files of `source` for which one of `endings` fits ("" fits all); returns how many.
+priv fn copy_tree(source: str, dest: str, endings: [str]) -> u64 needs { std.sys.Fs } fails { pora_args.CliError } {
+    let entries = match move (try std.sys.Fs.list(source)) {
+        .Ok(e) => move e
+        .Err(_) => fail pora_args.CliError { message: "new: cannot read '$source'" }
+    }
+    if (try std.sys.Fs.make_dir_all(dest)).is_err() { fail pora_args.CliError { message: "new: cannot create '$dest'" } }
+    let copied: u64 = 0u64
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if entries[i].kind is .Dir {
+            copied += copy_tree("$source/$name", "$dest/$name", endings)?
+            continue
+        }
+        let wanted = false
+        for k in 0..endings.len() { if name.ends_with(endings[k]) { wanted = true } }
+        if !wanted { continue }
+        copy_file("$source/$name", "$dest/$name")?
+        copied += 1u64
+    }
+    copied
+}
+
+priv fn copy_starter(engine: str, kind: str, dest: str) needs { std.sys.Fs } fails { pora_args.CliError } {
+    let own = "pora_$kind"
+    if (try std.sys.Fs.make_dir_all(dest)).is_err() { fail pora_args.CliError { message: "new: cannot create '$dest'" } }
+    let folder = "$engine/$STARTERS_DIR/$kind"
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let files = found ?? Vec.new<std.sys.DirEntry>()
+    if files.is_empty() { fail pora_args.CliError { message: "new: cannot read '$folder'" } }
+    for i in 0..files.len() {
+        let name = files[i].name.clone()
+        if !name.ends_with(".blood") { continue }
+        let text: Option<str> = try std.sys.Fs.read_text("$folder/$name")
+        match text {
+            .Some(t) => write_file("$dest/$name", std.bytes.of_str(t.replace(own, "game")))?
+            .None => fail pora_args.CliError { message: "new: cannot read '$folder/$name'" }
+        }
+    }
+}
+
+/// `pora new DIR [--kind platformer|fps|action|acorn-moon|dead-orbit]`
+pub fn cmd_new(args: [str]) -> str needs { std.sys.Fs, std.sys.Env } fails { pora_args.CliError } {
+    let c = pora_args.parse_cli_args("new", args, ["--kind"], 1u64)?
+    let .Some(dir) = c.arg(0u64, "DIR") else { fail pora_args.CliError { message: "new: which folder? Example: pora new ../my_game --kind platformer" } }
+    let kind = c.opt("--kind", "--kind") ?? "platformer"
+    let at = PROJECT_KINDS.len()
+    for i in 0..PROJECT_KINDS.len() { if PROJECT_KINDS[i] == kind { at = i } }
+    if at == PROJECT_KINDS.len() { fail pora_args.CliError { message: "new: ${pora_args.unknown_token_text("kind", kind, PROJECT_KINDS)}" } }
+
+    let there: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let taken = match there { .Some(e) => e.len() > 0u64, .None => (try std.sys.Fs.exists(dir)).ok() ?? false }
+    if taken { fail pora_args.CliError { message: "new: '$dir' already exists and is not an empty folder; nothing was changed" } }
+    let .Some(engine) = find_engine_dir() else { fail pora_args.CliError { message: "new: engine folder not found; run this from the Pora Engine folder" } }
+    let shaders = "$engine/out/shaders"
+    if !((try std.sys.Fs.exists("$shaders/arena_pbr.slang.metal")).ok() ?? false) {
+        fail pora_args.CliError { message: "new: shaders are not built; run scripts/compile_shaders.sh in the engine folder first" }
+    }
+
+    let files: u64 = 0u64
+    for i in 0..PROJECT_PACKAGES.len() {
+        files += copy_tree("$engine/packages/${PROJECT_PACKAGES[i]}", "$dir/engine/${PROJECT_PACKAGES[i]}", [""])?
+    }
+    files += copy_tree(shaders, "$dir/out/shaders", [".slang.metal"])?
+    if (try std.sys.Fs.make_dir_all("$dir/web")).is_err() { fail pora_args.CliError { message: "new: cannot create '$dir/web'" } }
+    for i in 0..PROJECT_PAGE.len() {
+        let (source, name) = PROJECT_PAGE[i]
+        copy_file("$engine/web/$source", "$dir/web/$name")?
+    }
+    for i in 0..PROJECT_WEB_SHADERS.len() {
+        copy_file("$shaders/${PROJECT_WEB_SHADERS[i]}", "$dir/out/shaders/${PROJECT_WEB_SHADERS[i]}")?
+    }
+    files += copy_tree("$engine/.agents/skills/blood-language", "$dir/.agents/skills/blood-language", [""])?
+    files += copy_tree("$engine/.agents/skills/pora-engine", "$dir/.agents/skills/pora-engine", ["SKILL.md"])?
+    if at < PROJECT_STARTERS { copy_starter(engine, kind, "$dir/game")? } else { let _ = copy_tree("$engine/examples/$kind", "$dir/game", [""])? }
+    for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
+        copy_file("$engine/$name", "$dir/engine/$name")?
+    }
+    copy_file("$engine/package.lock", "$dir/package.lock")?
+    write_file("$dir/workspace.blood", std.bytes.of_str("Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"game\", \"engine/*\"]\n}\n"))?
+    write_file("$dir/AGENTS.md", std.bytes.of_str(PROJECT_AGENTS_MD))?
+    write_file("$dir/CLAUDE.md", std.bytes.of_str("Read and follow [`AGENTS.md`](AGENTS.md).\n"))?
+    write_file("$dir/.mcp.json", std.bytes.of_str("{\"mcpServers\":{\"game\":{\"command\":\"./out/game\",\"args\":[\"mcp\"]}}}\n"))?
+    write_file("$dir/.gitignore", std.bytes.of_str("out/*\n!out/shaders\n.blood/\n"))?
+    "{\"ok\":true,\"project\":\"${pora_args.json_escape(dir)}\",\"kind\":\"$kind\",\"engine_files\":$files,\"next\":[\"blood test game --guard\",\"blood build game.main --dev -o out/game\",\"./out/game render out/a.png --script \\\"D*60\\\"\"]}"
+}

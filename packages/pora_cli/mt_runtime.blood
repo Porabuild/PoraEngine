@@ -11,7 +11,7 @@
 namespace pora_cli
 
 pub struct MtArenaSession {
-    pub debris_scratch: Vec<pora_physics.DebrisChunkState>
+    pub no_debris: Vec<pora_physics.DebrisChunkState>
     pub foliage_scratch: Vec<pora_physics.FoliageTuftState>
     pub anim_inputs: Vec<pora_anim.W9ActorAnimInput>
     pub hero_cache: pora_jobs.HeroPoseCache
@@ -39,7 +39,7 @@ pub fn MtArenaSession.new(mm_db: pora_anim.MotionDatabase) -> MtArenaSession {
         center_radius: z4, half_extents_kind: z4,
     }
     MtArenaSession {
-        debris_scratch: Vec.filled<pora_physics.DebrisChunkState>(256u64, pora_physics.DebrisChunkState.inactive()),
+        no_debris: Vec.new<pora_physics.DebrisChunkState>(),
         foliage_scratch: Vec.with_capacity<pora_physics.FoliageTuftState>(256u64),
         anim_inputs: Vec.with_capacity<pora_anim.W9ActorAnimInput>(64u64),
         hero_cache: pora_jobs.HeroPoseCache.from_db(mm_db),
@@ -56,13 +56,7 @@ pub fn MtArenaSession.new(mm_db: pora_anim.MotionDatabase) -> MtArenaSession {
     }
 }
 
-priv fn ensure_mt_capacities(mut s: MtArenaSession, need_debris: u64, need_foliage: u64, need_actors: u64) {
-    if s.debris_scratch.len() < need_debris {
-        s.debris_scratch.reserve(need_debris - s.debris_scratch.len())
-        while s.debris_scratch.len() < need_debris {
-            s.debris_scratch.push(pora_physics.DebrisChunkState.inactive())
-        }
-    }
+priv fn ensure_mt_capacities(mut s: MtArenaSession, need_foliage: u64, need_actors: u64) {
     if s.foliage_scratch.len() < need_foliage {
         let zero_tuft = pora_physics.FoliageTuftState {
             base_x: 0.0f32, base_y: 0.0f32, base_z: 0.0f32,
@@ -95,7 +89,7 @@ priv fn ensure_mt_capacities(mut s: MtArenaSession, need_debris: u64, need_folia
 }
 
 /// Steps one `ArenaGame` tick using live multi-threaded `JobRuntime.parallel_step_destruction_and_foliage`
-/// for fractured debris chunks & wind-animated foliage tufts (100% bit-exact vs serial WASM32!).
+/// for wind-animated foliage tufts. Debris runs in the shared serial step, exactly as in the browser.
 pub fn MtArenaSession.step_mt(
     mut s: MtArenaSession,
     rt: pora_jobs.JobRuntime,
@@ -103,21 +97,18 @@ pub fn MtArenaSession.step_mt(
     dt: f32,
     input: pora_game_survivors.PlayerInput,
 ) needs { pora_jobs.NativeJobs } {
-    let (debris_p, foliage_p) = g.step_gameplay_for_mt(dt, input)
-    let nd = g.destruction.chunks.len()
+    let foliage_p = g.step_gameplay_for_mt(dt, input)
     let nf = g.foliage.tufts.len()
-    ensure_mt_capacities(mut s, nd, nf, 0u64)
+    ensure_mt_capacities(mut s, nf, 0u64)
 
-    let pd = g.destruction.pack_debris_states(mut s.debris_scratch.slice_mut(0u64, nd))
     let pf = g.foliage.pack_tuft_states(mut s.foliage_scratch.slice_mut(0u64, nf))
     let _ = rt.parallel_step_destruction_and_foliage(
-        mut s.debris_scratch.slice_mut(0u64, pd.to_u64()),
-        debris_p,
+        mut s.no_debris.slice_mut(0u64, 0u64),
+        pora_physics.DebrisStepParams.courtyard_default(dt),
         mut s.foliage_scratch.slice_mut(0u64, pf.to_u64()),
         foliage_p,
         16u32,
     )
-    g.destruction.unpack_debris_states(s.debris_scratch.view_of()[0u64..pd.to_u64()])
     g.foliage.unpack_tuft_states(s.foliage_scratch.view_of()[0u64..pf.to_u64()])
     s.last_metrics = rt.metrics()
 }
@@ -136,12 +127,13 @@ pub fn MtArenaSession.extract_frame_mt(
 ) needs { pora_jobs.NativeJobs } {
     let bone_count = g.pack_mt_actor_anim_inputs(mut s.anim_inputs)
     let n_actors = s.anim_inputs.len()
-    ensure_mt_capacities(mut s, 0u64, 0u64, n_actors)
+    ensure_mt_capacities(mut s, 0u64, n_actors)
 
-    // 1. Parallel Wave 9 DualQuat FK + Rolling-Terrain 2-Bone Foot-Locking IK + BoneMatGpu packing
-    let (_, anim_st) = rt.parallel_eval_actor_poses_and_ik(
+    // 1. Parallel Wave 10 DualQuat FK + Rolling-Terrain 2-Bone Foot-Locking IK + BoneMatGpu packing (seeded)
+    let (_, anim_st) = rt.parallel_eval_actor_poses_and_ik_seeded(
         s.anim_inputs.view_of(),
         s.hero_cache,
+        g.arpg.world_seed,
         mut g.bone_palettes.slice_mut(0u64, g.bone_palettes.len()),
         16u32,
     )
@@ -202,47 +194,6 @@ pub fn MtArenaSession.extract_frame_mt(
     s.last_metrics = rt.metrics()
 }
 
-/// Steps ONLY fractured masonry debris chunks via `JobRuntime.parallel_step_destruction_and_foliage`
-/// (used for cover detonation preview bursts with zero serial debris fallback).
-pub fn MtArenaSession.step_debris_only_mt(
-    mut s: MtArenaSession,
-    rt: pora_jobs.JobRuntime,
-    mut g: pora_game_survivors.ArenaGame,
-    dt: f32,
-) needs { pora_jobs.NativeJobs } {
-    let nd = g.destruction.chunks.len()
-    if nd == 0u64 { return }
-    ensure_mt_capacities(mut s, nd, 0u64, 0u64)
-    let pd = g.destruction.pack_debris_states(mut s.debris_scratch.slice_mut(0u64, nd))
-    let debris_p = pora_physics.DebrisStepParams {
-        gravity_y: g.destruction.gravity_y,
-        floor_y: g.destruction.floor_y,
-        arena_half: g.destruction.arena_half,
-        dt,
-        substeps: g.destruction.substeps,
-        lin_damp_rate: 0.35f32,
-        ang_damp_rate: 1.25f32,
-        flags: 0u32,
-    }
-    let zero_foliage_p = pora_physics.FoliageStepParams {
-        wind_dir_x: 1.0f32, wind_dir_z: 0.0f32,
-        wind_base_speed: 0.0f32, wind_gust_strength: 0.0f32,
-        wind_gust_freq: 0.0f32, wind_turbulence: 0.0f32,
-        time_s: 0.0f32, dt: 0.0f32,
-        trample_x: 0.0f32, trample_z: 0.0f32,
-        trample_radius: 0.0f32, trample_strength: 0.0f32,
-    }
-    let _ = rt.parallel_step_destruction_and_foliage(
-        mut s.debris_scratch.slice_mut(0u64, pd.to_u64()),
-        debris_p,
-        mut s.foliage_scratch.slice_mut(0u64, 0u64),
-        zero_foliage_p,
-        16u32,
-    )
-    g.destruction.unpack_debris_states(s.debris_scratch.view_of()[0u64..pd.to_u64()])
-    s.last_metrics = rt.metrics()
-}
-
 /// Multi-threaded counterpart of `apply_level_to_arena_game` for live native `SunkenMire` &
 /// custom `LevelSpec` renders, executing `JobRuntime` pose+IK + instance extraction LIVE!
 pub fn apply_level_to_arena_game_mt(
@@ -263,51 +214,22 @@ pub fn apply_level_to_arena_game_mt(
     let chunks_spawned = g.set_mutation(mut_cfg)
     if chunks_spawned > 0u32 {
         for _ in 0..18u64 {
-            s.step_debris_only_mt(rt, mut g, 1.0f32 / 60.0f32)
+            g.destruction.step(1.0f32 / 60.0f32)
             g.combat_vfx.step(1.0f32 / 60.0f32)
         }
     }
     s.extract_frame_mt(rt, mut g, width, height, mode)
 
-    let max_inst = pora_rhi.MAX_DRAW_INSTANCES.to_u64()
-    let max_lights = pora_rhi.MAX_POINT_LIGHTS.to_u64()
-    let wetness = mut_cfg.wetness
-    let bm = spec.biome.to_u32()
-    for i in 0..spec.placements.len() {
-        if g.instances.len() >= max_inst { break }
-        let p = spec.placements[i]
-        let sc = p.resolved_scale()
-        let mat = if p.has_flag(pora_scene.PREFAB_FLAG_MATERIAL_OVERRIDE) && p.material_override != pora_scene.PREFAB_MAT_DEFAULT {
-            p.resolved_material()
-        } else {
-            pora_scene.biome_default_prefab_material(spec.biome, p.kind)
-        }
-        let ground_y = pora_math.terrain_height(bm, p.x, p.z)
-        let wy = if p.has_flag(pora_scene.PREFAB_FLAG_EXACT_Y) { p.y } else { ground_y + sc.y * 0.5f32 }
-        let ctag = (230u64 + (i & 31u64)).to_u32()
-        let py = std.simd.f32x4.from_array([p.x, wy, p.z, p.yaw_rad()])
-        g.instances.push(pora_rhi.DrawInstance {
-            pos_yaw: py,
-            scale_mesh: std.simd.f32x4.from_array([sc.x, sc.y, sc.z, p.kind.default_mesh_id().to_f32()]),
-            albedo_rough: mat.pack_albedo_rough(wetness),
-            metal_emit_flash: mat.pack_metal_emit_tag(0.0f32, ctag),
-        })
+    // Placed props do not move, so last frame's transform is this frame's
+    let first = g.instances.len()
+    append_level_placements(mut g, spec, mut_cfg.wetness, quality)
+    for i in first..g.instances.len() {
+        let sc = std.simd.f32x4.to_array(g.instances[i].scale_mesh)
         s.frame_prev_instances.push(pora_rhi.NanitePrevInstanceGpu {
-            prev_pos_yaw: py,
-            prev_scale_pad: std.simd.f32x4.from_array([sc.x, sc.y, sc.z, 0.0f32]),
+            prev_pos_yaw: g.instances[i].pos_yaw,
+            prev_scale_pad: std.simd.f32x4.from_array([sc[0], sc[1], sc[2], 0.0f32]),
         })
-        let (lr, lg, lb, li, lrad) = p.resolved_light()
-        if li > 0.0f32 && g.lights.len() < max_lights {
-            g.lights.push(pora_rhi.PointLightGpu {
-                pos_radius: std.simd.f32x4.from_array([p.x, wy + sc.y * 0.45f32, p.z, lrad]),
-                color_intensity: std.simd.f32x4.from_array([lr, lg, lb, li]),
-            })
-        }
     }
-
-    let vc = std.simd.f32x4.to_array(g.uniforms.viewport_counts)
-    g.uniforms.viewport_counts = std.simd.f32x4.from_array([vc[0], vc[1], g.lights.len().to_f32(), g.instances.len().to_f32()])
-    pora_scene.apply_quality_to_uniforms(mut g.uniforms, quality)
     chunks_spawned
 }
 

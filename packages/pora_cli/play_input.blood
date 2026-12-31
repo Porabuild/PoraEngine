@@ -1,0 +1,60 @@
+/// Input and sound helpers for the live `pora play` loop.
+namespace pora_cli
+
+priv const PLAY_CMD_CAP: u32 = 16u32
+
+/// One-shot inventory/skill commands waiting for a simulation step. The window reports a command on exactly one
+/// poll, but fast displays poll more often than the 60 Hz simulation steps, so commands wait here.
+@derive(Copy)
+pub struct PlayCommandQueue {
+    priv ops: [u8; 16]
+    priv args: [u8; 16]
+    priv head: u32
+    pub count: u32
+}
+
+pub fn PlayCommandQueue.new() -> PlayCommandQueue {
+    PlayCommandQueue { ops: [0u8; 16], args: [0u8; 16], head: 0u32, count: 0u32 }
+}
+
+/// Adds a polled command; `op == 0` means "no command". When 16 are already waiting, the new one is dropped.
+pub fn PlayCommandQueue.push(mut q: PlayCommandQueue, op: u32, arg: u32) {
+    let op4 = (op & 0x0Fu32).to_u8()
+    if op4 == pora_net.RPG_CMD_NONE || q.count >= PLAY_CMD_CAP { return }
+    let at = ((q.head + q.count) % PLAY_CMD_CAP).to_u64()
+    q.ops[at] = op4
+    q.args[at] = (arg & 0xFFu32).to_u8()
+    q.count += 1u32
+}
+
+/// Takes the oldest command, or `(RPG_CMD_NONE, 0)`. Call it once per simulation step that really runs.
+pub fn PlayCommandQueue.take(mut q: PlayCommandQueue) -> (u8, u8) {
+    if q.count == 0u32 { return (pora_net.RPG_CMD_NONE, 0u8) }
+    let at = q.head.to_u64()
+    q.head = (q.head + 1u32) % PLAY_CMD_CAP
+    q.count -= 1u32
+    (q.ops[at], q.args[at])
+}
+
+/// Native sound for an `ArenaGame.audio_events` kind (list in `pora_game_survivors.AudioEvent`). The native mixer
+/// has nine sounds, so the ARPG cues 10..19 use the closest one. Unknown kinds are silent.
+pub fn sfx_for_audio_event(kind: u32) -> Option<pora_audio.SfxKind> {
+    if kind == 1u32 { return .Some(.PlasmaShot) }
+    if kind == 2u32 { return .Some(.EnemyHit) }
+    if kind == 3u32 { return .Some(.EnemyKill) }
+    if kind == 4u32 { return .Some(.XpPickup) }
+    if kind == 5u32 { return .Some(.HeroDash) }
+    if kind == 6u32 { return .Some(.HeroDamage) }
+    if kind == 7u32 { return .Some(.MasonryShatter) }
+    if kind == 8u32 { return .Some(.AmbientRumble) }
+    if kind == 9u32 { return .Some(.BassImpact) }
+    if kind == 10u32 { return .Some(.EnemyHit) }        // steel cleave
+    if kind == 11u32 { return .Some(.HeroDash) }        // dagger slice: a quick whoosh
+    if kind == 12u32 { return .Some(.PlasmaShot) }      // arcane bolt
+    if kind == 13u32 { return .Some(.BassImpact) }      // hammer crunch
+    if kind == 14u32 { return .Some(.MasonryShatter) }  // frost nova: breaking ice
+    if kind == 15u32 { return .Some(.BassImpact) }      // meteor impact
+    if kind == 16u32 { return .Some(.AmbientRumble) }   // warcry horn
+    if kind >= 17u32 && kind <= 19u32 { return .Some(.XpPickup) } // flask, level up, loot chime
+    .None
+}

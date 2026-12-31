@@ -45,6 +45,16 @@ struct PointLightGpu {
     float4 color_intensity;
 };
 
+// `ArenaGame.order_lights` puts the lights that reach the view first, so a pass that evaluates the first N drops only the
+// least important ones. Never skip through the list: a skipped light goes dark and its neighbour has to be faked brighter.
+static const uint SHADED_LIGHTS_MAX = 48u;
+static const uint SHADED_LIGHTS_ESPORTS = 12u;
+static const uint REFLECTED_LIGHTS_MAX = 8u;
+
+float light_radius(PointLightGpu l) { return abs(l.pos_radius.w); }
+// A light with a negative radius also cracks the ground under it open (`PointLightGpu.cracks_ground`).
+bool light_cracks_ground(PointLightGpu l) { return l.pos_radius.w < 0.0; }
+
 struct VertexGpu {
     float4 pos_u;
     float4 norm_v;
@@ -181,11 +191,17 @@ static const uint PORA_FLAG_COMPETITIVE_ESPORTS = 8192u;
 static const uint PORA_FLAG_NANITE_VISBUF       = 16384u;
 static const uint PORA_FLAG_NB_SVT              = 32768u;
 static const uint PORA_FLAG_TSR_MOTION          = 65536u;
+static const uint PORA_FLAG_GPU_PCG             = 131072u;
 static const uint PORA_FLAG_WAVE5_ALL           = 1023u;
 static const uint PORA_FLAG_WAVE6_SW_ALL        = 4095u;
 static const uint PORA_FLAG_WAVE6_HW_ALL        = 8191u;
 static const uint PORA_FLAG_WAVE8_SW_ALL        = 118783u;
 static const uint PORA_FLAG_WAVE8_HW_ALL        = 122879u;
+static const uint PORA_FLAG_WAVE10_SW_ALL       = 249855u;
+static const uint PORA_FLAG_WAVE10_HW_ALL       = 253951u;
+static const uint W10_PCG_GRID_DIM              = 24u;
+static const uint W10_PCG_MAX_INSTANCES         = 576u;
+static const uint W10_PCG_COUNTER_SLOT          = 144u;
 
 static const uint MAX_NANITE_VIS_CLUSTERS       = 16384u;
 static const uint MAX_NANITE_VERTS_PER_CLUSTER  = 64u;
@@ -275,7 +291,15 @@ struct NaniteCullParams {
     float4 proj_err_sw_total; // (proj_y, err_thresh_px, sw_px_thresh, total_pairs_f)
     uint4  dims_limits;       // (hiz_w, hiz_h, max_vis_clusters, static_vert_count)
     uint4  counts_flags;      // (instance_count, mesh_count, cluster_count, cull_flags)
-    float4 reserved_pad;      // (fov_scale, near_plane, far_plane, 0.0)
+    float4 reserved_pad;      // (inst_offset, cl_stride_override, 0.0, 0.0)
+};
+
+// Wave 10 Pass N-1 (`shaders/pcg_scatter.slang`) frozen 64B uniform block.
+struct PcgScatterParams {
+    float4 origin_cell_seed;    // (cam_snap_x, cam_snap_z, cell_size_m, world_seed_lo_f32)
+    float4 biome_water_density; // (biome_id_f32, water_level_m, density_01, max_slope_ny)
+    uint4  grid_counts;         // (grid_dim, base_inst_count, world_seed_lo, world_seed_hi)
+    uint4  mesh_ids;            // (reeds_mesh_id, boulder_mesh_id, pillar_mesh_id, flags)
 };
 
 // Pass N2 (`shaders/nanite_shade.slang`) frozen 1040B uniform block (`b1, space0`): 16 x 64B + 16B = 1040B.
@@ -339,6 +363,43 @@ float unpack_rt_refl_strength(float packed) {
     uint rq = (((uint)round(max(packed, 0.0))) >> 16u) & 0xFFu;
     return (rq > 0u) ? ((float)rq / 255.0) : 0.72;
 }
+
+// Rotation of an instance: where its own X, Y and Z axes point. `packed` is `metal_emit_flash.w`: below zero it holds a
+// tilt instead of a tag, written by `DrawInstance.turned` (same maths as `pora_turn.h`).
+struct InstanceTurn {
+    float3 x;
+    float3 y;
+    float3 z;
+};
+
+InstanceTurn instance_turn(float yaw, float packed) {
+    float s = sin(yaw);
+    float c = cos(yaw);
+    InstanceTurn t;
+    t.x = float3(c, 0.0, -s);
+    t.y = float3(0.0, 1.0, 0.0);
+    t.z = float3(s, 0.0, c);
+    if (packed < 0.0) {
+        uint bits = asuint(packed) - 0x80800000u;
+        float2 a = (float2(float(bits / 45001u), float(bits % 45001u)) - 22500.0) / 22500.0;
+        float len = length(a);
+        if (len > 1e-6) {
+            float st = sin(len * 3.14159265);
+            float ct = cos(len * 3.14159265);
+            float k = 1.0 - ct;
+            a /= len;
+            float3 rx = float3(ct + a.x * a.x * k, a.y * st, a.x * a.y * k);
+            float3 ry = float3(-a.y * st, ct, a.x * st);
+            float3 rz = float3(a.x * a.y * k, -a.x * st, ct + a.y * a.y * k);
+            t.x = rx * c - rz * s;
+            t.y = ry;
+            t.z = rx * s + rz * c;
+        }
+    }
+    return t;
+}
+
+float3 turned(InstanceTurn t, float3 v) { return t.x * v.x + t.y * v.y + t.z * v.z; }
 
 uint unpack_instance_tag12(float packed) {
     return ((uint)round(max(packed, 0.0))) & 0xFFFu;
@@ -580,6 +641,180 @@ float3 agx_tonemap_srgb(float3 hdr_linear) {
     float luma = dot(val, float3(0.2126, 0.7152, 0.0722));
     val = lerp(float3(luma, luma, luma), val, 1.22);
     return saturate(val);
+}
+
+// The noise repeats after so many cells, which lets `scene_traced.slang` bake it into a picture
+static const float NOISE_CELLS = 16.0;
+
+// Random numbers of the four corners at height `z` of a cell: `sum` and `product` of the numbers of x and y there
+float4 body_corners(float4 sum, float4 product, float z) {
+    float4 d = product + z * sum + 33.33 * (sum + z);
+    return frac((sum + 2.0 * d) * (z + d));
+}
+
+// Smooth random height (w) and its slope (xyz)
+float4 body_noise_exact(float3 p) {
+    float3 i = floor(p);
+    float3 f = p - i;
+    float3 s = f * f * (3.0 - 2.0 * f);
+    float3 ds = 6.0 * f * (1.0 - f);
+    const float3 step = float3(0.1031, 0.1130, 0.0973);
+    i -= NOISE_CELLS * floor(i / NOISE_CELLS);
+    float3 j = i + 1.0;
+    j -= NOISE_CELLS * floor(j / NOISE_CELLS);
+    float3 q0 = frac(i * step), q1 = frac(j * step);
+    float4 x = float4(q0.x, q1.x, q0.x, q1.x), y = float4(q0.y, q0.y, q1.y, q1.y), sum = x + y, product = x * y;
+    float4 low = body_corners(sum, product, q0.z), high = body_corners(sum, product, q1.z);
+    float a = low.x, b = low.y, c = low.z, d = low.w, e = high.x, g = high.y, h = high.z, k = high.w;
+    float k1 = b - a, k2 = c - a, k3 = e - a, k4 = a - b - c + d, k5 = a - c - e + h, k6 = a - b - e + g, k7 = -a + b + c - d + e - g - h + k;
+    return float4(
+        ds * float3(k1 + k4 * s.y + k6 * s.z + k7 * s.y * s.z, k2 + k5 * s.z + k4 * s.x + k7 * s.z * s.x, k3 + k6 * s.x + k5 * s.y + k7 * s.x * s.y),
+        a + k1 * s.x + k2 * s.y + k3 * s.z + k4 * s.x * s.y + k5 * s.y * s.z + k6 * s.z * s.x + k7 * s.x * s.y * s.z);
+}
+
+// One look at a picture of it costs a fraction of working it out, where the programs that define this bind one
+#ifdef PORA_BAKED_NOISE
+static const float NOISE_BAKED = 64.0;
+// Slopes are steeper than 1 and the picture holds numbers up to 1
+static const float NOISE_STEEPEST = 2.0;
+[[vk::binding(35, 0)]] Texture3D<float4> noise_picture : register(t35, space0);
+[[vk::binding(5, 0)]] SamplerState noise_sampler : register(s5, space0);
+float4 body_noise(float3 p) {
+    float4 n = noise_picture.SampleLevel(noise_sampler, p / NOISE_CELLS + 0.5 / NOISE_BAKED, 0.0);
+    return float4(n.xyz * NOISE_STEEPEST, n.w);
+}
+#else
+float4 body_noise(float3 p) { return body_noise_exact(p); }
+#endif
+
+// Games made with `pora new` ask for this in bit 3 of the quality policy: a surface in full light keeps the color
+// that the game gave it. AgX trades that for a film look.
+// A point of a figure made with `pora_actor.Figure`: its two spare values hold a color of 3 x 8 bits, stored as square
+// roots, and roughness 6 bits, metal 4, light in hollows 6, surface kind 4, glow 4.
+struct PaintedVertex {
+    float3 color;
+    float roughness;
+    float metal;
+    float open;
+    float kind;
+    float glow;
+};
+
+PaintedVertex painted_vertex(float color_bits, float surface_bits) {
+    uint c = (uint)round(max(color_bits, 0.0));
+    uint s = (uint)round(max(surface_bits, 0.0));
+    PaintedVertex p;
+    float3 root = float3((float)((c >> 16u) & 255u), (float)((c >> 8u) & 255u), (float)(c & 255u)) / 255.0;
+    p.color = root * root;
+    p.roughness = (float)((s >> 18u) & 63u) / 63.0;
+    p.metal = (float)((s >> 14u) & 15u) / 15.0;
+    p.open = (float)((s >> 8u) & 63u) / 63.0;
+    p.kind = (float)((s >> 4u) & 15u);
+    p.glow = (float)(s & 15u) / 15.0;
+    return p;
+}
+
+bool wants_true_color(float quality_policy) {
+    return (((uint)max(quality_policy, 0.0)) & 8u) != 0u;
+}
+
+// Metres along the view from the value in the depth buffer; in a side view only differences count.
+float view_distance(float4 c0, float4 c1, float4 c2, float4 c3, float depth) {
+    float slope = length(float3(c0.z, c1.z, c2.z));
+    if (length(float3(c0.w, c1.w, c2.w)) < 0.5) return depth / max(slope, 1e-6);
+    return (c3.z - slope * c3.w) / min(depth - slope, -1e-7);
+}
+
+float3 srgb_to_linear(float3 c) {
+    return lerp(c / 12.92, pow(max((c + 0.055) / 1.055, float3(0.0, 0.0, 0.0)), float3(2.4, 2.4, 2.4)), step(float3(0.04045, 0.04045, 0.04045), c));
+}
+
+// Shadows of lamps, below the sun's in the same picture. The numbers are those of `packages/pora_game/lamps.blood`.
+static const uint SHADOW_LAMPS = 4u;
+static const int LAMP_TILE_PX = 512;
+static const int SUN_SHADOW_PX = 2048;
+static const float LAMP_NEAR = 0.05;
+// A little less than the whole tile, so a soft edge finds its neighbours
+static const float LAMP_ZOOM = 0.975;
+
+struct LampView {
+    float2 across;
+    float ahead;
+};
+
+// `d` from the lamp, seen through side +X, -X, +Y, -Y, +Z or -Z of a cube
+LampView lamp_view(float3 d, uint side) {
+    LampView v;
+    float3 turned_d = (side < 2u) ? d : ((side < 4u) ? d.yzx : d.zxy);
+    v.across = turned_d.yz;
+    v.ahead = ((side & 1u) == 0u) ? turned_d.x : -turned_d.x;
+    return v;
+}
+
+float lamp_depth(float ahead, float radius) {
+    float far = max(radius, 0.1);
+    return far * (ahead - LAMP_NEAR) / ((far - LAMP_NEAR) * ((abs(ahead) > 1e-6) ? ahead : 1e-6));
+}
+
+// Back from `lamp_depth` to metres, and from a place in a tile to the direction with length 1 along the side
+float lamp_ahead(float z, float radius) {
+    float far = max(radius, 0.1);
+    return far * LAMP_NEAR / max(far - z * (far - LAMP_NEAR), 1e-6);
+}
+
+float3 lamp_ray(float2 across, uint side) {
+    float ahead = ((side & 1u) == 0u) ? 1.0 : -1.0;
+    return (side < 2u) ? float3(ahead, across.x, across.y) : ((side < 4u) ? float3(across.y, ahead, across.x) : float3(across.x, across.y, ahead));
+}
+
+// A direction in one whole number below 1024, exact in a half float
+float pack_side(float3 n) {
+    float3 m = n / (abs(n.x) + abs(n.y) + abs(n.z));
+    float2 e = (m.z >= 0.0) ? m.xy : (1.0 - abs(m.yx)) * float2((m.x >= 0.0) ? 1.0 : -1.0, (m.y >= 0.0) ? 1.0 : -1.0);
+    float2 s = round(saturate(e * 0.5 + 0.5) * 31.0);
+    return s.x * 32.0 + s.y;
+}
+
+float3 unpack_side(float v) {
+    float x = floor(v / 32.0);
+    float2 e = float2(x, v - x * 32.0) / 31.0 * 2.0 - 1.0;
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    return normalize(n);
+}
+
+// A color in two numbers of 16 bits: the sum of its parts, and 45 steps of red and blue in it, exact in a half float.
+// The rounding differs between the pixels `at` of a 4x4 pattern, so that their mean has no steps.
+float2 pack_bounce(float3 c, uint2 at) {
+    uint cell = (at.x & 3u) + (at.y & 3u) * 4u;
+    float up = ((float)((cell * 7u + (at.y & 3u) * 2u) & 15u) + 0.5) / 16.0;
+    float all = c.x + c.y + c.z;
+    if (all <= 1e-5) return float2(0.0, 0.0);
+    return float2(all, floor(c.x / all * 43.999 + up) * 45.0 + floor(c.z / all * 43.999 + 1.0 - up));
+}
+
+float3 unpack_bounce(float2 v) {
+    float red = floor(v.y / 45.0);
+    float blue = v.y - red * 45.0;
+    return float3(red, max(44.0 - red - blue, 0.0), blue) * (v.x / 44.0);
+}
+
+// Follows the Khronos PBR Neutral tone mapper: colors below 0.76 stay as they are and brighter ones roll off to
+// white. Its toe is left out, because it makes up for a reflection that the flat lighting does not add.
+float3 true_color_srgb(float3 hdr_linear) {
+    float3 c = max(hdr_linear, float3(0.0, 0.0, 0.0));
+    float peak = max(c.x, max(c.y, c.z));
+    const float start = 0.76;
+    if (peak > start) {
+        float d = 1.0 - start;
+        float new_peak = 1.0 - d * d / (peak + d - start);
+        c *= new_peak / peak;
+        float g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
+        c = lerp(c, float3(new_peak, new_peak, new_peak), g);
+    }
+    return linear_to_srgb(saturate(c));
 }
 
 // =============================================================================

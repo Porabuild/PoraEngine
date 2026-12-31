@@ -99,29 +99,57 @@ test "glb_multi_mesh_multi_primitive_trs_matrix_color0_uv_roundtrip" {
     let prims = Vec.with_capacity<GlbPrimitive>(3u64)
     prims.push(GlbPrimitive {
         name: "m0_p0", mesh_index: 0u32, primitive_index: 0u32, material_index: 0u32, material_slot_tag: MAT_TAG_CERAMITE_ARMOR,
-        positions: p0_pos, normals: p0_norm, uvs: p0_uv, vertex_ao: p0_ao, indices: p0_idx,
+        skin_index: .None,
+        positions: p0_pos, normals: p0_norm, tangents: Vec.with_capacity<pora_math.Vec4>(0u64),
+        uvs: p0_uv, uv1s: Vec.with_capacity<pora_math.Vec2>(0u64), vertex_ao: p0_ao,
+        joints0: Vec.with_capacity<[u32; 4]>(0u64), weights0: Vec.with_capacity<pora_math.Vec4>(0u64),
+        indices: p0_idx,
         bounds: pora_math.Aabb { min: pora_math.VEC3_ZERO, max: pora_math.Vec3.new(1.0f32, 1.0f32, 0.0f32) },
     })
     prims.push(GlbPrimitive {
         name: "m0_p1", mesh_index: 0u32, primitive_index: 1u32, material_index: 1u32, material_slot_tag: MAT_TAG_BRONZE_IRON,
-        positions: p1_pos, normals: p1_norm, uvs: p1_uv, vertex_ao: p1_ao, indices: p1_idx,
+        skin_index: .None,
+        positions: p1_pos, normals: p1_norm, tangents: Vec.with_capacity<pora_math.Vec4>(0u64),
+        uvs: p1_uv, uv1s: Vec.with_capacity<pora_math.Vec2>(0u64), vertex_ao: p1_ao,
+        joints0: Vec.with_capacity<[u32; 4]>(0u64), weights0: Vec.with_capacity<pora_math.Vec4>(0u64),
+        indices: p1_idx,
         bounds: pora_math.Aabb { min: pora_math.VEC3_ZERO, max: pora_math.Vec3.new(0.0f32, 1.0f32, 1.0f32) },
     })
     prims.push(GlbPrimitive {
         name: "m1_p0", mesh_index: 1u32, primitive_index: 0u32, material_index: 2u32, material_slot_tag: MAT_TAG_EMISSIVE_ARC,
-        positions: p2_pos, normals: p2_norm, uvs: p2_uv, vertex_ao: p2_ao, indices: p2_idx,
+        skin_index: .None,
+        positions: p2_pos, normals: p2_norm, tangents: Vec.with_capacity<pora_math.Vec4>(0u64),
+        uvs: p2_uv, uv1s: Vec.with_capacity<pora_math.Vec2>(0u64), vertex_ao: p2_ao,
+        joints0: Vec.with_capacity<[u32; 4]>(0u64), weights0: Vec.with_capacity<pora_math.Vec4>(0u64),
+        indices: p2_idx,
         bounds: pora_math.Aabb { min: pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), max: pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) },
     })
 
     let mats = Vec.with_capacity<GlbMaterial>(3u64)
-    mats.push(GlbMaterial { name: "ceramite", base_color: pora_math.Vec4.new(0.2f32, 0.4f32, 0.6f32, 1.0f32), roughness: 0.30f32, metallic: 0.65f32, emissive: pora_math.VEC3_ZERO, slot_tag: MAT_TAG_CERAMITE_ARMOR })
-    mats.push(GlbMaterial { name: "bronze", base_color: pora_math.Vec4.new(0.7f32, 0.5f32, 0.25f32, 1.0f32), roughness: 0.32f32, metallic: 0.90f32, emissive: pora_math.VEC3_ZERO, slot_tag: MAT_TAG_BRONZE_IRON })
-    mats.push(GlbMaterial { name: "visor", base_color: pora_math.Vec4.new(0.2f32, 0.9f32, 1.0f32, 1.0f32), roughness: 0.10f32, metallic: 0.10f32, emissive: pora_math.Vec3.new(0.2f32, 0.9f32, 1.0f32), slot_tag: MAT_TAG_EMISSIVE_ARC })
+    mats.push(GlbMaterial {
+        name: "ceramite", base_color: pora_math.Vec4.new(0.2f32, 0.4f32, 0.6f32, 1.0f32), roughness: 0.30f32, metallic: 0.65f32, emissive: pora_math.VEC3_ZERO, slot_tag: MAT_TAG_CERAMITE_ARMOR,
+        base_color_texture: .None, metallic_roughness_texture: .None, normal_texture: .None, occlusion_texture: .None, emissive_texture: .None,
+        double_sided: false, alpha_mode: GLB_ALPHA_OPAQUE, alpha_cutoff: 0.5f32,
+    })
+    mats.push(GlbMaterial {
+        name: "bronze", base_color: pora_math.Vec4.new(0.7f32, 0.5f32, 0.25f32, 1.0f32), roughness: 0.32f32, metallic: 0.90f32, emissive: pora_math.VEC3_ZERO, slot_tag: MAT_TAG_BRONZE_IRON,
+        base_color_texture: .None, metallic_roughness_texture: .None, normal_texture: .None, occlusion_texture: .None, emissive_texture: .None,
+        double_sided: false, alpha_mode: GLB_ALPHA_OPAQUE, alpha_cutoff: 0.5f32,
+    })
+    mats.push(GlbMaterial {
+        name: "visor", base_color: pora_math.Vec4.new(0.2f32, 0.9f32, 1.0f32, 1.0f32), roughness: 0.10f32, metallic: 0.10f32, emissive: pora_math.Vec3.new(0.2f32, 0.9f32, 1.0f32), slot_tag: MAT_TAG_EMISSIVE_ARC,
+        base_color_texture: .None, metallic_roughness_texture: .None, normal_texture: .None, occlusion_texture: .None, emissive_texture: .None,
+        double_sided: false, alpha_mode: GLB_ALPHA_OPAQUE, alpha_cutoff: 0.5f32,
+    })
 
     let scene = GlbScene {
         name: "multi_part_rig",
         primitives: prims,
         materials: mats,
+        textures: Vec.with_capacity<GlbTexture>(0u64),
+        images: Vec.with_capacity<GlbImage>(0u64),
+        samplers: Vec.with_capacity<GlbSampler>(0u64),
+        skins: Vec.with_capacity<GlbSkin>(0u64),
         bounds: pora_math.Aabb { min: pora_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), max: pora_math.Vec3.new(1.0f32, 1.0f32, 1.0f32) },
         node_count: 2u32,
         mesh_count: 2u32,
@@ -736,4 +764,219 @@ test "wave9_16_material_nb_svt_atlas_and_packed_shade_flags_parity" {
     assert(atlas.blocks_w == 256u32 && atlas.blocks_h == 128u32)
     assert(atlas.vram_bytes() == 525_312u64)
     assert(atlas.vram_bytes() <= 514u64 * 1024u64)
+}
+
+test "wave10_nanite_qem_sparse_grouping_over_128_clusters" {
+    // 136x136 vertex grid => 135*135*2 = 36,450 tris => >290 leaf clusters (well above old 128 cap!)
+    let dim: u32 = 136u32
+    let verts = Vec.with_capacity<pora_rhi.VertexGpu>((dim * dim).to_u64())
+    for z in 0u32..dim {
+        let fz = z.to_f32() * 0.25f32
+        for x in 0u32..dim {
+            let fx = x.to_f32() * 0.25f32
+            let h = std.f32.sin(fx * 0.7f32) * std.f32.cos(fz * 0.7f32) * 0.6f32
+            verts.push(pora_rhi.VertexGpu {
+                pos_u: std.simd.f32x4.from_array([fx, h, fz, x.to_f32() / 135.0f32]),
+                norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, z.to_f32() / 135.0f32]),
+            })
+        }
+    }
+    let idxs = Vec.with_capacity<u32>(((dim - 1u32) * (dim - 1u32) * 6u32).to_u64())
+    for z in 0u32..(dim - 1u32) {
+        for x in 0u32..(dim - 1u32) {
+            let a = z * dim + x
+            let b = a + 1u32
+            let c = a + dim
+            let d = c + 1u32
+            idxs.push(a); idxs.push(c); idxs.push(b)
+            idxs.push(b); idxs.push(c); idxs.push(d)
+        }
+    }
+    let empty_sw: [pora_rhi.SkinWeightGpu] = []
+    let dag = build_nanite_dag_skinned(verts.view_of(), empty_sw, idxs.view_of(), 0u32, 3u32, false)
+    assert(dag.leaf_count > 128u32)
+    assert(dag.max_lod >= 2u8)
+    assert(dag.clusters.len() > dag.leaf_count.to_u64())
+    for i in 0u64..dag.clusters.len() {
+        let cl = dag.clusters[i]
+        let ls = std.simd.f32x4.to_array(cl.lod_sphere_err)
+        let ps = std.simd.f32x4.to_array(cl.parent_sphere_err)
+        assert(std.f32.is_finite(ls[0]) && std.f32.is_finite(ls[3]))
+        assert(std.f32.is_finite(ps[0]) && std.f32.is_finite(ps[3]))
+        assert(ps[3] > ls[3])
+    }
+}
+
+test "wave10_reheight_terrain_pool_inplace_seeds_and_catacombs" {
+    let cat = cook_wave9_organic_pool()
+    let pool = cat.pool
+    let d0 = pool.meshes[pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_CORE.to_u64()]
+    let d2 = pool.meshes[pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE.to_u64()]
+    let h0_2026_v0 = std.simd.f32x4.to_array(pool.vertices[d0.first_vertex.to_u64()].pos_u)[1]
+    let m2_old_sum = 0.0f32
+    for vi in 0u64..d2.vertex_count.to_u64() {
+        m2_old_sum += std.simd.f32x4.to_array(pool.vertices[d2.first_vertex.to_u64() + vi].pos_u)[1]
+    }
+
+    // Reheight to seed 9001 with active_biome = 2 (Obsidian Catacombs on mesh 2!)
+    reheight_terrain_pool_inplace(mut pool, pora_math.BIOME_OBSIDIAN_CATACOMBS, 9001u64)
+    let m0_diff = false
+    for vi in 0u64..d0.vertex_count.to_u64() {
+        let pu = std.simd.f32x4.to_array(pool.vertices[d0.first_vertex.to_u64() + vi].pos_u)
+        let exp_h = pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, 9001u64, pu[0], pu[2])
+        assert(std.f32.abs(pu[1] - exp_h) < 1.0e-4f32)
+        if std.f32.abs(pu[1] - h0_2026_v0) > 1.0e-3f32 { m0_diff = true }
+    }
+    assert(m0_diff)
+
+    // Verify mesh 1 outer skirt border vertices match mesh 0 bit-exact on seed 9001 (0 cracks!)
+    let d1 = pool.meshes[pora_rhi.W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER.to_u64()]
+    for vi in 0u64..288u64 {
+        let pu = std.simd.f32x4.to_array(pool.vertices[d1.first_vertex.to_u64() + vi].pos_u)
+        let exp_h = pora_math.terrain_height_seeded(pora_math.BIOME_ASHEN_HIGHLANDS, 9001u64, pu[0], pu[2])
+        assert(std.f32.abs(pu[1] - exp_h) < 1.0e-4f32)
+    }
+
+    // Verify mesh 2 switched to Catacombs heightfield + NB_MAT_BIOLUM_OBSIDIAN tag
+    let d2_new = pool.meshes[pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE.to_u64()]
+    assert(d2_new.material_flags == (1u32 << pora_rhi.NB_MAT_BIOLUM_OBSIDIAN))
+    let m2_new_sum = 0.0f32
+    for vi in 0u64..d2_new.vertex_count.to_u64() {
+        let pu = std.simd.f32x4.to_array(pool.vertices[d2_new.first_vertex.to_u64() + vi].pos_u)
+        let exp_h = pora_math.terrain_height_seeded(pora_math.BIOME_OBSIDIAN_CATACOMBS, 9001u64, pu[0], pu[2])
+        assert(std.f32.abs(pu[1] - exp_h) < 1.0e-4f32)
+        m2_new_sum += pu[1]
+    }
+    assert(std.f32.abs(m2_new_sum - m2_old_sum) > 10.0f32)
+
+    // Verify Nanite cluster spheres & monotone LOD errors updated cleanly on mesh 2
+    let c_first = pora_rhi.unpack_nanite_first_cluster(d2_new.pad0).to_u64()
+    let c_cnt = pora_rhi.unpack_nanite_cluster_count(d2_new.pad0).to_u64()
+    assert(c_cnt > 0u64)
+    for ci in 0u64..c_cnt {
+        let cl = pool.nanite_clusters[c_first + ci]
+        assert(cl.material_slot_tag == pora_rhi.NB_MAT_BIOLUM_OBSIDIAN)
+        let ls = std.simd.f32x4.to_array(cl.lod_sphere_err)
+        let ps = std.simd.f32x4.to_array(cl.parent_sphere_err)
+        assert(ps[3] > ls[3])
+    }
+
+    // Reheight back to Mire (active_biome = 1, seed 2026) and verify material switches back
+    reheight_terrain_pool_inplace(mut pool, pora_math.BIOME_SUNKEN_MIRE, pora_math.W10_DEFAULT_WORLD_SEED)
+    let d2_mire = pool.meshes[pora_rhi.W9_MESH_ID_TERRAIN_MIRE_CORE.to_u64()]
+    assert(d2_mire.material_flags == (1u32 << pora_rhi.NB_MAT_MUDDY_TRAIL))
+}
+
+test "wave10_nb_svt_imported_pbr_tile_zero_synthetic_offset_psnr" {
+    let dim: u32 = 64u32
+    let n_px = (dim * dim).to_u64()
+    let alb = Vec.filled<u8>(n_px * 4u64, 255u8)
+    let nrm = Vec.filled<u8>(n_px * 4u64, 255u8)
+    let orm = Vec.filled<u8>(n_px * 4u64, 255u8)
+    let emi = Vec.filled<u8>(n_px * 4u64, 0u8)
+    for y in 0u32..dim {
+        for x in 0u32..dim {
+            let p = (y.to_u64() * dim.to_u64() + x.to_u64()) * 4u64
+            alb[p] = ((x * 4u32) & 255u32).to_u8()
+            alb[p + 1u64] = ((y * 4u32) & 255u32).to_u8()
+            alb[p + 2u64] = (((x + y) * 2u32) & 255u32).to_u8()
+            nrm[p] = 128u8; nrm[p + 1u64] = 128u8; nrm[p + 2u64] = 255u8
+            orm[p] = 200u8; orm[p + 1u64] = 110u8; orm[p + 2u64] = 40u8
+        }
+    }
+    let flags = pora_rhi.MAT_SHADE_ANISO_STEEL | pora_rhi.MAT_SHADE_CLEARCOAT_RAIN
+    let (blocks, mw) = encode_pbr_material_tile_nb_svt(
+        dim, dim, 5u32, flags, alb.view_of(), nrm.view_of(), orm.view_of(), emi.view_of(), true,
+    )
+    let bi = std.simd.f32x4.to_array(mw.layer0_bias)
+    assert(pora_rhi.unpack_nb_shade_flags(bi[3]) == flags)
+    let sc = std.simd.f32x4.to_array(mw.layer0_scale)
+    assert(sc[0] == 0.0f32 && sc[1] == 0.0f32 && sc[2] == 0.0f32 && sc[3] == 0.0f32)
+
+    let bw = dim / 4u32
+    let mse = 0.0f64
+    for by in 0u32..bw {
+        for bx in 0u32..bw {
+            let blk = blocks[(by * bw + bx).to_u64()]
+            for ly in 0u32..4u32 {
+                for lx in 0u32..4u32 {
+                    let dec = decode_nb_svt_block_cpu(blk, mw, lx, ly)
+                    assert(dec.wear == 0.0f32)
+                    let p = (((by * 4u32 + ly).to_u64() * dim.to_u64()) + (bx * 4u32 + lx).to_u64()) * 4u64
+                    let dr = (dec.r - alb[p].to_f32() / 255.0f32).to_f64()
+                    let dg = (dec.g - alb[p + 1u64].to_f32() / 255.0f32).to_f64()
+                    let db = (dec.b - alb[p + 2u64].to_f32() / 255.0f32).to_f64()
+                    mse += (dr * dr + dg * dg + db * db) / 3.0f64
+                }
+            }
+        }
+    }
+    let psnr = (-10.0f64 * std.f64.log10(mse / n_px.to_f64())).to_f32()
+    assert(psnr >= 28.0f32)
+}
+
+priv fn raw_glb(json: str, bin: [u8]) -> Vec<u8> {
+    let js: [u8] = json
+    let jpad = (4u64 - js.len() % 4u64) % 4u64
+    let out = Vec.with_capacity<u8>(28u64 + js.len() + jpad + bin.len())
+    push_u32_le(mut out, 0x4654_6C67u32)
+    push_u32_le(mut out, 2u32)
+    push_u32_le(mut out, (28u64 + js.len() + jpad + bin.len()).to_u32())
+    push_u32_le(mut out, (js.len() + jpad).to_u32())
+    push_u32_le(mut out, 0x4E4F_534Au32)
+    for i in 0u64..js.len() { out.push(js[i]) }
+    for _ in 0u64..jpad { out.push(32u8) }
+    push_u32_le(mut out, bin.len().to_u32())
+    push_u32_le(mut out, 0x004E_4942u32)
+    for i in 0u64..bin.len() { out.push(bin[i]) }
+    out
+}
+
+/// One triangle whose accessor, bufferView and primitive JSON come from the caller.
+priv fn tri_glb(accessor: str, view_json: str, extra_prim: str, extra_root: str) -> Vec<u8> {
+    let bin = Vec.with_capacity<u8>(48u64)
+    let coords: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    for i in 0u64..9u64 { push_f32_le(mut bin, coords[i]) }
+    for i in 0u32..3u32 { push_u32_le(mut bin, i) }
+    raw_glb("{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}$extra_prim}]}],\"accessors\":[$accessor],\"bufferViews\":[$view_json]$extra_root}", bin.view_of())
+}
+
+priv fn glb_error(bytes: [u8]) -> str {
+    match try parse_glb_scene(bytes) {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+}
+
+test "malformed glb sizes and offsets are errors, never overflow traps" {
+    let acc = "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}"
+    let bv = "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}"
+    assert glb_error(tri_glb(acc, bv, "", "").view_of()) == ""
+
+    let max = "18446744073709551615"
+    let bad_acc = [
+        "{\"bufferView\":0,\"byteOffset\":$max,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}",
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":$max,\"type\":\"VEC3\"}",
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":1537228672809129303,\"type\":\"VEC3\"}",
+        "{\"bufferView\":0,\"byteOffset\":-4,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}",
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}",
+        "{\"bufferView\":$max,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}",
+    ]
+    for i in 0u64..bad_acc.len() {
+        assert glb_error(tri_glb(bad_acc[i], bv, "", "").view_of()).contains("glTF")
+    }
+    let bad_bv = [
+        "{\"buffer\":0,\"byteOffset\":$max,\"byteLength\":36}",
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":$max}",
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"byteStride\":$max}",
+        "{\"buffer\":0,\"byteOffset\":-1,\"byteLength\":36}",
+        "{\"buffer\":1,\"byteOffset\":0,\"byteLength\":36}",
+    ]
+    for i in 0u64..bad_bv.len() {
+        assert glb_error(tri_glb(acc, bad_bv[i], "", "").view_of()).contains("glTF")
+    }
+    // Indices that do not fit 32 bits must not wrap around to a valid entry
+    assert glb_error(tri_glb(acc, bv, ",\"material\":4294967296", "").view_of()).contains("material")
+    assert glb_error(tri_glb(acc, bv, "", ",\"textures\":[{\"source\":4294967296}]").view_of()).contains("source")
+    assert glb_error(tri_glb(acc, bv, "", ",\"skins\":[{\"joints\":[4294967296]}]").view_of()).contains("joint")
 }

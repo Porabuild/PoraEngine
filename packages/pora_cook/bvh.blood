@@ -1,0 +1,124 @@
+/// Reads motion capture in the BVH text format.
+namespace pora_cook
+
+pub struct BvhJoint {
+    pub name: str
+    pub parent: Option<u64>
+    pub offset: pora_math.Vec3
+    /// Where this joint's numbers start in a frame, and what each one is: 0-2 move along x, y, z, 3-5 turn around x, y, z
+    first: u64
+    channels: Vec<u8>
+}
+
+pub struct Bvh {
+    pub joints: Vec<BvhJoint>
+    pub frame_s: f32
+    pub frames: u64
+    values: Vec<f32>
+    width: u64
+}
+
+@derive(Copy, Show)
+pub struct BvhError { line: u64 }
+
+const CHANNEL_NAMES: [str; 6] = ["Xposition", "Yposition", "Zposition", "Xrotation", "Yrotation", "Zrotation"]
+const MAX_BVH_JOINTS: u64 = 512u64
+const MAX_BVH_VALUES: u64 = 40_000_000u64
+
+priv struct Words { text: str, at: u64, line: u64 }
+
+/// The next word as a byte range; empty at the end of the text.
+priv fn Words.next(mut w: Words) -> (u64, u64) {
+    let b: [u8] = w.text
+    while w.at < b.len() && b[w.at] <= ' ' { if b[w.at] == '\n' { w.line += 1u64 }; w.at += 1u64 }
+    let from = w.at
+    while w.at < b.len() && b[w.at] > ' ' { w.at += 1u64 }
+    (from, w.at)
+}
+
+priv fn Words.word(mut w: Words) -> str {
+    let (a, b) = w.next()
+    w.text[a..b].clone()
+}
+
+priv fn Words.number(mut w: Words) -> f32 fails { BvhError } {
+    let (a, b) = w.next()
+    match (try std.num.parse_f64(w.text[a..b])).ok() {
+        .Some(v) => if v.to_f32().is_finite() { v.to_f32() } else { fail BvhError { line: w.line + 1u64 } }
+        .None => fail BvhError { line: w.line + 1u64 }
+    }
+}
+
+pub fn parse_bvh(text: str) -> Bvh fails { BvhError } {
+    let w = Words { text: text.clone(), at: 0u64, line: 0u64 }
+    let joints = Vec.new<BvhJoint>()
+    let open = Vec.new<Option<u64>>()
+    let current: Option<u64> = .None
+    let width: u64 = 0u64
+    if w.word() != "HIERARCHY" { fail BvhError { line: 1u64 } }
+    while true {
+        let word = w.word()
+        if word == "MOTION" { break }
+        if word == "ROOT" || word == "JOINT" {
+            if joints.len() >= MAX_BVH_JOINTS { fail BvhError { line: w.line + 1u64 } }
+            joints.push(BvhJoint { name: w.word(), parent: current, offset: pora_math.VEC3_ZERO, first: 0u64, channels: Vec.new<u8>() })
+            if w.word() != "{" { fail BvhError { line: w.line + 1u64 } }
+            open.push(current)
+            current = .Some(joints.len() - 1u64)
+        } else if word == "End" {
+            // "End Site { OFFSET x y z }" only gives the length of the last bone
+            for expected in ["Site", "{", "OFFSET"] { if w.word() != expected { fail BvhError { line: w.line + 1u64 } } }
+            for _ in 0u64..3u64 { w.number()? }
+            if w.word() != "}" { fail BvhError { line: w.line + 1u64 } }
+        } else if word == "}" {
+            match (try open.pop()).ok() { .Some(up) => current = up, .None => fail BvhError { line: w.line + 1u64 } }
+        } else if word == "OFFSET" || word == "CHANNELS" {
+            let .Some(j) = current else { fail BvhError { line: w.line + 1u64 } }
+            if word == "OFFSET" { joints[j].offset = pora_math.Vec3.new(w.number()?, w.number()?, w.number()?); continue }
+            let n = w.number()?.to_u64()
+            if n > 6u64 { fail BvhError { line: w.line + 1u64 } }
+            joints[j].first = width
+            for _ in 0u64..n {
+                let name = w.word()
+                let kind: u8 = 6u8
+                for k in 0u64..6u64 { if name == CHANNEL_NAMES[k] { kind = k.to_u8() } }
+                if kind == 6u8 { fail BvhError { line: w.line + 1u64 } }
+                joints[j].channels.push(kind)
+            }
+            width += n
+        } else { fail BvhError { line: w.line + 1u64 } }
+    }
+    if width == 0u64 || w.word() != "Frames:" { fail BvhError { line: w.line + 1u64 } }
+    let count = w.number()?
+    if !(count >= 1.0f32 && count * width.to_f32() < MAX_BVH_VALUES.to_f32()) { fail BvhError { line: w.line + 1u64 } }
+    let frames = count.to_u64()
+    if w.word() != "Frame" || w.word() != "Time:" { fail BvhError { line: w.line + 1u64 } }
+    let frame_s = w.number()?
+    if !(frame_s > 0.0001f32 && frame_s < 10.0f32) { fail BvhError { line: w.line + 1u64 } }
+    let values = Vec.with_capacity<f32>(frames * width)
+    for _ in 0u64..frames * width { values.push(w.number()?) }
+    Bvh { joints, frame_s, frames, values, width }
+}
+
+/// Position and turn of every joint in the world at one frame; `out` gets one entry a joint.
+pub fn Bvh.place(b: Bvh, frame: u64, mut out: Vec<pora_assets.NodePlace>) {
+    out.clear()
+    let at = std.num.min(frame, b.frames - 1u64) * b.width
+    for j in 0..b.joints.len() {
+        let pos = b.joints[j].offset
+        let turn = pora_math.QUAT_IDENTITY
+        let moved: [f32; 3] = [0.0f32; 3]
+        for k in 0..b.joints[j].channels.len() {
+            let v = b.values[at + b.joints[j].first + k]
+            let kind = b.joints[j].channels[k]
+            if kind < 3u8 { moved[kind.to_u64()] = v; continue }
+            let axis = if kind == 3u8 { pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) } else if kind == 4u8 { pora_math.VEC3_UP } else { pora_math.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+            turn = turn.mul(pora_math.Quat.from_axis_angle(axis, v * 0.017453293f32))
+        }
+        pos = pos.add(pora_math.Vec3.new(moved[0], moved[1], moved[2]))
+        match b.joints[j].parent {
+            .Some(up) => out.push(pora_assets.NodePlace { pos: out[up].pos.add(out[up].turn.turn(pos)), turn: out[up].turn.mul(turn).normalized() })
+            .None => out.push(pora_assets.NodePlace { pos, turn })
+        }
+    }
+}

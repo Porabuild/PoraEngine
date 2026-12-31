@@ -1,0 +1,238 @@
+namespace pora_game.physics_tests
+
+priv fn at(x: f32, y: f32, z: f32) -> pora_math.Vec3 { pora_math.Vec3.new(x, y, z) }
+priv fn near(a: f32, b: f32, off: f32) -> bool { std.f32.abs(a - b) <= off }
+
+priv fn with_floor() -> pora_game.World {
+    let w = pora_game.World.new()
+    let _ = w.add(pora_game.Body.wall(at(0.0f32, -0.5f32, 0.0f32), at(40.0f32, 1.0f32, 40.0f32)))
+    w
+}
+
+priv fn run(mut w: pora_game.World, steps: u32) { for _ in 0u32..steps { w.step() } }
+
+test "a dropped ball falls like in the real world, bounces and comes to rest" {
+    let w = with_floor()
+    let b = pora_game.Body.ball(at(0.0f32, 5.0f32, 0.0f32), 0.5f32)
+    b.bounce = 0.8f32
+    let id = w.add(b)
+    // 0.9 s would be 3.97 m; it lands after 0.96 s
+    run(mut w, 54u32)
+    assert near(w.bodies[1].pos.y, 5.0f32 - 0.5f32 * 9.81f32 * 0.81f32, 0.08f32)
+    let landed = false
+    let top = 0.0f32
+    for _ in 0u32..60u32 {
+        w.step()
+        if w.hits.len() > 0u64 { landed = true; assert w.hits[0].b == id && near(w.hits[0].speed, 9.4f32, 0.4f32) }
+        if landed { top = std.f32.max(top, w.bodies[1].pos.y) }
+    }
+    // It keeps 0.8 of its speed, so 0.64 of its height
+    assert landed && near(top - 0.5f32, 4.5f32 * 0.64f32, 0.3f32)
+    run(mut w, 900u32)
+    assert near(w.bodies[1].pos.y, 0.5f32, 0.01f32) && w.bodies[1].quiet_s >= 0.5f32
+}
+
+test "a tower of ten crates stands still and goes to sleep" {
+    let w = with_floor()
+    for i in 0u32..10u32 { let _ = w.add(pora_game.Body.crate(at(0.0f32, 0.5f32 + i.to_f32() * 1.01f32, 0.0f32), at(1.0f32, 1.0f32, 1.0f32))) }
+    run(mut w, 300u32)
+    for i in 1u64..11u64 {
+        assert near(w.bodies[i].pos.y, i.to_f32() - 0.5f32, 0.06f32) && near(w.bodies[i].pos.x, 0.0f32, 0.05f32)
+        assert w.bodies[i].quiet_s >= 0.5f32
+    }
+    // Taking one away wakes the ones above
+    assert w.remove(6u32) && !w.remove(6u32)
+    run(mut w, 300u32)
+    assert near(w.bodies[9].pos.y, 8.5f32, 0.08f32)
+}
+
+test "friction decides whether a crate slides down a ramp" {
+    // The steepness where it starts to slide is atan(friction): 0.5 is 26.6 degrees
+    for (degrees, slides) in [(22.0f32, false), (31.0f32, true)] {
+        let w = pora_game.World.new()
+        let turn = pora_math.Quat.from_axis_angle(at(0.0f32, 0.0f32, 1.0f32), degrees * 0.017453293f32)
+        let ramp = pora_game.Body.wall(at(0.0f32, 0.0f32, 0.0f32), at(30.0f32, 1.0f32, 4.0f32))
+        ramp.turn = turn
+        ramp.friction = 0.5f32
+        let _ = w.add(ramp)
+        let c = pora_game.Body.crate(turn.turn(at(0.0f32, 1.0f32, 0.0f32)), at(1.0f32, 1.0f32, 1.0f32))
+        c.turn = turn
+        c.friction = 0.5f32
+        let start = c.pos
+        let _ = w.add(c)
+        run(mut w, 120u32)
+        let gone = w.bodies[1].pos.sub(start).len()
+        assert if slides { gone > 0.7f32 } else { gone < 0.03f32 }
+    }
+}
+
+test "crates fall over the edge, roll to a side and lie flat" {
+    let w = with_floor()
+    let _ = w.add(pora_game.Body.wall(at(0.0f32, 1.0f32, 0.0f32), at(2.0f32, 2.0f32, 2.0f32)))
+    let c = pora_game.Body.crate(at(1.3f32, 2.6f32, 0.1f32), at(1.0f32, 1.0f32, 1.0f32))
+    c.turn = pora_math.Quat.from_yaw(0.3f32)
+    let _ = w.add(c)
+    run(mut w, 600u32)
+    assert near(w.bodies[2].pos.y, 0.5f32, 0.02f32) && w.bodies[2].quiet_s >= 0.5f32
+    // One of its own axes points straight up
+    let up = 0.0f32
+    for a in [at(1.0f32, 0.0f32, 0.0f32), at(0.0f32, 1.0f32, 0.0f32), at(0.0f32, 0.0f32, 1.0f32)] { up = std.f32.max(up, std.f32.abs(w.bodies[2].turn.turn(a).y)) }
+    assert up > 0.999f32
+}
+
+test "a fast ball does not pass through a thin wall" {
+    let w = pora_game.World.new()
+    w.gravity = pora_math.VEC3_ZERO
+    let _ = w.add(pora_game.Body.wall(at(0.0f32, 0.0f32, 0.0f32), at(0.05f32, 4.0f32, 4.0f32)))
+    let b = pora_game.Body.ball(at(-5.0f32, 0.0f32, 0.0f32), 0.05f32)
+    b.vel = at(300.0f32, 0.0f32, 0.0f32)
+    let _ = w.add(b)
+    run(mut w, 30u32)
+    assert w.bodies[1].pos.x < 0.0f32
+}
+
+test "pushing keeps the momentum" {
+    let w = pora_game.World.new()
+    w.gravity = pora_math.VEC3_ZERO
+    let a = pora_game.Body.crate(at(-2.0f32, 0.0f32, 0.0f32), at(1.0f32, 1.0f32, 1.0f32))
+    a.vel = at(4.0f32, 0.0f32, 0.0f32)
+    let _ = w.add(a)
+    let _ = w.add(pora_game.Body.crate(at(0.0f32, 0.2f32, 0.1f32), at(1.0f32, 1.0f32, 1.0f32)))
+    run(mut w, 60u32)
+    assert near(w.bodies[0].vel.x + w.bodies[1].vel.x, 4.0f32, 0.01f32) && w.bodies[1].vel.x > 1.5f32
+    // An off-centre hit turns them
+    assert w.bodies[1].spin.len() > 0.05f32
+}
+
+priv fn hero(mut w: pora_game.World, x: f32) -> u32 { w.add(pora_game.Body.walker(at(x, 0.9f32, 0.0f32), 0.35f32, 1.8f32)) }
+
+test "a character walks, climbs, stands on slopes, jumps and is stopped by walls" {
+    let w = with_floor()
+    let turn = pora_math.Quat.from_axis_angle(at(0.0f32, 0.0f32, 1.0f32), 0.5f32)
+    let ramp = pora_game.Body.wall(at(8.0f32, 1.0f32, 0.0f32), at(10.0f32, 1.0f32, 4.0f32))
+    ramp.turn = turn
+    let _ = w.add(ramp)
+    let _ = w.add(pora_game.Body.wall(at(-5.0f32, 2.0f32, 0.0f32), at(1.0f32, 4.0f32, 4.0f32)))
+    let id = hero(mut w, 0.0f32)
+    run(mut w, 5u32)
+    // 1 s at 4 m/s is 4 m, on the flat
+    for _ in 0u32..30u32 { assert w.walk(id, at(4.0f32, 0.0f32, 0.0f32), 0.0f32); w.step() }
+    let i = w.find(id) ?? 0u64
+    assert near(w.bodies[i].pos.x, 2.0f32, 0.05f32) && near(w.bodies[i].pos.y, 0.9f32, 0.01f32)
+    for _ in 0u32..60u32 { let _ = w.walk(id, at(4.0f32, 0.0f32, 0.0f32), 0.0f32); w.step() }
+    let high = w.bodies[i].pos
+    // The slope is 0.48 m high here
+    assert near(high.y, 1.42f32, 0.05f32)
+    // Standing on the slope it stays where it is
+    for _ in 0u32..120u32 { assert w.walk(id, pora_math.VEC3_ZERO, 0.0f32); w.step() }
+    assert w.bodies[i].pos.dist(high) < 0.03f32
+    // Down again without leaving the ground, and into the wall
+    let in_air: u32 = 0u32
+    for _ in 0u32..200u32 { if !w.walk(id, at(-4.0f32, 0.0f32, 0.0f32), 0.0f32) { in_air += 1u32 }; w.step() }
+    assert in_air < 12u32
+    assert near(w.bodies[i].pos.x, -4.15f32, 0.02f32) && near(w.bodies[i].pos.y, 0.9f32, 0.01f32)
+    // A jump at 5 m/s rises 1.27 m
+    let top = 0.0f32
+    for k in 0u32..70u32 { let _ = w.walk(id, pora_math.VEC3_ZERO, if k == 0u32 { 5.0f32 } else { 0.0f32 }); w.step(); top = std.f32.max(top, w.bodies[i].pos.y) }
+    assert near(top - 0.9f32, 1.27f32, 0.06f32) && near(w.bodies[i].pos.y, 0.9f32, 0.01f32)
+}
+
+test "a lift carries its passenger, and a character pushes crates and collects ghosts" {
+    let w = with_floor()
+    let lift = pora_game.Body.wall(at(0.0f32, 0.1f32, 0.0f32), at(3.0f32, 0.2f32, 3.0f32))
+    lift.kind = .Driven
+    let up = w.add(lift)
+    let id = w.add(pora_game.Body.walker(at(0.0f32, 1.1f32, 0.0f32), 0.35f32, 1.8f32))
+    run(mut w, 5u32)
+    w.bodies[1].vel = at(1.0f32, 1.0f32, 0.0f32)
+    for _ in 0u32..60u32 { assert w.walk(id, pora_math.VEC3_ZERO, 0.0f32); w.step() }
+    assert near(w.bodies[2].pos.x, 1.0f32, 0.05f32) && near(w.bodies[2].pos.y, 2.1f32, 0.05f32)
+    assert w.remove(up)
+    run(mut w, 60u32)
+
+    let _ = w.add(pora_game.Body.crate(at(3.0f32, 0.4f32, 0.0f32), at(0.8f32, 0.8f32, 0.8f32)))
+    let coin = pora_game.Body.wall(at(2.0f32, 1.0f32, 0.0f32), at(0.3f32, 0.3f32, 0.3f32))
+    coin.ghost = true
+    let c = w.add(coin)
+    let seen = false
+    for _ in 0u32..90u32 {
+        let _ = w.walk(id, at(2.5f32, 0.0f32, 0.0f32), 0.0f32)
+        w.step()
+        for other in w.touching(id) { if other == c { seen = true } }
+    }
+    assert seen && w.bodies[2].pos.x > 3.8f32 && w.bodies[1].pos.x > 2.8f32
+}
+
+test "a flat world stays flat and tiles have no seams" {
+    let w = pora_game.World.new_flat()
+    w.add_tiles(["#.........", "#.........", "##########", "##########"], '#')
+    // One floor and one wall, not 22 blocks
+    assert w.bodies.len() == 2u64
+    let c = pora_game.Body.crate(at(5.0f32, 3.0f32, 0.0f32), at(0.8f32, 0.8f32, 1.0f32))
+    c.spin = at(0.0f32, 0.0f32, 3.0f32)
+    let _ = w.add(c)
+    let id = w.add(pora_game.Body.walker(at(2.0f32, 2.9f32, 0.0f32), 0.3f32, 1.6f32))
+    run(mut w, 240u32)
+    assert near(w.bodies[2].pos.y, 2.4f32, 0.01f32) && w.bodies[2].pos.z == 0.0f32 && w.bodies[2].turn.x == 0.0f32
+    for _ in 0u32..120u32 { assert w.walk(id, at(-3.0f32, 0.0f32, 0.0f32), 0.0f32); w.step() }
+    assert near(w.bodies[3].pos.x, 1.3f32, 0.02f32)
+}
+
+test "a line of sight finds the first body and its side" {
+    let w = with_floor()
+    let id = w.add(pora_game.Body.ball(at(0.0f32, 1.0f32, -5.0f32), 0.5f32))
+    let man = w.add(pora_game.Body.walker(at(0.0f32, 1.0f32, -9.0f32), 0.4f32, 1.8f32))
+    let eye = at(0.0f32, 1.0f32, 0.0f32)
+    let far = pora_math.VEC3_FORWARD
+    if w.ray(eye, far, 100.0f32, 0u32) is .Some(h) { assert h.id == id && near(h.distance, 4.5f32, 0.001f32) && near(h.normal.z, 1.0f32, 0.001f32) } else { assert false }
+    if w.ray(eye, far, 100.0f32, id) is .Some(h) { assert h.id == man && near(h.distance, 8.6f32, 0.001f32) } else { assert false }
+    assert w.ray(eye, far, 4.0f32, 0u32).is_none()
+    if w.ray(eye, at(0.0f32, -2.0f32, 0.0f32), 9.0f32, 0u32) is .Some(h) { assert h.id == 1u32 && near(h.normal.y, 1.0f32, 0.001f32) } else { assert false }
+}
+
+test "a saved world goes on exactly, and one hundred thrown bodies stay in their box" {
+    let w = with_floor()
+    for (x, z) in [(-4.0f32, 0.0f32), (4.0f32, 0.0f32), (0.0f32, -4.0f32), (0.0f32, 4.0f32)] {
+        let _ = w.add(pora_game.Body.wall(at(x, 10.0f32, z), if x != 0.0f32 { at(1.0f32, 20.0f32, 9.0f32) } else { at(9.0f32, 20.0f32, 1.0f32) }))
+    }
+    let r = pora_math.Rng.new(3u64)
+    for i in 0u32..100u32 {
+        let p = at(r.range_f32(-2.5f32, 2.5f32), 1.0f32 + i.to_f32() * 0.12f32, r.range_f32(-2.5f32, 2.5f32))
+        let b = if i % 3u32 == 0u32 { pora_game.Body.ball(p, 0.3f32) } else { pora_game.Body.crate(p, at(0.5f32, 0.4f32 + (i % 4u32).to_f32() * 0.1f32, 0.6f32)) }
+        b.turn = pora_math.Quat.from_axis_angle(at(r.next_f32(), r.next_f32(), 0.3f32), r.range_f32(0.0f32, 3.0f32))
+        b.vel = at(r.range_f32(-8.0f32, 8.0f32), 0.0f32, r.range_f32(-8.0f32, 8.0f32))
+        let _ = w.add(b)
+    }
+    run(mut w, 100u32)
+    let text = std.json.encode<pora_game.World>(w)
+    let copy: Option<pora_game.World> = try std.json.decode<pora_game.World>(text)
+    if move copy is .Some(c) {
+        run(mut w, 200u32)
+        run(mut c, 200u32)
+        assert std.json.encode<pora_game.World>(w) == std.json.encode<pora_game.World>(c)
+    } else { assert false }
+    let asleep: u32 = 0u32
+    run(mut w, 600u32)
+    for i in 5u64..w.bodies.len() {
+        let p = w.bodies[i].pos
+        assert p.is_finite() && p.y > 0.0f32 && p.y < 9.0f32 && std.f32.abs(p.x) < 3.6f32 && std.f32.abs(p.z) < 3.6f32
+        if w.bodies[i].quiet_s >= 0.5f32 { asleep += 1u32 }
+    }
+    assert asleep > 90u32
+    w.blast(at(0.0f32, 0.0f32, 0.0f32), 5.0f32, 6.0f32)
+    run(mut w, 3u32)
+    assert w.bodies[20].quiet_s < 0.5f32
+}
+
+test "a blast throws a character, who then walks on" {
+    let w = pora_game.World.new()
+    let _ = w.add(pora_game.Body.wall(at(0.0f32, -0.5f32, 0.0f32), at(40.0f32, 1.0f32, 40.0f32)))
+    let hero = w.add(pora_game.Body.walker(at(1.0f32, 0.9f32, 0.0f32), 0.35f32, 1.8f32))
+    for _ in 0u32..30u32 { let _ = w.walk(hero, pora_math.VEC3_ZERO, 0.0f32); w.step() }
+    w.blast(at(0.0f32, 0.5f32, 0.0f32), 4.0f32, 8.0f32)
+    for _ in 0u32..20u32 { let _ = w.walk(hero, pora_math.VEC3_ZERO, 0.0f32); w.step() }
+    let thrown = w.bodies[1].pos.x
+    assert thrown > 2.0f32
+    for _ in 0u32..90u32 { let _ = w.walk(hero, at(-3.0f32, 0.0f32, 0.0f32), 0.0f32); w.step() }
+    assert w.bodies[1].pos.x < thrown - 2.0f32
+}

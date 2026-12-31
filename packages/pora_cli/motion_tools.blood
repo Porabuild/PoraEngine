@@ -1,0 +1,25 @@
+namespace pora_cli
+
+const MOTION_OUT: str = "packages/pora_actor/motion_data.blood"
+
+/// `pora cook-motion DIR [OUT]`: packs the recordings in DIR into the source file characters move with.
+/// `packages/pora_actor/MOTION_CREDITS.md` says where to get them.
+pub fn cmd_cook_motion(args: [str]) -> str needs { std.sys.Fs } fails { pora_args.CliError } {
+    let a = pora_args.parse_cli_args("cook-motion", args, [], 2u64)?
+    let .Some(dir) = a.arg(0u64, "DIR") else { fail pora_args.CliError { message: "cook-motion: which folder holds the recordings? See packages/pora_actor/MOTION_CREDITS.md" } }
+    let out = a.text(1u64, "out", MOTION_OUT)
+    let names = pora_cook.motion_sources()
+    let files = Vec.new<(str, Vec<u8>)>()
+    for i in 0..names.len() {
+        match move (try std.sys.Fs.read("$dir/${names[i]}")) {
+            .Ok(b) => files.push((names[i].clone(), move b))
+            .Err(_) => fail pora_args.CliError { message: "cook-motion: cannot read '$dir/${names[i]}'; packages/pora_actor/MOTION_CREDITS.md says where to get it" }
+        }
+    }
+    let text = match move (try pora_cook.cook_motion(files)) {
+        .Ok(t) => move t
+        .Err(e) => fail pora_args.CliError { message: "cook-motion: ${e.message}" }
+    }
+    if (try std.sys.Fs.write(out, std.bytes.of_str(text))).is_err() { fail pora_args.CliError { message: "cook-motion: cannot write '$out'" } }
+    "{\"ok\":true,\"out\":\"${pora_args.json_escape(out)}\",\"recordings\":${files.len()},\"bytes\":${text.len()}}"
+}

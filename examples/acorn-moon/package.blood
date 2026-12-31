@@ -1,0 +1,14 @@
+Package {
+    name: "game"
+    version: "0.1.0"
+    entry: "game.main"
+    deps: [
+        Dep { name: "pora_audio", allow_ffi: true }
+        Dep { name: "pora_math" }
+        Dep { name: "pora_game" }
+        Dep { name: "pora_game_native" }
+        Dep { name: "pora_game_web" }
+        Dep { name: "pora_metal", allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi { symbols: ["pora_game_*"] } }
+}

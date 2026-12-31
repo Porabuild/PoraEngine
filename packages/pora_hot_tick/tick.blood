@@ -7,16 +7,33 @@
 /// across freshly reloaded machine code with zero serialization!
 namespace pora_hot_tick
 
-/// Steps the live `ArenaGame` inside `state_box` by `dt` with explicit player input.
+/// Steps the live `ArenaGame` inside `state_box` by `dt` with the full `PlayerInput`, one field per argument.
+/// Keep the arguments in sync with `PoraHotStepFn` in `packages/pora_hot/c/pora_hot_host.c`.
 /// Returns the updated `tick` count (or 0 if handle/type-hash validation fails).
 @export("pora_hot_step")
-pub fn pora_hot_step(state_box: u64, dt: f32, move_x: f32, move_z: f32, dash: u32) -> u64 {
+pub fn pora_hot_step(
+    state_box: u64,
+    dt: f32,
+    move_x: f32,
+    move_z: f32,
+    dash: u32,
+    aim_yaw: f32,
+    aim_dist: f32,
+    buttons: u32,
+    rpg_cmd_op: u32,
+    rpg_cmd_arg: u32,
+) -> u64 {
     if state_box == 0u64 { return 0u64 }
     let res = std.hot.try_with_box_mut<pora_game_survivors.ArenaGame, u64>(state_box, |mut g| {
         let inp = pora_game_survivors.PlayerInput {
             move_x,
             move_z,
             dash: dash != 0u32,
+            aim_yaw,
+            aim_dist,
+            buttons: buttons.to_u16(),
+            rpg_cmd_op: rpg_cmd_op.to_u8(),
+            rpg_cmd_arg: rpg_cmd_arg.to_u8(),
         }
         g.step(dt, inp)
         g.tick

@@ -248,15 +248,15 @@ float eval_nanite_vsm(
 }
 
 void transform_nanite_vert_world_fast(
-    VertexGpu v, float3 sc, float3 inv_s, float3 inst_pos, float s, float c,
+    VertexGpu v, float3 sc, float3 inv_s, float3 inst_pos, InstanceTurn turn,
     out float3 wpos, out float3 wnorm
 ) {
     float3 scaled = v.pos_u.xyz * sc;
-    wpos = float3(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c) + inst_pos;
+    wpos = turned(turn, scaled) + inst_pos;
     float3 sn_raw = v.norm_v.xyz * inv_s;
     float sn_len = length(sn_raw);
     float3 sn = (sn_len > 1e-5) ? (sn_raw / sn_len) : float3(0.0, 1.0, 0.0);
-    wnorm = normalize(float3(sn.x * c + sn.z * s, sn.y, -sn.x * s + sn.z * c));
+    wnorm = normalize(turned(turn, sn));
 }
 
 float4 shade_sky_pixel(float2 screen_uv, float mode, uint flags, float2 sky_mv) {
@@ -349,17 +349,15 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
     VertexGpu v1 = vertices[base_vert + tv.y];
     VertexGpu v2 = vertices[base_vert + tv.z];
 
-    float yaw = inst.pos_yaw.w;
-    float s = sin(yaw);
-    float c = cos(yaw);
+    InstanceTurn turn = instance_turn(inst.pos_yaw.w, inst.metal_emit_flash.w);
     float3 sc = inst.scale_mesh.xyz;
     float3 inv_s = float3(1.0, 1.0, 1.0) / max(abs(sc), float3(1e-4, 1e-4, 1e-4));
     float3 inst_pos = inst.pos_yaw.xyz;
 
     float3 wp0, wn0, wp1, wn1, wp2, wn2;
-    transform_nanite_vert_world_fast(v0, sc, inv_s, inst_pos, s, c, wp0, wn0);
-    transform_nanite_vert_world_fast(v1, sc, inv_s, inst_pos, s, c, wp1, wn1);
-    transform_nanite_vert_world_fast(v2, sc, inv_s, inst_pos, s, c, wp2, wn2);
+    transform_nanite_vert_world_fast(v0, sc, inv_s, inst_pos, turn, wp0, wn0);
+    transform_nanite_vert_world_fast(v1, sc, inv_s, inst_pos, turn, wp1, wn1);
+    transform_nanite_vert_world_fast(v2, sc, inv_s, inst_pos, turn, wp2, wn2);
 
     // 2. Analytic Perspective-Correct Screen-Space Barycentrics (reuse unjittered clip -> saves 4th mat4 mul!)
     float4 u0 = mul_cols(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, float4(wp0, 1.0));
@@ -432,15 +430,14 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
         float3 psc = pinst.prev_scale_pad.xyz;
         float3 prev_wpos = world_pos;
         float pose_delta = abs(pinst.prev_pos_yaw.x - inst_pos.x) + abs(pinst.prev_pos_yaw.y - inst_pos.y)
-                         + abs(pinst.prev_pos_yaw.z - inst_pos.z) + abs(pinst.prev_pos_yaw.w - yaw)
+                         + abs(pinst.prev_pos_yaw.z - inst_pos.z) + abs(pinst.prev_pos_yaw.w - inst.pos_yaw.w)
                          + abs(psc.x - sc.x) + abs(psc.y - sc.y) + abs(psc.z - sc.z);
+        // The previous tilt sits where a skinned instance has its previous bones
+        if (min(pinst.prev_scale_pad.w, 0.0) != min(inst.metal_emit_flash.w, 0.0)) pose_delta = 1.0;
         if (pose_delta > 1e-5 && dot(psc, psc) > 1e-6) {
             float3 local_pos = v0.pos_u.xyz * bary.x + v1.pos_u.xyz * bary.y + v2.pos_u.xyz * bary.z;
-            float pyaw = pinst.prev_pos_yaw.w;
-            float psy = sin(pyaw);
-            float pcy = cos(pyaw);
             float3 pscaled = local_pos * psc;
-            prev_wpos = float3(pscaled.x * pcy + pscaled.z * psy, pscaled.y, -pscaled.x * psy + pscaled.z * pcy) + pinst.prev_pos_yaw.xyz;
+            prev_wpos = turned(instance_turn(pinst.prev_pos_yaw.w, pinst.prev_scale_pad.w), pscaled) + pinst.prev_pos_yaw.xyz;
         }
         float4 prev_clip = mul_cols(u.prev_vp_col0, u.prev_vp_col1, u.prev_vp_col2, u.prev_vp_col3, float4(prev_wpos, 1.0));
         float disocc = 0.0;
@@ -543,7 +540,8 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
             uint tile_w = tex_w >> 2u;
             uint tile_h = tex_h >> 2u;
             float2 p_xz = world_pos.xz;
-            bool is_mire = (mid_u == W9_MESH_ID_TERRAIN_MIRE_CORE);
+            bool is_catacombs = (mid_u == W9_MESH_ID_TERRAIN_MIRE_CORE && mat_slot == NB_MAT_BIOLUM_OBSIDIAN);
+            bool is_mire = (mid_u == W9_MESH_ID_TERRAIN_MIRE_CORE && !is_catacombs);
             terrain_is_mire = is_mire;
             // Two non-harmonic scales: uv_macro (0.045 rotated 37 deg) & uv_detail (0.19)
             float2 uv_macro = float2(p_xz.x * 0.7986355 - p_xz.y * 0.6018150, p_xz.x * 0.6018150 + p_xz.y * 0.7986355) * 0.045;
@@ -551,12 +549,15 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
 
             float n_moss = ns_vnoise(uv_macro * 4.6 + float2(7.3, -3.1));
             float slope = 1.0 - saturate(geom_N.y);
-            float wl = is_mire ? 0.0 : -1.65;
-            float wet_k = (1.0 - smoothstep(wl - 0.15, wl + (is_mire ? 0.85 : 1.30), world_pos.y)) * (is_mire ? 0.90 : 0.72);
+            float wl = is_catacombs ? -0.35 : (is_mire ? 0.0 : -1.65);
+            float wet_k = (1.0 - smoothstep(wl - 0.15, wl + (is_catacombs ? 0.65 : (is_mire ? 0.85 : 1.30)), world_pos.y))
+                        * (is_catacombs ? 0.82 : (is_mire ? 0.90 : 0.72));
 
-            // Winding packed-dirt & cobblestone trail (AshenHighlands) vs dark mossy causeway (SunkenMire)
+            // Winding packed-dirt & cobblestone trail (AshenHighlands) vs mossy causeway (SunkenMire) vs vaulted flagstones (ObsidianCatacombs)
             float trail_k = 0.0;
-            if (is_mire) {
+            if (is_catacombs) {
+                trail_k = 1.0 - smoothstep(0.18, 0.34, slope);
+            } else if (is_mire) {
                 float w1 = 15.0 * sin(p_xz.y * 0.028);
                 float w2 = 16.0 * cos(p_xz.x * 0.025 - 0.6);
                 trail_k = 1.0 - smoothstep(2.2, 6.2, min(abs(p_xz.x - w1), abs(p_xz.y - w2)));
@@ -575,14 +576,42 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
 
             // Compute flag_k BEFORE decoding Grass/Rock/Mud so courtyard skips 3 NB-SVT decodes + finite-diff noise
             float dist_sanct = length(p_xz);
-            float sanct_k = 1.0 - smoothstep(14.5, 25.0, dist_sanct + (n_moss - 0.5) * 6.5);
-            float cause_k = smoothstep(0.25, 0.58, trail_k);
+            float sanct_k = 1.0 - smoothstep(3.2, 9.5, dist_sanct + (n_moss - 0.5) * 3.8);
+            float cause_k = smoothstep(0.30, 0.64, trail_k) * (is_mire ? 0.58 : 0.68);
             float flat_ok = 1.0 - smoothstep(0.18, 0.36, slope);
-            float flag_k = saturate(max(sanct_k, cause_k) * flat_ok);
+            float flag_k = saturate((is_catacombs ? (1.0 - smoothstep(0.14, 0.30, slope)) : max(sanct_k, cause_k)) * flat_ok);
             terrain_flag_k = flag_k;
 
             float stone_micro_mod = 1.0;
-            if (flag_k > 0.92) {
+            if (is_catacombs) {
+                // Wave 10 Biome 2: Obsidian Catacombs — carved dark obsidian flagstones & columnar basalt strata
+                float3 obs_alb; float obs_ro; float3 obs_n; float obs_c; float obs_w;
+                float wall_k = saturate(smoothstep(0.12, 0.32, slope) + smoothstep(1.8, 5.8, world_pos.y) * 0.78);
+                float2 sample_uv = (wall_k > 0.45) ? (float2((abs(geom_N.x) >= abs(geom_N.z)) ? p_xz.y : p_xz.x, world_pos.y) * 0.24) : uv_detail;
+                sample_nb_svt_tile_1tap(sample_uv, (wall_k > 0.45) ? NB_MAT_VOLCANIC_CRUST : NB_MAT_BIOLUM_OBSIDIAN, bw, tile_w, tile_h, w_cnt, obs_alb, obs_ro, obs_n, obs_c, obs_w);
+                float strata = 1.0 - smoothstep(0.0, 0.14, abs(frac(world_pos.y * 0.72 + n_moss * 0.38) - 0.5));
+                float n_vein = ns_fbm2(p_xz * 0.28 + float2(3.7, -5.1));
+                float3 basalt_col = lerp(float3(0.020, 0.020, 0.028), float3(0.048, 0.046, 0.064), obs_c) * lerp(1.06, 0.52, strata);
+                float3 floor_col = lerp(float3(0.016, 0.016, 0.024), obs_alb * 0.52 + float3(0.012, 0.011, 0.018), 0.50);
+                nb_alb = lerp(floor_col, basalt_col, wall_k);
+                nb_rough = lerp(lerp(0.24, 0.44, obs_ro), clamp(lerp(0.68, 0.88, obs_ro) + strata * 0.08, 0.62, 0.94), wall_k);
+                nb_alb *= lerp(1.0, 0.38, wet_k);
+                if (wet_k > 0.05) {
+                    nb_rough = lerp(nb_rough, 0.06, wet_k * 0.88);
+                }
+                nb_ts_n = obs_n;
+                nb_cav = obs_c;
+                nb_wear = obs_w;
+                nb_mat_diag = (wall_k > 0.45) ? NB_MAT_VOLCANIC_CRUST : NB_MAT_BIOLUM_OBSIDIAN;
+                stone_micro_mod = lerp(0.82, 1.14, obs_c);
+                terrain_micro_grad = float2(0.0, 0.0);
+
+                // Subtle ember/obsidian mineral flecks only in recessed flat floor patches (no neon squiggles)
+                float mineral_mask = smoothstep(0.66, 0.90, n_vein) * (1.0 - wall_k) * (1.0 - wet_k * 0.75);
+                float pulse_cat = 0.82 + 0.18 * sin(u.camera_pos_time.w * 1.4 + p_xz.x * 0.25 - p_xz.y * 0.22);
+                float3 vein_tint = lerp(float3(0.28, 0.10, 0.56), float3(0.72, 0.32, 0.08), smoothstep(0.45, 0.78, n_moss));
+                fissure_emit += vein_tint * (mineral_mask * 0.08 * pulse_cat);
+            } else if (flag_k > 0.92) {
                 float3 st_alb; float st_ro; float3 st_n; float st_c; float st_w;
                 sample_nb_svt_tile_1tap(uv_detail, NB_MAT_MOSSY_RUIN_STONE, bw, tile_w, tile_h, w_cnt, st_alb, st_ro, st_n, st_c, st_w);
                 float st_luma = saturate(dot(st_alb, float3(0.333, 0.333, 0.334)) * 3.0);
@@ -625,9 +654,9 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
                 float3 g_alb = float3(0.0, 0.0, 0.0); float g_ro = 0.84; float3 g_n = float3(0.0, 0.0, 1.0); float g_c = 1.0; float g_w = 0.0;
                 if (grass_k > 0.0) {
                     sample_nb_svt_tile_1tap(uv_detail, NB_MAT_HIGHLAND_GRASS, bw, tile_w, tile_h, w_cnt, g_alb, g_ro, g_n, g_c, g_w);
-                    float3 moss_tint = is_mire ? float3(0.048, 0.095, 0.056) : float3(0.072, 0.118, 0.048);
-                    float3 dry_tint = is_mire ? float3(0.068, 0.078, 0.052) : float3(0.145, 0.112, 0.058);
-                    g_alb = lerp(g_alb * 0.72, lerp(moss_tint, dry_tint, smoothstep(0.35, 0.78, n_moss)), 0.56);
+                    float3 moss_tint = is_mire ? float3(0.042, 0.088, 0.050) : float3(0.056, 0.128, 0.044);
+                    float3 dry_tint = is_mire ? float3(0.058, 0.074, 0.048) : float3(0.148, 0.118, 0.052);
+                    g_alb = lerp(g_alb * 0.68, lerp(moss_tint, dry_tint, smoothstep(0.34, 0.78, n_moss)), 0.62);
                     g_alb *= lerp(0.76, 1.18, h_micro);
                     g_ro = max(g_ro, 0.78);
                 }
@@ -709,11 +738,11 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
                 );
                 float grain = ns_vnoise(p_xz * 3.8 + tile_id * 1.7);
                 float crack_w = abs(sin((p_xz.x * 2.1 + p_xz.y * 1.7) * 2.6 + grain * 5.2 + t_rnd * 6.2831853));
-                float crack = (1.0 - smoothstep(0.0, 0.055, crack_w)) * step(0.42, slab_v2) * (1.0 - mortar);
+                float crack = (1.0 - smoothstep(0.0, 0.045, crack_w)) * step(0.68, slab_v2) * (1.0 - mortar) * smoothstep(0.45, 0.85, grain);
                 float3 mortar_moss = lerp(float3(0.016, 0.018, 0.022), float3(0.024, 0.044, 0.028), smoothstep(0.32, 0.78, n_moss));
-                float3 flag_alb = lerp(slate_col * lerp(0.82, 1.14, grain) * stone_micro_mod * (1.0 - crack * 0.52), mortar_moss, mortar);
+                float3 flag_alb = lerp(slate_col * lerp(0.82, 1.14, grain) * stone_micro_mod * (1.0 - crack * 0.24), mortar_moss, mortar);
                 float flag_rough = lerp(lerp(0.44, 0.68, grain), 0.92, mortar);
-                float flag_cav = lerp(1.0 - crack * 0.45, 0.38, mortar);
+                float flag_cav = lerp(1.0 - crack * 0.25, 0.38, mortar);
 
                 nb_alb = lerp(nb_alb, flag_alb, flag_k);
                 nb_rough = lerp(nb_rough, flag_rough, flag_k);
@@ -913,10 +942,10 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
         float r2 = cos(p.x * 1.95 - p.y * 1.55 - t_now * 2.1);
         float r3 = sin(p.x * 3.40 + p.y * 2.80 + t_now * 2.9);
         float r4 = cos(p.x * 0.55 - p.y * 0.62 + t_now * 0.9);
-        N = normalize(float3(r1 * 0.022 + r2 * 0.016 + r3 * 0.010, 1.0, r2 * 0.020 - r1 * 0.014 + r4 * 0.018));
+        N = normalize(float3(r1 * 0.030 + r2 * 0.022 + r3 * 0.012, 1.0, r2 * 0.028 - r1 * 0.018 + r4 * 0.022));
         float f_water = 0.02 + 0.98 * nanite_pow5(1.0 - max(dot(N, V), 0.0));
-        albedo = lerp(float3(0.012, 0.036, 0.048), float3(0.038, 0.082, 0.105), saturate(f_water * 1.4));
-        roughness = 0.042;
+        albedo = lerp(float3(0.004, 0.012, 0.018), float3(0.018, 0.042, 0.056), saturate(f_water * 1.2));
+        roughness = 0.048;
         metallic = 0.0;
         puddle_ssr = 0.96;
     } else if (mid_u == W9_MESH_ID_HERO_BODY) {
@@ -968,9 +997,9 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
     } else if (mid_u == W9_MESH_ID_PROJECTILE_SPELL_ORB || is_loot_beam) {
         // MAT_SHADE_LOOT_BEAM: Fresnel-boosted vertical rarity beam / spell orb emissive + TSR reactive mask
         float fres = pow(1.0 - max(dot(N, V), 0.0), 1.65);
-        float pulse = 0.88 + 0.24 * sin(t_now * 3.5 + world_pos.y * 2.2);
+        float pulse = 0.88 + 0.20 * sin(t_now * 3.5 + world_pos.y * 2.2);
         albedo = inst.albedo_rough.rgb;
-        emissive = max(emissive, (0.80 + fres * 2.8) * pulse);
+        emissive = max(emissive, (0.50 + fres * 1.65) * pulse);
         if (want_motion) {
             motion_out.Store(tid.xy, float4(mv.x, mv.y, max(reactive_base, 0.88), 0.0));
         }
@@ -1179,15 +1208,12 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
     ambient += spec_ibl + lerp(u.sky_horizon_exp.rgb, float3(0.35, 0.55, 0.85), 0.4) * fresnel_rim * 0.14 * gtao;
 
     // Local point lights (early distance + normal cull before sqrt/GGX; bounded budget!)
-    uint light_count = min((uint)u.viewport_counts.z, 1024u);
+    uint light_count = min((uint)u.viewport_counts.z, is_esports ? SHADED_LIGHTS_ESPORTS : SHADED_LIGHTS_MAX);
     float3 pt_total = float3(0.0, 0.0, 0.0);
     float heat = 0.0;
-    uint max_eval = min(light_count, is_esports ? 4u : 12u);
-    uint l_stride = max(1u, light_count / max(max_eval, 1u));
-    float l_scale = (float)l_stride;
-    for (uint li = 0u; li < light_count; li += l_stride) {
+    for (uint li = 0u; li < light_count; li++) {
         PointLightGpu l = lights[li];
-        if (is_terrain_mesh && l.color_intensity.r > 0.92 && l.color_intensity.g < 0.38 && l.color_intensity.b < 0.12 && l.color_intensity.w > 22.0) {
+        if (is_terrain_mesh && light_cracks_ground(l)) {
             float2 d_vec = world_pos.xz - l.pos_radius.xz;
             float d_xz = length(d_vec);
             if (d_xz < 7.5) {
@@ -1205,13 +1231,13 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
                 float pulse_m = 0.86 + 0.14 * sin(t_now * 4.2 + d_xz * 1.4);
                 float fis = saturate(max(max(vein1, vein2 * 0.78), max(vein3 * 0.70, core_pool * 0.92))) * rad_fade * pulse_m;
                 float hot_core = smoothstep(0.55, 0.95, fis);
-                float3 fis_col = lerp(float3(1.0, 0.30, 0.03), float3(1.0, 0.88, 0.45), hot_core);
-                fissure_emit += fis_col * (fis * 5.8);
+                float3 fis_col = lerp(float3(1.0, 0.26, 0.02), float3(1.0, 0.78, 0.30), hot_core);
+                fissure_emit += fis_col * (fis * 3.4);
             }
         }
         float3 toL = l.pos_radius.xyz - world_pos;
         float dist2 = dot(toL, toL);
-        float radius = max(l.pos_radius.w, 0.1);
+        float radius = max(light_radius(l), 0.1);
         float r2 = radius * radius;
         if (dist2 < r2) {
             float ndl_raw = dot(N, toL);
@@ -1220,7 +1246,7 @@ void nanite_material_shade_cs(uint3 tid : SV_DispatchThreadID) {
                 float inv_d = rsqrt(max(dist2, 1e-4));
                 float win_t = saturate(1.0 - ratio * ratio);
                 float win = win_t * win_t;
-                float atten = (l.color_intensity.w * win * l_scale) / (dist2 + 0.55);
+                float atten = (l.color_intensity.w * win) / (dist2 + 0.55);
                 pt_total += eval_nanite_ggx_pre(N, V, toL * inv_d, ndl_raw * inv_d, albedo, F0, NdotV, a2, k_smith, metallic)
                           * (l.color_intensity.rgb * atten);
                 heat += win;

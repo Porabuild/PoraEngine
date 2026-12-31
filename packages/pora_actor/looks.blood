@@ -1,0 +1,571 @@
+/// Ready characters. Use them as they are, or copy one into the game and change it: they show how `Figure` is meant to
+/// be used.
+namespace pora_actor
+
+priv fn tilt(axis: pora_math.Vec3, radians: f32) -> pora_math.Quat { pora_math.Quat.from_axis_angle(axis, radians) }
+
+const STEEL: [f32; 3] = [0.40f32, 0.395f32, 0.40f32]
+const BRASS: [f32; 3] = [0.62f32, 0.42f32, 0.16f32]
+
+/// Half open skirt or cloak: a cone around the vertical axis at `on`, `thick` strong, from `top` down to `bottom`.
+priv fn Figure.skirt(mut f: Figure, on: Joint, top: pora_math.Vec3, bottom: pora_math.Vec3, r0: f32, r1: f32, thick: f32) {
+    f.limb(on, top, bottom, r0, r1)
+    f.cutting = true
+    f.limb(on, top.add(v3(0.0f32, 0.02f32, 0.0f32)), bottom.sub(v3(0.0f32, 0.05f32, 0.0f32)), r0 - thick, r1 - thick + 0.004f32)
+    // The round ends of the cone
+    f.slab(on, v3(bottom.x, bottom.y - r1, bottom.z), v3(0.7f32, r1, 0.7f32), 0.002f32, pora_math.QUAT_IDENTITY)
+    f.slab(on, v3(top.x, top.y + r0, top.z), v3(0.7f32, r0, 0.7f32), 0.002f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+}
+
+/// A knight in worn plate over a red gambeson, with sword and shield.
+pub fn knight() -> Figure {
+    let f = Figure.new()
+    f.body(Build { muscle: 1.08f32, belly: 1.0f32, limbs: 1.05f32, neck: 1.05f32 }, Paint.skin([0.56f32, 0.36f32, 0.26f32]))
+
+    // Padded coat and trousers
+    let red: [f32; 3] = [0.115f32, 0.010f32, 0.009f32]
+    f.layer(Paint.cloth(red), .Soft, 0.03f32)
+    f.cover([.Chest, .UpperChest, .Spine, .Hips, .Neck, .LArm, .LForearm], 0.014f32)
+    f.folds(0.006f32)
+    f.layer(Paint.cloth([0.055f32, 0.045f32, 0.04f32]), .Soft, 0.03f32)
+    f.cover([.LShin], 0.013f32)
+    f.folds(0.007f32)
+    // In the color of the skirt, so a raised knee does not show through it
+    f.layer(Paint.cloth(red), .Soft, 0.03f32)
+    f.cover([.LThigh], 0.010f32)
+    f.folds(0.007f32)
+
+    // The coat hangs down to the knees, open at the front and the back
+    f.layer(Paint.cloth(red), .Loose, 0.01f32)
+    f.skirt(.Hips, v3(0.0f32, 0.07f32, -0.01f32), v3(0.0f32, -0.40f32, -0.02f32), 0.200f32, 0.330f32, 0.018f32)
+    f.fine(0.009f32)
+    f.cutting = true
+    f.slab(.Hips, v3(0.0f32, -0.36f32, -0.25f32), v3(0.028f32, 0.30f32, 0.2f32), 0.01f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), 0.0f32))
+    f.slab(.Hips, v3(0.0f32, -0.40f32, 0.25f32), v3(0.022f32, 0.30f32, 0.2f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.folds(0.010f32)
+
+    // Boots, belts and straps
+    f.layer(Paint.leather([0.075f32, 0.042f32, 0.024f32]), .Soft, 0.018f32)
+    f.cover([.LFoot, .LToe], 0.012f32)
+    f.limb(.LShin, v3(0.0f32, -0.15f32, 0.022f32), v3(0.0f32, -0.42f32, 0.034f32), 0.070f32, 0.052f32)
+    f.ring(.LShin, v3(0.0f32, -0.13f32, 0.02f32), v3(0.080f32, 0.022f32, 0.080f32), 0.016f32, pora_math.QUAT_IDENTITY)
+    f.slab(.LToe, v3(-0.002f32, -0.006f32, 0.045f32), v3(0.048f32, 0.010f32, 0.135f32), 0.008f32, pora_math.QUAT_IDENTITY)
+    f.layer(Paint.leather([0.10f32, 0.055f32, 0.028f32]), .Stiff, 0.004f32)
+    f.ring(.Hips, v3(0.0f32, 0.085f32, -0.012f32), v3(0.182f32, 0.026f32, 0.150f32), 0.016f32, pora_math.QUAT_IDENTITY)
+    f.ring(.Hips, v3(-0.02f32, 0.03f32, -0.012f32), v3(0.200f32, 0.018f32, 0.166f32), 0.012f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), 0.22f32))
+    f.slab(.Hips, v3(0.165f32, -0.03f32, -0.06f32), v3(0.035f32, 0.045f32, 0.04f32), 0.012f32, pora_math.QUAT_IDENTITY)
+    f.layer(Paint.metal(BRASS), .Stiff, 0.003f32)
+    f.fine(0.006f32)
+    f.slab(.Hips, v3(0.0f32, 0.085f32, -0.166f32), v3(0.032f32, 0.030f32, 0.008f32), 0.006f32, pora_math.QUAT_IDENTITY)
+    f.cutting = true
+    f.slab(.Hips, v3(0.0f32, 0.085f32, -0.170f32), v3(0.018f32, 0.017f32, 0.012f32), 0.003f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+
+    // Breastplate with a ridge, cut out for neck and arms, and a gorget
+    let steel = Paint.metal(STEEL)
+    f.layer(steel, .Stiff, 0.03f32)
+    f.fine(0.008f32)
+    f.ball(.UpperChest, v3(0.0f32, -0.005f32, 0.006f32), v3(0.226f32, 0.208f32, 0.194f32))
+    f.ball(.UpperChest, v3(0.0f32, -0.141f32, -0.008f32), v3(0.190f32, 0.150f32, 0.164f32))
+    f.limb(.UpperChest, v3(0.0f32, 0.07f32, -0.146f32), v3(0.0f32, -0.22f32, -0.146f32), 0.024f32, 0.018f32)
+    f.cutting = true
+    f.ball(.UpperChest, v3(0.0f32, 0.215f32, -0.01f32), v3(0.095f32, 0.09f32, 0.13f32))
+    f.ball(.UpperChest, v3(-0.250f32, 0.120f32, 0.02f32), v3(0.072f32, 0.115f32, 0.12f32))
+    f.ball(.UpperChest, v3(0.250f32, 0.120f32, 0.02f32), v3(0.072f32, 0.115f32, 0.12f32))
+    f.slab(.UpperChest, v3(0.0f32, -0.341f32, 0.0f32), v3(0.3f32, 0.12f32, 0.3f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.layer(steel, .Stiff, 0.006f32)
+    f.fine(0.006f32)
+    f.ring(.UpperChest, v3(0.0f32, 0.158f32, 0.0f32), v3(0.118f32, 0.030f32, 0.120f32), 0.016f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), -0.18f32))
+    f.ring(.UpperChest, v3(0.0f32, 0.192f32, 0.002f32), v3(0.096f32, 0.024f32, 0.100f32), 0.016f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), -0.18f32))
+    // Plates around the waist and the hips, each a bit wider than the one above
+    for i in 0u64..4u64 {
+        let k = i.to_f32()
+        f.ring(.Hips, v3(0.0f32, 0.180f32 - k * 0.036f32, -0.014f32), v3(0.170f32 + k * 0.012f32, 0.024f32, 0.140f32 + k * 0.011f32), 0.018f32, pora_math.QUAT_IDENTITY)
+    }
+
+    // Shoulders: three plates over each other
+    f.layer(steel, .Stiff, 0.004f32)
+    f.fine(0.008f32)
+    for i in 0u64..3u64 {
+        let k = i.to_f32()
+        let x = 0.006f32 - k * 0.046f32
+        f.ball(.LArm, v3(x, 0.012f32, 0.0f32), v3(0.090f32 - k * 0.004f32, 0.128f32 - k * 0.016f32, 0.132f32 - k * 0.015f32))
+    }
+    f.cutting = true
+    f.ball(.LArm, v3(-0.02f32, -0.012f32, 0.0f32), v3(0.17f32, 0.092f32, 0.098f32))
+    f.slab(.LArm, v3(0.0f32, -0.115f32, 0.0f32), v3(0.3f32, 0.09f32, 0.3f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+
+    // Elbows, forearms, thighs, knees, shins and feet
+    f.layer(steel, .Stiff, 0.005f32)
+    f.fine(0.008f32)
+    f.ball(.LForearm, v3(0.0f32, 0.0f32, 0.012f32), v3(0.050f32, 0.056f32, 0.058f32))
+    f.limb(.LForearm, v3(-0.085f32, 0.0f32, 0.0f32), v3(-0.235f32, 0.0f32, -0.004f32), 0.060f32, 0.047f32)
+    f.ring(.LForearm, v3(-0.232f32, 0.0f32, -0.004f32), v3(0.057f32, 0.012f32, 0.057f32), 0.014f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), 1.5708f32))
+    f.ball(.LThigh, v3(-0.014f32, -0.215f32, -0.026f32), v3(0.084f32, 0.140f32, 0.076f32))
+    f.ball(.LShin, v3(0.0f32, 0.012f32, -0.026f32), v3(0.066f32, 0.062f32, 0.056f32))
+    f.slab(.LShin, v3(-0.068f32, 0.012f32, -0.010f32), v3(0.008f32, 0.040f32, 0.040f32), 0.007f32, pora_math.QUAT_IDENTITY)
+    f.limb(.LShin, v3(0.0f32, -0.095f32, -0.004f32), v3(0.0f32, -0.375f32, 0.018f32), 0.064f32, 0.050f32)
+    f.limb(.LShin, v3(0.0f32, -0.07f32, -0.058f32), v3(0.0f32, -0.35f32, -0.026f32), 0.014f32, 0.012f32)
+    f.ball(.LFoot, v3(-0.002f32, -0.040f32, -0.055f32), v3(0.060f32, 0.050f32, 0.100f32))
+    f.ball(.LToe, v3(-0.004f32, 0.016f32, -0.030f32), v3(0.062f32, 0.036f32, 0.082f32))
+    f.cutting = true
+    // The backs of thighs and shins stay open
+    f.slab(.LThigh, v3(0.0f32, -0.19f32, 0.085f32), v3(0.2f32, 0.3f32, 0.075f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    f.slab(.LShin, v3(0.0f32, -0.22f32, 0.120f32), v3(0.2f32, 0.145f32, 0.075f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.fists(1.12f32, Paint.leather([0.05f32, 0.032f32, 0.022f32]))
+    f.layer(steel, .Stiff, 0.004f32)
+    f.fine(0.007f32)
+    f.slab(.LHand, v3(-0.046f32, 0.026f32, 0.0f32), v3(0.040f32, 0.007f32, 0.043f32), 0.007f32, pora_math.QUAT_IDENTITY)
+    f.slab(.LHand, v3(-0.094f32, 0.015f32, 0.0f32), v3(0.015f32, 0.007f32, 0.044f32), 0.007f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), 0.7f32))
+
+    // Helmet: a bowl with a comb, a pointed visor with a narrow slit and breathing holes
+    f.layer(steel, .Stiff, 0.012f32)
+    f.fine(0.005f32)
+    f.ball(.Head, v3(0.0f32, 0.115f32, 0.004f32), v3(0.104f32, 0.128f32, 0.124f32))
+    f.limb(.Head, v3(0.0f32, 0.020f32, 0.004f32), v3(0.0f32, 0.105f32, 0.004f32), 0.094f32, 0.102f32)
+    f.limb(.Head, v3(0.0f32, 0.055f32, -0.040f32), v3(0.0f32, 0.050f32, -0.122f32), 0.082f32, 0.022f32)
+    f.limb(.Head, v3(0.0f32, 0.236f32, -0.060f32), v3(0.0f32, 0.222f32, 0.080f32), 0.016f32, 0.012f32)
+    f.ring(.Head, v3(0.0f32, -0.055f32, 0.008f32), v3(0.112f32, 0.020f32, 0.114f32), 0.016f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), -0.10f32))
+    f.cutting = true
+    f.slab(.Head, v3(0.0f32, 0.105f32, -0.130f32), v3(0.084f32, 0.0075f32, 0.075f32), 0.003f32, pora_math.QUAT_IDENTITY)
+    for i in 0u64..3u64 { for s in [-1.0f32, 1.0f32] {
+        f.slab(.Head, v3(s * (0.030f32 + 0.016f32 * i.to_f32()), 0.040f32, -0.105f32 + 0.012f32 * i.to_f32()), v3(0.0035f32, 0.018f32, 0.03f32), 0.003f32, pora_math.QUAT_IDENTITY)
+    } }
+    f.cutting = false
+    // Darkness behind the slit
+    f.layer(Paint.cloth([0.004f32, 0.004f32, 0.004f32]), .Stiff, 0.01f32)
+    f.ball(.Head, v3(0.0f32, 0.098f32, 0.0f32), v3(0.090f32, 0.095f32, 0.098f32))
+    f.layer(Paint.metal(BRASS), .Stiff, 0.003f32)
+    f.fine(0.006f32)
+    f.limb(.Head, v3(0.0f32, 0.112f32, -0.128f32), v3(0.0f32, 0.228f32, -0.066f32), 0.007f32, 0.007f32)
+
+    f.one_side = true
+    f.sword(.RHand, 0.92f32, steel)
+    f.shield(red, steel)
+    f
+}
+
+/// A straight sword that points forward from a closed hand. `length` is that of the blade.
+pub fn Figure.sword(mut f: Figure, on: Joint, length: f32, steel: Paint) {
+    let s = if on == .RHand { 1.0f32 } else { -1.0f32 }
+    let grip = v3(s * 0.076f32, -0.022f32, 0.0f32)
+    f.layer(steel, .Stiff, 0.001f32)
+    f.fine(0.0055f32)
+    f.blade(on, grip.add(v3(0.0f32, 0.0f32, -0.075f32)), length, 0.062f32, 0.016f32, pora_math.QUAT_IDENTITY)
+    f.layer(Paint.metal(BRASS), .Stiff, 0.004f32)
+    f.fine(0.006f32)
+    f.limb(on, grip.add(v3(-0.105f32, 0.0f32, -0.090f32)), grip.add(v3(0.0f32, 0.0f32, -0.074f32)), 0.012f32, 0.015f32)
+    f.limb(on, grip.add(v3(0.105f32, 0.0f32, -0.090f32)), grip.add(v3(0.0f32, 0.0f32, -0.074f32)), 0.012f32, 0.015f32)
+    f.ball(on, grip.add(v3(0.0f32, 0.0f32, 0.112f32)), v3(0.026f32, 0.018f32, 0.026f32))
+    f.layer(Paint.leather([0.05f32, 0.028f32, 0.018f32]), .Stiff, 0.004f32)
+    f.fine(0.006f32)
+    f.limb(on, grip.add(v3(0.0f32, 0.0f32, -0.07f32)), grip.add(v3(0.0f32, 0.0f32, 0.10f32)), 0.014f32, 0.013f32)
+}
+
+/// A kite shield on the left forearm, with a steel rim and boss.
+pub fn Figure.shield(mut f: Figure, color: [f32; 3], steel: Paint) {
+    // The forearm lies along its back, so it faces up in the T-pose
+    let c = v3(-0.15f32, 0.115f32, 0.0f32)
+    let wood = Paint.leather(color)
+    f.layer(wood, .Stiff, 0.01f32)
+    f.fine(0.01f32)
+    f.ball(.LForearm, c.add(v3(0.0f32, -0.09f32, 0.0f32)), v3(0.44f32, 0.13f32, 0.30f32))
+    f.cutting = true
+    f.ball(.LForearm, c.add(v3(0.0f32, -0.108f32, 0.0f32)), v3(0.46f32, 0.13f32, 0.32f32))
+    f.slab(.LForearm, c.add(v3(0.0f32, -0.12f32, 0.0f32)), v3(0.6f32, 0.10f32, 0.6f32), 0.001f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.layer(steel, .Stiff, 0.004f32)
+    f.fine(0.008f32)
+    f.ring(.LForearm, c.add(v3(0.0f32, -0.016f32, 0.0f32)), v3(0.300f32, 0.013f32, 0.206f32), 0.022f32, pora_math.QUAT_IDENTITY)
+    f.ball(.LForearm, c.add(v3(0.0f32, 0.036f32, 0.0f32)), v3(0.062f32, 0.034f32, 0.062f32))
+    f.limb(.LForearm, c.add(v3(-0.28f32, 0.004f32, 0.0f32)), c.add(v3(0.28f32, 0.004f32, 0.0f32)), 0.012f32, 0.012f32)
+}
+
+/// A starved corpse with open ribs, torn trousers and claws. Move it with `Style.Zombie`.
+pub fn ghoul() -> Figure {
+    let f = Figure.new()
+    let skin: [f32; 3] = [0.20f32, 0.205f32, 0.150f32]
+    let blood: [f32; 3] = [0.070f32, 0.004f32, 0.003f32]
+    f.body(Build { muscle: 0.84f32, belly: 0.55f32, limbs: 0.80f32, neck: 0.80f32 }, Paint.skin(skin))
+    f.cutting = true
+    // The belly has fallen in, and one side of the chest is torn open
+    f.ball(.Spine, v3(0.0f32, 0.02f32, -0.125f32), v3(0.095f32, 0.105f32, 0.070f32))
+    f.ball(.Chest, v3(0.085f32, 0.075f32, -0.135f32), v3(0.075f32, 0.095f32, 0.075f32))
+    f.cutting = false
+    // Spine and shoulder blades stand out
+    for i in 0u64..9u64 { f.ball(.Chest, v3(0.0f32, -0.12f32 + 0.043f32 * i.to_f32(), 0.088f32 + 0.012f32 * std.f32.sin(i.to_f32() * 0.4f32)), v3(0.012f32, 0.013f32, 0.018f32)) }
+    f.limb(.UpperChest, v3(-0.015f32, 0.112f32, -0.085f32), v3(-0.150f32, 0.135f32, -0.010f32), 0.012f32, 0.013f32)
+    f.limb(.UpperChest, v3(0.015f32, 0.112f32, -0.085f32), v3(0.150f32, 0.135f32, -0.010f32), 0.012f32, 0.013f32)
+    f.stain(.Chest, v3(0.085f32, 0.06f32, -0.10f32), 0.17f32, blood, 0.95f32)
+    f.stain(.Head, v3(0.0f32, 0.01f32, -0.08f32), 0.075f32, blood, 0.95f32)
+    f.stain(.UpperChest, v3(0.0f32, 0.05f32, -0.10f32), 0.10f32, blood, 0.7f32)
+    f.stain(.LHand, v3(-0.08f32, 0.0f32, 0.0f32), 0.16f32, blood, 0.9f32)
+    f.stain(.RHand, v3(0.08f32, 0.0f32, 0.0f32), 0.22f32, blood, 0.9f32)
+    f.stain(.RThigh, v3(0.03f32, -0.12f32, -0.06f32), 0.10f32, blood, 0.8f32)
+
+    let bone = Paint.bone([0.52f32, 0.45f32, 0.32f32])
+    f.layer(bone, .Stiff, 0.006f32)
+    f.fine(0.006f32)
+    for i in 0u64..5u64 {
+        let k = i.to_f32()
+        f.ring(.Chest, v3(0.0f32, 0.130f32 - k * 0.032f32, 0.006f32), v3(0.122f32 - k * 0.003f32, 0.0085f32, 0.098f32), 0.016f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), 0.22f32))
+    }
+    f.cutting = true
+    f.slab(.Chest, v3(-0.20f32, 0.06f32, 0.0f32), v3(0.205f32, 0.2f32, 0.3f32), 0.001f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.limb(.LForearm, v3(0.012f32, 0.012f32, 0.022f32), v3(-0.03f32, 0.004f32, 0.024f32), 0.014f32, 0.008f32)
+    f.layer(Paint.skin([0.060f32, 0.006f32, 0.005f32]), .Stiff, 0.02f32)
+    f.ball(.Chest, v3(0.045f32, 0.06f32, 0.0f32), v3(0.085f32, 0.105f32, 0.075f32))
+
+    f.layer(Paint.cloth([0.050f32, 0.042f32, 0.030f32]), .Soft, 0.03f32)
+    f.fine(0.009f32)
+    f.cover([.Hips, .LThigh], 0.013f32)
+    f.folds(0.009f32)
+    f.cutting = true
+    f.slab(.Hips, v3(0.0f32, 0.17f32, 0.0f32), v3(0.4f32, 0.10f32, 0.4f32), 0.002f32, pora_math.QUAT_IDENTITY)
+    f.ball(.LThigh, v3(-0.05f32, -0.20f32, -0.085f32), v3(0.050f32, 0.075f32, 0.05f32))
+    f.one_side = true
+    f.slab(.LThigh, v3(0.0f32, -0.44f32, 0.0f32), v3(0.2f32, 0.12f32, 0.3f32), 0.002f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), 0.35f32))
+    f.one_side = false
+    f.cutting = false
+    f.layer(Paint.leather([0.055f32, 0.032f32, 0.018f32]), .Stiff, 0.004f32)
+    f.fine(0.007f32)
+    f.ring(.Hips, v3(0.0f32, 0.065f32, -0.018f32), v3(0.150f32, 0.013f32, 0.112f32), 0.016f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), 0.08f32))
+    f.limb(.Hips, v3(0.03f32, 0.06f32, -0.125f32), v3(0.05f32, -0.11f32, -0.128f32), 0.008f32, 0.006f32)
+
+    f.head(0.85f32, Paint.skin([0.235f32, 0.225f32, 0.165f32]))
+    f.eyes(Paint.glowing([1.0f32, 0.42f32, 0.06f32]))
+    // Teeth
+    f.layer(bone, .Stiff, 0.001f32)
+    f.fine(0.004f32)
+    for i in 0u64..6u64 {
+        let x = -0.0175f32 + 0.007f32 * i.to_f32()
+        f.limb(.Head, v3(x, 0.042f32, -0.079f32), v3(x, 0.030f32, -0.081f32), 0.0038f32, 0.0026f32)
+        f.limb(.Head, v3(x, 0.022f32, -0.076f32), v3(x, 0.031f32, -0.079f32), 0.0036f32, 0.0024f32)
+    }
+    f.claws(1.12f32, Paint.skin([0.15f32, 0.145f32, 0.105f32]), bone)
+    f
+}
+
+/// Open hands with long nails instead of `fists`.
+pub fn Figure.claws(mut f: Figure, size: f32, skin: Paint, nails: Paint) {
+    let s = size
+    f.layer(skin, .Stiff, 0.008f32)
+    f.fine(0.006f32)
+    f.limb(.LHand, v3(0.02f32, 0.0f32, 0.0f32), v3(-0.02f32, 0.0f32, 0.0f32), 0.021f32 * s, 0.024f32 * s)
+    f.slab(.LHand, v3(-0.050f32 * s, 0.0f32, 0.0f32), v3(0.040f32 * s, 0.012f32 * s, 0.036f32 * s), 0.011f32, pora_math.QUAT_IDENTITY)
+    let ends: [pora_math.Vec3; 5] = [pora_math.VEC3_ZERO; 5]
+    for i in 0u64..4u64 {
+        let k = i.to_f32() - 1.5f32
+        let (a, b, c) = (v3(-0.086f32 * s, 0.004f32, k * 0.021f32 * s), v3(-0.128f32 * s, -0.004f32, k * 0.026f32 * s), v3(-0.150f32 * s, -0.034f32 * s, k * 0.028f32 * s))
+        f.limb(.LHand, a, b, 0.0105f32 * s, 0.0085f32 * s)
+        f.limb(.LHand, b, c, 0.0085f32 * s, 0.0070f32 * s)
+        ends[i] = c
+    }
+    let (t1, t2) = (v3(-0.055f32 * s, -0.012f32, -0.062f32 * s), v3(-0.082f32 * s, -0.034f32 * s, -0.068f32 * s))
+    f.limb(.LHand, v3(-0.022f32 * s, -0.002f32, -0.030f32 * s), t1, 0.012f32 * s, 0.0095f32 * s)
+    f.limb(.LHand, t1, t2, 0.0095f32 * s, 0.0075f32 * s)
+    ends[4] = t2
+    f.layer(nails, .Stiff, 0.001f32)
+    f.fine(0.0045f32)
+    for e in ends { f.limb(.LHand, e, e.add(v3(-0.004f32, -0.034f32 * s, 0.0f32)), 0.0062f32 * s, 0.0024f32) }
+}
+
+/// A giant butcher with an iron mask, horns and a cleaver. Give it `height` 2.3 or more and `Style.Heavy`.
+pub fn brute() -> Figure {
+    let f = Figure.new()
+    let skin: [f32; 3] = [0.36f32, 0.19f32, 0.135f32]
+    let iron = Paint { color: [0.15f32, 0.14f32, 0.135f32], surface: .Metal, rough: 0.55f32, metal: 0.95f32, glow: 0.0f32, wear: 0.95f32 }
+    let blood: [f32; 3] = [0.085f32, 0.005f32, 0.004f32]
+    f.body(Build { muscle: 1.42f32, belly: 1.75f32, limbs: 1.42f32, neck: 1.55f32 }, Paint.skin(skin))
+    // Belly, trapezius and heavy forearms
+    f.ball(.Spine, v3(0.0f32, -0.01f32, -0.075f32), v3(0.175f32, 0.150f32, 0.130f32))
+    f.ball(.UpperChest, v3(-0.09f32, 0.17f32, 0.045f32), v3(0.115f32, 0.060f32, 0.075f32))
+    f.ball(.UpperChest, v3(0.09f32, 0.17f32, 0.045f32), v3(0.115f32, 0.060f32, 0.075f32))
+    f.ball(.LForearm, v3(-0.10f32, 0.002f32, 0.0f32), v3(0.115f32, 0.066f32, 0.070f32))
+    f.stain(.Spine, v3(0.06f32, 0.08f32, -0.20f32), 0.14f32, blood, 0.85f32)
+    f.stain(.RForearm, v3(0.16f32, 0.0f32, -0.02f32), 0.20f32, blood, 0.9f32)
+    f.stain(.UpperChest, v3(-0.12f32, 0.02f32, -0.13f32), 0.09f32, blood, 0.7f32)
+
+    f.layer(Paint.cloth([0.040f32, 0.032f32, 0.026f32]), .Soft, 0.03f32)
+    f.cover([.LThigh, .LShin], 0.014f32)
+    f.folds(0.009f32)
+    // Apron and belt
+    f.layer(Paint.leather([0.095f32, 0.045f32, 0.022f32]), .Loose, 0.012f32)
+    f.fine(0.010f32)
+    f.skirt(.Hips, v3(0.0f32, 0.10f32, -0.02f32), v3(0.0f32, -0.42f32, -0.02f32), 0.235f32, 0.315f32, 0.020f32)
+    f.cutting = true
+    f.slab(.Hips, v3(0.0f32, -0.2f32, 0.33f32), v3(0.5f32, 0.5f32, 0.26f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.folds(0.006f32)
+    f.stain(.Hips, v3(0.05f32, -0.22f32, -0.28f32), 0.20f32, blood, 0.95f32)
+    f.layer(Paint.fur([0.060f32, 0.042f32, 0.028f32]), .Loose, 0.03f32)
+    f.ring(.Hips, v3(0.0f32, -0.02f32, 0.0f32), v3(0.285f32, 0.075f32, 0.245f32), 0.055f32, pora_math.QUAT_IDENTITY)
+    f.folds(0.014f32)
+    f.layer(Paint.leather([0.050f32, 0.028f32, 0.016f32]), .Stiff, 0.005f32)
+    f.fine(0.008f32)
+    f.ring(.Hips, v3(0.0f32, 0.085f32, -0.045f32), v3(0.236f32, 0.034f32, 0.196f32), 0.026f32, pora_math.QUAT_IDENTITY)
+    // A strap across the chest that holds the shoulder iron
+    f.ring(.UpperChest, v3(0.0f32, -0.05f32, -0.012f32), v3(0.268f32, 0.026f32, 0.196f32), 0.026f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), 0.62f32))
+    f.limb(.LForearm, v3(-0.13f32, 0.0f32, 0.0f32), v3(-0.245f32, 0.0f32, -0.004f32), 0.072f32, 0.056f32)
+    f.cover([.LFoot, .LToe], 0.022f32)
+    f.limb(.LShin, v3(0.0f32, -0.22f32, 0.024f32), v3(0.0f32, -0.41f32, 0.032f32), 0.088f32, 0.074f32)
+
+    f.layer(iron, .Stiff, 0.005f32)
+    f.fine(0.009f32)
+    f.ball(.Hips, v3(0.0f32, 0.085f32, -0.246f32), v3(0.066f32, 0.060f32, 0.022f32))
+    f.ring(.LForearm, v3(-0.150f32, 0.0f32, 0.0f32), v3(0.079f32, 0.013f32, 0.079f32), 0.020f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), 1.5708f32))
+    f.ring(.LForearm, v3(-0.225f32, 0.0f32, 0.0f32), v3(0.071f32, 0.013f32, 0.071f32), 0.020f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), 1.5708f32))
+    f.one_side = true
+    for i in 0u64..2u64 {
+        let k = i.to_f32()
+        f.ball(.LArm, v3(-0.015f32 - k * 0.075f32, 0.020f32, 0.0f32), v3(0.120f32, 0.160f32 - k * 0.022f32, 0.165f32 - k * 0.020f32))
+    }
+    for p in [v3(-0.02f32, 0.15f32, -0.07f32), v3(-0.02f32, 0.165f32, 0.03f32), v3(-0.09f32, 0.135f32, -0.02f32)] { f.limb(.LArm, p, p.add(v3(-0.025f32, 0.10f32, 0.0f32)), 0.022f32, 0.003f32) }
+    f.cutting = true
+    f.ball(.LArm, v3(-0.03f32, -0.01f32, 0.0f32), v3(0.20f32, 0.120f32, 0.126f32))
+    f.slab(.LArm, v3(0.0f32, -0.13f32, 0.0f32), v3(0.4f32, 0.10f32, 0.4f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.one_side = false
+
+    // Head: a riveted mask over the face and horns
+    f.head(0.1f32, Paint.skin(skin))
+    f.layer(iron, .Stiff, 0.010f32)
+    f.fine(0.006f32)
+    f.ball(.Head, v3(0.0f32, 0.095f32, -0.006f32), v3(0.100f32, 0.132f32, 0.122f32))
+    f.slab(.Head, v3(0.0f32, 0.052f32, -0.108f32), v3(0.046f32, 0.060f32, 0.018f32), 0.012f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), 0.14f32))
+    f.limb(.Head, v3(-0.065f32, 0.128f32, -0.106f32), v3(0.065f32, 0.128f32, -0.106f32), 0.013f32, 0.013f32)
+    f.cutting = true
+    for s in [-1.0f32, 1.0f32] { f.ball(.Head, v3(s * 0.034f32, 0.100f32, -0.130f32), v3(0.019f32, 0.0115f32, 0.055f32)) }
+    for i in 0u64..5u64 { f.slab(.Head, v3(-0.028f32 + 0.014f32 * i.to_f32(), 0.030f32, -0.135f32), v3(0.0030f32, 0.024f32, 0.022f32), 0.002f32, pora_math.QUAT_IDENTITY) }
+    f.cutting = false
+    f.layer(Paint.glowing([1.0f32, 0.16f32, 0.03f32]), .Stiff, 0.001f32)
+    f.fine(0.005f32)
+    for s in [-1.0f32, 1.0f32] { f.ball(.Head, v3(s * 0.034f32, 0.100f32, -0.090f32), v3(0.012f32, 0.008f32, 0.010f32)) }
+    f.layer(Paint.bone([0.30f32, 0.25f32, 0.18f32]), .Stiff, 0.012f32)
+    f.fine(0.0075f32)
+    for s in [-1.0f32, 1.0f32] {
+        let (a, b, c, d) = (v3(s * 0.075f32, 0.165f32, -0.02f32), v3(s * 0.150f32, 0.200f32, -0.03f32), v3(s * 0.200f32, 0.270f32, -0.075f32), v3(s * 0.190f32, 0.350f32, -0.130f32))
+        f.limb(.Head, a, b, 0.034f32, 0.028f32)
+        f.limb(.Head, b, c, 0.028f32, 0.019f32)
+        f.limb(.Head, c, d, 0.019f32, 0.004f32)
+    }
+    f.fists(1.55f32, Paint.skin(skin))
+
+    // The cleaver: a broad plate with a hole, sharp towards the knuckles
+    let grip = v3(0.112f32, -0.032f32, 0.0f32)
+    f.layer(iron, .Stiff, 0.002f32)
+    f.fine(0.008f32)
+    f.slab(.RHand, grip.add(v3(0.055f32, 0.0f32, -0.42f32)), v3(0.120f32, 0.0085f32, 0.27f32), 0.006f32, tilt(v3(0.0f32, 1.0f32, 0.0f32), 0.06f32))
+    f.limb(.RHand, grip.add(v3(-0.045f32, 0.0f32, -0.16f32)), grip.add(v3(-0.030f32, 0.0f32, -0.68f32)), 0.016f32, 0.013f32)
+    f.cutting = true
+    f.limb(.RHand, grip.add(v3(0.12f32, -0.05f32, -0.63f32)), grip.add(v3(0.12f32, 0.05f32, -0.63f32)), 0.030f32, 0.030f32)
+    f.cutting = false
+    f.stain(.RHand, grip.add(v3(0.14f32, 0.0f32, -0.45f32)), 0.20f32, blood, 0.95f32)
+    f.layer(Paint.leather([0.045f32, 0.026f32, 0.016f32]), .Stiff, 0.004f32)
+    f.fine(0.008f32)
+    f.limb(.RHand, grip.add(v3(0.0f32, 0.0f32, -0.17f32)), grip.add(v3(0.0f32, 0.0f32, 0.17f32)), 0.022f32, 0.024f32)
+    f
+}
+
+/// A hooded sorcerer in a long robe with bone shoulders. Only two eyes glow under the hood.
+pub fn cultist() -> Figure {
+    let f = Figure.new()
+    let robe: [f32; 3] = [0.034f32, 0.024f32, 0.050f32]
+    let trim: [f32; 3] = [0.22f32, 0.105f32, 0.018f32]
+    f.body(Build { muscle: 0.92f32, belly: 0.85f32, limbs: 0.90f32, neck: 0.95f32 }, Paint.skin([0.30f32, 0.25f32, 0.22f32]))
+    f.layer(Paint.cloth(robe), .Soft, 0.035f32)
+    f.cover([.Chest, .UpperChest, .Spine, .Hips, .Neck, .LArm], 0.018f32)
+    f.folds(0.009f32)
+    f.layer(Paint.leather([0.032f32, 0.020f32, 0.014f32]), .Soft, 0.02f32)
+    f.cover([.LFoot, .LToe, .LShin], 0.012f32)
+    // Wide sleeves
+    f.layer(Paint.cloth(robe), .Soft, 0.02f32)
+    f.fine(0.009f32)
+    f.limb(.LForearm, v3(0.04f32, 0.0f32, 0.0f32), v3(-0.215f32, -0.012f32, 0.0f32), 0.056f32, 0.104f32)
+    f.cutting = true
+    f.limb(.LForearm, v3(0.0f32, 0.0f32, 0.0f32), v3(-0.260f32, -0.012f32, 0.0f32), 0.038f32, 0.092f32)
+    f.slab(.LForearm, v3(-0.30f32, 0.0f32, 0.0f32), v3(0.095f32, 0.2f32, 0.2f32), 0.002f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.folds(0.010f32)
+    // The robe down to the feet, open at the front
+    f.layer(Paint.cloth(robe), .Loose, 0.015f32)
+    f.fine(0.010f32)
+    f.skirt(.Hips, v3(0.0f32, 0.145f32, -0.012f32), v3(0.0f32, -0.80f32, 0.0f32), 0.178f32, 0.335f32, 0.022f32)
+    f.cutting = true
+    f.blade(.Hips, v3(0.0f32, -0.95f32, -0.30f32), 1.02f32, 0.34f32, 0.7f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), 1.45f32))
+    f.cutting = false
+    f.folds(0.016f32)
+    // A strip of cloth hangs in front, held by a belt
+    f.layer(Paint.cloth([0.110f32, 0.012f32, 0.016f32]), .Loose, 0.006f32)
+    f.fine(0.009f32)
+    f.slab(.Hips, v3(0.0f32, -0.24f32, -0.262f32), v3(0.068f32, 0.35f32, 0.011f32), 0.006f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), 0.17f32))
+    f.folds(0.006f32)
+    f.layer(Paint.metal(trim), .Stiff, 0.004f32)
+    f.fine(0.007f32)
+    f.ring(.Hips, v3(0.0f32, 0.105f32, -0.012f32), v3(0.192f32, 0.021f32, 0.190f32), 0.020f32, pora_math.QUAT_IDENTITY)
+    f.ball(.Hips, v3(0.0f32, 0.105f32, -0.204f32), v3(0.034f32, 0.034f32, 0.014f32))
+    f.ring(.UpperChest, v3(0.0f32, 0.130f32, -0.010f32), v3(0.165f32, 0.011f32, 0.150f32), 0.016f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), -0.32f32))
+    f.limb(.UpperChest, v3(0.0f32, 0.055f32, -0.150f32), v3(0.0f32, 0.02f32, -0.156f32), 0.016f32, 0.022f32)
+    f.layer(Paint.glowing([0.35f32, 0.10f32, 1.0f32]), .Stiff, 0.002f32)
+    f.fine(0.005f32)
+    f.ball(.UpperChest, v3(0.0f32, 0.018f32, -0.170f32), v3(0.013f32, 0.017f32, 0.014f32))
+
+    // Shoulders of bone
+    f.layer(Paint.bone([0.44f32, 0.38f32, 0.27f32]), .Stiff, 0.012f32)
+    f.fine(0.007f32)
+    f.ball(.LArm, v3(0.0f32, 0.055f32, 0.0f32), v3(0.075f32, 0.040f32, 0.080f32))
+    for i in 0u64..3u64 {
+        let z = (i.to_f32() - 1.0f32) * 0.058f32
+        let (a, b, c) = (v3(-0.02f32, 0.075f32, z), v3(-0.095f32, 0.120f32, z * 1.5f32), v3(-0.120f32, 0.215f32, z * 1.9f32))
+        f.limb(.LArm, a, b, 0.021f32, 0.017f32)
+        f.limb(.LArm, b, c, 0.017f32, 0.003f32)
+    }
+
+    // The hood: a pointed shell, dark inside
+    f.layer(Paint.cloth(robe), .Stiff, 0.02f32)
+    f.fine(0.007f32)
+    f.ball(.Head, v3(0.0f32, 0.105f32, 0.012f32), v3(0.124f32, 0.152f32, 0.148f32))
+    f.limb(.Head, v3(0.0f32, 0.205f32, 0.02f32), v3(0.0f32, 0.245f32, 0.115f32), 0.055f32, 0.022f32)
+    f.limb(.Head, v3(0.0f32, 0.02f32, 0.01f32), v3(0.0f32, -0.065f32, 0.02f32), 0.112f32, 0.135f32)
+    f.limb(.Head, v3(0.0f32, 0.225f32, -0.085f32), v3(0.0f32, 0.17f32, 0.0f32), 0.034f32, 0.06f32)
+    f.cutting = true
+    f.ball(.Head, v3(0.0f32, 0.088f32, -0.115f32), v3(0.082f32, 0.128f32, 0.130f32))
+    f.cutting = false
+    f.folds(0.005f32)
+    f.layer(Paint.cloth([0.003f32, 0.002f32, 0.004f32]), .Stiff, 0.01f32)
+    f.ball(.Head, v3(0.0f32, 0.088f32, -0.012f32), v3(0.092f32, 0.115f32, 0.088f32))
+    f.layer(Paint.glowing([0.45f32, 0.16f32, 1.0f32]), .Stiff, 0.001f32)
+    f.fine(0.004f32)
+    for s in [-1.0f32, 1.0f32] { f.ball(.Head, v3(s * 0.030f32, 0.098f32, -0.096f32), v3(0.0125f32, 0.0055f32, 0.007f32)) }
+    f.claws(1.0f32, Paint.skin([0.21f32, 0.18f32, 0.17f32]), Paint.bone([0.03f32, 0.025f32, 0.03f32]))
+    f
+}
+
+/// A dead king in burnt plate: fire shows through the cracks, in the eyes and along the edge of the great sword. Made to
+/// be drawn large, as the last foe of a game.
+pub fn warden() -> Figure {
+    let f = Figure.new()
+    let plate = Paint { color: [0.060f32, 0.055f32, 0.056f32], surface: .Metal, rough: 0.50f32, metal: 0.95f32, glow: 0.0f32, wear: 0.9f32 }
+    let gold = Paint { color: [0.24f32, 0.12f32, 0.028f32], surface: .Metal, rough: 0.45f32, metal: 1.0f32, glow: 0.0f32, wear: 0.9f32 }
+    let ember = Paint.glowing([1.0f32, 0.20f32, 0.025f32])
+    let ash: [f32; 3] = [0.028f32, 0.020f32, 0.022f32]
+    f.body(Build { muscle: 1.28f32, belly: 1.05f32, limbs: 1.22f32, neck: 1.2f32 }, Paint.bone([0.11f32, 0.085f32, 0.070f32]))
+    f.layer(Paint.cloth(ash), .Soft, 0.03f32)
+    f.cover([.Chest, .UpperChest, .Spine, .Hips, .Neck, .LArm, .LThigh, .LShin], 0.013f32)
+    f.folds(0.007f32)
+
+    // A torn skirt under the plates and a cloak down the back
+    f.layer(Paint.cloth([0.055f32, 0.008f32, 0.008f32]), .Loose, 0.012f32)
+    f.fine(0.010f32)
+    f.skirt(.Hips, v3(0.0f32, 0.07f32, -0.01f32), v3(0.0f32, -0.62f32, 0.0f32), 0.215f32, 0.335f32, 0.020f32)
+    f.cutting = true
+    f.blade(.Hips, v3(0.0f32, -0.78f32, -0.30f32), 0.86f32, 0.30f32, 0.6f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), 1.45f32))
+    for i in 0u64..7u64 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * 0.898f32)
+        f.ball(.Hips, v3(sn * 0.33f32, -0.64f32, cs * 0.33f32), v3(0.075f32, 0.15f32 + 0.05f32 * (i % 3u64).to_f32(), 0.075f32))
+    }
+    f.cutting = false
+    f.folds(0.014f32)
+    f.layer(Paint.cloth(ash), .Loose, 0.012f32)
+    f.fine(0.010f32)
+    f.slab(.UpperChest, v3(0.0f32, -0.17f32, 0.205f32), v3(0.235f32, 0.36f32, 0.012f32), 0.010f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), -0.13f32))
+    f.folds(0.018f32)
+
+    // The fire inside: the plates on top of it leave gaps
+    f.layer(ember, .Stiff, 0.004f32)
+    f.fine(0.008f32)
+    f.ball(.UpperChest, v3(0.0f32, -0.02f32, 0.004f32), v3(0.238f32, 0.210f32, 0.199f32))
+    f.ball(.UpperChest, v3(0.0f32, -0.150f32, -0.006f32), v3(0.194f32, 0.138f32, 0.163f32))
+    f.layer(plate, .Stiff, 0.004f32)
+    f.fine(0.007f32)
+    f.ball(.UpperChest, v3(0.0f32, -0.010f32, 0.006f32), v3(0.250f32, 0.222f32, 0.212f32))
+    f.ball(.UpperChest, v3(0.0f32, -0.150f32, -0.006f32), v3(0.206f32, 0.150f32, 0.176f32))
+    f.limb(.UpperChest, v3(0.0f32, 0.08f32, -0.165f32), v3(0.0f32, -0.24f32, -0.160f32), 0.022f32, 0.014f32)
+    f.cutting = true
+    f.ball(.UpperChest, v3(0.0f32, 0.225f32, -0.01f32), v3(0.105f32, 0.09f32, 0.14f32))
+    f.ball(.UpperChest, v3(-0.270f32, 0.115f32, 0.02f32), v3(0.075f32, 0.115f32, 0.12f32))
+    f.ball(.UpperChest, v3(0.270f32, 0.115f32, 0.02f32), v3(0.075f32, 0.115f32, 0.12f32))
+    // Cracks, wide at the heart and thin at the ends
+    for c in [[0.015f32, 0.055f32, 0.100f32, 0.115f32], [0.020f32, 0.040f32, -0.090f32, -0.005f32], [-0.010f32, 0.030f32, 0.060f32, -0.150f32], [0.100f32, 0.110f32, 0.150f32, 0.030f32], [-0.080f32, 0.000f32, -0.140f32, 0.080f32], [0.055f32, -0.140f32, 0.110f32, -0.200f32]] {
+        f.limb(.UpperChest, v3(c[0], c[1], -0.212f32), v3(c[2], c[3], -0.185f32), 0.032f32, 0.016f32)
+    }
+    f.cutting = false
+
+    // Plates around the waist, three layers of shoulder iron with spikes, arms and legs
+    f.layer(plate, .Stiff, 0.004f32)
+    f.fine(0.008f32)
+    for i in 0u64..5u64 {
+        let k = i.to_f32()
+        f.ring(.Hips, v3(0.0f32, 0.185f32 - k * 0.040f32, -0.014f32), v3(0.186f32 + k * 0.014f32, 0.026f32, 0.156f32 + k * 0.013f32), 0.018f32, pora_math.QUAT_IDENTITY)
+    }
+    for i in 0u64..3u64 {
+        let k = i.to_f32()
+        f.ball(.LArm, v3(0.012f32 - k * 0.058f32, 0.026f32, 0.0f32), v3(0.112f32 - k * 0.006f32, 0.165f32 - k * 0.022f32, 0.168f32 - k * 0.020f32))
+    }
+    for p in [v3(0.02f32, 0.160f32, -0.08f32), v3(0.01f32, 0.180f32, 0.02f32), v3(-0.065f32, 0.150f32, -0.03f32)] { f.limb(.LArm, p, p.add(v3(-0.045f32, 0.135f32, 0.0f32)), 0.024f32, 0.002f32) }
+    f.cutting = true
+    f.ball(.LArm, v3(-0.02f32, -0.012f32, 0.0f32), v3(0.21f32, 0.110f32, 0.118f32))
+    f.slab(.LArm, v3(0.0f32, -0.135f32, 0.0f32), v3(0.4f32, 0.10f32, 0.4f32), 0.01f32, pora_math.QUAT_IDENTITY)
+    f.cutting = false
+    f.layer(plate, .Stiff, 0.005f32)
+    f.fine(0.008f32)
+    f.ball(.LForearm, v3(0.0f32, 0.0f32, 0.014f32), v3(0.058f32, 0.066f32, 0.070f32))
+    f.limb(.LForearm, v3(0.02f32, 0.0f32, 0.060f32), v3(0.075f32, 0.0f32, 0.165f32), 0.028f32, 0.003f32)
+    f.limb(.LForearm, v3(-0.075f32, 0.0f32, 0.0f32), v3(-0.240f32, 0.0f32, -0.004f32), 0.076f32, 0.058f32)
+    f.ball(.LThigh, v3(-0.014f32, -0.215f32, -0.026f32), v3(0.100f32, 0.155f32, 0.092f32))
+    f.ball(.LShin, v3(0.0f32, 0.012f32, -0.034f32), v3(0.076f32, 0.070f32, 0.066f32))
+    f.limb(.LShin, v3(0.0f32, 0.02f32, -0.080f32), v3(0.0f32, 0.085f32, -0.135f32), 0.024f32, 0.003f32)
+    f.limb(.LShin, v3(0.0f32, -0.090f32, -0.004f32), v3(0.0f32, -0.385f32, 0.018f32), 0.076f32, 0.062f32)
+    f.cover([.LFoot, .LToe], 0.022f32)
+
+    // The helmet: a slit with burning eyes, bars over the mouth and a crown of iron thorns
+    f.head(0.6f32, Paint.bone([0.13f32, 0.10f32, 0.08f32]))
+    f.layer(plate, .Stiff, 0.008f32)
+    f.fine(0.006f32)
+    f.ball(.Head, v3(0.0f32, 0.098f32, -0.004f32), v3(0.106f32, 0.140f32, 0.128f32))
+    f.limb(.Head, v3(0.0f32, 0.16f32, -0.118f32), v3(0.0f32, -0.02f32, -0.128f32), 0.014f32, 0.020f32)
+    f.cutting = true
+    for s in [-1.0f32, 1.0f32] {
+        f.slab(.Head, v3(s * 0.044f32, 0.104f32, -0.135f32), v3(0.032f32, 0.0085f32, 0.060f32), 0.004f32, tilt(v3(0.0f32, 0.0f32, 1.0f32), s * 0.28f32))
+        for i in 0u64..3u64 { f.slab(.Head, v3(s * (0.026f32 + 0.016f32 * i.to_f32()), 0.030f32, -0.135f32), v3(0.0035f32, 0.030f32, 0.045f32), 0.002f32, pora_math.QUAT_IDENTITY) }
+    }
+    f.cutting = false
+    f.layer(ember, .Stiff, 0.001f32)
+    f.fine(0.005f32)
+    for s in [-1.0f32, 1.0f32] { f.ball(.Head, v3(s * 0.040f32, 0.103f32, -0.094f32), v3(0.026f32, 0.012f32, 0.012f32)) }
+    f.layer(gold, .Stiff, 0.004f32)
+    f.fine(0.006f32)
+    f.ring(.Head, v3(0.0f32, 0.165f32, 0.0f32), v3(0.108f32, 0.018f32, 0.122f32), 0.014f32, tilt(v3(1.0f32, 0.0f32, 0.0f32), 0.10f32))
+    for i in 0u64..9u64 {
+        let a = i.to_f32() * 0.6981f32
+        let (sn, cs) = std.f32.sin_cos(a)
+        let foot = v3(sn * 0.106f32, 0.170f32 - cs * 0.010f32, -cs * 0.120f32)
+        let high = if i % 2u64 == 0u64 { 0.155f32 } else { 0.090f32 }
+        f.limb(.Head, foot, foot.add(v3(sn * 0.045f32, high, -cs * 0.045f32)), 0.015f32, 0.002f32)
+    }
+    f.fists(1.45f32, plate)
+
+    // The great sword, with fire along the middle of the blade
+    let grip = v3(0.100f32, -0.028f32, 0.0f32)
+    f.layer(plate, .Stiff, 0.002f32)
+    f.fine(0.007f32)
+    f.blade(.RHand, grip.add(v3(0.0f32, 0.0f32, -0.11f32)), 1.15f32, 0.125f32, 0.024f32, pora_math.QUAT_IDENTITY)
+    f.layer(ember, .Stiff, 0.001f32)
+    f.fine(0.007f32)
+    f.blade(.RHand, grip.add(v3(0.0f32, 0.0f32, -0.14f32)), 0.92f32, 0.028f32, 0.034f32, pora_math.QUAT_IDENTITY)
+    f.layer(gold, .Stiff, 0.004f32)
+    f.fine(0.007f32)
+    f.limb(.RHand, grip.add(v3(-0.150f32, 0.0f32, -0.150f32)), grip.add(v3(0.0f32, 0.0f32, -0.105f32)), 0.010f32, 0.022f32)
+    f.limb(.RHand, grip.add(v3(0.150f32, 0.0f32, -0.150f32)), grip.add(v3(0.0f32, 0.0f32, -0.105f32)), 0.010f32, 0.022f32)
+    f.ball(.RHand, grip.add(v3(0.0f32, 0.0f32, 0.170f32)), v3(0.034f32, 0.024f32, 0.034f32))
+    f.layer(Paint.leather([0.045f32, 0.026f32, 0.016f32]), .Stiff, 0.004f32)
+    f.fine(0.008f32)
+    f.limb(.RHand, grip.add(v3(0.0f32, 0.0f32, -0.10f32)), grip.add(v3(0.0f32, 0.0f32, 0.16f32)), 0.019f32, 0.018f32)
+    f
+}

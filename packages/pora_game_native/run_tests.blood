@@ -1,0 +1,34 @@
+namespace pora_game_native.tests
+
+fn window(code: u32, buttons: u32) -> pora_metal.WindowInput {
+    let codes = [0u32; 4]
+    if code < 128u32 { codes[(code / 32u32).to_u64()] = 1u32 << (code % 32u32) }
+    pora_metal.WindowInput {
+        move_x: 0.0f32, move_z: 0.0f32, dash: 0u32, diag_mode: 0u32, reload_requested: 0u32, quit_requested: 0u32,
+        width: 64u32, height: 64u32, cursor_ndc_x: 0.0f32, cursor_ndc_y: 0.0f32, buttons, rpg_cmd_op: 0u32, rpg_cmd_arg: 0u32,
+        key_codes: codes,
+    }
+}
+
+test "Mac key codes and mouse buttons reach the right keys" {
+    let codes: [(u32, pora_game.Key); 14] = [
+        (0u32, .A), (1u32, .S), (2u32, .D), (13u32, .W), (6u32, .Z), (29u32, .Num0), (18u32, .Num1), (25u32, .Num9),
+        (126u32, .Up), (124u32, .Right), (49u32, .Space), (36u32, .Enter), (56u32, .Shift), (59u32, .Ctrl),
+    ]
+    for i in 0..codes.len() {
+        let (code, key) = codes[i]
+        assert pora_game_native.keys_from_window(window(code, 0u32)) == key.mask()
+    }
+    assert pora_game_native.keys_from_window(window(999u32, 3u32)) == (pora_game.Key.MouseLeft.mask() | pora_game.Key.MouseRight.mask())
+    assert pora_game_native.keys_from_window(window(53u32, 0u32)) == 0u64
+    let pad = window(999u32, 0u32)
+    pad.pad_buttons = 1u32 | (1u32 << 12u32)
+    assert pora_game_native.keys_from_window(pad) == (pora_game.Key.PadA.mask() | pora_game.Key.PadStart.mask())
+}
+
+test "a WAV file has the right header and samples" {
+    let w = pora_game_native.wav([0.0f32, 1.0f32, -1.0f32, 0.5f32])
+    assert w.len() == 52u64
+    assert w[40] == 8u8 && w[4] == 44u8 && w[22] == 2u8 && w[34] == 16u8
+    assert w[44] == 0u8 && w[46] == 255u8 && w[47] == 127u8 && w[48] == 1u8 && w[49] == 128u8
+}

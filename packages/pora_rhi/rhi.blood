@@ -5,7 +5,7 @@
 namespace pora_rhi
 
 pub const MAX_POINT_LIGHTS: u32 = 1024u32
-pub const MAX_MESH_ASSETS: u32 = 64u32
+pub const MAX_MESH_ASSETS: u32 = 256u32
 pub const MAX_DRAW_INSTANCES: u32 = 4096u32
 pub const MAX_GPU_PARTICLES: u32 = 4096u32
 pub const MAX_PARTICLE_EMITTERS: u32 = 16u32
@@ -41,12 +41,25 @@ pub const PORA_FLAG_COMPETITIVE_ESPORTS: u32 = 8192u32
 pub const PORA_FLAG_NANITE_VISBUF: u32 = 16384u32
 pub const PORA_FLAG_NB_SVT: u32 = 32768u32
 pub const PORA_FLAG_TSR_MOTION: u32 = 65536u32
+pub const PORA_FLAG_GPU_PCG: u32 = 131072u32
 pub const PORA_FLAG_WAVE4_ALL: u32 = 63u32
 pub const PORA_FLAG_WAVE5_ALL: u32 = 1023u32
 pub const PORA_FLAG_WAVE6_SW_ALL: u32 = 4095u32
 pub const PORA_FLAG_WAVE6_HW_ALL: u32 = 8191u32
 pub const PORA_FLAG_WAVE8_SW_ALL: u32 = 118783u32
 pub const PORA_FLAG_WAVE8_HW_ALL: u32 = 122879u32
+pub const PORA_FLAG_WAVE10_SW_ALL: u32 = 249855u32
+pub const PORA_FLAG_WAVE10_HW_ALL: u32 = 253951u32
+
+// Wave 10 Frozen PoE2-style ~55° Top-Down Isometric ARPG Camera & GPU PCG Scatter Constants.
+pub const W10_CAM_OFFSET_Y: f32 = 16.8f32
+pub const W10_CAM_OFFSET_Z: f32 = 11.8f32
+pub const W10_CAM_TARGET_Y: f32 = 0.85f32
+pub const W10_CAM_FOV_RAD: f32 = 0.60f32
+pub const W10_VSM_ORTHO_HALF: f32 = 20.0f32
+pub const W10_PCG_GRID_DIM: u32 = 24u32
+pub const W10_PCG_MAX_INSTANCES: u32 = 576u32
+pub const W10_PCG_COUNTER_SLOT: u32 = 144u32
 
 // Frozen `NaniteClusterGpu.cluster_flags` & Visibility Buffer bit masks.
 pub const NANITE_CLUSTER_LEAF: u32 = 1u32
@@ -55,7 +68,7 @@ pub const NANITE_CLUSTER_SKINNED: u32 = 4u32
 pub const NANITE_CLUSTER_DOUBLE_SIDED: u32 = 8u32
 pub const NANITE_VIS_SW_BIT: u32 = 0x8000_0000u32
 
-// Wave 9 Frozen 27 Organic Sculpted Mesh Asset IDs (`0..26 << MAX_MESH_ASSETS = 64`).
+// Wave 9 Frozen 27 Organic Sculpted Mesh Asset IDs (`0..26 << MAX_MESH_ASSETS`).
 pub const W9_MESH_ID_TERRAIN_HIGHLANDS_CORE: u32 = 0u32
 pub const W9_MESH_ID_TERRAIN_HIGHLANDS_OUTER: u32 = 1u32
 pub const W9_MESH_ID_TERRAIN_MIRE_CORE: u32 = 2u32
@@ -398,8 +411,18 @@ pub fn pack_nanite_counts_lod_page(tri_count: u32, vert_count: u32, lod_level: u
     (tri_count & 0xFFu32) | ((vert_count & 0xFFu32) << 8u32) | ((lod_level & 0xFu32) << 16u32) | ((page_id & 0xFFFu32) << 20u32)
 }
 
+/// Largest first-cluster index and largest per-mesh cluster count `MeshDescriptorGpu.pad0` can hold.
+pub const NANITE_MESH_RANGE_MAX: u32 = 0xFFFFu32
+
+/// True when `pack_nanite_mesh_range` can hold the range without losing bits.
+pub fn nanite_mesh_range_fits(first_cluster: u64, cluster_count: u64) -> bool {
+    first_cluster <= NANITE_MESH_RANGE_MAX.to_u64() && cluster_count <= NANITE_MESH_RANGE_MAX.to_u64()
+}
+
 /// Packs `(first_nanite_cluster, nanite_cluster_count)` into `MeshDescriptorGpu.pad0`.
+/// Traps when either value needs more than 16 bits: a truncated range draws another mesh's clusters.
 pub fn pack_nanite_mesh_range(first_cluster: u32, cluster_count: u32) -> u32 {
+    assert nanite_mesh_range_fits(first_cluster.to_u64(), cluster_count.to_u64())
     (first_cluster & 0xFFFFu32) | ((cluster_count & 0xFFFFu32) << 16u32)
 }
 
@@ -588,7 +611,7 @@ pub fn DeviceCaps.browser_webgpu() -> DeviceCaps {
 /// - `sky_horizon_exp`: (horizon_r, horizon_g, horizon_b, exposure)
 /// - `ground_color_mode`: (ground_r, ground_g, ground_b, diagnostic_mode_f32 [0..13])
 /// - `viewport_counts`: (width_px, height_px, active_light_count, active_instance_count)
-/// - `player_pos_aura`: (hero_x, hero_y, hero_z, aura_radius_m)
+/// - `player_pos_aura`: (hero_x, hero_y, hero_z, aura_radius_m); a negative radius asks for a plain sky in the zenith color
 /// - `post_params`: (exposure_ev, bloom_threshold, bloom_intensity, fog_height_falloff)
 /// - `gi_vsm_params`: (vsm_atlas_dim, vsm_depth_bias, rc_probe_scale, ao_strength)
 /// - `svt_params`: (svt_mip_blend, svt_tile_dim, frame_index_f, render_flags_f)
@@ -643,7 +666,7 @@ pub fn FrameUniforms.zeroed() -> FrameUniforms {
 /// - `pos_yaw`: (world_x, world_y, world_z, yaw_radians)
 /// - `scale_mesh`: (scale_x, scale_y, scale_z, mesh_asset_id [0..63])
 /// - `albedo_rough`: (linear_r, linear_g, linear_b, roughness)
-/// - `metal_emit_flash`: (metallic, emissive_strength, hit_flash, mat_class_and_cluster_tag)
+/// - `metal_emit_flash`: (metallic, emissive_strength, hit_flash, mat_class_and_cluster_tag, or below zero a tilt from `turned`)
 @repr(C, nopad)
 @derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
 pub struct DrawInstance {
@@ -651,6 +674,45 @@ pub struct DrawInstance {
     pub scale_mesh: simd<f32, 4>
     pub albedo_rough: simd<f32, 4>
     pub metal_emit_flash: simd<f32, 4>
+}
+
+/// Steps from the middle to a half turn in each of the two packed tilt numbers
+const TILT_STEPS: f32 = 22500.0f32
+const TILT_COUNT: u32 = 45001u32
+
+/// How an instance is turned, the way back from `turned`
+pub fn DrawInstance.turn(d: DrawInstance) -> pora_math.Quat {
+    let yaw = pora_math.Quat.from_yaw(std.simd.f32x4.to_array(d.pos_yaw)[3])
+    let packed = std.simd.f32x4.to_array(d.metal_emit_flash)[3]
+    if packed >= 0.0f32 { return yaw }
+    let bits = std.f32.to_bits(packed) - 0x80800000u32
+    let (x, z) = ((bits / TILT_COUNT).to_f32() / TILT_STEPS - 1.0f32, (bits % TILT_COUNT).to_f32() / TILT_STEPS - 1.0f32)
+    let len = std.f32.sqrt(x * x + z * z)
+    if len < 0.000001f32 { return yaw }
+    pora_math.Quat.from_axis_angle(pora_math.Vec3.new(x / len, 0.0f32, z / len), len * 3.1415927f32).mul(yaw)
+}
+
+/// The instance turned any way, not only around the vertical axis. A tilt takes the place of the tag, so skinned
+/// instances and ones with a material tag cannot have one.
+///
+/// Any rotation is a yaw followed by a tilt around a horizontal axis. The tilt's axis times its angle is two numbers from
+/// -1 to 1, which fit in one float that is never NaN, infinite or denormal.
+pub fn DrawInstance.turned(d: DrawInstance, q: pora_math.Quat) -> DrawInstance {
+    let len = std.f32.sqrt(q.y * q.y + q.w * q.w)
+    let yaw_q = if len > 0.000001f32 { pora_math.Quat { x: 0.0f32, y: q.y / len, z: 0.0f32, w: q.w / len } } else { pora_math.QUAT_IDENTITY }
+    // q = tilt * yaw, so tilt = q * yaw backwards; its w is `len`, never below zero
+    let tilt = q.mul(pora_math.Quat { x: 0.0f32, y: -yaw_q.y, z: 0.0f32, w: yaw_q.w })
+    let side = std.f32.sqrt(tilt.x * tilt.x + tilt.z * tilt.z)
+    let out = d
+    let p = std.simd.f32x4.to_array(d.pos_yaw)
+    out.pos_yaw = std.simd.f32x4.from_array([p[0], p[1], p[2], 2.0f32 * std.f32.atan2(yaw_q.y, yaw_q.w)])
+    if side < 0.00001f32 { return out }
+    let share = 2.0f32 * std.f32.atan2(side, tilt.w) / 3.1415927f32 / side
+    let a = std.f32.round((std.f32.clamp(tilt.x * share, -1.0f32, 1.0f32) + 1.0f32) * TILT_STEPS).to_u32()
+    let b = std.f32.round((std.f32.clamp(tilt.z * share, -1.0f32, 1.0f32) + 1.0f32) * TILT_STEPS).to_u32()
+    let m = std.simd.f32x4.to_array(d.metal_emit_flash)
+    out.metal_emit_flash = std.simd.f32x4.from_array([m[0], m[1], m[2], std.f32.from_bits(0x80800000u32 + a * TILT_COUNT + b)])
+    out
 }
 
 /// Dynamic point light packet (32 bytes, 16-byte aligned, zero implicit padding; up to 1,024 active lights).
@@ -661,6 +723,64 @@ pub struct DrawInstance {
 pub struct PointLightGpu {
     pub pos_radius: simd<f32, 4>
     pub color_intensity: simd<f32, 4>
+}
+
+/// Marks a light that also cracks the ground under it open, like the World Boss does. Shaders read the mark from the
+/// sign of the radius (`light_cracks_ground` in `pora_common.slang`).
+pub fn PointLightGpu.cracks_ground(l: PointLightGpu) -> PointLightGpu {
+    let p = std.simd.f32x4.to_array(l.pos_radius)
+    PointLightGpu { pos_radius: std.simd.f32x4.from_array([p[0], p[1], p[2], -std.f32.abs(p[3])]), color_intensity: l.color_intensity }
+}
+
+/// Lights one pixel can be lit by; `SHADED_LIGHTS_MAX` in `pora_common.slang`.
+pub const SHADED_LIGHTS_MAX: u64 = 48u64
+
+/// How far past its radius a light still matters: bounced light uses 1.45 times the radius.
+const LIGHT_BOUNCE_REACH: f32 = 1.45f32
+
+/// Removes lights that cannot touch anything the camera sees. `vp` holds the four columns of view-projection.
+pub fn drop_lights_out_of_view(mut lights: Vec<PointLightGpu>, vp: [[f32; 4]; 4]) {
+    let kept: u64 = 0u64
+    for i in 0..lights.len() {
+        let p = std.simd.f32x4.to_array(lights[i].pos_radius)
+        let reach = std.f32.abs(p[3]) * LIGHT_BOUNCE_REACH
+        let seen = true
+        for side in 0..4u64 {
+            let axis = side / 2u64
+            let sign = if side % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+            let a = vp[0][3] + sign * vp[0][axis]
+            let b = vp[1][3] + sign * vp[1][axis]
+            let c = vp[2][3] + sign * vp[2][axis]
+            let d = vp[3][3] + sign * vp[3][axis]
+            let len = std.f32.sqrt(a * a + b * b + c * c)
+            if a * p[0] + b * p[1] + c * p[2] + d < -reach * len { seen = false }
+        }
+        if seen {
+            lights[kept] = lights[i]
+            kept += 1u64
+        }
+    }
+    lights.truncate(kept)
+}
+
+/// Moves the lights whose reach comes closest to `focus` to the front, best first. Shaders evaluate only the front.
+pub fn order_lights_by_reach(mut lights: Vec<PointLightGpu>, focus_x: f32, focus_y: f32, focus_z: f32) {
+    let n = lights.len()
+    for i in 0..std.num.min(n, SHADED_LIGHTS_MAX) {
+        let best = i
+        let best_gap = 1.0e30f32
+        for k in i..n {
+            let p = std.simd.f32x4.to_array(lights[k].pos_radius)
+            let dx = p[0] - focus_x
+            let dy = p[1] - focus_y
+            let dz = p[2] - focus_z
+            let gap = std.f32.sqrt(dx * dx + dy * dy + dz * dz) - std.f32.abs(p[3])
+            if gap < best_gap { best = k; best_gap = gap }
+        }
+        let tmp = lights[i]
+        lights[i] = lights[best]
+        lights[best] = tmp
+    }
 }
 
 /// Unified GPU mesh vertex (32 bytes, 16-byte aligned, zero implicit padding).
@@ -932,7 +1052,63 @@ pub fn NbSvtWeightsGpu.neutral() -> NbSvtWeightsGpu {
     }
 }
 
-/// Emits C11 header declaring all Pora Engine v8 GPU ABI structs with `_Static_assert` checks.
+/// Wave 10 Deterministic GPU PCG Scatter Uniforms (64 bytes, 16-byte aligned, Copy, MSVC x86_64 safe).
+/// Scalar `u32` fields match Slang `uint4 grid_counts; uint4 mesh_ids;` byte-for-byte with zero `blood_u32x4`.
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct PcgScatterParams {
+    pub origin_cell_seed: simd<f32, 4>
+    pub biome_water_density: simd<f32, 4>
+    pub grid_dim: u32
+    pub base_inst_count: u32
+    pub world_seed_lo: u32
+    pub world_seed_hi: u32
+    pub reeds_mesh_id: u32
+    pub boulder_mesh_id: u32
+    pub pillar_mesh_id: u32
+    pub pcg_flags: u32
+}
+
+pub fn PcgScatterParams.zeroed() -> PcgScatterParams {
+    PcgScatterParams {
+        origin_cell_seed: std.simd.f32x4.splat(0.0f32),
+        biome_water_density: std.simd.f32x4.splat(0.0f32),
+        grid_dim: 0u32,
+        base_inst_count: 0u32,
+        world_seed_lo: 0u32,
+        world_seed_hi: 0u32,
+        reeds_mesh_id: 0u32,
+        boulder_mesh_id: 0u32,
+        pillar_mesh_id: 0u32,
+        pcg_flags: 0u32,
+    }
+}
+
+/// One sprite, panel or letter drawn over the finished picture (64 bytes); `shaders/flat_layer.slang` explains the fields.
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct FlatQuadGpu {
+    pub center_half: simd<f32, 4>
+    pub turn_round: simd<f32, 4>
+    pub color: simd<f32, 4>
+    pub art_first: u32
+    pub art_w: u32
+    pub art_h: u32
+    pub mirrored: u32
+}
+
+/// One mesh drawn `count` times into a tile of the lamp shadows (`packages/pora_game/lamps.blood`); 16 bytes
+@repr(C, nopad)
+@derive(Copy, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)
+pub struct LampDrawGpu {
+    pub tile: u32
+    pub mesh: u32
+    /// First of its instances in the list of the lamps
+    pub first: u32
+    pub count: u32
+}
+
+/// Emits C11 header declaring all Pora Engine v10 GPU ABI structs with `_Static_assert` checks.
 pub fn emit_c_abi_header() -> str {
     abi.c_header("PORA_GPU_ABI_H", [
         abi.C.c_decl(Option<FrameUniforms>.None),
@@ -953,6 +1129,7 @@ pub fn emit_c_abi_header() -> str {
         abi.C.c_decl(Option<NanitePrevInstanceGpu>.None),
         abi.C.c_decl(Option<NbSvtBlockGpu>.None),
         abi.C.c_decl(Option<NbSvtWeightsGpu>.None),
+        abi.C.c_decl(Option<PcgScatterParams>.None),
     ])
 }
 
@@ -977,6 +1154,7 @@ pub fn emit_metal_abi_header() -> str {
         abi.Metal.metal_decl(Option<NanitePrevInstanceGpu>.None),
         abi.Metal.metal_decl(Option<NbSvtBlockGpu>.None),
         abi.Metal.metal_decl(Option<NbSvtWeightsGpu>.None),
+        abi.Metal.metal_decl(Option<PcgScatterParams>.None),
     ])
 }
 
@@ -1001,6 +1179,7 @@ pub fn emit_wgsl_abi_header() -> str {
         abi.Wgsl.wgsl_decl(Option<NanitePrevInstanceGpu>.None),
         abi.Wgsl.wgsl_decl(Option<NbSvtBlockGpu>.None),
         abi.Wgsl.wgsl_decl(Option<NbSvtWeightsGpu>.None),
+        abi.Wgsl.wgsl_decl(Option<PcgScatterParams>.None),
     ])
 }
 
@@ -1025,5 +1204,6 @@ pub fn emit_hlsl_abi_header() -> str {
         abi.Hlsl.hlsl_decl(Option<NanitePrevInstanceGpu>.None),
         abi.Hlsl.hlsl_decl(Option<NbSvtBlockGpu>.None),
         abi.Hlsl.hlsl_decl(Option<NbSvtWeightsGpu>.None),
+        abi.Hlsl.hlsl_decl(Option<PcgScatterParams>.None),
     ])
 }

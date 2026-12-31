@@ -191,7 +191,7 @@ priv fn lerp_skin_weight(a: pora_rhi.SkinWeightGpu, b: pora_rhi.SkinWeightGpu, t
     }
 }
 
-priv fn compute_cluster_bounds_and_cone(
+pub fn compute_cluster_bounds_and_cone(
     verts: [pora_rhi.VertexGpu],
     first_v: u32,
     vert_cnt: u32,
@@ -241,11 +241,6 @@ priv fn compute_cluster_bounds_and_cone(
     (center, radius, axis, cutoff)
 }
 
-priv fn tri_centroid(tri_rv: [u32], rv_to_w: [u32], wxyz: [f32], t: u64) -> pora_math.Vec3 {
-    let (r0, r1, r2) = ltri3(tri_rv, t)
-    weld_p(wxyz, rv_to_w[r0.to_u64()]).add(weld_p(wxyz, rv_to_w[r1.to_u64()])).add(weld_p(wxyz, rv_to_w[r2.to_u64()])).scale(1.0f32 / 3.0f32)
-}
-
 priv fn count_new_verts(stamp: [u32], epoch: u32, r0: u32, r1: u32, r2: u32) -> u32 {
     let add: u32 = 0u32
     if stamp[r0.to_u64()] != epoch { add += 1u32 }
@@ -254,8 +249,58 @@ priv fn count_new_verts(stamp: [u32], epoch: u32, r0: u32, r1: u32, r2: u32) -> 
     add
 }
 
+/// Iterative O(n log n) index sort by scalar `scores[idx]` (zero recursion stack overflow risk).
+priv fn sort_indices_by_score(mut order: Vec<u32>, scores: [f32]) {
+    let n = order.len()
+    if n <= 1u64 { return }
+    let lo_s = Vec.with_capacity<i64>(64u64)
+    let hi_s = Vec.with_capacity<i64>(64u64)
+    lo_s.push(0i64)
+    hi_s.push((n - 1u64).to_i64())
+    while lo_s.len() > 0u64 {
+        let lo = match try lo_s.pop() { .Ok(v) => v, .Err(_) => break }
+        let hi = match try hi_s.pop() { .Ok(v) => v, .Err(_) => break }
+        if hi <= lo { continue }
+        if hi - lo <= 16i64 {
+            for i in (lo + 1i64)..(hi + 1i64) {
+                let key_id = order[i.to_u64()]
+                let key_sc = scores[key_id.to_u64()]
+                let j = i - 1i64
+                while j >= lo && scores[order[j.to_u64()].to_u64()] > key_sc {
+                    order[(j + 1i64).to_u64()] = order[j.to_u64()]
+                    j -= 1i64
+                }
+                order[(j + 1i64).to_u64()] = key_id
+            }
+            continue
+        }
+        let mid = lo + ((hi - lo) >> 1i64)
+        let pivot = scores[order[mid.to_u64()].to_u64()]
+        let i = lo
+        let j = hi
+        while i <= j {
+            while scores[order[i.to_u64()].to_u64()] < pivot { i += 1i64 }
+            while scores[order[j.to_u64()].to_u64()] > pivot { j -= 1i64 }
+            if i <= j {
+                let tmp = order[i.to_u64()]
+                order[i.to_u64()] = order[j.to_u64()]
+                order[j.to_u64()] = tmp
+                i += 1i64
+                j -= 1i64
+            }
+        }
+        if j - lo > hi - i {
+            if lo < j { lo_s.push(lo); hi_s.push(j) }
+            if i < hi { lo_s.push(i); hi_s.push(hi) }
+        } else {
+            if i < hi { lo_s.push(i); hi_s.push(hi) }
+            if lo < j { lo_s.push(lo); hi_s.push(j) }
+        }
+    }
+}
+
 /// Partitions triangles into connected hardware-optimal clusters (`<= 64` unique render verts,
-/// `<= 124` tris) via welded dual-graph frontier growth.
+/// `<= 124` tris) via welded dual-graph frontier growth with O(nt log nt) sorted seed selection.
 priv fn partition_triangles_connected(
     tri_rv: [u32],
     rv_to_w: [u32],
@@ -270,10 +315,19 @@ priv fn partition_triangles_connected(
     let adj = Vec.filled<u32>(nt * 3u64, U32_NONE)
     let e_keys = Vec.filled<u64>(next_pow2(nt * 6u64 + 16u64), U64_NONE)
     let e_ts = Vec.filled<u32>(e_keys.len(), U32_NONE)
+    let tri_cx = Vec.with_capacity<f32>(nt)
+    let tri_cy = Vec.with_capacity<f32>(nt)
+    let tri_cz = Vec.with_capacity<f32>(nt)
+    let tri_sc = Vec.with_capacity<f32>(nt)
+    let tri_order = Vec.with_capacity<u32>(nt)
 
     for t in 0u64..nt {
         let (r0, r1, r2) = ltri3(tri_rv, t)
         let w0 = rv_to_w[r0.to_u64()]; let w1 = rv_to_w[r1.to_u64()]; let w2 = rv_to_w[r2.to_u64()]
+        let tc = weld_p(wxyz, w0).add(weld_p(wxyz, w1)).add(weld_p(wxyz, w2)).scale(1.0f32 / 3.0f32)
+        tri_cx.push(tc.x); tri_cy.push(tc.y); tri_cz.push(tc.z)
+        tri_sc.push(tc.x + tc.y * 0.13f32 + tc.z * 0.07f32)
+        tri_order.push(t.to_u32())
         for ei in 0u32..3u32 {
             let a = tri_vert_at(w0, w1, w2, ei)
             let b = tri_vert_at(w0, w1, w2, if ei == 2u32 { 0u32 } else { ei + 1u32 })
@@ -291,21 +345,20 @@ priv fn partition_triangles_connected(
             }
         }
     }
+    sort_indices_by_score(mut tri_order, tri_sc.view_of())
 
     let rv_stamp = Vec.filled<u32>(rv_count.to_u64() + 1u64, 0u32)
     let f_stamp = Vec.filled<u32>(nt, 0u32)
     let frontier = Vec.with_capacity<u32>(256u64)
     let epoch: u32 = 0u32; let assigned: u64 = 0u64; let next_cid: u32 = 0u32
+    let seed_cursor: u64 = 0u64
 
     while assigned < nt {
-        let seed_t = U32_NONE; let seed_sc = 1.0e30f32
-        for t in 0u64..nt {
-            if tri_cluster[t] != U32_NONE { continue }
-            let tc = tri_centroid(tri_rv, rv_to_w, wxyz, t)
-            let sc = tc.x + tc.y * 0.13f32 + tc.z * 0.07f32
-            if sc < seed_sc { seed_sc = sc; seed_t = t.to_u32() }
+        while seed_cursor < nt && tri_cluster[tri_order[seed_cursor].to_u64()] != U32_NONE {
+            seed_cursor += 1u64
         }
-        if seed_t == U32_NONE { break }
+        if seed_cursor >= nt { break }
+        let seed_t = tri_order[seed_cursor]
 
         epoch += 1u32
         let cid = next_cid; next_cid += 1u32
@@ -318,7 +371,7 @@ priv fn partition_triangles_connected(
         while cur_t != U32_NONE {
             let tu = cur_t.to_u64()
             tri_cluster[tu] = cid; assigned += 1u64; cl_tris += 1u32
-            csum = csum.add(tri_centroid(tri_rv, rv_to_w, wxyz, tu))
+            csum = csum.add(pora_math.Vec3.new(tri_cx[tu], tri_cy[tu], tri_cz[tu]))
 
             for k in 0u64..3u64 {
                 let rv = tri_rv[tu * 3u64 + k].to_u64()
@@ -340,7 +393,8 @@ priv fn partition_triangles_connected(
                 let (r0, r1, r2) = ltri3(tri_rv, ftu)
                 let add_v = count_new_verts(rv_stamp.view_of(), epoch, r0, r1, r2)
                 if cl_verts + add_v > pora_rhi.MAX_NANITE_VERTS_PER_CLUSTER { continue }
-                let sc = add_v.to_f32() * 4.0f32 + tri_centroid(tri_rv, rv_to_w, wxyz, ftu).sub(cc).len_sq()
+                let dx = tri_cx[ftu] - cc.x; let dy = tri_cy[ftu] - cc.y; let dz = tri_cz[ftu] - cc.z
+                let sc = add_v.to_f32() * 4.0f32 + (dx * dx + dy * dy + dz * dz)
                 if sc < best_sc { best_sc = sc; best_f = ft; best_fi = fi }
             }
 
@@ -352,12 +406,17 @@ priv fn partition_triangles_connected(
                 cur_t = U32_NONE
                 if cl_tris < 16u32 && cl_verts + 3u32 <= pora_rhi.MAX_NANITE_VERTS_PER_CLUSTER {
                     let near_d2 = 1.0e30f32
-                    for t in 0u64..nt {
-                        if tri_cluster[t] != U32_NONE { continue }
-                        let (r0, r1, r2) = ltri3(tri_rv, t)
+                    let scanned: u32 = 0u32
+                    for oi in seed_cursor..nt {
+                        let cand = tri_order[oi]; let cu = cand.to_u64()
+                        if tri_cluster[cu] != U32_NONE { continue }
+                        scanned += 1u32
+                        if scanned > 256u32 { break }
+                        let (r0, r1, r2) = ltri3(tri_rv, cu)
                         if cl_verts + count_new_verts(rv_stamp.view_of(), epoch, r0, r1, r2) > pora_rhi.MAX_NANITE_VERTS_PER_CLUSTER { continue }
-                        let d2 = tri_centroid(tri_rv, rv_to_w, wxyz, t).sub(cc).len_sq()
-                        if d2 < near_d2 { near_d2 = d2; cur_t = t.to_u32() }
+                        let dx = tri_cx[cu] - cc.x; let dy = tri_cy[cu] - cc.y; let dz = tri_cz[cu] - cc.z
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        if d2 < near_d2 { near_d2 = d2; cur_t = cand }
                     }
                 }
             }
@@ -366,7 +425,36 @@ priv fn partition_triangles_connected(
     (tri_cluster, next_cid)
 }
 
-/// Groups sibling clusters at the current level into groups of `2..4` maximizing shared welded edges.
+priv fn add_sparse_adj_directed(
+    mut adj_head: Vec<u32>,
+    mut adj_to: Vec<u32>,
+    mut adj_weight: Vec<u32>,
+    mut adj_next: Vec<u32>,
+    mut p_keys: Vec<u64>,
+    mut p_idx: Vec<u32>,
+    u: u32,
+    v: u32,
+) {
+    let key = (u.to_u64() << 32u64) | v.to_u64()
+    let (slot, found) = ht_find_u64(p_keys.view_of(), key)
+    if found {
+        let ei = p_idx[slot].to_u64()
+        adj_weight[ei] += 1u32
+    } else {
+        let ei = adj_to.len().to_u32()
+        let uu = u.to_u64()
+        adj_to.push(v)
+        adj_weight.push(1u32)
+        adj_next.push(adj_head[uu])
+        adj_head[uu] = ei
+        p_keys[slot] = key
+        p_idx[slot] = ei
+    }
+}
+
+/// Groups sibling clusters at the current level into groups of `2..4` maximizing shared welded
+/// edges using sparse flat adjacency lists + sorted spatial seed cursor (scales cleanly to
+/// 50K-100K+ tri imported meshes with zero `lc <= 128` cap and zero dense matrix allocation).
 priv fn group_sibling_clusters(
     out: NaniteDagBuildResult,
     vert_weld: [u32],
@@ -380,12 +468,31 @@ priv fn group_sibling_clusters(
     }
 
     let nt: u64 = 0u64
-    for i in 0u64..lc { nt += (out.clusters[lvl_cids[i].to_u64()].counts_lod_page & 0xFFu32).to_u64() }
+    let cx = Vec.with_capacity<f32>(lc)
+    let cy = Vec.with_capacity<f32>(lc)
+    let cz = Vec.with_capacity<f32>(lc)
+    let c_sc = Vec.with_capacity<f32>(lc)
+    let c_order = Vec.with_capacity<u32>(lc)
+    for i in 0u64..lc {
+        let cl = out.clusters[lvl_cids[i].to_u64()]
+        nt += (cl.counts_lod_page & 0xFFu32).to_u64()
+        let cc = f32x4_xyz(cl.cull_sphere)
+        cx.push(cc.x); cy.push(cc.y); cz.push(cc.z)
+        c_sc.push(cc.x + cc.y * 0.17f32 + cc.z * 0.09f32)
+        c_order.push(i.to_u32())
+    }
+    sort_indices_by_score(mut c_order, c_sc.view_of())
 
+    // Build sparse undirected cluster adjacency via edge-sharing hash table (O(nt) amortized!)
     let e_keys = Vec.filled<u64>(next_pow2(nt * 6u64 + 16u64), U64_NONE)
     let e_cl = Vec.filled<u32>(e_keys.len(), U32_NONE)
-    let use_mat = lc <= 128u64
-    let adj_mat = Vec.filled<u32>(if use_mat { lc * lc } else { 0u64 }, 0u32)
+    let adj_head = Vec.filled<u32>(lc, U32_NONE)
+    let adj_to = Vec.with_capacity<u32>(lc * 12u64)
+    let adj_weight = Vec.with_capacity<u32>(lc * 12u64)
+    let adj_next = Vec.with_capacity<u32>(lc * 12u64)
+    let pair_cap = next_pow2(lc * 24u64 + 32u64)
+    let p_keys = Vec.filled<u64>(pair_cap, U64_NONE)
+    let p_idx = Vec.filled<u32>(pair_cap, U32_NONE)
 
     for ci in 0u64..lc {
         let gcid = lvl_cids[ci].to_u64()
@@ -404,48 +511,88 @@ priv fn group_sibling_clusters(
                     e_keys[slot] = key; e_cl[slot] = ci.to_u32()
                 } else {
                     let other = e_cl[slot]
-                    if other != U32_NONE && other.to_u64() != ci && use_mat {
-                        adj_mat[ci * lc + other.to_u64()] += 1u32
-                        adj_mat[other.to_u64() * lc + ci] += 1u32
+                    let ci32 = ci.to_u32()
+                    if other != U32_NONE && other != ci32 {
+                        add_sparse_adj_directed(mut adj_head, mut adj_to, mut adj_weight, mut adj_next, mut p_keys, mut p_idx, ci32, other)
+                        add_sparse_adj_directed(mut adj_head, mut adj_to, mut adj_weight, mut adj_next, mut p_keys, mut p_idx, other, ci32)
                     }
                 }
             }
         }
     }
 
+    let cand_stamp = Vec.filled<u32>(lc, 0u32)
+    let cand_shared = Vec.filled<u32>(lc, 0u32)
+    let cand_list = Vec.with_capacity<u32>(64u64)
+    let members = Vec.with_capacity<u32>(4u64)
+    let epoch: u32 = 0u32
+    let seed_cursor: u64 = 0u64
     let remaining = lc; let gid: u32 = 0u32
+
     while remaining > 0u64 {
         let target_sz: u64 = if remaining <= 4u64 { remaining } else if remaining == 5u64 { 3u64 } else { 4u64 }
-        let seed = U32_NONE; let seed_sc = 1.0e30f32
-        for i in 0u64..lc {
-            if cl_group[i] != U32_NONE { continue }
-            let cc = f32x4_xyz(out.clusters[lvl_cids[i].to_u64()].cull_sphere)
-            let sc = cc.x + cc.y * 0.17f32 + cc.z * 0.09f32
-            if sc < seed_sc { seed_sc = sc; seed = i.to_u32() }
+        while seed_cursor < lc && cl_group[c_order[seed_cursor].to_u64()] != U32_NONE {
+            seed_cursor += 1u64
         }
-        if seed == U32_NONE { break }
+        if seed_cursor >= lc { break }
+        let seed = c_order[seed_cursor]
 
         cl_group[seed.to_u64()] = gid; remaining -= 1u64
+        members.clear()
+        members.push(seed)
+        let gx = cx[seed.to_u64()]; let gy = cy[seed.to_u64()]; let gz = cz[seed.to_u64()]
         let gsz: u64 = 1u64
+
         while gsz < target_sz && remaining > 0u64 {
-            let gsum = pora_math.VEC3_ZERO
-            for m in 0u64..lc {
-                if cl_group[m] == gid { gsum = gsum.add(f32x4_xyz(out.clusters[lvl_cids[m].to_u64()].cull_sphere)) }
-            }
-            let gc = gsum.scale(1.0f32 / gsz.to_f32())
-            let best_c = U32_NONE; let best_sc = -1.0e30f32
-            for c in 0u64..lc {
-                if cl_group[c] != U32_NONE { continue }
-                let shared: u32 = 0u32
-                if use_mat {
-                    for m in 0u64..lc { if cl_group[m] == gid { shared += adj_mat[c * lc + m] } }
+            let inv_g = 1.0f32 / gsz.to_f32()
+            let gcx = gx * inv_g; let gcy = gy * inv_g; let gcz = gz * inv_g
+
+            epoch += 1u32
+            cand_list.clear()
+            for mi in 0u64..members.len() {
+                let ei = adj_head[members[mi].to_u64()]
+                while ei != U32_NONE {
+                    let eu = ei.to_u64()
+                    let nb = adj_to[eu]
+                    let nbu = nb.to_u64()
+                    if cl_group[nbu] == U32_NONE {
+                        if cand_stamp[nbu] != epoch {
+                            cand_stamp[nbu] = epoch
+                            cand_shared[nbu] = adj_weight[eu]
+                            cand_list.push(nb)
+                        } else {
+                            cand_shared[nbu] += adj_weight[eu]
+                        }
+                    }
+                    ei = adj_next[eu]
                 }
-                let cc = f32x4_xyz(out.clusters[lvl_cids[c].to_u64()].cull_sphere)
-                let sc = shared.to_f32() * 1000.0f32 - cc.sub(gc).len_sq()
-                if sc > best_sc { best_sc = sc; best_c = c.to_u32() }
+            }
+
+            let best_c = U32_NONE; let best_sc = -1.0e30f32
+            for fi in 0u64..cand_list.len() {
+                let c = cand_list[fi]; let cu = c.to_u64()
+                let dx = cx[cu] - gcx; let dy = cy[cu] - gcy; let dz = cz[cu] - gcz
+                let sc = cand_shared[cu].to_f32() * 1000.0f32 - (dx * dx + dy * dy + dz * dz)
+                if sc > best_sc { best_sc = sc; best_c = c }
+            }
+            // Disconnected cluster island fallback: search bounded spatial window around cursor
+            if best_c == U32_NONE {
+                let scanned: u32 = 0u32
+                for oi in seed_cursor..lc {
+                    let c = c_order[oi]; let cu = c.to_u64()
+                    if cl_group[cu] != U32_NONE { continue }
+                    scanned += 1u32
+                    if scanned > 64u32 { break }
+                    let dx = cx[cu] - gcx; let dy = cy[cu] - gcy; let dz = cz[cu] - gcz
+                    let sc = -(dx * dx + dy * dy + dz * dz)
+                    if sc > best_sc { best_sc = sc; best_c = c }
+                }
             }
             if best_c == U32_NONE { break }
-            cl_group[best_c.to_u64()] = gid; remaining -= 1u64; gsz += 1u64
+            let bcu = best_c.to_u64()
+            cl_group[bcu] = gid; remaining -= 1u64; gsz += 1u64
+            members.push(best_c)
+            gx += cx[bcu]; gy += cy[bcu]; gz += cz[bcu]
         }
         gid += 1u32
     }
@@ -1057,6 +1204,14 @@ pub fn build_nanite_dag_skinned(
             }
         }
 
+        let grp_head = Vec.filled<u32>(g_cnt.to_u64(), U32_NONE)
+        let grp_next = Vec.filled<u32>(lvl_cids.len(), U32_NONE)
+        for ci in 0u64..lvl_cids.len() {
+            let gu = cl_group[ci].to_u64()
+            grp_next[ci] = grp_head[gu]
+            grp_head[gu] = ci.to_u32()
+        }
+
         let next_cids = Vec.with_capacity<u32>(g_cnt.to_u64() * 2u64)
         let is_root_merge = g_cnt == 1u32
 
@@ -1064,11 +1219,12 @@ pub fn build_nanite_dag_skinned(
             let global_gid = total_groups; total_groups += 1u32
             let grp_ch = Vec.with_capacity<u32>(4u64)
             let g_tris: u32 = 0u32
-            for ci in 0u64..lvl_cids.len() {
-                if cl_group[ci] == g {
-                    let gcid = lvl_cids[ci]; grp_ch.push(gcid)
-                    g_tris += out.clusters[gcid.to_u64()].counts_lod_page & 0xFFu32
-                }
+            let cur_ci = grp_head[g.to_u64()]
+            while cur_ci != U32_NONE {
+                let ciu = cur_ci.to_u64()
+                let gcid = lvl_cids[ciu]; grp_ch.push(gcid)
+                g_tris += out.clusters[gcid.to_u64()].counts_lod_page & 0xFFu32
+                cur_ci = grp_next[ciu]
             }
 
             let target_t = if is_root_merge {

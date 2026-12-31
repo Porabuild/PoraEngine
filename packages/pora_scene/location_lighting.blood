@@ -103,10 +103,51 @@ pub fn sunken_mire_default_mutation() -> SceneMutationConfig {
     }
 }
 
+/// Single-source PoE2-style ~55° top-down isometric ARPG camera pose (zero `@derive(Show)`).
+@derive(Copy, Eq)
+pub struct ArpgCameraPose {
+    pub eye: pora_math.Vec3
+    pub target: pora_math.Vec3
+    pub fov_rad: f32
+    pub vsm_half_m: f32
+}
+
+/// Computes the canonical PoE2 ~55° isometric camera pose from frozen `pora_rhi.W10_CAM_*`.
+pub fn compute_arpg_camera_pose(hx: f32, hy: f32, hz: f32, floor_y: f32) -> ArpgCameraPose {
+    let eye_y = std.f32.max(hy + pora_rhi.W10_CAM_OFFSET_Y, floor_y + 4.0f32)
+    ArpgCameraPose {
+        eye: pora_math.Vec3.new(hx, eye_y, hz + pora_rhi.W10_CAM_OFFSET_Z),
+        target: pora_math.Vec3.new(hx, hy + pora_rhi.W10_CAM_TARGET_Y, hz),
+        fov_rad: pora_rhi.W10_CAM_FOV_RAD,
+        vsm_half_m: pora_rhi.W10_VSM_ORTHO_HALF,
+    }
+}
+
+/// Default subterranean vaulted obsidian moon/rim + amber/violet brazier preset for `ObsidianCatacombs`.
+pub fn obsidian_catacombs_default_mutation() -> SceneMutationConfig {
+    SceneMutationConfig {
+        weather: .StormDusk,
+        sun_azimuth_deg: -34.0f32,
+        sun_elevation_deg: 42.0f32,
+        fog_density: 0.0086f32,
+        exposure_ev: 1.28f32,
+        bloom_intensity: 0.42f32,
+        ssr_strength: 0.94f32,
+        wetness: 0.86f32,
+        godray_strength: 0.48f32,
+        sharpen_strength: 0.42f32,
+        cam_yaw_offset_deg: 0.0f32,
+        cam_pitch_offset_deg: 0.0f32,
+        cam_zoom_scale: 1.0f32,
+        blast_cover_mask: 0u32,
+    }
+}
+
 pub fn default_mutation_for_biome(biome: BiomeKind) -> SceneMutationConfig {
     match biome {
         .AshenHighlands => ashen_highlands_default_mutation()
         .SunkenMire => sunken_mire_default_mutation()
+        .ObsidianCatacombs => obsidian_catacombs_default_mutation()
     }
 }
 
@@ -116,7 +157,8 @@ pub fn resolve_biome_lighting(biome: BiomeKind, cfg_in: SceneMutationConfig) -> 
     let sun_dir = c.sun_direction().normalize_or_zero()
     let sun_eye = sun_dir.scale(68.0f32)
     let sun_view = pora_math.Mat4.look_at_rh(sun_eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP)
-    let sun_proj = pora_math.Mat4.ortho_rh_zo(-36.0f32, 36.0f32, -36.0f32, 36.0f32, 1.0f32, 160.0f32)
+    let vsm_half = if biome == .ObsidianCatacombs { pora_rhi.W10_VSM_ORTHO_HALF } else { 36.0f32 }
+    let sun_proj = pora_math.Mat4.ortho_rh_zo(-vsm_half, vsm_half, -vsm_half, vsm_half, 1.0f32, 160.0f32)
     let sun_vp = sun_proj.mul(sun_view)
 
     let (sr, sg, sb, si, amb, zr, zg, zb, hr, hg, hb, gr, gg, gb, falloff, bthr) = if biome == .AshenHighlands {
@@ -141,6 +183,38 @@ pub fn resolve_biome_lighting(biome: BiomeKind, cfg_in: SceneMutationConfig) -> 
                 atm.sky_zenith_r, atm.sky_zenith_g, atm.sky_zenith_b,
                 atm.sky_horizon_r, atm.sky_horizon_g, atm.sky_horizon_b,
                 gr0, gg0, gb0, fl0, bt0,
+            )
+        }
+    } else if biome == .ObsidianCatacombs {
+        // Subterranean obsidian moon/rim light framing warm amber & arcane violet sanctuary braziers
+        match c.weather {
+            .BloodEclipse => (
+                0.68f32, 0.34f32, 0.62f32, 2.10f32, 0.12f32,
+                0.014f32, 0.008f32, 0.024f32,
+                0.068f32, 0.028f32, 0.072f32,
+                0.028f32, 0.012f32, 0.028f32,
+                0.110f32, 1.04f32,
+            )
+            .AshDawn => (
+                0.58f32, 0.56f32, 0.88f32, 2.30f32, 0.13f32,
+                0.012f32, 0.012f32, 0.028f32,
+                0.056f32, 0.048f32, 0.098f32,
+                0.024f32, 0.020f32, 0.036f32,
+                0.115f32, 1.08f32,
+            )
+            .OvercastRain => (
+                0.44f32, 0.54f32, 0.90f32, 2.15f32, 0.11f32,
+                0.008f32, 0.010f32, 0.024f32,
+                0.038f32, 0.040f32, 0.082f32,
+                0.016f32, 0.016f32, 0.034f32,
+                0.105f32, 1.06f32,
+            )
+            .StormDusk => (
+                0.38f32, 0.48f32, 0.78f32, 2.05f32, 0.085f32,
+                0.005f32, 0.006f32, 0.016f32,
+                0.024f32, 0.024f32, 0.056f32,
+                0.012f32, 0.010f32, 0.022f32,
+                0.105f32, 1.06f32,
             )
         }
     } else {
@@ -226,12 +300,13 @@ pub fn apply_mutation_to_uniforms(
     apply_biome_mutation_to_uniforms(mut u, .AshenHighlands, cfg, diag)
 }
 
-/// Terrain-aware camera mutation keeping eye >= 2.2m above ground & water plane.
-pub fn apply_camera_mutation_on_terrain(
+/// Terrain-aware camera mutation keeping eye >= 2.2m above ground & water plane for `world_seed`.
+pub fn apply_camera_mutation_on_terrain_seeded(
     base_eye: pora_math.Vec3,
     target: pora_math.Vec3,
     cfg_in: SceneMutationConfig,
     biome_id: u32,
+    world_seed: u64,
 ) -> pora_math.Vec3 {
     let c = cfg_in.clamped()
     let off = base_eye.sub(target)
@@ -246,8 +321,18 @@ pub fn apply_camera_mutation_on_terrain(
     let (sp, cp) = std.f32.sin_cos(pitch)
     let ex = target.x + sy * cp * dist
     let ez = target.z + cy * cp * dist
-    let floor_y = std.f32.max(pora_math.terrain_height(biome_id, ex, ez), pora_math.terrain_water_level(biome_id))
+    let floor_y = std.f32.max(pora_math.terrain_height_seeded(biome_id, world_seed, ex, ez), pora_math.terrain_water_level(biome_id))
     pora_math.Vec3.new(ex, std.f32.max(floor_y + 2.2f32, target.y + sp * dist), ez)
+}
+
+/// Terrain-aware camera mutation keeping eye >= 2.2m above ground & water plane.
+pub fn apply_camera_mutation_on_terrain(
+    base_eye: pora_math.Vec3,
+    target: pora_math.Vec3,
+    cfg_in: SceneMutationConfig,
+    biome_id: u32,
+) -> pora_math.Vec3 {
+    apply_camera_mutation_on_terrain_seeded(base_eye, target, cfg_in, biome_id, pora_math.W10_DEFAULT_WORLD_SEED)
 }
 
 pub fn apply_camera_mutation(
@@ -370,6 +455,7 @@ pub fn collect_location_sdf_occluders(
     mut out: [pora_rhi.SdfOccluderGpu],
 ) -> u32 {
     let is_mire = biome == .SunkenMire
+    let is_cat = biome == .ObsidianCatacombs
     let limit = std.num.min(out.len().to_u32(), pora_rhi.MAX_SDF_OCCLUDERS)
     if limit == 0u32 { return 0u32 }
     // Reserve tail budget for live actors so characters always cast SDF shadows & reflections!
@@ -378,8 +464,8 @@ pub fn collect_location_sdf_occluders(
 
     let cursor: u32 = 0u32
     let cover_idx: u32 = 0u32
-    let rock_hint = if is_mire { 0.22f32 } else { 0.26f32 }
-    let arch_hint = if is_mire { 0.24f32 } else { 0.28f32 }
+    let rock_hint = if is_cat { 0.20f32 } else if is_mire { 0.22f32 } else { 0.26f32 }
+    let arch_hint = if is_cat || is_mire { 0.24f32 } else { 0.28f32 }
 
     for i in 0..props.len() {
         if cursor >= prop_limit { break }
@@ -478,8 +564,12 @@ pub fn eval_sdf_occluder_cpu(p: pora_math.Vec3, occ: pora_rhi.SdfOccluderGpu) ->
 }
 
 /// Extracts campfire hearth flame anchors or glowing bioluminescent monolith anchors for GPU particle VFX.
-pub fn collect_emitter_anchors(props: [LocationPropPlacement], biome: BiomeKind) -> Vec<pora_math.Vec3> {
-    let out = Vec.with_capacity<pora_math.Vec3>(8u64)
+pub fn collect_emitter_anchors_into(
+    props: [LocationPropPlacement],
+    biome: BiomeKind,
+    mut out: Vec<pora_math.Vec3>,
+) {
+    out.clear()
     let target_mesh = if biome == .SunkenMire {
         pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH
     } else {
@@ -488,10 +578,15 @@ pub fn collect_emitter_anchors(props: [LocationPropPlacement], biome: BiomeKind)
     for i in 0..props.len() {
         if out.len() >= 8u64 { break }
         let p = props[i]
-        if p.mesh_id == target_mesh {
-            let y_off = if biome == .SunkenMire { p.sy * 0.35f32 } else { p.sy * 0.48f32 }
+        if p.mesh_id == target_mesh || (biome == .ObsidianCatacombs && p.mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH) {
+            let y_off = if p.mesh_id == pora_rhi.W9_MESH_ID_BIOLUM_MONOLITH { p.sy * 0.35f32 } else { p.sy * 0.48f32 }
             out.push(pora_math.Vec3.new(p.cx, p.cy + y_off, p.cz))
         }
     }
+}
+
+pub fn collect_emitter_anchors(props: [LocationPropPlacement], biome: BiomeKind) -> Vec<pora_math.Vec3> {
+    let out = Vec.with_capacity<pora_math.Vec3>(16u64)
+    collect_emitter_anchors_into(props, biome, mut out)
     out
 }

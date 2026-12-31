@@ -1,0 +1,73 @@
+/// Buttons that work with the pointer, the keyboard and a gamepad.
+namespace pora_game
+
+/// A rectangle on the screen in the units of `Place.Screen`; `x` and `y` are its middle.
+@derive(Copy, Eq)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// `count` buttons of the same size below each other. `y` is the middle of the first one.
+pub fn column(count: u32, x: f32, y: f32, w: f32, h: f32, gap: f32) -> Vec<Rect> {
+    let out = Vec.with_capacity<Rect>(count.to_u64())
+    for i in 0u32..count { out.push(Rect { x, y: y + i.to_f32() * (h + gap), w, h }) }
+    out
+}
+
+/// The pointer in the units of `Place.Screen`.
+pub fn Input.on_screen(i: Input) -> (f32, f32) {
+    ((i.pointer_x + 1.0f32) * 0.5f32 * i.screen_w, (1.0f32 - i.pointer_y) * 0.5f32 * SCREEN_H)
+}
+
+/// Whether the pointer is over `r`.
+pub fn Input.over(i: Input, r: Rect) -> bool {
+    let (x, y) = i.on_screen()
+    std.f32.abs(x - r.x) <= r.w * 0.5f32 && std.f32.abs(y - r.y) <= r.h * 0.5f32
+}
+
+pub fn Input.clicked(i: Input, r: Rect) -> bool { i.pressed(.MouseLeft) && i.over(r) }
+
+/// Which button of a menu is lit. Part of the game's state, so a saved menu looks the same again.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Menu {
+    pub at: u32 = 0u32
+    /// The pointer moves the light only when it moves itself, or it would fight with the keys
+    pub pointer_x: f32 = 0.0f32
+    pub pointer_y: f32 = 0.0f32
+    pub stick_held: bool = false
+}
+
+/// Moves the light with the pointer, arrows, W and S, the pad or its stick. Returns the button that was chosen with a
+/// click, Enter, Space or PadA. Call it in `step` with the rectangles that `Scene.buttons` gets.
+pub fn Menu.step(mut m: Menu, inp: Input, buttons: [Rect]) -> Option<u32> {
+    let count = buttons.len().to_u32()
+    if count == 0u32 { return .None }
+    if m.at >= count { m.at = count - 1u32 }
+    let moved = inp.pointer_x != m.pointer_x || inp.pointer_y != m.pointer_y
+    m.pointer_x = inp.pointer_x
+    m.pointer_y = inp.pointer_y
+    for i in 0u32..count {
+        if !inp.over(buttons[i.to_u64()]) { continue }
+        if moved { m.at = i }
+        if inp.pressed(.MouseLeft) { m.at = i; return .Some(i) }
+    }
+    let tilt = std.f32.abs(inp.stick_y) > 0.5f32
+    let push = tilt && !m.stick_held
+    m.stick_held = tilt
+    if inp.pressed(.Down) || inp.pressed(.S) || inp.pressed(.PadDown) || (push && inp.stick_y < 0.0f32) { m.at = (m.at + 1u32) % count }
+    if inp.pressed(.Up) || inp.pressed(.W) || inp.pressed(.PadUp) || (push && inp.stick_y > 0.0f32) { m.at = (m.at + count - 1u32) % count }
+    if inp.pressed(.Enter) || inp.pressed(.Space) || inp.pressed(.PadA) { return .Some(m.at) }
+    .None
+}
+
+/// Draws one button for each label; the one `lit` points at stands out.
+pub fn Scene.buttons(mut s: Scene, lit: Menu, buttons: [Rect], labels: [str], color: [f32; 3]) {
+    if buttons.len() != labels.len() && s.problem.is_empty() { s.problem = "buttons: ${buttons.len()} rectangles for ${labels.len()} labels" }
+    for i in 0u64..if buttons.len() < labels.len() { buttons.len() } else { labels.len() } {
+        let r = buttons[i]
+        let at = Place.Screen { x: r.x, y: r.y }
+        let on = i == lit.at.to_u64()
+        if on { s.panel(at, r.w + 6.0f32, r.h + 6.0f32, 13.0f32, WHITE, 1.0f32) }
+        s.panel(at, r.w, r.h, 10.0f32, if on { color } else { [color[0] * 0.35f32, color[1] * 0.35f32, color[2] * 0.35f32] }, 1.0f32)
+        s.text(labels[i], at, r.h * 0.4f32, .Center, WHITE)
+    }
+}

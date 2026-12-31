@@ -1,0 +1,99 @@
+/// The human skeleton every character shares: 22 joints, standing in a T-pose at rest and looking along -Z.
+/// All joints rest without any turn, so a turn always means "away from the T-pose".
+namespace pora_actor
+
+pub const JOINTS: u64 = 22u64
+
+@derive(Copy, Eq, Show)
+pub enum Joint {
+    Hips, Spine, Chest, UpperChest, Neck, Head
+    LShoulder, LArm, LForearm, LHand, RShoulder, RArm, RForearm, RHand
+    LThigh, LShin, LFoot, LToe, RThigh, RShin, RFoot, RToe
+    /// The point it stands on, for things that do not move. It counts as a part of the hips.
+    Ground
+}
+
+pub const ALL_JOINTS: [Joint; 22] = [
+    .Hips, .Spine, .Chest, .UpperChest, .Neck, .Head, .LShoulder, .LArm, .LForearm, .LHand, .RShoulder, .RArm, .RForearm, .RHand,
+    .LThigh, .LShin, .LFoot, .LToe, .RThigh, .RShin, .RFoot, .RToe,
+]
+
+pub fn Joint.index(j: Joint) -> u64 {
+    match j {
+        .Hips => 0u64, .Ground => 0u64, .Spine => 1u64, .Chest => 2u64, .UpperChest => 3u64, .Neck => 4u64, .Head => 5u64
+        .LShoulder => 6u64, .LArm => 7u64, .LForearm => 8u64, .LHand => 9u64
+        .RShoulder => 10u64, .RArm => 11u64, .RForearm => 12u64, .RHand => 13u64
+        .LThigh => 14u64, .LShin => 15u64, .LFoot => 16u64, .LToe => 17u64
+        .RThigh => 18u64, .RShin => 19u64, .RFoot => 20u64, .RToe => 21u64
+    }
+}
+
+/// Parents come before their children. The hips have none and point at themselves.
+pub const PARENT: [u64; 22] = [
+    0u64, 0u64, 1u64, 2u64, 3u64, 4u64, 3u64, 6u64, 7u64, 8u64, 3u64, 10u64, 11u64, 12u64,
+    0u64, 14u64, 15u64, 16u64, 0u64, 18u64, 19u64, 20u64,
+]
+
+/// Joint positions in the T-pose in metres, for a person 1.8 m tall. Left is -X.
+const REST: [[f32; 3]; 22] = [
+    [0.0f32, 0.917f32, 0.050f32], [0.0f32, 1.051f32, 0.016f32], [0.0f32, 1.174f32, 0.0f32], [0.0f32, 1.315f32, 0.005f32],
+    [0.0f32, 1.488f32, 0.011f32], [0.0f32, 1.569f32, -0.005f32],
+    [-0.019f32, 1.458f32, -0.071f32], [-0.192f32, 1.441f32, 0.065f32], [-0.466f32, 1.441f32, 0.070f32], [-0.739f32, 1.441f32, 0.065f32],
+    [0.019f32, 1.458f32, -0.071f32], [0.192f32, 1.441f32, 0.065f32], [0.466f32, 1.441f32, 0.070f32], [0.739f32, 1.441f32, 0.065f32],
+    [-0.089f32, 0.932f32, -0.001f32], [-0.089f32, 0.532f32, 0.001f32], [-0.089f32, 0.104f32, 0.036f32], [-0.089f32, 0.015f32, -0.113f32],
+    [0.089f32, 0.932f32, -0.001f32], [0.089f32, 0.532f32, 0.001f32], [0.089f32, 0.104f32, 0.036f32], [0.089f32, 0.015f32, -0.113f32],
+]
+
+/// Where shapes on this joint start in the T-pose
+pub fn Joint.rest(j: Joint) -> pora_math.Vec3 { if j == .Ground { pora_math.VEC3_ZERO } else { rest_pos(j.index()) } }
+
+pub fn rest_pos(joint: u64) -> pora_math.Vec3 {
+    let p = REST[joint]
+    pora_math.Vec3.new(p[0], p[1], p[2])
+}
+
+/// Hip to ankle along the leg.
+pub fn leg_length() -> f32 { rest_pos(14u64).dist(rest_pos(15u64)) + rest_pos(15u64).dist(rest_pos(16u64)) }
+
+/// How a character stands: the hips relative to the point on the ground it stands on, and the turn of each joint
+/// relative to its parent.
+pub struct Pose {
+    pub hips: pora_math.Vec3
+    pub turn: [pora_math.Quat; 22]
+}
+
+pub fn Pose.rest() -> Pose { Pose { hips: rest_pos(0u64), turn: [pora_math.QUAT_IDENTITY; 22] } }
+
+/// Joints in the character's own space: the ground point is the origin and it looks along -Z.
+pub struct Placed {
+    pub pos: [pora_math.Vec3; 22]
+    pub turn: [pora_math.Quat; 22]
+}
+
+pub fn Pose.place(p: Pose) -> Placed {
+    let out = Placed { pos: [p.hips; 22], turn: p.turn }
+    for j in 1u64..JOINTS {
+        let up = PARENT[j]
+        out.turn[j] = out.turn[up].mul(p.turn[j]).normalized()
+        out.pos[j] = out.pos[up].add(out.turn[up].turn(rest_pos(j).sub(rest_pos(up))))
+    }
+    out
+}
+
+/// `a` blended towards `b` along the shorter way.
+pub fn mix_turn(a: pora_math.Quat, b: pora_math.Quat, t: f32) -> pora_math.Quat {
+    let k = if a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0f32 { -t } else { t }
+    let s = 1.0f32 - t
+    pora_math.Quat { x: a.x * s + b.x * k, y: a.y * s + b.y * k, z: a.z * s + b.z * k, w: a.w * s + b.w * k }.normalized()
+}
+
+/// The shortest turn from direction `a` to direction `b`; both have length 1.
+pub fn turn_between(a: pora_math.Vec3, b: pora_math.Vec3) -> pora_math.Quat {
+    let d = a.dot(b)
+    if d < -0.9999f32 {
+        let side = a.cross(if std.f32.abs(a.y) < 0.9f32 { pora_math.VEC3_UP } else { pora_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }).normalize_or_zero()
+        return pora_math.Quat { x: side.x, y: side.y, z: side.z, w: 0.0f32 }
+    }
+    let c = a.cross(b)
+    pora_math.Quat { x: c.x, y: c.y, z: c.z, w: 1.0f32 + d }.normalized()
+}

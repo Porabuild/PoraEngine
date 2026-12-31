@@ -1,10 +1,12 @@
 # Claude Code Instructions — Pora Engine
 
-Read and follow [`AGENTS.md`](AGENTS.md) and [`docs/BLEEDING_EDGE_2026_AUDIT.md`](docs/BLEEDING_EDGE_2026_AUDIT.md) in full before proposing architecture, writing code, or reviewing changes.
+Read and follow [`AGENTS.md`](AGENTS.md) and [`docs/TRAJECTORY.md`](docs/TRAJECTORY.md), plus the skills in [`.agents/skills/`](.agents/skills/), before proposing architecture, writing code, or reviewing changes.
 
-## Non-Negotiable Summary (Zero-Legacy Frontier Mandate)
+## Non-Negotiable Summary
 
-- **Law #0 (Zero Legacy / Zero Backwards Compatibility):** Pora Engine has ZERO legacy users and NEVER keeps backwards-compatibility shims, discrete LODs, discrete open-world HLOD rings, raw uncompressed `RGBA8` final textures, single-threaded hot loops, or probe-only un-wired packages. Delete obsolete code outright and modernize ABIs cleanly.
-- **2026–2030 Bleeding Edge Only:** If a SIGGRAPH-frontier algorithm hits an issue (e.g., seam cracks, Z-fighting, atomic contention, cross-backend divergence), fix the mathematical root cause—NEVER downgrade to a legacy fallback.
-- **Audit First:** Before planning or freezing any wave (`Phase X.0`), inspect [`docs/BLEEDING_EDGE_2026_AUDIT.md`](docs/BLEEDING_EDGE_2026_AUDIT.md) and [`docs/LICENSING_AND_STACK.md`](docs/LICENSING_AND_STACK.md) (100% open MIT/Apache-2.0 core, Pure-Blood-First, zero symlinks, `web/pora_web.wasm <= 256 KB`).
-- **Verify Everything:** Follow the verification gate in [`AGENTS.md`](AGENTS.md) (`scripts/verify_all.sh`, 4-target Slang compile + SPIR-V cap isolation, `blood test --guard`, VM fuzz, `uidiff` 4-backend `boxes=[]` parity).
+- **Zero legacy:** no users to keep compatible. Delete obsolete code and change ABIs cleanly.
+- **Blood only** for engine, gameplay and tools. Adopt proven permissive libraries where they measurably beat ours.
+- **Quality tiers, never silent fallbacks.** Fix root causes; report the tier in use.
+- **Characters and art are generated in the engine with code.** No purchased models.
+- **Follow the plan** in [`docs/TRAJECTORY.md`](docs/TRAJECTORY.md). Licences: [`docs/LICENSING_AND_STACK.md`](docs/LICENSING_AND_STACK.md).
+- **Prove it:** every fix starts with a failing test, every gate must catch a broken build, backends match perceptually. Full gate: `scripts/verify_all.sh`.

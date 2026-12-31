@@ -209,6 +209,17 @@ pub extern service NativeJobs {
         grain_size: u32,
         mut out_stats: JobDispatchStats,
     ) -> u32 = "pora_jobs_parallel_eval_actor_poses_and_ik"
+    fn parallel_eval_actor_poses_and_ik_seeded(
+        pool_handle: u64,
+        inputs: [pora_anim.W9ActorAnimInput],
+        hero_db_poses: [f32],
+        hero_tag_start: [u32],
+        hero_tag_count: [u32],
+        world_seed: u64,
+        mut out_bones: [pora_rhi.BoneMatGpu],
+        grain_size: u32,
+        mut out_stats: JobDispatchStats,
+    ) -> u32 = "pora_jobs_parallel_eval_actor_poses_and_ik_seeded"
     fn parallel_extract_instances_and_sdf(
         pool_handle: u64,
         inputs: [pora_scene.ActorCullInput],
@@ -358,6 +369,31 @@ pub fn JobPool.parallel_broadphase_cull(
 /// rolling-terrain 2-bone foot-locking IK, upper-body aim twist, and `BoneMatGpu` packing in parallel.
 /// Writes directly to disjoint output bone slices with **100% bit-identical** output to
 /// `pora_anim.eval_w9_actor_poses_batch_serial`!
+/// Seeded Wave 10 multi-threaded DualQuat FK + rolling-terrain 2-bone foot-locking IK evaluator.
+/// Mirrors `pora_anim.eval_w9_actor_poses_batch_serial_seeded` bit-exact across biomes `0..2` and any `world_seed: u64`.
+pub fn JobPool.parallel_eval_actor_poses_and_ik_seeded(
+    p: JobPool,
+    inputs: [pora_anim.W9ActorAnimInput],
+    hero_cache: HeroPoseCache,
+    world_seed: u64,
+    mut out_bones: [pora_rhi.BoneMatGpu],
+    grain_size: u32,
+) -> (u32, JobDispatchStats) needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik_seeded(
+        p.handle,
+        inputs,
+        hero_cache.poses_flat.view_of(),
+        hero_cache.tag_start.view_of(),
+        hero_cache.tag_count.view_of(),
+        world_seed,
+        mut out_bones,
+        grain_size,
+        mut st,
+    )
+    (evaluated, st)
+}
+
 pub fn JobPool.parallel_eval_actor_poses_and_ik(
     p: JobPool,
     inputs: [pora_anim.W9ActorAnimInput],
@@ -365,18 +401,7 @@ pub fn JobPool.parallel_eval_actor_poses_and_ik(
     mut out_bones: [pora_rhi.BoneMatGpu],
     grain_size: u32,
 ) -> (u32, JobDispatchStats) needs { NativeJobs } {
-    let st = JobDispatchStats.zeroed()
-    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik(
-        p.handle,
-        inputs,
-        hero_cache.poses_flat.view_of(),
-        hero_cache.tag_start.view_of(),
-        hero_cache.tag_count.view_of(),
-        mut out_bones,
-        grain_size,
-        mut st,
-    )
-    (evaluated, st)
+    p.parallel_eval_actor_poses_and_ik_seeded(inputs, hero_cache, pora_math.W10_DEFAULT_WORLD_SEED, mut out_bones, grain_size)
 }
 
 /// Extracts `DrawInstance[]`, `NanitePrevInstanceGpu[]`, and `SdfOccluderGpu[]` + frustum/distance
@@ -470,6 +495,29 @@ pub fn JobRuntime.metrics(rt: JobRuntime) -> JobRuntimeMetrics needs { NativeJob
     m
 }
 
+pub fn JobRuntime.parallel_eval_actor_poses_and_ik_seeded(
+    rt: JobRuntime,
+    inputs: [pora_anim.W9ActorAnimInput],
+    hero_cache: HeroPoseCache,
+    world_seed: u64,
+    mut out_bones: [pora_rhi.BoneMatGpu],
+    grain_size: u32,
+) -> (u32, JobDispatchStats) needs { NativeJobs } {
+    let st = JobDispatchStats.zeroed()
+    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik_seeded(
+        rt.handle,
+        inputs,
+        hero_cache.poses_flat.view_of(),
+        hero_cache.tag_start.view_of(),
+        hero_cache.tag_count.view_of(),
+        world_seed,
+        mut out_bones,
+        grain_size,
+        mut st,
+    )
+    (evaluated, st)
+}
+
 pub fn JobRuntime.parallel_eval_actor_poses_and_ik(
     rt: JobRuntime,
     inputs: [pora_anim.W9ActorAnimInput],
@@ -477,18 +525,7 @@ pub fn JobRuntime.parallel_eval_actor_poses_and_ik(
     mut out_bones: [pora_rhi.BoneMatGpu],
     grain_size: u32,
 ) -> (u32, JobDispatchStats) needs { NativeJobs } {
-    let st = JobDispatchStats.zeroed()
-    let evaluated = NativeJobs.parallel_eval_actor_poses_and_ik(
-        rt.handle,
-        inputs,
-        hero_cache.poses_flat.view_of(),
-        hero_cache.tag_start.view_of(),
-        hero_cache.tag_count.view_of(),
-        mut out_bones,
-        grain_size,
-        mut st,
-    )
-    (evaluated, st)
+    rt.parallel_eval_actor_poses_and_ik_seeded(inputs, hero_cache, pora_math.W10_DEFAULT_WORLD_SEED, mut out_bones, grain_size)
 }
 
 pub fn JobRuntime.parallel_extract_instances_and_sdf(

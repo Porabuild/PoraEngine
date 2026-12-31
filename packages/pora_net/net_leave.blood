@@ -1,0 +1,42 @@
+/// What the players still in a match tell each other when somebody leaves.
+/// Each may have heard a different part of the leaver's last inputs. The lobby relays these reports to everybody,
+/// the sender included, reliably and in one order, so all of them pick the same tick from which that hero stands still.
+namespace pora_net
+
+pub const WIRE_MSG_LEAVE_REPORT: u8 = 8u8
+/// A player never runs further than this ahead of what the others have, so this many inputs fill any gap.
+pub const LEAVE_REPORT_FRAMES: u32 = MAX_PREDICTION_TICKS
+pub const LEAVE_REPORT_MAX_BYTES: u64 = 396u64  // 12 B header + 48 * 8 B inputs
+
+@derive(Copy, Eq)
+pub struct LeaveReport {
+    pub from: u8
+    pub leaver: u8
+    /// The sender has every input of the leaver before this tick
+    pub heard_until: u32
+    /// How many inputs follow, the last one for tick `heard_until - 1`
+    pub count: u32
+}
+
+/// Writes the 12-byte header; inputs follow through `write_input_frame`. Returns the size of the whole report, 0 if it does not fit.
+pub fn encode_leave_report_header(r: LeaveReport, epoch: u8, mut out: [u8]) -> u32 {
+    let size = 12u32 + r.count * 8u32
+    if r.count > LEAVE_REPORT_FRAMES || r.count > r.heard_until || size.to_u64() > out.len() { return 0u32 }
+    out[0] = WIRE_MSG_LEAVE_REPORT
+    out[1] = r.from
+    out[2] = r.leaver
+    out[3] = epoch
+    write_u32_le(mut out, 4u64, r.heard_until)
+    write_u32_le(mut out, 8u64, r.count)
+    size
+}
+
+pub fn decode_leave_report(data: [u8]) -> Option<LeaveReport> {
+    if data.len() < 12u64 || data[0] != WIRE_MSG_LEAVE_REPORT { return .None }
+    let r = LeaveReport { from: data[1], leaver: data[2], heard_until: read_u32_le(data, 4u64), count: read_u32_le(data, 8u64) }
+    let players = MAX_COOP_PLAYERS.to_u8()
+    if r.from >= players || r.leaver >= players || r.from == r.leaver { return .None }
+    if r.count > LEAVE_REPORT_FRAMES || r.count > r.heard_until { return .None }
+    if data.len() < 12u64 + r.count.to_u64() * 8u64 { return .None }
+    .Some(r)
+}

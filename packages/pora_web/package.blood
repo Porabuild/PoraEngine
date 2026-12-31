@@ -3,6 +3,8 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [
+        Dep { name: "pora_scene" }
+        Dep { name: "pora_world" }
         Dep { name: "pora_game_survivors" }
         Dep { name: "pora_net" }
         Dep { name: "pora_rpg" }

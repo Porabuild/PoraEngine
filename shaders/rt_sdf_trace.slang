@@ -159,9 +159,7 @@ float trace_sdf_sun_shadow(float3 origin, float3 sunL, uint occ_cnt) {
 // Off-screen point-light specular highlight accumulation along a reflection ray.
 float3 eval_ray_light_glints(float3 origin, float3 dir, float max_t, uint light_count) {
     float3 glint = float3(0.0, 0.0, 0.0);
-    uint cap = min(light_count, 8u);
-    uint stride = max(1u, light_count / max(cap, 1u));
-    for (uint li = 0u; li < light_count; li += stride) {
+    for (uint li = 0u; li < min(light_count, REFLECTED_LIGHTS_MAX); li++) {
         PointLightGpu l = lights[li];
         float3 toL = l.pos_radius.xyz - origin;
         float proj = dot(toL, dir);
@@ -170,7 +168,7 @@ float3 eval_ray_light_glints(float3 origin, float3 dir, float max_t, uint light_
         if (vis_fade <= 0.001) continue;
         float3 perp = toL - dir * proj;
         float perp2 = dot(perp, perp);
-        float r = max(l.pos_radius.w * 0.28, 0.35);
+        float r = max(light_radius(l) * 0.28, 0.35);
         float glow = exp(-perp2 / max(r * r * 0.45, 0.08)) / (1.0 + proj * 0.12);
         glint += l.color_intensity.rgb * (l.color_intensity.w * glow * 0.10 * vis_fade);
     }
@@ -312,13 +310,11 @@ void rt_sdf_trace_cs(uint3 tid : SV_DispatchThreadID) {
         float3 hit_rad = hit_albedo * (u.sun_color_ambient.rgb * (u.sun_dir_intensity.w * ndl * 0.85) + hit_amb) + hit_emit;
 
         // Add local point-light illumination onto the reflected surface hit point
-        uint lcap = min(light_count, 6u);
-        uint lstride = max(1u, light_count / max(lcap, 1u));
-        for (uint li = 0u; li < light_count; li += lstride) {
+        for (uint li = 0u; li < min(light_count, REFLECTED_LIGHTS_MAX); li++) {
             PointLightGpu l = lights[li];
             float3 toL = l.pos_radius.xyz - hit_p;
             float d2 = dot(toL, toL);
-            float lr = max(l.pos_radius.w, 0.5);
+            float lr = max(light_radius(l), 0.5);
             if (d2 < lr * lr) {
                 float win = 1.0 - d2 / (lr * lr);
                 float dist = sqrt(max(d2, 0.1));

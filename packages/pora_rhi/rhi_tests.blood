@@ -21,6 +21,7 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert std.mem.size_of<pora_rhi.NanitePrevInstanceGpu>() == 32u64
     assert std.mem.size_of<pora_rhi.NbSvtBlockGpu>() == 16u64
     assert std.mem.size_of<pora_rhi.NbSvtWeightsGpu>() == 64u64
+    assert std.mem.size_of<pora_rhi.PcgScatterParams>() == 64u64
 
     assert pora_rhi.PORA_FLAG_GPU_SKINNING == 1024u32
     assert pora_rhi.PORA_FLAG_RT_SHADOWS_REFL == 2048u32
@@ -29,10 +30,18 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert pora_rhi.PORA_FLAG_NANITE_VISBUF == 16384u32
     assert pora_rhi.PORA_FLAG_NB_SVT == 32768u32
     assert pora_rhi.PORA_FLAG_TSR_MOTION == 65536u32
+    assert pora_rhi.PORA_FLAG_GPU_PCG == 131072u32
     assert pora_rhi.PORA_FLAG_WAVE6_SW_ALL == 4095u32
     assert pora_rhi.PORA_FLAG_WAVE6_HW_ALL == 8191u32
     assert pora_rhi.PORA_FLAG_WAVE8_SW_ALL == 118783u32
     assert pora_rhi.PORA_FLAG_WAVE8_HW_ALL == 122879u32
+    assert pora_rhi.PORA_FLAG_WAVE10_SW_ALL == 249855u32
+    assert pora_rhi.PORA_FLAG_WAVE10_HW_ALL == 253951u32
+    assert pora_rhi.W10_PCG_GRID_DIM == 24u32
+    assert pora_rhi.W10_PCG_MAX_INSTANCES == 576u32
+    assert std.f32.abs(pora_rhi.W10_CAM_OFFSET_Y - 16.8f32) < 1.0e-5f32
+    assert std.f32.abs(pora_rhi.W10_CAM_OFFSET_Z - 11.8f32) < 1.0e-5f32
+    assert std.f32.abs(pora_rhi.W10_CAM_FOV_RAD - 0.60f32) < 1.0e-5f32
 
     assert pora_rhi.DeviceCaps.metal_apple_silicon().max_point_lights == 1024u32
     assert pora_rhi.DeviceCaps.browser_webgpu().max_point_lights == 1024u32
@@ -109,24 +118,28 @@ test "GPU ABI structs have exact zero-padding sizes and emit C/Metal/WGSL/HLSL h
     assert c_hdr.contains("NanitePrevInstanceGpu")
     assert c_hdr.contains("NbSvtBlockGpu")
     assert c_hdr.contains("NbSvtWeightsGpu")
+    assert c_hdr.contains("PcgScatterParams")
 
     let m_hdr = pora_rhi.emit_metal_abi_header()
     assert m_hdr.contains("FrameUniforms")
     assert m_hdr.contains("NaniteClusterGpu")
     assert m_hdr.contains("NbSvtBlockGpu")
     assert m_hdr.contains("NbSvtWeightsGpu")
+    assert m_hdr.contains("PcgScatterParams")
 
     let w_hdr = pora_rhi.emit_wgsl_abi_header()
     assert w_hdr.contains("FrameUniforms")
     assert w_hdr.contains("NaniteClusterGpu")
     assert w_hdr.contains("NaniteDrawTaskGpu")
     assert w_hdr.contains("NbSvtBlockGpu")
+    assert w_hdr.contains("PcgScatterParams")
 
     let h_hdr = pora_rhi.emit_hlsl_abi_header()
     assert h_hdr.contains("FrameUniforms")
     assert h_hdr.contains("NaniteClusterGpu")
     assert h_hdr.contains("NanitePrevInstanceGpu")
     assert h_hdr.contains("NbSvtWeightsGpu")
+    assert h_hdr.contains("PcgScatterParams")
 }
 
 test "Wave 6 GPU skinning, DualQuat conversion, RT policy packing, and GpuMeshPool skin alignment" {
@@ -446,4 +459,167 @@ test "VRR low-latency pacer stays below VSync ceiling, uses 1-frame queue when f
     assert adv_gpu.max_frames_in_flight == 2u32
     assert adv_gpu.pre_input_sleep_us >= 9000u64 && adv_gpu.pre_input_sleep_us <= 9800u64
     assert !adv_gpu.in_lfc_zone
+}
+
+test "GpuMeshPool replace_mesh_from_pool splices partial mesh into target slot while preserving pool count" {
+    let dst = pora_rhi.GpuMeshPool.new(32u64, 32u64, 8u64)
+    let v = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    }
+    let cl = pora_rhi.MeshletClusterGpu {
+        bound_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_parent_sphere: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0e9f32]),
+        index_lod_err: std.simd.f32x4.from_array([0.0f32, 3.0f32, 0.0f32, 0.0f32]),
+    }
+    for _ in 0u32..pora_rhi.W9_MESH_ASSET_COUNT {
+        let _ = dst.register_mesh([v, v, v], [0u32, 1u32, 2u32], [cl], 0u32)
+    }
+    assert dst.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT
+    let sw = pora_rhi.SkinWeightGpu {
+        j0: 1u32, j1: 0u32, j2: 0u32, j3: 0u32,
+        weights: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    }
+    dst.set_mesh_skin_weights(4u32, [sw, sw, sw])
+
+    let src = pora_rhi.GpuMeshPool.new(8u64, 8u64, 4u64)
+    let sv0 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([2.0f32, 0.0f32, -1.0f32, 0.0f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    }
+    let sv1 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([6.0f32, 0.0f32, -1.0f32, 1.0f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    }
+    let sv2 = pora_rhi.VertexGpu {
+        pos_u: std.simd.f32x4.from_array([4.0f32, 4.0f32, 3.0f32, 0.5f32]),
+        norm_v: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+    }
+    let _ = src.register_mesh([sv0, sv1, sv2], [0u32, 1u32, 2u32], [cl], 0u32)
+    let ncl = pora_rhi.NaniteClusterGpu {
+        cull_sphere: std.simd.f32x4.from_array([4.0f32, 2.0f32, 1.0f32, 4.0f32]),
+        cone_axis_cutoff: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 1.0f32]),
+        lod_sphere_err: std.simd.f32x4.from_array([4.0f32, 2.0f32, 1.0f32, 0.5f32]),
+        parent_sphere_err: std.simd.f32x4.from_array([4.0f32, 2.0f32, 1.0f32, 1.0e9f32]),
+        first_vertex: 0u32, first_tri: 0u32,
+        counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(1u32, 3u32, 0u32, 0u32),
+        radii_f16_packed: pora_rhi.pack_f16_ceil_u16(4.0f32) | (pora_rhi.pack_f16_ceil_u16(4.0f32) << 16u32),
+        group_id: 0u32, material_slot_tag: 0u32, mesh_id: 0u32,
+        cluster_flags: pora_rhi.NANITE_CLUSTER_LEAF | pora_rhi.NANITE_CLUSTER_ROOT | pora_rhi.NANITE_CLUSTER_SKINNED,
+    }
+    src.set_mesh_nanite_dag(0u32, [sv0, sv1, sv2], [pora_rhi.pack_nanite_tri(0u32, 1u32, 2u32)], [ncl])
+
+    let ok = dst.replace_mesh_from_pool(pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR, src, 0u32, pora_rhi.NB_MAT_MOSSY_RUIN_STONE)
+    assert ok
+    assert dst.mesh_count() == pora_rhi.W9_MESH_ASSET_COUNT
+    assert dst.total_skin_weights() == dst.total_vertices()
+    let desc = dst.meshes[pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR.to_u64()]
+    assert desc.material_flags == pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    assert pora_rhi.unpack_nanite_cluster_count(desc.pad0) == 1u32
+    let nc = dst.nanite_clusters[pora_rhi.unpack_nanite_first_cluster(desc.pad0).to_u64()]
+    assert nc.mesh_id == pora_rhi.W9_MESH_ID_RUINED_SHRINE_PILLAR
+    assert nc.material_slot_tag == pora_rhi.NB_MAT_MOSSY_RUIN_STONE
+    assert (nc.cluster_flags & pora_rhi.NANITE_CLUSTER_SKINNED) == 0u32
+    let ps = std.simd.f32x4.to_array(nc.parent_sphere_err)
+    assert ps[3] >= 1.0e9f32
+    let v0_n = std.simd.f32x4.to_array(dst.vertices[desc.first_vertex.to_u64()].pos_u)
+    assert std.f32.abs(v0_n[0] + 0.5f32) < 1.0e-4f32 && std.f32.abs(v0_n[1] + 0.5f32) < 1.0e-4f32 && std.f32.abs(v0_n[2] + 0.5f32) < 1.0e-4f32
+}
+
+priv fn one_tri_cluster() -> pora_rhi.NaniteClusterGpu {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    pora_rhi.NaniteClusterGpu {
+        cull_sphere: zero, cone_axis_cutoff: zero, lod_sphere_err: zero, parent_sphere_err: zero,
+        first_vertex: 0u32, first_tri: 0u32,
+        counts_lod_page: pora_rhi.pack_nanite_counts_lod_page(1u32, 3u32, 0u32, 0u32),
+        radii_f16_packed: 0u32, group_id: 0u32, material_slot_tag: 0u32, mesh_id: 0u32, cluster_flags: 0u32,
+    }
+}
+
+test "a pool whose cluster range does not fit 16 bits records an error instead of wrapping" {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let v = pora_rhi.VertexGpu { pos_u: zero, norm_v: zero }
+    let tri = [pora_rhi.pack_nanite_tri(0u32, 1u32, 2u32)]
+    let pool = pora_rhi.GpuMeshPool.new(8u64, 8u64, 0u64)
+    for _ in 0..4u64 { let _ = pool.register_mesh([v, v, v], [0u32, 1u32, 2u32], [], 0u32) }
+    let half = Vec.filled<pora_rhi.NaniteClusterGpu>(40_000u64, one_tri_cluster())
+    pool.set_mesh_nanite_dag(0u32, [v, v, v], tri, half.view_of())
+    pool.set_mesh_nanite_dag_inplace(1u32, tri, half.view_of())
+    // Starts past 65535: stored in 16 bits this range would silently point at another mesh's clusters
+    pool.set_mesh_nanite_dag(2u32, [v, v, v], tri, [one_tri_cluster()])
+    let r2 = pool.meshes[2].pad0
+    assert pora_rhi.unpack_nanite_first_cluster(r2) == 0u32 && pora_rhi.unpack_nanite_cluster_count(r2) == 0u32
+    assert pora_rhi.unpack_nanite_first_cluster(pool.meshes[1].pad0) == 40_000u32
+    assert pool.nanite_range_error().contains("mesh 2") && pool.nanite_range_error().contains("80000")
+
+    // More than 65535 clusters in one mesh
+    let big = pora_rhi.GpuMeshPool.new(8u64, 8u64, 0u64)
+    let _ = big.register_mesh([v, v, v], [0u32, 1u32, 2u32], [], 0u32)
+    assert big.nanite_range_error() == ""
+    big.set_mesh_nanite_dag_inplace(0u32, tri, Vec.filled<pora_rhi.NaniteClusterGpu>(65_536u64, one_tri_cluster()).view_of())
+    assert big.nanite_range_error().contains("65536")
+
+    // Splicing into a full pool is refused before anything is appended
+    let one = pora_rhi.GpuMeshPool.new(8u64, 8u64, 0u64)
+    let _ = one.register_mesh([v, v, v], [0u32, 1u32, 2u32], [], 0u32)
+    one.set_mesh_nanite_dag(0u32, [v, v, v], tri, [one_tri_cluster()])
+    let before = pool.vertices.len()
+    assert !pool.replace_mesh_from_pool(3u32, one, 0u32, 0u32)
+    assert pool.vertices.len() == before
+}
+
+priv fn test_light(x: f32, z: f32, radius: f32) -> pora_rhi.PointLightGpu {
+    pora_rhi.PointLightGpu {
+        pos_radius: std.simd.f32x4.from_array([x, 0.0f32, z, radius]),
+        color_intensity: std.simd.f32x4.splat(1.0f32),
+    }
+}
+
+test "lights that reach the view come first and lights out of view are dropped" {
+    let lights = Vec.new<pora_rhi.PointLightGpu>()
+    for i in 0..60u64 { lights.push(test_light(300.0f32 + i.to_f32(), 0.0f32, 2.0f32)) }
+    lights.push(test_light(-20.0f32, 0.0f32, 30.0f32).cracks_ground())
+    lights.push(test_light(1.0f32, 0.0f32, 2.0f32))
+    pora_rhi.order_lights_by_reach(mut lights, 0.0f32, 0.0f32, 0.0f32)
+    assert lights.len() == 62u64
+    assert std.simd.f32x4.to_array(lights[0].pos_radius)[0] == -20.0f32
+    assert std.simd.f32x4.to_array(lights[1].pos_radius)[0] == 1.0f32
+
+    let eye = pora_math.Vec3.new(0.0f32, 12.0f32, 10.0f32)
+    let vp = pora_math.Mat4.perspective_rh_zo(0.8f32, 1.78f32, 0.2f32, 1400.0f32).mul(pora_math.Mat4.look_at_rh(eye, pora_math.VEC3_ZERO, pora_math.VEC3_UP))
+    let cols: [[f32; 4]; 4] = [
+        std.simd.f32x4.to_array(vp.c0.to_simd4()), std.simd.f32x4.to_array(vp.c1.to_simd4()),
+        std.simd.f32x4.to_array(vp.c2.to_simd4()), std.simd.f32x4.to_array(vp.c3.to_simd4()),
+    ]
+    pora_rhi.drop_lights_out_of_view(mut lights, cols)
+    assert lights.len() == 2u64
+}
+
+/// Reads a packed rotation the way the shaders do (`instance_turn` in `shaders/pora_common.slang`).
+priv fn drawn(d: pora_rhi.DrawInstance, v: pora_math.Vec3) -> pora_math.Vec3 {
+    let yaw = pora_math.Quat.from_yaw(std.simd.f32x4.to_array(d.pos_yaw)[3]).turn(v)
+    let packed = std.simd.f32x4.to_array(d.metal_emit_flash)[3]
+    if packed >= 0.0f32 { return yaw }
+    let bits = std.f32.to_bits(packed) - 0x80800000u32
+    let axis = pora_math.Vec3.new((bits / 45001u32).to_f32() - 22500.0f32, 0.0f32, (bits % 45001u32).to_f32() - 22500.0f32).scale(1.0f32 / 22500.0f32)
+    pora_math.Quat.from_axis_angle(axis, axis.len() * 3.1415927f32).turn(yaw)
+}
+
+test "an instance keeps any rotation to a hundredth of a degree" {
+    let z = std.simd.f32x4.splat(0.0f32)
+    let flat = pora_rhi.DrawInstance { pos_yaw: z, scale_mesh: z, albedo_rough: z, metal_emit_flash: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 77.0f32]) }
+    let r = pora_math.Rng.new(5u64)
+    for i in 0u32..2000u32 {
+        let axis = pora_math.Vec3.new(r.range_f32(-1.0f32, 1.0f32), r.range_f32(-1.0f32, 1.0f32), r.range_f32(-1.0f32, 1.0f32))
+        // Whole half turns are the hard cases
+        let angle = if i % 5u32 == 0u32 { 3.1415927f32 } else { r.range_f32(-6.0f32, 6.0f32) }
+        let q = pora_math.Quat.from_axis_angle(axis, angle)
+        let d = flat.turned(q)
+        assert std.f32.is_finite(std.simd.f32x4.to_array(d.metal_emit_flash)[3])
+        for v in [pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.VEC3_FORWARD] { assert drawn(d, v).dist(q.turn(v)) < 0.0004f32 && d.turn().turn(v).dist(q.turn(v)) < 0.0004f32 }
+    }
+    // Turning around the vertical axis alone leaves the material tag in place
+    let d = flat.turned(pora_math.Quat.from_yaw(1.0f32))
+    assert std.simd.f32x4.to_array(d.metal_emit_flash)[3] == 77.0f32 && std.f32.abs(std.simd.f32x4.to_array(d.pos_yaw)[3] - 1.0f32) < 0.0001f32
 }
