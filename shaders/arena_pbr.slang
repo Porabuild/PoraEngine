@@ -611,10 +611,13 @@ SkyOut sky_vs(uint vid : SV_VertexID) {
     return o;
 }
 
+// `precise`: cells that share a corner must get the same number for it. The smallest rounding makes another number, and
+// drivers may turn (i + 1) * k into i * k + k for one of them: on NVIDIA clouds broke into facets with straight edges.
 float sky_hash21(float2 p) {
-    float2 q = frac(p * float2(127.1, 311.7));
+    precise float2 q = frac(p * float2(127.1, 311.7));
     q += dot(q, q + 34.23);
-    return frac(q.x * q.y);
+    precise float h = q.x * q.y;
+    return frac(h);
 }
 
 float sky_vnoise(float2 p) {

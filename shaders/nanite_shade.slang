@@ -103,10 +103,12 @@ float3 eval_nanite_spec_ibl(float3 N, float3 V, float3 F0, float NdotV, float ro
     return env * F * spec_atten;
 }
 
+// `precise` for the same reason as `sky_hash21` in `arena_pbr.slang`
 float ns_hash21(float2 p) {
-    float2 q = frac(p * float2(123.34, 456.21));
+    precise float2 q = frac(p * float2(123.34, 456.21));
     q += dot(q, q + 45.32);
-    return frac(q.x * q.y);
+    precise float h = q.x * q.y;
+    return frac(h);
 }
 
 float ns_vnoise(float2 p) {

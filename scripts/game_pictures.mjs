@@ -4,6 +4,8 @@
 // Usage: node scripts/game_pictures.mjs draw FOLDER [GAME]   (needs out/pora and the shaders)
 //        node scripts/game_pictures.mjs compare FOLDER FOLDER
 //        node scripts/game_pictures.mjs against FOLDER GAME   (draws one of them and compares it)
+//        node scripts/game_pictures.mjs card [GAME]   (Windows: the graphics card against the processor of the same computer.
+//        CI has no graphics card, so only this sees what the compiler in a driver does to a shader)
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -21,22 +23,39 @@ const GAMES = {
   look: ["wait", "Space", "F", "R", "E", "Q", "T"],
 };
 
-function make(tmp, kind, folder) {
-  const game = makeGame(path.join(tmp, kind), kind);
+/** Draws every picture of `kind` with its program `game`. Returns the name of what drew them. */
+function render(game, tmp, kind, folder, more = {}) {
+  let by = "";
   GAMES[kind].forEach((script, i) => {
-    const file = path.join(folder, `${kind}_${i}.png`), r = spawnSync(game, ["render", file, "--script", script, "--size", "640x360", "--rays", "off"], { cwd: tmp, env, encoding: "utf8", timeout: 120_000 });
+    const file = path.join(folder, `${kind}_${i}.png`), r = spawnSync(game, ["render", file, "--script", script, "--size", "640x360", "--rays", "off"], { cwd: tmp, env: { ...env, ...more }, encoding: "utf8", timeout: 120_000 });
     assert.ok(r.status === 0 && JSON.parse(r.stdout).ok, `${kind} ${script}: ${r.status} ${r.stdout}${r.stderr}`);
     // PORA_DX12_DEBUG=1 lets Windows check every call
     assert.equal(r.stderr, "", `${kind} ${script}`);
     const { gpu, gpu_us, lighting } = JSON.parse(r.stdout);
     console.log(`${kind}_${i}: ${lighting}, ${gpu_us} us on ${gpu}`);
+    by = gpu;
   });
+  return by;
 }
 
 function draw(kinds, folder) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pora-pictures-")));
   fs.mkdirSync(folder, { recursive: true });
-  try { for (const kind of kinds) make(tmp, kind, folder); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  try { for (const kind of kinds) render(makeGame(path.join(tmp, kind), kind), tmp, kind, folder); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+}
+
+function card(kinds) {
+  if (process.platform !== "win32") { console.log("SKIPPED: only Windows can draw with the processor instead"); return; }
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pora-card-"))), [drawn, right] = ["card", "processor"].map((n) => path.join(tmp, "pictures", n));
+  for (const folder of [drawn, right]) fs.mkdirSync(folder, { recursive: true });
+  try {
+    for (const kind of kinds) {
+      const game = makeGame(path.join(tmp, kind), kind);
+      if (/WARP/.test(render(game, tmp, kind, drawn))) { console.log("SKIPPED: this computer has no graphics card to check"); return; }
+      assert.match(render(game, tmp, kind, right, { PORA_DX12_WARP: "1" }), /WARP/, "the processor was asked to draw");
+    }
+    compare(kinds, right, drawn);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
 function compare(kinds, a, b) {
@@ -60,7 +79,8 @@ function compare(kinds, a, b) {
 const [what, a, b] = process.argv.slice(2), all = Object.keys(GAMES);
 if (what === "draw" && a && (!b || GAMES[b])) draw(b ? [b] : all, path.resolve(a));
 else if (what === "compare" && a && b) compare(all, a, b);
+else if (what === "card" && (!a || GAMES[a])) card(a ? [a] : all);
 else if (what === "against" && a && GAMES[b]) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "pora-against-"));
   try { draw([b], folder); compare([b], folder, a); } finally { fs.rmSync(folder, { recursive: true, force: true }); }
-} else { console.error("usage: game_pictures.mjs draw FOLDER [GAME] | compare FOLDER FOLDER | against FOLDER GAME"); process.exit(2); }
+} else { console.error("usage: game_pictures.mjs draw FOLDER [GAME] | compare FOLDER FOLDER | against FOLDER GAME | card [GAME]"); process.exit(2); }
