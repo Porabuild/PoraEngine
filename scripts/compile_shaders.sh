@@ -253,7 +253,7 @@ compile_slang_module "shaders/scene_rich.slang" "scene_rich" \
 compile_hlsl shaders/first_sample.slang "" first_sample_cs
 
 # Ray traced lighting of new games, on Metal and DirectX 12: only GPUs with ray tracing hardware load it
-compile_metal_only() {
+compile_metal() {
   local name="$1" entries=()
   shift
   for e in "$@"; do entries+=(-entry "$e"); done
@@ -264,11 +264,12 @@ compile_metal_only() {
     rm -f "$OUT_DIR/$name.air"
   fi
 }
-compile_metal_only scene_traced noise_cs pose_cs probe_cs trace_cs around_cs mirror_cs remember_cs smooth_cs
-compile_metal_only arena_traced arena_vs arena_esports_fs small_vs small_fs small_sky_fs
-compile_metal_only flat_traced flat_vs flat_fs
-compile_hlsl shaders/scene_traced.slang scene_traced. noise_cs pose_cs probe_cs trace_cs around_cs mirror_cs remember_cs smooth_cs
+traced=(noise_cs pose_cs probe_cs trace_cs around_cs mirror_cs remember_cs smooth_cs)
+compile_metal scene_traced "${traced[@]}"
+compile_hlsl shaders/scene_traced.slang scene_traced. "${traced[@]}"
+compile_metal arena_traced arena_vs arena_esports_fs small_vs small_fs small_sky_fs
 compile_hlsl shaders/arena_traced.slang arena_traced. arena_vs arena_esports_fs
+compile_metal flat_traced flat_vs flat_fs
 compile_hlsl shaders/flat_traced.slang flat_traced. flat_vs flat_fs
 
 compile_slang_module "shaders/flat_layer.slang" "flat_layer" \

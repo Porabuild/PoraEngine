@@ -8,16 +8,12 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { meanDiff, readPng } from "./check_render.mjs";
+import { PORA, ROOT, env, useLookProbe } from "./new_game.mjs";
 import { loadPlaywright } from "./playwright.mjs";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const PORA = path.join(ROOT, "out", "pora");
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const { chromium } = loadPlaywright();
-const env = { ...process.env };
-delete env.PORA_SHADER_DIR;
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pora-new-")));
 
 const hold = async (page, key, ms) => { await page.keyboard.down(key); await page.waitForTimeout(ms); await page.keyboard.up(key); };
@@ -202,8 +198,7 @@ function colorAt(p, [x, y, z]) {
  *  Under the moon a statue stands on wet ground that mirrors a lamp. The Mac draws without rays, which browsers do not
  *  have; `test_rays.mjs` looks at those. */
 async function lookPart(dir, blood) {
-  fs.copyFileSync(path.join(ROOT, "scripts", "look_probe.blood"), path.join(dir, "game", "game.blood"));
-  for (const other of ["powers.blood", "place.blood"]) fs.rmSync(path.join(dir, "game", other)); // belong to the game this replaces
+  useLookProbe(dir);
   blood(["build", "game.main", "--dev", "-o", "out/game"]);
   blood(["build", "game", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "3", "--lto", "full", "-o", "out/game.wasm"]);
   served = dir;

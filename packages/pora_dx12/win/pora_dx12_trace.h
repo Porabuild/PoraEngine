@@ -17,8 +17,6 @@ static void see_traced(Set s) {
     see_noise(s);
 }
 
-static bool shines(const DrawInstance *i) { return i->metal_emit_flash[1] > 0.0f && i->albedo_rough[3] < 15.0f && !is_skinned(i); }
-
 typedef struct { D3D12_RAYTRACING_GEOMETRY_DESC shape; D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in; } TreePlan;
 
 // `in` points into `p`, which therefore has to stay where it is
@@ -57,45 +55,16 @@ static void build_tree(const Res *tree, const D3D12_BUILD_RAYTRACING_ACCELERATIO
     ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(g.cl, &d, 0u, NULL);
 }
 
-// Glowing things that rays aim at: the ones that give most light to what is looked at
-static uint32_t choose_emitters(const Frame *f, const FrameUniforms *u, uint32_t chosen[RAY_EMITTERS], RayEmitter out[RAY_EMITTERS]) {
-    float weight[RAY_EMITTERS] = {0};
-    uint32_t count = 0u;
-    for (uint32_t i = 0; i < f->total; i++) {
-        const DrawInstance *n = &f->sorted[i];
-        if (!shines(n)) continue;
-        float dx = n->pos_yaw[0] - u->player_pos_aura[0], dy = n->pos_yaw[1] - u->player_pos_aura[1], dz = n->pos_yaw[2] - u->player_pos_aura[2];
-        float s = n->scale_mesh[0] + n->scale_mesh[1] + n->scale_mesh[2], c = n->albedo_rough[0] + n->albedo_rough[1] + n->albedo_rough[2];
-        float w = c * n->metal_emit_flash[1] * s * s / (4.0f + dx * dx + dy * dy + dz * dz);
-        uint32_t at = count;
-        if (count == RAY_EMITTERS) {
-            if (w <= weight[count - 1u]) continue;
-            at = count - 1u;
-        } else count++;
-        while (at > 0u && weight[at - 1u] < w) { weight[at] = weight[at - 1u]; chosen[at] = chosen[at - 1u]; at--; }
-        weight[at] = w;
-        chosen[at] = i;
-    }
-    for (uint32_t k = 0; k < count; k++) {
-        const DrawInstance *i = &f->sorted[chosen[k]];
-        float x = i->scale_mesh[0], y = i->scale_mesh[1], z = i->scale_mesh[2], glow = i->metal_emit_flash[1];
-        // `emitter_radius` in the shader
-        float radius = fabsf(i->scale_mesh[3] - 40.0f) < 0.5f ? sqrtf((x * y + y * z + z * x) * 0.5f / 3.14159265f) : (x + y + z) / 6.0f;
-        out[k] = (RayEmitter){ { i->pos_yaw[0], i->pos_yaw[1], i->pos_yaw[2], radius }, { i->albedo_rough[0] * glow, i->albedo_rough[1] * glow, i->albedo_rough[2] * glow, 0.0f } };
-    }
-    return count;
-}
-
 static bool bake_noise(D3D12_GPU_VIRTUAL_ADDRESS uniforms) {
     D3D12_HEAP_PROPERTIES hp = { .Type = D3D12_HEAP_TYPE_DEFAULT };
-    D3D12_RESOURCE_DESC d = { .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D, .Width = RAY_NOISE, .Height = RAY_NOISE, .DepthOrArraySize = RAY_NOISE, .MipLevels = 1u,
+    D3D12_RESOURCE_DESC d = { .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D, .Width = PORA_RAY_NOISE, .Height = PORA_RAY_NOISE, .DepthOrArraySize = PORA_RAY_NOISE, .MipLevels = 1u,
                               .Format = DXGI_FORMAT_R8G8B8A8_SNORM, .SampleDesc = { 1u, 0u }, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
     if (!ok(ID3D12Device5_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &d, STATE_WRITE, NULL, &IID_ID3D12Resource, (void **)&g.rays.noise.res), "memory for noise")) return false;
     g.rays.noise.state = STATE_WRITE;
     Set s = new_set();
-    D3D12_UNORDERED_ACCESS_VIEW_DESC v = { .Format = d.Format, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D, .Texture3D = { 0u, 0u, RAY_NOISE } };
+    D3D12_UNORDERED_ACCESS_VIEW_DESC v = { .Format = d.Format, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D, .Texture3D = { 0u, 0u, PORA_RAY_NOISE } };
     ID3D12Device5_CreateUnorderedAccessView(g.dev, g.rays.noise.res, NULL, &v, view(s, VIEWS + 36u));
-    run(C_NOISE, s, uniforms, RAY_NOISE / 4u, RAY_NOISE / 4u, RAY_NOISE / 4u);
+    run(C_NOISE, s, uniforms, PORA_RAY_NOISE / 4u, PORA_RAY_NOISE / 4u, PORA_RAY_NOISE / 4u);
     to(&g.rays.noise, STATE_READ);
     return true;
 }
@@ -103,20 +72,20 @@ static bool bake_noise(D3D12_GPU_VIRTUAL_ADDRESS uniforms) {
 // Brings the trees of all meshes and characters up to date, and the one of the world with everything that stands in it
 static bool plant_trees(const Frame *f, Piece *map, const uint32_t *chosen, uint32_t emitter_count) {
     Rays *r = &g.rays;
-    static TreePlan fresh[PORA_MAX_MESH_SLOTS], posed[RAY_ACTORS];
+    static TreePlan fresh[PORA_MAX_MESH_SLOTS], posed[PORA_RAY_ACTORS];
     uint32_t fresh_mesh[PORA_MAX_MESH_SLOTS], fresh_count = 0u, actor_count = 0u, renew = UINT32_MAX;
-    uint64_t fresh_at[PORA_MAX_MESH_SLOTS], actor_at[RAY_ACTORS], scratch = 0u, points = 0u;
-    uint32_t actor_instance[RAY_ACTORS], actor_add[RAY_ACTORS], actor_mesh[RAY_ACTORS];
+    uint64_t fresh_at[PORA_MAX_MESH_SLOTS], actor_at[PORA_RAY_ACTORS], scratch = 0u, points = 0u;
+    uint32_t actor_instance[PORA_RAY_ACTORS], actor_add[PORA_RAY_ACTORS], actor_mesh[PORA_RAY_ACTORS];
     #define SCRATCH(n) (scratch = (scratch + 255u) & ~255ull, scratch += (n), scratch - (n))
     const bool all = r->new_meshes;
-    if (all) for (uint32_t a = 0; a < RAY_ACTORS; a++) { drop(&r->actors[a].tree); r->actors[a] = (RayActor){0}; }
+    if (all) for (uint32_t a = 0; a < PORA_RAY_ACTORS; a++) { drop(&r->actors[a].tree); r->actors[a] = (RayActor){0}; }
     r->new_meshes = false;
     // All meshes get ready when they arrive, so no picture has to wait for one that appears later
     for (uint32_t m = 0; m < g.mesh_count; m++) {
         if (g.meshes[m].index_count < 3u) continue;
         bool still = all;
         for (uint32_t i = f->offsets[m]; i < f->offsets[m] + f->counts[m]; i++) {
-            if (!is_skinned(&f->sorted[i]) || actor_count >= RAY_ACTORS) { still = true; continue; }
+            if (!dx12_is_skinned(&f->sorted[i]) || actor_count >= PORA_RAY_ACTORS) { still = true; continue; }
             const uint32_t coarse = (m < g.ray_mesh_count && g.ray_meshes[m] < g.mesh_count) ? g.ray_meshes[m] : m, first = g.meshes[coarse].first_vertex;
             actor_instance[actor_count] = i;
             actor_mesh[actor_count] = coarse;
@@ -146,32 +115,32 @@ static bool plant_trees(const Frame *f, Piece *map, const uint32_t *chosen, uint
             c->mesh = actor_mesh[a];
             c->add = actor_add[a];
             c->age = 0u;
-        } else if (c->age >= RAY_REBUILD_EVERY && renew == UINT32_MAX) { renew = a; c->age = 0u; }
+        } else if (c->age >= PORA_RAY_REBUILD_EVERY && renew == UINT32_MAX) { renew = a; c->age = 0u; }
         actor_at[a] = SCRATCH(c->age == 0u ? c->build_scratch : c->refit_scratch);
     }
     if (!need_buffer(&r->scratch, scratch + 256u, STATE_WRITE)) return false;
 
     // Everything that stands in the world. The instances keep their order, so the number of one is also its place in `map`.
     Piece list = piece(NULL, (f->total + 1u) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
-    *map = piece(NULL, (f->total + 1u) * sizeof(RayInstance), sizeof(RayInstance));
+    *map = piece(NULL, (f->total + 1u) * sizeof(PoraRayInstance), sizeof(PoraRayInstance));
     if (!list.mem || !map->mem) return false;
     D3D12_RAYTRACING_INSTANCE_DESC *d = list.mem;
-    RayInstance *known = map->mem;
+    PoraRayInstance *known = map->mem;
     uint32_t total = 0u, actor = 0u;
     for (uint32_t m = 0; m < g.mesh_count; m++) {
         if (g.meshes[m].index_count < 3u) continue;
         for (uint32_t i = f->offsets[m]; i < f->offsets[m] + f->counts[m]; i++) {
             const DrawInstance *n = &f->sorted[i];
-            RayInstance at = { i, 0u, 0u, g.meshes[m].first_index };
+            PoraRayInstance at = { i, 0u, 0u, g.meshes[m].first_index };
             const Res *tree = &r->trees[m];
             if (actor < actor_count && actor_instance[actor] == i) {
                 tree = &r->actors[actor].tree;
-                at = (RayInstance){ i, actor_add[actor], 1u, g.meshes[actor_mesh[actor]].first_index };
+                at = (PoraRayInstance){ i, actor_add[actor], 1u, g.meshes[actor_mesh[actor]].first_index };
                 actor++;
             }
             for (uint32_t k = 0; k < emitter_count; k++) if (chosen[k] == i) at.kind |= 2u;
             PoraTurn turn = pora_turn(n->pos_yaw[3], n->metal_emit_flash[3]);
-            D3D12_RAYTRACING_INSTANCE_DESC v = { .InstanceMask = shines(n) ? 2u : 1u /* `SOLID` in the shader: what shines by itself stops no light */,
+            D3D12_RAYTRACING_INSTANCE_DESC v = { .InstanceMask = pora_ray_shines(n) ? 2u : 1u /* `SOLID` in the shader: what shines by itself stops no light */,
                                                  .Flags = D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE, .AccelerationStructure = ID3D12Resource_GetGPUVirtualAddress(tree->res) };
             for (uint32_t row = 0; row < 3u; row++) {
                 v.Transform[row][0] = n->scale_mesh[0] * turn.x[row];
@@ -208,7 +177,7 @@ static bool plant_trees(const Frame *f, Piece *map, const uint32_t *chosen, uint
         RayActor *c = &r->actors[a];
         build_tree(&c->tree, &posed[a].in, room + actor_at[a], c->age != 0u);
         // Not all of them get a new tree in the same picture
-        c->age = c->age == 0u ? 1u + a % RAY_REBUILD_EVERY : c->age + 1u;
+        c->age = c->age == 0u ? 1u + a % PORA_RAY_REBUILD_EVERY : c->age + 1u;
     }
     settle();
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS world = {
@@ -238,7 +207,7 @@ static bool make_ray_targets(RayTargets *t) {
     return true;
 }
 
-static bool set_params(const RayParams *p) {
+static bool set_params(const PoraRayParams *p) {
     D3D12_GPU_VIRTUAL_ADDRESS at = piece(p, sizeof(*p), 256u).va;
     if (at) ID3D12GraphicsCommandList4_SetComputeRootConstantBufferView(g.cl, ROOT_PARAMS, at);
     return at != 0u;
@@ -247,11 +216,11 @@ static bool set_params(const RayParams *p) {
 static bool trace_light(const Frame *f, const FrameUniforms *u) {
     Rays *r = &g.rays;
     RayTargets *t = &g.t.rays;
-    uint32_t chosen[RAY_EMITTERS];
-    RayEmitter glowing[RAY_EMITTERS] = {0};
-    const uint32_t emitter_count = choose_emitters(f, u, chosen, glowing);
-    Piece map, emitters = piece(glowing, sizeof(glowing), sizeof(RayEmitter));
-    for (uint32_t i = 0; i < 2u; i++) if (!r->probes[i].res && !make_buffer(&r->probes[i], RAY_PROBES * RAY_PROBE_BYTES, true, STATE_WRITE)) return false;
+    uint32_t chosen[PORA_RAY_EMITTERS];
+    PoraRayEmitter glowing[PORA_RAY_EMITTERS] = {0};
+    const uint32_t emitter_count = pora_ray_choose_emitters(f->sorted, f->total, (const float *)&u->player_pos_aura, chosen, glowing);
+    Piece map, emitters = piece(glowing, sizeof(glowing), sizeof(PoraRayEmitter));
+    for (uint32_t i = 0; i < 2u; i++) if (!r->probes[i].res && !make_buffer(&r->probes[i], PORA_RAY_PROBES * PORA_RAY_PROBE_BYTES, true, STATE_WRITE)) return false;
     if (!emitters.mem || !plant_trees(f, &map, chosen, emitter_count) || (!r->noise.res && !bake_noise(f->uniforms)) || !make_ray_targets(t)) return false;
 
     // What every program below reads
@@ -262,32 +231,32 @@ static bool trace_light(const Frame *f, const FrameUniforms *u) {
         read_buf(s, 4u, g.vbuf.res, 0u, g.vertex_count, sizeof(VertexGpu)); \
         read_buf(s, 5u, g.ibuf.res, 0u, g.index_count, 4u); \
         read_buf(s, 6u, r->posed.res, 0u, r->posed.bytes / RAY_POINT_BYTES, RAY_POINT_BYTES); \
-        read_piece(s, 7u, map, f->total + 1u, sizeof(RayInstance)); \
-        read_piece(s, 8u, emitters, RAY_EMITTERS, sizeof(RayEmitter)); \
+        read_piece(s, 7u, map, f->total + 1u, sizeof(PoraRayInstance)); \
+        read_piece(s, 8u, emitters, PORA_RAY_EMITTERS, sizeof(PoraRayEmitter)); \
         see_noise(s); \
     } while (0)
     const bool first = !t->ready, first_probes = first && !r->going_on;
-    RayParams par = { { 0u, 0u, emitter_count, 0u }, { { 0 } } };
+    PoraRayParams par = { { 0u, 0u, emitter_count, 0u }, { { 0 } } };
     static const int32_t half_size[3] = { 16, 4, 16 };
     static const float probe_m[2] = { 0.8f, 2.0f }; // `PROBE_M` in the shader
     for (uint32_t k = 0; k < 2u; k++)
         for (uint32_t i = 0; i < 3u; i++) par.corner[k][i] = (int32_t)floorf(u->player_pos_aura[i] / probe_m[k]) - half_size[i];
 
     // Light that has bounced more than once
-    for (uint32_t k = 0; k < (first_probes ? RAY_FIRST_PROBES : 1u); k++) {
+    for (uint32_t k = 0; k < (first_probes ? PORA_RAY_FIRST_PROBES : 1u); k++) {
         // The first round of the first picture knows no probes; every further one adds a bounce
         par.turn[1] = !first_probes ? 0u : k == 0u ? 2u : 1u;
-        par.turn[3] = first_probes ? RAY_RENEWALS : r->probe_turn++ % RAY_RENEWALS;
+        par.turn[3] = first_probes ? PORA_RAY_RENEWALS : r->probe_turn++ % PORA_RAY_RENEWALS;
         Res *from = &r->probes[r->probe_side], *into = &r->probes[1u - r->probe_side];
         to(from, STATE_READ);
         to(into, STATE_WRITE);
         Set s = new_set();
         SEE_WORLD(s);
-        read_buf(s, 9u, from->res, 0u, RAY_PROBES, RAY_PROBE_BYTES);
-        write_buf(s, 10u, into, RAY_PROBE_BYTES);
+        read_buf(s, 9u, from->res, 0u, PORA_RAY_PROBES, PORA_RAY_PROBE_BYTES);
+        write_buf(s, 10u, into, PORA_RAY_PROBE_BYTES);
         run_begin(C_PROBE);
         if (!set_params(&par)) return false;
-        run(C_PROBE, s, f->uniforms, RAY_PROBES / 8u, 1u, 1u);
+        run(C_PROBE, s, f->uniforms, PORA_RAY_PROBES / 8u, 1u, 1u);
         r->probe_side = 1u - r->probe_side;
         if (first_probes && k % 4u == 3u && !part()) return false;
     }
@@ -296,12 +265,12 @@ static bool trace_light(const Frame *f, const FrameUniforms *u) {
     to(probes, STATE_READ);
 
     const uint32_t gx = (t->raw[0].w + 7u) / 8u, gy = (t->raw[0].h + 7u) / 8u;
-    for (uint32_t k = 0; k < (!first ? 1u : first_probes ? RAY_FIRST_ROUNDS : RAY_RESIZE_ROUNDS); k++) {
+    for (uint32_t k = 0; k < (!first ? 1u : first_probes ? PORA_RAY_FIRST_ROUNDS : PORA_RAY_RESIZE_ROUNDS); k++) {
         par.turn[0] = t->count++;
         par.turn[1] = first ? 1u + (k > 0u ? 1u : 0u) : 0u;
         Set s = new_set();
         SEE_WORLD(s);
-        read_buf(s, 9u, probes->res, 0u, RAY_PROBES, RAY_PROBE_BYTES);
+        read_buf(s, 9u, probes->res, 0u, PORA_RAY_PROBES, PORA_RAY_PROBE_BYTES);
         for (uint32_t i = 0; i < 5u; i++) { to(&t->raw[i], STATE_WRITE); write_to(s, 20u + i, &t->raw[i]); }
         run_begin(C_TRACE);
         if (!set_params(&par)) return false;
@@ -326,7 +295,7 @@ static bool trace_light(const Frame *f, const FrameUniforms *u) {
         if (first) { run_begin(C_TRACE); if (!set_params(&par)) return false; }
     }
     // Bounced light goes to and fro between the two and ends in the second; the first keeps the rest
-    for (uint32_t k = 0; k < RAY_SMOOTH_STEPS; k++) {
+    for (uint32_t k = 0; k < PORA_RAY_SMOOTH_STEPS; k++) {
         const uint32_t gap[4] = { 1u << k, 0u, 0u, 0u };
         Set s = new_set();
         for (uint32_t i = 0; i < 5u; i++) {

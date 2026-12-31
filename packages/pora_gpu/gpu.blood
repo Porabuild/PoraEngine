@@ -104,10 +104,7 @@ pub fn Window.open(width: u32, height: u32, title: str, shown: bool) -> Window n
 }
 
 pub fn Window.poll(w: Window) -> pora_metal.WindowInput needs { NativeGpu } {
-    let input = pora_metal.WindowInput {
-        move_x: 0.0f32, move_z: 0.0f32, dash: 0u32, diag_mode: 0u32, reload_requested: 0u32, quit_requested: 0u32, width: 1280u32, height: 720u32,
-        cursor_ndc_x: 0.0f32, cursor_ndc_y: 0.0f32, buttons: 0u32, rpg_cmd_op: 0u32, rpg_cmd_arg: 0u32,
-    }
+    let input = pora_metal.WindowInput.untouched()
     let _ = NativeGpu.win_poll(w.handle, mut input)
     input
 }

@@ -15,7 +15,7 @@ Also read [`blood-language`](../blood-language/SKILL.md). The plan is `docs/TRAJ
 | A new game of another kind | Works: `pora new`, below. 2D side view and 3D, in a window on Mac and Windows and in the browser. Solids of stone, wood and earth, lights, fire, smoke, pixel art, text, sound, music, physics |
 | People and monsters that walk, run, fight and die | Works: `pora_actor`, below. Built with code, moved by motion matching |
 | Save, load, replay, scripted input for your own game | Works, comes with the contract |
-| Mouse look, all keys | Works on Mac, Windows and in the browser, gamepad too |
+| Mouse look, all keys | Works on Mac, Windows and in the browser. Gamepad too, but nobody has tried a real one on Mac or Windows |
 | MCP and code reload in your own running game | Works on Mac, below |
 | A window for your own game on Linux | Not yet (Phase 1) |
 | Windows | Works with DirectX 12, tested without a graphics card only. Build the game on Windows: its shaders (`out/shaders/*.dxil`) are made there |

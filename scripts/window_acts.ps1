@@ -1,5 +1,5 @@
 # Uses the window of a program the way a person does, for scripts/test_window.mjs.
-# window_acts.ps1 PID ACT...: hold:SCANCODE:MS tap:SCANCODE click mouse:DX:DY wait:MS size:WxH picture:FILE close
+# window_acts.ps1 PID ACT...: hold:SCANCODE:MS (0x100 more for an extended key) tap:SCANCODE click mouse:DX:DY wait:MS size:WxH picture:FILE close
 param([int]$id, [Parameter(ValueFromRemainingArguments)][string[]]$acts)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
@@ -23,7 +23,7 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr w, uint m, IntPtr a, IntPtr b);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr w, IntPtr a, int x, int y, int cx, int cy, uint f);
   static void Send(Input i) { if (SendInput(1, new[] { i }, Marshal.SizeOf(typeof(Input))) != 1) throw new Exception("SendInput was refused"); }
-  public static void Press(ushort scan, bool up) { var i = new Input { type = 1 }; i.u.k = new Key { scan = scan, flags = 8u | (up ? 2u : 0u) }; Send(i); }
+  public static void Press(ushort scan, bool up) { var i = new Input { type = 1 }; i.u.k = new Key { scan = (ushort)(scan & 0xFF), flags = 8u | (scan > 0xFF ? 1u : 0u) | (up ? 2u : 0u) }; Send(i); }
   public static void Move(int dx, int dy, uint flags) { var i = new Input(); i.u.m = new Mouse { dx = dx, dy = dy, flags = flags }; Send(i); }
 }
 "@

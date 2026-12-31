@@ -316,4 +316,36 @@ _Static_assert(offsetof(PcgScatterParams, boulder_mesh_id) == 52, "PcgScatterPar
 _Static_assert(offsetof(PcgScatterParams, pillar_mesh_id) == 56, "PcgScatterParams.pillar_mesh_id: offset");
 _Static_assert(offsetof(PcgScatterParams, pcg_flags) == 60, "PcgScatterParams.pcg_flags: offset");
 
+typedef struct FlatQuadGpu {
+    blood_f32x4 center_half;
+    blood_f32x4 turn_round;
+    blood_f32x4 color;
+    uint32_t art_first;
+    uint32_t art_w;
+    uint32_t art_h;
+    uint32_t mirrored;
+} FlatQuadGpu;
+_Static_assert(sizeof(FlatQuadGpu) == 64, "FlatQuadGpu: size");
+_Static_assert(_Alignof(FlatQuadGpu) == 16, "FlatQuadGpu: align");
+_Static_assert(offsetof(FlatQuadGpu, center_half) == 0, "FlatQuadGpu.center_half: offset");
+_Static_assert(offsetof(FlatQuadGpu, turn_round) == 16, "FlatQuadGpu.turn_round: offset");
+_Static_assert(offsetof(FlatQuadGpu, color) == 32, "FlatQuadGpu.color: offset");
+_Static_assert(offsetof(FlatQuadGpu, art_first) == 48, "FlatQuadGpu.art_first: offset");
+_Static_assert(offsetof(FlatQuadGpu, art_w) == 52, "FlatQuadGpu.art_w: offset");
+_Static_assert(offsetof(FlatQuadGpu, art_h) == 56, "FlatQuadGpu.art_h: offset");
+_Static_assert(offsetof(FlatQuadGpu, mirrored) == 60, "FlatQuadGpu.mirrored: offset");
+
+typedef struct LampDrawGpu {
+    uint32_t tile;
+    uint32_t mesh;
+    uint32_t first;
+    uint32_t count;
+} LampDrawGpu;
+_Static_assert(sizeof(LampDrawGpu) == 16, "LampDrawGpu: size");
+_Static_assert(_Alignof(LampDrawGpu) == 4, "LampDrawGpu: align");
+_Static_assert(offsetof(LampDrawGpu, tile) == 0, "LampDrawGpu.tile: offset");
+_Static_assert(offsetof(LampDrawGpu, mesh) == 4, "LampDrawGpu.mesh: offset");
+_Static_assert(offsetof(LampDrawGpu, first) == 8, "LampDrawGpu.first: offset");
+_Static_assert(offsetof(LampDrawGpu, count) == 12, "LampDrawGpu.count: offset");
+
 #endif

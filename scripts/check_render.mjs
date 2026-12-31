@@ -42,6 +42,19 @@ export function meanDiff(a, b) {
   return s / (a.w * a.h * 3);
 }
 
+/** The same for the square of 32 x 32 pixels that differs most: a missing shadow is lost in the mean of a whole picture. */
+export function worstTile(a, b) {
+  if (a.w !== b.w || a.h !== b.h) throw new Error("image sizes differ");
+  let most = 0;
+  for (let y = 0; y < a.h; y += 32) for (let x = 0; x < a.w; x += 32) {
+    const right = Math.min(x + 32, a.w), low = Math.min(y + 32, a.h);
+    let s = 0;
+    for (let v = y; v < low; v++) for (let u = x; u < right; u++) for (let k = 0; k < 3; k++) s += Math.abs(a.px[(v * a.w + u) * a.ch + k] - b.px[(v * b.w + u) * b.ch + k]);
+    most = Math.max(most, s / ((right - x) * (low - y) * 3));
+  }
+  return most;
+}
+
 export function stats(im) {
   const lum = new Float32Array(im.w * im.h);
   for (let i = 0; i < lum.length; i++) lum[i] = 0.2126 * im.px[i * im.ch] + 0.7152 * im.px[i * im.ch + 1] + 0.0722 * im.px[i * im.ch + 2];

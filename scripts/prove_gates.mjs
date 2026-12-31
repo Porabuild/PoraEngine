@@ -327,14 +327,17 @@ const BREAKS = [
   { name: "the mouse does not turn the player on Windows", file: `${DX12}window.h`, only: "win32",
     find: "        w->dx += (float)m->lLastX;\n", put: "",
     check: WINDOW },
+  { name: "the mute key moves the player on Windows", file: `${DX12}window.h`, only: "win32",
+    find: ">> 16u) & 0x1FFu;", put: ">> 16u) & 0xFFu;",
+    check: WINDOW },
   { name: "closing the window does not end the game on Windows", file: `${DX12}window.h`, only: "win32",
     find: "case WM_CLOSE: w->quit = true; return 0;", put: "case WM_CLOSE: return 0;",
     check: WINDOW },
-  { name: "rays meet characters in their rest pose on Windows", file: `${DX12}trace.h`, only: "win32",
+  { name: "rays meet every character in the pose of the first on Windows", file: `${DX12}trace.h`, only: "win32",
     find: "((bits >> 12u) & 0xFFFu) - 1u, actor_add[a] };", put: "0u, actor_add[a] };",
     check: RAY_PART("shapes") },
   { name: "glowing things light nothing on Windows", file: `${DX12}trace.h`, only: "win32",
-    find: "        if (!shines(n)) continue;\n", put: "        continue;\n",
+    find: "chosen, glowing);\n", put: "chosen, glowing) * 0u;\n",
     check: RAY_PART("rooms") },
   { name: "traced light is not smoothed on Windows", file: `${DX12}trace.h`, only: "win32",
     find: "const uint32_t gap[4] = { 1u << k,", put: "const uint32_t gap[4] = { 0u,",
@@ -369,7 +372,8 @@ function run(cmd) {
   const out = `${r.stdout || ""}${r.stderr || ""}`;
   // Tests that did not run prove nothing, in either direction
   const c = /picked=(\d+) executed=(\d+).*refused=(\d+)/.exec(out);
-  const ran = cmd[0] !== "blood" || (c !== null && +c[1] > 0 && c[1] === c[2] && c[3] === "0");
+  const built = !r.error && !r.signal && !/Command failed: blood build|does not build:|native link failed/.test(out);
+  const ran = built && (cmd[0] !== "blood" || (c !== null && +c[1] > 0 && c[1] === c[2] && c[3] === "0"));
   return { pass: r.status === 0 && ran, ran, out };
 }
 
@@ -390,16 +394,18 @@ try {
     const base = clean.get(key);
     const file = path.join(tmp, b.file);
     const src = fs.readFileSync(file, "utf8");
-    let verdict;
+    let verdict, why = "";
     if (!base.pass) verdict = `check fails on the healthy build: ${key}\n${base.out.slice(-600)}`;
     else {
       fs.writeFileSync(file, src.replace(b.find, () => b.put));
       const broken = run(b.check);
       fs.writeFileSync(file, src);
+      why = (/^.*(Error|FAIL|panicked)\b.*$/m.exec(broken.out)?.[0] ?? broken.out.trim().split("\n").at(-1)).trim().slice(0, 200);
       if (!broken.ran) verdict = `broken build did not run, so nothing was proven:\n${broken.out.slice(-600)}`;
       else if (broken.pass) verdict = `NOT CAUGHT by: ${key}`;
     }
     if (verdict) missed++;
+    if (!verdict) console.log(`        ${why}`);
     console.log(`${verdict ? "FAIL  " : "caught"}  ${b.name}${verdict ? `\n        ${verdict}` : ""}`);
   }
 } finally {

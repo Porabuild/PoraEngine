@@ -33,13 +33,15 @@ static uint8_t *dx12_read_file(const char *path, size_t *out_len) {
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <math.h>
+#include <stdbool.h>
+#include "pora_abi_gen.h"
 
-static uint64_t dx12_now_us(void) {
-    LARGE_INTEGER freq, ctr;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&ctr);
-    return (uint64_t)((ctr.QuadPart * 1000000ll) / (freq.QuadPart > 0 ? freq.QuadPart : 1ll));
+static bool dx12_is_skinned(const DrawInstance *i) {
+    return i->metal_emit_flash[3] >= 4096.0f && (((uint32_t)llroundf(i->metal_emit_flash[3]) >> 12u) & 0xFFFu) != 0u;
 }
+// `is_vsm_skip_mesh_id` in `pora_metal.m`: water, the ring of an aura, the beam over loot and the ball of a spell
+static bool dx12_casts_shadow(uint32_t mesh) { return mesh != 3u && mesh != 11u && mesh != 25u && mesh != 26u; }
 
 static ID3D12Resource *dx12_create_buffer_ex(
     ID3D12Device *dev,
@@ -76,16 +78,6 @@ static ID3D12Resource *dx12_create_buffer(
     D3D12_RESOURCE_STATES init_state
 ) {
     return dx12_create_buffer_ex(dev, heap_type, size, D3D12_RESOURCE_FLAG_NONE, init_state);
-}
-
-static int dx12_upload_buf(ID3D12Resource *res, const void *src, size_t bytes) {
-    if (!res) return -1;
-    void *ptr = NULL;
-    if (FAILED(ID3D12Resource_Map(res, 0, NULL, &ptr)) || !ptr) return -2;
-    if (src) memcpy(ptr, src, bytes);
-    else memset(ptr, 0, bytes);
-    ID3D12Resource_Unmap(res, 0, NULL);
-    return 0;
 }
 
 static ID3D12Resource *dx12_create_tex2d(

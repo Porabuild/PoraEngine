@@ -77,6 +77,7 @@ jobs:
           ./out/pora emit-abi shaders
           cmp -s shaders/pora_abi_gen.h packages/pora_vulkan/linux/pora_abi_gen.h
           cmp -s shaders/pora_abi_gen.h packages/pora_dx12/win/pora_abi_gen.h
+          cmp packages/pora_metal/mac/pora_rays.h packages/pora_dx12/win/pora_rays.h
           cmp -s packages/pora_vulkan/linux/pora_png_geom.h packages/pora_dx12/win/pora_png_geom.h
           ./out/pora lint
           ./out/pora playtest 180 200
@@ -271,7 +272,7 @@ jobs:
       fail-fast: false
       matrix:
         part: [pictures, window, rays rooms, rays shapes, rays lamp running, rays sun running, rays rest,
-               broken look, broken window, broken rest pose, broken glowing, broken smoothed]
+               broken look, broken window, broken pose, broken glowing, broken smoothed]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/windows-tools
@@ -295,7 +296,7 @@ jobs:
               node scripts/game_pictures.mjs draw out/new_games look
               node scripts/prove_gates.mjs "(shadow|bounce) on Windows" ;;
             "broken window") node scripts/prove_gates.mjs "(key is lost|player|end the game) on Windows" ;;
-            broken*) node scripts/prove_gates.mjs "${part#broken } .*on Windows|${part#broken } on Windows" ;;
+            broken*) node scripts/prove_gates.mjs "${part#broken }.*on Windows" ;;
           esac
       - if: always()
         uses: actions/upload-artifact@v4
@@ -305,7 +306,7 @@ jobs:
           if-no-files-found: ignore
 
   cross-backend-parity:
-    needs: [check-and-render, fuzz, windows-dx12-warp, windows-new-games]
+    needs: [check-and-render, windows-dx12-warp, windows-new-games]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

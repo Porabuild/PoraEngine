@@ -49,8 +49,12 @@ static uint32_t key_of(WPARAM vk, LPARAM info) {
         case VK_RIGHT: return KEY_RIGHT;
         default: break;
     }
-    uint32_t scan = ((uint32_t)info >> 16u) & 0xFFu;
-    if (scan == 0u) scan = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC); // sent by a program
+    uint32_t scan = ((uint32_t)info >> 16u) & 0x1FFu;                    // 0x100: an extended key
+    if (scan == 0u) {                                                    // sent by a program
+        scan = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC_EX);
+        if (scan > 0xFFu) scan = (scan & 0xFFu) | 0x100u;
+    }
+    if (scan == 0x11Cu) scan = 0x1Cu; // Enter of the number pad. The other extended keys, such as volume, share numbers with letters.
     uint32_t key = scan < 128u ? KEY_OF_SCAN[scan] : 0u;
     return key ? key - 1u : KEY_NONE;
 }
@@ -280,7 +284,7 @@ int32_t pora_dx12_game_win_poll(uint64_t window, WindowInput *out) {
                 out->cursor_ndc_y = fmaxf(-1.0f, fminf(1.0f, 1.0f - (float)p.y / (float)r.bottom * 2.0f));
             }
         }
-        read_gamepad(out);
+        if (GetForegroundWindow() == w->hwnd) read_gamepad(out); // as on a Mac
     }
     if (out->width == 0u) { out->width = w->w; out->height = w->h; }
     out->quit_requested = w->quit;

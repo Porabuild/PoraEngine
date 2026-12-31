@@ -92,7 +92,11 @@ pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> 
     if asked != "auto" && asked != "on" && asked != "off" { fail pora_args.CliError { message: "$cmd: --rays is auto, on or off, not '$asked'" } }
     let draws = cmd == "play" || cmd == "render" || cmd == "film"
     let rays = draws && asked != "off" && match pora_gpu.tracing() { .Fast => true, .Slow => asked == "on", .No => false }
-    if asked == "on" && !rays { fail pora_args.CliError { message: "$cmd: --rays on: this GPU has no ray tracing hardware (Apple M3 or newer, or a Windows PC with DirectX Raytracing 1.1, has it)" } }
+    if asked == "on" && !rays {
+        let why = pora_gpu.last_error() // of a renderer that did not start: that says nothing about the hardware
+        if !why.is_empty() { fail pora_args.CliError { message: "$cmd: --rays on: $why" } }
+        fail pora_args.CliError { message: "$cmd: --rays on: this GPU has no ray tracing hardware (Apple M3 or newer, or a Windows PC with DirectX Raytracing 1.1, has it)" }
+    }
     // Never changes by itself: whoever asks for MetalFX gets it or an error
     let denoiser = c.opt("--denoiser", "--denoiser") ?? "own"
     if denoiser != "own" && denoiser != "metalfx" { fail pora_args.CliError { message: "$cmd: --denoiser is own or metalfx, not '$denoiser'" } }

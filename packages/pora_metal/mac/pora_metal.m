@@ -1850,8 +1850,6 @@ static uint64_t ray_mesh_hash(id<MTLBuffer> vbuf, const PoraMeshDescriptorGpu *m
     return h;
 }
 
-static bool ray_shines(const PoraDrawInstance *i) { return i->metal_emit_flash[1] > 0.0f && i->albedo_rough[3] < 15.0f && !inst_is_skinned(i); }
-
 // Traces the light of one picture. `false` when the GPU has no memory for it.
 static bool encode_rays(PoraMetalCtx *ctx, id<MTLCommandBuffer> cb, PoraTargetSet *ts, PoraFrameRingSlot *slot, uint32_t ring_idx, const PoraFrameUniforms *u,
                         const PoraMeshDescriptorGpu *meshes, uint32_t mesh_count, const uint32_t *counts, const uint32_t *offsets,
@@ -1862,35 +1860,9 @@ static bool encode_rays(PoraMetalCtx *ctx, id<MTLCommandBuffer> cb, PoraTargetSe
         || !ray_buffer(ctx, &r->emitters[ring_idx], PORA_RAY_EMITTERS * sizeof(PoraRayEmitter), MTLResourceStorageModeShared)) return false;
     for (uint32_t i = 0; i < 2u; i++) if (!ray_buffer(ctx, &r->probes[i], PORA_RAY_PROBES * PORA_RAY_PROBE_BYTES, MTLResourceStorageModePrivate)) return false;
 
-    // Glowing things that rays aim at: the ones that give most light to what is looked at
-    float weight[PORA_RAY_EMITTERS] = { 0.0f };
-    uint32_t chosen[PORA_RAY_EMITTERS], emitter_count = 0u;
-    for (uint32_t m = 0; m < mesh_count; m++) {
-        for (uint32_t i = offsets[m]; i < offsets[m] + counts[m]; i++) {
-            if (!ray_shines(&insts[i])) continue;
-            float dx = insts[i].pos_yaw[0] - u->player_pos_aura[0], dy = insts[i].pos_yaw[1] - u->player_pos_aura[1], dz = insts[i].pos_yaw[2] - u->player_pos_aura[2];
-            float s = insts[i].scale_mesh[0] + insts[i].scale_mesh[1] + insts[i].scale_mesh[2];
-            float c = insts[i].albedo_rough[0] + insts[i].albedo_rough[1] + insts[i].albedo_rough[2];
-            float w = c * insts[i].metal_emit_flash[1] * s * s / (4.0f + dx * dx + dy * dy + dz * dz);
-            uint32_t at = emitter_count;
-            if (emitter_count == PORA_RAY_EMITTERS) {
-                if (w <= weight[emitter_count - 1u]) continue;
-                at = emitter_count - 1u;
-            } else emitter_count++;
-            while (at > 0u && weight[at - 1u] < w) { weight[at] = weight[at - 1u]; chosen[at] = chosen[at - 1u]; at--; }
-            weight[at] = w;
-            chosen[at] = i;
-        }
-    }
-    PoraRayEmitter *e = r->emitters[ring_idx].contents;
-    for (uint32_t k = 0; k < emitter_count; k++) {
-        const PoraDrawInstance *i = &insts[chosen[k]];
-        float x = i->scale_mesh[0], y = i->scale_mesh[1], z = i->scale_mesh[2], glow = i->metal_emit_flash[1];
-        // `emitter_radius` in the shader
-        float radius = (fabsf(i->scale_mesh[3] - 40.0f) < 0.5f) ? sqrtf((x * y + y * z + z * x) * 0.5f / 3.14159265f) : (x + y + z) / 6.0f;
-        e[k] = (PoraRayEmitter){ { i->pos_yaw[0], i->pos_yaw[1], i->pos_yaw[2], radius },
-                                 { i->albedo_rough[0] * glow, i->albedo_rough[1] * glow, i->albedo_rough[2] * glow, 0.0f } };
-    }
+    uint32_t chosen[PORA_RAY_EMITTERS], total_things = 0u;
+    for (uint32_t m = 0; m < mesh_count; m++) if (offsets[m] + counts[m] > total_things) total_things = offsets[m] + counts[m];
+    const uint32_t emitter_count = pora_ray_choose_emitters(insts, total_things, (const float *)&u->player_pos_aura, chosen, r->emitters[ring_idx].contents);
 
     // Two pictures are in flight. Without this the GPU sometimes traces the next one before it finishes this one, and then
     // one picture takes twice as long and the next none.
@@ -1989,7 +1961,7 @@ static bool encode_rays(PoraMetalCtx *ctx, id<MTLCommandBuffer> cb, PoraTargetSe
             v.transformationMatrix.columns[3] = MTLPackedFloat3Make(inst->pos_yaw[0], inst->pos_yaw[1], inst->pos_yaw[2]);
             v.options = MTLAccelerationStructureInstanceOptionOpaque;
             // `SOLID` in the shader is 1: what shines by itself stops no light
-            v.mask = ray_shines(inst) ? 2u : 1u;
+            v.mask = pora_ray_shines(inst) ? 2u : 1u;
             v.accelerationStructureIndex = tree;
             d[total] = v;
             map[total++] = at;

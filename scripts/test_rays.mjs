@@ -5,38 +5,31 @@
 // Usage: node scripts/test_rays.mjs [folder to keep the pictures in] [part]   (needs out/pora and the shaders)
 // Without a part it checks everything. CI on Windows has no graphics card and gives every part a computer of its own.
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { readPng } from "./check_render.mjs";
+import { ROOT, env, makeGame } from "./new_game.mjs";
 import { PLACES, ROOMS, reference } from "./room_reference.mjs";
 
 if (process.platform !== "darwin" && process.platform !== "win32") { console.log("SKIPPED: ray traced lighting needs a Mac or Windows"); process.exit(0); }
-const EXE = process.platform === "win32" ? ".exe" : "";
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), PORA = path.join(ROOT, "out", `pora${EXE}`);
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pora-rays-"))), keep = path.resolve(process.argv[2] || tmp);
 fs.mkdirSync(keep, { recursive: true });
-const env = { ...process.env };
-delete env.PORA_SHADER_DIR;
 const W = 1280, H = 720;
 const PARTS = ["rooms", "lamp running", "sun running", "shapes", "rest"], part = process.argv[3];
 assert.ok(!part || PARTS.includes(part), `the parts are ${PARTS.join(", ")}`);
 const checks = (name) => !part || part === name, found = [];
 
 try {
-  const dir = path.join(tmp, "game");
-  execFileSync(PORA, ["new", dir, "--kind", "action"], { env, stdio: "pipe" });
-  fs.copyFileSync(path.join(ROOT, "scripts", "look_probe.blood"), path.join(dir, "game", "game.blood"));
-  for (const other of ["powers.blood", "place.blood"]) fs.rmSync(path.join(dir, "game", other));
-  execFileSync("blood", ["build", "game.main", "--dev", "-o", `out/game${EXE}`], { cwd: dir, env, stdio: "pipe" });
+  const game = makeGame(path.join(tmp, "game"), "look");
   // Without a graphics card Windows draws with WARP, and the one in Windows Server 2025 (10.0.26100) runs the
-  // optimised `probe_cs` wrongly: without the optimiser, or with a newer WARP, it gives the light of a Mac. A newer one next to the game is taken instead: `.github/actions/windows-tools` fetches it.
+  // optimised `probe_cs` wrongly: without the optimiser, or with a newer WARP, it gives the light of a Mac.
+  // A newer one next to the game is taken instead: `.github/actions/windows-tools` fetches it.
   const warp = path.join(ROOT, ".tools", "warp", "build", "native", "bin", "x64", "d3d10warp.dll");
-  if (process.platform === "win32" && fs.existsSync(warp)) fs.copyFileSync(warp, path.join(dir, "out", "d3d10warp.dll"));
+  if (process.platform === "win32" && fs.existsSync(warp)) fs.copyFileSync(warp, path.join(path.dirname(game), "d3d10warp.dll"));
   const run = (...args) => {
-    const r = spawnSync(path.join(dir, "out", `game${EXE}`), args, { cwd: tmp, env, encoding: "utf8", timeout: 1_200_000 });
+    const r = spawnSync(game, args, { cwd: tmp, env, encoding: "utf8", timeout: 1_200_000 });
     return { code: r.status, text: `${r.error ?? ""}${r.stdout}${r.stderr}`, out: r.stdout.startsWith("{") ? JSON.parse(r.stdout) : null };
   };
   const able = run("render", path.join(tmp, "x.png"), "--script", "wait", "--rays", "on");
@@ -167,6 +160,10 @@ try {
       }
       assert.deepEqual(lone, [], "single pixels flash at the outline of a character");
     }
+
+    // A renderer that cannot start says why, and does not blame the hardware
+    const bare = spawnSync(game, ["render", path.join(tmp, "x.png"), "--script", "wait", "--rays", "on"], { cwd: tmp, env: { ...env, PORA_SHADER_DIR: fs.mkdtempSync(path.join(tmp, "bare-")) }, encoding: "utf8" });
+    assert.ok(bare.status !== 0 && !/no ray tracing hardware/.test(bare.stderr + bare.stdout), `without its shaders the game says: ${bare.stdout}${bare.stderr}`);
 
     // Frame times count only with the size they were measured at; a Retina screen used to double it
     const played = run("play", "--frames", "3", "--size", "640x360", "--rays", RAYS);

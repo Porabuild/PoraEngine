@@ -119,6 +119,8 @@ impl pora_game.Game for Courtyard {
             s.prop("mirror", mirror, at(0.0f32, 0.65f32, -1.0f32), pora_math.QUAT_IDENTITY, 1.0f32, [1.0f32; 3])
             s.cube(at(-2.0f32, 1.4f32, 6.0f32), at(1.0f32, 1.0f32, 1.0f32), [0.6f32, 0.03f32, 0.03f32])
             s.prop("green", green_banner, at(2.0f32, 2.6f32, 6.0f32), pora_math.Quat.from_yaw(3.14159265f32), 1.0f32, [1.0f32; 3])
+            // Out of the mirror and always on its feet: the one in the mirror must not get the pose of this one
+            s.actor(ghoul_at(at(-9.0f32, 0.0f32, 6.0f32), false), "ghoul", pora_actor.ghoul, 0.0f32)
             s.actor(ghoul_at(at(0.0f32, 0.0f32, 6.0f32), g.dead), "ghoul", pora_actor.ghoul, 0.0f32)
             return
         }

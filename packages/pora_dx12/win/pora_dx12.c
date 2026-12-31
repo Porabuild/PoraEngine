@@ -720,10 +720,21 @@ static void dx12_init_cloth_particles(PoraDxClothParticleGpu *dst, uint32_t coun
     }
 }
 
-static int dx12_inst_is_skinned(const DrawInstance *inst) {
-    if (!inst || inst->metal_emit_flash[3] < 4096.0f) return 0;
-    uint32_t p = (uint32_t)llroundf(inst->metal_emit_flash[3]);
-    return (((p >> 12u) & 0xFFFu) != 0u) ? 1 : 0;
+static uint64_t dx12_now_us(void) {
+    LARGE_INTEGER freq, ctr;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&ctr);
+    return (uint64_t)((ctr.QuadPart * 1000000ll) / (freq.QuadPart > 0 ? freq.QuadPart : 1ll));
+}
+
+static int dx12_upload_buf(ID3D12Resource *res, const void *src, size_t bytes) {
+    if (!res) return -1;
+    void *ptr = NULL;
+    if (FAILED(ID3D12Resource_Map(res, 0, NULL, &ptr)) || !ptr) return -2;
+    if (src) memcpy(ptr, src, bytes);
+    else memset(ptr, 0, bytes);
+    ID3D12Resource_Unmap(res, 0, NULL);
+    return 0;
 }
 
 static uint32_t dx12_build_world_clusters(
@@ -746,7 +757,7 @@ static uint32_t dx12_build_world_clusters(
         if ((size_t)fc >= pool_cluster_count) continue;
         if ((size_t)(fc + cc) > pool_cluster_count) cc = (uint32_t)(pool_cluster_count - fc);
 
-        int skinned = dx12_inst_is_skinned(&instances[i]);
+        int skinned = dx12_is_skinned(&instances[i]);
         PoraTurn turn = pora_turn(instances[i].pos_yaw[3], instances[i].metal_emit_flash[3]);
         float sx = instances[i].scale_mesh[0], sy_s = instances[i].scale_mesh[1], sz = instances[i].scale_mesh[2];
         float max_s = fmaxf(fabsf(sx), fmaxf(fabsf(sy_s), fabsf(sz)));
@@ -1723,7 +1734,7 @@ static int32_t dx12_render_frame_core(
         int mk = (int)lroundf(instances[i].scale_mesh[3]);
         if (mk < 0 || (uint32_t)mk >= mesh_count) mk = 0;
         counts[mk]++;
-        if (dx12_inst_is_skinned(&instances[i])) any_skinned = 1;
+        if (dx12_is_skinned(&instances[i])) any_skinned = 1;
     }
     size_t running = 0;
     for (uint32_t m = 0; m < mesh_count; m++) { offsets[m] = running; running += counts[m]; }
@@ -2847,7 +2858,7 @@ static int32_t dx12_render_frame_core(
         ID3D12GraphicsCommandList_IASetVertexBuffers(cl, 0, 1, &vbv);
         ID3D12GraphicsCommandList_IASetIndexBuffer(cl, &ibv);
         for (uint32_t m = 0; m < mesh_count; m++) {
-            if (counts[m] == 0u || m == 3u || m == 11u || m == 25u || m == 26u) continue;
+            if (counts[m] == 0u || !dx12_casts_shadow(m)) continue;
             ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ srv_gpu.ptr + (UINT64)m * srv_inc });
             ID3D12GraphicsCommandList_ExecuteIndirect(cl, cmd_sig, 1, ind_buf, (UINT64)m * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), NULL, 0);
         }

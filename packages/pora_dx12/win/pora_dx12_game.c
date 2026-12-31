@@ -9,12 +9,7 @@
 #include "pora_dx12_util.h"
 #include "pora_png_geom.h"
 #include "pora_turn.h"
-#include <dxgidebug.h>
 #include <xinput.h>
-
-typedef struct { float center_half[4], turn_round[4], color[4]; uint32_t art_first, art_w, art_h, mirrored; } FlatQuad;
-typedef struct { uint32_t tile, mesh, first, count; } LampDraw;
-_Static_assert(sizeof(FlatQuad) == 64 && sizeof(LampDraw) == 16, "must match FlatQuadGpu and LampDrawGpu in Blood");
 
 #define RING             2u    // pictures the CPU may be ahead of the GPU
 #define SETS             512u  // of descriptors, for each picture
@@ -95,9 +90,9 @@ typedef struct {
     bool skin_changed;
     BoneMatGpu bones[MAX_BONES];
     uint32_t bone_count, ray_meshes[PORA_MAX_MESH_SLOTS], ray_mesh_count;
-    FlatQuad *quads;
+    FlatQuadGpu *quads;
     size_t quad_count, quad_cap, effect_count, art_count;
-    LampDraw *lamp_draws;
+    LampDrawGpu *lamp_draws;
     DrawInstance *lamp_insts;
     size_t lamp_draw_count, lamp_draw_cap, lamp_inst_count, lamp_inst_cap;
     Targets t;
@@ -590,7 +585,7 @@ int32_t pora_dx12_game_upload_bone_palettes(const BoneMatGpu *bones, size_t coun
     return 0;
 }
 
-int32_t pora_dx12_game_set_flat_layer(const FlatQuad *quads, size_t quad_count, const uint32_t *art, size_t art_count) {
+int32_t pora_dx12_game_set_flat_layer(const FlatQuadGpu *quads, size_t quad_count, const uint32_t *art, size_t art_count) {
     if (!here()) return -99;
     if ((quad_count > 0u && !quads) || (art_count > 0u && !art)) return -1;
     size_t effects = 0u;
@@ -602,7 +597,7 @@ int32_t pora_dx12_game_set_flat_layer(const FlatQuad *quads, size_t quad_count, 
         } else if ((uint64_t)quads[i].art_first + (uint64_t)quads[i].art_w * quads[i].art_h > art_count) return -2;
     }
     if (quad_count > g.quad_cap) {
-        FlatQuad *grown = realloc(g.quads, quad_count * 2u * sizeof(*quads));
+        FlatQuadGpu *grown = realloc(g.quads, quad_count * 2u * sizeof(*quads));
         if (!grown) return -3;
         g.quads = grown;
         g.quad_cap = quad_count * 2u;
@@ -619,13 +614,13 @@ int32_t pora_dx12_game_set_flat_layer(const FlatQuad *quads, size_t quad_count, 
     return 0;
 }
 
-int32_t pora_dx12_game_set_lamp_shadows(const LampDraw *draws, size_t draw_count, const DrawInstance *instances, size_t instance_count) {
+int32_t pora_dx12_game_set_lamp_shadows(const LampDrawGpu *draws, size_t draw_count, const DrawInstance *instances, size_t instance_count) {
     if (!here()) return -99;
     if ((draw_count > 0u && !draws) || (instance_count > 0u && !instances)) return -1;
     for (size_t i = 0; i < draw_count; i++)
         if (draws[i].tile >= LAMP_COLS * LAMP_ROWS || (uint64_t)draws[i].first + draws[i].count > instance_count) return -2;
     if (draw_count > g.lamp_draw_cap) {
-        LampDraw *grown = realloc(g.lamp_draws, draw_count * 2u * sizeof(*draws));
+        LampDrawGpu *grown = realloc(g.lamp_draws, draw_count * 2u * sizeof(*draws));
         if (!grown) return -3;
         g.lamp_draws = grown;
         g.lamp_draw_cap = draw_count * 2u;
@@ -691,10 +686,6 @@ static bool make_targets(uint32_t w, uint32_t h) {
     return true;
 }
 
-static bool is_skinned(const DrawInstance *i) { return i->metal_emit_flash[3] >= 4096.0f && (((uint32_t)llroundf(i->metal_emit_flash[3]) >> 12u) & 0xFFFu) != 0u; }
-// `is_vsm_skip_mesh_id` in `pora_metal.m`
-static bool casts_shadow(uint32_t mesh) { return mesh != 3u && mesh != 11u && mesh != 25u && mesh != 26u; }
-
 // Everything about one picture that its passes share
 typedef struct {
     D3D12_GPU_VIRTUAL_ADDRESS uniforms;
@@ -715,7 +706,7 @@ static void draw_meshes(const Frame *f, uint32_t program, bool shadows) {
     // The ground last, as on the Mac: most of it is hidden
     for (uint32_t ground = 0; ground < 2u; ground++)
         for (uint32_t m = 0; m < g.mesh_count; m++)
-            if (f->counts[m] > 0u && (m <= 3u) == (ground == 1u) && (!shadows || casts_shadow(m))) draw_mesh(m, f->instances.va + (uint64_t)f->offsets[m] * sizeof(DrawInstance), f->counts[m]);
+            if (f->counts[m] > 0u && (m <= 3u) == (ground == 1u) && (!shadows || dx12_casts_shadow(m))) draw_mesh(m, f->instances.va + (uint64_t)f->offsets[m] * sizeof(DrawInstance), f->counts[m]);
 }
 
 static void clear_depth(uint32_t i) { ID3D12GraphicsCommandList4_ClearDepthStencilView(g.cl, dsv(i), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL); }
@@ -740,7 +731,7 @@ static bool draw_shadows(const Frame *f, bool rich, Res *shadow) {
         if (!insts.mem) return false;
         ID3D12GraphicsCommandList4_SetPipelineState(g.cl, g.draw[P_LAMP]);
         for (size_t i = 0; i < g.lamp_draw_count; i++) {
-            LampDraw l = g.lamp_draws[i];
+            LampDrawGpu l = g.lamp_draws[i];
             if (l.mesh >= g.mesh_count) continue;
             if (i == 0u || g.lamp_draws[i - 1u].tile != l.tile) draw_into(NULL, &d, l.tile % LAMP_COLS * LAMP_TILE_PX, SUN_PX + l.tile / LAMP_COLS * LAMP_TILE_PX, LAMP_TILE_PX, LAMP_TILE_PX);
             draw_mesh(l.mesh, insts.va + (uint64_t)l.first * sizeof(DrawInstance), l.count);
@@ -786,10 +777,10 @@ static bool open_places(const Frame *f) {
 
 static bool draw_flat(uint32_t program, uint32_t target, D3D12_GPU_VIRTUAL_ADDRESS uniforms, Res *depth, size_t first, size_t last) {
     if (first >= last) return true;
-    Piece quads = piece(g.quads + first, (last - first) * sizeof(FlatQuad), sizeof(FlatQuad));
+    Piece quads = piece(g.quads + first, (last - first) * sizeof(FlatQuadGpu), sizeof(FlatQuadGpu));
     if (!quads.mem) return false;
     Set s = new_set();
-    read_piece(s, 1u, quads, last - first, sizeof(FlatQuad));
+    read_piece(s, 1u, quads, last - first, sizeof(FlatQuadGpu));
     read_buf(s, 2u, g.art.res, 0u, g.art.bytes / 4u, 4u);
     see_depth(s, 3u, depth);
     if (program == P_EFFECTS_TRACED) see_noise(s);

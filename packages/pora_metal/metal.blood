@@ -375,8 +375,9 @@ pub fn MetalWindow.open(width: u32, height: u32, title: str, activate_app: bool,
     }
 }
 
-pub fn MetalWindow.poll(w: MetalWindow) -> WindowInput needs { NativeMetal } {
-    let inp = WindowInput {
+/// What a window reports before anything was pressed.
+pub fn WindowInput.untouched() -> WindowInput {
+    WindowInput {
         move_x: 0.0f32,
         move_z: 0.0f32,
         dash: 0u32,
@@ -391,6 +392,10 @@ pub fn MetalWindow.poll(w: MetalWindow) -> WindowInput needs { NativeMetal } {
         rpg_cmd_op: 0u32,
         rpg_cmd_arg: 0u32,
     }
+}
+
+pub fn MetalWindow.poll(w: MetalWindow) -> WindowInput needs { NativeMetal } {
+    let inp = WindowInput.untouched()
     let _ = NativeMetal.win_poll(w.handle, mut inp)
     inp
 }
