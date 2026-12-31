@@ -31,12 +31,23 @@ pub fn project_path_error(p: str, is_output: bool) -> Option<str> needs { std.sy
         .Ok(r) => move r
         .Err(_) => return .Some("project folder is not accessible")
     }
+    let windows = std.os.target() is .Windows
+    let slash = if windows { "\\" } else { "/" }
+    // `resolve` does not follow links on Windows, so a path through one is refused there, wherever it leads
+    if windows {
+        let names = rel.replace("\\", "/").split("/")
+        let part = ""
+        for i in 0u64..names.len() {
+            part = if i == 0u64 { names[0].clone() } else { "$part/${names[i]}" }
+            if (try std.sys.Fs.lstat(part)) is .Ok(st) && st.kind == .Symlink { return .Some("path goes through a link") }
+        }
+    }
     let cur = rel.clone()
     while true {
         match move (try std.sys.Fs.resolve(cur)) {
             .Ok(real) => {
                 if real == root { return .None }
-                let inside = if root == "/" { "/" } else { "$root/" }
+                let inside = if root.ends_with(slash) { root.clone() } else { "$root$slash" }
                 if !real.starts_with(inside) { return .Some("path leads outside the project folder") }
                 if real.starts_with("${inside}.") { return .Some("hidden project files are off limits") }
                 return .None

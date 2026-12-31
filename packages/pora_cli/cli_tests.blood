@@ -702,31 +702,17 @@ test "mcp tools refuse paths outside the project folder" {
         let victim = std.path.join(outside, "victim.json")
         let frame = std.path.join(outside, "frame_0001.png")
         std.sys.write_text(frame, "keep me")?
-        std.sys.Fs.make_dir_all("out")?
-        let link = "out/.guard_link"
-        let dangling = "out/.guard_dangling.json"
-        let _ = (try std.sys.Fs.remove(link)).is_ok()
-        let _ = (try std.sys.Fs.remove(dangling)).is_ok()
-        std.sys.Fs.symlink(outside, link)?
-        std.sys.Fs.symlink(victim, dangling)?
 
         let reqs = [
-            call("pora_export_scene", "\"out_path\":\"$victim\""),
+            call("pora_export_scene", "\"out_path\":\"${pora_args.json_escape(victim)}\""),
             call("pora_export_scene", "\"out_path\":\"out/../../pora_guard_escape.json\""),
-            call("pora_export_scene", "\"out_path\":\"$link/victim.json\""),
-            call("pora_export_scene", "\"out_path\":\"$dangling\""),
             call("pora_export_scene", "\"out_path\":\".git/config.json\""),
             call("pora_export_scene", "\"out_path\":\"AGENTS.md\""),
-            call("pora_load_level", "\"level_path\":\"$frame\""),
-            call("pora_zoom_audit", "\"out_dir\":\"$outside\""),
+            call("pora_load_level", "\"level_path\":\"${pora_args.json_escape(frame)}\""),
+            call("pora_zoom_audit", "\"out_dir\":\"${pora_args.json_escape(outside)}\""),
             call("pora_shader_check", "\"shader\":\"-o/tmp/x\""),
         ]
-        let lines = mcp_replies(reqs).trim().lines()
-        assert lines.len() == reqs.len()
-        for i in 0u64..lines.len() {
-            assert lines[i].contains("\"ok\":false")
-            assert lines[i].contains("refused ")
-        }
+        assert all_refused(reqs)
         assert !std.sys.Fs.exists(victim)?
         assert std.sys.Fs.read_text(frame)? == "keep me"
 
@@ -735,8 +721,70 @@ test "mcp tools refuse paths outside the project folder" {
         assert mcp_replies(good).contains("\"ok\":true")
         assert std.sys.Fs.exists("out/guard_ok/scene.json")?
         std.sys.Fs.remove_tree("out/guard_ok")?
+    }
+}
+
+priv fn all_refused(reqs: [str]) -> bool needs { std.sys.Host, pora_metal.NativeMetal, pora_vulkan.NativeVulkan, pora_dx12.NativeDx12, pora_hot.NativeHotHost, pora_io_native.NativeNvme, pora_jobs.NativeJobs } {
+    let lines = mcp_replies(reqs).trim().lines()
+    if lines.len() != reqs.len() { return false }
+    for i in 0u64..lines.len() { if !lines[i].contains("\"ok\":false") || !lines[i].contains("refused ") { return false } }
+    true
+}
+
+@target(os: "macos", os: "linux")
+test "mcp tools refuse links that leave the project folder" {
+    provide {
+        std.sys.Host,
+        pora_metal.NativeMetal,
+        pora_vulkan.NativeVulkan,
+        pora_dx12.NativeDx12,
+        pora_hot.NativeHotHost,
+        pora_io_native.NativeNvme,
+        pora_jobs.NativeJobs,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pora_guard")?
+        let outside = std.r#test.TempDir.keep(move tmp)
+        let victim = std.path.join(outside, "victim.json")
+        std.sys.Fs.make_dir_all("out")?
+        let link = "out/.guard_link"
+        let dangling = "out/.guard_dangling.json"
+        let _ = (try std.sys.Fs.remove(link)).is_ok()
+        let _ = (try std.sys.Fs.remove(dangling)).is_ok()
+        std.sys.Fs.symlink(outside, link)?
+        std.sys.Fs.symlink(victim, dangling)?
+        assert all_refused([
+            call("pora_export_scene", "\"out_path\":\"$link/victim.json\""),
+            call("pora_export_scene", "\"out_path\":\"$dangling\""),
+        ])
+        assert !std.sys.Fs.exists(victim)?
         std.sys.Fs.remove(link)?
         std.sys.Fs.remove(dangling)?
+    }
+}
+
+@target(os: "windows")
+test "mcp tools refuse Windows junctions that leave the project folder" {
+    provide {
+        std.sys.Host,
+        pora_metal.NativeMetal,
+        pora_vulkan.NativeVulkan,
+        pora_dx12.NativeDx12,
+        pora_hot.NativeHotHost,
+        pora_io_native.NativeNvme,
+        pora_jobs.NativeJobs,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pora_guard")?
+        let outside = std.r#test.TempDir.keep(move tmp)
+        std.sys.Fs.make_dir_all("out")?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["cmd.exe", "/c", "rmdir", "out\\guard_junction"].to_vec()))?
+        let made = std.sys.Process.run_status(std.sys.argv_command(["cmd.exe", "/c", "mklink", "/J", "out\\guard_junction", outside].to_vec()))?
+        assert made.status is .Code { code } && code == 0u8
+        // The link works, so only the guard stands between a tool and the other folder
+        std.sys.write_text("out/guard_junction/proof.txt", "through")?
+        assert std.sys.Fs.exists(std.path.join(outside, "proof.txt"))?
+        assert all_refused([call("pora_export_scene", "\"out_path\":\"out/guard_junction/victim.json\"")])
+        assert !std.sys.Fs.exists(std.path.join(outside, "victim.json"))?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["cmd.exe", "/c", "rmdir", "out\\guard_junction"].to_vec()))?
     }
 }
 
