@@ -1,0 +1,125 @@
+/// The graphics card of new games: Metal on a Mac, DirectX 12 on Windows (`c/pora_gpu.c`).
+namespace pora_gpu
+
+pub extern service NativeGpu {
+    fn upload_mesh_pool(vertices: [pora_rhi.VertexGpu], indices: [u32], clusters: [pora_rhi.MeshletClusterGpu], meshes: [pora_rhi.MeshDescriptorGpu]) -> i32 = "pora_gpu_upload_mesh_pool"
+    fn upload_ray_meshes(meshes: [u32]) -> i32 = "pora_gpu_upload_ray_meshes"
+    fn upload_skin_weights(weights: [pora_rhi.SkinWeightGpu]) -> i32 = "pora_gpu_upload_skin_weights"
+    fn upload_bone_palettes(bones: [pora_rhi.BoneMatGpu]) -> i32 = "pora_gpu_upload_bone_palettes"
+    fn set_flat_layer(quads: [pora_rhi.FlatQuadGpu], art: [u32]) -> i32 = "pora_gpu_set_flat_layer"
+    fn set_lamp_shadows(draws: [pora_rhi.LampDrawGpu], instances: [pora_rhi.DrawInstance]) -> i32 = "pora_gpu_set_lamp_shadows"
+    fn render_png(
+        uniforms: pora_rhi.FrameUniforms, instances: [pora_rhi.DrawInstance], lights: [pora_rhi.PointLightGpu], width: u32, height: u32, out_path: std.ffi.CStr, mut gpu_us: u64,
+    ) -> i32 = "pora_gpu_render_png"
+    fn can_trace() -> i32 = "pora_gpu_can_trace"
+    fn use_metalfx() -> i32 = "pora_gpu_use_metalfx"
+    fn device_name(mut dst: [u8]) -> u64 = "pora_gpu_device_name"
+    fn last_error(mut dst: [u8]) -> u64 = "pora_gpu_last_error"
+    fn win_open(width: u32, height: u32, title: std.ffi.CStr, activate: u32, present: u32) -> u64 = "pora_gpu_win_open"
+    fn win_poll(window: u64, mut input: pora_metal.WindowInput) -> i32 = "pora_gpu_win_poll"
+    fn win_capture_pointer(window: u64, capture: u32) = "pora_gpu_win_capture_pointer"
+    fn win_present(window: u64, uniforms: pora_rhi.FrameUniforms, instances: [pora_rhi.DrawInstance], lights: [pora_rhi.PointLightGpu]) -> i32 = "pora_gpu_win_present"
+    fn win_close(window: u64) = "pora_gpu_win_close"
+}
+
+/// The graphics card did not do what was asked; `last_error` says why.
+@derive(Copy, Eq, Show)
+pub struct GpuError { pub code: i32 }
+
+priv fn check(code: i32) fails { GpuError } { if code != 0i32 { fail GpuError { code } } }
+
+pub fn upload_mesh_pool(pool: pora_rhi.GpuMeshPool) needs { NativeGpu } fails { GpuError } {
+    check(NativeGpu.upload_mesh_pool(pool.vertices.view_of(), pool.indices.view_of(), pool.clusters.view_of(), pool.meshes.view_of()))?
+}
+
+/// Which mesh rays meet where a character is drawn with mesh `i`: a simpler one with the same bones, which costs less to
+/// bend into each pose.
+pub fn upload_ray_meshes(meshes: [u32]) needs { NativeGpu } fails { GpuError } { check(NativeGpu.upload_ray_meshes(meshes))? }
+
+pub fn upload_skin_weights(weights: [pora_rhi.SkinWeightGpu]) needs { NativeGpu } fails { GpuError } { check(NativeGpu.upload_skin_weights(weights))? }
+
+pub fn upload_bone_palettes(bones: [pora_rhi.BoneMatGpu]) needs { NativeGpu } fails { GpuError } { check(NativeGpu.upload_bone_palettes(bones))? }
+
+/// Sprites, panels and text drawn over every following frame. `art` holds the pixels of all pictures; it may only grow.
+pub fn set_flat_layer(quads: [pora_rhi.FlatQuadGpu], art: [u32]) needs { NativeGpu } fails { GpuError } { check(NativeGpu.set_flat_layer(quads, art))? }
+
+/// What lamps see in every following frame with rich lighting: `lamp_draws` and `lamp_instances` of a `pora_game.Scene`.
+pub fn set_lamp_shadows(draws: [pora_rhi.LampDrawGpu], instances: [pora_rhi.DrawInstance]) needs { NativeGpu } fails { GpuError } {
+    check(NativeGpu.set_lamp_shadows(draws, instances))?
+}
+
+/// Draws one frame into a PNG file. Returns how many microseconds the graphics card worked on it.
+pub fn render_frame_png(
+    uniforms: pora_rhi.FrameUniforms, instances: [pora_rhi.DrawInstance], lights: [pora_rhi.PointLightGpu], width: u32, height: u32, out_path: str,
+) -> u64 needs { NativeGpu } fails { GpuError } {
+    provide { std.mem.Arena } {
+        let path = try { std.ffi.CStr.from_str(out_path)? } catch { std.Malformed { .. } => fail GpuError { code: -1i32 } }
+        let gpu_us: u64 = 0u64
+        check(NativeGpu.render_png(uniforms, instances, lights, width, height, path, mut gpu_us))?
+        gpu_us
+    }
+}
+
+/// How this computer can trace the light of new games. `Slow` works, but without hardware for it: for tests, not for play.
+@derive(Copy, Eq, Show)
+pub enum Tracing { No, Fast, Slow }
+
+pub fn tracing() -> Tracing needs { NativeGpu } {
+    match NativeGpu.can_trace() { 1i32 => .Fast, 2i32 => .Slow, _ => .No }
+}
+
+/// Lets MetalFX draw traced pictures at two thirds of their size, take out the noise and enlarge them. `false` where the
+/// system has none (macOS before 26, Windows).
+pub fn use_metalfx() -> bool needs { NativeGpu } { NativeGpu.use_metalfx() != 0i32 }
+
+priv fn text_of(buf: Vec<u8>, len: u64) -> str {
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..std.num.min(len, buf.len())])? } catch { std.Malformed { .. } => "(not readable)" }
+}
+
+pub fn device_name() -> str needs { NativeGpu } {
+    let buf = Vec.filled<u8>(128u64, 0u8)
+    let n = NativeGpu.device_name(mut buf.slice_mut(0u64, 128u64))
+    text_of(buf, n)
+}
+
+/// Why the last call failed, naming the shader file when one is missing ("" when nothing failed).
+pub fn last_error() -> str needs { NativeGpu } {
+    let buf = Vec.filled<u8>(2048u64, 0u8)
+    let n = NativeGpu.last_error(mut buf.slice_mut(0u64, 2048u64))
+    text_of(buf, n)
+}
+
+/// The window of a running game.
+pub linear struct Window { priv handle: u64 }
+
+/// With `shown` off every frame is drawn but none is displayed, to time the frame alone: a shown window adds the system's
+/// own work, and waiting for the display makes the graphics card slow its clock.
+pub fn Window.open(width: u32, height: u32, title: str, shown: bool) -> Window needs { NativeGpu } fails { GpuError } {
+    provide { std.mem.Arena } {
+        let text = try { std.ffi.CStr.from_str(title)? } catch { std.Malformed { .. } => fail GpuError { code: -1i32 } }
+        let handle = NativeGpu.win_open(width, height, text, if shown { 1u32 } else { 0u32 }, if shown { 2u32 } else { 0u32 })
+        if handle == 0u64 { fail GpuError { code: -99i32 } }
+        Window { handle }
+    }
+}
+
+pub fn Window.poll(w: Window) -> pora_metal.WindowInput needs { NativeGpu } {
+    let input = pora_metal.WindowInput {
+        move_x: 0.0f32, move_z: 0.0f32, dash: 0u32, diag_mode: 0u32, reload_requested: 0u32, quit_requested: 0u32, width: 1280u32, height: 720u32,
+        cursor_ndc_x: 0.0f32, cursor_ndc_y: 0.0f32, buttons: 0u32, rpg_cmd_op: 0u32, rpg_cmd_arg: 0u32,
+    }
+    let _ = NativeGpu.win_poll(w.handle, mut input)
+    input
+}
+
+/// Hides the pointer and holds it in place while the window is in front, for mouse look.
+pub fn Window.capture_pointer(w: Window, capture: bool) needs { NativeGpu } { NativeGpu.win_capture_pointer(w.handle, if capture { 1u32 } else { 0u32 }) }
+
+pub fn Window.present(w: Window, uniforms: pora_rhi.FrameUniforms, instances: [pora_rhi.DrawInstance], lights: [pora_rhi.PointLightGpu]) needs { NativeGpu } fails { GpuError } {
+    check(NativeGpu.win_present(w.handle, uniforms, instances, lights))?
+}
+
+pub fn Window.close(move w: Window) needs { NativeGpu } {
+    let Window { handle } = move w
+    NativeGpu.win_close(handle)
+}

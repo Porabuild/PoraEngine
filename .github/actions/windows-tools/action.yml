@@ -1,0 +1,32 @@
+name: Windows tools
+description: Blood 0.0.28, Khronos Slang 2026.24.2, JoltC (MIT) and miniaudio (MIT-0) on Windows x64
+inputs:
+  checks:
+    description: "true: also the Windows feature that checks every DirectX call (PORA_DX12_DEBUG=1), and the current software renderer"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.local\blood", ".tools\slang" | Out-Null
+        Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip" -OutFile "blood.zip"
+        Expand-Archive -Path "blood.zip" -DestinationPath "$env:USERPROFILE\.local\blood" -Force
+        Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.local\blood\bin"
+        Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.local\blood"
+        Invoke-WebRequest -Uri "https://github.com/shader-slang/slang/releases/download/v2026.24.2/slang-2026.24.2-windows-x86_64.zip" -OutFile "slang.zip"
+        Expand-Archive -Path "slang.zip" -DestinationPath ".tools\slang" -Force
+    - shell: bash
+      run: |
+        bash scripts/build_joltc.sh
+        bash scripts/fetch_miniaudio.sh
+    - if: inputs.checks == 'true'
+      shell: pwsh
+      run: |
+        dism /online /add-capability /capabilityname:Tools.Graphics.DirectX~~~~0.0.1.0
+        if (-not (Test-Path C:\Windows\System32\d3d12SDKLayers.dll)) { throw "Graphics Tools are missing" }
+        # The software renderer of Windows Server 2025 traces rays wrongly in some programs, so the ray tests bring
+        # Microsoft's current one along. Only for tests here; nothing of it goes into a game.
+        Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/1.0.23/microsoft.direct3d.warp.1.0.23.nupkg" -OutFile "warp.zip"
+        if ((Get-FileHash "warp.zip").Hash -ne "700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5") { throw "another file than the known WARP 1.0.23" }
+        Expand-Archive -Path "warp.zip" -DestinationPath ".tools\warp" -Force

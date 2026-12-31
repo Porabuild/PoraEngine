@@ -4563,7 +4563,7 @@ uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title,
         box->unshown_w = (uint32_t)w;
         box->unshown_h = (uint32_t)h;
         if (!box->present) layer.drawableSize = CGSizeMake(w, h);
-        box->paced = present == 2u; // `FrameOutput` in metal.blood
+        box->paced = present == 2u; // `Window.open` in packages/pora_gpu
         [win setDelegate:box];
         [win setContentView:view];
         [win setAcceptsMouseMovedEvents:YES];

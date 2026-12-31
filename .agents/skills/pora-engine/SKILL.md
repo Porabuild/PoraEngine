@@ -12,15 +12,16 @@ Also read [`blood-language`](../blood-language/SKILL.md). The plan is `docs/TRAJ
 | You want | Status |
 |---|---|
 | Change the bundled action RPG | Works: `packages/pora_rpg` (rules), `packages/pora_game_survivors` (game and drawing) |
-| A new game of another kind | Works: `pora new`, below. 2D side view and 3D, in a Mac window and in the browser. Solids of stone, wood and earth, lights, fire, smoke, pixel art, text, sound, music, physics |
+| A new game of another kind | Works: `pora new`, below. 2D side view and 3D, in a window on Mac and Windows and in the browser. Solids of stone, wood and earth, lights, fire, smoke, pixel art, text, sound, music, physics |
 | People and monsters that walk, run, fight and die | Works: `pora_actor`, below. Built with code, moved by motion matching |
 | Save, load, replay, scripted input for your own game | Works, comes with the contract |
-| Mouse look, all keys | Works on Mac and in the browser, gamepad too |
+| Mouse look, all keys | Works on Mac, Windows and in the browser, gamepad too |
 | MCP and code reload in your own running game | Works on Mac, below |
-| Windows and Linux windows for your own game | Not yet (Phase 1) |
+| A window for your own game on Linux | Not yet (Phase 1) |
+| Windows | Works with DirectX 12, tested without a graphics card only. Build the game on Windows: its shaders (`out/shaders/*.dxil`) are made there |
 | Sound files, your own meshes and textures, smooth (not pixel) fonts in a new game | Not yet (Phase 1) |
 | Animals and other bodies than two arms and two legs, importing models | Not yet. Don't buy or download models |
-| Shadows from lamps, dark corners and glow in a new 3D game | Works on Mac and in the browser. Not on Windows and Linux yet |
+| Shadows from lamps, dark corners and glow in a new 3D game | Works on Mac, Windows and in the browser. Not on Linux yet |
 | Light bouncing off walls, foliage, large outdoor worlds in a new game | Not yet (Phase 3) |
 
 Say so plainly when a request needs something in the "not yet" rows. Never present a stand-in as the real thing.
@@ -115,8 +116,8 @@ There are three kinds of lighting, and a game needs no code for them:
 
 | `lighting` | Where | What it does |
 |---|---|---|
-| `traced` | Macs with M3 or newer, by itself | Soft shadows of the sun and all lamps, light that bounces on and on, light from everything with a `glow`, and mirrors of what is off the screen in puddles and metal |
-| `rich` | Browsers, older Macs, `--rays off` | Shadows of the sun and 4 lamps, one bounce, puddles that mirror lamps |
+| `traced` | Macs with M3 or newer and Windows PCs with DirectX Raytracing 1.1, by itself | Soft shadows of the sun and all lamps, light that bounces on and on, light from everything with a `glow`, and mirrors of what is off the screen in puddles and metal |
+| `rich` | Browsers, older Macs and graphics cards, `--rays off` | Shadows of the sun and 4 lamps, one bounce, puddles that mirror lamps |
 | `fast` | `s.quality = .Fast`, `.Flat` cameras | Sun shadows only |
 
 Look at a place in both: `render out/a.png` and `render out/b.png --rays off`. Closed bright rooms are clearly darker in `rich`, so add a little `s.ambient` or a lamp there instead of trusting the bounces. In `traced`, all lamps cast shadows, so a lamp inside its holder is dark.
@@ -208,7 +209,7 @@ s.music(TUNE, 0.45f32)                                // loops for as long as it
 
 **Open the PNG and look at it** before saying it works.
 
-Limits you will meet: at most 4,096 solid shapes (boxes, balls, tubes), and 16,384 flat shapes (each letter is one). `dropped` in the output counts what did not fit. Vulkan and DirectX do not draw flat shapes yet.
+Limits you will meet: at most 4,096 solid shapes (boxes, balls, tubes), and 16,384 flat shapes (each letter is one). `dropped` in the output counts what did not fit. Vulkan does not draw flat shapes yet.
 
 ## Keep rules and drawing apart
 

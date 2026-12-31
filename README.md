@@ -20,7 +20,7 @@ Today Pora is one playable action-RPG demo on top of a real renderer. It is bein
 | Physics | Rigid bodies, characters and rays for new games, in 3D and 2D, the same on Mac and in the browser. The demo has its own | Joints, vehicles, terrain meshes. A Jolt wrapper exists but no game uses it |
 | Agent tools | 21 MCP tools, headless rendering, deterministic playtests, sub-second checks after an edit | The ARPG's tools do not share one live session; new games do |
 
-Measured on an Apple M5 Pro at 1080p: about 4.2 ms of GPU time per frame in the demo scene (36,000 to 48,000 triangles, a light load). Windows has not been run in this audit, and neither has Linux.
+Measured on an Apple M5 Pro at 1080p: about 4.2 ms of GPU time per frame in the demo scene (36,000 to 48,000 triangles, a light load). On Windows, new games run on DirectX 12 and are checked in CI without a graphics card, so nothing is known about speed there. Linux draws only the demo.
 
 ## Quickstart
 

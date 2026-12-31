@@ -975,10 +975,11 @@ priv fn slang_calls(slangc: str, shader_path: str, target: str, entries: [str], 
 /// One shader checked for one target: which of all compiler calls belong to it
 struct ShaderCheck { shader: str, target: str, entries: u64, first: u64, count: u64 }
 
-/// Ray tracing shaders exist only for the GPUs `scripts/compile_shaders.sh` builds them for.
+/// Some shaders exist only for the GPUs `scripts/compile_shaders.sh` builds them for.
 priv fn shader_is_for(path: str, target: str) -> bool {
     if path.ends_with("rt_hw_query.slang") { return target == "spirv" || target == "hlsl" }
-    if path.ends_with("_traced.slang") { return target == "metal" }
+    if path.ends_with("_traced.slang") { return target == "metal" || target == "hlsl" }
+    if path.ends_with("first_sample.slang") { return target == "hlsl" }
     true
 }
 

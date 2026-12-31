@@ -375,14 +375,16 @@ Still to do here: agree on that rule, collect the pictures and run the compariso
   - Reference Mac (M5 Pro), `play --frames 700`: 5.3 to 5.7 ms on average at 1920 × 1080 (slowest 8.9 ms) and 11.6 ms at 3456 × 2104 (slowest 15.2 ms), no frame over 16.7 ms. Until 2026-12-31 `play` doubled the asked size on Retina screens, so older "1080p" frame times in this file, the 10 minute run included, were measured at up to 3456 × 2104.
   - `scripts/test_rays.mjs` checks all of this; 12 broken builds in `prove_gates.mjs` show that it can fail.
   - **AI upscaler and denoiser, optional: MetalFX** (`--denoiser metalfx`, macOS 26, `pora_denoise.h`). It draws at two thirds of the size with the motion of every limb. The game reports the denoiser in use, and a Mac without it gets an error, never the other one silently. On the reference Mac our own denoiser stays the default: at 1080p MetalFX takes 7.7 ms instead of 5.5, keeps less fine detail, and has more noise (1.69 against 1.05 levels) and trail (1.52 against 0.55) in the same run. It takes about 4 ms by itself with a real picture; an empty one, 2 ms, misled us at first.
-  - **Next: the same on DirectX 12, then AMD FSR.** Each step has broken builds that its tests must catch.
-    1. New games on Windows: window, input, sound, HUD and the `rich` lighting. Exit: the example games match the Mac picture.
-    2. Ray tracing on DirectX 12 with our own denoiser. The ray programs already translate; the two functions that shoot rays are written for Metal only. Exit: `test_rays.mjs` passes.
-    3. `--denoiser fsr`: FSR Upscaling after our own denoiser, with the motion made for MetalFX. AMD's library switches to FSR 3.1 by itself on cards without the AI version, so the game reports the version that runs.
-    4. `--denoiser fsr-rr`: FSR Ray Regeneration on raw light. Only Radeon RX 9000 and Windows 11; an error everywhere else.
-    5. Measure speed, noise, trails and sharpness as for MetalFX, and choose the default.
+  - **DirectX 12 draws new games too** (`packages/pora_dx12/win/pora_dx12_game.c`, chosen by `packages/pora_gpu`): window, keys, mouse, gamepad, sound, HUD, `rich` and `traced` lighting with our own denoiser.
+    - CI proves it on Windows without a graphics card: 15 pictures of the starters, example games and the look probe are the same as on a Mac (`scripts/game_pictures.mjs`, less than 1 of 255 levels apart), a real window is played with keys and mouse, resized and closed (`scripts/test_window.mjs`), and `scripts/test_rays.mjs` passes. 9 broken builds show that these can fail. Every DirectX call is checked by Windows (`PORA_DX12_DEBUG=1`; `=2` also checks what the shaders read and write).
+    - `--rays auto` never traces without a graphics card. With `--rays on` the software renderer (WARP) in Windows Server 2025, 10.0.26100, makes bounced light about 35% too dark: it runs our optimised probe shader wrongly. WARP 1.0.23 is right, and the tests use it.
+    - Not known yet: speed, real drivers, slow integrated cards under `--rays auto`, gamepad and sound by hand. DirectX shaders are compiled only on Windows, so a project made on a Mac needs them built there. `./out/game live` and the MCP tools were not run on Windows; taking over new code replaces a running program, which Windows normally refuses.
+  - **Next: AMD FSR behind the same choice.** Each step has broken builds that its tests must catch, and needs a PC with a Radeon card.
+    1. `--denoiser fsr`: FSR Upscaling after our own denoiser, with the motion made for MetalFX. AMD's library switches to FSR 3.1 by itself on cards without the AI version, so the game reports the version that runs.
+    2. `--denoiser fsr-rr`: FSR Ray Regeneration on raw light. Only Radeon RX 9000 and Windows 11; an error everywhere else.
+    3. Measure speed, noise, trails and sharpness as for MetalFX, and choose the default.
   - NVIDIA DLSS and Intel XeSS only as plugins that a studio supplies (`LICENSING_AND_STACK.md`).
-  - Not done: Vulkan and DirectX, games with a side view, and light through glass or mist. A lamp that is switched on lights a place at once, but its later bounces take about two seconds to settle.
+  - Not done: Vulkan, games with a side view, and light through glass or mist. A lamp that is switched on lights a place at once, but its later bounces take about two seconds to settle.
 - FPS/TPS kit: cover, aiming, weapon feel, enemy behaviour.
 
 **Exit:** a Gears-style combat space that passes the same blind review and frame-time test on T2 hardware.
@@ -423,7 +425,7 @@ Still to do here: agree on that rule, collect the pictures and run the compariso
 ## 11. Not verified
 
 - **Competitive preset looks unfinished:** it drops all surface textures and turns enemies plain red (seen 2026-12-30). Decide in Phase 3 what this tier should look like.
-- Vulkan, DX12 and Linux were read, not run. Browser rendering was run only in Chrome.
+- Windows was run only in CI, where the processor draws: speed, real drivers, a gamepad and sound are untested there. Vulkan and Linux were read; CI draws the demo with them. Browser rendering was run only in Chrome.
 - Native play in a visible window, including frame pacing.
 - The Unreal 5.9 licence text and Mixamo's current terms (pages refused access).
 - Quality of any asset generator, rigging tool or motion library. None was run.
