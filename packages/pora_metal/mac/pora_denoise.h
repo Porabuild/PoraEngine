@@ -3,6 +3,11 @@
 #ifndef PORA_DENOISE_H
 #define PORA_DENOISE_H
 
+// An engine built with an older SDK works, without this denoiser
+#ifndef PORA_METALFX_DENOISER
+#define PORA_METALFX_DENOISER (__MAC_OS_X_VERSION_MAX_ALLOWED >= 260000)
+#endif
+
 // What a single picture collects before it is shown, so that it is as sharp as a running game
 #define PORA_SMALL_FIRST 24u
 #define PORA_SMALL_STEPS 32u
@@ -13,6 +18,7 @@ static float small_step(uint32_t i, uint32_t base) {
     return v - 0.5f;
 }
 
+#if PORA_METALFX_DENOISER
 static id<MTLTexture> small_picture(PoraMetalCtx *ctx, MTLPixelFormat format, uint32_t w, uint32_t h) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
@@ -20,10 +26,14 @@ static id<MTLTexture> small_picture(PoraMetalCtx *ctx, MTLPixelFormat format, ui
     if (format == MTLPixelFormatDepth32Float || format == MTLPixelFormatRGBA8Unorm_sRGB) d.usage &= ~MTLTextureUsageShaderWrite;
     return [ctx->device newTextureWithDescriptor:d];
 }
+#endif
 
 // Whether this Mac has the denoiser at all
 static bool small_can(PoraMetalCtx *ctx) {
+#if PORA_METALFX_DENOISER
     if (@available(macOS 26.0, *)) return ctx->rays.small_pso != nil && [MTLFXTemporalDenoisedScalerDescriptor supportsDevice:ctx->device];
+#endif
+    (void)ctx;
     return false;
 }
 
@@ -33,6 +43,7 @@ static bool small_ready(PoraMetalCtx *ctx, PoraTargetSet *ts) {
     if (s->tried) return s->scaler != nil;
     s->tried = true;
     if (!small_can(ctx)) return false;
+#if PORA_METALFX_DENOISER
     if (@available(macOS 26.0, *)) {
         MTLFXTemporalDenoisedScalerDescriptor *d = [MTLFXTemporalDenoisedScalerDescriptor new];
         s->w = (ts->width * 2u + 2u) / 3u;
@@ -64,6 +75,7 @@ static bool small_ready(PoraMetalCtx *ctx, PoraTargetSet *ts) {
         f.motionVectorScaleX = f.motionVectorScaleY = 1.0f;
         s->scaler = f;
     }
+#endif
     return s->scaler != nil;
 }
 
@@ -139,6 +151,7 @@ static bool small_motion(PoraMetalCtx *ctx, uint32_t ring_idx, const PoraDrawIns
 }
 
 static void small_encode(id<MTLCommandBuffer> cb, PoraTargetSet *ts, const PoraFrameUniforms *u, const float shake[4], id<MTLTexture> to, bool forget) {
+#if PORA_METALFX_DENOISER
     if (@available(macOS 26.0, *)) {
         id<MTLFXTemporalDenoisedScaler> f = ts->small.scaler;
         // From the one matrix of the picture to the two of the denoiser
@@ -157,6 +170,9 @@ static void small_encode(id<MTLCommandBuffer> cb, PoraTargetSet *ts, const PoraF
         f.outputTexture = to;
         [f encodeToCommandBuffer:cb];
     }
+#else
+    (void)cb; (void)ts; (void)u; (void)shake; (void)to; (void)forget;
+#endif
 }
 
 #endif

@@ -73,7 +73,7 @@ typedef struct {
     uint32_t w, h, count;
     bool tried;
     id<MTLTexture> pic[PORA_SMALL_PICTURES], depth;
-    id<MTLFXTemporalDenoisedScaler> scaler API_AVAILABLE(macos(26.0));
+    id scaler; // MTLFXTemporalDenoisedScaler, which SDKs before macOS 26 do not know
     float eye[3], ahead[3];
 } PoraSmall;
 

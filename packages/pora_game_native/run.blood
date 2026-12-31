@@ -97,7 +97,7 @@ pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> 
     if denoiser != "own" && denoiser != "metalfx" { fail pora_args.CliError { message: "$cmd: --denoiser is own or metalfx, not '$denoiser'" } }
     if denoiser == "metalfx" {
         if !rays { fail pora_args.CliError { message: "$cmd: --denoiser metalfx needs ray traced lighting" } }
-        if !pora_metal.use_metalfx() { fail pora_args.CliError { message: "$cmd: --denoiser metalfx: this Mac has none (macOS 26 or newer has it)" } }
+        if !pora_metal.use_metalfx() { fail pora_args.CliError { message: "$cmd: --denoiser metalfx: this Mac has none (it needs macOS 26 or newer, and a game built with that SDK)" } }
     }
     if cmd == "play" { return play<G>(mut s, w, h, rays, denoiser, c.count(9u64, "--frames", 0u64)?, shared)? }
     if cmd == "sound" {

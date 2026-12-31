@@ -375,7 +375,13 @@ Still to do here: agree on that rule, collect the pictures and run the compariso
   - Reference Mac (M5 Pro), `play --frames 700`: 5.3 to 5.7 ms on average at 1920 × 1080 (slowest 8.9 ms) and 11.6 ms at 3456 × 2104 (slowest 15.2 ms), no frame over 16.7 ms. Until 2026-12-31 `play` doubled the asked size on Retina screens, so older "1080p" frame times in this file, the 10 minute run included, were measured at up to 3456 × 2104.
   - `scripts/test_rays.mjs` checks all of this; 12 broken builds in `prove_gates.mjs` show that it can fail.
   - **AI upscaler and denoiser, optional: MetalFX** (`--denoiser metalfx`, macOS 26, `pora_denoise.h`). It draws at two thirds of the size with the motion of every limb. The game reports the denoiser in use, and a Mac without it gets an error, never the other one silently. On the reference Mac our own denoiser stays the default: at 1080p MetalFX takes 7.7 ms instead of 5.5, keeps less fine detail, and has more noise (1.69 against 1.05 levels) and trail (1.52 against 0.55) in the same run. It takes about 4 ms by itself with a real picture; an empty one, 2 ms, misled us at first.
-  - Next: AMD FSR behind the same choice, once new games have ray tracing on DirectX 12. It wants the same inputs. NVIDIA DLSS and Intel XeSS only as plugins that a studio supplies (`LICENSING_AND_STACK.md`).
+  - **Next: the same on DirectX 12, then AMD FSR.** Each step has broken builds that its tests must catch.
+    1. New games on Windows: window, input, sound, HUD and the `rich` lighting. Exit: the example games match the Mac picture.
+    2. Ray tracing on DirectX 12 with our own denoiser. The ray programs already translate; the two functions that shoot rays are written for Metal only. Exit: `test_rays.mjs` passes.
+    3. `--denoiser fsr`: FSR Upscaling after our own denoiser, with the motion made for MetalFX. AMD's library switches to FSR 3.1 by itself on cards without the AI version, so the game reports the version that runs.
+    4. `--denoiser fsr-rr`: FSR Ray Regeneration on raw light. Only Radeon RX 9000 and Windows 11; an error everywhere else.
+    5. Measure speed, noise, trails and sharpness as for MetalFX, and choose the default.
+  - NVIDIA DLSS and Intel XeSS only as plugins that a studio supplies (`LICENSING_AND_STACK.md`).
   - Not done: Vulkan and DirectX, games with a side view, and light through glass or mist. A lamp that is switched on lights a place at once, but its later bounces take about two seconds to settle.
 - FPS/TPS kit: cover, aiming, weapon feel, enemy behaviour.
 
