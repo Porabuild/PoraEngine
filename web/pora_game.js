@@ -177,7 +177,7 @@ async function boot() {
   const script = params.get("script");
   if (script !== null) game.command("play", script);
   const lightWords = new Float32Array(MAX_LIGHTS * 8);
-  let last = performance.now(), frames = 0, artLength = 0, sized = null;
+  let last = performance.now(), frames = 0, artLength = 0, sized = null, lighting = "";
 
   const draw = (now) => {
     const fixed = Number(params.get("w")) > 0 && Number(params.get("h")) > 0;
@@ -211,6 +211,8 @@ async function boot() {
     artLength = art.length;
     backend.rich.setLamps(game.read(READ.lampDraws, MAX_LAMP_INSTANCES * 4), game.read(READ.lampInstances, MAX_LAMP_INSTANCES * 16));
     const bones = new Float32Array(game.read(READ.bones, sizes[5]).buffer);
+    // The names that the native tools use; browsers have no ray tracing
+    lighting = (uniforms[78] & 24) === 24 ? "rich" : "fast";
     backend.render(ctx, uniforms, sorted, n, lightWords, counts, offsets, null, 0, bones, bones.length / 12);
     frames++;
     if (gpuError) { message.textContent = `Drawing failed: ${gpuError}`; return; }
@@ -225,7 +227,7 @@ async function boot() {
     save: () => game.command("save"),
     load: (text) => { game.command("load", text); },
     play: (text) => { game.command("play", text); },
-    status: () => ({ frames, error: gpuError, sound: sound.status() }),
+    status: () => ({ frames, lighting, error: gpuError, sound: sound.status() }),
   };
 }
 

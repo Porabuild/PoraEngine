@@ -181,6 +181,8 @@ Conversation
 | T2 Ray traced | M3 or newer, RTX and RX class | Ray-traced lighting and reflections, cinematic TPS |
 | T3 Frontier | Newest hardware only | Experiments that must earn their place |
 
+In new games, T2 exists on Macs with M3 or newer. `--rays auto` (the default) uses it where the hardware is, `off` draws what everything else gets, and `on` fails with a message where there is no hardware. `render`, `film`, `play` and the browser's `pora.status()` name the lighting in use: `traced`, `rich` or `fast`.
+
 Four thin GPU backends are fine. Four copies of the renderer (about 18,100 lines) are not: passes move into one render graph, and backends only execute it.
 
 ### 5.4 Language: Blood, taught by skills
@@ -333,13 +335,13 @@ Done so far: level keys `hero_spawn`, `initial_enemies` and `lights` work, place
 - World-space lighting cache, then upscaling.
 - ARPG kit: closer camera behind the hero, hit reactions, skills, loot, navigation, one boss.
 
-Done so far: **lamps cast shadows, corners are dark and bright things glow in new 3D games**, on Mac and in the browser with the same picture (`packages/pora_game/lamps.blood`, `shaders/scene_rich.slang`). The four lamps that matter most cast shadows, and a shadow fades out before another lamp takes over. A game picks the tier with `s.quality`; `.Fast` leaves all of it out, and every rendered picture names the tier in use. On an M5 Pro at 1080p a frame of the action game takes 6.9 ms rich and 3.8 ms fast. Slower Macs are not measured. Vulkan and DX12 do not have it yet.
+Done so far: **lamps cast shadows, corners are dark and bright things glow in new 3D games**, on Mac and in the browser with the same picture (`packages/pora_game/lamps.blood`, `shaders/scene_rich.slang`). The four lamps that matter most cast shadows, and a shadow fades out before another lamp takes over. A game picks the tier with `s.quality`; `.Fast` leaves all of it out, and every rendered picture names the tier in use. An early version of the action game took 6.9 ms rich and 3.8 ms fast on an M5 Pro; the finished one takes about 11.4 ms rich at 1080p. Slower Macs are not measured. Vulkan and DX12 do not have it yet.
 
 **A place can be filled without any files.** Statues, rubble, bones, braziers, dead trees and banners are sculpted with the same shapes as characters (`packages/pora_actor/props.blood`), grass moves in the wind, wet ground has puddles that mirror lamps, and the sky has clouds, stars and a moon where the light comes from. A game can now hold 70 figures instead of 7. The action game with all of this takes about 8 ms per frame on the same Mac.
 
 **The action game keeps the hero in the picture.** Beside a pillar, at the wall or with an enemy behind the hero, the camera swings up like in an isometric game instead of moving into the helmet; before, the hero was lost in 125 of 384 tested tight spots. Blood stays on the ground and mirrors the lamps.
 
-**Lamp light bounces and lamp shadows are soft.** Each of the four main lamps lights 96 points on the first surfaces it hits, and those points light the room in their own color. It is computed once per frame without a history, so nothing smears or flickers. In a test room it matches a traced reference within about 8%, except above the roof of a lamp, where it is a third too bright. The sun and moon do not bounce yet.
+**Lamp light bounces and lamp shadows are soft.** Each of the four main lamps lights 96 points on the first surfaces it hits, and those points light the room in their own color. It is computed once per frame without a history, so nothing smears or flickers. In a test room it matches a traced reference of one bounce within about 8%, except above the roof of a lamp, where it is a third too bright.
 
 **Characters move with their moves.** Before, the body left its place in the game by up to 2 m during a sword swing and slid back afterwards. The recordings of all 19 whole-body moves now carry the character along, and feet no longer sink into the ground.
 
@@ -353,13 +355,28 @@ Done so far: **lamps cast shadows, corners are dark and bright things glow in ne
 
 **The frame-time run is met on the reference Mac (2026-12-30).** 36,000 frames at 1080p, 10 minutes of game time with a scripted player: 11.3 ms on average, slowest 18.9 ms, none over 33 ms, 18 over 16.7 ms. The first picture takes 1.7 s because it builds the characters. `play --frames N` draws without showing a window and as fast as it can, so waiting for the screen is not measured. Any game reports these numbers under `frame_ms`.
 
-Still to do here: light from the sky that bounces, and the blind comparison.
+**Sunlight and moonlight bounce too.** The sun's shadow picture is split into 16 × 16 squares of 3 m; each shines back from two places in the color of what lies there. In a test room it is within 14% of a traced reference of one bounce, it costs about 0.1 ms, and nothing is kept between frames. Sun shadows are also exact to about 5 cm now; before, thin walls let light through along their edges.
+
+**Walls and floors are built like old masonry:** courses of different heights, stones of many sizes, piers, a band, fallen stones, cut and cracked slabs, pebbles and ivy (`place.blood` of the starter, `Scene.ivy`). Stone has chipped edges, warm and cold veins, dark streaks, and moss where it is wet.
+
+**The blind comparison is ready to run** (`scripts/blind_review.mjs`). Reviewers judge numbered pictures without names. Proposed rule: at least 5 reviewers and 6 pictures per game; ours must get at least 70% as many "could be a big-budget action RPG" answers as each other game and be rated at most 1 point of 10 lower; answers from people who recognise a game do not count. The websites of Blizzard and Grinding Gear Games allow their pictures only for personal use, so nothing of theirs is downloaded or stored here; the pictures come from whoever runs the review.
+
+Still to do here: agree on that rule, collect the pictures and run the comparison.
 
 **Exit:** one finished area. In a blind side-by-side with PoE2 and Diablo IV screenshots, reviewers rate it "same class" at a threshold agreed beforehand. It holds 60 fps at 1080p on the reference Mac, with no frame over 33 ms in a short run of a fight (`play --frames 700`).
 
 ### Phase 4: Cinematic third-person slice
 - Hierarchy culling and true geometry and texture streaming.
-- Ray-traced lighting tier, skin and hair shading, foliage, destruction using real physics.
+- Skin and hair shading, foliage, destruction using real physics.
+- **Done for Metal: ray traced lighting in new games** (`shaders/scene_traced.slang`, `pora_traced.h`), proven in the action game.
+  - Soft shadows of the sun or moon and of every lamp. Light bounces without a limit, glowing things light their surroundings, and shiny or wet surfaces mirror what the camera does not see, in its real material. Characters are traced in their current pose, with their simpler mesh.
+  - Two rays for light and one for a mirror are asked at half the picture's size. Further bounces come from two grids of light probes, 0.8 m and 2 m apart. Every lookup sends a ray to the probe, so nothing leaks through walls.
+  - Against a path tracer that shares nothing with the engine (`scripts/room_reference.mjs`), 27 places in three closed rooms are within 14%, all bounces counted. The `rich` lighting has one bounce, so in the same white rooms it is at least 35% too dark.
+  - Reference Mac (M5 Pro), `play --frames 700`: 5.3 to 5.7 ms on average at 1920 × 1080 (slowest 8.9 ms) and 11.6 ms at 3456 × 2104 (slowest 15.2 ms), no frame over 16.7 ms. Until 2026-12-31 `play` doubled the asked size on Retina screens, so older "1080p" frame times in this file, the 10 minute run included, were measured at up to 3456 × 2104.
+  - `scripts/test_rays.mjs` checks all of this; 12 broken builds in `prove_gates.mjs` show that it can fail.
+  - **AI upscaler and denoiser, optional: MetalFX** (`--denoiser metalfx`, macOS 26, `pora_denoise.h`). It draws at two thirds of the size with the motion of every limb. The game reports the denoiser in use, and a Mac without it gets an error, never the other one silently. On the reference Mac our own denoiser stays the default: at 1080p MetalFX takes 7.7 ms instead of 5.5, keeps less fine detail, and has more noise (1.69 against 1.05 levels) and trail (1.52 against 0.55) in the same run. It takes about 4 ms by itself with a real picture; an empty one, 2 ms, misled us at first.
+  - Next: AMD FSR behind the same choice, once new games have ray tracing on DirectX 12. It wants the same inputs. NVIDIA DLSS and Intel XeSS only as plugins that a studio supplies (`LICENSING_AND_STACK.md`).
+  - Not done: Vulkan and DirectX, games with a side view, and light through glass or mist. A lamp that is switched on lights a place at once, but its later bounces take about two seconds to settle.
 - FPS/TPS kit: cover, aiming, weapon feel, enemy behaviour.
 
 **Exit:** a Gears-style combat space that passes the same blind review and frame-time test on T2 hardware.

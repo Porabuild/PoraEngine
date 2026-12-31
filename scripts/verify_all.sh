@@ -330,7 +330,9 @@ node --check web/pora_game.js
 node --check web/pora_sound.js
 node scripts/test_fixed_step.mjs
 node scripts/test_skills.mjs
+node scripts/test_blind_review.mjs
 node scripts/test_new_game.mjs
+node scripts/test_rays.mjs
 node scripts/test_live_game.mjs
 node -e '
 import fs from "node:fs";

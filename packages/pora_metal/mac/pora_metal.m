@@ -20,6 +20,8 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+#import <simd/simd.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -51,6 +53,7 @@
 #define PORA_VSM_ESPORTS_DIM     1024u
 // Shadows of lamps, the numbers of `shaders/pora_common.slang`
 #define PORA_LAMP_TILES          24u
+#define PORA_BOUNCE_TILES        (PORA_LAMP_TILES + 32u) // and the sun's, `SUN_TILES` in `scene_rich.slang`
 #define PORA_LAMP_TILE_PX        512u
 #define PORA_LAMP_COLS           4u
 #define PORA_LAMP_ROWS           6u
@@ -538,6 +541,8 @@ static void bpb_build_crystal(BuiltinPoolBuilder *b, uint32_t mesh_idx) {
 // =============================================================================
 // Pre-Allocated 2-Slot FrameRing + Persistent Multi-Pass Render Targets
 // =============================================================================
+#include "pora_traced.h"
+
 typedef struct {
     id<MTLBuffer> uniform_buf;
     id<MTLBuffer> instance_buf;
@@ -624,6 +629,8 @@ typedef struct {
     bool has_prev_frame;
     bool has_nanite_prev_depth;
     bool has_tsr_history;
+    PoraRayTargets rays; // made on first use
+    PoraSmall small;      // the same
 } PoraTargetSet;
 
 typedef struct {
@@ -725,6 +732,7 @@ typedef struct {
     uint32_t pool_vertex_count;
     uint64_t pool_static_vhash;
     uint64_t pool_gen;
+    uint32_t ray_meshes[PORA_MAX_MESH_SLOTS], ray_mesh_count;
 
     // Uploaded SVT Physical Albedo + Indirection + Wave 5 Normal/Cavity/Soot/Moss Atlas
     id<MTLTexture> svt_atlas_tex;
@@ -763,7 +771,8 @@ typedef struct {
     PoraLampDrawGpu *lamp_draws;
     PoraDrawInstance *lamp_insts;
     size_t lamp_draw_count, lamp_draw_cap, lamp_inst_count, lamp_inst_cap;
-    id<MTLBuffer> bounce_buf;       // 16 points for each lamp tile that shine back, `BouncePoint` in `scene_rich.slang`
+    id<MTLBuffer> bounce_buf;       // 16 points for each tile of the lamps and the sun that shine back, `BouncePoint` in `scene_rich.slang`
+    PoraRays rays; // without `trace_pso` this GPU has no ray tracing hardware
     id<MTLTexture> rich_shadow_tex; // the sun's shadows and below them those of lamps, made on first use
     id<MTLBuffer> flat_art_buf;
     size_t flat_art_count;
@@ -1030,6 +1039,8 @@ static void ensure_target_set(PoraMetalCtx *ctx, PoraTargetSet *ts, uint32_t w, 
     ts->has_prev_frame = false;
     ts->has_nanite_prev_depth = false;
     ts->has_tsr_history = false;
+    ts->rays = (PoraRayTargets){0};
+    ts->small = (PoraSmall){0};
 
     MTLTextureDescriptor *d1 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
     d1.storageMode = MTLStorageModePrivate;
@@ -1319,6 +1330,44 @@ static PoraMetalCtx *get_ctx(void) {
     ctx.bounce_pso = build_compute_pso(&ctx, lib_rich, @"bounce_points_cs", &archive_dirty);
     ctx.occlusion_pso = build_compute_pso(&ctx, lib_rich, @"occlusion_cs", &archive_dirty);
     ctx.occlusion_blur_pso = build_compute_pso(&ctx, lib_rich, @"occlusion_blur_cs", &archive_dirty);
+
+    // Apple 9 (M3) is the first with ray tracing hardware; older GPUs would trace in software, far too slowly
+    if ([ctx.device supportsFamily:MTLGPUFamilyApple9] && ctx.hw_rt_supported) {
+        id<MTLLibrary> lib_rays = load_slang_metal_library(ctx.device, [NSString stringWithUTF8String:shader_dir_c], "scene_traced", &lib_compiles);
+        if (!lib_rays) return NULL;
+        ctx.rays.noise_pso = build_compute_pso(&ctx, lib_rays, @"noise_cs", &archive_dirty);
+        MTLSamplerDescriptor *ns = [[MTLSamplerDescriptor alloc] init];
+        ns.minFilter = ns.magFilter = MTLSamplerMinMagFilterLinear;
+        ns.sAddressMode = ns.tAddressMode = ns.rAddressMode = MTLSamplerAddressModeRepeat;
+        ctx.rays.noise_sampler = [ctx.device newSamplerStateWithDescriptor:ns];
+        ctx.rays.pose_pso = build_compute_pso(&ctx, lib_rays, @"pose_cs", &archive_dirty);
+        ctx.rays.probe_pso = build_compute_pso(&ctx, lib_rays, @"probe_cs", &archive_dirty);
+        ctx.rays.remember_pso = build_compute_pso(&ctx, lib_rays, @"remember_cs", &archive_dirty);
+        ctx.rays.smooth_pso = build_compute_pso(&ctx, lib_rays, @"smooth_cs", &archive_dirty);
+        ctx.rays.trace_pso = build_compute_pso(&ctx, lib_rays, @"trace_cs", &archive_dirty);
+        ctx.rays.around_pso = build_compute_pso(&ctx, lib_rays, @"around_cs", &archive_dirty);
+        ctx.rays.mirror_pso = build_compute_pso(&ctx, lib_rays, @"mirror_cs", &archive_dirty);
+        id<MTLLibrary> lib_seen = load_slang_metal_library(ctx.device, [NSString stringWithUTF8String:shader_dir_c], "arena_traced", &lib_compiles);
+        if (!lib_seen) return NULL;
+        meshDesc.vertexFunction = [lib_seen newFunctionWithName:@"arena_vs"];
+        meshDesc.fragmentFunction = [lib_seen newFunctionWithName:@"arena_esports_fs"];
+        ctx.rays.seen_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
+        // The same into the smaller picture of the denoiser
+        const MTLPixelFormat small[PORA_SMALL_PICTURES] = { MTLPixelFormatRGBA16Float, MTLPixelFormatRG16Float, MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm };
+        for (uint32_t i = 0; i < PORA_SMALL_PICTURES; i++) meshDesc.colorAttachments[i].pixelFormat = skyDesc.colorAttachments[i].pixelFormat = small[i];
+        meshDesc.rasterSampleCount = skyDesc.rasterSampleCount = 1;
+        meshDesc.vertexFunction = [lib_seen newFunctionWithName:@"small_vs"];
+        meshDesc.fragmentFunction = [lib_seen newFunctionWithName:@"small_fs"];
+        ctx.rays.small_pso = build_render_pso(&ctx, meshDesc, &archive_dirty);
+        skyDesc.fragmentFunction = [lib_seen newFunctionWithName:@"small_sky_fs"];
+        ctx.rays.small_sky_pso = build_render_pso(&ctx, skyDesc, &archive_dirty);
+        id<MTLLibrary> lib_effects = load_slang_metal_library(ctx.device, [NSString stringWithUTF8String:shader_dir_c], "flat_traced", &lib_compiles);
+        if (!lib_effects) return NULL;
+        flatDesc.vertexFunction = [lib_effects newFunctionWithName:@"flat_vs"];
+        flatDesc.fragmentFunction = [lib_effects newFunctionWithName:@"flat_fs"];
+        ctx.rays.effects_pso = build_render_pso(&ctx, flatDesc, &archive_dirty);
+        if (!ctx.rays.noise_pso || !ctx.rays.noise_sampler || !ctx.rays.effects_pso || !ctx.rays.small_pso || !ctx.rays.small_sky_pso || !ctx.rays.seen_pso || !ctx.rays.pose_pso || !ctx.rays.probe_pso || !ctx.rays.remember_pso || !ctx.rays.smooth_pso || !ctx.rays.trace_pso || !ctx.rays.around_pso || !ctx.rays.mirror_pso) return NULL;
+    }
 
     ctx.mega_cull_pso         = build_compute_pso(&ctx, lib_mega, @"mega_cull_cs", &archive_dirty);
     ctx.megalights_restir_pso = build_compute_pso(&ctx, lib_mega, @"megalights_restir_cs", &archive_dirty);
@@ -1737,7 +1786,7 @@ static inline bool inst_is_skinned(const PoraDrawInstance *inst) {
 // =============================================================================
 // Draws the flat shapes from `first` up to `end` over a picture. False when the GPU has no memory for them.
 static bool draw_flat_quads(PoraMetalCtx *ctx, id<MTLCommandBuffer> cb, PoraFrameRingSlot *slot, id<MTLTexture> target,
-                            id<MTLRenderPipelineState> pso, id<MTLTexture> depth, size_t first, size_t end) {
+                            id<MTLRenderPipelineState> pso, id<MTLTexture> depth, size_t first, size_t end, id<MTLBuffer> uniforms, const float *shake) {
     if (first >= end) return true;
     size_t bytes = ctx->flat_quad_count * sizeof(PoraFlatQuadGpu);
     if (!slot->flat_quads_buf || slot->flat_quads_buf.length < bytes) {
@@ -1751,16 +1800,392 @@ static bool draw_flat_quads(PoraMetalCtx *ctx, id<MTLCommandBuffer> cb, PoraFram
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
     [enc setRenderPipelineState:pso];
-    [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
+    [enc setVertexBuffer:uniforms offset:0 atIndex:0];
     [enc setVertexBuffer:slot->flat_quads_buf offset:first * sizeof(PoraFlatQuadGpu) atIndex:1];
     [enc setVertexBuffer:ctx->flat_art_buf offset:0 atIndex:2];
-    [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
+    [enc setFragmentBuffer:uniforms offset:0 atIndex:0];
     [enc setFragmentBuffer:slot->flat_quads_buf offset:first * sizeof(PoraFlatQuadGpu) atIndex:1];
     [enc setFragmentBuffer:ctx->flat_art_buf offset:0 atIndex:2];
     [enc setFragmentTexture:depth atIndex:3];
+    if (pso == ctx->rays.effects_pso) {
+        [enc setFragmentBytes:shake length:16u atIndex:15];
+        [enc setFragmentTexture:ctx->rays.noise atIndex:35];
+        [enc setFragmentSamplerState:ctx->rays.noise_sampler atIndex:5];
+    }
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:end - first];
     [enc endEncoding];
     return true;
+}
+
+// =============================================================================
+// Ray traced lighting of new games
+// =============================================================================
+static bool ray_buffer(PoraMetalCtx *ctx, id<MTLBuffer> __strong *buf, size_t bytes, MTLResourceOptions mode) {
+    if (*buf && (*buf).length >= bytes) return true;
+    *buf = [ctx->device newBufferWithLength:bytes + bytes / 2u options:mode];
+    return *buf != nil;
+}
+
+static MTLPrimitiveAccelerationStructureDescriptor *ray_tree_desc(id<MTLBuffer> points, NSUInteger stride, id<MTLBuffer> indices, const PoraMeshDescriptorGpu *mesh,
+                                                                  MTLAccelerationStructureUsage usage) {
+    MTLAccelerationStructureTriangleGeometryDescriptor *g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    g.vertexBuffer = points;
+    g.vertexStride = stride;
+    g.vertexFormat = MTLAttributeFormatFloat3;
+    g.indexBuffer = indices;
+    g.indexBufferOffset = (NSUInteger)mesh->first_index * sizeof(uint32_t);
+    g.indexType = MTLIndexTypeUInt32;
+    g.triangleCount = mesh->index_count / 3u;
+    g.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor *d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    d.geometryDescriptors = @[g];
+    d.usage = usage;
+    return d;
+}
+
+static uint64_t ray_mesh_hash(id<MTLBuffer> vbuf, const PoraMeshDescriptorGpu *mesh) {
+    const PoraVertexGpu *v = (const PoraVertexGpu *)vbuf.contents + mesh->first_vertex;
+    uint64_t h = fnv1a_bytes(14695981039346656037ull, mesh, sizeof(*mesh));
+    for (uint32_t k = 0; k < 8u && mesh->vertex_count > 0u; k++) h = fnv1a_bytes(h, &v[(uint64_t)k * (mesh->vertex_count - 1u) / 7u], sizeof(PoraVertexGpu));
+    return h;
+}
+
+static bool ray_shines(const PoraDrawInstance *i) { return i->metal_emit_flash[1] > 0.0f && i->albedo_rough[3] < 15.0f && !inst_is_skinned(i); }
+
+// Traces the light of one picture. `false` when the GPU has no memory for it.
+static bool encode_rays(PoraMetalCtx *ctx, id<MTLCommandBuffer> cb, PoraTargetSet *ts, PoraFrameRingSlot *slot, uint32_t ring_idx, const PoraFrameUniforms *u,
+                        const PoraMeshDescriptorGpu *meshes, uint32_t mesh_count, const uint32_t *counts, const uint32_t *offsets,
+                        id<MTLBuffer> vbuf, id<MTLBuffer> ibuf, id<MTLBuffer> skin_w, id<MTLBuffer> bones, uint32_t *out_trees, uint32_t *out_instances) {
+    PoraRays *r = &ctx->rays;
+    const PoraDrawInstance *insts = (const PoraDrawInstance *)slot->instance_buf.contents;
+    if (!ray_buffer(ctx, &r->map[ring_idx], PORA_MAX_INSTANCES * sizeof(PoraRayInstance), MTLResourceStorageModeShared)
+        || !ray_buffer(ctx, &r->emitters[ring_idx], PORA_RAY_EMITTERS * sizeof(PoraRayEmitter), MTLResourceStorageModeShared)) return false;
+    for (uint32_t i = 0; i < 2u; i++) if (!ray_buffer(ctx, &r->probes[i], PORA_RAY_PROBES * PORA_RAY_PROBE_BYTES, MTLResourceStorageModePrivate)) return false;
+
+    // Glowing things that rays aim at: the ones that give most light to what is looked at
+    float weight[PORA_RAY_EMITTERS] = { 0.0f };
+    uint32_t chosen[PORA_RAY_EMITTERS], emitter_count = 0u;
+    for (uint32_t m = 0; m < mesh_count; m++) {
+        for (uint32_t i = offsets[m]; i < offsets[m] + counts[m]; i++) {
+            if (!ray_shines(&insts[i])) continue;
+            float dx = insts[i].pos_yaw[0] - u->player_pos_aura[0], dy = insts[i].pos_yaw[1] - u->player_pos_aura[1], dz = insts[i].pos_yaw[2] - u->player_pos_aura[2];
+            float s = insts[i].scale_mesh[0] + insts[i].scale_mesh[1] + insts[i].scale_mesh[2];
+            float c = insts[i].albedo_rough[0] + insts[i].albedo_rough[1] + insts[i].albedo_rough[2];
+            float w = c * insts[i].metal_emit_flash[1] * s * s / (4.0f + dx * dx + dy * dy + dz * dz);
+            uint32_t at = emitter_count;
+            if (emitter_count == PORA_RAY_EMITTERS) {
+                if (w <= weight[emitter_count - 1u]) continue;
+                at = emitter_count - 1u;
+            } else emitter_count++;
+            while (at > 0u && weight[at - 1u] < w) { weight[at] = weight[at - 1u]; chosen[at] = chosen[at - 1u]; at--; }
+            weight[at] = w;
+            chosen[at] = i;
+        }
+    }
+    PoraRayEmitter *e = r->emitters[ring_idx].contents;
+    for (uint32_t k = 0; k < emitter_count; k++) {
+        const PoraDrawInstance *i = &insts[chosen[k]];
+        float x = i->scale_mesh[0], y = i->scale_mesh[1], z = i->scale_mesh[2], glow = i->metal_emit_flash[1];
+        // `emitter_radius` in the shader
+        float radius = (fabsf(i->scale_mesh[3] - 40.0f) < 0.5f) ? sqrtf((x * y + y * z + z * x) * 0.5f / 3.14159265f) : (x + y + z) / 6.0f;
+        e[k] = (PoraRayEmitter){ { i->pos_yaw[0], i->pos_yaw[1], i->pos_yaw[2], radius },
+                                 { i->albedo_rough[0] * glow, i->albedo_rough[1] * glow, i->albedo_rough[2] * glow, 0.0f } };
+    }
+
+    // Two pictures are in flight. Without this the GPU sometimes traces the next one before it finishes this one, and then
+    // one picture takes twice as long and the next none.
+    if (!r->turn) r->turn = [ctx->device newEvent];
+    if (!r->turn) return false;
+    [cb encodeWaitForEvent:r->turn value:r->turns_done];
+
+    // All meshes get ready when they arrive, so no picture has to wait for one that appears later
+    const bool new_meshes = r->mesh_gen != ctx->pool_gen;
+    if (new_meshes) for (uint32_t a = 0; a < PORA_RAY_ACTORS; a++) r->actors[a] = (PoraRayActor){0};
+    r->mesh_gen = ctx->pool_gen;
+    // Trees of new meshes, and which points each character needs
+    MTLPrimitiveAccelerationStructureDescriptor *fresh[PORA_MAX_MESH_SLOTS];
+    uint32_t fresh_mesh[PORA_MAX_MESH_SLOTS], fresh_count = 0u, actor_count = 0u, renew = UINT32_MAX;
+    size_t scratch = 0u, posed_points = 0u;
+    #define SCRATCH(bytes) (scratch = (scratch + 255u) & ~(size_t)255u, scratch += (bytes), scratch - (bytes))
+    size_t fresh_at[PORA_MAX_MESH_SLOTS], actor_at[PORA_RAY_ACTORS];
+    uint32_t actor_instance[PORA_RAY_ACTORS], actor_add[PORA_RAY_ACTORS], actor_mesh[PORA_RAY_ACTORS];
+    for (uint32_t m = 0; m < mesh_count; m++) {
+        if (meshes[m].index_count < 3u) continue;
+        bool still = new_meshes;
+        for (uint32_t i = offsets[m]; i < offsets[m] + counts[m]; i++) {
+            if (!inst_is_skinned(&insts[i]) || actor_count >= PORA_RAY_ACTORS) { still = true; continue; }
+            actor_instance[actor_count] = i;
+            const uint32_t coarse = (m < ctx->ray_mesh_count && ctx->ray_meshes[m] < mesh_count) ? ctx->ray_meshes[m] : m;
+            actor_mesh[actor_count] = coarse;
+            actor_add[actor_count] = (posed_points > meshes[coarse].first_vertex) ? (uint32_t)(posed_points - meshes[coarse].first_vertex) : 0u;
+            posed_points = (size_t)actor_add[actor_count] + meshes[coarse].first_vertex + meshes[coarse].vertex_count;
+            actor_count++;
+        }
+        if (!still) continue;
+        uint64_t hash = ray_mesh_hash(vbuf, &meshes[m]);
+        if (r->trees[m] && r->tree_hash[m] == hash) continue;
+        fresh[fresh_count] = ray_tree_desc(vbuf, sizeof(PoraVertexGpu), ibuf, &meshes[m], MTLAccelerationStructureUsageNone);
+        MTLAccelerationStructureSizes s = [ctx->device accelerationStructureSizesWithDescriptor:fresh[fresh_count]];
+        r->trees[m] = [ctx->device newAccelerationStructureWithSize:s.accelerationStructureSize];
+        if (!r->trees[m]) return false;
+        r->tree_hash[m] = hash;
+        fresh_at[fresh_count] = SCRATCH(s.buildScratchBufferSize);
+        fresh_mesh[fresh_count++] = m;
+    }
+    id<MTLBuffer> posed_before = r->posed;
+    if (actor_count > 0u && !ray_buffer(ctx, &r->posed, posed_points * 32u, MTLResourceStorageModePrivate)) return false;
+    if (!r->posed && !ray_buffer(ctx, &r->posed, 32u, MTLResourceStorageModePrivate)) return false;
+    for (uint32_t a = 0; a < actor_count; a++) {
+        PoraRayActor *c = &r->actors[a];
+        uint32_t m = actor_mesh[a];
+        if (!c->tree || c->mesh != m || c->add != actor_add[a] || r->posed != posed_before) {
+            bool other = !c->tree || c->mesh != m;
+            c->desc = ray_tree_desc(r->posed, 32u, ibuf, &meshes[m], MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild);
+            ((MTLAccelerationStructureTriangleGeometryDescriptor *)c->desc.geometryDescriptors[0]).vertexBufferOffset = (NSUInteger)actor_add[a] * 32u;
+            MTLAccelerationStructureSizes s = [ctx->device accelerationStructureSizesWithDescriptor:c->desc];
+            if (other) c->tree = [ctx->device newAccelerationStructureWithSize:s.accelerationStructureSize];
+            if (!c->tree) return false;
+            c->build_scratch = s.buildScratchBufferSize;
+            c->refit_scratch = s.refitScratchBufferSize;
+            c->mesh = m;
+            c->add = actor_add[a];
+            c->age = 0u;
+        } else if (c->age >= PORA_RAY_REBUILD_EVERY && renew == UINT32_MAX) { renew = a; c->age = 0u; }
+        actor_at[a] = SCRATCH(c->age == 0u ? c->build_scratch : c->refit_scratch);
+    }
+    #undef SCRATCH
+    if (scratch > 0u && !ray_buffer(ctx, &r->scratch, scratch, MTLResourceStorageModePrivate)) return false;
+
+    // Everything that stands in the world
+    NSMutableArray<id<MTLAccelerationStructure>> *trees = [NSMutableArray arrayWithCapacity:mesh_count + actor_count];
+    MTLAccelerationStructureInstanceDescriptor *d = slot->tlas_inst_desc_buf.contents;
+    PoraRayInstance *map = r->map[ring_idx].contents;
+    uint32_t total = 0u, actor = 0u;
+    for (uint32_t m = 0; m < mesh_count; m++) {
+        if (counts[m] == 0u || meshes[m].index_count < 3u) continue;
+        uint32_t own = UINT32_MAX;
+        for (uint32_t i = offsets[m]; i < offsets[m] + counts[m]; i++) {
+            const PoraDrawInstance *inst = &insts[i];
+            PoraRayInstance at = { i, 0u, 0u, meshes[m].first_index };
+            uint32_t tree;
+            if (actor < actor_count && actor_instance[actor] == i) {
+                tree = (uint32_t)trees.count;
+                [trees addObject:r->actors[actor].tree];
+                at.add = actor_add[actor];
+                at.kind = 1u;
+                at.first_index = meshes[actor_mesh[actor]].first_index;
+                actor++;
+            } else {
+                if (own == UINT32_MAX) { own = (uint32_t)trees.count; [trees addObject:r->trees[m]]; }
+                tree = own;
+            }
+            PoraTurn turn = pora_turn(inst->pos_yaw[3], inst->metal_emit_flash[3]);
+            float sx = inst->scale_mesh[0], sy = inst->scale_mesh[1], sz = inst->scale_mesh[2];
+            MTLAccelerationStructureInstanceDescriptor v;
+            memset(&v, 0, sizeof(v));
+            v.transformationMatrix.columns[0] = MTLPackedFloat3Make(sx * turn.x[0], sx * turn.x[1], sx * turn.x[2]);
+            v.transformationMatrix.columns[1] = MTLPackedFloat3Make(sy * turn.y[0], sy * turn.y[1], sy * turn.y[2]);
+            v.transformationMatrix.columns[2] = MTLPackedFloat3Make(sz * turn.z[0], sz * turn.z[1], sz * turn.z[2]);
+            v.transformationMatrix.columns[3] = MTLPackedFloat3Make(inst->pos_yaw[0], inst->pos_yaw[1], inst->pos_yaw[2]);
+            v.options = MTLAccelerationStructureInstanceOptionOpaque;
+            // `SOLID` in the shader is 1: what shines by itself stops no light
+            v.mask = ray_shines(inst) ? 2u : 1u;
+            v.accelerationStructureIndex = tree;
+            d[total] = v;
+            map[total++] = at;
+        }
+    }
+    // The instances keep their order, so the number of an instance is also its place in `map`
+    for (uint32_t k = 0; k < emitter_count; k++) if (chosen[k] < total && map[chosen[k]].instance == chosen[k]) map[chosen[k]].kind |= 2u;
+
+    if (!r->noise) {
+        MTLTextureDescriptor *nd = [[MTLTextureDescriptor alloc] init];
+        nd.textureType = MTLTextureType3D;
+        nd.pixelFormat = MTLPixelFormatRGBA8Snorm;
+        nd.width = nd.height = nd.depth = PORA_RAY_NOISE;
+        nd.storageMode = MTLStorageModePrivate;
+        nd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        r->noise = [ctx->device newTextureWithDescriptor:nd];
+        if (!r->noise) return false;
+        id<MTLComputeCommandEncoder> bake = [cb computeCommandEncoder];
+        [bake setComputePipelineState:r->noise_pso];
+        [bake setTexture:r->noise atIndex:5];
+        [bake dispatchThreadgroups:MTLSizeMake(PORA_RAY_NOISE / 4u, PORA_RAY_NOISE / 4u, PORA_RAY_NOISE / 4u) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+        [bake endEncoding];
+    }
+    MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+    attach_compute_ts(ctx, cpd, slot, 16, MTLCounterDontSample);
+    // Each character has points of its own
+    cpd.dispatchType = MTLDispatchTypeConcurrent;
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cpd];
+    [ce setComputePipelineState:r->pose_pso];
+    [ce setBuffer:vbuf offset:0 atIndex:4];
+    [ce setBuffer:skin_w offset:0 atIndex:11];
+    [ce setBuffer:bones offset:0 atIndex:12];
+    [ce setBuffer:r->posed offset:0 atIndex:14];
+    for (uint32_t a = 0; a < actor_count; a++) {
+        uint32_t m = actor_mesh[a], bits = (uint32_t)llroundf(insts[actor_instance[a]].metal_emit_flash[3]);
+        // `unpack_instance_skin_base` in `pora_common.slang`
+        uint32_t job[4] = { meshes[m].first_vertex, meshes[m].vertex_count, ((bits >> 12u) & 0xFFFu) - 1u, actor_add[a] };
+        [ce setBytes:job length:sizeof(job) atIndex:15];
+        [ce dispatchThreadgroups:MTLSizeMake((job[1] + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    [ce endEncoding];
+
+    id<MTLAccelerationStructureCommandEncoder> ae = [cb accelerationStructureCommandEncoder];
+    for (uint32_t i = 0; i < fresh_count; i++) [ae buildAccelerationStructure:r->trees[fresh_mesh[i]] descriptor:fresh[i] scratchBuffer:r->scratch scratchBufferOffset:fresh_at[i]];
+    for (uint32_t a = 0; a < actor_count; a++) {
+        PoraRayActor *c = &r->actors[a];
+        if (c->age == 0u) [ae buildAccelerationStructure:c->tree descriptor:c->desc scratchBuffer:r->scratch scratchBufferOffset:actor_at[a]];
+        else [ae refitAccelerationStructure:c->tree descriptor:c->desc destination:c->tree scratchBuffer:r->scratch scratchBufferOffset:actor_at[a]];
+        // Not all of them get a new tree in the same picture
+        c->age = (c->age == 0u) ? 1u + a % PORA_RAY_REBUILD_EVERY : c->age + 1u;
+    }
+    [ae endEncoding];
+    MTLInstanceAccelerationStructureDescriptor *wd = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    wd.instanceCount = total;
+    wd.instanceDescriptorBuffer = slot->tlas_inst_desc_buf;
+    wd.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+    wd.instancedAccelerationStructures = trees;
+    wd.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    ae = [cb accelerationStructureCommandEncoder];
+    [ae buildAccelerationStructure:slot->tlas descriptor:wd scratchBuffer:slot->tlas_scratch_buf scratchBufferOffset:0];
+    [ae endEncoding];
+
+    PoraRayTargets *t = &ts->rays;
+    if (!t->raw[0]) {
+        MTLTextureDescriptor *half = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+            width:((uint32_t)u->viewport_counts[0] + 1u) / 2u height:((uint32_t)u->viewport_counts[1] + 1u) / 2u mipmapped:NO];
+        half.storageMode = MTLStorageModePrivate;
+        half.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        for (uint32_t i = 0; i < 5u; i++) {
+            t->raw[i] = [ctx->device newTextureWithDescriptor:half];
+            for (uint32_t k = 0; k < 2u; k++) {
+                t->old[k][i] = [ctx->device newTextureWithDescriptor:half];
+                if (i < 4u) t->smooth[k][i] = [ctx->device newTextureWithDescriptor:half];
+                if (!t->raw[i] || !t->old[k][i] || (i < 4u && !t->smooth[k][i])) return false;
+            }
+        }
+    }
+    const bool first = !t->ready, first_probes = first && !r->going_on;
+    cpd = [MTLComputePassDescriptor computePassDescriptor];
+    attach_compute_ts(ctx, cpd, slot, MTLCounterDontSample, 17);
+    // Programs that do not need each other run side by side; `STEP` waits for the ones before it
+    cpd.dispatchType = MTLDispatchTypeConcurrent;
+    #define STEP() [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]
+    ce = [cb computeCommandEncoderWithDescriptor:cpd];
+    __unsafe_unretained id<MTLResource> used[PORA_MAX_MESH_SLOTS + PORA_RAY_ACTORS];
+    for (NSUInteger i = 0; i < trees.count; i++) used[i] = trees[i];
+    if (trees.count > 0u) [ce useResources:used count:trees.count usage:MTLResourceUsageRead];
+    [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+    [ce setBuffer:slot->instance_buf offset:0 atIndex:1];
+    [ce setBuffer:slot->light_buf offset:0 atIndex:2];
+    [ce setAccelerationStructure:slot->tlas atBufferIndex:3];
+    [ce setBuffer:vbuf offset:0 atIndex:4];
+    [ce setBuffer:ibuf offset:0 atIndex:5];
+    [ce setBuffer:r->posed offset:0 atIndex:6];
+    [ce setBuffer:r->map[ring_idx] offset:0 atIndex:7];
+    [ce setBuffer:r->emitters[ring_idx] offset:0 atIndex:8];
+    [ce setTexture:r->noise atIndex:35];
+    [ce setSamplerState:r->noise_sampler atIndex:5];
+    PoraRayParams par = { { 0u, 0u, emitter_count, 0u }, { { 0 } } };
+    const int32_t half_size[3] = { 16, 4, 16 };
+    const float probe_m[2] = { 0.8f, 2.0f }; // `PROBE_M` in the shader
+    for (uint32_t g = 0; g < 2u; g++)
+        for (uint32_t i = 0; i < 3u; i++) par.corner[g][i] = (int32_t)floorf(u->player_pos_aura[i] / probe_m[g]) - half_size[i];
+
+    // Light that has bounced more than once
+    for (uint32_t k = 0; k < (first_probes ? PORA_RAY_FIRST_PROBES : 1u); k++) {
+        // The first round of the first picture knows no probes; every further one adds a bounce
+        par.turn[1] = first_probes ? 1u : 0u;
+        par.turn[3] = first_probes ? PORA_RAY_RENEWALS : r->probe_turn++ % PORA_RAY_RENEWALS;
+        if (k == 0u && first_probes) par.turn[1] = 2u;
+        [ce setComputePipelineState:r->probe_pso];
+        [ce setBytes:&par length:sizeof(par) atIndex:13];
+        [ce setBuffer:r->probes[r->probe_side] offset:0 atIndex:9];
+        [ce setBuffer:r->probes[1u - r->probe_side] offset:0 atIndex:10];
+        [ce dispatchThreadgroups:MTLSizeMake(PORA_RAY_PROBES / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+        r->probe_side = 1u - r->probe_side;
+        if (first_probes) STEP();
+    }
+    // A running game reads the probes of the picture before while the new ones are worked out
+    [ce setBuffer:r->probes[first_probes ? r->probe_side : 1u - r->probe_side] offset:0 atIndex:9];
+
+    MTLSize groups = MTLSizeMake((t->raw[0].width + 7u) / 8u, (t->raw[0].height + 7u) / 8u, 1), eight = MTLSizeMake(8, 8, 1);
+    for (uint32_t k = 0; k < (!first ? 1u : first_probes ? PORA_RAY_FIRST_ROUNDS : PORA_RAY_RESIZE_ROUNDS); k++) {
+        par.turn[0] = t->count++;
+        par.turn[1] = first ? 1u + (k > 0u ? 1u : 0u) : 0u;
+        [ce setBytes:&par length:sizeof(par) atIndex:13];
+        for (uint32_t i = 0; i < 5u; i++) [ce setTexture:t->raw[i] atIndex:i];
+        // Light from all sides and mirrored light take turns: half of the texels each, so half as wide
+        MTLSize half = first ? groups : MTLSizeMake((groups.width + 1u) / 2u, groups.height, 1);
+        [ce setComputePipelineState:r->trace_pso];
+        [ce dispatchThreadgroups:groups threadsPerThreadgroup:eight];
+        [ce setComputePipelineState:r->around_pso];
+        [ce dispatchThreadgroups:half threadsPerThreadgroup:eight];
+        [ce setComputePipelineState:r->mirror_pso];
+        [ce dispatchThreadgroups:half threadsPerThreadgroup:eight];
+        STEP();
+        [ce setComputePipelineState:r->remember_pso];
+        for (uint32_t i = 0; i < 5u; i++) {
+            [ce setTexture:t->old[1u - t->side][i] atIndex:i];
+            [ce setTexture:t->raw[i] atIndex:25u + i];
+            [ce setTexture:t->old[t->side][i] atIndex:30u + i];
+        }
+        [ce dispatchThreadgroups:groups threadsPerThreadgroup:eight];
+        STEP();
+        t->side = 1u - t->side;
+    }
+    // Bounced light goes to and fro between the two and ends in the second; the first keeps the rest
+    [ce setComputePipelineState:r->smooth_pso];
+    for (uint32_t k = 0; k < PORA_RAY_SMOOTH_STEPS; k++) {
+        uint32_t gap[4] = { 1u << k, 0u, 0u, 0u };
+        [ce setBytes:gap length:sizeof(gap) atIndex:15];
+        for (uint32_t i = 0; i < 4u; i++) [ce setTexture:t->smooth[(i == 0u) ? k % 2u : 0u][i] atIndex:i];
+        for (uint32_t i = 0; i < 5u; i++) [ce setTexture:(k == 0u || i == 4u) ? t->old[t->side][i] : t->smooth[(i == 0u) ? 1u - k % 2u : 0u][i] atIndex:25u + i];
+        [ce dispatchThreadgroups:groups threadsPerThreadgroup:eight];
+        STEP();
+    }
+    #undef STEP
+    [ce endEncoding];
+    t->ready = true;
+    t->collected = first;
+    slot->rt_pass_sampled = true;
+    slot->sampled_pass_mask |= (1u << 8u);
+    *out_trees = (uint32_t)trees.count;
+    *out_instances = total;
+    return true;
+}
+
+#include "pora_denoise.h"
+
+// Which mesh rays meet where a character is drawn with mesh `i`: a simpler one with the same bones
+int32_t pora_metal_upload_ray_meshes(const uint32_t *meshes, size_t count) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx) return -99;
+        if (count > PORA_MAX_MESH_SLOTS || (count > 0u && !meshes)) return -2;
+        if (count > 0u) memcpy(ctx->ray_meshes, meshes, count * sizeof(uint32_t));
+        ctx->ray_mesh_count = (uint32_t)count;
+        return 0;
+    }
+}
+
+// Hands the noise of traced light to MetalFX instead of `remember_cs` and four samples a pixel. 0 where there is none.
+int32_t pora_metal_use_metalfx(void) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        if (!ctx || !small_can(ctx)) return 0;
+        ctx->rays.want_small = true;
+        return 1;
+    }
+}
+
+int32_t pora_metal_can_trace(void) {
+    @autoreleasepool {
+        PoraMetalCtx *ctx = get_ctx();
+        return (ctx && ctx->rays.trace_pso) ? 1 : 0;
+    }
 }
 
 static int encode_wave5_frame(
@@ -1858,6 +2283,12 @@ static int encode_wave5_frame(
     const bool small_shadows = is_esports && !is_smooth;
     // Rich lighting of new games: lamp shadows, dark corners and shine
     const bool is_rich = is_smooth && (z_int & 16u) != 0u;
+    // New games ask for rays only where `pora_metal_can_trace` says yes
+    const bool is_traced = is_rich && rt_policy != PORA_RT_POLICY_OFF;
+    if (is_traced && !ctx->rays.trace_pso) {
+        pora_gpu_error_set("this GPU has no ray tracing hardware");
+        return -8;
+    }
     if (rt_policy == PORA_RT_POLICY_AUTO && !is_esports) {
         const char *env_pol = getenv("PORA_RT_POLICY");
         if (env_pol && env_pol[0] != '\0') {
@@ -2000,6 +2431,7 @@ static int encode_wave5_frame(
     if (ctx->svt_uploaded) active_flags |= PORA_FLAG_SVT_ATLAS;
     if (!is_esports && ctx->svt_normal_uploaded) active_flags |= PORA_FLAG_SVT_NORMAL;
     if (rt_mode != PORA_RT_MODE_OFF) active_flags |= PORA_FLAG_RT_SHADOWS_REFL;
+    if (is_traced) rt_mode = PORA_RT_MODE_HW_METAL;
     if (rt_mode == PORA_RT_MODE_HW_METAL) active_flags |= PORA_FLAG_HW_RT_ACTIVE;
     if (use_nanite) {
         active_flags |= PORA_FLAG_NANITE_VISBUF;
@@ -2009,8 +2441,22 @@ static int encode_wave5_frame(
     if (use_nb_svt) active_flags |= PORA_FLAG_NB_SVT;
 
     u_gpu.svt_params[3] = (float)active_flags;
-    u_gpu.viewport_counts[0] = (float)ts->width;
-    u_gpu.viewport_counts[1] = (float)ts->height;
+    // The denoiser wants the camera in a place, not from everywhere at once like a flat game
+    const bool is_small = is_traced && fabsf(u_gpu.vp_col0[3]) + fabsf(u_gpu.vp_col1[3]) + fabsf(u_gpu.vp_col2[3]) > 0.5f && ctx->rays.want_small;
+    if (is_small && !small_ready(ctx, ts)) {
+        pora_gpu_error_set("MetalFX has no denoiser for a picture of %ux%u", ts->width, ts->height);
+        return -8;
+    }
+    const bool first_small = is_small && !ts->rays.ready;
+    float shake[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    u_gpu.viewport_counts[0] = (float)(is_small ? ts->small.w : ts->width);
+    u_gpu.viewport_counts[1] = (float)(is_small ? ts->small.h : ts->height);
+    if (first_small) {
+        u_gpu.prev_vp_col0 = u_gpu.vp_col0;
+        u_gpu.prev_vp_col1 = u_gpu.vp_col1;
+        u_gpu.prev_vp_col2 = u_gpu.vp_col2;
+        u_gpu.prev_vp_col3 = u_gpu.vp_col3;
+    }
     if (small_shadows) u_gpu.gi_vsm_params[0] = (float)PORA_VSM_ESPORTS_DIM;
     u_gpu.reserved0[3] = (float)((mesh_count & 0xFFu) | ((eff_sdf_cnt & 0xFFu) << 8u) | ((refl_q_in & 0xFFu) << 16u));
     if (out_active_flags) *out_active_flags = active_flags;
@@ -2025,6 +2471,20 @@ static int encode_wave5_frame(
     ctx->last_rt_blas_count = active_blas_count;
     ctx->last_rt_tlas_instances = active_tlas_instances;
     memcpy(slot->uniform_buf.contents, &u_gpu, sizeof(PoraFrameUniforms));
+    // What happens to the full picture: shine over edges, tone mapping, panels and text
+    id<MTLBuffer> full_uniforms = slot->uniform_buf;
+    if (is_small) {
+        if (!ray_buffer(ctx, &ctx->rays.full_uniforms[ring_idx], sizeof(PoraFrameUniforms), MTLResourceStorageModeShared)
+            || !small_motion(ctx, ring_idx, instances, (uint32_t)clamped_insts, mesh_count, offsets, first_small)) {
+            pora_gpu_error_set("the GPU has no memory for the denoiser");
+            return -8;
+        }
+        full_uniforms = ctx->rays.full_uniforms[ring_idx];
+        PoraFrameUniforms full = u_gpu;
+        full.viewport_counts[0] = (float)ts->width;
+        full.viewport_counts[1] = (float)ts->height;
+        memcpy(full_uniforms.contents, &full, sizeof(full));
+    }
 
     // 3. Copy PointLights & Particle Emitters directly into FrameRing buffers
     size_t clamped_lights = (lights && light_count > 0u)
@@ -2037,6 +2497,16 @@ static int encode_wave5_frame(
     if (ctx->emitter_count > 0u) {
         memcpy(slot->emitter_buf.contents, ctx->emitters, (size_t)ctx->emitter_count * sizeof(PoraParticleEmitterGpu));
     }
+
+    if (is_traced) {
+        if (!encode_rays(ctx, cb, ts, slot, ring_idx, &u_gpu, mesh_descs, mesh_count, counts, offsets, active_vbuf, active_ibuf, skin_w_buf, bone_p_buf,
+                         &active_blas_count, &active_tlas_instances)) {
+            pora_gpu_error_set("the GPU has no memory for ray tracing");
+            return -8;
+        }
+        ctx->last_rt_blas_count = slot->last_rt_blas_count = active_blas_count;
+        ctx->last_rt_tlas_instances = slot->last_rt_tlas_instances = active_tlas_instances;
+    } else ts->rays.ready = false;
 
     PoraMeshBucketInfo *buckets = (PoraMeshBucketInfo *)slot->bucket_info_buf.contents;
     for (uint32_t m = 0; m < mesh_count; m++) {
@@ -2401,7 +2871,7 @@ static int encode_wave5_frame(
     // PASS 1: Static-vs-Dynamic Cached VSM (2048x2048 UltraAAA; lean 1024x1024 static+hero/brute in CompetitiveEsports!)
     // =========================================================================
     id<MTLTexture> active_vsm_tex = small_shadows ? ctx->vsm_esports_depth_tex : ctx->vsm_depth_tex;
-    if (is_rich) {
+    if (is_rich && !is_traced) {
         if (!ctx->rich_shadow_tex) {
             MTLTextureDescriptor *rs = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                 width:PORA_VSM_DIM height:PORA_VSM_DIM + PORA_LAMP_ROWS * PORA_LAMP_TILE_PX mipmapped:NO];
@@ -2409,7 +2879,7 @@ static int encode_wave5_frame(
             rs.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             ctx->rich_shadow_tex = [ctx->device newTextureWithDescriptor:rs];
             if (!ctx->rich_shadow_tex) return -8;
-            ctx->bounce_buf = [ctx->device newBufferWithLength:PORA_LAMP_TILES * 16u * 48u options:MTLResourceStorageModePrivate];
+            ctx->bounce_buf = [ctx->device newBufferWithLength:PORA_BOUNCE_TILES * 16u * 48u options:MTLResourceStorageModePrivate];
             if (!ctx->bounce_buf) return -8;
         }
         active_vsm_tex = ctx->rich_shadow_tex;
@@ -2447,7 +2917,8 @@ static int encode_wave5_frame(
         }
         [enc endEncoding];
     }
-    {
+    // Rays need no shadow pictures
+    if (!is_traced) {
         id<MTLTexture> vsm_static_tex = small_shadows ? ctx->vsm_esports_static_tex : ctx->vsm_static_depth_tex;
         uint32_t vsm_dim = small_shadows ? PORA_VSM_ESPORTS_DIM : PORA_VSM_DIM;
         bool static_dirty = small_shadows
@@ -2669,6 +3140,8 @@ static int encode_wave5_frame(
             [ce dispatchThreadgroups:MTLSizeMake(fb_x, fb_y, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce endEncoding];
         }
+    } else if (is_traced) {
+        // Rays need no depth of the picture, and the picture hands its own to the effects
     } else if (!is_esports || is_rich) {
         slot->sampled_pass_mask |= (1u << 2u);
         MTLRenderPassDescriptor *dp_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -2723,7 +3196,7 @@ static int encode_wave5_frame(
             [ce setBuffer:slot->light_buf offset:0 atIndex:2];
             [ce setTexture:active_vsm_tex atIndex:6];
             [ce setBuffer:ctx->bounce_buf offset:0 atIndex:7];
-            [ce dispatchThreadgroups:MTLSizeMake(1, PORA_LAMP_TILES, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+            [ce dispatchThreadgroups:MTLSizeMake(1, PORA_BOUNCE_TILES, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
             for (uint32_t k = 0; k < 2u; k++) {
                 [ce setComputePipelineState:(k == 0u ? ctx->occlusion_pso : ctx->occlusion_blur_pso)];
                 [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
@@ -2839,7 +3312,7 @@ static int encode_wave5_frame(
     // =========================================================================
     // PASS 4B: Wave 6 Hardware Metal RT BLAS/TLAS `intersection_query` OR Deterministic SW SDF RT
     // =========================================================================
-    if (rt_mode == PORA_RT_MODE_HW_METAL && active_tlas_instances > 0u) {
+    if (rt_mode == PORA_RT_MODE_HW_METAL && active_tlas_instances > 0u && !is_traced) {
         slot->rt_pass_sampled = true;
         slot->sampled_pass_mask |= (1u << 8u);
         float inv_vp_cols[16];
@@ -2892,7 +3365,7 @@ static int encode_wave5_frame(
     // =========================================================================
     // PASS N2 (Wave 8 Deferred VisBuffer + 8:1 NB-SVT + Motion) OR PASS 5 (Legacy Forward PBR)
     // =========================================================================
-    id<MTLTexture> rt_bind_tex = (rt_mode != PORA_RT_MODE_OFF) ? ts->rt_shadow_refl_tex : ctx->fallback_rt_tex;
+    id<MTLTexture> rt_bind_tex = is_traced ? ts->rays.smooth[0][3] : (rt_mode != PORA_RT_MODE_OFF) ? ts->rt_shadow_refl_tex : ctx->fallback_rt_tex;
     if (use_nanite) {
         slot->sampled_pass_mask |= (1u << 5u);
         MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
@@ -2960,10 +3433,50 @@ static int encode_wave5_frame(
             hdr_rpd.depthAttachment.loadAction = MTLLoadActionClear;
             hdr_rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
             hdr_rpd.depthAttachment.clearDepth = 1.0;
+            if (is_traced) {
+                hdr_rpd.depthAttachment.resolveTexture = ts->scene_depth_tex;
+                hdr_rpd.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+            }
+        }
+        const uint32_t rounds = first_small ? PORA_SMALL_FIRST : 1u;
+        bool forget = first_small;
+        if (is_small) {
+            hdr_rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            for (uint32_t i = 0; i < PORA_SMALL_PICTURES; i++) {
+                hdr_rpd.colorAttachments[i].texture = ts->small.pic[i];
+                hdr_rpd.colorAttachments[i].loadAction = MTLLoadActionDontCare; // the sky fills what nothing covers
+                hdr_rpd.colorAttachments[i].storeAction = MTLStoreActionStore;
+            }
+            hdr_rpd.depthAttachment.texture = ts->small.depth;
+            hdr_rpd.depthAttachment.loadAction = MTLLoadActionClear;
+            hdr_rpd.depthAttachment.storeAction = MTLStoreActionStore;
+            hdr_rpd.depthAttachment.clearDepth = 1.0;
+            // After a jump of the camera nothing that was seen helps
+            simd_float3 ahead = simd_normalize((simd_float3){ u_gpu.vp_col0[3], u_gpu.vp_col1[3], u_gpu.vp_col2[3] });
+            float moved = 0.0f, turned = 0.0f;
+            for (uint32_t i = 0; i < 3u; i++) {
+                float d = u_gpu.camera_pos_time[i] - ts->small.eye[i];
+                moved += d * d;
+                turned += ahead[i] * ts->small.ahead[i];
+                ts->small.eye[i] = u_gpu.camera_pos_time[i];
+                ts->small.ahead[i] = ahead[i];
+            }
+            forget = forget || moved > 9.0f || turned < 0.8f;
         }
         attach_render_frag_ts(ctx, hdr_rpd, slot, 10, 11);
 
+        for (uint32_t round = 0u; round < rounds; round++) {
+        if (is_small) {
+            uint32_t step = ts->small.count++ % PORA_SMALL_STEPS + 1u;
+            shake[0] = small_step(step, 2u);
+            shake[1] = small_step(step, 3u);
+        }
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:hdr_rpd];
+        if (is_small) {
+            [enc setVertexBytes:shake length:sizeof(shake) atIndex:15];
+            [enc setFragmentBytes:shake length:sizeof(shake) atIndex:15];
+            [enc setVertexBuffer:ctx->rays.old_bones[ring_idx] offset:0 atIndex:14];
+        }
 
         [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
         [enc setVertexBuffer:slot->instance_buf offset:0 atIndex:1];
@@ -2992,11 +3505,19 @@ static int encode_wave5_frame(
         [enc setFragmentTexture:ctx->svt_indirection_tex atIndex:7];
         [enc setFragmentTexture:ctx->svt_normal_tex atIndex:9];
         [enc setFragmentTexture:rt_bind_tex atIndex:10];
+        if (is_traced) {
+            // New games have no texture atlas; `surroundings_open` reads what the rays found in its places
+            [enc setFragmentTexture:ts->rays.smooth[1][0] atIndex:5];
+            [enc setFragmentTexture:ts->rays.smooth[0][1] atIndex:7];
+            [enc setFragmentTexture:ts->rays.smooth[0][2] atIndex:9];
+            [enc setFragmentTexture:ctx->rays.noise atIndex:35];
+            [enc setFragmentSamplerState:ctx->rays.noise_sampler atIndex:5];
+        }
 
-        id<MTLRenderPipelineState> sky_pso_cur = is_rich ? ctx->sky_hdr_pso : is_smooth ? ctx->sky_smooth_pso[is_bgra ? 1 : 0] : is_esports
+        id<MTLRenderPipelineState> sky_pso_cur = is_small ? ctx->rays.small_sky_pso : is_rich ? ctx->sky_hdr_pso : is_smooth ? ctx->sky_smooth_pso[is_bgra ? 1 : 0] : is_esports
             ? (is_bgra ? ctx->sky_esports_bgra_pso : ctx->sky_esports_rgba_pso)
             : ctx->sky_hdr_pso;
-        id<MTLRenderPipelineState> mesh_pso_cur = is_rich ? ctx->mesh_rich_pso : is_smooth ? ctx->mesh_smooth_pso[is_bgra ? 1 : 0] : is_esports
+        id<MTLRenderPipelineState> mesh_pso_cur = is_small ? ctx->rays.small_pso : is_traced ? ctx->rays.seen_pso : is_rich ? ctx->mesh_rich_pso : is_smooth ? ctx->mesh_smooth_pso[is_bgra ? 1 : 0] : is_esports
             ? (is_bgra ? ctx->mesh_esports_bgra_pso : ctx->mesh_esports_rgba_pso)
             : ctx->mesh_hdr_pso;
 
@@ -3020,6 +3541,7 @@ static int encode_wave5_frame(
                 bool is_terrain = (m <= 3u);
                 if ((pass_ord == 0u && is_terrain) || (pass_ord == 1u && !is_terrain)) continue;
                 [enc setVertexBuffer:slot->instance_buf offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:1];
+                if (is_small) [enc setVertexBuffer:ctx->rays.old_instances[ring_idx] offset:(NSUInteger)offsets[m] * sizeof(PoraDrawInstance) atIndex:13];
                 // Use GPU-built per-mesh LOD 0 indirect args (matching Vulkan/DX12/WebGPU) for bit-exact cross-backend geometry!
                 [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                  indexType:MTLIndexTypeUInt32
@@ -3037,6 +3559,10 @@ static int encode_wave5_frame(
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [enc endEncoding];
+        if (!is_small) break;
+        small_encode(cb, ts, &u_gpu, shake, cur_hdr_tex, forget);
+        forget = false;
+        }
     }
 
     // =========================================================================
@@ -3129,7 +3655,8 @@ static int encode_wave5_frame(
     // PASS 6: Half-Res Hi-Z SSR + 5-Mip Dual-Kawase Bloom (Skipped in CompetitiveEsports!) + AgX + RCAS
     // =========================================================================
     // The effects of rich lighting go into the bright picture, so flames shine over their edges
-    if (is_rich && !draw_flat_quads(ctx, cb, slot, cur_hdr_tex, ctx->flat_hdr_pso, active_depth_tex, 0u, ctx->flat_effect_count)) return -8;
+    if (is_small) active_depth_tex = ts->small.depth;
+    if (is_rich && !draw_flat_quads(ctx, cb, slot, cur_hdr_tex, is_traced ? ctx->rays.effects_pso : ctx->flat_hdr_pso, active_depth_tex, 0u, ctx->flat_effect_count, full_uniforms, shake)) return -8;
     const bool run_post_compute = ((!is_esports || is_rich) && diag_mode <= 0.5f);
     if (run_post_compute) {
         MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
@@ -3153,7 +3680,7 @@ static int encode_wave5_frame(
 
         // 6A: 5-Mip Dual-Kawase Downsample (Karis firefly filter on Mip 0)
         [ce setComputePipelineState:ctx->bloom_down_pso];
-        [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [ce setBuffer:full_uniforms offset:0 atIndex:0];
         [ce setTexture:active_depth_tex atIndex:2];
         [ce setTexture:ctx->fallback_black_tex atIndex:3];
         [ce setSamplerState:ctx->linear_clamp_sampler atIndex:4];
@@ -3170,7 +3697,7 @@ static int encode_wave5_frame(
 
         // 6B: 4-Step Dual-Kawase Tent Upsample Chain
         [ce setComputePipelineState:ctx->bloom_up_pso];
-        [ce setBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [ce setBuffer:full_uniforms offset:0 atIndex:0];
         [ce setTexture:active_depth_tex atIndex:2];
         [ce setSamplerState:ctx->linear_clamp_sampler atIndex:4];
         [ce setTexture:ctx->vsm_depth_tex atIndex:5];
@@ -3203,7 +3730,7 @@ static int encode_wave5_frame(
         id<MTLTexture> bloom_bind = run_post_compute ? ts->bloom_up[0] : ctx->fallback_black_tex;
         id<MTLTexture> post_hdr_src = (use_nanite && is_esports) ? ts->nanite_hdr_raw_tex : cur_hdr_tex;
 
-        [enc setVertexBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [enc setVertexBuffer:full_uniforms offset:0 atIndex:0];
         [enc setVertexTexture:ts->bloom_down[PORA_BLOOM_MIPS - 1u] atIndex:0];
         [enc setVertexTexture:post_hdr_src atIndex:1];
         [enc setVertexTexture:active_depth_tex atIndex:2];
@@ -3212,7 +3739,7 @@ static int encode_wave5_frame(
         [enc setVertexTexture:ctx->vsm_depth_tex atIndex:5];
         [enc setVertexTexture:ssr_bind atIndex:7];
 
-        [enc setFragmentBuffer:slot->uniform_buf offset:0 atIndex:0];
+        [enc setFragmentBuffer:full_uniforms offset:0 atIndex:0];
         [enc setFragmentTexture:ts->bloom_down[PORA_BLOOM_MIPS - 1u] atIndex:0];
         [enc setFragmentTexture:post_hdr_src atIndex:1];
         [enc setFragmentTexture:active_depth_tex atIndex:2];
@@ -3226,8 +3753,9 @@ static int encode_wave5_frame(
 
     // 7: Sprites, panels and text; without rich lighting also the effects
     size_t effects_done = is_rich ? ctx->flat_effect_count : 0u;
-    if (!draw_flat_quads(ctx, cb, slot, final_out_tex, is_bgra ? ctx->flat_bgra_pso : ctx->flat_rgba_pso, active_depth_tex, effects_done, ctx->flat_quad_count)) return -8;
+    if (!draw_flat_quads(ctx, cb, slot, final_out_tex, is_bgra ? ctx->flat_bgra_pso : ctx->flat_rgba_pso, active_depth_tex, effects_done, ctx->flat_quad_count, full_uniforms, NULL)) return -8;
 
+    if (is_traced) [cb encodeSignalEvent:ctx->rays.turn value:++ctx->rays.turns_done];
     ts->hdr_slot = 1u - ts->hdr_slot;
     ts->has_prev_frame = true;
     ctx->frame_seq++;
@@ -3982,7 +4510,10 @@ int32_t pora_metal_render_png(
     CFTimeInterval gpu_busy_until; // touched only by completion handlers, which run one at a time in commit order
     bool present;
     bool paced;
+    bool traced; // showed a ray traced picture before
     id<MTLTexture> unshown; // the frame's target when it is not presented
+    // Its size: exactly what was asked for. A shown window has more pixels on a Retina screen and ends at its edges.
+    uint32_t unshown_w, unshown_h;
 }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
@@ -4029,6 +4560,9 @@ uint64_t pora_metal_win_open(uint32_t width, uint32_t height, const char *title,
         atomic_init(&box->last_gpu_us, 0ull);
         box->gpu_busy_until = 0.0;
         box->present = present != 0u;
+        box->unshown_w = (uint32_t)w;
+        box->unshown_h = (uint32_t)h;
+        if (!box->present) layer.drawableSize = CGSizeMake(w, h);
         box->paced = present == 2u; // `FrameOutput` in metal.blood
         [win setDelegate:box];
         [win setContentView:view];
@@ -4174,8 +4708,8 @@ int32_t pora_metal_win_poll(uint64_t win_handle, PoraWindowInput *out_input) {
         if (box->keys[49] || box->keys[5]) btns |= 128u;
 
         CGFloat scale = box.window.backingScaleFactor > 0.0 ? box.window.backingScaleFactor : 1.0;
-        uint32_t dw = (uint32_t)fmax(1.0, round(bounds.size.width * scale));
-        uint32_t dh = (uint32_t)fmax(1.0, round(bounds.size.height * scale));
+        uint32_t dw = box->present ? (uint32_t)fmax(1.0, round(bounds.size.width * scale)) : box->unshown_w;
+        uint32_t dh = box->present ? (uint32_t)fmax(1.0, round(bounds.size.height * scale)) : box->unshown_h;
         CAMetalLayer *layer = box.view.metalLayer;
         if (layer && ((uint32_t)layer.drawableSize.width != dw || (uint32_t)layer.drawableSize.height != dh)) {
             layer.contentsScale = scale;
@@ -4281,10 +4815,12 @@ int32_t pora_metal_win_present(
 
         uint32_t active_flags = 0u;
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        ctx->rays.going_on = box->traced;
         int enc_rc = encode_wave5_frame(
             ctx, cb, &box->targets, target, true, ring_idx,
             uniforms, instances, instance_count, lights, light_count, &active_flags
         );
+        ctx->rays.going_on = false;
         if (enc_rc != 0) {
             dispatch_semaphore_signal(box->in_flight_sem);
             return enc_rc;
@@ -4305,6 +4841,12 @@ int32_t pora_metal_win_present(
 
         if (box->present) [cb presentDrawable:drawable];
         [cb commit];
+        // Traced light collects for a while before its first picture; the pictures after it must not wait for that
+        if (box->targets.rays.collected) {
+            [cb waitUntilCompleted];
+            box->targets.rays.collected = false;
+            box->traced = true;
+        }
 
         uint64_t cpu_us = now_us() - t_cpu_start;
         uint32_t pso_c = 0u;
@@ -4382,6 +4924,8 @@ void pora_metal_win_close(uint64_t win_handle) {
             if (m < PORA_BLOOM_MIPS - 1u) box->targets.bloom_up[m] = nil;
         }
         box->targets.png_out_tex = nil;
+        box->targets.rays = (PoraRayTargets){0};
+        box->targets.small = (PoraSmall){0};
         box.window = nil;
         box.view = nil;
     }

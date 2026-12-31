@@ -34,8 +34,7 @@ bool ends_on_pixels(FlatQuadGpu q) { return q.turn_round.y == 0.0 && q.turn_roun
 
 float far_of(float depth) { return view_distance(u.vp_col0, u.vp_col1, u.vp_col2, u.vp_col3, depth); }
 
-[shader("vertex")]
-FlatOut flat_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+FlatOut flat_point(uint vid, uint iid) {
     FlatQuadGpu q = quads[iid];
     if ((q.art.w & 2u) != 0u) {
         FlatOut e;
@@ -67,12 +66,27 @@ FlatOut flat_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     return o;
 }
 
+[shader("vertex")]
+FlatOut flat_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID) { return flat_point(vid, iid); }
+
 float4 art_pixel(uint4 art, int2 at) {
     int2 p = clamp(at, int2(0, 0), int2(art.yz) - 1);
     uint c = art_pixels[art.x + (uint)p.y * art.y + (uint)p.x];
     float4 v = float4(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u), float(c >> 24u)) / 255.0;
     return float4(v.rgb * v.a, v.a);
 }
+
+// The denoiser enlarges a smaller picture, whose depth is as small and shifted by a step (`flat_traced.slang`)
+#ifdef PORA_SMALL_DEPTH
+int2 depth_texel(float2 at) {
+    uint w, h;
+    scene_depth.GetDimensions(w, h);
+    float2 size = float2((float)w, (float)h);
+    return int2(clamp(at * size / u.viewport_counts.xy + now.shake.xy, float2(0.0, 0.0), size - 1.0));
+}
+#else
+int2 depth_texel(float2 at) { return int2(at); }
+#endif
 
 float4 effect_color(FlatOut inp, FlatQuadGpu q) {
     float3 color = float3((float)(q.art.x & 255u), (float)((q.art.x >> 8u) & 255u), (float)((q.art.x >> 16u) & 255u)) / 255.0;
@@ -83,9 +97,14 @@ float4 effect_color(FlatOut inp, FlatQuadGpu q) {
     float soft = (float)(q.art.y >> 16u) * 0.001;
     float time = asfloat(q.art.z);
     uint kind = q.art.w >> 2u;
+    if (kind == 0u) soft = 0.03;
+    float seen = saturate((far_of(scene_depth.Load(int3(depth_texel(inp.pos.xy), 0))) - inp.far) / max(soft, 0.001) + ((kind == 0u) ? 1.0 : 0.0));
+    // It fades out before the eye goes through it
+    seen *= (length(float3(u.vp_col0.w, u.vp_col1.w, u.vp_col2.w)) < 0.5) ? 1.0 : saturate(inp.far * 2.0 - 0.3);
+    // Much of the mist is behind a wall
+    if (seen <= 0.0 || ((kind == 1u || kind == 2u) && dot(at, at) >= 1.0)) return float4(0.0, 0.0, 0.0, 0.0);
     if (kind == 0u) {
         a = lerp(lerp(corners.x, corners.y, at.x * 0.5 + 0.5), lerp(corners.w, corners.z, at.x * 0.5 + 0.5), at.y * 0.5 + 0.5);
-        soft = 0.03;
     } else if (kind == 1u) {
         float d = saturate(1.0 - dot(at, at));
         a *= d * d * d;
@@ -116,9 +135,7 @@ float4 effect_color(FlatOut inp, FlatQuadGpu q) {
         color = lerp(color * float3(0.80, 0.55, 0.45), lerp(color, core, 0.75), glow);
         a *= smoothstep(0.02, lerp(0.40, 0.55, wild), heat);
     }
-    float seen = saturate((far_of(scene_depth.Load(int3(int2(inp.pos.xy), 0))) - inp.far) / max(soft, 0.001) + ((kind == 0u) ? 1.0 : 0.0));
-    // It fades out before the eye goes through it
-    a *= seen * ((length(float3(u.vp_col0.w, u.vp_col1.w, u.vp_col2.w)) < 0.5) ? 1.0 : saturate(inp.far * 2.0 - 0.3));
+    a *= seen;
     if (((uint)u.svt_params.w & PORA_FLAG_RC_GI_AO) != 0u) {
         // Into the picture before its tone mapping, where a flame is brighter than white
         float strength = (kind == 3u) ? 3.5 : 1.6;

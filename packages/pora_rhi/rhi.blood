@@ -680,6 +680,18 @@ pub struct DrawInstance {
 const TILT_STEPS: f32 = 22500.0f32
 const TILT_COUNT: u32 = 45001u32
 
+/// How an instance is turned, the way back from `turned`
+pub fn DrawInstance.turn(d: DrawInstance) -> pora_math.Quat {
+    let yaw = pora_math.Quat.from_yaw(std.simd.f32x4.to_array(d.pos_yaw)[3])
+    let packed = std.simd.f32x4.to_array(d.metal_emit_flash)[3]
+    if packed >= 0.0f32 { return yaw }
+    let bits = std.f32.to_bits(packed) - 0x80800000u32
+    let (x, z) = ((bits / TILT_COUNT).to_f32() / TILT_STEPS - 1.0f32, (bits % TILT_COUNT).to_f32() / TILT_STEPS - 1.0f32)
+    let len = std.f32.sqrt(x * x + z * z)
+    if len < 0.000001f32 { return yaw }
+    pora_math.Quat.from_axis_angle(pora_math.Vec3.new(x / len, 0.0f32, z / len), len * 3.1415927f32).mul(yaw)
+}
+
 /// The instance turned any way, not only around the vertical axis. A tilt takes the place of the tag, so skinned
 /// instances and ones with a material tag cannot have one.
 ///

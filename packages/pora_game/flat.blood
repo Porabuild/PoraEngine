@@ -272,6 +272,9 @@ pub fn Scene.text(mut s: Scene, text: str, place: Place, height: f32, align: Ali
     }
 }
 
+/// Takes back every flat shape and text of this frame, for pictures that show only the world
+pub fn Scene.no_flat(mut s: Scene) { s.flat_items.clear() }
+
 /// Places every flat shape on a screen of `width` by `height` pixels seen through `vp`, over the effects.
 fn Scene.finish_flat(mut s: Scene, vp: pora_math.Mat4, width: f32, height: f32) {
     for i in 0u64..s.flat_items.len() {

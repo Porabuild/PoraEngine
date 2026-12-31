@@ -280,6 +280,10 @@ int32_t pora_metal_upload_sdf_occluders(
 int32_t pora_metal_set_flat_layer(const PoraFlatQuadGpu *quads, size_t quad_count, const uint32_t *art, size_t art_count);
 
 // What the lamps of every following frame with rich lighting see, sorted by tile (`packages/pora_game/lamps.blood`).
+// 1 when this GPU has ray tracing hardware for the lighting of new games
+int32_t pora_metal_can_trace(void);
+int32_t pora_metal_use_metalfx(void);
+int32_t pora_metal_upload_ray_meshes(const uint32_t *meshes, size_t count);
 int32_t pora_metal_set_lamp_shadows(const PoraLampDrawGpu *draws, size_t draw_count, const PoraDrawInstance *instances, size_t instance_count);
 
 int32_t pora_metal_upload_nanite_dag(

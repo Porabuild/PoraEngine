@@ -182,6 +182,10 @@ pub extern service NativeMetal {
     fn set_flat_layer(quads: [pora_rhi.FlatQuadGpu], art: [u32]) -> i32 = "pora_metal_set_flat_layer"
     fn set_lamp_shadows(draws: [pora_rhi.LampDrawGpu], instances: [pora_rhi.DrawInstance]) -> i32 = "pora_metal_set_lamp_shadows"
 
+    fn can_trace() -> i32 = "pora_metal_can_trace"
+    fn use_metalfx() -> i32 = "pora_metal_use_metalfx"
+    fn upload_ray_meshes(meshes: [u32]) -> i32 = "pora_metal_upload_ray_meshes"
+
     fn device_name(mut dst: [u8]) -> u64 = "pora_metal_device_name"
     fn last_error(mut dst: [u8]) -> u64 = "pora_metal_last_error"
     fn validate_shader_dir(dir: std.ffi.CStr) -> i32 = "pora_metal_validate_shader_dir"
@@ -364,6 +368,21 @@ pub fn validate_shader_dir(dir: str) -> Result<bool, str> needs { NativeMetal } 
             .Ok(cdir) => if NativeMetal.validate_shader_dir(cdir) == 0i32 { .Ok(true) } else { .Err(last_error()) }
         }
     }
+}
+
+/// Whether this GPU has the hardware for the ray traced lighting of new games (Apple M3 and newer).
+pub fn can_trace() -> bool needs { NativeMetal } { NativeMetal.can_trace() != 0i32 }
+
+/// Lets MetalFX draw traced pictures at two thirds of their size, take out the noise and enlarge them. `false` where the
+/// system has none (macOS before 26).
+pub fn use_metalfx() -> bool needs { NativeMetal } { NativeMetal.use_metalfx() != 0i32 }
+
+/// Which mesh rays meet where a character is drawn with mesh `i`: a simpler one with the same bones, which costs less to
+/// bend into each pose.
+pub fn upload_ray_meshes(meshes: [u32]) needs { NativeMetal } fails { MetalError } {
+    let rc = NativeMetal.upload_ray_meshes(meshes)
+    if rc == -99i32 { fail .Unavailable }
+    if rc != 0i32 { fail .RenderFailed { code: rc } }
 }
 
 pub fn gpu_device_name() -> str needs { NativeMetal } {

@@ -617,7 +617,7 @@ test "an instance keeps any rotation to a hundredth of a degree" {
         let q = pora_math.Quat.from_axis_angle(axis, angle)
         let d = flat.turned(q)
         assert std.f32.is_finite(std.simd.f32x4.to_array(d.metal_emit_flash)[3])
-        for v in [pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.VEC3_FORWARD] { assert drawn(d, v).dist(q.turn(v)) < 0.0004f32 }
+        for v in [pora_math.VEC3_RIGHT, pora_math.VEC3_UP, pora_math.VEC3_FORWARD] { assert drawn(d, v).dist(q.turn(v)) < 0.0004f32 && d.turn().turn(v).dist(q.turn(v)) < 0.0004f32 }
     }
     // Turning around the vertical axis alone leaves the material tag in place
     let d = flat.turned(pora_math.Quat.from_yaw(1.0f32))

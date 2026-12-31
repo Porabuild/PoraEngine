@@ -9,7 +9,7 @@ const MAC_KEY_CODES: [u8; 45] = [
 ]
 
 const COMMANDS: [str; 8] = ["run", "render", "film", "sound", "check", "play", "live", "mcp"]
-const USAGE: str = "commands: run | render OUT.png | film FOLDER (a picture of every second step, to judge movement or make a video) | sound OUT.wav | check | play | live (a window on the game that `mcp` works on; it takes over new code by itself) | mcp (tools for an agent, over stdin and stdout). Options: --script TEXT --seed N --load SAVE.json (run, render, film, sound, play) --save SAVE.json (run, render), --size WxH (render, film, play), --every N (film: a picture of each Nth step), --frames N (play: draw N frames without showing them, then stop)"
+const USAGE: str = "commands: run | render OUT.png | film FOLDER (a picture of every second step, to judge movement or make a video) | sound OUT.wav | check | play | live (a window on the game that `mcp` works on; it takes over new code by itself) | mcp (tools for an agent, over stdin and stdout). Options: --script TEXT --seed N --load SAVE.json (run, render, film, sound, play) --save SAVE.json (run, render), --size WxH (render, film, play), --every N (film: a picture of each Nth step), --rays auto|on|off (render, film, play: ray traced lighting, by default where the GPU has the hardware), --denoiser own|metalfx (with ray traced lighting: the engine's own at full size, or Apple's, which enlarges a smaller picture; slower on an M5 Pro), --hud off (render, film: leaves out text, bars and everything else flat), --frames N (play: draw N frames without showing them, then stop)"
 
 /// Keys held in a window poll, as `pora_game.Input.down`.
 pub fn keys_from_window(w: pora_metal.WindowInput) -> u64 {
@@ -55,11 +55,11 @@ pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> 
     let cmd = argv[0].clone()
     let rest = argv[1u64..argv.len()]
     let c = if cmd == "run" { pora_args.parse_cli_args(cmd, rest, ["--script", "--seed", "--load", "--save"], 0u64)? }
-        else if cmd == "render" { pora_args.parse_cli_args(cmd, rest, ["--script", "--seed", "--load", "--save", "--size"], 1u64)? }
-        else if cmd == "film" { pora_args.parse_cli_args(cmd, rest, ["--script", "--seed", "--load", "--size", "--every"], 1u64)? }
+        else if cmd == "render" { pora_args.parse_cli_args(cmd, rest, ["--script", "--seed", "--load", "--save", "--size", "--hud", "--rays", "--denoiser"], 1u64)? }
+        else if cmd == "film" { pora_args.parse_cli_args(cmd, rest, ["--script", "--seed", "--load", "--size", "--every", "--hud", "--rays", "--denoiser"], 1u64)? }
         else if cmd == "sound" { pora_args.parse_cli_args(cmd, rest, ["--script", "--seed", "--load"], 1u64)? }
         else if cmd == "check" { pora_args.parse_cli_args(cmd, rest, ["--script", "--seed"], 0u64)? }
-        else if cmd == "play" { pora_args.parse_cli_args(cmd, rest, ["--seed", "--load", "--size", "--frames", "--session"], 0u64)? }
+        else if cmd == "play" { pora_args.parse_cli_args(cmd, rest, ["--seed", "--load", "--size", "--frames", "--session", "--rays", "--denoiser"], 0u64)? }
         else { fail pora_args.CliError { message: "${pora_args.unknown_token_text("command", cmd, COMMANDS)}. $USAGE" } }
 
     let seed = c.count(1u64, "--seed", 1u64)?
@@ -84,8 +84,22 @@ pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> 
             }
         }
     }
+    let hud = c.opt("--hud", "--hud") ?? "on"
+    if hud != "on" && hud != "off" { fail pora_args.CliError { message: "$cmd: --hud is on or off, not '$hud'" } }
     let (w, h) = parse_size(c.opt("--size", "--size") ?? "1280x720")?
-    if cmd == "play" { return play<G>(mut s, w, h, c.count(9u64, "--frames", 0u64)?, shared)? }
+    // Ray traced lighting is on where the GPU has the hardware; `on` insists on it
+    let asked = c.opt("--rays", "--rays") ?? "auto"
+    if asked != "auto" && asked != "on" && asked != "off" { fail pora_args.CliError { message: "$cmd: --rays is auto, on or off, not '$asked'" } }
+    let rays = (cmd == "play" || cmd == "render" || cmd == "film") && asked != "off" && pora_metal.can_trace()
+    if asked == "on" && !rays { fail pora_args.CliError { message: "$cmd: --rays on: this GPU has no ray tracing hardware (Apple M3 or newer has it)" } }
+    // Never changes by itself: whoever asks for MetalFX gets it or an error
+    let denoiser = c.opt("--denoiser", "--denoiser") ?? "own"
+    if denoiser != "own" && denoiser != "metalfx" { fail pora_args.CliError { message: "$cmd: --denoiser is own or metalfx, not '$denoiser'" } }
+    if denoiser == "metalfx" {
+        if !rays { fail pora_args.CliError { message: "$cmd: --denoiser metalfx needs ray traced lighting" } }
+        if !pora_metal.use_metalfx() { fail pora_args.CliError { message: "$cmd: --denoiser metalfx: this Mac has none (macOS 26 or newer has it)" } }
+    }
+    if cmd == "play" { return play<G>(mut s, w, h, rays, denoiser, c.count(9u64, "--frames", 0u64)?, shared)? }
     if cmd == "sound" {
         let .Some(out) = c.arg(0u64, "OUT.wav") else { fail pora_args.CliError { message: "sound: where should the sound go? Example: sound out/a.wav --script D*60" } }
         return listen<G>(mut s, inputs.view_of(), out)?
@@ -93,7 +107,7 @@ pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> 
 
     if cmd == "film" {
         let .Some(out) = c.arg(0u64, "FOLDER") else { fail pora_args.CliError { message: "film: where should the pictures go? Example: film out/run --script W*60" } }
-        return film<G>(mut s, inputs.view_of(), out, w, h, c.count(9u64, "--every", 2u64)?)?
+        return film<G>(mut s, inputs.view_of(), out, w, h, c.count(9u64, "--every", 2u64)?, hud == "on", rays, denoiser)?
     }
 
     for i in 0..inputs.len() { pora_game.advance<G>(mut s, inputs[i]) }
@@ -104,7 +118,7 @@ pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> 
     let picture = ""
     if cmd == "render" {
         let .Some(out) = c.arg(0u64, "OUT.png") else { fail pora_args.CliError { message: "render: where should the picture go? Example: render out/a.png" } }
-        picture = render<G>(s, out, w, h)?
+        picture = render<G>(s, out, w, h, hud == "on", rays, denoiser)?
     }
     "{\"ok\":true,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step}$picture,\"state\":${std.json.encode<G>(s.game)}}"
 }
@@ -115,6 +129,7 @@ priv fn gpu_error(what: str) -> pora_args.CliError needs { pora_metal.NativeMeta
 
 priv fn upload_meshes(scene: pora_game.Scene) needs { pora_metal.NativeMetal } fails { pora_metal.MetalError } {
     pora_metal.upload_mesh_pool(scene.pool)?
+    pora_metal.upload_ray_meshes(scene.ray_meshes.view_of())?
     if scene.pool.skin_weights.len() > 0u64 { pora_metal.upload_skin_weights(scene.pool.skin_weights.view_of())? }
 }
 
@@ -139,21 +154,30 @@ priv fn draw_png(cmd: str, scene: pora_game.Scene, mut sent: u64, out: str, w: u
     }
 }
 
-priv fn render<G: pora_game.Game + std.Json + std.Storable>(s: pora_game.Session<G>, out: str, w: u32, h: u32) -> str needs { pora_metal.NativeMetal } fails { pora_args.CliError } {
+/// The kind of lighting in use: ray traced (and what takes out its noise), rich or fast
+priv fn lighting(scene: pora_game.Scene, denoiser: str) -> str {
+    if scene.is_rich() && scene.rays { return "\"traced\",\"denoiser\":\"$denoiser\"" }
+    if scene.is_rich() { "\"rich\"" } else { "\"fast\"" }
+}
+
+priv fn render<G: pora_game.Game + std.Json + std.Storable>(s: pora_game.Session<G>, out: str, w: u32, h: u32, hud: bool, rays: bool, denoiser: str) -> str needs { pora_metal.NativeMetal } fails { pora_args.CliError } {
     let scene = pora_game.Scene.new()
+    scene.rays = rays
     scene.begin(w, h)
     s.game.draw(mut scene)
+    if !hud { scene.no_flat() }
     scene.finish(w, h)
     let sent: u64 = 0u64
     let st = draw_png("render", scene, mut sent, out, w, h)?
-    ",\"picture\":\"${pora_args.json_escape(out)}\",\"width\":$w,\"height\":$h,\"boxes\":${scene.instances.len()},\"flat\":${scene.flat.len()},\"lights\":${scene.light_count},\"lighting\":\"${if scene.is_rich() { "rich" } else { "fast" }}\",\"dropped\":${scene.dropped},\"gpu_us\":${st.gpu_time_us}"
+    ",\"picture\":\"${pora_args.json_escape(out)}\",\"width\":$w,\"height\":$h,\"boxes\":${scene.instances.len()},\"flat\":${scene.flat.len()},\"lights\":${scene.light_count},\"lighting\":${lighting(scene, denoiser)},\"dropped\":${scene.dropped},\"gpu_us\":${st.gpu_time_us}"
 }
 
 /// Plays the inputs and saves a picture of every `every`th step as `dir`/00001.png and so on.
-priv fn film<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, inputs: [pora_game.Input], dir: str, w: u32, h: u32, every: u64) -> str needs { std.sys.Fs, pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn film<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, inputs: [pora_game.Input], dir: str, w: u32, h: u32, every: u64, hud: bool, rays: bool, denoiser: str) -> str needs { std.sys.Fs, pora_metal.NativeMetal } fails { pora_args.CliError } {
     if inputs.len() == 0u64 || every == 0u64 { fail pora_args.CliError { message: "film: --script is needed and --every must be 1 or more" } }
     if (try std.sys.Fs.make_dir_all(dir)).is_err() { fail pora_args.CliError { message: "film: cannot create '$dir'" } }
     let scene = pora_game.Scene.new()
+    scene.rays = rays
     let (sent, pictures): (u64, u64) = (0u64, 0u64)
     for i in 0..inputs.len() {
         pora_game.advance<G>(mut s, inputs[i])
@@ -161,11 +185,12 @@ priv fn film<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
         pictures += 1u64
         scene.begin(w, h)
         s.game.draw(mut scene)
+        if !hud { scene.no_flat() }
         scene.finish(w, h)
         let digits = "${100000u64 + pictures}"
         let _ = draw_png("film", scene, mut sent, "$dir/${digits[1u64..digits.len()]}.png", w, h)?
     }
-    "{\"ok\":true,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"pictures\":$pictures,\"folder\":\"${pora_args.json_escape(dir)}\",\"pictures_per_second\":${60u64 / every}}"
+    "{\"ok\":true,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"pictures\":$pictures,\"lighting\":${lighting(scene, denoiser)},\"folder\":\"${pora_args.json_escape(dir)}\",\"pictures_per_second\":${60u64 / every}}"
 }
 
 /// How long frames took, from one to the next. The first one also builds the characters, so it is counted alone.
@@ -191,8 +216,9 @@ priv fn FrameTimes.json(t: FrameTimes) -> str {
 /// Opens a window and plays until it is closed or Escape is pressed. With `frames` above 0 it draws that many frames
 /// without showing them, one step each, then stops: a test that needs no person. With a `shared` session file it follows
 /// what `mcp` does to the game, and stops with `reload` when the program on disk is a new one.
-priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, w: u32, h: u32, frames: u64, shared: str) -> str needs { std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, w: u32, h: u32, rays: bool, denoiser: str, frames: u64, shared: str) -> str needs { std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_metal.NativeMetal } fails { pora_args.CliError } {
     let scene = pora_game.Scene.new()
+    scene.rays = rays
     if (try upload_meshes(scene)).is_err() { fail gpu_error("play: the GPU is not available") }
     let meshes_version = scene.meshes_version
     let shown = frames == 0u64
@@ -205,6 +231,7 @@ priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
         .Err(_) => fail gpu_error("play: could not open a window")
         .Ok(win) => {
             let known: u32 = 0u32
+            let size = [w, h]
             let feed = pora_game.InputFeed.new()
             let clock = pora_ecs.FixedClock.new(60.0f32)
             let last_ns = std.perf.now_ns()
@@ -217,6 +244,7 @@ priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
             while shown || drawn < frames {
                 let inp = win.poll()
                 if inp.quit_requested != 0u32 { break }
+                size = [inp.width, inp.height]
                 feed.frame(pora_game.Input {
                     down: keys_from_window(inp), mouse_dx: inp.mouse_dx, mouse_dy: inp.mouse_dy, pointer_x: inp.cursor_ndc_x, pointer_y: inp.cursor_ndc_y,
                     stick_x: inp.pad_sticks[0], stick_y: inp.pad_sticks[1], look_x: inp.pad_sticks[2], look_y: inp.pad_sticks[3],
@@ -253,7 +281,7 @@ priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
             if !problem.is_empty() { fail pora_args.CliError { message: "play: $problem" } }
             if failed { fail gpu_error("play: drawing stopped at frame $drawn") }
             let reload = if new_code { ",\"reload\":true" } else { "" }
-            "{\"ok\":true$reload,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"frames\":$drawn,\"frame_ms\":${times.json()},\"state\":${std.json.encode<G>(s.game)}}"
+            "{\"ok\":true$reload,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"frames\":$drawn,\"width\":${size[0]},\"height\":${size[1]},\"lighting\":${lighting(scene, denoiser)},\"frame_ms\":${times.json()},\"state\":${std.json.encode<G>(s.game)}}"
         }
     }
 }

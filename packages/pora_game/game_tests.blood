@@ -439,6 +439,62 @@ test "a lamp draws each thing only on the sides that see it" {
     assert std.simd.f32x4.to_array(s.lamp_instances[1].scale_mesh)[3] == 3.0f32
 }
 
+/// The color of one of the 16 x 16 squares that the sun shines on; `far` is the half behind the middle of its depths
+priv fn sunlit(s: pora_game.Scene, col: u64, row: u64, far: bool) -> [f32; 4] {
+    let i = (row / 4u64 * 4u64 + col / 4u64) * 16u64 + row % 4u64 * 4u64 + col % 4u64 + (if far { 256u64 } else { 0u64 })
+    let l = s.lights[s.light_count.to_u64() + i / 2u64]
+    std.simd.f32x4.to_array(if i % 2u64 == 0u64 { l.pos_radius } else { l.color_intensity })
+}
+
+test "each square of the sun knows the colors it shines on, near and far" {
+    let s = pora_game.Scene.new()
+    s.camera = .Look { eye: pora_math.Vec3.new(0.0f32, 9.0f32, 9.0f32), target: pora_math.VEC3_ZERO, fov_deg: 50.0f32 }
+    // The sun looks at the squares from 45 degrees, its right is +X; the middle of the world is a corner of square 8, 8
+    s.sun = pora_math.Vec3.new(0.0f32, 1.0f32, 1.0f32)
+    let (green, red, blue) = ([0.1f32, 0.8f32, 0.1f32], [0.8f32, 0.1f32, 0.1f32], [0.1f32, 0.1f32, 0.8f32])
+    s.cube(pora_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pora_math.Vec3.new(60.0f32, 1.0f32, 90.0f32), green)
+    // Nobody sees the floor of the cellar
+    s.cube(pora_math.Vec3.new(0.0f32, -3.0f32, 0.0f32), pora_math.Vec3.new(50.0f32, 1.0f32, 50.0f32), blue)
+    // A roof over a part of one square; what is below it is hidden, and a lamp is not a surface
+    s.cube_turned(pora_math.Vec3.new(1.0f32, 5.0f32, 5.0f32), pora_math.Vec3.new(1.0f32, 0.1f32, 1.0f32), pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, 0.7853982f32), red, 0.0f32)
+    s.cube(pora_math.Vec3.new(1.0f32, 0.2f32, 0.2f32), pora_math.Vec3.splat(0.2f32), blue)
+    s.cube_with(pora_math.Vec3.new(0.5f32, 9.0f32, 9.0f32), pora_math.Vec3.splat(1.0f32), 0.0f32, blue, 5.0f32)
+    s.finish(1280u32, 720u32)
+    assert s.lights.len() == 256u64
+    for (col, row) in [(1u64, 1u64), (9u64, 8u64), (8u64, 9u64), (14u64, 14u64)] { assert sunlit(s, col, row, true)[1] > 0.79f32 }
+    let (near, far) = (0u32, 0u32)
+    for row in 7u64..=8u64 {
+        if sunlit(s, 8u64, row, false)[0] > 0.7f32 { near += 1u32 }
+        if sunlit(s, 8u64, row, true)[1] > 0.7f32 { far += 1u32 }
+        assert sunlit(s, 8u64, row, true)[2] < 0.12f32
+    }
+    assert near >= 1u32 && far == 2u32
+    // Fast lighting and a night without a moon need none
+    s.quality = .Fast
+    s.lights.clear()
+    s.finish(1280u32, 720u32)
+    let fast = s.lights.len()
+    s.quality = .Rich
+    s.sun_strength = 0.0f32
+    s.lights.clear()
+    s.finish(1280u32, 720u32)
+    assert fast == 0u64 && s.lights.len() == 0u64
+}
+
+test "a sun right overhead casts shadows like any other" {
+    let s = lamp_scene(.Rich)
+    s.sun = pora_math.VEC3_UP
+    s.cube(pora_math.VEC3_ZERO, pora_math.Vec3.new(40.0f32, 1.0f32, 40.0f32), [0.8f32, 0.1f32, 0.1f32])
+    s.finish(1280u32, 720u32)
+    for c in [s.uniforms.sun_vp_col0, s.uniforms.sun_vp_col1, s.uniforms.sun_vp_col3] { for v in std.simd.f32x4.to_array(c) { assert std.f32.is_finite(v) } }
+    // The ground right below is about 67 m from the sun's camera, 1 to 160 m deep
+    let depth = std.simd.f32x4.to_array(s.uniforms.sun_vp_col3)[2]
+    assert std.f32.abs(depth - 67.0f32 / 159.0f32) < 0.01f32
+    let red = 0u32
+    for i in 0u64..256u64 { if std.simd.f32x4.to_array(s.lights[i].pos_radius)[0] == 0.8f32 { red += 1u32 } }
+    assert red > 100u32
+}
+
 test "a thing across an edge is on both sides, and neighbours with one mesh are drawn together" {
     let s = lamp_scene(.Rich)
     s.light(pora_math.VEC3_ZERO, 10.0f32, pora_game.WHITE, 5.0f32)
@@ -475,7 +531,7 @@ test "each quarter of a lamp's side knows the color it shines on" {
     s.cube_with(pora_math.Vec3.new(3.0f32, 2.0f32, 0.0f32), pora_math.Vec3.new(8.0f32, 3.0f32, 0.2f32), 1.5707963f32, blue, 0.0f32)
     s.cube(pora_math.Vec3.new(0.0f32, 0.0f32, -3.0f32), pora_math.Vec3.splat(0.4f32), green)
     s.finish(1280u32, 720u32)
-    assert s.light_count == 1u32 && s.lights.len() == 1u64 + 24u64
+    assert s.light_count == 1u32 && s.lights.len() == 1u64 + 24u64 + 256u64
     // On the +X side the picture goes up with z and right with y
     let blues = 0u32
     for q in 0u64..4u64 { let c = shone_on(s, 0u64, q); if c[2] == 0.8f32 { blues += 1u32 } else { assert c[0] == 0.8f32 } }

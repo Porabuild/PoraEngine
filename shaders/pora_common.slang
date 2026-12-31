@@ -643,25 +643,49 @@ float3 agx_tonemap_srgb(float3 hdr_linear) {
     return saturate(val);
 }
 
-// Smooth random height (w) and its slope (xyz) come from this
-float body_hash(float3 p) {
-    float3 q = frac(p * float3(0.1031, 0.1130, 0.0973));
-    q += dot(q, q.yzx + 33.33);
-    return frac((q.x + q.y) * q.z);
+// The noise repeats after so many cells, which lets `scene_traced.slang` bake it into a picture
+static const float NOISE_CELLS = 16.0;
+
+// Random numbers of the four corners at height `z` of a cell: `sum` and `product` of the numbers of x and y there
+float4 body_corners(float4 sum, float4 product, float z) {
+    float4 d = product + z * sum + 33.33 * (sum + z);
+    return frac((sum + 2.0 * d) * (z + d));
 }
 
-float4 body_noise(float3 p) {
+// Smooth random height (w) and its slope (xyz)
+float4 body_noise_exact(float3 p) {
     float3 i = floor(p);
     float3 f = p - i;
     float3 s = f * f * (3.0 - 2.0 * f);
     float3 ds = 6.0 * f * (1.0 - f);
-    float a = body_hash(i), b = body_hash(i + float3(1.0, 0.0, 0.0)), c = body_hash(i + float3(0.0, 1.0, 0.0)), d = body_hash(i + float3(1.0, 1.0, 0.0));
-    float e = body_hash(i + float3(0.0, 0.0, 1.0)), g = body_hash(i + float3(1.0, 0.0, 1.0)), h = body_hash(i + float3(0.0, 1.0, 1.0)), k = body_hash(i + float3(1.0, 1.0, 1.0));
+    const float3 step = float3(0.1031, 0.1130, 0.0973);
+    i -= NOISE_CELLS * floor(i / NOISE_CELLS);
+    float3 j = i + 1.0;
+    j -= NOISE_CELLS * floor(j / NOISE_CELLS);
+    float3 q0 = frac(i * step), q1 = frac(j * step);
+    float4 x = float4(q0.x, q1.x, q0.x, q1.x), y = float4(q0.y, q0.y, q1.y, q1.y), sum = x + y, product = x * y;
+    float4 low = body_corners(sum, product, q0.z), high = body_corners(sum, product, q1.z);
+    float a = low.x, b = low.y, c = low.z, d = low.w, e = high.x, g = high.y, h = high.z, k = high.w;
     float k1 = b - a, k2 = c - a, k3 = e - a, k4 = a - b - c + d, k5 = a - c - e + h, k6 = a - b - e + g, k7 = -a + b + c - d + e - g - h + k;
     return float4(
         ds * float3(k1 + k4 * s.y + k6 * s.z + k7 * s.y * s.z, k2 + k5 * s.z + k4 * s.x + k7 * s.z * s.x, k3 + k6 * s.x + k5 * s.y + k7 * s.x * s.y),
         a + k1 * s.x + k2 * s.y + k3 * s.z + k4 * s.x * s.y + k5 * s.y * s.z + k6 * s.z * s.x + k7 * s.x * s.y * s.z);
 }
+
+// One look at a picture of it costs a fraction of working it out, where the programs that define this bind one
+#ifdef PORA_BAKED_NOISE
+static const float NOISE_BAKED = 64.0;
+// Slopes are steeper than 1 and the picture holds numbers up to 1
+static const float NOISE_STEEPEST = 2.0;
+[[vk::binding(35, 0)]] Texture3D<float4> noise_picture : register(t35, space0);
+[[vk::binding(5, 0)]] SamplerState noise_sampler : register(s5, space0);
+float4 body_noise(float3 p) {
+    float4 n = noise_picture.SampleLevel(noise_sampler, p / NOISE_CELLS + 0.5 / NOISE_BAKED, 0.0);
+    return float4(n.xyz * NOISE_STEEPEST, n.w);
+}
+#else
+float4 body_noise(float3 p) { return body_noise_exact(p); }
+#endif
 
 // Games made with `pora new` ask for this in bit 3 of the quality policy: a surface in full light keeps the color
 // that the game gave it. AgX trades that for a film look.
@@ -741,6 +765,24 @@ float lamp_ahead(float z, float radius) {
 float3 lamp_ray(float2 across, uint side) {
     float ahead = ((side & 1u) == 0u) ? 1.0 : -1.0;
     return (side < 2u) ? float3(ahead, across.x, across.y) : ((side < 4u) ? float3(across.y, ahead, across.x) : float3(across.x, across.y, ahead));
+}
+
+// A direction in one whole number below 1024, exact in a half float
+float pack_side(float3 n) {
+    float3 m = n / (abs(n.x) + abs(n.y) + abs(n.z));
+    float2 e = (m.z >= 0.0) ? m.xy : (1.0 - abs(m.yx)) * float2((m.x >= 0.0) ? 1.0 : -1.0, (m.y >= 0.0) ? 1.0 : -1.0);
+    float2 s = round(saturate(e * 0.5 + 0.5) * 31.0);
+    return s.x * 32.0 + s.y;
+}
+
+float3 unpack_side(float v) {
+    float x = floor(v / 32.0);
+    float2 e = float2(x, v - x * 32.0) / 31.0 * 2.0 - 1.0;
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    return normalize(n);
 }
 
 // A color in two numbers of 16 bits: the sum of its parts, and 45 steps of red and blue in it, exact in a half float.

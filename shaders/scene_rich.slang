@@ -1,5 +1,5 @@
 // The rich lighting of new games: the shadow pictures of lamps, the darkness in corners and the light that bounces off
-// what lamps shine on (`packages/pora_game/lamps.blood`).
+// what lamps and the sun or moon shine on (`packages/pora_game/lamps.blood`).
 #include "pora_common.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0);
@@ -16,6 +16,10 @@ struct BouncePoint {
     float4 normal;
     float4 light;
 };
+// Behind the tiles of the lamps: the near and the far half of 16x16 squares of the sun's shadow picture
+static const uint LAMP_TILES = SHADOW_LAMPS * 6u;
+static const uint SUN_TILES = 32u;
+static const int SUN_CELL_PX = 128;
 [[vk::binding(7, 0)]] RWStructuredBuffer<BouncePoint> bounce_out : register(u7, space0);
 [[vk::binding(8, 0)]] StructuredBuffer<BouncePoint> bounce_points : register(t8, space0);
 [[vk::binding(11, 0)]] StructuredBuffer<SkinWeightGpu> skin_weights : register(t11, space0);
@@ -58,6 +62,85 @@ float3 lamp_hit(int2 corner, int2 at, uint side, float radius, out float ahead) 
     return lamp_ray(across, side) * ahead;
 }
 
+// Where the sun's ray through a texel of its shadow picture ends; w is its depth, 1 if it hits nothing
+float4 sun_hit(int2 at) {
+    float z = shadow_atlas.Load(int3(clamp(at, int2(0, 0), int2(SUN_SHADOW_PX - 1, SUN_SHADOW_PX - 1)), 0));
+    float3 right = float3(u.sun_vp_col0.x, u.sun_vp_col1.x, u.sun_vp_col2.x), up = float3(u.sun_vp_col0.y, u.sun_vp_col1.y, u.sun_vp_col2.y);
+    float3 away = float3(u.sun_vp_col0.z, u.sun_vp_col1.z, u.sun_vp_col2.z);
+    float2 ndc = float2(((float)at.x + 0.5) * 2.0 / (float)SUN_SHADOW_PX - 1.0, 1.0 - ((float)at.y + 0.5) * 2.0 / (float)SUN_SHADOW_PX);
+    return float4(right * ((ndc.x - u.sun_vp_col3.x) / dot(right, right)) + up * ((ndc.y - u.sun_vp_col3.y) / dot(up, up))
+        + away * ((z - u.sun_vp_col3.z) / dot(away, away)), z);
+}
+
+// 64 places in a square, spread so that no straight edge passes many of them at once
+int2 sun_tap(int i) { return int2(i * 2 + 1, (int)(frac(((float)i + 0.5) * 0.618034) * (float)SUN_CELL_PX)); }
+
+// The step along the lit surface, taken on the side that belongs to it
+float3 sun_step(float4 p, int2 at, int2 way) {
+    float4 a = sun_hit(at + way) - p, b = p - sun_hit(at - way);
+    return (abs(a.w) < abs(b.w)) ? a.xyz : b.xyz;
+}
+
+// The sun or moon lights whatever its shadow picture shows. Each square of 3 m shines back from two places: the mean of
+// what is nearer to the sun than the middle of its depths, such as the top of a wall, and of what is farther, such as
+// the ground beside it. The squares stay in place in the world when the camera moves; at the edge of the picture they fade.
+BouncePoint sun_point(uint tile, uint part) {
+    BouncePoint b;
+    b.pos_area = float4(0.0, 0.0, 0.0, 1.0);
+    b.normal = float4(0.0, 1.0, 0.0, 0.0);
+    b.light = float4(0.0, 0.0, 0.0, 0.0);
+    if (u.sun_dir_intensity.w <= 0.0) return b;
+    int2 cell = int2((int)((tile & 3u) * 4u + (part & 3u)), (int)(((tile >> 2u) & 3u) * 4u + (part >> 2u)));
+    // The same squares as in `Scene.finish_sun`
+    float2 zero = floor(float2(u.sun_vp_col3.x, -u.sun_vp_col3.y) * (float)(SUN_SHADOW_PX / 2) + (float)(SUN_SHADOW_PX / 2) + 0.5);
+    zero -= floor(zero / (float)SUN_CELL_PX + 0.5) * (float)SUN_CELL_PX;
+    int2 corner = int2(zero) + cell * SUN_CELL_PX;
+    float first = 1.0, last = 0.0;
+    for (int i = 0; i < 64; i++) {
+        int2 at = corner + sun_tap(i);
+        if (any(at < int2(0, 0)) || any(at >= int2(SUN_SHADOW_PX, SUN_SHADOW_PX))) continue;
+        float z = shadow_atlas.Load(int3(at, 0));
+        if (z < 0.99999) { first = min(first, z); last = max(last, z); }
+    }
+    if (last <= 0.0) return b;
+    float middle = (first + last) * 0.5;
+    float3 L = normalize(u.sun_dir_intensity.xyz), pos = float3(0.0, 0.0, 0.0), side = float3(0.0, 0.0, 0.0);
+    float own = 0.0;
+    float3 at_tap[64], side_tap[64];
+    int taps = 0;
+    for (int i = 0; i < 64; i++) {
+        int2 at = corner + sun_tap(i);
+        if (any(at < int2(0, 0)) || any(at >= int2(SUN_SHADOW_PX, SUN_SHADOW_PX))) continue;
+        float4 p = sun_hit(at);
+        if (p.w >= 0.99999 || (p.w > middle) != (tile >= SUN_TILES / 2u)) continue;
+        float3 m = normalize(cross(sun_step(p, at, int2(3, 0)), sun_step(p, at, int2(0, 3))));
+        if (dot(m, L) < 0.0) m = -m;
+        side += m;
+        pos += p.xyz;
+        at_tap[taps] = p.xyz;
+        side_tap[taps] = m;
+        taps++;
+        own += 1.0;
+    }
+    if (own <= 0.0) return b;
+    float wide = 2.0 * (float)SUN_CELL_PX / (float)SUN_SHADOW_PX / length(float3(u.sun_vp_col0.x, u.sun_vp_col1.x, u.sun_vp_col2.x));
+    float area = wide * wide * own / 64.0;
+    float2 off = abs(float2(corner) + (float)(SUN_CELL_PX / 2) - (float)(SUN_SHADOW_PX / 2)) / (float)(SUN_SHADOW_PX / 2);
+    uint color = (uint)u.viewport_counts.z + min((uint)u.gi_vsm_params.z, SHADOW_LAMPS) * 24u + (tile * 16u + part) / 2u;
+    float3 albedo = ((part & 1u) == 0u) ? lights[color].pos_radius.rgb : lights[color].color_intensity.rgb;
+    side /= own;
+    pos /= own;
+    // The middle of an outer edge, such as a roof and the wall below it, lies inside the solid: out of it again
+    float inside = 0.0;
+    for (int i = 0; i < taps; i++) inside = max(inside, dot(side_tap[i], at_tap[i] - pos));
+    pos += normalize(side) * inside;
+    b.pos_area = float4(pos, area / max(dot(side, L), 0.2) * 0.31831 + 0.05);
+    b.normal = float4(side, 0.0);
+    // Every point asks one of the 16 parts
+    b.light = float4(u.sun_color_ambient.rgb * albedo * (u.sun_dir_intensity.w * area * saturate((0.94 - max(off.x, off.y)) * 8.0) * 0.31831 * 0.31831 * 16.0), 1.0);
+    return b;
+}
+
 // Light after one bounce. The shadow picture of a lamp knows what the lamp shines on; each side is split into 4x4 parts
 // that shine back in the color of what stands there. They are found once for each picture. Nothing is kept between
 // pictures, so nothing trails or flickers.
@@ -65,6 +148,7 @@ float3 lamp_hit(int2 corner, int2 at, uint side, float radius, out float ahead) 
 [numthreads(16, 1, 1)]
 void bounce_points_cs(uint3 tid : SV_DispatchThreadID) {
     uint tile = tid.y, part = tid.x, side = tile % 6u;
+    if (tile >= LAMP_TILES) { bounce_out[tile * 16u + part] = sun_point(tile - LAMP_TILES, part); return; }
     BouncePoint b;
     b.pos_area = float4(0.0, 0.0, 0.0, 1.0);
     b.normal = float4(0.0, 1.0, 0.0, 0.0);
@@ -98,15 +182,20 @@ void bounce_points_cs(uint3 tid : SV_DispatchThreadID) {
     bounce_out[tile * 16u + part] = b;
 }
 
-// Asks one part of each side; `occlusion_blur_cs` gathers all 16
+float3 bounce_from(uint tile, float3 p, float3 n, uint cell) {
+    BouncePoint b = bounce_points[tile * 16u + ((cell + tile * 5u) & 15u)];
+    float3 to = b.pos_area.xyz - p;
+    float r2 = dot(to, to);
+    return b.light.rgb * (max(dot(n, to), 0.0) * max(-dot(b.normal.xyz, to), 0.0) / (max(r2, 1e-6) * (r2 + b.pos_area.w)));
+}
+
+// Asks one part of each tile; `occlusion_blur_cs` gathers all 16
 float3 bounce(float3 p, float3 n, uint cell) {
     float3 sum = float3(0.0, 0.0, 0.0);
     uint tiles = min((uint)u.gi_vsm_params.z, SHADOW_LAMPS) * 6u;
-    for (uint tile = 0u; tile < tiles; tile++) {
-        BouncePoint b = bounce_points[tile * 16u + ((cell + tile * 5u) & 15u)];
-        float3 to = b.pos_area.xyz - p;
-        float r2 = dot(to, to);
-        sum += b.light.rgb * (max(dot(n, to), 0.0) * max(-dot(b.normal.xyz, to), 0.0) / (max(r2, 1e-6) * (r2 + b.pos_area.w)));
+    for (uint tile = 0u; tile < tiles; tile++) sum += bounce_from(tile, p, n, cell);
+    if (u.sun_dir_intensity.w > 0.0) {
+        for (uint tile = LAMP_TILES; tile < LAMP_TILES + SUN_TILES; tile++) sum += bounce_from(tile, p, n, cell);
     }
     return sum;
 }

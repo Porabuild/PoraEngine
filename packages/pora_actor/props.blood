@@ -78,6 +78,21 @@ pub fn rubble() -> Figure {
     f
 }
 
+/// Small stones that lie around on 1.2 m of ground.
+pub fn pebbles() -> Figure {
+    let f = Figure.new()
+    f.layer(Paint.stone([OLD_STONE[0] * 0.8f32, OLD_STONE[1] * 0.8f32, OLD_STONE[2] * 0.8f32]), .Stiff, 0.004f32)
+    f.fine(0.009f32)
+    for i in 0u32..26u32 {
+        let far = 0.60f32 * std.f32.sqrt((i.to_f32() + 0.5f32) / 26.0f32)
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * 2.399f32 + hash3(i, 4u32, 41u32))
+        let size = 0.018f32 + 0.045f32 * hash3(i, 1u32, 41u32) * hash3(i, 2u32, 41u32)
+        f.slab(.Ground, v3(sn * far, size * 0.45f32, cs * far), v3(size, size * 0.6f32, size * 0.8f32), size * 0.35f32, pora_math.Quat.from_yaw(i.to_f32() * 1.7f32))
+    }
+    f.rocky(0.010f32, 0.05f32)
+    f
+}
+
 /// A place on a thing that is turned and has another size
 priv fn spot(at: pora_math.Vec3, turn: pora_math.Quat, size: f32, x: f32, y: f32, z: f32) -> pora_math.Vec3 { at.add(turn.turn(v3(x, y, z).scale(size))) }
 
@@ -313,6 +328,46 @@ pub fn tuft(simple: u32) -> FigureMesh {
         for k in 0u32..parts {
             let (a, b) = (first + k * 2u32, first + (parts + 1u32) * 2u32 + k * 2u32)
             for v in [a, a + 1u32, a + 3u32, a, a + 3u32, a + 2u32, b, b + 3u32, b + 1u32, b, b + 2u32, b + 3u32] { out.indices.push(v) }
+        }
+    }
+    out
+}
+
+/// Ivy that hangs down 1 m from the origin on a wall that faces +Z, about 1 m wide; games draw it larger. `simple` from 0
+/// to 2 has fewer and larger leaves.
+pub fn creeper(simple: u32) -> FigureMesh {
+    let out = FigureMesh { vertices: Vec.new<pora_rhi.VertexGpu>(), weights: Vec.new<pora_rhi.SkinWeightGpu>(), indices: Vec.new<u32>() }
+    let leaves = [58u32, 24u32, 10u32][simple.to_u64()]
+    let size = [0.023f32, 0.034f32, 0.052f32][simple.to_u64()]
+    for strand in 0u32..17u32 {
+        let from = (strand.to_f32() + 0.5f32) / 17.0f32 - 0.5f32
+        let long = 0.35f32 + 0.65f32 * hash3(strand, 1u32, 91u32) * (1.0f32 - from * from * 2.0f32)
+        for i in 0u32..leaves {
+            let k = strand * 64u32 + i
+            // Most leaves are at the top
+            let s = (i.to_f32() + hash3(k, 2u32, 91u32)) / leaves.to_f32()
+            let t = s * (0.55f32 + 0.45f32 * s)
+            let x = from + 0.07f32 * std.f32.sin(t * 7.0f32 + strand.to_f32() * 1.9f32) + 0.09f32 * (hash3(k, 3u32, 91u32) - 0.5f32)
+            let p = v3(x, 0.03f32 - long * t, 0.010f32 + 0.07f32 * hash3(k, 4u32, 91u32) * (1.0f32 - 0.7f32 * t))
+            // Every leaf hangs a little away from the wall
+            let n = v3(hash3(k, 5u32, 91u32) - 0.5f32, 0.45f32 + 0.4f32 * hash3(k, 6u32, 91u32), 1.0f32).normalize_or_zero()
+            let turn = (hash3(k, 7u32, 91u32) - 0.5f32) * 1.8f32
+            let side = v3(std.f32.cos(turn), std.f32.sin(turn), 0.0f32)
+            let down = n.cross(side).normalize_or_zero().neg()
+            let big = size * (0.7f32 + 0.6f32 * hash3(k, 8u32, 91u32)) * (1.15f32 - 0.5f32 * t)
+            let shade = 0.55f32 + 0.6f32 * hash3(k, 9u32, 91u32)
+            let paint = Paint { color: [shade * (0.9f32 + 0.35f32 * hash3(k, 10u32, 91u32)), shade, shade * 0.9f32], surface: .Leaf, rough: 0.55f32, metal: 0.0f32, glow: 0.0f32, wear: 0.0f32 }
+            let first = out.vertices.len().to_u32()
+            // From the stalk around: a lobe on each side, a notch below it, and the long lobe in the middle
+            for (x, y) in [(0.0f32, 0.35f32), (0.95f32, 0.10f32), (0.42f32, 0.95f32), (0.0f32, 2.0f32), (-0.42f32, 0.95f32), (-0.95f32, 0.10f32)] {
+                let q = p.add(side.scale(big * x)).add(down.scale(big * y)).sub(n.scale(big * 0.3f32 * (std.f32.abs(x) + 0.25f32 * y)))
+                out.vertices.push(pora_rhi.VertexGpu {
+                    pos_u: std.simd.f32x4.from_array([q.x, q.y, q.z, pack_color(paint.color)]),
+                    norm_v: std.simd.f32x4.from_array([n.x, n.y, n.z, pack_surface(paint, 0.55f32 + 0.45f32 * (q.z / 0.08f32).clamp(0.0f32, 1.0f32))]),
+                })
+                out.weights.push(pora_rhi.SkinWeightGpu { j0: 0u32, j1: 0u32, j2: 0u32, j3: 0u32, weights: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]) })
+            }
+            for v in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32, 0u32, 4u32, 3u32, 0u32, 5u32, 4u32, 0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 4u32, 0u32, 4u32, 5u32] { out.indices.push(first + v) }
         }
     }
     out

@@ -171,7 +171,8 @@ async function examplePart(kind, won) {
   assert.ok(won(full.state), `${kind}: the recorded game is not won any more`);
   if (browser) {
     const file = path.join(process.argv[2] || tmp, `${kind}.png`);
-    assert.equal(json(game, ["render", file, "--script", script, "--size", "640x360"], tmp).dropped, 0);
+    assert.equal(json(game, ["render", file, "--script", script, "--size", "640x360", "--rays", "off"], tmp).dropped, 0);
+    if (kind === "acorn-moon") assert.equal(json(game, ["render", path.join(tmp, "bare.png"), "--script", "wait", "--hud", "off"], tmp).flat, 0, "--hud off leaves flat shapes in the picture");
     blood(["build", "game", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "3", "--lto", "full", "-o", "out/game.wasm"]);
     served = dir;
     const page = await (await browser.newContext({ viewport: { width: 640, height: 360 } })).newPage();
@@ -198,7 +199,8 @@ function colorAt(p, [x, y, z]) {
 /** Boxes turned by quarters must look like boxes of that shape, shadows too, and the ground must have the color it got.
  *  A character casts its shadow, and a shine in the air is seen in front of a box but not through it.
  *  At night a box casts a shadow in the light of a lamp, the ground at its foot is darker, and a bright ball glows.
- *  Under the moon a statue stands on wet ground that mirrors a lamp. */
+ *  Under the moon a statue stands on wet ground that mirrors a lamp. The Mac draws without rays, which browsers do not
+ *  have; `test_rays.mjs` looks at those. */
 async function lookPart(dir, blood) {
   fs.copyFileSync(path.join(ROOT, "scripts", "look_probe.blood"), path.join(dir, "game", "game.blood"));
   for (const other of ["powers.blood", "place.blood"]) fs.rmSync(path.join(dir, "game", other)); // belong to the game this replaces
@@ -208,13 +210,14 @@ async function lookPart(dir, blood) {
   const page = await (await browser.newContext({ viewport: { width: 640, height: 360 } })).newPage();
   const looks = [];
   for (const where of ["mac", "web"]) {
-    const [plain, turned, people, night, rain, room] = ["wait", "Space", "F", "R", "E", "Q"].map((script) => path.join(process.argv[2] || tmp, `look_${script}_${where}.png`));
-    for (const [script, file] of [["wait", plain], ["Space", turned], ["F", people], ["R", night], ["E", rain], ["Q", room]]) {
-      if (where === "mac") json(path.join(dir, "out", "game"), ["render", file, "--script", script, "--size", "640x360"], tmp);
+    const [plain, turned, people, night, rain, room, sunny] = ["wait", "Space", "F", "R", "E", "Q", "T"].map((script) => path.join(process.argv[2] || tmp, `look_${script}_${where}.png`));
+    for (const [script, file] of [["wait", plain], ["Space", turned], ["F", people], ["R", night], ["E", rain], ["Q", room], ["T", sunny]]) {
+      if (where === "mac") json(path.join(dir, "out", "game"), ["render", file, "--script", script, "--size", "640x360", "--rays", "off"], tmp);
       else {
         await page.goto(`http://127.0.0.1:${server.address().port}/web/?w=640&h=360&script=${script}`);
         await page.waitForFunction(() => window.pora && (window.pora.status().frames > 5 || window.pora.status().error), null, { timeout: 30_000 });
         assert.equal(await page.evaluate(() => window.pora.status().error), "");
+        assert.equal(await page.evaluate(() => window.pora.status().lighting), "rich", "web: the kind of lighting in use");
         await page.screenshot({ path: file });
       }
     }
@@ -242,7 +245,8 @@ async function lookPart(dir, blood) {
     for (let x = 0; x <= 0.7; x += 0.01) for (let far = 5; far <= 6.8; far += 0.02) leak = Math.max(leak, seen(x, -1.6, far)[2]);
     assert.ok(leak < 105, `${where}: water mirrors the moon through cracks in a wall (${leak})`);
     // Places no lamp reaches; the wanted light comes from tracing 60,000 rays from each
-    const q = readPng(room), scale = q.h / 2 / Math.tan(37.5 * Math.PI / 180);
+    let q = readPng(room);
+    const scale = q.h / 2 / Math.tan(37.5 * Math.PI / 180);
     // The mean of 8x8 pixels, because colors are spread over a 4x4 pattern of half the picture's size
     const inRoom = (x, y, z, wide = 8) => {
       const sum = [0, 0, 0], X = Math.round(q.w / 2 + x / (2.9 - z) * scale), Y = Math.round(q.h / 2 - (y - 2) / (2.9 - z) * scale);
@@ -262,11 +266,22 @@ async function lookPart(dir, blood) {
     let steps = 0;
     for (let y = 2.7; y < 3.3; y += 0.005) { const v = inRoom(0, y, -3, 1)[0]; if (v > 0.13 && v < 0.4) steps++; }
     assert.ok(steps >= 6, `${where}: a shadow far from what casts it has a hard edge (${steps} steps)`);
-    looks.push([people, night, rain, room]);
+    // The same for the sun, which comes in through a hole in the ceiling
+    q = readPng(sunny);
+    for (const [x, y, z, ...wanted] of [[-2, 4, -1.6, 0.136, 0.132], [0, 4, -2, 0.083, 0.078], [2, 4, -1.6, 0.041, 0.038], [-2, 3, -3, 0.082, 0.079], [0, 3, -3, 0.055, 0.051], [-1, 1.2, -3, 0.093, 0.083]]) {
+      const got = inRoom(x, y, z);
+      assert.ok(wanted.every((v, c) => Math.abs(got[c] / v - 1) < 0.25), `${where}: sunlight that bounces to (${x}, ${y}, ${z}) is ${got.map((v) => v.toFixed(3))} and should be ${wanted}`);
+    }
+    // The ceiling and the wall on the right are 0.2 m thick and keep the sun out up to their edges
+    for (const at of [[-2.99, 3.8, -1, 0], [2.93, 0.01, -1, 1]]) {
+      const got = inRoom(...at.slice(0, 3), 2)[at[3]];
+      assert.ok(got < 0.2, `${where}: the sun shines through a wall at (${at.slice(0, 3)}): ${got.toFixed(2)}`);
+    }
+    looks.push([people, night, rain, room, sunny]);
   }
-  for (const i of [0, 1, 2, 3]) {
+  for (const i of [0, 1, 2, 3, 4]) {
     const apart = meanDiff(readPng(looks[0][i]), readPng(looks[1][i]));
-    assert.ok(apart < 1, `${["characters look", "a lamp looks", "rain, grass and a statue look", "light that bounces looks"][i]} ${apart.toFixed(2)} levels different in the browser`);
+    assert.ok(apart < 1, `${["characters look", "a lamp looks", "rain, grass and a statue look", "light that bounces looks", "sunlight that bounces looks"][i]} ${apart.toFixed(2)} levels different in the browser`);
   }
   await page.context().close();
 }
@@ -329,7 +344,7 @@ try {
     if (process.platform === "darwin") {
       const shots = ["wait", want.script].map((script, i) => {
         const file = path.join(process.argv[2] || tmp, `${kind}_${i}.png`);
-        const r = json(game, ["render", file, "--script", script, "--size", "640x360"], tmp);
+        const r = json(game, ["render", file, "--script", script, "--size", "640x360", "--rays", "off"], tmp);
         assert.ok(r.boxes + r.flat > 5 && r.dropped === 0);
         return file;
       });

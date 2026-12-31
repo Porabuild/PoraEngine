@@ -109,6 +109,8 @@ function createFlatLayer(device, format, code, uniformBuf) {
 
 // Shadows of lamps, the numbers of `shaders/pora_common.slang`
 const SUN_SHADOW_PX = 2048, LAMP_TILE_PX = 512, LAMP_COLS = 4, LAMP_ROWS = 6;
+// The tiles of lamps and those of the sun, `SUN_TILES` in `scene_rich.slang`
+const BOUNCE_TILES = LAMP_COLS * LAMP_ROWS + 32;
 
 /** Rich lighting of new games, as in `pora_metal.m`: shadow pictures of lamps and the darkness in corners. */
 function createRichLight(device, code, { uniformBuf, lightBuf, bonePaletteBuf, meshPool, vtxBufLayout }) {
@@ -121,8 +123,8 @@ function createRichLight(device, code, { uniformBuf, lightBuf, bonePaletteBuf, m
   });
   const [bouncePso, openPso, blurPso] = ["bounce_points_cs", "occlusion_cs", "occlusion_blur_cs"].map((entryPoint) => device.createComputePipeline({ layout: "auto", compute: { module, entryPoint } }));
   let instances = null, lampGroup = null, draws = new Uint32Array(0), bounceGroup = null, openGroup = null, blurGroup = null, size = [0, 0];
-  // 16 points for each lamp tile that shine back, `BouncePoint` in `scene_rich.slang`
-  const bounceBuf = device.createBuffer({ size: LAMP_COLS * LAMP_ROWS * 16 * 48, usage: GPUBufferUsage.STORAGE });
+  // 16 points for each tile that shine back, `BouncePoint` in `scene_rich.slang`
+  const bounceBuf = device.createBuffer({ size: BOUNCE_TILES * 16 * 48, usage: GPUBufferUsage.STORAGE });
   const buffers = (list) => list.map(([binding, buffer]) => ({ binding, resource: { buffer } }));
   return {
     /** `lamp_draws` and `lamp_instances` of a `pora_game.Scene` */
@@ -161,7 +163,7 @@ function createRichLight(device, code, { uniformBuf, lightBuf, bonePaletteBuf, m
       const pass = enc.beginComputePass();
       pass.setPipeline(bouncePso);
       pass.setBindGroup(0, bounceGroup);
-      pass.dispatchWorkgroups(1, LAMP_COLS * LAMP_ROWS, 1);
+      pass.dispatchWorkgroups(1, BOUNCE_TILES, 1);
       for (const [pso, group] of [[openPso, openGroup], [blurPso, blurGroup]]) {
         pass.setPipeline(pso);
         pass.setBindGroup(0, group);

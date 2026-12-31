@@ -1,17 +1,44 @@
 /// Takes the place of a starter's game in `test_new_game.mjs`: Space draws the same boxes in another way, F a character and
-/// see-through shapes, R a lamp at night, Q a room lit by what bounces, E a statue and grass in the rain under the moon.
+/// see-through shapes, R a lamp at night, Q a room lit by what bounces, E a statue and grass in the rain under the moon,
+/// T a room lit by the sun through a hole in its ceiling. For `test_rays.mjs`: G a closed room with nothing but a glowing
+/// ball in it while the sun shines on it from outside, M a mirror and things behind the camera, Y shadows of something low
+/// and something high; N with F or M lets the character lie dead,
+/// W lets one walk across a bright floor.
 namespace game
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-pub struct Courtyard { pub turned: bool, pub people: bool, pub night: bool, pub rain: bool, pub room: bool }
+pub struct Courtyard { pub turned: bool, pub people: bool, pub night: bool, pub rain: bool, pub room: bool, pub sunny: bool, pub closed: bool, pub mirror: bool, pub plates: bool, pub dead: bool, pub walked: u32 }
 
 priv fn at(x: f32, y: f32, z: f32) -> pora_math.Vec3 { pora_math.Vec3.new(x, y, z) }
 
+priv fn mirror() -> pora_actor.Figure {
+    let f = pora_actor.Figure.new()
+    f.layer(pora_actor.Paint { color: [0.95f32; 3], surface: .Plain, rough: 0.05f32, metal: 1.0f32, glow: 0.0f32, wear: 0.0f32 }, .Stiff, 0.01f32)
+    f.fine(0.05f32)
+    f.slab(.Hips, at(0.0f32, 0.0f32, 0.0f32), at(1.5f32, 0.8f32, 0.05f32), 0.02f32, pora_math.QUAT_IDENTITY)
+    f
+}
+
+priv fn green_banner() -> pora_actor.Figure { pora_actor.banner([0.02f32, 0.5f32, 0.05f32]) }
+
+priv fn ghoul_at(place: pora_math.Vec3, dead: bool) -> pora_actor.Actor {
+    let a = pora_actor.Actor.new(place)
+    if dead {
+        a.play(.Die)
+        for _ in 0i32..150i32 { a.step(pora_math.VEC3_ZERO, .None) }
+    }
+    a
+}
+
 impl pora_game.Game for Courtyard {
     fn title() -> str { "Look probe" }
-    fn start(seed: u64) -> Courtyard { Courtyard { turned: false, people: false, night: false, rain: false, room: false } }
-    fn step(mut g: Courtyard, inp: pora_game.Input) { g.turned = inp.held(.Space); g.people = inp.held(.F); g.night = inp.held(.R); g.rain = inp.held(.E); g.room = inp.held(.Q) }
+    fn start(seed: u64) -> Courtyard { Courtyard { turned: false, people: false, night: false, rain: false, room: false, sunny: false, closed: false, mirror: false, plates: false, dead: false, walked: 0u32 } }
+    fn step(mut g: Courtyard, inp: pora_game.Input) {
+        g.turned = inp.held(.Space); g.people = inp.held(.F); g.night = inp.held(.R); g.rain = inp.held(.E); g.room = inp.held(.Q); g.sunny = inp.held(.T)
+        g.closed = inp.held(.G); g.mirror = inp.held(.M); g.plates = inp.held(.Y); g.dead = inp.held(.N)
+        if inp.held(.W) { g.walked += 1u32 }
+    }
     fn draw(g: Courtyard, mut s: pora_game.Scene) {
         s.camera = .Look { eye: at(0.0f32, 5.0f32, 7.0f32), target: at(0.0f32, 0.5f32, 0.0f32), fov_deg: 50.0f32 }
         if g.rain {
@@ -48,6 +75,68 @@ impl pora_game.Game for Courtyard {
             s.light(at(0.0f32, 1.6f32, 0.0f32), 12.0f32, [1.0f32; 3], 20.0f32)
             return
         }
+        if g.sunny {
+            // The sun meets a part of the floor and the foot of the red wall on the left; everything else gets what bounces
+            s.camera = .Look { eye: at(0.0f32, 2.0f32, 2.9f32), target: at(0.0f32, 2.0f32, 0.0f32), fov_deg: 75.0f32 }
+            s.sky = [0.0f32; 3]
+            s.sun = at(0.55f32, 1.0f32, 0.0f32)
+            s.sun_strength = 20.0f32
+            s.sun_color = [1.0f32; 3]
+            s.ambient = 0.0f32
+            let w = [0.7f32; 3]
+            s.cube(at(0.0f32, -0.1f32, 0.0f32), at(6.4f32, 0.2f32, 6.4f32), w)
+            for side in [-1.0f32, 1.0f32] {
+                s.cube(at(0.0f32, 2.0f32, 3.1f32 * side), at(6.4f32, 4.0f32, 0.2f32), w)
+                s.cube(at(2.1f32 * side, 4.1f32, 0.0f32), at(2.2f32, 0.2f32, 6.4f32), w)
+                s.cube(at(0.0f32, 4.1f32, 2.1f32 * side), at(2.0f32, 0.2f32, 2.2f32), w)
+            }
+            s.cube(at(-3.1f32, 2.0f32, 0.0f32), at(0.2f32, 4.0f32, 6.4f32), [0.7f32, 0.05f32, 0.05f32])
+            s.cube(at(3.1f32, 2.0f32, 0.0f32), at(0.2f32, 4.0f32, 6.4f32), w)
+            return
+        }
+        if g.closed {
+            s.camera = .Look { eye: at(0.0f32, 2.0f32, 2.9f32), target: at(0.0f32, 2.0f32, 0.0f32), fov_deg: 75.0f32 }
+            s.sky = [0.0f32; 3]
+            s.sun = at(0.55f32, 1.0f32, 0.3f32)
+            s.sun_strength = 20.0f32
+            s.sun_color = [1.0f32; 3]
+            s.ambient = 0.0f32
+            let w = [0.7f32; 3]
+            s.cube(at(0.0f32, -0.7f32, 0.0f32), at(30.0f32, 1.0f32, 30.0f32), w)
+            for y in [-0.1f32, 4.1f32] { s.cube(at(0.0f32, y, 0.0f32), at(6.4f32, 0.2f32, 6.4f32), w) }
+            for side in [-3.1f32, 3.1f32] {
+                s.cube(at(0.0f32, 2.0f32, side), at(6.4f32, 4.0f32, 0.2f32), w)
+                s.cube(at(side, 2.0f32, 0.0f32), at(0.2f32, 4.0f32, 6.4f32), w)
+            }
+            s.ball(at(1.0f32, 1.0f32, 0.0f32), 0.15f32, [0.05f32, 0.2f32, 1.0f32], 40.0f32)
+            return
+        }
+        if g.mirror {
+            // Everything but the mirror stands behind the camera
+            s.camera = .Look { eye: at(0.0f32, 1.6f32, 2.0f32), target: at(0.0f32, 1.6f32, 0.0f32), fov_deg: 50.0f32 }
+            s.sun = at(0.2f32, 0.8f32, -0.8f32)
+            s.cube(at(0.0f32, -0.5f32, 0.0f32), at(24.0f32, 1.0f32, 24.0f32), [0.3f32; 3])
+            s.prop("mirror", mirror, at(0.0f32, 0.65f32, -1.0f32), pora_math.QUAT_IDENTITY, 1.0f32, [1.0f32; 3])
+            s.cube(at(-2.0f32, 1.4f32, 6.0f32), at(1.0f32, 1.0f32, 1.0f32), [0.6f32, 0.03f32, 0.03f32])
+            s.prop("green", green_banner, at(2.0f32, 2.6f32, 6.0f32), pora_math.Quat.from_yaw(3.14159265f32), 1.0f32, [1.0f32; 3])
+            s.actor(ghoul_at(at(0.0f32, 0.0f32, 6.0f32), g.dead), "ghoul", pora_actor.ghoul, 0.0f32)
+            return
+        }
+        if g.walked > 0u32 {
+            s.camera = .Look { eye: at(0.0f32, 1.6f32, 4.0f32), target: at(0.0f32, 0.9f32, 0.0f32), fov_deg: 50.0f32 }
+            s.cube(at(0.0f32, -0.5f32, 0.0f32), at(24.0f32, 1.0f32, 24.0f32), [0.6f32; 3])
+            let a = pora_actor.Actor.new(at(-0.8f32, 0.0f32, 0.0f32))
+            for _ in 0u32..g.walked { a.step(at(1.0f32, 0.0f32, 0.0f32), .None) }
+            s.actor(a, "ghoul", pora_actor.ghoul, 0.0f32)
+            return
+        }
+        if g.plates {
+            s.sun = at(0.6f32, 1.0f32, 0.0f32)
+            s.cube(at(0.0f32, -0.5f32, 0.0f32), at(12.0f32, 1.0f32, 12.0f32), [0.5f32; 3])
+            s.cube(at(-1.0f32, 0.3f32, 1.0f32), at(1.0f32, 0.04f32, 2.0f32), [0.5f32; 3])
+            s.cube(at(6.2f32, 8.0f32, 1.0f32), at(1.0f32, 0.04f32, 2.0f32), [0.5f32; 3])
+            return
+        }
         if g.night {
             s.sky = [0.01f32; 3]
             s.sun_strength = 0.0f32
@@ -60,7 +149,7 @@ impl pora_game.Game for Courtyard {
         }
         s.cube(at(0.0f32, -0.5f32, 0.0f32), at(12.0f32, 1.0f32, 12.0f32), [0.05f32, 0.3f32, 0.1f32])
         if g.people {
-            s.actor(pora_actor.Actor.new(at(0.0f32, 0.0f32, 0.0f32)), "ghoul", pora_actor.ghoul, 0.0f32)
+            s.actor(ghoul_at(at(0.0f32, 0.0f32, 0.0f32), g.dead), "ghoul", pora_actor.ghoul, 0.0f32)
             // One shine in front of a box and one behind it
             for x in [-3.0f32, 3.0f32] { s.cube(at(x, 0.75f32, 0.0f32), at(1.6f32, 1.5f32, 0.4f32), [0.02f32; 3]) }
             s.glow(at(-3.0f32, 0.75f32, 1.0f32), 0.5f32, [0.1f32, 0.3f32, 1.0f32], 1.0f32)

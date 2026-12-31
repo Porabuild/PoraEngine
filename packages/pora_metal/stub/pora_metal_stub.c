@@ -189,6 +189,10 @@ int32_t pora_metal_validate_shader_dir(const char *shader_dir) {
     return -99;
 }
 
+int32_t pora_metal_can_trace(void) { return 0; }
+int32_t pora_metal_use_metalfx(void) { return 0; }
+int32_t pora_metal_upload_ray_meshes(const uint32_t *meshes, size_t count) { (void)meshes; (void)count; return -99; }
+
 int32_t pora_metal_set_lamp_shadows(const PoraLampDrawGpu *draws, size_t draw_count, const PoraDrawInstance *instances, size_t instance_count) {
     (void)draws; (void)draw_count; (void)instances; (void)instance_count;
     return -99;

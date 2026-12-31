@@ -3,6 +3,7 @@
 // Compiles offline via `slangc` to SPIR-V 1.6, Metal MSL, WebGPU WGSL, and DX12 HLSL SM 6.6.
 // Frozen Set 0 / Space 0 / @group(0) bindings matching `docs/WAVE6_ABI_CONTRACT.md` §2.1.
 #include "pora_common.slang"
+#include "pora_surface.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> u : register(b0, space0);
 [[vk::binding(1, 0)]] StructuredBuffer<DrawInstance> instances : register(t1, space0);
@@ -25,16 +26,18 @@ struct VertexIn {
 };
 
 struct VSOut {
+    // `centroid`: at an outline the middle of a pixel can lie outside the triangle, where all of these run wild and one
+    // pixel flashed white for a single picture
     float4 clip_pos : SV_Position;
-    float3 world_pos : TEXCOORD0;
-    float3 world_norm : TEXCOORD1;
-    float3 albedo : TEXCOORD2;
-    float4 pbr_params : TEXCOORD3;   // roughness, metallic, emissive, flash
-    float4 uv_mesh_tag : TEXCOORD4;  // uv.x, uv.y, mesh_id, cluster_tag
+    centroid float3 world_pos : TEXCOORD0;
+    centroid float3 world_norm : TEXCOORD1;
+    centroid float3 albedo : TEXCOORD2;
+    centroid float4 pbr_params : TEXCOORD3;   // roughness, metallic, emissive, flash
+    centroid float4 uv_mesh_tag : TEXCOORD4;  // uv.x, uv.y, mesh_id, cluster_tag
     nointerpolation uint inst_id : TEXCOORD5;
     nointerpolation uint meshlet_id : TEXCOORD6;
     // Figures and solids with a surface: the place in the T-pose or in the solid, so patterns stick to the body, and the surface kind + 1 (0: plain)
-    float4 figure : TEXCOORD7;
+    centroid float4 figure : TEXCOORD7;
     // Half size of a box with a surface, and 1; 0 for everything else
     nointerpolation float4 box : TEXCOORD8;
 };
@@ -48,18 +51,21 @@ float3 eval_ggx(float3 N, float3 V, float3 L, float3 albedo, float roughness, fl
     float NdotL = max(dot(N, L), 0.0);
     if (NdotL <= 0.0) return float3(0.0, 0.0, 0.0);
     float NdotV = max(dot(N, V), 1e-4);
-    float3 H = normalize(V + L);
-    float NdotH = max(dot(N, H), 0.0);
-    float VdotH = max(dot(V, H), 0.0);
+    // The half vector H = (V + L) / |V + L| only ever shows up in products
+    float VdotL = dot(V, L), per_length = rsqrt(max(2.0 + 2.0 * VdotL, 1e-6));
+    float NdotH = max((dot(N, V) + NdotL) * per_length, 0.0);
+    float VdotH = max((1.0 + VdotL) * per_length, 0.0);
     float a = max(roughness * roughness, 0.002);
     float a2 = a * a;
     float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
     float D = a2 / max(3.14159265 * denom * denom, 1e-6);
     float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
-    float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
+    // Smith's shadowing over 4 N.V N.L, which cancels
+    float G = 0.25 / ((NdotV * (1.0 - k) + k) * (NdotL * (1.0 - k) + k));
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
-    float3 F = F0 + (float3(1.0, 1.0, 1.0) - F0) * pow(1.0 - VdotH, 5.0);
-    float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    float away = 1.0 - VdotH, away2 = away * away;
+    float3 F = F0 + (float3(1.0, 1.0, 1.0) - F0) * (away2 * away2 * away);
+    float3 spec = D * G * F;
     float3 diff = (float3(1.0, 1.0, 1.0) - F) * (1.0 - metallic) * albedo * (1.0 / 3.14159265);
     return (diff + spec) * NdotL;
 }
@@ -168,7 +174,7 @@ float eval_vsm_smooth(float3 world_pos, float3 N, float3 sunL) {
 
     uint vw, vh;
     vsm_atlas.GetDimensions(vw, vh);
-    float receiver_z = sndc.z - max(u.gi_vsm_params.y, 0.0010) * (1.0 + 2.2 * (1.0 - ndl));
+    float receiver_z = sndc.z - u.gi_vsm_params.y * (1.0 + 2.2 * (1.0 - ndl));
     // The picture may go on below with the lamps
     float2 t = suv * (float)vw - 0.5;
     float2 f = frac(t);
@@ -206,11 +212,23 @@ float lamp_filter(int2 corner, float2 t, float gap, float receiver, float radius
     return blockers ? ((weights > 0.0) ? sum / weights : 0.0) : sum / 9.0;
 }
 
+// What rays found for a pixel (`scene_traced.slang`): light left of lamps 0 to 3, of the sun and of the other lamps, and
+// mirrored light with 1 where there is any
+struct RayLight { float4 lamps; float sun; float others; float4 mirror; };
+
+// `arena_traced.slang` is this file for pictures with traced light. Each of the two leaves out what only the other needs.
+#ifdef PORA_TRACED
+bool has_rays() { return true; }
+#else
+bool has_rays() { return false; }
+#endif
+
 // How wide a flame is
 static const float LAMP_SIZE_M = 0.10;
 
 // How much of lamp `li` reaches a point. The edge of a shadow is sharp where things touch and wider farther from them.
-float lamp_reaches(uint li, PointLightGpu l, float3 world_pos, float3 N) {
+float lamp_reaches(uint li, PointLightGpu l, float3 world_pos, float3 N, RayLight ray) {
+    if (has_rays()) return (li < 4u) ? ray.lamps[li] : ray.others;
     if (!has_rich_light() || li >= min((uint)u.gi_vsm_params.z, SHADOW_LAMPS) || l.color_intensity.w <= 0.0) return 1.0;
     float3 from = world_pos - l.pos_radius.xyz;
     float3 size = abs(from);
@@ -242,8 +260,9 @@ float lamp_reaches(uint li, PointLightGpu l, float3 world_pos, float3 N) {
 
 // How open the surroundings are, and in `light` what bounces off them, from the smaller picture of `occlusion_blur_cs`:
 // the neighbours at the same distance
-float surroundings_open(VSOut inp, out float3 light) {
+float surroundings_open(VSOut inp, out float3 light, out RayLight ray) {
     light = float3(0.0, 0.0, 0.0);
+    ray.lamps = float4(1.0, 1.0, 1.0, 1.0); ray.sun = 1.0; ray.others = 1.0; ray.mirror = float4(0.0, 0.0, 0.0, 0.0);
     if (!has_rich_light()) return 1.0;
     uint w, h;
     gi_ao_tex.GetDimensions(w, h);
@@ -252,6 +271,36 @@ float surroundings_open(VSOut inp, out float3 light) {
     int2 base = int2(floor(t));
     float2 f = t - floor(t);
     float sum = 0.0, weights = 0.0;
+    if (has_rays()) {
+        // New games have no texture atlas; its three places hold what the rays found
+        ray.lamps = float4(0.0, 0.0, 0.0, 0.0);
+        ray.sun = 0.0;
+        ray.others = 0.0;
+        float3 side = normalize(inp.world_norm);
+        float mirrors = 0.0;
+        for (int i = 0; i < 4; i++) {
+            int2 o = int2(i & 1, i >> 1), at = clamp(base + o, int2(0, 0), int2((int)w, (int)h) - 1);
+            float4 g = svt_normal_atlas.Load(int3(at, 0));
+            float k = ((o.x == 1) ? f.x : 1.0 - f.x) * ((o.y == 1) ? f.y : 1.0 - f.y) + 0.01;
+            k *= pow(saturate(dot(unpack_side(g.w), side)), 4.0) + 0.001;
+            k /= 0.02 + abs(g.z - own) / own;
+            float4 v = gi_ao_tex.Load(int3(at, 0)), m = rt_shadow_refl_tex.Load(int3(at, 0));
+            sum += v.w * k;
+            light += v.rgb * k;
+            ray.lamps += svt_indirection.Load(int3(at, 0)) * k;
+            ray.sun += g.x * k;
+            ray.others += g.y * k;
+            ray.mirror += m * k;
+            mirrors += m.w * k;
+            weights += k;
+        }
+        light /= weights;
+        ray.lamps /= weights;
+        ray.sun /= weights;
+        ray.others /= weights;
+        ray.mirror = (mirrors > 0.0) ? ray.mirror / mirrors : ray.mirror;
+        return sum / weights;
+    }
     for (int i = 0; i < 4; i++) {
         int2 o = int2(i & 1, i >> 1);
         float4 v = gi_ao_tex.Load(int3(clamp(base + o, int2(0, 0), int2((int)w, (int)h) - 1), 0));
@@ -271,83 +320,15 @@ float3 bounced(float open, float3 albedo) {
     return max(float3(open, open, open), ((open * a + b) * open + c) * open);
 }
 
-float4 scaled_noise(float3 p, float3 often, float height) {
-    float4 n = body_noise(p * often);
-    return float4(n.xyz * often, n.w - 0.5) * height;
-}
-
-// Fine structure of a surface: pores, folds and threads, grain, hammer marks. Height in metres (w) and slope (xyz).
-// `px` is the size of a pixel there, so nothing smaller than that is drawn.
-float4 surface_pattern(uint kind, float3 p, float px) {
-    float small = saturate(1.6 - px * 500.0);
-    if (kind == 1u) return scaled_noise(p, float3(420.0, 420.0, 420.0), 0.0007 * small) + scaled_noise(p, float3(130.0, 130.0, 130.0), 0.0012);
-    if (kind == 2u) {
-        float4 n = scaled_noise(p, float3(110.0, 110.0, 110.0), 0.0026);
-        float thread = saturate(1.5 - px * 2200.0);
-        if (thread > 0.0) {
-            float2 w = float2(p.y, p.x + p.z) * 1800.0;
-            n += float4(cos(w.y) * sin(w.x), cos(w.x) * sin(w.y), cos(w.y) * sin(w.x), 0.0) * (0.35 * thread);
-            n.w += sin(w.x) * sin(w.y) * 0.0006 * thread;
-        }
-        return n;
-    }
-    if (kind == 3u) {
-        float4 n = scaled_noise(p, float3(230.0, 230.0, 230.0), 0.0022 * small);
-        return ((n.w < 0.0) ? -n : n) + scaled_noise(p, float3(60.0, 60.0, 60.0), 0.0030);
-    }
-    if (kind == 4u) return scaled_noise(p, float3(420.0, 420.0, 60.0), 0.0004 * small) + scaled_noise(p, float3(46.0, 46.0, 46.0), 0.0022);
-    if (kind == 5u) return scaled_noise(p, float3(330.0, 60.0, 330.0), 0.0060 * small) + scaled_noise(p, float3(90.0, 30.0, 90.0), 0.0100);
-    if (kind == 6u) return scaled_noise(p, float3(150.0, 40.0, 150.0), 0.0035);
-    return float4(0.0, 0.0, 0.0, 0.0);
-}
-
-float4 surface_structure(uint kind, float3 p, float px) {
-    // Turned away from the axes of the body, or flat parts would show the grid of the noise
-    const float3 ax = float3(0.80, 0.36, -0.48), ay = float3(-0.60, 0.48, -0.64), az = float3(0.0, 0.80, 0.60);
-    float4 st = surface_pattern(kind, float3(dot(ax, p), dot(ay, p), dot(az, p)), px);
-    return float4(ax * st.x + ay * st.y + az * st.z, st.w);
-}
-
-float4 rock_octave(float3 p, float often, float height, float px) {
-    float seen = saturate(1.6 - px * often * 1.3);
-    return (seen > 0.0) ? scaled_noise(p, float3(often, often, often), height * seen) : float4(0.0, 0.0, 0.0, 0.0);
-}
-
-// Stone, wood and earth of things as large as houses. Slope (xyz), and in w how much lighter or darker it is.
-float4 ground_structure(uint kind, float3 q, float px) {
-    const float3 ax = float3(0.80, 0.36, -0.48), ay = float3(-0.60, 0.48, -0.64), az = float3(0.0, 0.80, 0.60);
-    float3 p = float3(dot(ax, q), dot(ay, q), dot(az, q));
-    if (kind == 8u) {
-        // Grain runs along the longest side, which `figure_light` turned to y
-        float3 g = float3(q.x + body_noise(q * float3(3.0, 0.7, 3.0)).w * 0.06, q.y, q.z);
-        float seen = saturate(1.6 - px * 90.0);
-        float4 n = scaled_noise(g, float3(28.0, 1.6, 28.0), 0.010);
-        float4 f = scaled_noise(g, float3(150.0, 5.0, 150.0), 0.0022 * seen);
-        return float4(n.xyz + f.xyz, n.w * 45.0 + f.w * 150.0);
-    }
-    float4 broad = body_noise(p * 1.7);
-    float4 a = rock_octave(p, 7.0, 0.030, px);
-    float4 b = rock_octave(p, 23.0, 0.0075, px);
-    float4 c = rock_octave(p, 90.0, 0.0020, px);
-    float4 st = float4(a.xyz + b.xyz + c.xyz, (broad.w - 0.5) * 0.7 + a.w * 11.0 + b.w * 48.0 + c.w * 150.0);
-    if (kind == 7u) {
-        // Thin cracks where a slow noise passes its middle, only in some places
-        float4 k = body_noise(p * 2.6 + 11.3);
-        float width = 0.012 + px * 2.0;
-        float crack = saturate(1.0 - abs(k.w - 0.5) / width) * smoothstep(0.50, 0.62, body_noise(p * 0.9 + 3.7).w);
-        st.w -= crack * 0.55;
-    } else {
-        st.xyz *= 1.5;
-        st.w += (saturate(b.w * 320.0 - 0.6)) * 0.5;
-    }
-    return float4(ax * st.x + ay * st.y + az * st.z, st.w);
-}
+// What a denoiser wants to know about a surface: the color of its soft light, how much it mirrors, where it faces and how
+// rough it is (`arena_traced.slang`)
+struct Look { float3 diffuse; float3 shine; float3 side; float rough; };
 
 // The rim of something that was just hit, nearly white, so it does not look like fire
 static const float3 HIT_COLOR = float3(0.42, 0.36, 0.30);
 
 // Light on a figure: real reflections, light through skin, soft cloth, and the fine structure of its surface
-float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
+float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy, out Look look) {
     uint kind = (uint)round(inp.figure.w) - 1u;
     float3 N = normalize(inp.world_norm);
     float3 to_eye = u.camera_pos_time.xyz - inp.world_pos;
@@ -355,57 +336,25 @@ float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
     float3 V = to_eye / max(far, 1e-4);
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float3 bounce;
-    float near_open = surroundings_open(inp, bounce);
+    RayLight ray;
+    float near_open = surroundings_open(inp, bounce, ray);
     float open = min(inp.uv_mesh_tag.x, near_open);
     float3 albedo = inp.albedo;
     float roughness = inp.pbr_params.x;
     float metallic = inp.pbr_params.y;
-    float shadow = (((uint)u.svt_params.w & PORA_FLAG_VSM) != 0u) ? eval_vsm_smooth(inp.world_pos, N, sunL) : 1.0;
+    float shadow = has_rays() ? ray.sun : ((((uint)u.svt_params.w & PORA_FLAG_VSM) != 0u) ? eval_vsm_smooth(inp.world_pos, N, sunL) : 1.0);
 
     if (kind >= 7u && kind <= 9u) {
-        float3 p = inp.figure.xyz;
-        float px = max(length(dpx), length(dpy));
         // From a slope in the solid to one in the world
         float3 r1 = cross(wy, N), r2 = cross(N, wx);
         float det = dot(wx, r1);
         float inv = (abs(det) > 1e-12) ? 1.0 / det : 0.0;
-        // Every block is cut from another place; sculpted things have a color of their own at every point
-        float3 cut = p + ((inp.box.w < -0.5) ? float3(0.0, 0.0, 0.0) : frac(float3(dot(inp.box.xyz, float3(3.1, 5.7, 7.3)), dot(inp.albedo, float3(91.0, 57.0, 33.0)), dot(inp.albedo, float3(37.0, 77.0, 119.0)))) * 40.0);
-        if (kind == 8u && inp.box.x > max(inp.box.y, inp.box.z)) cut = cut.yxz;
-        else if (kind == 8u && inp.box.z > inp.box.y) cut = cut.xzy;
-        float4 st = ground_structure(kind, cut, px);
-        if (kind == 8u && inp.box.x > max(inp.box.y, inp.box.z)) st.xyz = st.yxz;
-        else if (kind == 8u && inp.box.z > inp.box.y) st.xyz = st.xzy;
-        float3 slope = st.xyz;
-        float shade = st.w;
-        if (inp.box.w > 0.5) {
-            // Edges are round and worn, more in some places than in others
-            float rough_edge = body_noise(cut * 13.0).w;
-            float limit = 0.45 * min(inp.box.x, min(inp.box.y, inp.box.z));
-            float r = max(min((kind == 7u) ? 0.012 + 0.055 * rough_edge * rough_edge : 0.012, limit), px * 0.75);
-            float3 d = max(inp.box.xyz - abs(p), float3(0.0, 0.0, 0.0));
-            // The side that is looked at has no distance to itself
-            float3 on = step(d, min(d.x, min(d.y, d.z)) + 1e-6);
-            float3 t = (float3(1.0, 1.0, 1.0) - on) * saturate(1.0 - d / r);
-            slope -= sign(p) * t * t * 0.9;
-            shade += dot(t, t) * 0.35;
-        }
-        float sx = dot(slope, dpx), sy = dot(slope, dpy);
-        N = normalize(N - (r1 * sx + r2 * sy) * inv);
-        albedo *= max(1.0 + shade * 0.75, 0.25);
-        roughness = saturate(roughness - shade * 0.12);
-        // Rain: everything gets darker and shinier, and water stands in the low places
-        float wet = saturate(u.post_params.z);
-        if (wet > 0.0) {
-            float3 flat_n = normalize(inp.world_norm);
-            float3 ground = float3(inp.world_pos.x, 0.0, inp.world_pos.z);
-            float low = body_noise(ground * 0.55).w * 0.62 + body_noise(ground * 1.7 + 5.3).w * 0.28 - shade * 0.10;
-            float edge = 0.66 - 0.32 * wet;
-            float water = smoothstep(edge, edge + 0.07, low) * smoothstep(0.90, 0.98, flat_n.y);
-            albedo *= lerp(1.0 - 0.38 * wet, 0.30, water);
-            roughness = lerp(lerp(roughness, 0.42, wet * 0.75), 0.10, water);
-            N = normalize(lerp(N, flat_n, water * 0.96));
-        }
+        float3 flat_n = normalize(inp.world_norm);
+        SolidSurface st = solid_surface(kind, inp.figure.xyz, inp.box, inp.world_pos, flat_n, albedo, roughness, max(length(dpx), length(dpy)), saturate(u.post_params.z));
+        N = normalize(N - (r1 * dot(st.slope, dpx) + r2 * dot(st.slope, dpy)) * inv);
+        N = normalize(lerp(N, flat_n, st.water * 0.96));
+        albedo = st.albedo;
+        roughness = st.roughness;
     }
     // The structure fades before it gets smaller than a pixel
     float zoom = length(float3(u.vp_col0.y, u.vp_col1.y, u.vp_col2.y));
@@ -435,16 +384,20 @@ float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
     float3 tint = lerp(float3(1.0, 1.0, 1.0), sky_c / max(dot(sky_c, float3(0.2126, 0.7152, 0.0722)), 1e-3), 0.3);
     float3 around = tint * u.sun_color_ambient.w;
     lit += albedo * (1.0 - metallic) * around * (lerp(0.45, 1.0, N.y * 0.5 + 0.5) * open);
-    lit += albedo * (1.0 - metallic) * bounce * open;
+    // Rays have already found what stands near; only folds that the mesh leaves out remain
+    lit += albedo * (1.0 - metallic) * bounce * (has_rays() ? inp.uv_mesh_tag.x : open);
     // What the surface mirrors: bright sky, a brighter horizon and dark ground, blurred on rough surfaces
     float3 R = reflect(-V, N);
-    float blur = 0.12 + roughness * 0.75;
-    float sky_part = smoothstep(-blur, blur, R.y + 0.05);
-    float band = exp(-R.y * R.y * (14.0 - 11.0 * roughness)) * 0.8;
-    float3 mirrored = around * (lerp(0.22, 1.25, sky_part) + band * sky_part);
+    float3 mirrored = around * sky_mirror(R.y, roughness) * (open * open);
+    // Rays know what really stands there
+    if (ray.mirror.w > 0.0) mirrored = lerp(ray.mirror.rgb, mirrored, saturate((roughness / TRACED_ROUGHNESS - 0.7) / 0.3));
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
     float3 F = F0 + (max(float3(1.0, 1.0, 1.0) * (1.0 - roughness), F0) - F0) * pow(graze, 5.0);
-    lit += mirrored * F * (open * open);
+    lit += mirrored * F;
+    look.diffuse = albedo * (1.0 - metallic);
+    look.shine = F;
+    look.side = N;
+    look.rough = roughness;
     if (kind == 2u || kind == 5u) lit += albedo * around * (graze * graze * graze * 0.5 * open);
 
     uint light_count = min((uint)u.viewport_counts.z, FLAT_LIGHTS_MAX);
@@ -456,7 +409,10 @@ float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
         if (ratio < 1.0) {
             float win = 1.0 - ratio;
             float3 L = toL * rsqrt(max(dist2, 1e-4));
-            if (dot(N, L) > 0.0) lit += eval_ggx(N, V, L, albedo, roughness, metallic) * l.color_intensity.rgb * (win * win / (dist2 + 0.55) * lerp(open, 1.0, 0.5) * lamp_reaches(li, l, inp.world_pos, normalize(inp.world_norm)));
+            if (dot(N, L) > 0.0) {
+                float reach = lamp_reaches(li, l, inp.world_pos, normalize(inp.world_norm), ray);
+                if (reach > 0.002) lit += eval_ggx(N, V, L, albedo, roughness, metallic) * l.color_intensity.rgb * (win * win / (dist2 + 0.55) * lerp(open, 1.0, 0.5) * reach);
+            }
             if (through > 0.0) lit += albedo * l.color_intensity.rgb * (through * saturate(-dot(N, L)) * 0.31831 * win * win / (dist2 + 0.55));
         }
     }
@@ -464,21 +420,26 @@ float3 figure_light(VSOut inp, float3 dpx, float3 dpy, float3 wx, float3 wy) {
 }
 
 // Light on a plain solid
-float3 plain_light(VSOut inp) {
+float3 plain_light(VSOut inp, out Look look) {
     float3 N = normalize(inp.world_norm);
     float3 V = normalize(u.camera_pos_time.xyz - inp.world_pos);
     float3 sunL = normalize(u.sun_dir_intensity.xyz);
     float3 albedo = inp.albedo;
+    look.diffuse = albedo;
+    look.shine = float3(0.0, 0.0, 0.0);
+    look.side = N;
+    look.rough = 1.0;
     float ndl = max(dot(N, sunL), 0.0);
-    float shadow = (((uint)u.svt_params.w & PORA_FLAG_VSM) != 0u) ? eval_vsm_smooth(inp.world_pos, N, sunL) : 1.0;
+    float3 bounce;
+    RayLight ray;
+    float open = surroundings_open(inp, bounce, ray);
+    float shadow = has_rays() ? ray.sun : ((((uint)u.svt_params.w & PORA_FLAG_VSM) != 0u) ? eval_vsm_smooth(inp.world_pos, N, sunL) : 1.0);
     float3 light = u.sun_color_ambient.rgb * (u.sun_dir_intensity.w * ndl * 0.31831 * shadow);
 
     // `ambient` is the strength alone and the sky only tints it, so shadows do not turn blue
-    float3 bounce;
-    float open = surroundings_open(inp, bounce);
     float3 sky_c = u.sky_zenith_fog.rgb;
     float3 tint = sky_c / max(dot(sky_c, float3(0.2126, 0.7152, 0.0722)), 1e-3);
-    light += lerp(float3(1.0, 1.0, 1.0), tint, 0.3) * (u.sun_color_ambient.w * lerp(0.6, 1.0, N.y * 0.5 + 0.5)) * bounced(open, albedo) + bounce * open;
+    light += lerp(float3(1.0, 1.0, 1.0), tint, 0.3) * (u.sun_color_ambient.w * lerp(0.6, 1.0, N.y * 0.5 + 0.5)) * bounced(open, albedo) + bounce * (has_rays() ? 1.0 : open);
 
     uint light_count = min((uint)u.viewport_counts.z, FLAT_LIGHTS_MAX);
     for (uint li = 0u; li < light_count; li++) {
@@ -489,7 +450,7 @@ float3 plain_light(VSOut inp) {
         if (ratio < 1.0) {
             float win = 1.0 - ratio;
             float facing = max(dot(N, toL) * rsqrt(max(dist2, 1e-4)), 0.0);
-            if (facing > 0.0) light += l.color_intensity.rgb * (win * win * facing * 0.31831 / (dist2 + 0.55) * lamp_reaches(li, l, inp.world_pos, N));
+            if (facing > 0.0) light += l.color_intensity.rgb * (win * win * facing * 0.31831 / (dist2 + 0.55) * lamp_reaches(li, l, inp.world_pos, N, ray));
         }
     }
     float edge = 1.0 - max(dot(N, V), 0.0);
@@ -498,12 +459,12 @@ float3 plain_light(VSOut inp) {
 
 // The light of games made with `pora new`, the same in the direct pass (Metal) and the pass with a separate tone
 // mapper (browser, Vulkan, DX12). A white surface that faces the sun comes out at about 1.
-float3 flat_light(VSOut inp) {
+float3 flat_light(VSOut inp, out Look look) {
     // Browsers want these before any branch that differs between pixels
     float3 dpx = ddx(inp.figure.xyz), dpy = ddy(inp.figure.xyz), wx = ddx(inp.world_pos), wy = ddy(inp.world_pos);
     float3 lit;
-    if (inp.figure.w > 0.5) lit = figure_light(inp, dpx, dpy, wx, wy);
-    else lit = plain_light(inp);
+    if (inp.figure.w > 0.5) lit = figure_light(inp, dpx, dpy, wx, wy, look);
+    else lit = plain_light(inp, look);
     if (u.sky_zenith_fog.w <= 0.0) return lit;
     return lerp(u.sky_zenith_fog.rgb, lit, exp(-length(u.camera_pos_time.xyz - inp.world_pos) * u.sky_zenith_fog.w));
 }
@@ -721,8 +682,7 @@ float3 world_sky(float3 d, float px) {
     return sky + sun_c * (halo * lerp(1.0, 0.35, cloud));
 }
 
-[shader("fragment")]
-float4 sky_fs(SkyOut inp) : SV_Target {
+float4 sky_color(SkyOut inp) {
     float mode = u.ground_color_mode.w;
     if (mode > 2.5 && mode < 3.5) return float4(1.0, 1.0, 1.0, 1.0);
     if (mode > 3.5 && mode < 4.5) return float4(0.01, 0.01, 0.03, 1.0);
@@ -783,8 +743,10 @@ float4 sky_fs(SkyOut inp) : SV_Target {
     return float4(agx_tonemap_srgb(sky * u.sky_horizon_exp.w), 1.0);
 }
 
-[shader("vertex")]
-VSOut arena_vs(VertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+[shader("fragment")]
+float4 sky_fs(SkyOut inp) : SV_Target { return sky_color(inp); }
+
+VSOut arena_point(VertexIn v, uint vid, uint iid) {
     DrawInstance inst = instances[iid];
     float3 local_pos = v.pos_u.xyz;
     float3 local_norm = v.norm_v.xyz;
@@ -848,6 +810,9 @@ VSOut arena_vs(VertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     }
     return o;
 }
+
+[shader("vertex")]
+VSOut arena_vs(VertexIn v, uint vid : SV_VertexID, uint iid : SV_InstanceID) { return arena_point(v, vid, iid); }
 
 [shader("fragment")]
 float4 arena_fs(VSOut inp) : SV_Target {
@@ -1181,7 +1146,8 @@ float4 arena_fs(VSOut inp) : SV_Target {
     }
 
     if (mode < 0.5 && wants_true_color(u.reserved0.z)) {
-        float3 lit = flat_light(inp);
+        Look look;
+        float3 lit = flat_light(inp, look);
         if ((flags & PORA_FLAG_HDR_POST) != 0u) return float4(lit, 0.0);
         return float4(true_color_srgb(lit * ((u.post_params.x > 0.01) ? u.post_params.x : 1.0)), 1.0);
     }
@@ -1477,8 +1443,10 @@ float4 arena_fs(VSOut inp) : SV_Target {
 [shader("fragment")]
 float4 arena_esports_fs(VSOut inp) : SV_Target {
     if (u.ground_color_mode.w < 0.5 && wants_true_color(u.reserved0.z)) {
-        if (has_rich_light()) return float4(flat_light(inp), 0.0);
-        return float4(true_color_srgb(flat_light(inp) * ((u.post_params.x > 0.01) ? u.post_params.x : 1.0)), 1.0);
+        Look look;
+        float3 lit = flat_light(inp, look);
+        if (has_rich_light()) return float4(lit, 0.0);
+        return float4(true_color_srgb(lit * ((u.post_params.x > 0.01) ? u.post_params.x : 1.0)), 1.0);
     }
     float3 N = normalize(inp.world_norm);
     float3 V = normalize(u.camera_pos_time.xyz - inp.world_pos);

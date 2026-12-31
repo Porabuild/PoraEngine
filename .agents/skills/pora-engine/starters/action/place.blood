@@ -130,19 +130,109 @@ fn draw_gate(mut s: pora_game.Scene, raised: f32) {
     s.surface = .Plain
 }
 
-/// One straight wall of blocks from `a` to `b`, broken at the top when `ragged`
-priv fn draw_wall(mut s: pora_game.Scene, a: pora_math.Vec3, b: pora_math.Vec3, rows: i32, ragged: f32, seed: i32) {
+const IVY: [f32; 3] = [0.075f32, 0.105f32, 0.030f32]
+
+/// How high the courses of all walls are, from the ground; the sixth is a band that stands out
+const COURSES: [f32; 6] = [0.66f32, 0.50f32, 0.80f32, 0.44f32, 0.72f32, 0.46f32]
+
+/// How far the joint between two pieces of a wall is from its place, so that no joint goes through all courses. A wall
+/// ends straight at joint -1.
+priv fn joint(j: i32, row: i32, seed: i32) -> f32 {
+    if j < 0i32 { 0.0f32 } else { 0.30f32 - 0.60f32 * (row % 2i32).to_f32() + 0.36f32 * (uneven(j * 3i32 + seed, row) - 0.5f32) }
+}
+
+/// The color of one old stone: most are alike, some are warmer or colder, and a few are nearly black
+fn old_stone(a: i32, b: i32, dark: f32, spread: f32) -> [f32; 3] {
+    let (c, t) = (dark + spread * uneven(a, b), uneven(b, a + 5i32) - 0.5f32)
+    let k = if uneven(a + 3i32, b * 7i32) > 0.91f32 { c * 0.60f32 } else { c }
+    [k * (1.0f32 + 0.12f32 * t), k * 0.95f32, k * (0.88f32 - 0.16f32 * t)]
+}
+
+/// A piece of a wall, `long` metres of it around `foot` and up to `top` high, of stones of many sizes. Joint `j` is at its
+/// left end and `next` at its right one. Returns how high it is without the broken course at the top.
+fn draw_masonry(mut s: pora_game.Scene, foot: pora_math.Vec3, yaw: f32, long: f32, top: f32, j: i32, next: i32, seed: i32) -> f32 {
     s.surface = .Stone
+    let along = pora_math.Quat.from_yaw(yaw).turn(pora_math.VEC3_RIGHT)
+    let (y, core, row) = (0.0f32, 0.0f32, 0i32)
+    while y + COURSES[(row % 6i32).to_u64()] <= top {
+        let h = COURSES[(row % 6i32).to_u64()]
+        let last = y + h + COURSES[((row + 1i32) % 6i32).to_u64()] > top
+        let (l, r) = (joint(j, row, seed) - long * 0.5f32, joint(next, row, seed) + long * 0.5f32)
+        let n = 1i32 + (uneven(j * 7i32 + seed, row * 3i32 + 1i32) * 2.6f32).to_i32()
+        let from = l
+        for k in 0i32..n {
+            let id = j * 5i32 + k * 31i32 + seed
+            let to = if k == n - 1i32 { r } else { l + (r - l) * ((k + 1i32).to_f32() + 0.5f32 * (uneven(id, row) - 0.5f32)) / n.to_f32() }
+            let (mid, wide) = ((from + to) * 0.5f32, to - from)
+            from = to
+            // The top is broken, and here and there a stone has fallen out
+            if last && uneven(id, 17i32) < 0.4f32 || row % 6i32 != 5i32 && row > 0i32 && uneven(id + 2i32, row + 29i32) > 0.965f32 { continue }
+            let u = uneven(row, id)
+            let deep = if row == 0i32 { 1.08f32 } else if row % 6i32 == 5i32 { 1.12f32 } else { 0.88f32 + 0.13f32 * u * u }
+            s.cube_with(foot.add(along.scale(mid)).add(at(0.0f32, y + h * 0.5f32, 0.0f32)), at(wide - 0.025f32, h - 0.018f32, deep), yaw, old_stone(id, row, 0.150f32, 0.095f32), 0.0f32)
+        }
+        y += h
+        if !last { core = y }
+        row += 1i32
+    }
+    // Dark mortar behind them, or light shines through the joints
+    if core > 0.0f32 { s.cube_with(foot.add(at(0.0f32, core * 0.5f32 - 0.02f32, 0.0f32)), at(long, core - 0.04f32, 0.66f32), yaw, MORTAR, 0.0f32) }
+    core
+}
+
+/// One straight wall from `a` to `b`, broken at the top when `ragged`; all heights in metres
+priv fn draw_wall(mut s: pora_game.Scene, a: pora_math.Vec3, b: pora_math.Vec3, high: f32, ragged: f32, seed: i32) {
     let way = b.sub(a)
     let n = std.f32.round(way.len() / 2.4f32).to_i32()
-    let (long, yaw) = (way.len() / n.to_f32(), std.f32.atan2(-way.z, way.x))
-    for row in 0i32..rows { for i in 0i32..n {
-        if row.to_f32() > rows.to_f32() - ragged * uneven(i / 2i32 + seed, 5i32) - 0.7f32 * uneven(i, seed) { continue }
-        let c = 0.115f32 + 0.070f32 * uneven(i + seed * 7i32, row)
-        let mid = a.lerp(b, (i.to_f32() + 0.5f32) / n.to_f32()).add(at(0.0f32, 0.36f32 + row.to_f32() * 0.72f32, 0.0f32))
-        s.cube_with(mid, at(long - 0.03f32, 0.70f32, 0.90f32 + 0.07f32 * uneven(row, i + seed)), yaw, [c, c * 0.95f32, c * 0.88f32], 0.0f32)
-        s.cube_with(mid, at(long, 0.72f32, 0.86f32), yaw, MORTAR, 0.0f32)
-    } }
+    for i in 0i32..n {
+        let top = high - ragged * uneven(i / 2i32 + seed, 5i32) - 0.5f32 * uneven(i, seed)
+        let foot = a.lerp(b, (i.to_f32() + 0.5f32) / n.to_f32())
+        let whole = draw_masonry(mut s, foot, std.f32.atan2(-way.z, way.x), way.len() / n.to_f32(), top, if i == 0i32 { -1i32 } else { i }, if i == n - 1i32 { -1i32 } else { i + 1i32 }, seed)
+        // Ivy hangs on the side of the hall, but not where the camera follows through the passage
+        if foot.z > -25.0f32 && std.f32.abs(foot.x) < 6.0f32 { continue }
+        let side = at(-way.z, 0.0f32, way.x).normalize_or_zero()
+        let out = if side.dot(HALL.sub(foot)) > 0.0f32 { side } else { side.neg() }
+        if whole > 1.5f32 && uneven(i, seed + 23i32) > 0.55f32 { s.ivy(foot.add(out.scale(0.50f32)).add(at(0.0f32, std.f32.min(whole, 4.4f32), 0.0f32)), out, 1.7f32 + 1.3f32 * uneven(i, seed + 27i32), IVY) }
+    }
+}
+
+/// A stone pier that holds up a wall: `out` points away from the wall
+fn draw_pier(mut s: pora_game.Scene, foot: pora_math.Vec3, out: pora_math.Vec3, high: f32, seed: i32) {
+    s.surface = .Stone
+    let yaw = std.f32.atan2(out.x, out.z)
+    s.cube_with(foot.add(at(0.0f32, 0.20f32, 0.0f32)), at(1.30f32, 0.40f32, 0.80f32), yaw, old_stone(seed, 1i32, 0.12f32, 0.05f32), 0.0f32)
+    let n = (high / 0.62f32).to_i32()
+    for k in 0i32..n {
+        let w = if k % 2i32 == 0i32 { 1.02f32 } else { 0.94f32 }
+        s.cube_with(foot.add(at(0.0f32, 0.71f32 + 0.62f32 * k.to_f32(), 0.0f32)), at(w, 0.60f32, 0.62f32 - 0.03f32 * uneven(k, seed)), yaw, old_stone(seed, k + 2i32, 0.12f32, 0.07f32), 0.0f32)
+    }
+    let turn = pora_math.Quat.from_yaw(yaw).mul(pora_math.Quat.from_axis_angle(pora_math.VEC3_RIGHT, 0.42f32))
+    s.cube_turned(foot.add(at(0.0f32, 0.46f32 + 0.62f32 * n.to_f32(), 0.0f32)).sub(out.scale(0.06f32)), at(1.16f32, 0.16f32, 0.90f32), turn, old_stone(seed, 9i32, 0.15f32, 0.04f32), 0.0f32)
+}
+
+/// One square of paving: a whole slab, or one that was cut or has cracked into pieces. Some have sunk and tilted.
+fn draw_slab(mut s: pora_game.Scene, p: pora_math.Vec3, size: f32, a: i32, b: i32, dark: f32) {
+    let u = uneven(a * 3i32 + 1i32, b * 5i32 + 2i32)
+    let v = 0.36f32 + 0.28f32 * uneven(b, a * 9i32)
+    // Middle and size of up to four pieces, as parts of the square
+    let whole: [f32; 4] = [0.5f32, 0.5f32, 1.0f32, 1.0f32]
+    let pieces = [whole; 4]
+    let n = if u < 0.40f32 { 1u64 } else if u < 0.84f32 { 2u64 } else { 4u64 }
+    for k in 0u64..n {
+        let (x, z) = (k % 2u64 == 0u64, k < 2u64)
+        let (first, second) = (if x { [v * 0.5f32, v] } else { [(1.0f32 + v) * 0.5f32, 1.0f32 - v] }, if z { [v * 0.5f32, v] } else { [(1.0f32 + v) * 0.5f32, 1.0f32 - v] })
+        if n == 2u64 { pieces[k] = if u < 0.62f32 { [first[0], 0.5f32, first[1], 1.0f32] } else { [0.5f32, first[0], 1.0f32, first[1]] } }
+        if n == 4u64 { pieces[k] = [first[0], second[0], first[1], second[1]] }
+    }
+    // The last ones are not cut but cracked: their pieces have turned a little
+    let loose = if u > 0.92f32 || u > 0.76f32 && u < 0.84f32 { 1.0f32 } else { 0.25f32 }
+    for k in 0u64..n {
+        let (q, id) = (pieces[k], a * 7i32 + k.to_i32() * 3i32)
+        let w = uneven(id, b)
+        let turn = pora_math.Quat.from_axis_angle(at(uneven(b, id) - 0.5f32, 0.0f32, w - 0.5f32), 0.020f32 * loose * uneven(id + 1i32, b)).mul(pora_math.Quat.from_yaw(0.05f32 * loose * (w - 0.5f32)))
+        let mid = p.add(at((q[0] - 0.5f32) * size, -0.112f32 + 0.012f32 * w - 0.012f32 * loose, (q[1] - 0.5f32) * size))
+        s.cube_turned(mid, at(size * q[2] - 0.035f32, 0.2f32, size * q[3] - 0.035f32), turn, old_stone(id, b, dark, 0.080f32), 0.0f32)
+    }
 }
 
 fn red_carpet() -> pora_actor.Figure { pora_actor.carpet([0.085f32, 0.008f32, 0.008f32], [0.16f32, 0.085f32, 0.022f32]) }
@@ -151,20 +241,26 @@ fn red_carpet() -> pora_actor.Figure { pora_actor.carpet([0.085f32, 0.008f32, 0.
 /// seen close by.
 fn draw_hall(mut s: pora_game.Scene, time: f32, near: bool) {
     s.surface = .Stone
-    for x in -8i32..=8i32 { for z in 0i32..24i32 {
+    for x in -8i32..=8i32 { for z in 0i32..25i32 {
         let p = at(x.to_f32() * 1.4f32, 0.0f32, -14.3f32 - 1.4f32 * z.to_f32())
         if std.f32.abs(p.x) > (if p.z > -24.6f32 { 2.9f32 } else { 11.6f32 }) { continue }
-        let c = 0.075f32 + 0.075f32 * uneven(x + 40i32, z)
-        s.cube_with(at(p.x, -0.110f32 + 0.010f32 * uneven(z, x), p.z), at(1.365f32, 0.2f32, 1.365f32), 0.0f32, [c, c * 0.96f32, c * 0.91f32], 0.0f32)
+        // Light and dark squares take turns, as far as one can still see it
+        draw_slab(mut s, p, 1.4f32, x + 40i32, z, if (x + 40i32 + z) % 2i32 == 0i32 { 0.055f32 } else { 0.100f32 })
     } }
     for side in [-1.0f32, 1.0f32] {
         let k = side.to_i32()
-        draw_wall(mut s, at(side * 3.1f32, 0.0f32, -14.6f32), at(side * 3.1f32, 0.0f32, -24.0f32), 6i32, 2.0f32, 3i32 + k)
-        draw_wall(mut s, at(side * 3.0f32, 0.0f32, -24.0f32), at(side * 11.8f32, 0.0f32, -24.0f32), 8i32, 1.5f32, 9i32 + k)
-        draw_wall(mut s, at(side * 11.6f32, 0.0f32, -24.0f32), at(side * 11.6f32, 0.0f32, -48.2f32), 8i32, 3.0f32, 15i32 + k)
+        draw_wall(mut s, at(side * 3.1f32, 0.0f32, -14.6f32), at(side * 3.1f32, 0.0f32, -24.0f32), 4.4f32, 1.4f32, 3i32 + k)
+        draw_wall(mut s, at(side * 3.0f32, 0.0f32, -24.0f32), at(side * 11.8f32, 0.0f32, -24.0f32), 5.9f32, 1.1f32, 9i32 + k)
+        draw_wall(mut s, at(side * 11.6f32, 0.0f32, -24.0f32), at(side * 11.6f32, 0.0f32, -48.2f32), 5.9f32, 0.9f32, 15i32 + k)
     }
-    draw_wall(mut s, at(-11.8f32, 0.0f32, -48.3f32), at(11.8f32, 0.0f32, -48.3f32), 9i32, 2.0f32, 21i32)
+    draw_wall(mut s, at(-11.8f32, 0.0f32, -48.3f32), at(11.8f32, 0.0f32, -48.3f32), 6.6f32, 1.4f32, 21i32)
     if !near { s.surface = .Plain; return }
+    for k in 0i32..8i32 {
+        let side = if k % 2i32 == 0i32 { -1.0f32 } else { 1.0f32 }
+        let p = at(side * 11.12f32, 0.0f32, -28.8f32 - 4.8f32 * (k / 2i32).to_f32())
+        draw_pier(mut s, p, at(-side, 0.0f32, 0.0f32), 3.2f32 + 1.4f32 * uneven(k, 3i32), k + 60i32)
+        s.prop("pebbles", pora_actor.pebbles, p.add(at(-side * 0.9f32, -0.015f32, 1.2f32)), pora_math.Quat.from_yaw(k.to_f32() * 1.3f32), 1.0f32, [1.6f32; 3])
+    }
 
     for i in PILLARS..PILLARS + HALL_PILLARS {
         let p = pillar(i)
@@ -172,7 +268,7 @@ fn draw_hall(mut s: pora_game.Scene, time: f32, near: bool) {
         if is_broken(i) { s.prop("rubble", pora_actor.rubble, p.add(at(1.5f32, -0.03f32, 0.4f32)), pora_math.Quat.from_yaw(p.z), 1.0f32, [1.8f32; 3]) }
         let wall = at(if p.x > 0.0f32 { 10.7f32 } else { -10.7f32 }, 0.0f32, p.z - 2.3f32)
         let look = pora_math.Quat.from_yaw(pora_actor.yaw_of(at(-wall.x, 0.0f32, 0.0f32)))
-        if i % 4u32 < 2u32 { s.prop("statue", pora_actor.statue, wall, look, 1.25f32, [1.9f32; 3]) } else { s.prop("banner", red_banner, wall.add(at(if p.x > 0.0f32 { 0.35f32 } else { -0.35f32 }, 4.6f32, 0.0f32)), look, 1.25f32, pora_game.WHITE) }
+        if i % 4u32 < 2u32 { s.prop("statue", pora_actor.statue, wall, look, 1.25f32, [1.9f32; 3]) } else { s.prop("banner", red_banner, wall.add(at(if p.x > 0.0f32 { 0.30f32 } else { -0.30f32 }, 3.55f32, 0.0f32)), look, 1.25f32, pora_game.WHITE) }
         draw_candles(mut s, p.add(at(if p.x > 0.0f32 { -1.0f32 } else { 1.0f32 }, 0.0f32, 0.85f32)), i.to_i32() + 40i32, time)
     }
     // A worn carpet leads to the throne

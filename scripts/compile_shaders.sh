@@ -234,6 +234,22 @@ compile_slang_module "shaders/pcg_scatter.slang" "pcg_scatter" \
 compile_slang_module "shaders/scene_rich.slang" "scene_rich" \
   lamp_vs bounce_points_cs occlusion_cs occlusion_blur_cs
 
+# Ray traced lighting of new games: only Metal has it yet, and only GPUs with ray tracing hardware load it
+compile_metal_only() {
+  local name="$1" entries=()
+  shift
+  for e in "$@"; do entries+=(-entry "$e"); done
+  "$SLANGC" "shaders/$name.slang" -I shaders -target metal "${entries[@]}" -o "$OUT_DIR/$name.slang.metal"
+  if [ "$HAS_METAL_CLI" -eq 1 ]; then
+    xcrun -sdk macosx metal -c "$OUT_DIR/$name.slang.metal" -o "$OUT_DIR/$name.air"
+    xcrun -sdk macosx metallib "$OUT_DIR/$name.air" -o "$OUT_DIR/$name.metallib"
+    rm -f "$OUT_DIR/$name.air"
+  fi
+}
+compile_metal_only scene_traced noise_cs pose_cs probe_cs trace_cs around_cs mirror_cs remember_cs smooth_cs
+compile_metal_only arena_traced arena_vs arena_esports_fs small_vs small_fs small_sky_fs
+compile_metal_only flat_traced flat_vs flat_fs
+
 compile_slang_module "shaders/flat_layer.slang" "flat_layer" \
   flat_vs flat_fs
 

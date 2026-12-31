@@ -56,11 +56,14 @@ Put **everything that changes** in the struct and give it `@derive(std.Json)` an
 ./out/game run    --script "wait*30 D*40 D+Space D*30"     # play without drawing, print the state
 ./out/game render out/a.png --script "D*40" --size 1280x720
 ./out/game film out/run --script "W*120"                    # a picture of every second step, to judge movement
+# --hud off leaves out text and bars (render, film)
+# --rays off draws the lighting of browsers and older hardware (render, film, play); `lighting` in the answer names the one in use
+# --denoiser metalfx (with traced lighting, macOS 26): Apple's AI denoiser enlarges a picture of 2/3 size. Default `own` is sharper and faster on an M5 Pro; `denoiser` in the answer names the one in use
 ./out/game sound out/a.wav --script "D*40"                  # list every sound with its step, and the peak level
 ./out/game check  --script "D*60 Space A*30"               # same input = same game; a save holds everything
 ./out/game run    --script "D*40" --save a.json            # go on later with --load a.json
 ./out/game play                                            # a window; Escape closes it
-./out/game play   --frames 60                              # draws without showing: a test without a person; `frame_ms` tells the average and slowest frame
+./out/game play   --frames 60 --size 1920x1080             # draws without showing: a test without a person; `frame_ms` tells the average and slowest frame
 ```
 
 **Work on the running game through MCP.** `.mcp.json` in the project starts `./out/game mcp` (build once first). The loop: `game_state`, `game_play` with a script, `game_look`, edit `game/game.blood`, `game_reload`. A reload takes a second or two and keeps the state; fields you add start as in a new game. `game_set_state` puts you straight into a situation, `game_save` and `game_load` bring you back to it. Compiler errors, crashes and endless loops come back as answers and leave the game as it was. Ask the user to run `./out/game live`: a window on the same game, where they can play while you change it.
@@ -106,14 +109,27 @@ s.text("COINS 3", .Screen { x: 24.0f32, y: 44.0f32 }, 21.0f32, .Left, pora_game.
 - `pora_game.rgb(0xd82020)` turns a web color into the linear color all of these take. Pictures, panels, text and the plain sky show exactly that color; the top of a box in the sun comes close to it. At most 32 lights reach a surface. The sun casts shadows, and so do the 4 lamps that matter most for the picture (wide and close to what the camera looks at); the shadow fades before another lamp takes over. All other lamps shine through walls, so leave out lights in rooms the player cannot see. Put a lamp a little above or beside its holder, or the holder shades the room. For the dark, set `s.sun_strength = 0.0f32` and a small `s.ambient`.
 - `s.clouds = true` makes a sky with clouds and a sun where `s.sun` points. When `s.sky` is dark, it is a moon with stars.
 
-What solids are made of stays set until you change it: `s.surface = .Stone` (`.Wood`, `.Earth`, `.Metal`, `.Plain`) before `s.cube`, `s.ball`, `s.tube`. Edges of boxes look worn. Build walls and floors from single blocks with slightly different colors and sizes; one large box looks fake. Put a dark box just behind the joints, or light shines out of them. Solids with a `glow` above about 1 shine into the air around them and cast no lamp shadow. `s.quality = .Fast` switches lamp shadows, dark corners and glow off and takes about half the time per frame; `./out/game render` answers with the `lighting` in use. `s.fog = 0.016f32` makes haze in the color of `s.sky`, `s.sun_color` turns the sun into a moon. `s.wet = 0.6f32` is rain on stone and earth: darker, shinier, with puddles that mirror lamps.
+What solids are made of stays set until you change it: `s.surface = .Stone` (`.Wood`, `.Earth`, `.Metal`, `.Plain`) before `s.cube`, `s.ball`, `s.tube`. Edges of boxes look worn. Build walls and floors from single blocks with slightly different colors and sizes; one large box looks fake. Put a dark box just behind the joints, or light shines out of them. `draw_masonry`, `draw_pier` and `draw_slab` in the action starter's `place.blood` do this with courses, broken tops and cracked slabs. Light from lamps and from the sun bounces off what it hits, in its color, by itself. Solids with a `glow` above about 1 shine into the air around them and cast no lamp shadow. `s.quality = .Fast` switches lamp shadows, dark corners and glow off and takes about half the time per frame; `./out/game render` answers with the `lighting` in use.
+
+There are three kinds of lighting, and a game needs no code for them:
+
+| `lighting` | Where | What it does |
+|---|---|---|
+| `traced` | Macs with M3 or newer, by itself | Soft shadows of the sun and all lamps, light that bounces on and on, light from everything with a `glow`, and mirrors of what is off the screen in puddles and metal |
+| `rich` | Browsers, older Macs, `--rays off` | Shadows of the sun and 4 lamps, one bounce, puddles that mirror lamps |
+| `fast` | `s.quality = .Fast`, `.Flat` cameras | Sun shadows only |
+
+Look at a place in both: `render out/a.png` and `render out/b.png --rays off`. Closed bright rooms are clearly darker in `rich`, so add a little `s.ambient` or a lamp there instead of trusting the bounces. In `traced`, all lamps cast shadows, so a lamp inside its holder is dark.
+
+`s.fog = 0.016f32` makes haze in the color of `s.sky`, `s.sun_color` turns the sun into a moon. `s.wet = 0.6f32` is rain on stone and earth: darker, shinier, with puddles that mirror lamps.
 
 A place needs things in it. They are sculpted with code like characters, and there are ready ones:
 
 ```text
-s.prop("statue", pora_actor.statue, pos, pora_math.Quat.from_yaw(1.2f32), 1.0f32, pora_game.WHITE)  // also rubble, bones, brazier, dead_tree
+s.prop("statue", pora_actor.statue, pos, pora_math.Quat.from_yaw(1.2f32), 1.0f32, pora_game.WHITE)  // also rubble, pebbles, bones, brazier, dead_tree
 fn blood() -> pora_actor.Figure { pora_actor.splash([0.026f32, 0.001f32, 0.0008f32]) }              // flat and shiny: blood, oil; let one grow under a body
 s.grass(pos, 0.3f32, [0.24f32, 0.23f32, 0.09f32], time)                                            // one tuft 0.3 m high; set hundreds
+s.ivy(top, away_from_wall, 2.0f32, [0.075f32, 0.105f32, 0.030f32])                                     // hangs 2 m down a wall from `top`
 fn runner() -> pora_actor.Figure { pora_actor.carpet([0.085f32, 0.008f32, 0.008f32], [0.16f32, 0.085f32, 0.022f32]) }  // worn, 1.9 by 3 m, lay them end to end along Z
 fn flag() -> pora_actor.Figure { pora_actor.banner([0.13f32, 0.012f32, 0.01f32]) }                 // hangs down from pos
 ```
