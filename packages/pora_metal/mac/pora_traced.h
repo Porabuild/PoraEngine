@@ -2,26 +2,8 @@
 #ifndef PORA_TRACED_H
 #define PORA_TRACED_H
 
-#define PORA_RAY_PROBES        (2u * 32u * 12u * 32u) // both grids of `PROBES` in the shader
-#define PORA_RAY_RENEWALS      16u               // `RENEWALS` in the shader
-#define PORA_RAY_PROBE_BYTES   96u
-#define PORA_RAY_NOISE         64u               // `NOISE_BAKED` in the shader
-#define PORA_RAY_EMITTERS      16u
-#define PORA_RAY_ACTORS        64u
-// What the first picture collects before it is shown, so that a single picture is as smooth as a running game
-#define PORA_RAY_FIRST_ROUNDS  48u
-// The same after a window changed its size, while a hand may still be pulling at it
-#define PORA_RAY_RESIZE_ROUNDS 4u
-#define PORA_RAY_FIRST_PROBES  24u
-// A posed character gets a new tree instead of an adjusted one this often, one character in a picture
-#define PORA_RAY_REBUILD_EVERY 32u
-
-// Each step looks twice as far as the one before; an even number, so that the result ends in the second picture
-#define PORA_RAY_SMOOTH_STEPS  2u
-
-typedef struct { uint32_t turn[4]; int32_t corner[2][4]; } PoraRayParams;
-typedef struct { float pos_radius[4], light[4]; } PoraRayEmitter;
-typedef struct { uint32_t instance, add, kind, first_index; } PoraRayInstance;
+typedef PoraDrawInstance PoraRayThing;
+#include "pora_rays.h"
 
 typedef struct {
     id<MTLAccelerationStructure> tree;

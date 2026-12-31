@@ -2,9 +2,9 @@
 namespace pora_cli
 
 /// Everything a game needs, directly or not.
-const PROJECT_PACKAGES: [str; 12] = [
-    "pora_actor", "pora_args", "pora_audio", "pora_math", "pora_rhi", "pora_assets", "pora_ecs", "pora_game", "pora_game_native", "pora_game_web", "pora_mcp",
-    "pora_metal",
+const PROJECT_PACKAGES: [str; 14] = [
+    "pora_actor", "pora_args", "pora_audio", "pora_math", "pora_rhi", "pora_assets", "pora_dx12", "pora_ecs", "pora_game", "pora_game_native", "pora_game_web", "pora_gpu",
+    "pora_mcp", "pora_metal",
 ]
 /// Small games to build on, then the finished ones in `examples/`
 const PROJECT_KINDS: [str; 5] = ["platformer", "fps", "action", "acorn-moon", "dead-orbit"]
@@ -147,7 +147,7 @@ pub fn cmd_new(args: [str]) -> str needs { std.sys.Fs, std.sys.Env } fails { por
     for i in 0..PROJECT_PACKAGES.len() {
         files += copy_tree("$engine/packages/${PROJECT_PACKAGES[i]}", "$dir/engine/${PROJECT_PACKAGES[i]}", [""])?
     }
-    files += copy_tree(shaders, "$dir/out/shaders", [".slang.metal"])?
+    files += copy_tree(shaders, "$dir/out/shaders", [".slang.metal", ".dxil"])?
     if (try std.sys.Fs.make_dir_all("$dir/web")).is_err() { fail pora_args.CliError { message: "new: cannot create '$dir/web'" } }
     for i in 0..PROJECT_PAGE.len() {
         let (source, name) = PROJECT_PAGE[i]

@@ -1130,6 +1130,8 @@ pub fn emit_c_abi_header() -> str {
         abi.C.c_decl(Option<NbSvtBlockGpu>.None),
         abi.C.c_decl(Option<NbSvtWeightsGpu>.None),
         abi.C.c_decl(Option<PcgScatterParams>.None),
+        abi.C.c_decl(Option<FlatQuadGpu>.None),
+        abi.C.c_decl(Option<LampDrawGpu>.None),
     ])
 }
 

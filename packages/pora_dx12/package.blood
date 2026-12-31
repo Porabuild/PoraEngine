@@ -10,7 +10,7 @@ Package {
         symbols: ["pora_dx12_*"]
         common: Link { include_dirs: ["win"] }
         windows: Link {
-            c_sources: ["win/pora_dx12.c"]
+            c_sources: ["win/pora_dx12.c", "win/pora_dx12_game.c"]
             include_dirs: ["win"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS"]
             libs: ["d3d12", "dxgi", "dxguid", "user32"]

@@ -126,10 +126,20 @@ float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 // Rays
 
 // Apple's GPUs sort and trace the rays of an `intersector` in hardware; for a ray query, which is what Slang makes of
-// `RayQuery`, they do neither. The answers: distance, instance (12 bits)
+// `RayQuery`, they do neither. DirectX has only the query for this. The answers: distance, instance (12 bits)
 // and triangle (20 bits), and the two numbers of the place in it.
 uint4 nearest_hit(RaytracingAccelerationStructure all, float3 from, float3 way, float far, uint who) {
-    __requirePrelude(R"(
+    __target_switch {
+    case hlsl: {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        RayDesc ray = { from, 0.001, way, far };
+        q.TraceRayInline(all, RAY_FLAG_NONE, who, ray);
+        q.Proceed();
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return uint4(0xFFFFFFFFu);
+        return uint4(asuint(q.CommittedRayT()), (q.CommittedInstanceIndex() << 20) | q.CommittedPrimitiveIndex(), asuint(q.CommittedTriangleBarycentrics()));
+    }
+    case metal:
+        __requirePrelude(R"(
 static uint4 pora_nearest_hit(metal::raytracing::instance_acceleration_structure all, float3 from, float3 way, float far, uint who) {
     metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> i;
     i.assume_geometry_type(metal::raytracing::geometry_type::triangle);
@@ -146,9 +156,21 @@ static bool pora_any_hit(metal::raytracing::instance_acceleration_structure all,
     return i.intersect(metal::raytracing::ray(from, way, 0.001f, far), all, who).type != metal::raytracing::intersection_type::none;
 }
 )");
-    __intrinsic_asm "pora_nearest_hit($0, $1, $2, $3, $4)";
+        __intrinsic_asm "pora_nearest_hit($0, $1, $2, $3, $4)";
+    }
 }
-bool any_hit(RaytracingAccelerationStructure all, float3 from, float3 way, float far, uint who) { __intrinsic_asm "pora_any_hit($0, $1, $2, $3, $4)"; }
+bool any_hit(RaytracingAccelerationStructure all, float3 from, float3 way, float far, uint who) {
+    __target_switch {
+    case hlsl: {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        RayDesc ray = { from, 0.001, way, far };
+        q.TraceRayInline(all, RAY_FLAG_NONE, who, ray);
+        q.Proceed();
+        return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    }
+    case metal: __intrinsic_asm "pora_any_hit($0, $1, $2, $3, $4)";
+    }
+}
 
 bool blocked(float3 from, float3 way, float far) { return any_hit(world, from, way, far, SOLID); }
 

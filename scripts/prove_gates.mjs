@@ -13,7 +13,15 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bloodTest = (pkg, name) => ["blood", "test", pkg, "-k", name, "--guard"];
 const SIM = "packages/pora_rpg/rpg_sim.blood";
 // The shaders of the copy are broken, so they are compiled there
-const RAYS = ["bash", "-c", "bash scripts/compile_shaders.sh > /dev/null && node scripts/test_rays.mjs"];
+const WINDOWS = process.platform === "win32", EXE = WINDOWS ? ".exe" : "";
+// On Windows plain `bash` may be the one of the Linux subsystem
+const RAYS = [WINDOWS ? "C:\\Program Files\\Git\\bin\\bash.exe" : "bash", "-c", "bash scripts/compile_shaders.sh > /dev/null && node scripts/test_rays.mjs"];
+// Needs pictures of the healthy build: node scripts/game_pictures.mjs draw out/new_games look
+const LOOK = ["node", "scripts/game_pictures.mjs", "against", path.join(ROOT, "out", "new_games"), "look"];
+const WINDOW = ["node", "scripts/test_window.mjs"];
+// One part of the ray test: without a graphics card the whole one takes half an hour
+const RAY_PART = (part) => ["node", "scripts/test_rays.mjs", "out/rays", part];
+const DX12 = "packages/pora_dx12/win/pora_dx12_";
 
 const BREAKS = [
   { name: "attacks play backwards", file: "packages/pora_rpg/rpg_abi.blood",
@@ -304,6 +312,36 @@ const BREAKS = [
   { name: "frames are timed at another size than asked for", file: "packages/pora_metal/mac/pora_metal.m", only: "darwin",
     find: ": box->unshown_w;", put: ": box->unshown_w * 2u;",
     check: RAYS },
+  { name: "characters cast no shadow on Windows", file: `${DX12}game.c`, only: "win32",
+    find: "    see_skin(s, f);\n    read_piece(s, 2u", put: "    read_piece(s, 2u",
+    check: LOOK },
+  { name: "lamps cast no shadow on Windows", file: `${DX12}game.c`, only: "win32",
+    find: "if (rich && g.lamp_draw_count > 0u) {", put: "if (false) {",
+    check: LOOK },
+  { name: "light does not bounce on Windows", file: `${DX12}game.c`, only: "win32",
+    find: "    run(C_BOUNCE, s, f->uniforms, 1u, BOUNCE_TILES, 1u);\n", put: "",
+    check: LOOK },
+  { name: "a short press of a key is lost on Windows", file: `${DX12}window.h`, only: "win32",
+    find: "w->tapped[key] |= down;", put: "",
+    check: WINDOW },
+  { name: "the mouse does not turn the player on Windows", file: `${DX12}window.h`, only: "win32",
+    find: "        w->dx += (float)m->lLastX;\n", put: "",
+    check: WINDOW },
+  { name: "the mute key moves the player on Windows", file: `${DX12}window.h`, only: "win32",
+    find: ">> 16u) & 0x1FFu;", put: ">> 16u) & 0xFFu;",
+    check: WINDOW },
+  { name: "closing the window does not end the game on Windows", file: `${DX12}window.h`, only: "win32",
+    find: "case WM_CLOSE: w->quit = true; return 0;", put: "case WM_CLOSE: return 0;",
+    check: WINDOW },
+  { name: "rays meet every character in the pose of the first on Windows", file: `${DX12}trace.h`, only: "win32",
+    find: "((bits >> 12u) & 0xFFFu) - 1u, actor_add[a] };", put: "0u, actor_add[a] };",
+    check: RAY_PART("shapes") },
+  { name: "glowing things light nothing on Windows", file: `${DX12}trace.h`, only: "win32",
+    find: "chosen, glowing);\n", put: "chosen, glowing) * 0u;\n",
+    check: RAY_PART("rooms") },
+  { name: "traced light is not smoothed on Windows", file: `${DX12}trace.h`, only: "win32",
+    find: "const uint32_t gap[4] = { 1u << k,", put: "const uint32_t gap[4] = { 0u,",
+    check: RAY_PART("sun running") },
 ];
 
 const onlyMatch = process.argv[2] === "--match"; // only look whether each break still fits the code: seconds
@@ -334,7 +372,8 @@ function run(cmd) {
   const out = `${r.stdout || ""}${r.stderr || ""}`;
   // Tests that did not run prove nothing, in either direction
   const c = /picked=(\d+) executed=(\d+).*refused=(\d+)/.exec(out);
-  const ran = cmd[0] !== "blood" || (c !== null && +c[1] > 0 && c[1] === c[2] && c[3] === "0");
+  const built = !r.error && !r.signal && !/Command failed: blood build|does not build:|native link failed/.test(out);
+  const ran = built && (cmd[0] !== "blood" || (c !== null && +c[1] > 0 && c[1] === c[2] && c[3] === "0"));
   return { pass: r.status === 0 && ran, ran, out };
 }
 
@@ -346,8 +385,8 @@ try {
   // The shader check needs the compiled shaders (step 1 of verify_all.sh)
   const shaders = path.join(ROOT, "out", "shaders");
   if (fs.existsSync(shaders)) fs.cpSync(shaders, path.join(tmp, "out", "shaders"), { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
-  const pora = path.join(ROOT, "out", "pora");
-  if (fs.existsSync(pora)) fs.cpSync(pora, path.join(tmp, "out", "pora"), { mode: fs.constants.COPYFILE_FICLONE });
+  const pora = path.join(ROOT, "out", `pora${EXE}`);
+  if (fs.existsSync(pora)) fs.cpSync(pora, path.join(tmp, "out", `pora${EXE}`), { mode: fs.constants.COPYFILE_FICLONE });
   const clean = new Map();
   for (const b of todo) {
     const key = b.check.join(" ");
@@ -355,16 +394,18 @@ try {
     const base = clean.get(key);
     const file = path.join(tmp, b.file);
     const src = fs.readFileSync(file, "utf8");
-    let verdict;
+    let verdict, why = "";
     if (!base.pass) verdict = `check fails on the healthy build: ${key}\n${base.out.slice(-600)}`;
     else {
       fs.writeFileSync(file, src.replace(b.find, () => b.put));
       const broken = run(b.check);
       fs.writeFileSync(file, src);
+      why = (/^.*(Error|FAIL|panicked)\b.*$/m.exec(broken.out)?.[0] ?? broken.out.trim().split("\n").at(-1)).trim().slice(0, 200);
       if (!broken.ran) verdict = `broken build did not run, so nothing was proven:\n${broken.out.slice(-600)}`;
       else if (broken.pass) verdict = `NOT CAUGHT by: ${key}`;
     }
     if (verdict) missed++;
+    if (!verdict) console.log(`        ${why}`);
     console.log(`${verdict ? "FAIL  " : "caught"}  ${b.name}${verdict ? `\n        ${verdict}` : ""}`);
   }
 } finally {

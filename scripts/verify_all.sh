@@ -39,6 +39,7 @@ cmp packages/pora_metal/mac/pora_shader_dir.h packages/pora_vulkan/linux/pora_sh
 cmp packages/pora_metal/mac/pora_shader_dir.h packages/pora_dx12/win/pora_shader_dir.h
 cmp packages/pora_metal/mac/pora_turn.h packages/pora_vulkan/linux/pora_turn.h
 cmp packages/pora_metal/mac/pora_turn.h packages/pora_dx12/win/pora_turn.h
+cmp packages/pora_metal/mac/pora_rays.h packages/pora_dx12/win/pora_rays.h
 
 echo "=== 3. Blood VM deterministic tape fuzzing (23 sim_fuzz suites x 40 cases = 920 VM runs) ==="
 blood test --tag vm_fuzz --engine vm --fuzz 40

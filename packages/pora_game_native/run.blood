@@ -50,7 +50,7 @@ fn read_session<G: pora_game.Game + std.Json + std.Storable>(path: str) -> Resul
 }
 
 /// Runs the command line. Returns the JSON to print; a failure is `CliError`.
-pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_metal.NativeMetal } fails { pora_args.CliError } {
+pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_gpu.NativeGpu } fails { pora_args.CliError } {
     if argv.len() == 0u64 { fail pora_args.CliError { message: USAGE.clone() } }
     let cmd = argv[0].clone()
     let rest = argv[1u64..argv.len()]
@@ -90,14 +90,19 @@ pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> 
     // Ray traced lighting is on where the GPU has the hardware; `on` insists on it
     let asked = c.opt("--rays", "--rays") ?? "auto"
     if asked != "auto" && asked != "on" && asked != "off" { fail pora_args.CliError { message: "$cmd: --rays is auto, on or off, not '$asked'" } }
-    let rays = (cmd == "play" || cmd == "render" || cmd == "film") && asked != "off" && pora_metal.can_trace()
-    if asked == "on" && !rays { fail pora_args.CliError { message: "$cmd: --rays on: this GPU has no ray tracing hardware (Apple M3 or newer has it)" } }
+    let draws = cmd == "play" || cmd == "render" || cmd == "film"
+    let rays = draws && asked != "off" && match pora_gpu.tracing() { .Fast => true, .Slow => asked == "on", .No => false }
+    if asked == "on" && !rays {
+        let why = pora_gpu.last_error() // of a renderer that did not start: that says nothing about the hardware
+        if !why.is_empty() { fail pora_args.CliError { message: "$cmd: --rays on: $why" } }
+        fail pora_args.CliError { message: "$cmd: --rays on: this GPU has no ray tracing hardware (Apple M3 or newer, or a Windows PC with DirectX Raytracing 1.1, has it)" }
+    }
     // Never changes by itself: whoever asks for MetalFX gets it or an error
     let denoiser = c.opt("--denoiser", "--denoiser") ?? "own"
     if denoiser != "own" && denoiser != "metalfx" { fail pora_args.CliError { message: "$cmd: --denoiser is own or metalfx, not '$denoiser'" } }
     if denoiser == "metalfx" {
         if !rays { fail pora_args.CliError { message: "$cmd: --denoiser metalfx needs ray traced lighting" } }
-        if !pora_metal.use_metalfx() { fail pora_args.CliError { message: "$cmd: --denoiser metalfx: this Mac has none (it needs macOS 26 or newer, and a game built with that SDK)" } }
+        if !pora_gpu.use_metalfx() { fail pora_args.CliError { message: "$cmd: --denoiser metalfx: this computer has none (it needs a Mac with macOS 26 or newer, and a game built with that SDK)" } }
     }
     if cmd == "play" { return play<G>(mut s, w, h, rays, denoiser, c.count(9u64, "--frames", 0u64)?, shared)? }
     if cmd == "sound" {
@@ -123,34 +128,34 @@ pub fn run_command<G: pora_game.Game + std.Json + std.Storable>(argv: [str]) -> 
     "{\"ok\":true,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step}$picture,\"state\":${std.json.encode<G>(s.game)}}"
 }
 
-priv fn gpu_error(what: str) -> pora_args.CliError needs { pora_metal.NativeMetal } {
-    pora_args.CliError { message: "$what: ${pora_metal.last_error()}" }
+priv fn gpu_error(what: str) -> pora_args.CliError needs { pora_gpu.NativeGpu } {
+    pora_args.CliError { message: "$what: ${pora_gpu.last_error()}" }
 }
 
-priv fn upload_meshes(scene: pora_game.Scene) needs { pora_metal.NativeMetal } fails { pora_metal.MetalError } {
-    pora_metal.upload_mesh_pool(scene.pool)?
-    pora_metal.upload_ray_meshes(scene.ray_meshes.view_of())?
-    if scene.pool.skin_weights.len() > 0u64 { pora_metal.upload_skin_weights(scene.pool.skin_weights.view_of())? }
+priv fn upload_meshes(scene: pora_game.Scene) needs { pora_gpu.NativeGpu } fails { pora_gpu.GpuError } {
+    pora_gpu.upload_mesh_pool(scene.pool)?
+    pora_gpu.upload_ray_meshes(scene.ray_meshes.view_of())?
+    if scene.pool.skin_weights.len() > 0u64 { pora_gpu.upload_skin_weights(scene.pool.skin_weights.view_of())? }
 }
 
 /// Everything that changes with each picture, except the instances and lights
-priv fn send_frame(scene: pora_game.Scene) needs { pora_metal.NativeMetal } fails { pora_metal.MetalError } {
-    pora_metal.upload_bone_palettes(scene.bones.view_of())?
-    pora_metal.set_flat_layer(scene.flat.view_of(), scene.art_pixels())?
-    pora_metal.set_lamp_shadows(scene.lamp_draws.view_of(), scene.lamp_instances.view_of())?
+priv fn send_frame(scene: pora_game.Scene) needs { pora_gpu.NativeGpu } fails { pora_gpu.GpuError } {
+    pora_gpu.upload_bone_palettes(scene.bones.view_of())?
+    pora_gpu.set_flat_layer(scene.flat.view_of(), scene.art_pixels())?
+    pora_gpu.set_lamp_shadows(scene.lamp_draws.view_of(), scene.lamp_instances.view_of())?
 }
 
 /// Draws what `scene` holds into a PNG file. Meshes go to the GPU when their version is not `sent`.
-priv fn draw_png(cmd: str, scene: pora_game.Scene, mut sent: u64, out: str, w: u32, h: u32) -> pora_metal.RenderStats needs { pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn draw_png(cmd: str, scene: pora_game.Scene, mut sent: u64, out: str, w: u32, h: u32) -> u64 needs { pora_gpu.NativeGpu } fails { pora_args.CliError } {
     if !scene.problem.is_empty() { fail pora_args.CliError { message: "$cmd: ${scene.problem}" } }
     if sent != scene.meshes_version {
         if (try upload_meshes(scene)).is_err() { fail gpu_error("$cmd: the GPU is not available") }
         sent = scene.meshes_version
     }
     if (try send_frame(scene)).is_err() { fail gpu_error("$cmd: the GPU did not take the picture") }
-    match try pora_metal.render_frame_png(scene.uniforms, scene.instances.view_of(), scene.lights.view_of(), w, h, out) {
+    match try pora_gpu.render_frame_png(scene.uniforms, scene.instances.view_of(), scene.lights.view_of(), w, h, out) {
         .Err(_) => fail gpu_error("$cmd: could not draw to '$out'")
-        .Ok(st) => st
+        .Ok(gpu_us) => gpu_us
     }
 }
 
@@ -160,7 +165,7 @@ priv fn lighting(scene: pora_game.Scene, denoiser: str) -> str {
     if scene.is_rich() { "\"rich\"" } else { "\"fast\"" }
 }
 
-priv fn render<G: pora_game.Game + std.Json + std.Storable>(s: pora_game.Session<G>, out: str, w: u32, h: u32, hud: bool, rays: bool, denoiser: str) -> str needs { pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn render<G: pora_game.Game + std.Json + std.Storable>(s: pora_game.Session<G>, out: str, w: u32, h: u32, hud: bool, rays: bool, denoiser: str) -> str needs { pora_gpu.NativeGpu } fails { pora_args.CliError } {
     let scene = pora_game.Scene.new()
     scene.rays = rays
     scene.begin(w, h)
@@ -168,12 +173,12 @@ priv fn render<G: pora_game.Game + std.Json + std.Storable>(s: pora_game.Session
     if !hud { scene.no_flat() }
     scene.finish(w, h)
     let sent: u64 = 0u64
-    let st = draw_png("render", scene, mut sent, out, w, h)?
-    ",\"picture\":\"${pora_args.json_escape(out)}\",\"width\":$w,\"height\":$h,\"boxes\":${scene.instances.len()},\"flat\":${scene.flat.len()},\"lights\":${scene.light_count},\"lighting\":${lighting(scene, denoiser)},\"dropped\":${scene.dropped},\"gpu_us\":${st.gpu_time_us}"
+    let gpu_us = draw_png("render", scene, mut sent, out, w, h)?
+    ",\"picture\":\"${pora_args.json_escape(out)}\",\"width\":$w,\"height\":$h,\"boxes\":${scene.instances.len()},\"flat\":${scene.flat.len()},\"lights\":${scene.light_count},\"lighting\":${lighting(scene, denoiser)},\"dropped\":${scene.dropped},\"gpu\":\"${pora_args.json_escape(pora_gpu.device_name())}\",\"gpu_us\":$gpu_us"
 }
 
 /// Plays the inputs and saves a picture of every `every`th step as `dir`/00001.png and so on.
-priv fn film<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, inputs: [pora_game.Input], dir: str, w: u32, h: u32, every: u64, hud: bool, rays: bool, denoiser: str) -> str needs { std.sys.Fs, pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn film<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, inputs: [pora_game.Input], dir: str, w: u32, h: u32, every: u64, hud: bool, rays: bool, denoiser: str) -> str needs { std.sys.Fs, pora_gpu.NativeGpu } fails { pora_args.CliError } {
     if inputs.len() == 0u64 || every == 0u64 { fail pora_args.CliError { message: "film: --script is needed and --every must be 1 or more" } }
     if (try std.sys.Fs.make_dir_all(dir)).is_err() { fail pora_args.CliError { message: "film: cannot create '$dir'" } }
     let scene = pora_game.Scene.new()
@@ -216,7 +221,7 @@ priv fn FrameTimes.json(t: FrameTimes) -> str {
 /// Opens a window and plays until it is closed or Escape is pressed. With `frames` above 0 it draws that many frames
 /// without showing them, one step each, then stops: a test that needs no person. With a `shared` session file it follows
 /// what `mcp` does to the game, and stops with `reload` when the program on disk is a new one.
-priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, w: u32, h: u32, rays: bool, denoiser: str, frames: u64, shared: str) -> str needs { std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_metal.NativeMetal } fails { pora_args.CliError } {
+priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Session<G>, w: u32, h: u32, rays: bool, denoiser: str, frames: u64, shared: str) -> str needs { std.sys.Fs, std.sys.Process, pora_audio.NativeClips, pora_gpu.NativeGpu } fails { pora_args.CliError } {
     let scene = pora_game.Scene.new()
     scene.rays = rays
     if (try upload_meshes(scene)).is_err() { fail gpu_error("play: the GPU is not available") }
@@ -227,7 +232,7 @@ priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
         .Err(e) => fail pora_args.CliError { message: "play: ${e.message}" }
     }
     defer pora_audio.ClipPlayer.close(move player)
-    match move (try pora_metal.MetalWindow.open(w, h, pora_game.Game.title<G>(), shown, if shown { .Paced } else { .DrawnOnly })) {
+    match move (try pora_gpu.Window.open(w, h, pora_game.Game.title<G>(), shown)) {
         .Err(_) => fail gpu_error("play: could not open a window")
         .Ok(win) => {
             let known: u32 = 0u32
@@ -281,14 +286,14 @@ priv fn play<G: pora_game.Game + std.Json + std.Storable>(mut s: pora_game.Sessi
             if !problem.is_empty() { fail pora_args.CliError { message: "play: $problem" } }
             if failed { fail gpu_error("play: drawing stopped at frame $drawn") }
             let reload = if new_code { ",\"reload\":true" } else { "" }
-            "{\"ok\":true$reload,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"frames\":$drawn,\"width\":${size[0]},\"height\":${size[1]},\"lighting\":${lighting(scene, denoiser)},\"frame_ms\":${times.json()},\"state\":${std.json.encode<G>(s.game)}}"
+            "{\"ok\":true$reload,\"game\":\"${pora_args.json_escape(pora_game.Game.title<G>())}\",\"step\":${s.step},\"frames\":$drawn,\"width\":${size[0]},\"height\":${size[1]},\"lighting\":${lighting(scene, denoiser)},\"gpu\":\"${pora_args.json_escape(pora_gpu.device_name())}\",\"frame_ms\":${times.json()},\"state\":${std.json.encode<G>(s.game)}}"
         }
     }
 }
 
 /// The body of a game's `main`:
-/// `pub fn main() -> u8 { provide { std.sys.Host, pora_audio.NativeClips, pora_metal.NativeMetal } { pora_game_native.main_for<MyGame>() } }`
-pub fn main_for<G: pora_game.Game + std.Json + std.Storable>() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, pora_audio.NativeClips, pora_metal.NativeMetal } {
+/// `pub fn main() -> u8 { provide { std.sys.Host, pora_audio.NativeClips, pora_gpu.NativeGpu } { pora_game_native.main_for<MyGame>() } }`
+pub fn main_for<G: pora_game.Game + std.Json + std.Storable>() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, pora_audio.NativeClips, pora_gpu.NativeGpu } {
     let argv = std.os.args()
     if argv.len() == 1u64 && argv[0] == "mcp" {
         match move (try serve_mcp(pora_game.Game.title<G>())) {

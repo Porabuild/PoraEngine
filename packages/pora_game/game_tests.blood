@@ -276,6 +276,8 @@ test "tunes loop, hold notes and name mistakes" {
         }
         .Err(_) => assert false
     }
+    // Laid out in lines, as an editor on Windows saves them
+    assert pora_game.make_tune("bpm 120\r\n| sine 0.5 A4 -\r\n  . .\r\n") is .Ok(_)
     assert pora_game.make_tune("bpm 120 | sine 0.5 H4") is .Err(e) && e.starts_with("tune: 'H4' in track 1 is not a note")
     assert pora_game.make_tune("sine 0.5 A4").is_err()
 }

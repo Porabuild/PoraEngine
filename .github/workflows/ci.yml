@@ -68,10 +68,6 @@ jobs:
           else
             blood test pora_jobs --tsan
           fi
-      - name: Blood VM deterministic fuzz tests (23 suites x 40 cases = 920 VM runs)
-        shell: bash
-        run: |
-          blood test --tag vm_fuzz --engine vm --fuzz 40
       - name: Wave 10 --export-rt build, cook-web-assets, 21-tool MCP streaming, Linux WASM32 (<=256KB), 3-biome Nanite+PCG 1080p render
         shell: bash
         run: |
@@ -81,6 +77,7 @@ jobs:
           ./out/pora emit-abi shaders
           cmp -s shaders/pora_abi_gen.h packages/pora_vulkan/linux/pora_abi_gen.h
           cmp -s shaders/pora_abi_gen.h packages/pora_dx12/win/pora_abi_gen.h
+          cmp packages/pora_metal/mac/pora_rays.h packages/pora_dx12/win/pora_rays.h
           cmp -s packages/pora_vulkan/linux/pora_png_geom.h packages/pora_dx12/win/pora_png_geom.h
           ./out/pora lint
           ./out/pora playtest 180 200
@@ -113,6 +110,7 @@ jobs:
             echo "$COMP_OUT"
             echo "$COMP_OUT" | grep -q '"preset":"competitive_esports"'
             echo "$COMP_OUT" | grep -q '"rt_mode":0'
+            node scripts/game_pictures.mjs draw out/new_games
           else
             blood build pora_web --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full -o web/pora_web.wasm
             WASM_BYTES=$(wc -c < web/pora_web.wasm | tr -d ' ')
@@ -154,27 +152,55 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: render-${{ matrix.os }}
-          path: out/arena_1080p_*.png
+          path: |
+            out/arena_1080p_*.png
+            out/new_games/*.png
 
-  windows-dx12-warp:
-    runs-on: windows-latest
+  # Twenty minutes on Linux, so nothing waits for it
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.28 & Khronos Slang 2026.24.2 (Windows x64)
-        shell: pwsh
+      - name: Install Linux Vulkan 1.4 & Lavapipe headless drivers
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.local\blood", ".tools\slang" | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip" -OutFile "blood.zip"
-          Expand-Archive -Path "blood.zip" -DestinationPath "$env:USERPROFILE\.local\blood" -Force
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.local\blood\bin"
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.local\blood"
-          Invoke-WebRequest -Uri "https://github.com/shader-slang/slang/releases/download/v2026.24.2/slang-2026.24.2-windows-x86_64.zip" -OutFile "slang.zip"
-          Expand-Archive -Path "slang.zip" -DestinationPath ".tools\slang" -Force
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-tools
+      - name: Install Blood 0.0.28 & Khronos Slang 2026.24.2
+        shell: bash
+        run: |
+          ver=0.0.28
+          platform=$(uname -sm)
+          case "$platform" in
+            "Darwin arm64") host=macos-arm64; slang_plat=macos-aarch64 ;;
+            "Linux x86_64") host=linux-x86_64; slang_plat=linux-x86_64 ;;
+            "Linux aarch64") host=linux-arm64; slang_plat=linux-arm64 ;;
+            *) echo "unsupported $platform"; exit 1 ;;
+          esac
+          mkdir -p "$HOME/.local/blood" .tools/slang
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/releases/download/v${ver}/blood-${ver}-${host}.tar.gz" | tar -xz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/shader-slang/slang/releases/download/v2026.24.2/slang-2026.24.2-${slang_plat}.tar.gz" | tar -xz -C .tools/slang
       - name: Build static deterministic JoltC (MIT) & fetch miniaudio (MIT-0)
         shell: bash
         run: |
           bash scripts/build_joltc.sh
           bash scripts/fetch_miniaudio.sh
+      - name: Blood VM deterministic fuzz tests (23 suites x 40 cases = 920 VM runs)
+        shell: bash
+        run: |
+          blood test --tag vm_fuzz --engine vm --fuzz 40
+
+  windows-dx12-warp:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/windows-tools
       - name: Compile all 36 Wave 10 Slang HLSL -> DXIL SM 6.6 entry points, run checks & render 3 biomes on DX12 WARP
         shell: bash
         run: |
@@ -238,10 +264,52 @@ jobs:
           name: render-windows-dx12
           path: out/arena_1080p_dx12.png
 
+  # New games on Windows. There is no graphics card, so the processor draws: right pictures, but no word about speed.
+  windows-new-games:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [pictures, window, rays rooms, rays shapes, rays lamp running, rays sun running, rays rest,
+               broken look, broken window, broken pose, broken glowing, broken smoothed]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/windows-tools
+        with: { checks: true }
+      - name: Build the engine
+        shell: bash
+        run: |
+          SLANGC=".tools/slang/bin/slangc.exe" bash scripts/compile_shaders.sh > shaders.log 2>&1 || { tail -40 shaders.log; exit 1; }
+          blood pkg lock
+          blood build pora_cli.main --export-rt --release -o out/pora.exe
+      - name: ${{ matrix.part }}
+        shell: bash
+        env: { PORA_DX12_DEBUG: 1 }
+        run: |
+          part="${{ matrix.part }}"
+          case "$part" in
+            pictures) node scripts/game_pictures.mjs draw out/new_games ;;
+            window) node scripts/test_window.mjs out/new_games ;;
+            rays*) node scripts/test_rays.mjs out/new_games "${part#rays }" ;;
+            "broken look")
+              node scripts/game_pictures.mjs draw out/new_games look
+              node scripts/prove_gates.mjs "(shadow|bounce) on Windows" ;;
+            "broken window") node scripts/prove_gates.mjs "(key is lost|player|end the game) on Windows" ;;
+            broken*) node scripts/prove_gates.mjs "${part#broken }.*on Windows" ;;
+          esac
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: new-games-windows-${{ matrix.part }}
+          path: out/new_games
+          if-no-files-found: ignore
+
   cross-backend-parity:
-    needs: [check-and-render, windows-dx12-warp]
+    needs: [check-and-render, windows-dx12-warp, windows-new-games]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -271,3 +339,5 @@ jobs:
               }
             }
           ' "$VK_DIFF" "$DX_DIFF"
+      - name: New games look the same on a Mac and on Windows
+        run: node scripts/game_pictures.mjs compare artifacts/render-macos-15/new_games artifacts/new-games-windows-pictures

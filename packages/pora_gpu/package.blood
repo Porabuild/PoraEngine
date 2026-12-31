@@ -1,0 +1,14 @@
+Package {
+    name: "pora_gpu"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pora_dx12", allow_ffi: true }
+        Dep { name: "pora_metal", allow_ffi: true }
+        Dep { name: "pora_rhi" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["pora_gpu_*"]
+        common: Link { c_sources: ["c/pora_gpu.c"], c_flags: ["-std=c23"] }
+    } }
+}

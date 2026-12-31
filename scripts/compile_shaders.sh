@@ -128,6 +128,32 @@ fi
 
 echo "=== Slang $($SLANGC -version 2>&1) Wave 8 single-source 4-target + isolated HW RT compile ==="
 
+compile_hlsl_entry() {
+  local src="$1" ep="$2" out="$OUT_DIR/$3$2" profile="cs_6_6"
+  case "$ep" in
+    *_vs) profile="vs_6_6" ;;
+    *_fs) profile="ps_6_6" ;;
+  esac
+  "$SLANGC" "$src" -I shaders -target hlsl -profile sm_6_6 -entry "$ep" -o "$out.hlsl"
+  if [ -n "$DXC_BIN" ]; then "$DXC_BIN" -T "$profile" -E "$ep" "$out.hlsl" -Fo "$out.dxil"; fi
+}
+
+# Every entry point gets a file of its own, `<prefix><entry>`: modules that share the name of an entry need a prefix.
+# Four at a time; one that fails stops the build.
+compile_hlsl() {
+  local src="$1" prefix="$2" ep pid pids=()
+  shift 2
+  for ep in "$@"; do
+    (set -e; compile_hlsl_entry "$src" "$ep" "$prefix") &
+    pids+=($!)
+    if [ "${#pids[@]}" -eq 4 ]; then
+      for pid in "${pids[@]}"; do wait "$pid"; done
+      pids=()
+    fi
+  done
+  for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
+}
+
 compile_slang_module() {
   local src="$1"
   local stem="$2"
@@ -155,18 +181,7 @@ compile_slang_module() {
     "${entry_args[@]}" -o "$OUT_DIR/${stem}.slang.wgsl"
 
   # 4. DirectX 12 HLSL SM 6.6 (+ offline DXIL when dxc / Windows SDK is installed)
-  for ep in "$@"; do
-    "$SLANGC" "$src" -I shaders -target hlsl -profile sm_6_6 -entry "$ep" -o "$OUT_DIR/${ep}.hlsl"
-    if [ -n "$DXC_BIN" ]; then
-      local profile="cs_6_6"
-      case "$ep" in
-        *_vs) profile="vs_6_6" ;;
-        *_fs) profile="ps_6_6" ;;
-        *_cs) profile="cs_6_6" ;;
-      esac
-      "$DXC_BIN" -T "$profile" -E "$ep" "$OUT_DIR/${ep}.hlsl" -Fo "$OUT_DIR/${ep}.dxil"
-    fi
-  done
+  compile_hlsl "$src" "" "$@"
 }
 
 # Pass 1: Mega Geometry Compute Culling, ReSTIR DI MegaLights (w/ Local Shadows), XPBD Cloth & VisBuffer
@@ -193,6 +208,7 @@ if [ "$HAS_METAL_CLI" -eq 1 ]; then
   xcrun -sdk macosx metallib "$OUT_DIR/arena_pbr.air" -o "$OUT_DIR/arena_pbr.metallib"
   rm -f "$OUT_DIR/arena_pbr.air"
 fi
+compile_hlsl shaders/arena_pbr.slang "" arena_esports_fs
 
 # Pass 4: 4-Cascade Radiance Cascades GI + 4-Direction Screen-Space GTAO
 compile_slang_module "shaders/radiance_cascades_gi.slang" "radiance_cascades_gi" \
@@ -234,8 +250,10 @@ compile_slang_module "shaders/pcg_scatter.slang" "pcg_scatter" \
 compile_slang_module "shaders/scene_rich.slang" "scene_rich" \
   lamp_vs bounce_points_cs occlusion_cs occlusion_blur_cs
 
-# Ray traced lighting of new games: only Metal has it yet, and only GPUs with ray tracing hardware load it
-compile_metal_only() {
+compile_hlsl shaders/first_sample.slang "" first_sample_cs
+
+# Ray traced lighting of new games, on Metal and DirectX 12: only GPUs with ray tracing hardware load it
+compile_metal() {
   local name="$1" entries=()
   shift
   for e in "$@"; do entries+=(-entry "$e"); done
@@ -246,9 +264,13 @@ compile_metal_only() {
     rm -f "$OUT_DIR/$name.air"
   fi
 }
-compile_metal_only scene_traced noise_cs pose_cs probe_cs trace_cs around_cs mirror_cs remember_cs smooth_cs
-compile_metal_only arena_traced arena_vs arena_esports_fs small_vs small_fs small_sky_fs
-compile_metal_only flat_traced flat_vs flat_fs
+traced=(noise_cs pose_cs probe_cs trace_cs around_cs mirror_cs remember_cs smooth_cs)
+compile_metal scene_traced "${traced[@]}"
+compile_hlsl shaders/scene_traced.slang scene_traced. "${traced[@]}"
+compile_metal arena_traced arena_vs arena_esports_fs small_vs small_fs small_sky_fs
+compile_hlsl shaders/arena_traced.slang arena_traced. arena_vs arena_esports_fs
+compile_metal flat_traced flat_vs flat_fs
+compile_hlsl shaders/flat_traced.slang flat_traced. flat_vs flat_fs
 
 compile_slang_module "shaders/flat_layer.slang" "flat_layer" \
   flat_vs flat_fs
