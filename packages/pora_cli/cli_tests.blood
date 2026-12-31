@@ -777,7 +777,7 @@ test "mcp tools refuse Windows junctions that leave the project folder" {
         let outside = std.r#test.TempDir.keep(move tmp)
         std.sys.Fs.make_dir_all("out")?
         let _ = std.sys.Process.run_status(std.sys.argv_command(["cmd.exe", "/c", "rmdir", "out\\guard_junction"].to_vec()))?
-        let made = std.sys.Process.run_status(std.sys.argv_command(["cmd.exe", "/c", "mklink", "/J", "out\\guard_junction", outside].to_vec()))?
+        let made = std.sys.Process.run_status(std.sys.argv_command(["cmd.exe", "/c", "mklink", "/J", "out\\guard_junction", outside.clone()].to_vec()))?
         assert made.status is .Code { code } && code == 0u8
         // The link works, so only the guard stands between a tool and the other folder
         std.sys.write_text("out/guard_junction/proof.txt", "through")?
